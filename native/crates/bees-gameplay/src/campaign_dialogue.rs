@@ -476,9 +476,9 @@ impl CampaignDialogue {
     }
 
     pub fn allows_surrender(&self) -> bool {
-        !matches!(self.objective_kind(), Some(CampaignObjectiveKind::PlutoAnomaly)) ||
-            matches!(self.cue, CampaignCue::PlutoAnomalyGunshipBriefingComplete |
-                CampaignCue::PlutoAnomalyHoneybeeDestroyed)
+        // Both authored Pluto openings hide surrender for the entire mission.
+        !matches!(self.mode,
+            DialogueMode::PlutoAnomaly { .. } | DialogueMode::PlutoReinforcements { .. })
     }
 
     pub fn checkpoint(&self) -> CampaignDialogueCheckpoint {

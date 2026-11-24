@@ -289,6 +289,7 @@ pub struct NativeRenderWorldView<'a> {
     pub tick: u64,
     pub fixed_step_seconds: f32,
     pub terminal_result: Option<bees_sim::episode_terminal::EpisodeTerminalResult>,
+    pub campaign_allows_surrender: bool,
     pub campaign_dialogue: Option<(u32, bees_gameplay::campaign_dialogue::CampaignCue)>,
     /// The original CampaignDialogue player's side, not a mutable local
     /// viewer. Dedicated multiplayer hosts can have no local viewer.
@@ -525,16 +526,12 @@ impl<'a> NativeRenderWorldView<'a> {
     /// inherit this viewer's UI access just because another controller
     /// marked its squads user-controlled in the shared Level.
     pub fn can_surrender(&self, side: i32) -> bool {
-        self.terminal_result.is_none() && self.combat.surrendered_side().is_none() &&
+        self.campaign_allows_surrender && self.terminal_result.is_none() &&
+            self.combat.surrendered_side().is_none() &&
             self.roster.active_lifetimes().any(|owner|
                 self.roster.get(owner).is_some_and(|squad| squad.side == side &&
                     self.player_authority.player_permissions(owner)
-                        .is_some_and(|p| p.user_controlled && p.can_accept_input))) &&
-            (self.campaign_objective != Some(
-                bees_gameplay::campaign_dialogue::CampaignObjectiveKind::PlutoAnomaly) ||
-                self.campaign_dialogue.is_some_and(|(_, cue)| matches!(cue,
-                    bees_gameplay::campaign_dialogue::CampaignCue::PlutoAnomalyGunshipBriefingComplete |
-                    bees_gameplay::campaign_dialogue::CampaignCue::PlutoAnomalyHoneybeeDestroyed)))
+                        .is_some_and(|p| p.user_controlled && p.can_accept_input)))
     }
 
     pub fn is_local_player_squad(&self, owner: SquadLifetime) -> bool {
