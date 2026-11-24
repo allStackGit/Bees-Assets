@@ -47,7 +47,7 @@ enum ResultCommand {
 impl ResultCommand {
     fn row(self, controls: NativeResultControls) -> (&'static str, Key) {
         match self {
-            Self::Play(NativeResultAction::PlayAgain) => ("Enter: play again", Key::Enter),
+            Self::Play(NativeResultAction::PlayAgain) => ("Enter: keep going (next round)", Key::Enter),
             Self::Play(NativeResultAction::WatchRecording)
                 if matches!(controls, NativeResultControls::WatchAgain) =>
                     ("Enter: watch again", Key::Enter),
@@ -65,8 +65,8 @@ impl NativeResultControls {
     fn hint(self) -> &'static str {
         match self {
             Self::Close => "",
-            Self::PlayAgain => "Enter play again, ",
-            Self::PlayAgainOrWatch => "Enter play again, W watch recording, ",
+            Self::PlayAgain => "Enter next round, ",
+            Self::PlayAgainOrWatch => "Enter next round, W watch recording, ",
             Self::WatchAgain => "Enter watch again, ",
         }
     }
@@ -201,6 +201,7 @@ pub struct NativeClient {
     /// Post-battle GameMenus.ShowLevelSummary, projected once from the
     /// same completed physical match accounting as the remote receipts.
     match_summary_visible: bool,
+    freeplay_setup_results: Option<String>,
     match_summary: Option<(WorldId,u64,i32,Vec<String>)>,
     result_press: Option<(WorldId, u64, ResultCommand)>,
     /// Already committed outcome rewards. These aren't inferred from
@@ -362,6 +363,7 @@ impl NativeClient {
             input_feedback: "",
             result_controls: None,
             match_summary_visible: false, match_summary: None,
+            freeplay_setup_results: None,
             result_press: None,
             campaign_ending_awards: None,
             playback: false, fish_tank_series: None, fish_tank_history: None,
@@ -586,6 +588,13 @@ impl NativeClient {
         self.report_move(message);
         self.match_summary = None;
         self.audio.play_ui_feedback(cue);
+    }
+
+    pub fn set_freeplay_setup_results(&mut self, bees: u64, humans: u64, draws: u64) {
+        self.freeplay_setup_results = Some(format!(
+            "Saved rounds for this game: Bees {bees}  Humans {humans}  Draws {draws}"
+        ));
+        self.match_summary = None;
     }
 
     pub fn show_result(&mut self, controls: NativeResultControls) {
@@ -2411,6 +2420,9 @@ impl NativeClient {
                             crate::presentation::battle_outcome_reason(&view, result)),
                         format!("Duration: {:.1} s", result.duration_seconds),
                     ]);
+                    if let Some(results) = &self.freeplay_setup_results {
+                        summary.push(results.clone());
+                    }
                     if let Some((score, counts)) = view.player_match_for_side(owner) {
                         summary.push(format!("Score: {score:+}"));
                         if let Some((lost, returned, destroyed)) = counts {
@@ -2441,7 +2453,7 @@ impl NativeClient {
             }
             if let Some((_, _, _, lines)) = &self.match_summary {
                 // Borrow cached scoreboard fields and static action labels.
-                let mut rows = [""; 18];
+                let mut rows = [""; 19];
                 for (slot, line) in rows.iter_mut().zip(lines) {
                     *slot = line.as_str();
                 }

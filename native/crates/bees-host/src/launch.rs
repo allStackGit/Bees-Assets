@@ -6249,11 +6249,8 @@ fn new_library_battle_output(save_root: &Path, game_id: &str)
     }
 }
 
-/// Project original human/bee per-mode match wins from already committed
-/// battle summaries. Each numbered battle is counted at most once; a
-/// closed, failed, interrupted or nonterminal run never creates a win.
-/// The immutable archive is the only durable owner: no parallel scoreboard
-/// file, background monitor or write on a simulation hot path.
+/// Project match history from committed results rather than keeping a
+/// second mutable record of faction wins.
 #[derive(Default)]
 struct NativeArchivedMatchHistory {
     played: u64,
@@ -6262,6 +6259,78 @@ struct NativeArchivedMatchHistory {
     draws: u64,
     player_score: i64,
     score_complete: bool,
+}
+
+impl NativeArchivedMatchHistory {
+    fn read_run(&mut self, run: &Path, fish_tank: bool, nested_rematch: bool)
+        -> Result<(), Box<dyn Error>>
+    {
+        if !fs::symlink_metadata(run).is_ok_and(|meta| meta.file_type().is_dir()) {
+            return Ok(());
+        }
+        let receipt = run.join("rollout-summary.json");
+        if !fs::symlink_metadata(&receipt).is_ok_and(|meta| meta.file_type().is_file()) {
+            return Ok(());
+        }
+        let summary: Value = match serde_json::from_slice(&fs::read(&receipt)?) {
+            Ok(summary) => summary,
+            Err(error) => {
+                eprintln!("Skipping unreadable native battle result {}: {error}", receipt.display());
+                return Ok(());
+            }
+        };
+        let playback = summary.get("player_input_playback").and_then(Value::as_bool);
+        if summary["kind"] != "run_final" || playback == Some(true) ||
+            (nested_rematch && playback != Some(false))
+        {
+            return Ok(());
+        }
+        if !summary["fish_tank_series"].is_null() {
+            if fish_tank {
+                if let Some([played, bees, humans, draws]) = archived_fish_tank_series(&summary) {
+                    self.played = self.played.saturating_add(played);
+                    self.bee_wins = self.bee_wins.saturating_add(bees);
+                    self.human_wins = self.human_wins.saturating_add(humans);
+                    self.draws = self.draws.saturating_add(draws);
+                }
+            }
+            return Ok(());
+        }
+        if !summary["failed_window"].is_null() ||
+            summary["cleanup_errors"] != json!([]) || summary["user_closed"] != false
+        {
+            return Ok(());
+        }
+        let result = &summary["battle_terminal_receipt"];
+        if result["kind"] != "battle_result" || result["protocol"] != 1 {
+            return Ok(());
+        }
+        let winner = result["winner_side"].as_u64();
+        if !(result["winner_side"].is_null() || winner.is_some()) {
+            return Ok(());
+        }
+        let bee = summary["battle_factions"]["bee_side"].as_u64();
+        let human = summary["battle_factions"]["human_side"].as_u64();
+        if !matches!((bee, human), (Some(1), Some(2)) | (Some(2), Some(1))) {
+            return Ok(());
+        }
+        match winner {
+            Some(side) if Some(side) == human =>
+                self.human_wins = self.human_wins.saturating_add(1),
+            Some(side) if Some(side) == bee =>
+                self.bee_wins = self.bee_wins.saturating_add(1),
+            None => self.draws = self.draws.saturating_add(1),
+            _ => return Ok(()),
+        }
+        self.played = self.played.saturating_add(1);
+        if let Some(delta) = summary["player_score"].as_i64() {
+            self.player_score = self.player_score.checked_add(delta)
+                .ok_or_else(|| invalid("archived native match score overflow"))?;
+        } else {
+            self.score_complete = false;
+        }
+        Ok(())
+    }
 }
 
 fn archived_library_battle_history(
@@ -6276,71 +6345,32 @@ fn archived_library_battle_history(
         if !entry.file_type()?.is_dir() { continue; }
         let name = entry.file_name();
         if skip_battle == Some(name.as_os_str()) { continue; }
-        let Some(number) = name.to_str().and_then(|value|
-            value.strip_prefix("battle-")).filter(|value|
-                value.len() >= 6 && value.bytes().all(|ch| ch.is_ascii_digit()))
-        else { continue };
-        if number.parse::<u64>().is_err() { continue; }
-        let run = entry.path().join("run");
-        let receipt = run.join("rollout-summary.json");
-        if run.is_symlink() || receipt.is_symlink() || !receipt.is_file() {
-            continue;
-        }
-        let summary: Value = match serde_json::from_slice(&fs::read(&receipt)?) {
-            Ok(summary) => summary,
-            Err(error) if fish_tank => {
-                eprintln!("Skipping unreadable Fish Tank result {}: {error}", receipt.display());
-                continue;
-            }
-            Err(error) => return Err(error.into()),
-        };
-        if summary["kind"] != "run_final" { continue; }
-        if fish_tank && !summary["fish_tank_series"].is_null() {
-            if let Some([played, bees, humans, draws]) = archived_fish_tank_series(&summary) {
-                history.played = history.played.saturating_add(played);
-                history.bee_wins = history.bee_wins.saturating_add(bees);
-                history.human_wins = history.human_wins.saturating_add(humans);
-                history.draws = history.draws.saturating_add(draws);
-            }
-            continue;
-        }
-        if !summary["failed_window"].is_null() ||
-            summary["cleanup_errors"] != json!([]) ||
-            summary["user_closed"] != false
+        let Some(number) = name.to_str().and_then(|value| value.strip_prefix("battle-"))
+        else { continue; };
+        if number.len() < 6 || !number.bytes().all(|byte| byte.is_ascii_digit()) ||
+            number.parse::<u64>().is_err()
         {
             continue;
         }
-        let result = &summary["battle_terminal_receipt"];
-        if result["kind"] != "battle_result" || result["protocol"] != 1 {
+        let run = entry.path().join("run");
+        if !fs::symlink_metadata(&run).is_ok_and(|meta| meta.file_type().is_dir()) {
             continue;
         }
-        let winner = result["winner_side"].as_u64();
-        if !(result["winner_side"].is_null() || winner.is_some()) {
-            continue;
-        }
-        let Some(bee) = summary["battle_factions"]["bee_side"].as_u64() else {
-            continue;
-        };
-        let Some(human) = summary["battle_factions"]["human_side"].as_u64() else {
-            continue;
-        };
-        if !matches!((bee, human), (1, 2) | (2, 1)) { continue; }
-        match winner {
-            Some(side) if side == human =>
-                history.human_wins = history.human_wins.saturating_add(1),
-            Some(side) if side == bee =>
-                history.bee_wins = history.bee_wins.saturating_add(1),
-            None => history.draws = history.draws.saturating_add(1),
-            _ => continue,
-        }
-        history.played = history.played.saturating_add(1);
-        if let Some(delta) = summary["player_score"].as_i64() {
-            history.player_score = history.player_score.checked_add(delta)
-                .ok_or_else(|| invalid("archived native match score overflow"))?;
-        } else {
-            // Older or spectator-only games may not have player scores;
-            // preserve match outcomes without fabricating a score.
-            history.score_complete = false;
+        history.read_run(&run, fish_tank, false)?;
+        if fish_tank { continue; }
+        // Older FreePlay launchers and the live Keep Going action write a
+        // sibling output beneath the original run for each new round.
+        for rematch in fs::read_dir(&run)? {
+            let rematch = rematch?;
+            if !rematch.file_type()?.is_dir() { continue; }
+            let name = rematch.file_name();
+            let Some(number) = name.to_str().and_then(|value| value.strip_prefix("replay-"))
+            else { continue; };
+            if number.len() >= 4 && number.bytes().all(|byte| byte.is_ascii_digit()) &&
+                number.parse::<u64>().is_ok()
+            {
+                history.read_run(&rematch.path(), false, true)?;
+            }
         }
     }
     Ok(history)
@@ -13759,6 +13789,29 @@ fn run_battle(
                 client.set_fish_tank_series(
                     config.episodes_per_world, host.sink_mut().measurements(), source_sides[0],
                 );
+            }
+            if mission.is_none() && !fish_tank && playback.is_none() &&
+                config.levels.len() == 1 && completed_episodes == [1]
+            {
+                let archive = numbered_library_battle(output)
+                    .or_else(|| output.and_then(Path::parent)
+                        .and_then(|run| numbered_library_battle(Some(run))));
+                if let Some((game, _)) = archive {
+                    let started = Instant::now();
+                    match archived_library_battle_history(game, false, None) {
+                        Ok(history) => {
+                            client.set_freeplay_setup_results(
+                                history.bee_wins, history.human_wins, history.draws,
+                            );
+                            println!("{}", json!({
+                                "kind": "native_freeplay_setup_history",
+                                "completed_matches": history.played,
+                                "read_wall_seconds": started.elapsed().as_secs_f64(),
+                            }));
+                        }
+                        Err(error) => eprintln!("FreePlay result history: {error}"),
+                    }
+                }
             }
             client.show_result(controls);
             loop {
