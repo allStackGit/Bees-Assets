@@ -184,8 +184,10 @@ fn frozen_quick_battle_source(folder:&Path)->Option<PathBuf> {
     let matrix = document["collision_matrix"].as_str();
     let palette = document["stage_palette"].as_str();
     if matrix.is_some() != palette.is_some() { return None; }
+    let donor = (!levels[0]["freeplay_deployment"]["donor"].is_null())
+        .then_some(super::FREEPLAY_DONOR_FILE);
     for asset in std::iter::once(levels[0]["scene"].as_str()?)
-        .chain(matrix).chain(palette)
+        .chain(matrix).chain(palette).chain(donor)
     {
         let asset = super::replay_asset_path(folder, Path::new(asset), false).ok()??;
         let meta = fs::symlink_metadata(asset).ok()?;

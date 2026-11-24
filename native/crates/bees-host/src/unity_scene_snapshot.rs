@@ -1742,8 +1742,8 @@ impl NativePhysicalScene {
         let candidates = self.freeplay_deployable_squads(side);
         let eligible = candidates.iter().map(|squad| squad.item_id).collect::<HashSet<_>>();
         let keep = selected.iter().copied().collect::<HashSet<_>>();
-        if keep.is_empty() || keep.len() != selected.len() || !keep.is_subset(&eligible) {
-            return Err(invalid("select at least one distinct squad from the original player fleet"));
+        if keep.len() != selected.len() || !keep.is_subset(&eligible) {
+            return Err(invalid("select distinct squads from the original player fleet"));
         }
         let mut omitted_squads = eligible.difference(&keep).copied().collect::<HashSet<_>>();
         let mut omitted_ships = candidates.iter()
@@ -2324,6 +2324,209 @@ impl NativePhysicalScene {
         Ok(updates.len() + formed)
     }
 
+    fn deployment_obstacles(&self, assets: &NativeSceneAssets)
+        -> Result<Vec<bees_sim::physics::ObstacleBody>, NativeSnapshotError>
+    {
+        let invalid = NativeSnapshotError::InvalidNativeLayout;
+        let mut obstacles = Vec::<bees_sim::physics::ObstacleBody>::new();
+        for entity in &self.entities {
+            let body = match entity {
+                NativeAuthoredEntity::BoxObstacle {
+                    entity_id, prefab_name, pose, live_corners, ..
+                } => {
+                    let asset = assets.box_catalog().by_name(prefab_name)
+                        .ok_or(invalid("Stage box obstacle prefab is absent"))?;
+                    if let Some(corners) = live_corners {
+                        let position = pose.unwrap_or(asset.default_pose);
+                        asset.prepare_spawn_live_box(
+                            *entity_id, position, *corners,
+                        ).map_err(|_| invalid("Stage box collider is invalid"))?.1
+                    } else {
+                        asset.prepare_spawn(*entity_id, *pose)
+                            .map_err(|_| invalid("Stage box collider is invalid"))?.1
+                    }
+                }
+                NativeAuthoredEntity::PolygonObstacle {
+                    entity_id, pose, live_vertices, ..
+                } => {
+                    let catalog = assets.polygon_catalog();
+                    if let Some(vertices) = live_vertices {
+                        let position = pose.ok_or(invalid(
+                            "Stage polygon lacks its world transform",
+                        ))?;
+                        catalog.prepare_spawn_live_polygon(
+                            *entity_id, position, vertices.clone(),
+                        ).map_err(|_| invalid("Stage polygon collider is invalid"))?.1
+                    } else {
+                        catalog.prepare_spawn(*entity_id, *pose)
+                            .map_err(|_| invalid("Stage polygon collider is invalid"))?.1
+                    }
+                }
+                NativeAuthoredEntity::MiningAsteroid { body, .. } |
+                NativeAuthoredEntity::MapObject { body, .. } => body.clone(),
+                NativeAuthoredEntity::FullCollisionAsteroid {
+                    entity_id, profile, pose, velocity,
+                    angular_velocity_degrees, effective_max_health,
+                } => assets.collision_asteroid_catalog().prepare_spawn(
+                    profile.prefab_number, *entity_id, *pose, *velocity,
+                    *angular_velocity_degrees, Some(*effective_max_health),
+                ).map_err(|_| invalid("Stage asteroid collider is invalid"))?.1,
+                NativeAuthoredEntity::Ship(_) => continue,
+            };
+            // Source ConfigData.ObstaclesLayerMask is exactly 1 << 19.
+            // A ship, trigger, or nonblocking border on another layer
+            // must not disqualify the original squad-placement lane.
+            if body.active && body.layer == 19 { obstacles.push(body); }
+        }
+
+        Ok(obstacles)
+    }
+
+    /// Materialize complete source squads on the destination Stage. The
+    /// same hull constructor as campaign FleetShips enrolls their weapons,
+    /// private vision, formation and Carrier dependencies.
+    pub fn install_saved_freeplay_fleet(
+        &mut self, donor: &Self, side: i32, squad_ids: &[i64], assets: &NativeSceneAssets,
+        (reserved_squad, reserved_hull): (i64, i64),
+    ) -> Result<(), NativeSnapshotError> {
+        let invalid = NativeSnapshotError::InvalidNativeLayout;
+        if self.gameplay_sides() != donor.gameplay_sides() || !donor.allows_campaign_fleet_edit(side) ||
+            squad_ids.is_empty()
+        {
+            return Err(invalid("replacement fleet must use this game's authored factions"));
+        }
+        let home = self.starting_positions
+            .ok_or(invalid("replacement fleet needs the saved map's Stage home"))?
+            [usize::try_from(side - 1).ok().filter(|&side| side < 2)
+                .ok_or(invalid("invalid FreePlay fleet faction"))?];
+        let obstacles = self.deployment_obstacles(assets)?;
+        let donor_ships = donor.entities.iter().filter_map(|entity| match entity {
+            NativeAuthoredEntity::Ship(ship) => Some((ship.entity_id, ship)),
+            _ => None,
+        }).collect::<HashMap<_, _>>();
+        let radius = |ship: &NativeAuthoredShip| ship.game_movement.half_width
+            .max(ship.game_movement.half_height).max(1.0);
+        let mut occupied = self.entities.iter().filter_map(|entity| match entity {
+            NativeAuthoredEntity::Ship(ship) if !ship.vitals.is_dead() =>
+                Some((ship.motion.position, radius(ship))),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let mut next_entity = self.entities.iter().map(|entity| match entity {
+            NativeAuthoredEntity::Ship(ship) => ship.entity_id.max(
+                ship.special_weapon.map_or(0, |weapon| weapon.weapon_id)),
+            _ => entity.entity_id(),
+        }).max().unwrap_or(0).max(reserved_hull);
+        let mut next_fleet = self.entities.iter().filter_map(|entity| match entity {
+            NativeAuthoredEntity::Ship(ship) => ship.fleet_ship_id,
+            _ => None,
+        }).max().unwrap_or(0).max(next_entity);
+        let mut next_squad = self.source_squads.iter().map(|squad| squad.item_id)
+            .max().unwrap_or(0).max(reserved_squad);
+        let candidate = donor.freeplay_deployable_squads(side).into_iter()
+            .map(|squad| (squad.item_id, squad)).collect::<HashMap<_, _>>();
+        let mut seen = HashSet::new();
+        let mut installed_main = Vec::new();
+        for &squad_id in squad_ids {
+            let template = candidate.get(&squad_id).filter(|_| seen.insert(squad_id))
+                .ok_or(invalid("replacement squad must be a distinct saved player squad"))?;
+            let members = template.members.iter().map(|id|
+                donor_ships.get(id).copied().filter(|ship|
+                    ship.side == side && !ship.vitals.is_dead() && ship.policy.is_none() &&
+                    !ship.motion.is_policy_controlled && !ship.motion.is_moving &&
+                    !ship.motion.has_target_coordinates &&
+                    ship.motion.body_velocity.length_squared() == 0.0 &&
+                    ship.vitals.health() == ship.vitals.max_health() &&
+                    ship.vitals.mined_cargo() == 0 && ship.fleet_ship_id.is_some() &&
+                    Self::authored_carrier_parent(ship).is_none()
+                ).ok_or(invalid("replacement squad must have its complete starting hulls"))
+            ).collect::<Result<Vec<_>, _>>()?;
+            let mut families = Vec::with_capacity(members.len());
+            for &ship in &members {
+                let deck = if ship.ship_type == 5 {
+                    donor.campaign_carrier_groups(ship.entity_id, side)
+                        .ok_or(invalid("replacement Carrier is missing its original deck squads"))?
+                } else { Vec::new() };
+                families.push((ship, deck));
+            }
+            let anchor = members[0].motion.position;
+            let footprint = families.iter().flat_map(|(ship, deck)|
+                std::iter::once(*ship).chain(deck.iter().flat_map(|(_, children)| children.iter()))
+            ).map(|ship| (ship.motion.position - anchor, radius(ship))).collect::<Vec<_>>();
+            let clear = |center: Vec2| footprint.iter().all(|&(offset, half)| {
+                let pos = center + offset;
+                pos.is_finite() && pos.x - half >= self.bounds.min.x &&
+                    pos.x + half <= self.bounds.max.x && pos.y - half >= self.bounds.min.y &&
+                    pos.y + half <= self.bounds.max.y &&
+                    !obstacles.iter().any(|body| body.primary_overlaps_circle(pos, half)) &&
+                    !occupied.iter().any(|&(other, extent)|
+                        (pos - other).length_squared() < (half + extent).powi(2))
+            });
+            let mut position = clear(home).then_some(home);
+            if position.is_none() {
+                'ring: for ring in 1_i32..=48 {
+                    for y in -ring..=ring {
+                        for x in -ring..=ring {
+                            if x.abs().max(y.abs()) != ring { continue; }
+                            let center = home + Vec2::new(x as f32, y as f32) * 12.0;
+                            if clear(center) {
+                                position = Some(center);
+                                break 'ring;
+                            }
+                        }
+                    }
+                }
+            }
+            let position = position.ok_or(invalid("saved map has no clear space for the squad formation"))?;
+            let delta = position - anchor;
+            let owner = self.add_freeplay_squad(template, &mut next_squad, false)?;
+            installed_main.push(owner);
+            for (ship, deck) in families {
+                next_fleet = next_fleet.checked_add(1).filter(|&id| id < i64::MAX)
+                    .ok_or(invalid("replacement FleetShip identities exhausted"))?;
+                let offset = donor.source_formation.get(&ship.entity_id)
+                    .ok_or(invalid("replacement hull lacks its original formation"))?.offset;
+                let parent = self.install_campaign_hull(donor, ship, &mut next_entity, owner,
+                    ship.motion.position + delta, offset, next_fleet, None)?;
+                for (template, children) in deck {
+                    let child_owner = self.add_freeplay_squad(&template, &mut next_squad, true)?;
+                    for child in children {
+                        let offset = donor.source_formation.get(&child.entity_id)
+                            .ok_or(invalid("replacement deck lacks its original formation"))?.offset;
+                        self.install_campaign_hull(donor, &child, &mut next_entity, child_owner,
+                            child.motion.position + delta, offset, next_fleet, Some(parent))?;
+                    }
+                }
+            }
+            occupied.extend(footprint.into_iter().map(|(offset, half)| (position + offset, half)));
+        }
+        let count = u32::try_from(installed_main.len())
+            .map_err(|_| invalid("replacement squad count overflow"))?;
+        for (index, owner) in installed_main.into_iter().enumerate() {
+            let squad = &mut self.source_squads[owner];
+            squad.hotkey_number = Some((index + 1) as u32);
+            squad.original_squad_count = Some(count);
+        }
+        Ok(())
+    }
+
+    fn add_freeplay_squad(
+        &mut self, template: &NativeSourceSquad, next: &mut i64, carrier_deck: bool,
+    ) -> Result<usize, NativeSnapshotError> {
+        *next = next.checked_add(1).filter(|&id| id < i64::MAX)
+            .ok_or(NativeSnapshotError::InvalidNativeLayout("replacement squad identities exhausted"))?;
+        let mut squad = template.clone();
+        squad.item_id = *next;
+        squad.saved_squad_id = None;
+        squad.members.clear();
+        squad.hivemind = None;
+        squad.is_carrier_squad = Some(carrier_deck);
+        squad.hotkey_number = None;
+        squad.original_squad_count = None;
+        let owner = self.source_squads.len();
+        self.source_squads.push(squad);
+        Ok(owner)
+    }
+
     /// Source StageTitania2HumanFleetAtCenter: stage the FINAL living
     /// player SavedSquads around Titania after purchases, losses, saved
     /// formation changes and Carrier reconciliation. This only transforms
@@ -2352,56 +2555,7 @@ impl NativePhysicalScene {
         {
             return Ok(0);
         }
-        let mut obstacles = Vec::<bees_sim::physics::ObstacleBody>::new();
-        for entity in &self.entities {
-            let body = match entity {
-                NativeAuthoredEntity::BoxObstacle {
-                    entity_id, prefab_name, pose, live_corners, ..
-                } => {
-                    let asset = assets.box_catalog().by_name(prefab_name)
-                        .ok_or(invalid("Titania II box obstacle prefab is absent"))?;
-                    if let Some(corners) = live_corners {
-                        let position = pose.unwrap_or(asset.default_pose);
-                        asset.prepare_spawn_live_box(
-                            *entity_id, position, *corners,
-                        ).map_err(|_| invalid("Titania II box collider is invalid"))?.1
-                    } else {
-                        asset.prepare_spawn(*entity_id, *pose)
-                            .map_err(|_| invalid("Titania II box collider is invalid"))?.1
-                    }
-                }
-                NativeAuthoredEntity::PolygonObstacle {
-                    entity_id, pose, live_vertices, ..
-                } => {
-                    let catalog = assets.polygon_catalog();
-                    if let Some(vertices) = live_vertices {
-                        let position = pose.ok_or(invalid(
-                            "Titania II polygon lacks its world transform",
-                        ))?;
-                        catalog.prepare_spawn_live_polygon(
-                            *entity_id, position, vertices.clone(),
-                        ).map_err(|_| invalid("Titania II polygon collider is invalid"))?.1
-                    } else {
-                        catalog.prepare_spawn(*entity_id, *pose)
-                            .map_err(|_| invalid("Titania II polygon collider is invalid"))?.1
-                    }
-                }
-                NativeAuthoredEntity::MiningAsteroid { body, .. } |
-                NativeAuthoredEntity::MapObject { body, .. } => body.clone(),
-                NativeAuthoredEntity::FullCollisionAsteroid {
-                    entity_id, profile, pose, velocity,
-                    angular_velocity_degrees, effective_max_health,
-                } => assets.collision_asteroid_catalog().prepare_spawn(
-                    profile.prefab_number, *entity_id, *pose, *velocity,
-                    *angular_velocity_degrees, Some(*effective_max_health),
-                ).map_err(|_| invalid("Titania II asteroid collider is invalid"))?.1,
-                NativeAuthoredEntity::Ship(_) => continue,
-            };
-            // Source ConfigData.ObstaclesLayerMask is exactly 1 << 19.
-            // A ship, trigger, or nonblocking border on another layer
-            // must not disqualify the original squad-placement lane.
-            if body.active && body.layer == 19 { obstacles.push(body); }
-        }
+        let obstacles = self.deployment_obstacles(assets)?;
 
         let ship_index = self.entities.iter().enumerate().filter_map(|(index, entity)|
             match entity {
