@@ -492,7 +492,15 @@ fn apply_freeplay_commander(
     if authored_freeplay_side(source) != Some(side) {
         level.scripted_queues.retain(|queue| !acquired.contains(&queue.squad_item_id));
     }
-    let scripted = level.scripted_queues.iter().map(|queue| queue.squad_item_id)
+    add_freeplay_ai_orders(&mut level.scripted_queues, source, &former_player);
+    source.set_freeplay_commander(side)
+        .map_err(|error| contextual("saved FreePlay commander", error))
+}
+
+fn add_freeplay_ai_orders(
+    queues: &mut Vec<ScriptedQueueConfig>, source: &NativePhysicalScene, owners: &HashSet<i64>,
+) {
+    let scripted = queues.iter().map(|queue| queue.squad_item_id)
         .collect::<HashSet<_>>();
     let ships = source.entities.iter().filter_map(|entity| match entity {
         NativeAuthoredEntity::Ship(ship) => Some((ship.entity_id, ship)),
@@ -506,7 +514,7 @@ fn apply_freeplay_commander(
         ship.side == hive_side && !ship.vitals.is_dead() &&
         ship.ship_type == bees_sim::combat_world::BEEHIVE_TYPE);
     for squad in source.source_squads.iter().filter(|squad|
-        former_player.contains(&squad.item_id) && !scripted.contains(&squad.item_id))
+        owners.contains(&squad.item_id) && !scripted.contains(&squad.item_id))
     {
         let members = squad.members.iter().filter_map(|id| ships.get(id))
             .filter(|ship| !ship.vitals.is_dead()).collect::<Vec<_>>();
@@ -536,14 +544,35 @@ fn apply_freeplay_commander(
         {
             vec![ScriptedOrderConfig::HealAvailable, order]
         } else { vec![order] };
-        level.scripted_queues.push(ScriptedQueueConfig {
+        queues.push(ScriptedQueueConfig {
             squad_item_id: squad.item_id, repeat,
             activation: ScriptedActivationConfig::Immediate,
             orders,
         });
     }
-    source.set_freeplay_commander(side)
-        .map_err(|error| contextual("saved FreePlay commander", error))
+}
+
+fn freeplay_queue_references_omission(
+    queue: &ScriptedQueueConfig, squads: &HashSet<i64>, ships: &HashSet<i64>,
+) -> bool {
+    use ScriptedActivationConfig as Activation;
+    use ScriptedOrderConfig as Order;
+    squads.contains(&queue.squad_item_id) ||
+        matches!(queue.activation,
+            Activation::OnShipDestroyed { ship_id } | Activation::OnShipDamaged { ship_id } |
+            Activation::OnShipExtracted { ship_id } | Activation::OnShipWarped { ship_id }
+            if ships.contains(&ship_id)) ||
+        queue.orders.iter().any(|order| match order {
+            Order::Aggressive { enemy_squad_item_id } | Order::TargetEnemy { enemy_squad_item_id } |
+            Order::Retreat { enemy_squad_item_id } | Order::CircleSquad { enemy_squad_item_id } |
+            Order::RightSwipe { enemy_squad_item_id } | Order::LeftSwipe { enemy_squad_item_id } |
+            Order::InAndOut { enemy_squad_item_id } | Order::BombingRun { enemy_squad_item_id } |
+            Order::Charge { enemy_squad_item_id } => squads.contains(enemy_squad_item_id),
+            Order::Guard { friendly_squad_item_id } => squads.contains(friendly_squad_item_id),
+            Order::Heal { beehive_ids } => beehive_ids.iter().any(|id| ships.contains(id)),
+            Order::FullRetreat { warp_gate_id } => ships.contains(warp_gate_id),
+            _ => false,
+        })
 }
 
 fn apply_freeplay_deployments<'a>(
@@ -595,28 +624,9 @@ fn apply_freeplay_deployments<'a>(
         removed.extend(omitted);
         ship_ids.extend(ships);
     }
-    let queues = &level.scripted_queues;
-    let scripted_reference = queues.iter().any(|queue| {
-        use ScriptedActivationConfig as Activation;
-        use ScriptedOrderConfig as Order;
-        if retired_queues.contains(&queue.squad_item_id) { return false; }
-        removed.contains(&queue.squad_item_id) ||
-            matches!(queue.activation,
-                Activation::OnShipDestroyed { ship_id } | Activation::OnShipDamaged { ship_id } |
-                Activation::OnShipExtracted { ship_id } | Activation::OnShipWarped { ship_id }
-                if ship_ids.contains(&ship_id)) ||
-            queue.orders.iter().any(|order| match order {
-                Order::Aggressive { enemy_squad_item_id } | Order::TargetEnemy { enemy_squad_item_id } |
-                Order::Retreat { enemy_squad_item_id } | Order::CircleSquad { enemy_squad_item_id } |
-                Order::RightSwipe { enemy_squad_item_id } | Order::LeftSwipe { enemy_squad_item_id } |
-                Order::InAndOut { enemy_squad_item_id } | Order::BombingRun { enemy_squad_item_id } |
-                Order::Charge { enemy_squad_item_id } => removed.contains(enemy_squad_item_id),
-                Order::Guard { friendly_squad_item_id } => removed.contains(friendly_squad_item_id),
-                Order::Heal { beehive_ids } => beehive_ids.iter().any(|id| ship_ids.contains(id)),
-                Order::FullRetreat { warp_gate_id } => ship_ids.contains(warp_gate_id),
-                _ => false,
-            })
-    });
+    let scripted_reference = level.scripted_queues.iter().any(|queue|
+        !retired_queues.contains(&queue.squad_item_id) &&
+            freeplay_queue_references_omission(queue, &removed, &ship_ids));
     if scripted_reference {
         return Err(invalid("an authored order requires one of the omitted squads"));
     }

@@ -1,7 +1,7 @@
 //! Convert a Unity LevelOptions record into a portable native saved Level.
 //! An authored Stage supplies physical data not present in LevelOptions.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::fs;
 use std::io;
@@ -308,6 +308,261 @@ fn move_fleet(document: &mut Value, scene: &NativePhysicalScene, side: i32, poin
     Ok(())
 }
 
+struct RebuiltOpposition<'a> {
+    matches: Vec<OpponentMatch<'a>>,
+    retired_squads: HashSet<i64>,
+    retired_ships: HashSet<i64>,
+    new_owners: HashSet<i64>,
+    next_squad: i64,
+}
+
+fn carrier_parent(ship: &Value) -> Option<i64> {
+    ship["drone_carrier_id"].as_i64().or_else(||
+        (ship["special"]["kind"] == "striker")
+            .then(|| ship["special"]["carrier_id"].as_i64()).flatten())
+}
+
+fn next_identity(last: &mut i64) -> io::Result<i64> {
+    *last = last.checked_add(1).filter(|&id| id < i64::MAX)
+        .ok_or_else(|| invalid("native FreePlay ship or squad identities exhausted"))?;
+    Ok(*last)
+}
+
+fn configured_roster_edits(layout: &Value) -> bool {
+    ["clone_squads", "merge_squads", "translate_squads", "remove_squads", "number_squads"]
+        .into_iter().any(|key| layout[key].as_array().is_some_and(|edits| !edits.is_empty()))
+}
+
+fn clone_hull(
+    source: &Value, id: i64, next_ship: &mut i64, position: [f32; 2], offset: [f32; 2],
+    parent: Option<i64>,
+) -> io::Result<Value> {
+    let mut ship = source.clone();
+    ship["entity_id"] = json!(id);
+    ship["fleet_ship_id"] = json!(id);
+    ship["persistent_fleet"] = json!(parent.is_none());
+    ship["user_controlled"] = json!(false);
+    ship["position"] = json!(position);
+    ship["formation_offset"] = json!(offset);
+    if ship["special_weapon"].is_object() {
+        ship["special_weapon"]["weapon_id"] = json!(next_identity(next_ship)?);
+    }
+    if let Some(parent) = parent {
+        if ship["ship_type"] == 8 {
+            ship["drone_carrier_id"] = json!(parent);
+        } else {
+            ship["special"]["carrier_id"] = json!(parent);
+        }
+    }
+    Ok(ship)
+}
+
+fn position(value: &Value, field: &str) -> io::Result<[f32; 2]> {
+    let read = |axis| value[field][axis].as_f64().map(|value| value as f32)
+        .filter(|value| value.is_finite()).ok_or_else(|| invalid("invalid authored fleet coordinate"));
+    Ok([read(0_usize)?, read(1_usize)?])
+}
+
+fn rebuild_opposition<'a>(
+    level: &'a SourceLevel, document: &mut Value, scene: &NativePhysicalScene,
+    assets: &bees_host::scene_assets::NativeSceneAssets, run: &RunConfig,
+    layout: &bees_host::unity_scene_snapshot::NativeLevelLayout,
+) -> io::Result<RebuiltOpposition<'a>> {
+    if configured_roster_edits(&document["layout"]) ||
+        configured_roster_edits(&serde_json::to_value(layout).map_err(io::Error::other)?)
+    {
+        return Err(invalid("opponent reconstruction requires physical hulls in the native scene"));
+    }
+    let ships = document["ships"].as_array().ok_or_else(|| invalid("native template has no ships"))?;
+    let squads = document["squads"].as_array().ok_or_else(|| invalid("native template has no squads"))?;
+    let all_ships = || ships.iter().chain(document["fleet_templates"].as_array().into_iter().flatten());
+    let all_squads = || squads.iter().chain(document["fleet_template_squads"].as_array().into_iter().flatten());
+    let mut prototypes = HashMap::<u8, &Value>::new();
+    let mut hulls_by_id = HashMap::new();
+    for ship in all_ships() {
+        let id = ship["entity_id"].as_i64().ok_or_else(|| invalid("native hull has no source identity"))?;
+        hulls_by_id.insert(id, ship);
+    }
+    let mut carrier_decks = HashMap::<i64, Vec<Vec<&Value>>>::new();
+    for group in all_squads().filter(|group| group["is_carrier_squad"] == true) {
+        let members = group["members"].as_array().into_iter().flatten()
+            .filter_map(Value::as_i64).filter_map(|id| hulls_by_id.get(&id).copied())
+            .collect::<Vec<_>>();
+        let Some(parent) = members.first().and_then(|child| carrier_parent(child)) else { continue };
+        if members.iter().any(|ship| carrier_parent(ship) != Some(parent) ||
+            !matches!(ship["ship_type"].as_u64(), Some(8 | 19)))
+        {
+            return Err(invalid("Carrier prototype has mixed deck ownership or classes"));
+        }
+        carrier_decks.entry(parent).or_default().push(members);
+    }
+    for ship in all_ships() {
+        let id = ship["entity_id"].as_i64().expect("validated native hull identity");
+        if ship["side"].as_i64() != Some(i64::from(level.side)) ||
+            !ship["policy"].is_null() || ship["health"] != ship["max_health"] ||
+            ship["mined_cargo"].as_i64().unwrap_or(0) != 0 || carrier_parent(ship).is_some()
+        {
+            continue;
+        }
+        let Some(kind) = ship["ship_type"].as_u64().and_then(|kind| u8::try_from(kind).ok())
+            .filter(|kind| !matches!(*kind, 1 | 8 | 19 | 23))
+        else { continue };
+        if kind == 5 && !carrier_decks.get(&id).is_some_and(|decks|
+            [8, 19].into_iter().all(|class| decks.iter().flatten()
+                .any(|child| child["ship_type"] == class)))
+        {
+            continue;
+        }
+        prototypes.entry(kind).or_insert(ship);
+    }
+    let mut retired_ships = scene.freeplay_squad_pool(level.side, true).into_iter()
+        .flat_map(|squad| squad.members.iter().copied()).collect::<HashSet<_>>();
+    let children = ships.iter().filter(|ship| carrier_parent(ship)
+        .is_some_and(|parent| retired_ships.contains(&parent)))
+        .filter_map(|ship| ship["entity_id"].as_i64()).collect::<HashSet<_>>();
+    retired_ships.extend(children);
+    let mut retired_squads = HashSet::new();
+    for squad in squads {
+        let members = squad["members"].as_array().ok_or_else(|| invalid("native squad has no member list"))?;
+        if members.iter().filter_map(Value::as_i64).any(|id| retired_ships.contains(&id)) {
+            if squad["side"].as_i64() != Some(i64::from(level.side)) ||
+                members.iter().any(|id| id.as_i64().is_none_or(|id| !retired_ships.contains(&id)))
+            {
+                return Err(invalid("opposing fleet shares a squad with an unrelated authored hull"));
+            }
+            retired_squads.insert(squad["item_id"].as_i64()
+                .ok_or_else(|| invalid("native squad has no source identity"))?);
+        }
+    }
+    let mut last_ship = all_ships().flat_map(|ship| [
+        ship["entity_id"].as_i64(), ship["fleet_ship_id"].as_i64(),
+        ship["special_weapon"]["weapon_id"].as_i64(),
+    ].into_iter().flatten())
+        .chain(scene.entities.iter().map(NativeAuthoredEntity::entity_id))
+        .chain(layout.add_static_boxes.iter().chain(&layout.add_map_borders).map(|box_| box_.entity_id))
+        .chain(layout.add_static_polygons.iter().map(|polygon| polygon.entity_id))
+        .max().unwrap_or(0);
+    let mut last_squad = all_squads().filter_map(|squad| squad["item_id"].as_i64())
+        .max().unwrap_or(0).max(run.next_squad_item_id.saturating_sub(1));
+    let unit_catalog = assets.ship_catalog();
+    let homes = document["starting_positions"].as_array()
+        .ok_or_else(|| invalid("native template has no faction homes"))?;
+    let home = homes.get((level.side - 1) as usize)
+        .ok_or_else(|| invalid("native template has no opposing home"))?;
+    let home = [home[0].as_f64().unwrap_or(f64::NAN) as f32, home[1].as_f64().unwrap_or(f64::NAN) as f32];
+    if !home.into_iter().all(f32::is_finite) {
+        return Err(invalid("native opposing home is invalid"));
+    }
+    let mut generated_ships = Vec::new();
+    let mut generated_squads = Vec::new();
+    let mut matches = Vec::new();
+    let mut new_owners = HashSet::new();
+    let mut right = 0.0_f32;
+    let mut left = 0.0_f32;
+    let mut row_y = home[1];
+    let mut row_top = 0.0_f32;
+    let mut column = 0_usize;
+    for squad in &level.enemy_squads {
+        if squad.side != level.side || squad.ships.is_empty() {
+            return Err(invalid("saved Unity opponents must have nonempty squads of the saved faction"));
+        }
+        let mut row = Vec::new();
+        for ship in &squad.ships {
+            let kind = unit_catalog.ships().iter().find(|asset| asset.name == ship.ship_type)
+                .map(|asset| asset.ship_type).ok_or_else(|| invalid("saved Unity opponent has an unknown ship class"))?;
+            let source = prototypes.get(&kind).copied().ok_or_else(|| invalid(format!(
+                "native template lacks an authored opposition hull for {}", ship.ship_type,
+            )))?;
+            let slot = ship.offset.ok_or_else(|| invalid("reconstructed Unity hull needs its saved slot"))?.coordinates();
+            let size = unit_catalog.sprite_size(kind).ok_or_else(|| invalid("opponent lacks its original hull dimensions"))?;
+            row.push((ship, source, slot, size));
+        }
+        let mut min = [f32::INFINITY; 2];
+        let mut max = [f32::NEG_INFINITY; 2];
+        for (_, _, slot, size) in &row {
+            let size = [size.x, size.y];
+            for axis in 0..2 {
+                min[axis] = min[axis].min(slot[axis] - size[axis] * 0.5);
+                max[axis] = max[axis].max(slot[axis] + size[axis] * 0.5);
+            }
+        }
+        // Alternate columns around the enemy home, with the source's
+        // ten-unit horizontal and twenty-unit next-row separation.
+        let mut x = if column == 0 { home[0] }
+            else if column % 2 == 0 { right + 10.0 - min[0] }
+            else { left - 10.0 - max[0] };
+        if x + min[0] < scene.bounds.min.x || x + max[0] > scene.bounds.max.x {
+            if column == 0 { return Err(invalid("saved enemy formation exceeds native Stage width")); }
+            row_y = row_top + 20.0 - min[1];
+            x = home[0];
+            column = 0;
+        }
+        if x + min[0] < scene.bounds.min.x || x + max[0] > scene.bounds.max.x ||
+            row_y + min[1] < scene.bounds.min.y || row_y + max[1] > scene.bounds.max.y
+        {
+            return Err(invalid("saved enemy formation exceeds the authored Stage bounds"));
+        }
+        if column == 0 {
+            left = x + min[0];
+            right = x + max[0];
+            row_top = row_y + max[1];
+        } else {
+            left = left.min(x + min[0]);
+            right = right.max(x + max[0]);
+            row_top = row_top.max(row_y + max[1]);
+        }
+        column += 1;
+        let item = next_identity(&mut last_squad)?;
+        let mut main = Vec::new();
+        let mut decks = Vec::new();
+        for (saved, source, slot, _) in row {
+            let id = next_identity(&mut last_ship)?;
+            let at = [x + slot[0], row_y + slot[1]];
+            generated_ships.push(clone_hull(source, id, &mut last_ship, at, slot, None)?);
+            main.push((id, saved));
+            if source["ship_type"] == 5 {
+                let source_id = source["entity_id"].as_i64()
+                    .ok_or_else(|| invalid("Carrier prototype has no identity"))?;
+                let origin = position(source, "position")?;
+                let source_decks = carrier_decks.get(&source_id)
+                    .ok_or_else(|| invalid("Carrier prototype needs its authored decks"))?;
+                for members in source_decks {
+                    let mut deck = Vec::new();
+                    for child in members {
+                        let id_child = next_identity(&mut last_ship)?;
+                        let slot = position(child, "formation_offset")?;
+                        let start = position(child, "position")?;
+                        let at_child = [at[0] + start[0] - origin[0], at[1] + start[1] - origin[1]];
+                        generated_ships.push(clone_hull(child, id_child, &mut last_ship, at_child, slot, Some(id))?);
+                        deck.push(id_child);
+                    }
+                    decks.push((next_identity(&mut last_squad)?, deck));
+                }
+            }
+        }
+        let squad_json = |id, members, is_carrier| json!({
+            "item_id": id, "side": level.side, "members": members,
+            "shooting_strategy_id": 1, "is_carrier_squad": is_carrier,
+        });
+        generated_squads.push(squad_json(item, main.iter().map(|(id, _)| *id).collect::<Vec<_>>(), false));
+        new_owners.insert(item);
+        for (deck_id, members) in decks {
+            generated_squads.push(squad_json(deck_id, members, true));
+            new_owners.insert(deck_id);
+        }
+        matches.push(OpponentMatch { item_id: item, saved: squad, ships: main });
+        if generated_ships.len() > 4096 { return Err(invalid("saved opposing fleet exceeds 4096 hulls")); }
+    }
+    let next_squad = next_identity(&mut last_squad)?;
+    let ships = document["ships"].as_array_mut().expect("validated native ship list");
+    ships.retain(|ship| ship["entity_id"].as_i64().is_none_or(|id| !retired_ships.contains(&id)));
+    ships.extend(generated_ships);
+    let squads = document["squads"].as_array_mut().expect("validated native squad list");
+    squads.retain(|squad| squad["item_id"].as_i64().is_none_or(|id| !retired_squads.contains(&id)));
+    squads.extend(generated_squads);
+    Ok(RebuiltOpposition { matches, retired_squads, retired_ships, new_owners, next_squad })
+}
+
 pub(super) fn import(
     source: &Path, level_id: i64, template: &Path, save_root: &Path, keep_template_obstacles: bool,
 ) -> Result<PathBuf, Box<dyn Error>> {
@@ -352,8 +607,9 @@ pub(super) fn import(
         return Err(invalid("the native template must be an elimination battle with the saved player faction").into());
     }
     level.check_backdrop(&scene)?;
-    let opposition = level.match_opposition(&scene, &stage)?;
-    let opposing_squads = opposition.len();
+    if level.enemy_squads.is_empty() || !level.enemy_existing_squads.is_empty() {
+        return Err(invalid("saved Unity opposition requires its complete squad definitions").into());
+    }
 
     let mut layout = physical.native_layout.clone().unwrap_or_default();
     match level.terrain()? {
@@ -424,9 +680,24 @@ pub(super) fn import(
     }
     move_fleet(&mut scene_json, &scene, 3 - level.side, level.user_starting_position)?;
     move_fleet(&mut scene_json, &scene, level.side, level.ai_starting_position)?;
-    let restored_slots = apply_opposition(&mut scene_json, &opposition)?;
+    let rebuilt = if level.match_opposition(&scene, &stage).is_err() {
+        Some(rebuild_opposition(&level, &mut scene_json, &scene, &stage, &config, &layout)?)
+    } else { None };
+    let direct;
+    let opposition = if let Some(plan) = &rebuilt {
+        document["next_squad_item_id"] = json!(plan.next_squad);
+        plan.matches.as_slice()
+    } else {
+        direct = level.match_opposition(&scene, &stage)?;
+        direct.as_slice()
+    };
+    let restored_slots = apply_opposition(&mut scene_json, opposition)?;
 
-    let mut bundled = vec![(PathBuf::from("scene.json"), serde_json::to_vec(&scene_json)?)];
+    let scene_bytes = serde_json::to_vec(&scene_json)?;
+    if scene_bytes.len() > 4 * 1024 * 1024 {
+        return Err(invalid("converted native scene exceeds the portable replay size limit").into());
+    }
+    let mut bundled = vec![(PathBuf::from("scene.json"), scene_bytes)];
     for (original, output, key) in [
         (&config.collision_matrix, SAVED_LEVEL_MATRIX, "collision_matrix"),
         (&config.stage_palette, SAVED_LEVEL_PALETTE, "stage_palette"),
@@ -442,10 +713,21 @@ pub(super) fn import(
         basis: SupplyCapacityBasis::StartingFleet,
     })?;
     let final_config: RunConfig = serde_json::from_value(document.clone())?;
-    let variant = SavedFreeplayVariant { run: document, assets: bundled };
-    let final_level = &final_config.levels[0];
-    let result = parse_frozen_freeplay_scene(&variant, final_level, &stage)?;
+    let mut variant = SavedFreeplayVariant { run: document, assets: bundled };
+    let mut final_level = final_config.levels.into_iter().next()
+        .ok_or_else(|| invalid("converted FreePlay run has no level"))?;
+    let result = parse_frozen_freeplay_scene(&variant, &final_level, &stage)?;
     level.match_opposition(&result, &stage)?;
+    if let Some(plan) = &rebuilt {
+        final_level.scripted_queues.retain(|queue| !plan.retired_squads.contains(&queue.squad_item_id));
+        if final_level.scripted_queues.iter().any(|queue|
+            super::freeplay_queue_references_omission(queue, &plan.retired_squads, &plan.retired_ships))
+        {
+            return Err(invalid("player-side script refers to a replaced opposing hull or squad").into());
+        }
+        super::add_freeplay_ai_orders(&mut final_level.scripted_queues, &result, &plan.new_owners);
+        variant.run["levels"][0]["scripted_queues"] = serde_json::to_value(&final_level.scripted_queues)?;
+    }
     if let Some(capacity) = final_level.supply_capacity {
         validate_source_supply_capacity(&result, capacity)?;
     }
@@ -461,7 +743,8 @@ pub(super) fn import(
     let manifest = publish_portable_freeplay(save_root, &level.name, variant)?;
     println!("{}", json!({
         "kind": "native_unity_freeplay_imported", "level_id": level.id,
-        "manifest": manifest, "opponent_squads": opposing_squads,
+        "manifest": manifest, "opponent_squads": opposition.len(),
+        "rebuilt_opposition": rebuilt.is_some(),
         "restored_opponent_slots": restored_slots,
         "player_tsv": used, "saved_scaled_obstacles": layout.add_static_boxes.len(),
     }));
