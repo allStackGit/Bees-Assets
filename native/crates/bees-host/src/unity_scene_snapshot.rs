@@ -1620,7 +1620,13 @@ pub struct NativeSavedShipPlacement {
     /// Original SquadShip workspace units, including fractional positions.
     /// Historical integer JSON coordinates deserialize as floats.
     pub offset: [f32; 2],
+    /// Unity's SavedSquad slot is relative to the squad center. Older
+    /// native edits store a displacement from the selected source slot.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub absolute_slot: bool,
 }
+
+fn is_false(value: &bool) -> bool { !*value }
 
 /// Saved player squad preferences between native campaign missions.
 /// The server shooting ID is distinct from HiveMind command IDs.

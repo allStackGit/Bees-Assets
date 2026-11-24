@@ -420,6 +420,7 @@ impl FleetBaseline {
             .map(|grant| grant.saved_squad_id).collect::<HashSet<_>>();
         let mut saved = Vec::new();
         let mut unmatched_placements = 0;
+        let mut restored_slots = 0;
         let mut assignments = Vec::new();
         let mut created_squad_ids = Vec::new();
         for squad in squads {
@@ -439,11 +440,13 @@ impl FleetBaseline {
                     .filter(|owned| assets.by_type(owned.ship_type)
                         .is_some_and(|kind| kind.name == ship.ship_type));
                 if let Some(owned) = verified {
+                    let mut placed_through_ownership = false;
                     if owned.dead == 0 && deployable &&
                         memberships.get(&ship.fleet_id).copied().flatten() == Some(squad.id)
                     {
                         if let Some(hull) = owned_hulls.get_mut(&ship.fleet_id) {
                             hull.saved_squad_id = squad.id;
+                            placed_through_ownership = true;
                         } else if let Some(source) = source_fleet.get(&ship.fleet_id).filter(|source|
                             source.consistent_owner && source.movable && source.source_squad != squad.id)
                         {
@@ -451,7 +454,19 @@ impl FleetBaseline {
                                 fleet_id: ship.fleet_id, source_squad: source.source_squad,
                                 target_squad: squad.id,
                             });
+                            placed_through_ownership = true;
                         }
+                    }
+                    if restore_owned && placed_through_ownership &&
+                        proof.is_none_or(|proof| proof.matching_settings)
+                    {
+                        placements.push(NativeSavedShipPlacement {
+                            fleet_ship_id: ship.fleet_id,
+                            offset: [ship.offset.x, ship.offset.y],
+                            absolute_slot: true,
+                        });
+                        restored_slots += 1;
+                        continue;
                     }
                     if let Some([x, y]) = proof.and_then(|proof|
                         proof.common_offsets.get(&ship.fleet_id).copied())
@@ -461,7 +476,7 @@ impl FleetBaseline {
                         let delta = [ship.offset.x - x, ship.offset.y - y];
                         if delta.iter().any(|value| value.abs() > 0.0001) {
                             placements.push(NativeSavedShipPlacement {
-                                fleet_ship_id: ship.fleet_id, offset: delta,
+                                fleet_ship_id: ship.fleet_id, offset: delta, absolute_slot: false,
                             });
                         }
                         continue;
@@ -500,6 +515,7 @@ impl FleetBaseline {
             "unmatched_squads": initial_squads - baseline.squads.len(),
             "matched_tactics": baseline.squads.iter().filter(|squad| squad.tactics.is_some()).count(),
             "unmatched_placements": unmatched_placements,
+            "restored_absolute_slots": restored_slots,
             "matched_reassignments": baseline.assignments.len(),
             "restored_owned_hulls": baseline.owned_hulls.len(),
             "restored_custom_squads": baseline.created_squad_ids.len(),

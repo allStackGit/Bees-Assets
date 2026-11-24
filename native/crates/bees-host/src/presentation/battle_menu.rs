@@ -1301,7 +1301,7 @@ fn select_battle_inner(
                                 &mut tactic_placements[index]
                             } else {
                                 tactic_placements.push(NativeSavedShipPlacement {
-                                    fleet_ship_id: id, offset: [0, 0],
+                                    fleet_ship_id: id, offset: [0, 0], absolute_slot: false,
                                 });
                                 tactic_placements.last_mut().expect("position appended")
                             };
@@ -1470,7 +1470,8 @@ fn select_battle_inner(
                     tactics_rows.get(shop_selected).and_then(|row|
                         row.fleet_ships.get(tactic_ship_index)).map(|&id| {
                         match tactic_placements.iter().find(|p| p.fleet_ship_id == id) {
-                            Some(p) => format!("FleetShip #{id} nudge {},{}", p.offset[0], p.offset[1]),
+                            Some(p) => format!("FleetShip #{id} {} {},{}",
+                                if p.absolute_slot { "slot" } else { "nudge" }, p.offset[0], p.offset[1]),
                             None => format!("FleetShip #{id} - unchanged slot"),
                         }
                     }).unwrap_or_else(|| "Select a deployed FleetShip".to_owned())

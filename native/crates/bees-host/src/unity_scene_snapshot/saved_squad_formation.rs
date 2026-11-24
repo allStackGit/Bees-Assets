@@ -279,9 +279,9 @@ impl NativePhysicalScene {
             // Missing/dead/reserved/transferred identities stay in the
             // career ledger without moving an unrelated physical ship.
             let overrides = manually_placed.iter().map(|placement|
-                (placement.fleet_ship_id, Vec2::new(
+                (placement.fleet_ship_id, (Vec2::new(
                     placement.offset[0], placement.offset[1],
-                ))).collect::<HashMap<_, _>>();
+                ), placement.absolute_slot))).collect::<HashMap<_, _>>();
             let divisor = squad.members.len() as f32;
             let original_center = originals.iter().copied()
                 .fold(Vec2::ZERO, |sum, item| sum + item) * divisor.recip();
@@ -295,26 +295,34 @@ impl NativePhysicalScene {
                     _ => None,
                 });
                 let custom = fleet_id.and_then(|key| overrides.get(&key)).copied();
-                // Manual placement is an additive nudge from the original
-                // authored/preset slot. The authored SavedSquad carries an
-                // explicit per-ship source offset that need not equal the
-                // mean of its physical hull centers: retain that authentic
-                // movement offset rather than replacing it with a guess.
-                let delta_slot = custom.unwrap_or(Vec2::ZERO);
-                let (offset, destination) = if authored {
-                    let saved_offset = self.source_formation.get(&id)
-                        .expect("validated authored source ship offset").offset;
-                    (saved_offset + delta_slot,
-                        original + delta_slot + translation)
+                // An authored slot carries the real movement offset. Use
+                // it to recover the anchor from the current physical pose
+                // even after a purchase or transfer has placed the hull.
+                let base = if authored {
+                    self.source_formation.get(&id)
+                        .expect("validated authored source ship offset").offset
                 } else {
-                    let adjusted = slot - slot_center + delta_slot;
-                    (adjusted, original_center + adjusted + translation)
+                    slot - slot_center
                 };
+                let offset = match custom {
+                    Some((placement, true)) => placement,
+                    Some((placement, false)) => base + placement,
+                    None => base,
+                };
+                // Keep existing native additive placement arithmetic.
+                let destination = if authored {
+                    let delta = match custom {
+                        Some((placement, true)) => placement - base,
+                        Some((placement, false)) => placement,
+                        None => Vec2::ZERO,
+                    };
+                    original + delta + translation
+                } else { original_center + offset + translation };
                 // An individual saved placement must not disturb the
                 // remaining source-authored ships. Skip untouched owners
                 // instead of revalidating/copying their entire families.
-                if authored && custom.is_none() &&
-                    formation.translation == [0, 0] {
+                if authored && formation.translation == [0, 0] &&
+                    (custom.is_none() || (offset == base && destination == original)) {
                     continue;
                 }
                 let delta = destination - original;

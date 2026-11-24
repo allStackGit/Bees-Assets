@@ -2999,7 +2999,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 if list.iter().any(|place| place.fleet_ship_id == id) {
                     return Err(invalid("duplicate FleetShip placement in one edit").into());
                 }
-                list.push(NativeSavedShipPlacement { fleet_ship_id: id, offset: [x, y] });
+                list.push(NativeSavedShipPlacement { fleet_ship_id: id, offset: [x, y], absolute_slot: false });
             } else if flag == "--clear-placements" && placements.is_none() {
                 placements = Some(Vec::new());
             } else {
