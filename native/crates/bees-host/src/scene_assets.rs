@@ -134,7 +134,7 @@ impl NativeSceneAssets {
         Self::from_asset_json(&matrix, &palette, expected_stage_name, authored_map_settings)
     }
 
-    fn from_asset_json(
+    pub fn from_asset_json(
         matrix_json: &str, stage_json: &str, expected_stage_name: &str,
         authored_map_settings: FragmentSpawnSettings,
     ) -> Result<Self, NativeSceneAssetError> {

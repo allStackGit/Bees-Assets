@@ -683,7 +683,7 @@ pub fn choose_freeplay_squads(
                 if can_start { 0x1a3b40 } else { 0x17212f });
         }
         text::draw_centered(&mut pixels, WIDTH, START_TOP + 3,
-            "F: start battle", 1, if can_start { TEXT } else { MUTED });
+            "F: apply squads", 1, if can_start { TEXT } else { MUTED });
         let hint = feedback.as_deref().unwrap_or("Click or press Space to toggle   Esc: cancel");
         text::draw_centered(&mut pixels, WIDTH, HEIGHT - 32,
             text::fit(hint, WIDTH - 104), 1, MUTED);

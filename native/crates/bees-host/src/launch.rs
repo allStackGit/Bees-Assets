@@ -6741,10 +6741,64 @@ enum SavedFreeplaySelection {
 }
 
 #[cfg(feature = "client")]
+impl SavedFreeplayVariant {
+    fn asset(&self, path: &Path) -> io::Result<&[u8]> {
+        self.assets.iter().find(|(candidate, _)| candidate.as_path() == path)
+            .map(|(_, bytes)| bytes.as_slice())
+            .ok_or_else(|| invalid("missing saved FreePlay asset"))
+    }
+
+    fn set_donor(&mut self, slot: FreeplayFleetSlot, bytes: Option<Vec<u8>>) {
+        let path = Path::new(slot.asset().1);
+        self.assets.retain(|(candidate, _)| candidate.as_path() != path);
+        if let Some(bytes) = bytes {
+            self.assets.push((path.to_owned(), bytes));
+        }
+    }
+}
+
+#[cfg(feature = "client")]
+fn capture_saved_freeplay_assets(
+    root: &Path, run: &RunConfig, saved: &SavedFreeplayLevel,
+) -> io::Result<Vec<(PathBuf, Vec<u8>)>> {
+    let level = &run.levels[0];
+    [
+        ("scene:0", Some(&level.scene)),
+        ("collision_matrix", run.collision_matrix.as_ref()),
+        ("stage_palette", run.stage_palette.as_ref()),
+    ].into_iter().filter_map(|(role, path)| path.map(|path| (role, path.as_path())))
+        .chain(freeplay_donor_assets(level).map(|(slot, _)| {
+            let (role, path) = slot.asset();
+            (role, Path::new(path))
+        }))
+        .map(|(role, path)| {
+            let bytes = fs::read(resolve(root, path))?;
+            if saved.assets_sha256.get(role) != Some(&format!("{:x}", Sha256::digest(&bytes))) {
+                return Err(invalid("saved battle assets changed since the setup was recorded"));
+            }
+            Ok((path.to_owned(), bytes))
+        }).collect()
+}
+
+#[cfg(feature = "client")]
+fn load_frozen_freeplay_stage(run: &RunConfig, inputs: &[(PathBuf, Vec<u8>)])
+    -> io::Result<NativeSceneAssets>
+{
+    let read = |path: &Path| {
+        let (_, bytes) = inputs.iter().find(|(asset, _)| asset.as_path() == path)
+            .ok_or_else(|| invalid("missing frozen FreePlay Stage asset"))?;
+        std::str::from_utf8(bytes).map_err(|error| contextual("FreePlay Stage asset UTF-8", error))
+    };
+    load_run_stage_assets_with(run, |matrix, palette, stage, settings|
+        NativeSceneAssets::from_asset_json(read(matrix)?, read(palette)?, stage, settings)
+            .map_err(|error| contextual("stage assets", error)))
+}
+
+#[cfg(feature = "client")]
 fn choose_saved_freeplay_deployment(
     source: &Path, saved: &SavedFreeplayLevel, fleets: &[&recorded_library::RecordedBattle],
 ) -> Result<SavedFreeplaySelection, Box<dyn Error>> {
-    use bees_host::presentation::{choose_freeplay_squads, select_library, BattleMenuRow, FreeplaySquadRow};
+    use bees_host::presentation::{select_library, BattleMenuRow};
     let bytes = fs::read(source)?;
     let run: RunConfig = serde_json::from_slice(&bytes)?;
     if saved.schema_version != 3 || !can_archive_named_freeplay_level(&run) ||
@@ -6752,66 +6806,122 @@ fn choose_saved_freeplay_deployment(
     {
         return Ok(SavedFreeplaySelection::Original);
     }
+    if saved.source_sha256 != format!("{:x}", Sha256::digest(&bytes)) {
+        return Err(invalid("saved FreePlay setup changed since it was recorded").into());
+    }
     let level = &run.levels[0];
     let root = source.parent().ok_or_else(|| invalid("saved level has no asset directory"))?;
-    let assets = load_run_stage_assets(&run, root)?;
-    let scene_bytes = fs::read(root.join(&level.scene))?;
-    let mut scene = NativePhysicalScene::parse_scene_with_assets(std::str::from_utf8(&scene_bytes)?, &assets)
-        .map_err(|error| contextual("saved level scene", error))?;
+    let mut draft = SavedFreeplayVariant {
+        run: serde_json::from_slice(&bytes)?,
+        assets: capture_saved_freeplay_assets(root, &run, saved)?,
+    };
+    let assets = load_frozen_freeplay_stage(&run, &draft.assets)?;
+    let mut scene = NativePhysicalScene::parse_scene_with_assets(
+        std::str::from_utf8(draft.asset(&level.scene)?)?, &assets,
+    ).map_err(|error| contextual("saved level scene", error))?;
     if let Some(layout) = &level.native_layout {
         scene.apply_native_layout(layout, assets.box_catalog(), assets.polygon_catalog())
             .map_err(|error| contextual("saved level layout", error))?;
     }
-    let side = level.freeplay_commander_side
-        .or_else(|| level.freeplay_deployment.as_ref().map(|deployed| deployed.side))
-        .or_else(|| level.supply_capacity.map(|capacity| capacity.player_side))
-        .or_else(|| authored_freeplay_side(&scene))
-        .unwrap_or(scene.gameplay_sides()[1]);
-    let opposing = level.freeplay_commander_side.is_some() &&
-        authored_freeplay_side(&scene) != Some(side);
-    let slot = if opposing { FreeplayFleetSlot::Opponent } else { FreeplayFleetSlot::Player };
-    let previous = slot.deployment(level);
-    let previous_donor = previous.and_then(|deployment| deployment.donor.as_ref());
-    let candidates = scene.freeplay_squad_pool(side, opposing);
-    let original = candidates.iter().map(|squad| squad.item_id).collect::<Vec<_>>();
-    let chosen = previous.map(|deployment| deployment.squads.clone())
-        .unwrap_or_else(|| original.clone());
-    if !allows_freeplay_deployment(level, &scene) ||
-        (opposing && !allows_freeplay_faction_switch(level, &scene)) ||
-        (original.len() < 2 && fleets.is_empty() && previous_donor.is_none())
-    {
+    if !allows_freeplay_deployment(level, &scene) {
         return Ok(SavedFreeplaySelection::Original);
     }
-    let mut retained_fleets = Vec::new();
-    for (other_slot, plan) in freeplay_donor_assets(level).filter(|(other, _)| *other != slot) {
-        let (role, path) = other_slot.asset();
-        let bytes = fs::read(root.join(path))?;
-        if saved.assets_sha256.get(role) != Some(&plan.sha256) {
-            return Err(invalid("saved deployment lacks its original fleet hash").into());
-        }
-        let other_side = other_slot.deployment(level).expect("retained fleet has a deployment").side;
-        let fleet = parse_freeplay_donor(&bytes, plan, other_side, &assets)?;
-        retained_fleets.push((other_slot, bytes, fleet));
+    let authored_side = authored_freeplay_side(&scene);
+    let player = authored_side.or_else(|| level.freeplay_deployment.as_ref().map(|plan| plan.side))
+        .or_else(|| level.supply_capacity.map(|cap| cap.player_side))
+        .unwrap_or(scene.gameplay_sides()[1]);
+    let opponent = (run.episodes_per_world == 1 && authored_side.is_some() &&
+        env::var_os("BEES_NATIVE_REMOTE_LISTEN").is_none() && allows_freeplay_faction_switch(level, &scene)).then(||
+        scene.gameplay_sides().into_iter().find(|&side| side != player)).flatten();
+    let faction_name = |side| if side == scene.gameplay_sides()[0] { "Bees" } else { "Humans" };
+    let commander = level.freeplay_commander_side.unwrap_or(player);
+    let mut factions = vec![(FreeplayFleetSlot::Player, player)];
+    if let Some(side) = opponent {
+        factions.push((FreeplayFleetSlot::Opponent, side));
     }
-    let mut menu = 0;
-    let initial = [
-        BattleMenuRow { title: "Play the saved fleet", status: "", unlocked: true },
-        BattleMenuRow { title: "Choose deployed squads", status: "", unlocked: true },
-        BattleMenuRow { title: "Use squads from another fleet", status: "", unlocked: !fleets.is_empty() },
-    ];
-    let Some(choice) = select_library(&initial, &mut menu, false)? else {
-        return Ok(SavedFreeplaySelection::Cancelled);
-    };
-    if choice == 0 { return Ok(SavedFreeplaySelection::Original); }
+    factions.sort_by_key(|&(_, side)| side != commander);
+    let factions = factions.into_iter().map(|(slot, side)| {
+        let count = scene.freeplay_squad_pool(side, slot == FreeplayFleetSlot::Opponent).len();
+        (slot, side, count)
+    }).collect::<Vec<_>>();
 
-    let replace_fleet_source = choice == 2;
+    let mut selected = 0_usize;
+    let mut changed = false;
+    let mut launch_failed = false;
+    loop {
+        let mut options = Vec::new();
+        for &(slot, side, count) in &factions {
+            let has_donor = draft.run["levels"][0][slot.field()]["donor"].is_object();
+            if count > 1 || has_donor {
+                options.push((slot, side, false, format!("Choose {} squads", faction_name(side))));
+            }
+            if count != 0 && !fleets.is_empty() {
+                options.push((slot, side, true, format!("Import {} squads", faction_name(side))));
+            }
+        }
+        if options.is_empty() {
+            return Ok(if changed { SavedFreeplaySelection::Variant(draft) }
+                else { SavedFreeplaySelection::Original });
+        }
+        selected = selected.min(options.len());
+        let play = format!("Start battle as {}", faction_name(commander));
+        let status = if changed { "  [Using edited fleets]" } else { "" };
+        let rows = std::iter::once(BattleMenuRow { title: &play, status, unlocked: true })
+            .chain(options.iter().map(|(_, side, _, title)| BattleMenuRow {
+                title, status: if *side == commander { "  [Your faction]" } else { "  [Opposition]" },
+                unlocked: true,
+            })).collect::<Vec<_>>();
+        let Some(choice) = select_library(&rows, &mut selected, launch_failed)? else {
+            return Ok(SavedFreeplaySelection::Cancelled);
+        };
+        if choice == 0 {
+            return Ok(if changed { SavedFreeplaySelection::Variant(draft) }
+                else { SavedFreeplaySelection::Original });
+        }
+        let (slot, side, replace, _) = options[choice - 1];
+        let title = format!("{} | {} squads", saved.name, faction_name(side));
+        match edit_saved_freeplay_roster(&mut draft, &scene, &assets, slot, side, replace, &title, fleets) {
+            Ok(edited) => {
+                changed |= edited;
+                launch_failed = false;
+                if edited { selected = 0; }
+            }
+            Err(error) => {
+                eprintln!("Could not edit {} squads: {error}", faction_name(side));
+                launch_failed = true;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "client")]
+fn edit_saved_freeplay_roster(
+    draft: &mut SavedFreeplayVariant, scene: &NativePhysicalScene, assets: &NativeSceneAssets,
+    slot: FreeplayFleetSlot, side: i32, replace_fleet_source: bool, title: &str,
+    fleets: &[&recorded_library::RecordedBattle],
+) -> Result<bool, Box<dyn Error>> {
+    use bees_host::presentation::{choose_freeplay_squads, select_library, BattleMenuRow, FreeplaySquadRow};
+    let level: LevelConfig = serde_json::from_value(draft.run["levels"][0].clone())?;
+    let opposing = slot == FreeplayFleetSlot::Opponent;
+    let previous = slot.deployment(&level);
+    let previous_donor = previous.and_then(|deployment| deployment.donor.as_ref());
+    let candidates = scene.freeplay_squad_pool(side, opposing);
+    let chosen = previous.map(|deployment| deployment.squads.clone())
+        .unwrap_or_else(|| candidates.iter().map(|squad| squad.item_id).collect());
+    let mut retained_fleets = Vec::new();
+    for (other_slot, plan) in freeplay_donor_assets(&level).filter(|(other, _)| *other != slot) {
+        let bytes = draft.asset(Path::new(other_slot.asset().1))?;
+        let other_side = other_slot.deployment(&level).expect("retained fleet has a deployment").side;
+        let fleet = parse_freeplay_donor(bytes, plan, other_side, assets)?;
+        retained_fleets.push((other_slot, fleet));
+    }
     let borrowed = if replace_fleet_source {
         let mut selection = 0;
         let rows = fleets.iter().map(|fleet| BattleMenuRow {
             title: &fleet.title, status: "", unlocked: true,
         }).collect::<Vec<_>>();
         let Some(index) = select_library(&rows, &mut selection, false)? else {
-            return Ok(SavedFreeplaySelection::Cancelled);
+            return Ok(false);
         };
         let fleet = fleets[index];
         let recorded_library::RecordedSource::QuickBattle(fleet_source) = &fleet.source else {
@@ -6846,15 +6956,11 @@ fn choose_saved_freeplay_deployment(
             squads: Vec::new(),
             layout: fleet_run.levels[0].native_layout.clone(),
         };
-        let fleet_scene = parse_freeplay_donor(&fleet_bytes, &plan, side, &assets)?;
+        let fleet_scene = parse_freeplay_donor(&fleet_bytes, &plan, side, assets)?;
         Some((fleet_bytes, plan, fleet_scene))
     } else if let Some(plan) = previous_donor {
-        let (role, path) = slot.asset();
-        let fleet_bytes = fs::read(root.join(path))?;
-        if saved.assets_sha256.get(role) != Some(&plan.sha256) {
-            return Err(invalid("saved deployment lacks its original fleet hash").into());
-        }
-        let fleet_scene = parse_freeplay_donor(&fleet_bytes, plan, side, &assets)?;
+        let fleet_bytes = draft.asset(Path::new(slot.asset().1))?.to_vec();
+        let fleet_scene = parse_freeplay_donor(&fleet_bytes, plan, side, assets)?;
         Some((fleet_bytes, plan.clone(), fleet_scene))
     } else { None };
     let ship_catalog = assets.ship_catalog();
@@ -6884,7 +6990,7 @@ fn choose_saved_freeplay_deployment(
             }
         }).collect::<Vec<_>>()
     };
-    let mut squads = rows_for(&scene, false);
+    let mut squads = rows_for(scene, false);
     if let Some((_, _, fleet)) = &borrowed {
         let imported = rows_for(fleet, true);
         if imported.is_empty() {
@@ -6899,7 +7005,7 @@ fn choose_saved_freeplay_deployment(
             !ship.vitals.is_dead() => u64::try_from(ship.vitals.max_tsv()).ok(),
         _ => None,
     }).fold(0_u64, u64::saturating_add);
-    let fixed_supply = starting_fleet_supply(&scene, side)?.saturating_sub(base_supply);
+    let fixed_supply = starting_fleet_supply(scene, side)?.saturating_sub(base_supply);
     let cap_for = |deployment: &FreeplayDeployment| level.supply_capacity.map(|mut cap| {
         if !opposing && deployment.donor.is_some() && cap.player_side == side {
             cap.basis = SupplyCapacityBasis::StartingFleet;
@@ -6922,18 +7028,18 @@ fn choose_saved_freeplay_deployment(
         FreeplayDeployment { side, squads, donor }
     };
     let mut highest_squad = 0;
-    let picked = choose_freeplay_squads(&saved.name, &mut squads, fixed_supply, cap, |picked| {
+    let picked = choose_freeplay_squads(title, &mut squads, fixed_supply, cap, |picked| {
         let deployment = make_deployment(picked);
-        let mut selected_scene = scene.clone();
+        let mut selected_scene = (*scene).clone();
         let plans = FreeplayFleetSlot::ALL.map(|candidate| {
-            if candidate == slot { Some(&deployment) } else { candidate.deployment(level) }
+            if candidate == slot { Some(&deployment) } else { candidate.deployment(&level) }
         });
-        apply_freeplay_deployments(level, &mut selected_scene, &assets, plans, |candidate, _, _| {
+        apply_freeplay_deployments(&level, &mut selected_scene, assets, plans, |candidate, _, _| {
             if candidate == slot {
                 borrowed.as_ref().map(|(_, _, fleet)| std::borrow::Cow::Borrowed(fleet))
             } else {
-                retained_fleets.iter().find(|(slot, _, _)| *slot == candidate)
-                    .map(|(_, _, fleet)| std::borrow::Cow::Borrowed(fleet))
+                retained_fleets.iter().find(|(slot, _)| *slot == candidate)
+                    .map(|(_, fleet)| std::borrow::Cow::Borrowed(fleet))
             }.ok_or_else(|| invalid("missing saved fleet"))
         }).and_then(|_| {
             if let Some(capacity) = cap_for(&deployment) {
@@ -6953,45 +7059,25 @@ fn choose_saved_freeplay_deployment(
             Ok(())
         }).map_err(|error| error.to_string())
     })?;
-    let Some(squads) = picked else { return Ok(SavedFreeplaySelection::Cancelled); };
+    let Some(squads) = picked else { return Ok(false); };
     let deployed = make_deployment(&squads);
     if !replace_fleet_source && deployed.squads == chosen &&
         deployed.donor.as_ref().map(|plan| &plan.squads) == previous_donor.map(|plan| &plan.squads)
     {
-        return Ok(SavedFreeplaySelection::Original);
+        return Ok(false);
     }
-    let mut edited: Value = serde_json::from_slice(&bytes)?;
-    edited["levels"][0][slot.field()] = serde_json::to_value(&deployed)?;
-    if let Some(capacity) = cap_for(&deployed) {
-        edited["levels"][0]["supply_capacity"] = serde_json::to_value(capacity)?;
-    }
-    if highest_squad >= run.next_squad_item_id {
-        edited["next_squad_item_id"] = json!(highest_squad.checked_add(1)
+    let next_squad = draft.run["next_squad_item_id"].as_i64()
+        .ok_or_else(|| invalid("missing saved FreePlay squad allocator"))?;
+    if highest_squad >= next_squad {
+        draft.run["next_squad_item_id"] = json!(highest_squad.checked_add(1)
             .filter(|&id| id < i64::MAX).ok_or_else(|| invalid("replacement squad IDs exhausted"))?);
     }
-    let mut inputs = vec![(level.scene.clone(), scene_bytes)];
-    for (role, path) in [("collision_matrix", run.collision_matrix.as_ref()),
-        ("stage_palette", run.stage_palette.as_ref())]
-    {
-        let Some(path) = path else { continue };
-        let bytes = fs::read(root.join(path))?;
-        if saved.assets_sha256.get(role) != Some(&format!("{:x}", Sha256::digest(&bytes))) {
-            return Err(invalid("saved Stage files changed during fleet selection").into());
-        }
-        inputs.push((path.clone(), bytes));
+    draft.run["levels"][0][slot.field()] = serde_json::to_value(&deployed)?;
+    if let Some(capacity) = cap_for(&deployed) {
+        draft.run["levels"][0]["supply_capacity"] = serde_json::to_value(capacity)?;
     }
-    if saved.source_sha256 != format!("{:x}", Sha256::digest(&bytes)) ||
-        saved.assets_sha256.get("scene:0") != Some(&format!("{:x}", Sha256::digest(&inputs[0].1)))
-    {
-        return Err(invalid("saved setup changed during fleet selection").into());
-    }
-    for (slot, bytes, _) in retained_fleets {
-        inputs.push((PathBuf::from(slot.asset().1), bytes));
-    }
-    if let Some((fleet_bytes, _, _)) = borrowed.filter(|_| deployed.donor.is_some()) {
-        inputs.push((PathBuf::from(slot.asset().1), fleet_bytes));
-    }
-    Ok(SavedFreeplaySelection::Variant(SavedFreeplayVariant { run: edited, assets: inputs }))
+    draft.set_donor(slot, borrowed.filter(|_| deployed.donor.is_some()).map(|(bytes, _, _)| bytes));
+    Ok(true)
 }
 
 #[cfg(feature = "client")]
@@ -7007,25 +7093,9 @@ fn switch_saved_freeplay_faction(source: &Path, saved: &SavedFreeplayLevel, side
         return Err(invalid("saved faction switching requires the original standalone battle").into());
     }
     let root = source.parent().ok_or_else(|| invalid("saved level has no asset directory"))?;
-    let assets = load_run_stage_assets(&run, root)?;
+    let inputs = capture_saved_freeplay_assets(root, &run, saved)?;
+    let assets = load_frozen_freeplay_stage(&run, &inputs)?;
     let level = &mut run.levels[0];
-    let mut inputs = Vec::new();
-    for (role, path) in [
-        ("scene:0", Some(&level.scene)),
-        ("collision_matrix", run.collision_matrix.as_ref()),
-        ("stage_palette", run.stage_palette.as_ref()),
-    ].into_iter().filter_map(|(role, path)| path.map(|path| (role, path.as_path())))
-        .chain(freeplay_donor_assets(level).map(|(slot, _)| {
-            let (role, path) = slot.asset();
-            (role, Path::new(path))
-        }))
-    {
-        let bytes = fs::read(root.join(path))?;
-        if saved.assets_sha256.get(role) != Some(&format!("{:x}", Sha256::digest(&bytes))) {
-            return Err(invalid("saved level assets changed while switching factions").into());
-        }
-        inputs.push((path.to_owned(), bytes));
-    }
     let mut scene = NativePhysicalScene::parse_scene_with_assets(std::str::from_utf8(&inputs[0].1)?, &assets)
         .map_err(|error| contextual("saved faction switch scene", error))?;
     if let Some(layout) = &level.native_layout {
@@ -10550,6 +10620,15 @@ fn uses_fish_tank_score(config: &RunConfig) -> bool {
 }
 
 fn load_run_stage_assets(config: &RunConfig, root: &Path) -> io::Result<NativeSceneAssets> {
+    load_run_stage_assets_with(config, |matrix, palette, stage, settings|
+        NativeSceneAssets::load(&resolve(root, matrix), &resolve(root, palette), stage, settings)
+            .map_err(|error| contextual("stage assets", error)))
+}
+
+fn load_run_stage_assets_with(
+    config: &RunConfig,
+    legacy: impl FnOnce(&Path, &Path, &str, FragmentSpawnSettings) -> io::Result<NativeSceneAssets>,
+) -> io::Result<NativeSceneAssets> {
     let bounds = &config.fragment_spawn.map_bounds;
     let fragment_settings = FragmentSpawnSettings {
         map_bounds: Aabb {
@@ -10573,16 +10652,13 @@ fn load_run_stage_assets(config: &RunConfig, root: &Path) -> io::Result<NativeSc
             native.collision_matrix_rows,
             &native.asteroid_prefab_numbers,
             &config.stage_name, fragment_settings,
-        ),
-        (None, Some(matrix), Some(palette)) => NativeSceneAssets::load(
-            &resolve(root, matrix),
-            &resolve(root, palette),
-            &config.stage_name, fragment_settings,
-        ),
-        _ => return Err(invalid(
+        ).map_err(|error| contextual("stage assets", error)),
+        (None, Some(matrix), Some(palette)) =>
+            legacy(matrix, palette, &config.stage_name, fragment_settings),
+        _ => Err(invalid(
             "supply either native_stage or both legacy collision_matrix and stage_palette, not both",
-        ).into()),
-    }.map_err(|error| contextual("stage assets", error))
+        )),
+    }
 }
 
 fn run_battle(
