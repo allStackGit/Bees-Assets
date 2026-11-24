@@ -400,7 +400,7 @@ struct FreeplayDonor {
 }
 
 fn parse_freeplay_donor(
-    bytes: &[u8], donor: &FreeplayDonor, assets: &NativeSceneAssets,
+    bytes: &[u8], donor: &FreeplayDonor, side: i32, assets: &NativeSceneAssets,
 ) -> io::Result<NativePhysicalScene> {
     if format!("{:x}", Sha256::digest(bytes)) != donor.sha256 {
         return Err(invalid("replacement fleet differs from the archived source"));
@@ -411,6 +411,12 @@ fn parse_freeplay_donor(
     if let Some(layout) = &donor.layout {
         scene.apply_native_layout(layout, assets.box_catalog(), assets.polygon_catalog())
             .map_err(|error| contextual("replacement fleet layout", error))?;
+    }
+    // Use the requested faction from the frozen starting roster, even
+    // when the archived skirmish originally assigned it to the AI.
+    if scene.freeplay_deployable_squads(side).is_empty() {
+        scene.set_freeplay_commander(side)
+            .map_err(|error| contextual("replacement fleet faction", error))?;
     }
     Ok(scene)
 }
@@ -523,7 +529,7 @@ fn apply_freeplay_commander(
 fn apply_freeplay_deployments<'a>(
     level: &LevelConfig, source: &mut NativePhysicalScene, assets: &NativeSceneAssets,
     plans: [Option<&FreeplayDeployment>; 2],
-    mut load_donor: impl FnMut(FreeplayFleetSlot, &FreeplayDonor)
+    mut load_donor: impl FnMut(FreeplayFleetSlot, i32, &FreeplayDonor)
         -> io::Result<std::borrow::Cow<'a, NativePhysicalScene>>,
 ) -> io::Result<HashSet<i64>> {
     let [player, opponent] = plans;
@@ -597,7 +603,7 @@ fn apply_freeplay_deployments<'a>(
     for ((slot, plan), reserved) in FreeplayFleetSlot::ALL.into_iter().zip(plans).zip(reservations) {
         let Some(plan) = plan else { continue };
         if let Some(donor) = &plan.donor {
-            let fleet = load_donor(slot, donor)?;
+            let fleet = load_donor(slot, plan.side, donor)?;
             source.install_saved_freeplay_fleet(fleet.as_ref(), plan.side, &donor.squads, assets, reserved)
                 .map_err(|error| contextual("replacement fleet placement", error))?;
         }
@@ -609,10 +615,10 @@ fn apply_freeplay_deployments<'a>(
 }
 
 fn load_saved_freeplay_donor(
-    root: &Path, slot: FreeplayFleetSlot, plan: &FreeplayDonor, assets: &NativeSceneAssets,
+    root: &Path, slot: FreeplayFleetSlot, plan: &FreeplayDonor, side: i32, assets: &NativeSceneAssets,
 ) -> io::Result<NativePhysicalScene> {
     let bytes = fs::read(root.join(slot.asset().1))?;
-    parse_freeplay_donor(&bytes, plan, assets)
+    parse_freeplay_donor(&bytes, plan, side, assets)
 }
 
 /// Source SquadMaker.ConfirmStartLevel rejects squads whose living
@@ -6783,7 +6789,8 @@ fn choose_saved_freeplay_deployment(
         if saved.assets_sha256.get(role) != Some(&plan.sha256) {
             return Err(invalid("saved deployment lacks its original fleet hash").into());
         }
-        let fleet = parse_freeplay_donor(&bytes, plan, &assets)?;
+        let other_side = other_slot.deployment(level).expect("retained fleet has a deployment").side;
+        let fleet = parse_freeplay_donor(&bytes, plan, other_side, &assets)?;
         retained_fleets.push((other_slot, bytes, fleet));
     }
     let mut menu = 0;
@@ -6839,7 +6846,7 @@ fn choose_saved_freeplay_deployment(
             squads: Vec::new(),
             layout: fleet_run.levels[0].native_layout.clone(),
         };
-        let fleet_scene = parse_freeplay_donor(&fleet_bytes, &plan, &assets)?;
+        let fleet_scene = parse_freeplay_donor(&fleet_bytes, &plan, side, &assets)?;
         Some((fleet_bytes, plan, fleet_scene))
     } else if let Some(plan) = previous_donor {
         let (role, path) = slot.asset();
@@ -6847,7 +6854,7 @@ fn choose_saved_freeplay_deployment(
         if saved.assets_sha256.get(role) != Some(&plan.sha256) {
             return Err(invalid("saved deployment lacks its original fleet hash").into());
         }
-        let fleet_scene = parse_freeplay_donor(&fleet_bytes, plan, &assets)?;
+        let fleet_scene = parse_freeplay_donor(&fleet_bytes, plan, side, &assets)?;
         Some((fleet_bytes, plan.clone(), fleet_scene))
     } else { None };
     let ship_catalog = assets.ship_catalog();
@@ -6921,7 +6928,7 @@ fn choose_saved_freeplay_deployment(
         let plans = FreeplayFleetSlot::ALL.map(|candidate| {
             if candidate == slot { Some(&deployment) } else { candidate.deployment(level) }
         });
-        apply_freeplay_deployments(level, &mut selected_scene, &assets, plans, |candidate, _| {
+        apply_freeplay_deployments(level, &mut selected_scene, &assets, plans, |candidate, _, _| {
             if candidate == slot {
                 borrowed.as_ref().map(|(_, _, fleet)| std::borrow::Cow::Borrowed(fleet))
             } else {
@@ -7028,11 +7035,11 @@ fn switch_saved_freeplay_faction(source: &Path, saved: &SavedFreeplayLevel, side
     let original_side = authored_freeplay_side(&scene);
     let plans = [level.freeplay_deployment.as_ref(), level.freeplay_opponent_deployment.as_ref()];
     if plans.iter().any(|plan| plan.is_some()) {
-        let retired = apply_freeplay_deployments(level, &mut scene, &assets, plans, |slot, plan| {
+        let retired = apply_freeplay_deployments(level, &mut scene, &assets, plans, |slot, side, plan| {
             let (_, path) = slot.asset();
             let (_, bytes) = inputs.iter().find(|(asset, _)| asset == Path::new(path))
                 .ok_or_else(|| invalid("missing captured FreePlay fleet"))?;
-            parse_freeplay_donor(bytes, plan, &assets).map(std::borrow::Cow::Owned)
+            parse_freeplay_donor(bytes, plan, side, &assets).map(std::borrow::Cow::Owned)
         })?;
         level.scripted_queues.retain(|queue| !retired.contains(&queue.squad_item_id));
     }
@@ -10513,7 +10520,7 @@ fn save_freeplay_from_client(
                 let (mut baseline, used) = source.supply.ok_or_else(||
                     invalid("this FreePlay level has no editable supply capacity"))?;
                 if max_tsv == 0 || max_tsv < used || max_tsv > i32::MAX as u64 {
-                    return Err(invalid("saved supply cannot be smaller than the starting fleet").into());
+                    return Err(invalid("saved supply cannot be smaller than either deployed fleet").into());
                 }
                 baseline.max_tsv = max_tsv;
                 Some(baseline)
@@ -10815,7 +10822,7 @@ fn run_battle(
             }
             let mut edited = template.as_ref().clone();
             let retired = apply_freeplay_deployments(level, &mut edited, &assets, plans,
-                |slot, plan| load_saved_freeplay_donor(root, slot, plan, &assets)
+                |slot, side, plan| load_saved_freeplay_donor(root, slot, plan, side, &assets)
                     .map(std::borrow::Cow::Owned))?;
             level.scripted_queues.retain(|queue| !retired.contains(&queue.squad_item_id));
             Arc::new(edited)
@@ -11911,14 +11918,21 @@ fn run_battle(
         let player_controls_side = source.source_squads.iter().any(|squad|
             squad.side == player_side && !squad.members.is_empty() &&
                 squad.player_permissions.user_controlled);
-        let used = starting_fleet_supply(source, player_side)?;
-        if player_controls_side && used > 0 && used <= i32::MAX as u64 {
-            let max_tsv = config.levels[0].supply_capacity
-                .filter(|capacity| capacity.player_side == player_side)
-                .map_or(used, |capacity| capacity.max_tsv.max(used).min(i32::MAX as u64));
+        let level = &config.levels[0];
+        let authored_side = authored_freeplay_side(&source_scene_templates[0])
+            .or_else(|| level.freeplay_deployment.as_ref().map(|plan| plan.side))
+            .unwrap_or(player_side);
+        let player_supply = starting_fleet_supply(source, player_side)?;
+        let mut minimum = player_supply.max(starting_fleet_supply(source, authored_side)?);
+        if let Some(plan) = &level.freeplay_opponent_deployment {
+            minimum = minimum.max(starting_fleet_supply(source, plan.side)?);
+        }
+        if player_controls_side && player_supply > 0 && minimum <= i32::MAX as u64 {
+            let max_tsv = level.supply_capacity.map_or(minimum, |capacity|
+                capacity.max_tsv.max(minimum).min(i32::MAX as u64));
             Some((SourceSupplyCapacity {
-                player_side, max_tsv, basis: SupplyCapacityBasis::StartingFleet,
-            }, used))
+                player_side: authored_side, max_tsv, basis: SupplyCapacityBasis::StartingFleet,
+            }, minimum))
         } else { None }
     } else { None };
     // Open the optional window before starting the model or creating durable
