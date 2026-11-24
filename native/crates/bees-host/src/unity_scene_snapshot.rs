@@ -1770,6 +1770,10 @@ impl NativePhysicalScene {
         Ok(())
     }
 
+    pub fn authored_formation_offset(&self, entity_id: i64) -> Option<Vec2> {
+        self.source_formation.get(&entity_id).map(|formation| formation.offset)
+    }
+
     pub fn authored_ship_sight(&self, ship: i64) -> Option<i32> {
         self.source_vision.get(&ship)?.source_sight.filter(|&sight| sight > 0)
     }

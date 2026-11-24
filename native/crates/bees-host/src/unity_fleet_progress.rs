@@ -1,0 +1,294 @@
+//! Migration of history attached to the same authored career identities.
+//! Source profiles never create a native victory, reward or purchased hull.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::error::Error;
+use std::io;
+use std::path::Path;
+
+use bees_host::scene_builder::NativeAuthoredEntity;
+use bees_host::unity_scene_snapshot::{
+    NativeSavedShipPlacement, NativeSavedSquadTactics, NativeSquadColorSetting,
+};
+use serde::{Deserialize, Serialize};
+
+use super::battle_catalog::BattleCatalog;
+use super::unity_library_progress::read_json;
+use super::{invalid, load_native_fleet_edit_scene, resolve};
+
+const FILE: &str = "unity-fleet-progress.json";
+const LIMIT: u64 = 16 * 1024 * 1024;
+const MAX_RECORDS: usize = 32768;
+
+#[derive(Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FleetBaseline {
+    pub campaign_id: String,
+    pub side: i32,
+    pub fleet: Vec<FleetShip>,
+    pub squads: Vec<SquadBaseline>,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
+pub(super) struct FleetShip {
+    #[serde(rename = "i")]
+    pub id: i64,
+    #[serde(rename = "t")]
+    pub ship_type: u8,
+    #[serde(default, rename = "n")]
+    pub name: String,
+    #[serde(rename = "d")]
+    pub dead: u8,
+    #[serde(rename = "b")]
+    pub fought: u64,
+    #[serde(rename = "w")]
+    pub won: u64,
+    #[serde(rename = "f")]
+    pub shots: u64,
+    #[serde(rename = "dd")]
+    pub damage_done: u64,
+    #[serde(rename = "r")]
+    pub damage_received: u64,
+    #[serde(rename = "k")]
+    pub kills: u64,
+    #[serde(default, rename = "m")]
+    pub minerals: u64,
+}
+
+#[derive(Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SquadBaseline {
+    pub id: i64,
+    pub name: String,
+    pub stats: SquadStats,
+    pub tactics: Option<NativeSavedSquadTactics>,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub(super) struct SquadStats {
+    pub battles_fought: u64,
+    pub battles_won: u64,
+    pub ships_lost: u64,
+    pub damage_done: u64,
+    pub damage_received: u64,
+    pub kills: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct SavedSquad {
+    id: i64,
+    side: i32,
+    name: String,
+    #[serde(default)]
+    cease_fire: bool,
+    #[serde(default)]
+    is_matching_speed: bool,
+    chosen_shooting_strategy: String,
+    color: Color,
+    stats: SquadStats,
+    #[serde(default)]
+    ships: Vec<SquadShip>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct SquadShip {
+    fleet_id: i64,
+    ship_type: String,
+    offset: Offset,
+}
+
+#[derive(Deserialize)]
+struct Offset { x: f32, y: f32 }
+
+#[derive(Deserialize)]
+struct Color { r: f32, g: f32, b: f32, a: f32 }
+
+impl Color {
+    fn setting(&self) -> io::Result<NativeSquadColorSetting> {
+        if [self.r, self.g, self.b, self.a].iter().any(|channel| !(0.0..=1.0).contains(channel)) {
+            return Err(invalid("Unity SavedSquad has an invalid color"));
+        }
+        Ok(if self.a == 0.0 {
+            NativeSquadColorSetting::Clear
+        } else {
+            NativeSquadColorSetting::Custom([self.r, self.g, self.b]
+                .map(|channel| (channel * 255.0).round() as u8))
+        })
+    }
+}
+
+struct SquadProof {
+    sightings: usize,
+    matching_settings: bool,
+    should_chase: bool,
+    common_offsets: HashMap<i64, [f32; 2]>,
+}
+
+fn saved_name(name: &str) -> bool {
+    name.len() <= 256 && name.chars().all(|character| !character.is_control())
+}
+
+impl FleetBaseline {
+    pub fn read(output: &Path) -> io::Result<Option<Self>> {
+        match read_json(&output.join(FILE), LIMIT) {
+            Ok(baseline) => Ok(Some(baseline)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn write(&self, output: &Path) -> io::Result<()> {
+        let bytes = serde_json::to_vec(self).map_err(io::Error::other)?;
+        if bytes.len() as u64 > LIMIT {
+            return Err(invalid("projected Unity fleet baseline is too large"));
+        }
+        bees_host::checkpoint_file::persist_new_bytes(&output.join(FILE), &bytes)
+            .map_err(|error| super::contextual("Unity FleetShip baseline", error))
+    }
+
+    pub fn validate(&self, campaign: &str) -> io::Result<()> {
+        let mut ships = HashSet::new();
+        let mut squads = HashSet::new();
+        if self.campaign_id != campaign || !matches!(self.side, 1 | 2) ||
+            self.fleet.len() > MAX_RECORDS || self.squads.len() > MAX_RECORDS ||
+            (self.fleet.is_empty() && self.squads.is_empty()) ||
+            self.fleet.iter().any(|ship| ship.id <= 0 || !ships.insert(ship.id) ||
+                usize::from(ship.ship_type) >= bees_sim::ship_assets::SHIP_TYPE_COUNT ||
+                ship.dead > 1 || ship.won > ship.fought || !saved_name(&ship.name)) ||
+            self.squads.iter().any(|squad| squad.id <= 0 || !squads.insert(squad.id) ||
+                squad.stats.battles_won > squad.stats.battles_fought || !saved_name(&squad.name) ||
+                squad.tactics.as_ref().is_some_and(|tactics|
+                    tactics.saved_squad_id != squad.id || tactics.side != self.side ||
+                    !(1..=40).contains(&tactics.shooting_strategy_id) || !tactics.placements_valid() ||
+                    tactics.formation.is_some() ||
+                    tactics.placements.as_ref().is_some_and(|placements|
+                        placements.iter().any(|placement| !ships.contains(&placement.fleet_ship_id)))))
+        {
+            return Err(invalid("invalid or conflicting Unity fleet history"));
+        }
+        Ok(())
+    }
+
+    pub fn from_unity(
+        catalog: &BattleCatalog, root: &Path, fleet_file: &Path, squad_file: &Path, side: i32,
+    ) -> Result<Self, Box<dyn Error>> {
+        let campaign = catalog.campaign_id.as_ref()
+            .ok_or_else(|| invalid("Unity fleet history requires a campaign catalog"))?;
+        if !matches!(side, 1 | 2) ||
+            !catalog.battles.iter().filter_map(|battle| battle.mission.as_ref())
+                .all(|mission| mission.player_side == side)
+        {
+            return Err(invalid("Unity fleet history must match the catalog's player faction").into());
+        }
+        let mut fleet = read_json::<Vec<FleetShip>>(fleet_file, LIMIT)?;
+        let mut squads = read_json::<Vec<SavedSquad>>(squad_file, LIMIT)?;
+        if fleet.len() > MAX_RECORDS || squads.len() > MAX_RECORDS {
+            return Err(invalid("Unity fleet history exceeds the supported roster size").into());
+        }
+        let variant_paths = catalog.battles.iter()
+            .filter(|battle| battle.mission.is_some()).flat_map(|battle| battle.configurations())
+            .map(|config| resolve(root, config)).collect::<HashSet<_>>();
+        let mut source_fleet = HashMap::new();
+        let mut source_squads = BTreeMap::<i64, SquadProof>::new();
+        for path in &variant_paths {
+            let scene = load_native_fleet_edit_scene(path)?;
+            let ships = scene.entities.iter().filter_map(|entity| match entity {
+                NativeAuthoredEntity::Ship(ship) if ship.side == side &&
+                    scene.fleet.get(ship.entity_id).is_some_and(|item| item.has_persistent_fleet_value) =>
+                    ship.fleet_ship_id.map(|id| (ship.entity_id, (id, ship.ship_type))),
+                _ => None,
+            }).collect::<HashMap<_, _>>();
+            for squad in scene.source_squads.iter().filter(|squad|
+                squad.side == side && squad.player_permissions.user_controlled)
+            {
+                let Some(id) = squad.saved_squad_id else { continue };
+                let mut offsets = HashMap::new();
+                for entity_id in &squad.members {
+                    let Some(&(fleet_id, kind)) = ships.get(entity_id) else { continue; };
+                    if source_fleet.insert(fleet_id, kind).is_some_and(|old| old != kind) {
+                        return Err(invalid("authored campaign FleetShip changes class between levels").into());
+                    }
+                    if let Some(offset) = scene.authored_formation_offset(*entity_id) {
+                        offsets.insert(fleet_id, [offset.x, offset.y]);
+                    }
+                }
+                let proof = source_squads.entry(id).or_insert_with(|| SquadProof {
+                    sightings: 0, matching_settings: true, should_chase: squad.should_chase,
+                    common_offsets: offsets.clone(),
+                });
+                proof.sightings += 1;
+                proof.common_offsets.retain(|id, offset| offsets.get(id) == Some(&*offset));
+                proof.matching_settings &= proof.should_chase == squad.should_chase;
+            }
+        }
+        let initial_ships = fleet.len();
+        fleet.retain(|ship| source_fleet.get(&ship.id) == Some(&ship.ship_type));
+        fleet.sort_unstable_by_key(|ship| ship.id);
+        squads.retain(|squad| squad.side == side);
+        let initial_squads = squads.len();
+        let verified_ships = fleet.iter().map(|ship| (ship.id, ship.ship_type))
+            .collect::<HashMap<_, _>>();
+        let assets = bees_sim::ship_assets::ShipAssetCatalog::embedded()
+            .map_err(|error| super::contextual("original ship catalog", error))?;
+        let reserved_squads = catalog.battles.iter().filter_map(|battle| battle.mission.as_ref())
+            .flat_map(|mission| &mission.victory_squads)
+            .map(|grant| grant.saved_squad_id).collect::<HashSet<_>>();
+        let mut saved = Vec::new();
+        let mut unmatched_placements = 0;
+        for squad in squads {
+            let Some(proof) = source_squads.get(&squad.id)
+                .filter(|_| !reserved_squads.contains(&squad.id))
+            else { continue };
+            let tactics = if proof.sightings == variant_paths.len() && proof.matching_settings {
+                let registry = &bees_hivemind::protocol::SHOOTING_STRATEGIES;
+                let shooting_strategy_id = registry.iter().position(|name|
+                    *name == squad.chosen_shooting_strategy.as_str())
+                    .ok_or_else(|| invalid("unrecognized Unity saved shooting strategy"))? as u8 + 1;
+                let mut placements = Vec::new();
+                for ship in squad.ships {
+                    let verified = verified_ships.get(&ship.fleet_id)
+                        .and_then(|&kind| assets.by_type(kind))
+                        .is_some_and(|kind| kind.name == ship.ship_type);
+                    if let Some([x, y]) = proof.common_offsets.get(&ship.fleet_id)
+                        .copied().filter(|_| verified)
+                    {
+                        // SavedSquad stores the absolute slot offset. The
+                        // native edit format stores a nudge from that slot.
+                        let delta = [ship.offset.x - x, ship.offset.y - y];
+                        if delta.iter().any(|value| value.abs() > 0.0001) {
+                            placements.push(NativeSavedShipPlacement {
+                                fleet_ship_id: ship.fleet_id, offset: delta,
+                            });
+                        }
+                    } else {
+                        unmatched_placements += 1;
+                    }
+                }
+                Some(NativeSavedSquadTactics {
+                    side, saved_squad_id: squad.id, shooting_strategy_id,
+                    should_chase: proof.should_chase, cease_fire: squad.cease_fire,
+                    match_speed: Some(squad.is_matching_speed), color_setting: Some(squad.color.setting()?),
+                    formation: None, placements: (!placements.is_empty()).then_some(placements),
+                })
+            } else { None };
+            saved.push(SquadBaseline { id: squad.id, name: squad.name, stats: squad.stats, tactics });
+        }
+        saved.sort_unstable_by_key(|squad| squad.id);
+        let baseline = Self { campaign_id: campaign.clone(), side, fleet, squads: saved };
+        baseline.validate(campaign)?;
+        println!("{}", serde_json::json!({
+            "kind": "native_unity_fleet_identity_matches",
+            "matched_ships": baseline.fleet.len(),
+            "unmatched_ships": initial_ships - baseline.fleet.len(),
+            "matched_squads": baseline.squads.len(),
+            "unmatched_squads": initial_squads - baseline.squads.len(),
+            "matched_tactics": baseline.squads.iter().filter(|squad| squad.tactics.is_some()).count(),
+            "unmatched_placements": unmatched_placements,
+            "validated_stage_variants": variant_paths.len(),
+        }));
+        Ok(baseline)
+    }
+}

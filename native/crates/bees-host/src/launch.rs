@@ -56,6 +56,8 @@ mod terminal_recording;
 #[path = "unity_library_progress.rs"]
 mod unity_library_progress;
 use unity_library_progress::UnityLibraryProgress;
+#[path = "unity_fleet_progress.rs"]
+mod unity_fleet_progress;
 #[cfg(feature = "client")]
 #[path = "trained_library.rs"]
 mod trained_library;
@@ -2122,6 +2124,7 @@ const USAGE: &str = "Usage: bees [play|run|serve] <run.json> [--output-dir <new-
        bees replay-campaign <campaign-replay-setup.json> --output-dir <new-dir> --replay-inputs <player-inputs.jsonl>
        bees import-unity-controls <user-settings.json>
        bees import-unity-progress <user-progress.json> --output-dir <library-saves>
+       bees import-unity-fleet-history <catalog.json> --output-dir <new-career-dir> --side <1|2> --fleet <fleet.json> --squads <squads.json>
        bees build <catalog.json> --output-dir <battle-runs> --side <n> --ship-type <n> --squad <saved-id>
        bees build-batch <catalog.json> --output-dir <battle-runs> --side <1|2> --ship-type <n> --squad <saved-id|0> --count <1-256>
        bees build-fleet <catalog.json> --output-dir <battle-runs> --side <1|2> --items <type:squad:count,...>
@@ -2680,6 +2683,20 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         if args.next().is_some() { return Err(invalid(USAGE).into()); }
         UnityLibraryProgress::import(&source, &output)?;
         return Ok(());
+    }
+    if first == "import-unity-fleet-history" {
+        let catalog = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
+        let mut field = |name: &str| {
+            if args.next().is_none_or(|flag| flag != name) { return Err(invalid(USAGE)); }
+            args.next().ok_or_else(|| invalid(USAGE))
+        };
+        let output = PathBuf::from(field("--output-dir")?);
+        let side = field("--side")?.to_str().and_then(|value| value.parse::<i32>().ok())
+            .ok_or_else(|| invalid(USAGE))?;
+        let fleet = PathBuf::from(field("--fleet")?);
+        let squads = PathBuf::from(field("--squads")?);
+        if args.next().is_some() { return Err(invalid(USAGE).into()); }
+        return run_import_unity_fleet_history(&catalog, &output, side, &fleet, &squads);
     }
     if first == "generate-server-credentials" {
         if args.next().is_none_or(|flag| flag != "--output-dir") {
@@ -4809,6 +4826,33 @@ fn preflight_native_fleet_edit_with_squads_and_tactics(
         return Err(invalid("no native campaign Levels can deploy the purchased hull").into());
     }
     Ok(highest_fleet_id)
+}
+
+fn run_import_unity_fleet_history(
+    catalog_path: &Path, output: &Path, side: i32, fleet: &Path, squads: &Path,
+) -> Result<(), Box<dyn Error>> {
+    let catalog_path = catalog_path.canonicalize()?;
+    let catalog: battle_catalog::BattleCatalog = serde_json::from_slice(&fs::read(&catalog_path)?)?;
+    catalog.validate()?;
+    let root = catalog_path.parent().ok_or_else(|| invalid("missing campaign catalog directory"))?;
+    let _writer = battle_catalog::CampaignWriterLease::acquire(output)?;
+    let baseline = unity_fleet_progress::FleetBaseline::from_unity(&catalog, root, fleet, squads, side)?;
+    if let Some(committed) = unity_fleet_progress::FleetBaseline::read(output)? {
+        if committed == baseline { return Ok(()); }
+        return Err(invalid("this campaign already has a different Unity fleet baseline").into());
+    }
+    catalog.ensure_empty_unity_fleet_destination(output)?;
+    let mut projected = catalog.load_progress(output)?;
+    projected.seed_unity_fleet(&baseline);
+    preflight_native_fleet_edit(&catalog, root, &projected, side, &[], &[], 0)?;
+    baseline.write(output)?;
+    println!("{}", json!({
+        "kind": "native_unity_fleet_history_imported",
+        "campaign_id": catalog.campaign_id, "side": side,
+        "fleet_ships": baseline.fleet.len(), "saved_squads": baseline.squads.len(),
+        "fleet_losses": baseline.fleet.iter().filter(|ship| ship.dead == 1).count(),
+    }));
+    Ok(())
 }
 
 /// Build a mixed source-authored fleet under one account transaction.

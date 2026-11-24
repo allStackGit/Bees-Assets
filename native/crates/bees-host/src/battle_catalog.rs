@@ -594,6 +594,51 @@ struct MissionProgress {
 }
 
 impl CampaignProgress<'_> {
+    pub(super) fn seed_unity_fleet(&mut self, baseline: &super::unity_fleet_progress::FleetBaseline) {
+        for ship in &baseline.fleet {
+            self.fleet.insert(ship.id, FleetProgress {
+                side: baseline.side,
+                ship_type: Some(ship.ship_type),
+                battles_fought: ship.fought,
+                battles_won: ship.won,
+                minerals_mined: ship.minerals,
+                is_dead: ship.dead == 1,
+                loss_history_complete: true,
+                combat_history_complete: true,
+                special_history_complete: ship.fought == 0,
+                combat: NativeFleetCombatStats {
+                    observed_turret_shots: ship.shots,
+                    enemy_tsv_damage_done: ship.damage_done,
+                    tsv_damage_received: ship.damage_received,
+                    source_kills: Some(ship.kills),
+                    ..NativeFleetCombatStats::default()
+                },
+            });
+            if !ship.name.trim().is_empty() {
+                self.fleet_names.insert(ship.id, ship.name.clone());
+            }
+        }
+        for squad in &baseline.squads {
+            let stats = &squad.stats;
+            self.squads.insert(squad.id, SquadProgress {
+                side: baseline.side,
+                battles_fought: stats.battles_fought,
+                battles_won: stats.battles_won,
+                ships_lost: stats.ships_lost,
+                damage_done: stats.damage_done,
+                damage_received: stats.damage_received,
+                kills: stats.kills,
+            });
+            if !squad.name.trim().is_empty() {
+                self.squad_names.insert(squad.id, squad.name.clone());
+            }
+            if let Some(tactics) = &squad.tactics {
+                self.tactics.push(tactics.clone());
+            }
+        }
+    }
+
+
     pub fn completed(&self, id: &str) -> bool {
         self.missions.get(id).is_some_and(|mission| mission.completed)
     }
@@ -2469,6 +2514,18 @@ impl BattleCatalog {
     /// Every FleetShip in a finished battle contributes one BattlesFought,
     /// one BattlesWon on its side's victory, and its exact settled mineral
     /// tally from that battle's Level-owned FleetShip inventory.
+    pub(super) fn ensure_empty_unity_fleet_destination(&self, output: &Path) -> io::Result<()> {
+        for prefix in [
+            "battle-", "build-", "squad-", "tactics-", "transfer-", "squad-edit-",
+            "squad-name-", "fleet-name-", "squad-retire-", "squad-reserve-retire-", "career-edit-",
+        ] {
+            if !numbered_directories(output, prefix)?.is_empty() {
+                return Err(invalid("Unity fleet history must be imported before the first native battle or career edit"));
+            }
+        }
+        Ok(())
+    }
+
     pub fn load_progress<'a>(&'a self, output: &Path) -> io::Result<CampaignProgress<'a>> {
         let mut progress = CampaignProgress {
             bank_history_complete: true,
@@ -2482,6 +2539,17 @@ impl BattleCatalog {
             ..CampaignProgress::default()
         };
         let Some(campaign) = &self.campaign_id else { return Ok(progress) };
+        if let Some(baseline) = super::unity_fleet_progress::FleetBaseline::read(output)? {
+            baseline.validate(campaign)?;
+            if self.battles.iter().filter_map(|entry| entry.mission.as_ref())
+                .any(|mission| mission.player_side != baseline.side ||
+                    mission.victory_squads.iter().any(|grant|
+                        baseline.squads.iter().any(|squad| squad.id == grant.saved_squad_id)))
+            {
+                return Err(invalid("imported Unity fleet history conflicts with the authored campaign"));
+            }
+            progress.seed_unity_fleet(&baseline);
+        }
         if campaign == "original-human-challenge" ||
             self.battles.iter().filter_map(|entry| entry.mission.as_ref())
                 .any(|mission| mission.preparation.is_some())

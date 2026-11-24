@@ -61,7 +61,7 @@ struct SourceProfile {
     visible_codex_human_ship_types: Vec<String>,
 }
 
-fn read_json<T: serde::de::DeserializeOwned>(path: &Path, limit: u64) -> io::Result<T> {
+pub(super) fn read_json<T: serde::de::DeserializeOwned>(path: &Path, limit: u64) -> io::Result<T> {
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.file_type().is_file() || metadata.len() > limit {
         return Err(super::invalid("Unity progress input must be a bounded regular file"));
