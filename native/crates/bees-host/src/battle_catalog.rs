@@ -540,6 +540,7 @@ pub struct CampaignProgress<'a> {
     score_history_complete: bool,
     match_results: CareerMatchResults,
     imported_match_wins: Option<[u64; 2]>,
+    pub(super) resumed_unity_career: bool,
     player_match_totals: NativePlayerMatchCounts,
     player_match_history_complete: bool,
     loss_type_history_complete: bool,
@@ -592,6 +593,8 @@ struct MissionProgress {
     completed: bool,
     attempted: bool,
     latest_victory: bool,
+    imported_ending: bool,
+    imported_outcome_unknown: bool,
     ever_victorious: bool,
     grants_claimed: bool,
     evacuated_personnel: Option<u32>,
@@ -675,7 +678,8 @@ impl CampaignProgress<'_> {
     }
 
     pub(super) fn latest_defeat(&self, id: &str) -> bool {
-        self.missions.get(id).is_some_and(|mission| mission.attempted && !mission.latest_victory)
+        self.missions.get(id).is_some_and(|mission|
+            mission.attempted && !mission.imported_outcome_unknown && !mission.latest_victory)
     }
 
     pub fn attempted(&self, id: &str) -> bool {
@@ -715,7 +719,7 @@ impl CampaignProgress<'_> {
     }
 
     pub fn latest_mission_rewards(&self, id: &str) -> Option<(u32, Option<u64>)> {
-        self.missions.get(id).filter(|mission| mission.attempted)
+        self.missions.get(id).filter(|mission| mission.attempted && !mission.imported_ending)
             .map(|mission| (mission.latest_ships_received, mission.latest_minerals_received))
     }
 
@@ -2565,6 +2569,116 @@ impl BattleCatalog {
         None
     }
 
+    pub(super) fn seed_unity_resume<'a>(
+        &'a self, progress: &mut CampaignProgress<'a>, baseline: &super::unity_fleet_progress::FleetBaseline,
+    ) -> io::Result<()> {
+        use bees_host::presentation::NativeCampaignPreparation as Story;
+        use super::unity_fleet_progress::HistoricalOutcome::{Defeat, Victory};
+
+        let Some(opening) = &baseline.opening else { return Ok(()); };
+        let Some(outcomes) = &opening.resume_outcomes else { return Ok(()); };
+        let mode = self.unity_career_mode(baseline.side)
+            .ok_or_else(|| invalid("Unity resume requires the original human career"))?;
+        const ORIGINAL_STORY: [Option<Story>; 12] = [
+            None, Some(Story::PlutoReinforcements), Some(Story::PlutoPushback),
+            Some(Story::PlutoBluerPastures), Some(Story::NeptuneSeizeMeans),
+            Some(Story::NeptuneProduction), Some(Story::NeptunePressingForward),
+            Some(Story::TitaniaMinesweeper), Some(Story::TitaniaBeenoculars),
+            Some(Story::UranusOffensive), Some(Story::UranusDefensive), Some(Story::UranusNewThreat),
+        ];
+        let challenge = mode == UnityCareerMode::Challenge;
+        let count = if challenge { 10 } else { ORIGINAL_STORY.len() };
+        if self.battles.len() != count || opening.next_level > count ||
+            outcomes.keys().any(|&level| level >= opening.next_level)
+        {
+            return Err(invalid("Unity resume needs the complete matching original mission sequence"));
+        }
+        let mut index_by_id = HashMap::new();
+        let mut missions = Vec::new();
+        for (index, battle) in self.battles.iter().enumerate() {
+            let mission = battle.mission.as_ref().ok_or_else(|| invalid("Unity resume mission is missing"))?;
+            let id = if challenge { format!("challenge-{index:02}") }
+                else { format!("mission-{:03}", index + 1) };
+            let expected_story = if challenge { None } else { ORIGINAL_STORY[index] };
+            if mission.id != id || mission.preparation != expected_story {
+                return Err(invalid(format!("Unity level {index} does not match native mission {id}")));
+            }
+            index_by_id.insert(mission.id.as_str(), index);
+            missions.push(mission);
+        }
+
+        let mut used_outcomes = HashSet::new();
+        let mut skipped = Vec::new();
+        let mut level = 0;
+        while level <= opening.next_level && level < count {
+            let mission = missions[level];
+            let history_dependencies = mission.on_defeat.iter().chain(mission.on_victory.iter())
+                .map(|route| route.mission.as_str())
+                .chain(mission.unlock_if_any.iter().filter_map(|gate|
+                    (gate.result != RequiredOutcome::Finished).then_some(gate.mission.as_str())))
+                .chain(mission.intermission.iter().filter_map(|intermission| match intermission {
+                    CampaignIntermission::TitaniaToUranus { prior_titania_mission } =>
+                        prior_titania_mission.as_deref(),
+                    _ => None,
+                }));
+            for previous in history_dependencies {
+                if progress.missions.get(previous).is_some_and(|state| state.imported_outcome_unknown) {
+                    return Err(invalid(format!(
+                        "Unity resume needs the saved victory or defeat for level {}",
+                        index_by_id[previous],
+                    )));
+                }
+            }
+            if !mission.unlocked(progress) {
+                return Err(invalid(format!("saved Unity route cannot unlock {}", mission.id)));
+            }
+            if level == opening.next_level { break; }
+
+            let supplied = outcomes.get(&level).copied();
+            if supplied.is_some() { used_outcomes.insert(level); }
+            let branches = !challenge && matches!(level, 4 | 9);
+            let outcome = if challenge || (branches && level + 1 == opening.next_level) {
+                if supplied == Some(Defeat) {
+                    return Err(invalid(format!(
+                        "a defeat at Unity level {level} cannot reach the saved level",
+                    )));
+                }
+                Some(Victory)
+            } else if branches && supplied.is_none() {
+                return Err(invalid(format!(
+                    "Unity resume needs the saved victory or defeat for branching level {level}",
+                )));
+            } else { supplied };
+
+            let victory = outcome == Some(Victory);
+            progress.missions.insert(&mission.id, MissionProgress {
+                completed: true,
+                attempted: true,
+                latest_victory: victory,
+                imported_ending: true,
+                imported_outcome_unknown: outcome.is_none(),
+                ever_victorious: victory,
+                // The imported fleet is the starting balance. Reopening a
+                // historical mission must not issue its one-time reward.
+                grants_claimed: true,
+                ..MissionProgress::default()
+            });
+            if branches && outcome == Some(Defeat) {
+                skipped.push(level + 1);
+                level += 2;
+            } else {
+                level += 1;
+            }
+        }
+        if level != opening.next_level || used_outcomes.len() != outcomes.len() ||
+            skipped.iter().any(|&index| missions[index].unlocked(progress))
+        {
+            return Err(invalid("saved Unity route contradicts the mission catalog or supplied outcomes"));
+        }
+        progress.resumed_unity_career = true;
+        Ok(())
+    }
+
     pub(super) fn ensure_empty_unity_fleet_destination(&self, output: &Path) -> io::Result<()> {
         for prefix in [
             "battle-", "build-", "squad-", "tactics-", "transfer-", "squad-edit-",
@@ -2603,6 +2717,7 @@ impl BattleCatalog {
                 return Err(invalid("imported Unity fleet history conflicts with the authored campaign"));
             }
             progress.seed_unity_fleet(&baseline);
+            self.seed_unity_resume(&mut progress, &baseline)?;
         }
         if campaign == "original-human-challenge" ||
             self.battles.iter().filter_map(|entry| entry.mission.as_ref())
@@ -2682,6 +2797,8 @@ impl BattleCatalog {
                 }
                 let state = progress.missions.entry(&mission.id).or_default();
                 state.attempted = true;
+                state.imported_ending = false;
+                state.imported_outcome_unknown = false;
                 state.latest_victory = outcome.mission_victory();
                 state.ever_victorious |= state.latest_victory;
                 state.evacuated_personnel = outcome.evacuated_personnel;
@@ -3413,6 +3530,13 @@ impl BattleCatalog {
         fields.remove("fleet_roster");
         fields.remove("codex_known_types");
         fields.remove("codex_progression_authored");
+        // Imported outcome confidence is pinned with mission_results below.
+        if let Some(rows) = fields.get_mut("missions").and_then(Value::as_array_mut) {
+            for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+                row.remove("imported_ending");
+                row.remove("outcome_known");
+            }
+        }
         let mut mission_ids = progress.missions.keys().copied().collect::<Vec<_>>();
         mission_ids.sort_unstable();
         let missions = self.battles.iter().filter_map(|entry|
@@ -3435,6 +3559,7 @@ impl BattleCatalog {
             // non-victorious mission was ever played: false is not the same
             // as never attempted for a defeat-conditioned mission variant.
             if defeat_routes { row["attempted"] = json!(result.attempted); }
+            if result.imported_outcome_unknown { row["outcome_known"] = json!(false); }
             if evacuation_history {
                 row["evacuated_personnel"] = json!(result.evacuated_personnel);
             }
@@ -3504,7 +3629,7 @@ impl BattleCatalog {
                 "latest_victory": progress.latest_victory(&mission.id),
                 "victory_grants_claimed": progress.grants_claimed(&mission.id),
                 "latest_score_delta": progress.latest_mission_score_delta(&mission.id),
-                "latest_player_match_counts": progress.missions.get(&mission.id)
+                "latest_player_match_counts": progress.missions.get(mission.id.as_str())
                     .and_then(|state| state.latest_player_match_counts),
                 "latest_ships_received": progress.latest_mission_rewards(&mission.id)
                     .map(|(ships, _)| ships),
@@ -3522,6 +3647,12 @@ impl BattleCatalog {
                 "bank_player_minerals": mission.bank_player_minerals,
                 "persist_fleet_losses": mission.persist_fleet_losses,
             });
+            if let Some(state) = progress.missions.get(mission.id.as_str())
+                .filter(|state| state.imported_ending)
+            {
+                row["imported_ending"] = json!(true);
+                row["outcome_known"] = json!(!state.imported_outcome_unknown);
+            }
             if mission.persist_enemy_fleet_losses {
                 row["persist_enemy_fleet_losses"] = json!(true);
             }

@@ -2124,7 +2124,7 @@ const USAGE: &str = "Usage: bees [play|run|serve] <run.json> [--output-dir <new-
        bees replay-campaign <campaign-replay-setup.json> --output-dir <new-dir> --replay-inputs <player-inputs.jsonl>
        bees import-unity-controls <user-settings.json>
        bees import-unity-progress <user-progress.json> --output-dir <library-saves>
-       bees import-unity-fleet-history <catalog.json> --output-dir <new-career-dir> --side <1|2> --fleet <fleet.json> --squads <squads.json> [--progress <user-progress.json>]
+       bees import-unity-fleet-history <catalog.json> --output-dir <new-career-dir> --side <1|2> --fleet <fleet.json> --squads <squads.json> [--progress <user-progress.json> [--resume [--outcomes <level-outcomes.json>]]]
        bees build <catalog.json> --output-dir <battle-runs> --side <n> --ship-type <n> --squad <saved-id>
        bees build-batch <catalog.json> --output-dir <battle-runs> --side <1|2> --ship-type <n> --squad <saved-id|0> --count <1-256>
        bees build-fleet <catalog.json> --output-dir <battle-runs> --side <1|2> --items <type:squad:count,...>
@@ -2137,6 +2137,7 @@ const USAGE: &str = "Usage: bees [play|run|serve] <run.json> [--output-dir <new-
        bees squad-delete <catalog.json> --output-dir <battle-runs> --side <n> --squad <saved-id>
        bees squad-name <catalog.json> --output-dir <battle-runs> --side <n> --squad <saved-id> --name <printable-name>
        bees tactics <catalog.json> --output-dir <battle-runs> --side <n> --squad <saved-id> --shooting <1-40> --chase <true|false> --cease-fire <true|false> [--match-speed <true|false>] [--color <inherit|clear|RRGGBB>] [--formation <kind[:width[:rotation[:mirror[:dx:dy]]]]>] [--place-ship <fleet-id:x:y>]... [--clear-placements]
+       Unity resume outcome files map zero-based Unity levels to "victory" or "defeat".
   play  Open the native battle window (requires the client feature)
   serve  Host headless authenticated multiplayer with deterministic input recording
          (requires --output-dir, BEES_NATIVE_REMOTE_LISTEN and remote tokens)
@@ -2695,15 +2696,26 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             .ok_or_else(|| invalid(USAGE))?;
         let fleet = PathBuf::from(field("--fleet")?);
         let squads = PathBuf::from(field("--squads")?);
-        let profile = match args.next() {
-            None => None,
-            Some(flag) if flag == "--progress" =>
-                Some(PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?)),
-            _ => return Err(invalid(USAGE).into()),
-        };
-        if args.next().is_some() { return Err(invalid(USAGE).into()); }
+        let mut profile = None;
+        let mut resume = false;
+        let mut outcomes = None;
+        while let Some(flag) = args.next() {
+            match flag.to_str() {
+                Some("--progress") if profile.is_none() =>
+                    profile = Some(PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?)),
+                Some("--resume") if !resume => resume = true,
+                Some("--outcomes") if outcomes.is_none() => {
+                    let file = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
+                    outcomes = Some(unity_library_progress::read_json(&file, 16 * 1024)?);
+                }
+                _ => return Err(invalid(USAGE).into()),
+            }
+        }
+        if (resume && profile.is_none()) || (outcomes.is_some() && !resume) {
+            return Err(invalid("Unity resume requires --progress and --resume").into());
+        }
         return run_import_unity_fleet_history(&catalog, &output, side, &fleet, &squads,
-            profile.as_deref());
+            profile.as_deref(), resume.then(|| outcomes.unwrap_or_default()));
     }
     if first == "generate-server-credentials" {
         if args.next().is_none_or(|flag| flag != "--output-dir") {
@@ -4838,6 +4850,7 @@ fn preflight_native_fleet_edit_with_squads_and_tactics(
 fn run_import_unity_fleet_history(
     catalog_path: &Path, output: &Path, side: i32, fleet: &Path, squads: &Path,
     profile: Option<&Path>,
+    outcomes: Option<BTreeMap<usize, unity_fleet_progress::HistoricalOutcome>>,
 ) -> Result<(), Box<dyn Error>> {
     let catalog_path = catalog_path.canonicalize()?;
     let catalog: battle_catalog::BattleCatalog = serde_json::from_slice(&fs::read(&catalog_path)?)?;
@@ -4845,8 +4858,11 @@ fn run_import_unity_fleet_history(
     let root = catalog_path.parent().ok_or_else(|| invalid("missing campaign catalog directory"))?;
     let _writer = battle_catalog::CampaignWriterLease::acquire(output)?;
     let mut baseline = unity_fleet_progress::FleetBaseline::from_unity(&catalog, root, fleet, squads, side)?;
-    baseline.opening = profile.map(|file|
-        unity_fleet_progress::CareerOpening::read_profile(file, &catalog, side)).transpose()?;
+    baseline.opening = profile.map(|file| {
+        let mut opening = unity_fleet_progress::CareerOpening::read_profile(file, &catalog, side)?;
+        opening.resume_outcomes = outcomes;
+        Ok::<_, io::Error>(opening)
+    }).transpose()?;
     if let Some(committed) = unity_fleet_progress::FleetBaseline::read(output)? {
         if committed == baseline { return Ok(()); }
         return Err(invalid("this campaign already has a different Unity fleet baseline").into());
@@ -4854,6 +4870,7 @@ fn run_import_unity_fleet_history(
     catalog.ensure_empty_unity_fleet_destination(output)?;
     let mut projected = catalog.load_progress(output)?;
     projected.seed_unity_fleet(&baseline);
+    catalog.seed_unity_resume(&mut projected, &baseline)?;
     preflight_native_fleet_edit(&catalog, root, &projected, side, &[],
         &projected.authored_roster_for_side(side), 0)?;
     baseline.write(output)?;
@@ -4864,6 +4881,8 @@ fn run_import_unity_fleet_history(
         "restored_assignments": baseline.assignments.len(),
         "opening_balance": baseline.opening.as_ref().map(|opening| opening.balance),
         "opening_score": baseline.opening.as_ref().map(|opening| opening.score),
+        "resumed_unity_level": baseline.opening.as_ref().filter(|opening|
+            opening.resume_outcomes.is_some()).map(|opening| opening.next_level),
         "fleet_losses": baseline.fleet.iter().filter(|ship| ship.dead == 1).count(),
     }));
     Ok(())
@@ -9836,7 +9855,11 @@ fn run_campaign_game_menu(
     fs::create_dir_all(output_root)?;
     let mut progress = catalog.load_progress(output_root)?;
     let mut seen_intermission = HashSet::<String>::new();
-    let mut selected = 0;
+    let mut selected = if progress.resumed_unity_career {
+        catalog.battles.iter().position(|entry| entry.mission.as_ref().is_some_and(|mission|
+            !progress.completed(&mission.id) && mission.unlocked(&progress)))
+            .unwrap_or(catalog.battles.len().saturating_sub(1))
+    } else { 0 };
     let mut number = 0_u64;
     let mut launch_failed = false;
     let mut menu_audio = bees_host::game_audio::NativeGameAudio::new();

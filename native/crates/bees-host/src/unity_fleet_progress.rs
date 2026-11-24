@@ -43,6 +43,15 @@ pub(super) struct CareerOpening {
     pub score: i64,
     pub bee_wins: u64,
     pub human_wins: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_outcomes: Option<BTreeMap<usize, HistoricalOutcome>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum HistoricalOutcome {
+    Victory,
+    Defeat,
 }
 
 #[derive(Deserialize)]
@@ -77,6 +86,7 @@ impl CareerOpening {
                 score: i64::from(profile.challenge_score),
                 bee_wins: u64::from(profile.bee_challenge_wins),
                 human_wins: u64::from(profile.human_challenge_wins),
+                resume_outcomes: None,
             },
             Some(super::battle_catalog::UnityCareerMode::Campaign) => Self {
                 next_level: profile.current_human_campaign_level,
@@ -84,6 +94,7 @@ impl CareerOpening {
                 score: i64::from(profile.campaign_score),
                 bee_wins: u64::from(profile.bee_campaign_wins),
                 human_wins: u64::from(profile.human_campaign_wins),
+                resume_outcomes: None,
             },
             None => return Err(invalid("Unity career profile needs the original human campaign or Challenge catalog")),
         };
