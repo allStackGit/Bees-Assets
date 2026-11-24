@@ -1728,17 +1728,29 @@ impl NativePhysicalScene {
         {
             return Err(invalid("saved faction switching requires two authored fleets and no policy controllers"));
         }
+        let controllable = self.entities.iter().filter_map(|entity| match entity {
+            NativeAuthoredEntity::Ship(ship) if !ship.vitals.is_dead() &&
+                !matches!(ship.ship_type,
+                    bees_sim::ship_assets::BEACON_TYPE | bees_sim::ship_assets::HUMAN_TARGET_TYPE) =>
+                Some(ship.entity_id),
+            _ => None,
+        }).collect::<HashSet<_>>();
+        if !self.source_squads.iter().any(|squad|
+            squad.side == side && squad.members.iter().any(|id| controllable.contains(id)))
+        {
+            return Err(invalid("the selected faction has no commandable hulls"));
+        }
         let mut owned_ids = HashSet::new();
         let mut numbered = Vec::new();
         for (index, squad) in self.source_squads.iter_mut().enumerate() {
             if squad.members.is_empty() || !matches!(squad.side, 1 | 2) { continue; }
-            let owns = squad.side == side;
+            let owns = squad.side == side && squad.members.iter().any(|id| controllable.contains(id));
             squad.player_permissions.user_controlled = owns;
             squad.player_permissions.can_accept_input = owns;
             squad.hotkey_number = None;
             squad.original_squad_count = None;
             if owns {
-                owned_ids.extend(squad.members.iter().copied());
+                owned_ids.extend(squad.members.iter().copied().filter(|id| controllable.contains(id)));
                 if squad.is_carrier_squad != Some(true) { numbered.push(index); }
             }
         }
@@ -1757,6 +1769,10 @@ impl NativePhysicalScene {
             has_player: true, user_side: side,
         });
         Ok(())
+    }
+
+    pub fn authored_ship_sight(&self, ship: i64) -> Option<i32> {
+        self.source_vision.get(&ship)?.source_sight.filter(|&sight| sight > 0)
     }
 
     pub fn freeplay_deployable_squads(&self, side: i32) -> Vec<&NativeSourceSquad> {

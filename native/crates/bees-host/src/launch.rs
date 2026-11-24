@@ -429,10 +429,19 @@ fn apply_freeplay_commander(
     }).collect::<HashMap<_, _>>();
     let has_ore = source.entities.iter().any(|entity|
         matches!(entity, NativeAuthoredEntity::MiningAsteroid { .. }));
+    let hive_side = source.gameplay_sides()[0];
+    let human_side = source.gameplay_sides()[1];
+    let has_hive = ships.values().any(|ship|
+        ship.side == hive_side && !ship.vitals.is_dead() &&
+        ship.ship_type == bees_sim::combat_world::BEEHIVE_TYPE);
     for squad in source.source_squads.iter().filter(|squad|
         former_player.contains(&squad.item_id) && !scripted.contains(&squad.item_id))
     {
-        let members = squad.members.iter().filter_map(|id| ships.get(id)).collect::<Vec<_>>();
+        let members = squad.members.iter().filter_map(|id| ships.get(id))
+            .filter(|ship| !ship.vitals.is_dead()).collect::<Vec<_>>();
+        let scout_sight = members.iter().filter(|ship|
+            ship.ship_type == bees_sim::combat_world::SCOUT_TYPE)
+            .filter_map(|ship| source.authored_ship_sight(ship.entity_id)).max();
         // Same specialist commands as the source Fleet Builder's AI.
         // Passive installations retain their normal physical turrets.
         let order = if members.iter().any(|ship| ship.ship_type == 0) {
@@ -443,16 +452,23 @@ fn apply_freeplay_commander(
             bees_sim::combat_world::is_mining_ship_type(ship.ship_type))
         {
             ScriptedOrderConfig::MiningNearest
+        } else if let Some(sight) = scout_sight {
+            ScriptedOrderConfig::Scouting { max_sight: sight as f32, human_side }
         } else if members.iter().all(|ship| !ship.motion.mobile || ship.turrets.is_empty()) {
             ScriptedOrderConfig::Hold
         } else {
             ScriptedOrderConfig::AggressiveNearest
         };
+        let repeat = !matches!(&order, ScriptedOrderConfig::Hold);
+        let orders = if has_hive && squad.side == hive_side &&
+            matches!(&order, ScriptedOrderConfig::AggressiveNearest)
+        {
+            vec![ScriptedOrderConfig::HealAvailable, order]
+        } else { vec![order] };
         level.scripted_queues.push(ScriptedQueueConfig {
-            squad_item_id: squad.item_id,
-            repeat: !matches!(&order, ScriptedOrderConfig::Hold),
+            squad_item_id: squad.item_id, repeat,
             activation: ScriptedActivationConfig::Immediate,
-            orders: vec![order],
+            orders,
         });
     }
     source.set_freeplay_commander(side)
