@@ -6,9 +6,27 @@ pub(super) const HEIGHT: usize = FONT[1] as usize;
 const LEFT_PADDING: usize = FONT[2] as usize;
 const STRIDE: usize = WIDTH * HEIGHT + 1;
 
+const ASCII_GLYPHS: usize = 95;
+const LATIN1_GLYPHS: usize = 96;
+const PUNCTUATION: [char; 7] = ['‘', '’', '“', '”', '–', '—', '…'];
+const _: () = assert!(
+    FONT.len() == 3 + (ASCII_GLYPHS + LATIN1_GLYPHS + PUNCTUATION.len()) * STRIDE
+);
+
+// The atlas keeps printable ASCII, Latin-1, then the authored dialogue's
+// typographic punctuation in the order used by import-ui-font.py.
+fn glyph_index(character: char) -> usize {
+    let code = character as usize;
+    match code {
+        32..=126 => code - 32,
+        160..=255 => ASCII_GLYPHS + code - 160,
+        _ => PUNCTUATION.iter().position(|&entry| entry == character)
+            .map_or(usize::from(b'?' - b' '), |index| ASCII_GLYPHS + LATIN1_GLYPHS + index),
+    }
+}
+
 fn glyph(character: char) -> &'static [u8] {
-    let character = if (' '..='~').contains(&character) { character as u8 } else { b'?' };
-    let offset = 3 + usize::from(character - 32) * STRIDE;
+    let offset = 3 + glyph_index(character) * STRIDE;
     &FONT[offset..offset + STRIDE]
 }
 
