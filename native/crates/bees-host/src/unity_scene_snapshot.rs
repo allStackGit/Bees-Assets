@@ -1728,22 +1728,19 @@ impl NativePhysicalScene {
         {
             return Err(invalid("saved faction switching requires two authored fleets and no policy controllers"));
         }
-        let controllable = self.entities.iter().filter_map(|entity| match entity {
-            NativeAuthoredEntity::Ship(ship) if !ship.vitals.is_dead() &&
-                !matches!(ship.ship_type,
-                    bees_sim::ship_assets::BEACON_TYPE | bees_sim::ship_assets::HUMAN_TARGET_TYPE) =>
-                Some(ship.entity_id),
-            _ => None,
-        }).collect::<HashSet<_>>();
+        let controllable = self.freeplay_commandable_hulls();
         if !self.source_squads.iter().any(|squad|
             squad.side == side && squad.members.iter().any(|id| controllable.contains(id)))
         {
             return Err(invalid("the selected faction has no commandable hulls"));
         }
+        let original_player = self.targeting_context.is_some_and(|context|
+            context.has_player && context.user_side == side);
         let mut owned_ids = HashSet::new();
         let mut numbered = Vec::new();
         for (index, squad) in self.source_squads.iter_mut().enumerate() {
             if squad.members.is_empty() || !matches!(squad.side, 1 | 2) { continue; }
+            if original_player && squad.side == side { continue; }
             let owns = squad.side == side && squad.members.iter().any(|id| controllable.contains(id));
             squad.player_permissions.user_controlled = owns;
             squad.player_permissions.can_accept_input = owns;
@@ -1762,7 +1759,9 @@ impl NativePhysicalScene {
         }
         for entity in &mut self.entities {
             if let NativeAuthoredEntity::Ship(ship) = entity {
-                ship.motion.user_controlled = owned_ids.contains(&ship.entity_id);
+                if !original_player || ship.side != side {
+                    ship.motion.user_controlled = owned_ids.contains(&ship.entity_id);
+                }
             }
         }
         self.targeting_context = Some(bees_gameplay::squad_targeting::NativeTargetingContext {
@@ -1775,16 +1774,34 @@ impl NativePhysicalScene {
         self.source_vision.get(&ship)?.source_sight.filter(|&sight| sight > 0)
     }
 
+    fn freeplay_commandable_hulls(&self) -> HashSet<i64> {
+        self.entities.iter().filter_map(|entity| match entity {
+            NativeAuthoredEntity::Ship(ship) if !ship.vitals.is_dead() &&
+                !matches!(ship.ship_type,
+                    bees_sim::ship_assets::BEACON_TYPE | bees_sim::ship_assets::HUMAN_TARGET_TYPE) =>
+                Some(ship.entity_id),
+            _ => None,
+        }).collect()
+    }
+
     pub fn freeplay_deployable_squads(&self, side: i32) -> Vec<&NativeSourceSquad> {
+        self.freeplay_squad_pool(side, false)
+    }
+
+    pub fn freeplay_squad_pool(&self, side: i32, opposing: bool) -> Vec<&NativeSourceSquad> {
+        let controllable = opposing.then(|| self.freeplay_commandable_hulls());
         self.source_squads.iter().filter(|squad|
-            squad.side == side && squad.player_permissions.user_controlled &&
-            squad.is_carrier_squad != Some(true) && !squad.members.is_empty()
+            squad.side == side && squad.is_carrier_squad != Some(true) && !squad.members.is_empty() &&
+            match &controllable {
+                Some(hulls) => squad.members.iter().any(|id| hulls.contains(id)),
+                None => squad.player_permissions.user_controlled,
+            }
         ).collect()
     }
 
     /// Complete a saved level's starting roster before constructing the
     /// World. A Carrier's original free deck follows its physical parent.
-    pub fn select_freeplay_squads(&mut self, side: i32, selected: &[i64])
+    pub fn select_freeplay_squads(&mut self, side: i32, selected: &[i64], opposing: bool)
         -> Result<(HashSet<i64>, HashSet<i64>), NativeSnapshotError>
     {
         let invalid = NativeSnapshotError::InvalidNativeLayout;
@@ -1797,11 +1814,11 @@ impl NativePhysicalScene {
         {
             return Err(invalid("FreePlay deployment requires an editable non-policy fleet"));
         }
-        let candidates = self.freeplay_deployable_squads(side);
+        let candidates = self.freeplay_squad_pool(side, opposing);
         let eligible = candidates.iter().map(|squad| squad.item_id).collect::<HashSet<_>>();
         let keep = selected.iter().copied().collect::<HashSet<_>>();
         if keep.len() != selected.len() || !keep.is_subset(&eligible) {
-            return Err(invalid("select distinct squads from the original player fleet"));
+            return Err(invalid("select distinct squads from the original faction fleet"));
         }
         let mut omitted_squads = eligible.difference(&keep).copied().collect::<HashSet<_>>();
         let mut omitted_ships = candidates.iter()
