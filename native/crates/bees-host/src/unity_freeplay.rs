@@ -1,7 +1,7 @@
 //! Convert a Unity LevelOptions record into a portable native saved Level.
 //! An authored Stage supplies physical data not present in LevelOptions.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::error::Error;
 use std::fs;
 use std::io;
@@ -70,11 +70,33 @@ impl Point {
 struct SourceSquad {
     side: i32,
     ships: Vec<SourceShip>,
+    chosen_shooting_strategy: Option<String>,
+    cease_fire: Option<bool>,
+    is_matching_speed: Option<bool>,
+    color: Option<SourceColor>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
-struct SourceShip { ship_type: String }
+struct SourceShip { ship_type: String, offset: Option<Point> }
+
+#[derive(Deserialize)]
+struct SourceColor { r: f32, g: f32, b: f32, a: f32 }
+
+impl SourceColor {
+    fn rgb(&self) -> io::Result<Option<[u8; 3]>> {
+        if [self.r, self.g, self.b, self.a].iter().any(|value| !(0.0..=1.0).contains(value)) {
+            return Err(invalid("saved Unity opponent has an invalid color"));
+        }
+        Ok((self.a != 0.0).then(|| [self.r, self.g, self.b].map(|value| (value * 255.0).round() as u8)))
+    }
+}
+
+struct OpponentMatch<'a> {
+    item_id: i64,
+    saved: &'a SourceSquad,
+    ships: Vec<(i64, &'a SourceShip)>,
+}
 
 enum Terrain<'a> { None, ScaledBoxes, Template(&'a str) }
 
@@ -111,9 +133,9 @@ impl SourceLevel {
         Ok(())
     }
 
-    fn verify_opposition(&self, scene: &NativePhysicalScene, assets: &bees_host::scene_assets::NativeSceneAssets)
-        -> io::Result<usize>
-    {
+    fn match_opposition(
+        &self, scene: &NativePhysicalScene, assets: &bees_host::scene_assets::NativeSceneAssets,
+    ) -> io::Result<Vec<OpponentMatch<'_>>> {
         if !self.enemy_existing_squads.is_empty() {
             return Err(invalid("this saved opponent references an external Unity squad library"));
         }
@@ -122,31 +144,47 @@ impl SourceLevel {
                 Some((ship.entity_id, ship.ship_type)),
             _ => None,
         }).collect::<HashMap<_, _>>();
-        let mut actual = BTreeMap::<Vec<u8>, usize>::new();
+        let mut candidates = BTreeMap::<Vec<u8>, VecDeque<_>>::new();
         for squad in scene.freeplay_squad_pool(self.side, true) {
             let mut kinds = squad.members.iter().filter_map(|id| ships.get(id))
                 .copied().collect::<Vec<_>>();
             kinds.sort_unstable();
-            *actual.entry(kinds).or_default() += 1;
+            candidates.entry(kinds).or_default().push_back(squad);
         }
-        let mut expected = BTreeMap::<Vec<u8>, usize>::new();
+        let mismatch = || invalid("the native template must contain the saved opposing squad compositions");
+        let mut matched = Vec::new();
+        let ship_catalog = assets.ship_catalog();
         for squad in &self.enemy_squads {
             if squad.side != self.side || squad.ships.is_empty() {
                 return Err(invalid("saved Unity opponents must have nonempty squads of the saved faction"));
             }
-            let mut kinds = squad.ships.iter().map(|ship|
-                assets.ship_catalog().ships().iter()
+            let kinds = squad.ships.iter().map(|ship|
+                ship_catalog.ships().iter()
                     .find(|asset| asset.name == ship.ship_type).map(|asset| asset.ship_type)
                     .ok_or_else(|| invalid("saved Unity opponent has an unknown ship class"))
             ).collect::<io::Result<Vec<_>>>()?;
-            kinds.sort_unstable();
-            *expected.entry(kinds).or_default() += 1;
+            let mut key = kinds.clone();
+            key.sort_unstable();
+            let authored = candidates.get_mut(&key).and_then(VecDeque::pop_front)
+                .ok_or_else(mismatch)?;
+            let mut available = HashMap::<u8, VecDeque<i64>>::new();
+            for &id in &authored.members {
+                if let Some(&kind) = ships.get(&id) {
+                    available.entry(kind).or_default().push_back(id);
+                }
+            }
+            let slots = squad.ships.iter().zip(kinds).map(|(ship, kind)| {
+                let id = available.get_mut(&kind).and_then(VecDeque::pop_front).ok_or_else(mismatch)?;
+                Ok((id, ship))
+            }).collect::<io::Result<Vec<_>>>()?;
+            matched.push(OpponentMatch { item_id: authored.item_id, saved: squad, ships: slots });
         }
-        if expected.is_empty() || actual != expected {
-            return Err(invalid("the native template must contain the saved opposing squad compositions"));
+        if matched.is_empty() || candidates.values().any(|squads| !squads.is_empty()) {
+            return Err(mismatch());
         }
-        Ok(self.enemy_squads.len())
+        Ok(matched)
     }
+
 }
 
 fn stage_switch(option: i32, template: Option<bool>) -> io::Result<bool> {
@@ -156,6 +194,97 @@ fn stage_switch(option: i32, template: Option<bool>) -> io::Result<bool> {
         -1 => template.ok_or_else(|| invalid("random Unity option needs an authored native resolution")),
         _ => Err(invalid("unknown Unity FreePlay environment option")),
     }
+}
+
+fn translate_ship(ship: &mut Value, delta: [f64; 2]) -> io::Result<()> {
+    let x = ship["position"][0].as_f64().ok_or_else(|| invalid("native hull has no authored x position"))?;
+    let y = ship["position"][1].as_f64().ok_or_else(|| invalid("native hull has no authored y position"))?;
+    ship["position"] = json!([x + delta[0], y + delta[1]]);
+    Ok(())
+}
+
+fn apply_squad_settings(squad: &mut Value, saved: &SourceSquad, slowest: Option<f64>) -> io::Result<()> {
+    if let Some(name) = &saved.chosen_shooting_strategy {
+        let shooter = bees_hivemind::protocol::SHOOTING_STRATEGIES.iter()
+            .position(|strategy| *strategy == name.as_str())
+            .ok_or_else(|| invalid("unrecognized Unity opponent shooting strategy"))? + 1;
+        squad["shooting_strategy_id"] = json!(shooter);
+    }
+    if let Some(color) = &saved.color { squad["custom_color_rgb"] = json!(color.rgb()?); }
+    if let Some(cease_fire) = saved.cease_fire { squad["cease_fire"] = json!(cease_fire); }
+    if let Some(matching) = saved.is_matching_speed {
+        squad["matching_speed"] = json!(if matching { slowest } else { None });
+    }
+    Ok(())
+}
+
+fn apply_opposition(document: &mut Value, squads: &[OpponentMatch<'_>]) -> io::Result<usize> {
+    let ships_by_id = document["ships"].as_array().ok_or_else(|| invalid("native template has no ships"))?
+        .iter().enumerate().filter_map(|(index, ship)| ship["entity_id"].as_i64().map(|id| (id, index)))
+        .collect::<HashMap<_, _>>();
+    let squads_by_id = document["squads"].as_array().ok_or_else(|| invalid("native template has no squads"))?
+        .iter().enumerate().filter_map(|(index, squad)| squad["item_id"].as_i64().map(|id| (id, index)))
+        .collect::<HashMap<_, _>>();
+    let mut parent_deltas = HashMap::<i64, [f64; 2]>::new();
+    let mut parent_settings = HashMap::new();
+    let mut restored_slots = 0;
+    for entry in squads {
+        let id = entry.item_id;
+        let index = *squads_by_id.get(&id)
+            .ok_or_else(|| invalid("saved enemy squads must be physically authored before native layout edits"))?;
+        let mut slowest = None::<f64>;
+        for &(entity, saved) in &entry.ships {
+            parent_settings.insert(entity, entry.saved);
+            let ship_index = *ships_by_id.get(&entity)
+                .ok_or_else(|| invalid("saved enemy hulls must be physically authored in the native scene"))?;
+            let ship = &mut document["ships"][ship_index];
+            if let Some(cease_fire) = entry.saved.cease_fire { ship["cease_fire"] = json!(cease_fire); }
+            let speed = ship["base_speed"].as_f64().ok_or_else(|| invalid("native hull has no source speed"))?;
+            slowest = Some(slowest.map_or(speed, |prior| prior.min(speed)));
+            if let Some(offset) = saved.offset {
+                let [x, y] = offset.coordinates();
+                let old_x = ship["formation_offset"][0].as_f64()
+                    .ok_or_else(|| invalid("native hull has no authored x formation slot"))?;
+                let old_y = ship["formation_offset"][1].as_f64()
+                    .ok_or_else(|| invalid("native hull has no authored y formation slot"))?;
+                if !x.is_finite() || !y.is_finite() {
+                    return Err(invalid("Unity squad slot must be finite"));
+                }
+                let delta = [f64::from(x) - old_x, f64::from(y) - old_y];
+                translate_ship(ship, delta)?;
+                ship["formation_offset"] = json!([x, y]);
+                parent_deltas.insert(entity, delta);
+                restored_slots += 1;
+            }
+        }
+        apply_squad_settings(&mut document["squads"][index], entry.saved, slowest)?;
+    }
+    let mut decks = HashMap::new();
+    let ships = document["ships"].as_array_mut().ok_or_else(|| invalid("native template has no ships"))?;
+    for ship in ships {
+        let parent = ship["drone_carrier_id"].as_i64().or_else(|| {
+            (ship["special"]["kind"] == "striker").then(|| ship["special"]["carrier_id"].as_i64()).flatten()
+        });
+        if let Some(delta) = parent.and_then(|id| parent_deltas.get(&id)) {
+            translate_ship(ship, *delta)?;
+        }
+        if let Some(saved) = parent.and_then(|id| parent_settings.get(&id)).copied() {
+            if let Some(cease_fire) = saved.cease_fire { ship["cease_fire"] = json!(cease_fire); }
+            let id = ship["entity_id"].as_i64().ok_or_else(|| invalid("Carrier child has no authored identity"))?;
+            let speed = ship["base_speed"].as_f64().ok_or_else(|| invalid("Carrier child has no source speed"))?;
+            decks.insert(id, (saved, speed));
+        }
+    }
+    for squad in document["squads"].as_array_mut().into_iter().flatten() {
+        if squad["is_carrier_squad"] != true { continue; }
+        let members = squad["members"].as_array().into_iter().flatten().filter_map(Value::as_i64)
+            .filter_map(|id| decks.get(&id)).collect::<Vec<_>>();
+        if let Some((saved, _)) = members.first().copied() {
+            let speed = members.iter().map(|(_, speed)| *speed).reduce(f64::min);
+            apply_squad_settings(squad, saved, speed)?;
+        }
+    }
+    Ok(restored_slots)
 }
 
 fn move_fleet(document: &mut Value, scene: &NativePhysicalScene, side: i32, point: Point) -> io::Result<()> {
@@ -173,9 +302,7 @@ fn move_fleet(document: &mut Value, scene: &NativePhysicalScene, side: i32, poin
     let delta = [f64::from(x - home.x), f64::from(y - home.y)];
     let ships = document["ships"].as_array_mut().ok_or_else(|| invalid("native template has no ships"))?;
     for ship in ships.iter_mut().filter(|ship| ship["side"].as_i64() == Some(i64::from(side))) {
-        let old_x = ship["position"][0].as_f64().ok_or_else(|| invalid("native hull has no authored x position"))?;
-        let old_y = ship["position"][1].as_f64().ok_or_else(|| invalid("native hull has no authored y position"))?;
-        ship["position"] = json!([old_x + delta[0], old_y + delta[1]]);
+        translate_ship(ship, delta)?;
     }
     document["starting_positions"][index] = json!([x, y]);
     Ok(())
@@ -225,7 +352,8 @@ pub(super) fn import(
         return Err(invalid("the native template must be an elimination battle with the saved player faction").into());
     }
     level.check_backdrop(&scene)?;
-    let opposing_squads = level.verify_opposition(&scene, &stage)?;
+    let opposition = level.match_opposition(&scene, &stage)?;
+    let opposing_squads = opposition.len();
 
     let mut layout = physical.native_layout.clone().unwrap_or_default();
     match level.terrain()? {
@@ -296,6 +424,7 @@ pub(super) fn import(
     }
     move_fleet(&mut scene_json, &scene, 3 - level.side, level.user_starting_position)?;
     move_fleet(&mut scene_json, &scene, level.side, level.ai_starting_position)?;
+    let restored_slots = apply_opposition(&mut scene_json, &opposition)?;
 
     let mut bundled = vec![(PathBuf::from("scene.json"), serde_json::to_vec(&scene_json)?)];
     for (original, output, key) in [
@@ -316,7 +445,7 @@ pub(super) fn import(
     let variant = SavedFreeplayVariant { run: document, assets: bundled };
     let final_level = &final_config.levels[0];
     let result = parse_frozen_freeplay_scene(&variant, final_level, &stage)?;
-    level.verify_opposition(&result, &stage)?;
+    level.match_opposition(&result, &stage)?;
     if let Some(capacity) = final_level.supply_capacity {
         validate_source_supply_capacity(&result, capacity)?;
     }
@@ -333,6 +462,7 @@ pub(super) fn import(
     println!("{}", json!({
         "kind": "native_unity_freeplay_imported", "level_id": level.id,
         "manifest": manifest, "opponent_squads": opposing_squads,
+        "restored_opponent_slots": restored_slots,
         "player_tsv": used, "saved_scaled_obstacles": layout.add_static_boxes.len(),
     }));
     Ok(manifest)
