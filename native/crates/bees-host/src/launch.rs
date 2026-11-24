@@ -6891,11 +6891,20 @@ fn run_library_host(settings: &NativeSavedHost, save_root: &Path,
     if let Some(gate) = static_battle.and_then(|index|
         library.games[index].unlock_after_playtime.as_ref())
     {
-        if !read_fish_tank_unlocked(&fish_tank_unlock_file(
-            &save_root.join("campaigns").join(&gate.campaign_id),
-        ))? {
+        let career_root = save_root.join("campaigns").join(&gate.campaign_id);
+        if !fish_tank_unlocked_for_career(&career_root, || {
+            let campaign = library.games.iter().position(|entry|
+                entry.kind == "campaign" && entry.id == gate.campaign_id)
+                .ok_or_else(|| invalid("Fish Tank unlock campaign is unavailable"))?;
+            let catalog: battle_catalog::BattleCatalog =
+                serde_json::from_slice(&fs::read(&games[campaign])?)?;
+            let progress = catalog.load_progress(&career_root)?;
+            Ok(catalog.battles.iter().filter_map(|entry| entry.mission.as_ref())
+                .filter(|mission| original_uranus_finale(mission.preparation))
+                .any(|mission| progress.completed(&mission.id)))
+        })? {
             return Err(invalid(
-                "multiplayer Fish Tank is locked until 30 minutes of Pluto campaign gameplay",
+                "multiplayer Fish Tank is locked until the Uranus finale or 30 minutes of Pluto gameplay",
             ).into());
         }
     }
@@ -7435,10 +7444,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                 for mission in catalog.battles.iter().filter_map(|battle|
                     battle.mission.as_ref()
                 ) {
-                    if matches!(
-                        mission.preparation,
-                        Some(bees_host::presentation::NativeCampaignPreparation::UranusNewThreat)
-                    ) {
+                    if original_uranus_finale(mission.preparation) {
                         original_freeplay_finales.push((
                             item.id.clone(), mission.id.clone(),
                         ));
@@ -7573,9 +7579,13 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
         let playable_freeplay = freeplay_unlocked && original_assets_ready;
         let unlocked_games = library.games.iter().map(|game| -> io::Result<bool> {
             if let Some(gate) = game.unlock_after_playtime.as_ref() {
-                return read_fish_tank_unlocked(&fish_tank_unlock_file(
+                return fish_tank_unlocked_for_career(
                     &save_root.join("campaigns").join(&gate.campaign_id),
-                ));
+                    || Ok(original_freeplay_finales.iter().any(|(campaign, mission)| {
+                        campaign == &gate.campaign_id && completed_by_campaign.get(campaign)
+                            .is_some_and(|completed| completed.contains(mission))
+                    })),
+                );
             }
             Ok(game.unlock_after.as_ref().is_none_or(|gate|
                 completed_by_campaign.get(&gate.campaign_id)
@@ -7584,7 +7594,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
         let status = status.into_iter().enumerate().map(|(index, text)| {
             if !unlocked_games[index] {
                 if library.games[index].unlock_after_playtime.is_some() {
-                    "  [Locked: 30 min in Pluto campaign]".to_owned()
+                    "  [Locked: Uranus finale or 30 min in Pluto]".to_owned()
                 } else {
                     format!("  [Locked until {}]", library.games[index].unlock_after
                         .as_ref().expect("locked game has an authored prerequisite").mission_id)
@@ -9182,6 +9192,23 @@ fn read_fish_tank_unlocked(path: &Path) -> io::Result<bool> {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     }
+}
+
+#[cfg(feature = "client")]
+fn original_uranus_finale(
+    preparation: Option<bees_host::presentation::NativeCampaignPreparation>,
+) -> bool {
+    matches!(preparation, Some(bees_host::presentation::NativeCampaignPreparation::UranusNewThreat))
+}
+
+#[cfg(feature = "client")]
+fn fish_tank_unlocked_for_career(
+    career_root: &Path, completed_finale: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<bool> {
+    if read_fish_tank_unlocked(&fish_tank_unlock_file(career_root))? {
+        return Ok(true);
+    }
+    completed_finale()
 }
 
 fn publish_fish_tank_unlock(path: &Path) -> io::Result<()> {
