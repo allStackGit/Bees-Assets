@@ -1039,7 +1039,7 @@ pub(super) fn draw_dialogue_portrait(
         "Oviya" => 3, "Marco" => 4, "Yoshiko" => 5,
         "Joey" => 6, "Wesley" => 7, "Alejandra" => 8,
         "Emilia" => 9, "Fritz" => 10, "Marge" => 11,
-        "Barge Pilot" => 12, "AMI" => 13,
+        "Barge Pilot" => 12, "AMI" | "A.M.I." => 13,
         _ => return false,
     };
     let Some(sprite) = source_dialogue_portraits()

@@ -1,6 +1,17 @@
-//! Authored Titania dialogue from CutsceneManager.cs and CampaignDialogueOverrides.cs.
+//! Authored dialogue from CutsceneManager.cs and CampaignDialogueOverrides.cs.
 
 use bees_gameplay::campaign_dialogue::{CampaignCue, UploadMilestone};
+
+/// Source CutsceneManager.EasterEggLines, presented outside story Levels.
+#[cfg(feature = "client")]
+pub(crate) const AMBIENT_DIALOGUE: [(&str, &str); 6] = [
+    ("Wesley", "You really should be playing Pikmin 2 instead."),
+    ("Marco", "I'm just hoping that this gets Richard Hammond to notice me."),
+    ("Fritz", "Jeremy has nothing on Dee when it comes to the social game which is really the crux of the show, but in season four thousand six hundred and twenty, the meta really changed..."),
+    ("Samuel", "Have you heard of my new game? It's called The Folk and there's an eclectic assortment of mysteriously transformed animals from all over Montana."),
+    ("A.M.I.", "I've never actually played a video game in my life, I just really like Bees."),
+    ("Alejandra", "Si este juego no está completamente traducido al español, ahogaré a mi esposo en su propio batido."),
+];
 
 // Tom's first sighting begins the source fleet reveal.
 pub(crate) const PLUTO_FINALE_REVEAL_LINE: usize = 2;

@@ -13823,6 +13823,7 @@ fn run_battle(
             "striker_bomb_indicators_drawn": client.striker_bomb_indicators_drawn,
             "scout_beacon_charge_bar_draws": client.scout_beacon_charge_bar_draws,
             "campaign_mining_progress_draws": client.campaign_mining_progress_draws,
+            "ambient_dialogue_presentations": client.ambient_dialogue_presentations,
             "minimap_camera_moves": client.minimap_camera_moves,
             "camera_pan_frames": client.camera_pan_frames,
             "spectator_follow_frames": client.spectator_follow_frames,

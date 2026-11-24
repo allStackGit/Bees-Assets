@@ -2,6 +2,8 @@
 //! Camera/inspection stay local; typed player moves carry world/episode
 //! identity to the shared host. Policy decisions keep their real model route.
 
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
 use std::time::{Duration, Instant};
 use bees_sim::collision::Aabb;
 use bees_sim::simulation::WorldId;
@@ -69,6 +71,61 @@ impl NativeResultControls {
             Self::PlayAgainOrWatch => "Enter next round, W watch recording, ",
             Self::WatchAgain => "Enter watch again, ",
         }
+    }
+}
+
+/// The original non-story match timer checks every ten scaled seconds.
+/// Cosmetic choices use a separate window-local random seed from the
+/// native physics/policy random streams and the recorded input trace.
+#[derive(Default)]
+struct AmbientDialogue {
+    clock: Option<(WorldId, u64, u64)>,
+    line: Option<(usize, Instant, bool)>,
+    random: RandomState,
+}
+
+impl AmbientDialogue {
+    fn poll(&mut self, view: &NativeRenderWorldView<'_>, now: Instant, reveal: bool, dismiss: bool)
+        -> bool
+    {
+        use crate::presentation::campaign_dialogue::AMBIENT_DIALOGUE;
+        let interval = (view.tick as f64 * f64::from(view.fixed_step_seconds) / 10.0) as u64;
+        let clock = (view.world_id, view.episode_revision, interval);
+        let next_sample = self.clock.replace(clock).is_some_and(|(world, episode, previous)| {
+            if (world, episode) != (clock.0, clock.1) || interval < previous {
+                self.line = None;
+                return false;
+            }
+            interval > previous
+        });
+        let mut presented = false;
+        if next_sample && self.random.hash_one((clock, 0_u8)) % 100 == 36 {
+            let line = self.random.hash_one((clock, 1_u8)) % AMBIENT_DIALOGUE.len() as u64;
+            self.line = Some((line as usize, now, false));
+            presented = true;
+        }
+        if dismiss {
+            self.line = None;
+        } else if reveal {
+            if let Some((index, began, revealed)) = self.line {
+                let elapsed = now.saturating_duration_since(began).as_secs_f32();
+                if revealed || elapsed * 50.0 >= AMBIENT_DIALOGUE[index].1.chars().count() as f32 {
+                    self.line = None;
+                } else {
+                    self.line = Some((index, began, true));
+                }
+            }
+        }
+        presented && self.line.is_some()
+    }
+
+    fn visible_line(&self, now: Instant) -> Option<(&'static str, &'static str, f32)> {
+        let (index, began, revealed) = self.line?;
+        let (speaker, message) = crate::presentation::campaign_dialogue::AMBIENT_DIALOGUE[index];
+        let elapsed = if revealed { f32::MAX } else {
+            now.saturating_duration_since(began).as_secs_f32()
+        };
+        Some((speaker, message, elapsed))
     }
 }
 
@@ -223,6 +280,8 @@ pub struct NativeClient {
     dialogue_reveal: Option<(u32, usize, Instant)>,
     dialogue_reveal_forced: bool,
     dialogue_visible: bool,
+    ambient_dialogue: AmbientDialogue,
+    pub ambient_dialogue_presentations: u64,
     dialogue_intercom_played: bool,
     pluto_finale_camera: crate::presentation::campaign_dialogue::PlutoFinaleCamera,
     pluto_scout_tutorial: crate::presentation::campaign_dialogue::PlutoScoutTutorial,
@@ -374,6 +433,7 @@ impl NativeClient {
             dialogue_line: 0,
             dialogue_pause_started: None, dialogue_reveal: None,
             dialogue_reveal_forced: false, dialogue_visible: false,
+            ambient_dialogue: AmbientDialogue::default(), ambient_dialogue_presentations: 0,
             dialogue_intercom_played: false,
             pluto_finale_camera: Default::default(),
             pluto_scout_tutorial: Default::default(),
@@ -1280,6 +1340,18 @@ impl NativeClient {
             self.dialogue_reveal_forced = false;
         }
         self.dialogue_visible = dialogue.is_some();
+        let ambient = if !self.playback && self.result_controls.is_none() &&
+            view.terminal_result.is_none() && view.campaign_dialogue.is_none() &&
+            !self.show_controls_help && self.window.is_active()
+        {
+            let reveal = self.window.is_key_pressed(Key::L, KeyRepeat::No);
+            let dismiss = self.window.is_key_pressed(Key::K, KeyRepeat::No);
+            if self.ambient_dialogue.poll(&view, now, reveal, dismiss) {
+                self.audio.campaign_dialogue_presented();
+                self.ambient_dialogue_presentations += 1;
+            }
+            self.ambient_dialogue.visible_line(now)
+        } else { None };
         self.renderer.hide_terminal_banner = dialogue.is_some_and(|(cue, _, _)|
             cue == bees_gameplay::campaign_dialogue::CampaignCue::PlutoAnomalyVictory);
         self.renderer.pluto_finale_reveal = finale_focus.is_some() &&
@@ -2390,6 +2462,8 @@ impl NativeClient {
             } else {
                 self.renderer.draw_campaign_dialogue(speaker, line, elapsed);
             }
+        } else if let Some((speaker, line, elapsed)) = ambient {
+            self.renderer.draw_campaign_dialogue(speaker, line, elapsed);
         }
         // Help is a noninteractive presentation overlay. All underlying
         // authenticated player commands remain disabled until it closes.
