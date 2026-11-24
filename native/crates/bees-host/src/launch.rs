@@ -12045,7 +12045,8 @@ fn run_battle(
             match action {
                 Ok(bees_host::client::NativeClientAction::Wait |
                     bees_host::client::NativeClientAction::WorldChanged |
-                    bees_host::client::NativeClientAction::SideChanged) => continue,
+                    bees_host::client::NativeClientAction::SideChanged |
+                    bees_host::client::NativeClientAction::Result(_)) => continue,
                 Ok(bees_host::client::NativeClientAction::Step) => {
                     client_step_budget = client.pending_steps();
                 },
@@ -13786,20 +13787,22 @@ fn run_battle(
                             preferred_player_side,
                         }));
                     }
+                    NativeClientAction::Result(action) => {
+                        let new_fish_tank_series = fish_tank && action == NativeResultAction::PlayAgain;
+                        let replay_inputs = match action {
+                            NativeResultAction::PlayAgain => None,
+                            NativeResultAction::WatchRecording =>
+                                replay_inputs.map(Path::to_path_buf).or(recorded_inputs),
+                        };
+                        return Ok(Some(BattleRestart {
+                            replay_inputs,
+                            choose_new_squads: false,
+                            switch_to_fish_tank: false,
+                            new_fish_tank_series,
+                            preferred_player_side: None,
+                        }));
+                    }
                     _ => {}
-                }
-                if let Some(action) = client.result_action() {
-                    let new_fish_tank_series = fish_tank && matches!(action, NativeResultAction::PlayAgain);
-                    let replay_inputs = match action {
-                        NativeResultAction::PlayAgain => None,
-                        NativeResultAction::WatchRecording => replay_inputs.map(Path::to_path_buf).or(recorded_inputs),
-                    };
-                    return Ok(Some(BattleRestart {
-                        replay_inputs,choose_new_squads:false,
-                        switch_to_fish_tank: false,
-                        new_fish_tank_series,
-                        preferred_player_side:None,
-                    }));
                 }
             }
         }

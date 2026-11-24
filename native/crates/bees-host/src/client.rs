@@ -25,13 +25,41 @@ pub enum NativeClientAction {
     Wait, Step, Quit, Restart, ChooseNewSquads, SwitchSides { from_side:i32 },
     WorldChanged, SideChanged, SwitchToFishTank,
     SaveLevel { name: String },
+    Result(NativeResultAction),
     Input { action: NativePlayerInput, step: bool },
 }
 
 #[derive(Clone, Copy)]
 pub enum NativeResultControls { Close, PlayAgain, PlayAgainOrWatch, WatchAgain }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeResultAction { PlayAgain, WatchRecording }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResultCommand {
+    Play(NativeResultAction),
+    ChooseSquads,
+    SwitchSides(i32),
+    Save,
+    Close,
+}
+
+impl ResultCommand {
+    fn row(self, controls: NativeResultControls) -> (&'static str, Key) {
+        match self {
+            Self::Play(NativeResultAction::PlayAgain) => ("Enter: play again", Key::Enter),
+            Self::Play(NativeResultAction::WatchRecording)
+                if matches!(controls, NativeResultControls::WatchAgain) =>
+                    ("Enter: watch again", Key::Enter),
+            Self::Play(NativeResultAction::WatchRecording) =>
+                ("W: watch recording", Key::W),
+            Self::ChooseSquads => ("B: choose new squads", Key::B),
+            Self::SwitchSides(_) => ("Z: switch factions", Key::Z),
+            Self::Save => ("L: save level setup", Key::L),
+            Self::Close => ("Esc: exit", Key::Escape),
+        }
+    }
+}
 
 impl NativeResultControls {
     fn hint(self) -> &'static str {
@@ -174,6 +202,7 @@ pub struct NativeClient {
     /// same completed physical match accounting as the remote receipts.
     match_summary_visible: bool,
     match_summary: Option<(WorldId,u64,i32,Vec<String>)>,
+    result_press: Option<(WorldId, u64, ResultCommand)>,
     /// Already committed outcome rewards. These aren't inferred from
     /// in-game mining cargo or client-side asset counts.
     campaign_ending_awards: Option<(usize,u64)>,
@@ -333,6 +362,7 @@ impl NativeClient {
             input_feedback: "",
             result_controls: None,
             match_summary_visible: false, match_summary: None,
+            result_press: None,
             campaign_ending_awards: None,
             playback: false, fish_tank_series: None, fish_tank_history: None,
             fish_tank_offer: false, fish_tank_offer_press: None,
@@ -562,6 +592,11 @@ impl NativeClient {
         self.result_controls = Some(controls);
         self.match_summary_visible = true;
         self.match_summary = None;
+        self.result_press = None;
+        self.battle_menu_open = false;
+        self.controls_open = false;
+        self.show_controls_help = false;
+        self.codex_open = false;
         // The original ShowLevelEndedDialogue resets Time.timeScale to 1.
         // Never carry accelerated playback into an unrelated next battle.
         self.game_speed = 0;
@@ -614,24 +649,22 @@ impl NativeClient {
             self.dialogue_line >= crate::presentation::campaign_dialogue::briefing_line_count(cue)
     }
 
-    pub fn result_action(&self) -> Option<NativeResultAction> {
-        if self.dialogue_visible || self.level_name_input.is_some() ||
-            self.show_controls_help || !self.window.is_active()
-        {
-            return None;
-        }
-        let controls = self.result_controls?;
-        if matches!(controls, NativeResultControls::PlayAgainOrWatch) &&
-            self.window.is_key_pressed(Key::W, KeyRepeat::No)
-        {
-            return Some(NativeResultAction::WatchRecording);
-        }
-        if !self.window.is_key_pressed(Key::Enter, KeyRepeat::No) { return None; }
-        match controls {
-            NativeResultControls::Close => None,
-            NativeResultControls::PlayAgain | NativeResultControls::PlayAgainOrWatch => Some(NativeResultAction::PlayAgain),
-            NativeResultControls::WatchAgain => Some(NativeResultAction::WatchRecording),
-        }
+    fn result_commands(
+        &self, controls: NativeResultControls, side: Option<i32>, terminal: bool,
+    ) -> impl Iterator<Item = ResultCommand> + Clone + use<> {
+        use self::NativeResultAction::{PlayAgain, WatchRecording};
+        use self::NativeResultControls as Controls;
+        [
+            matches!(controls, Controls::PlayAgain | Controls::PlayAgainOrWatch)
+                .then_some(ResultCommand::Play(PlayAgain)),
+            matches!(controls, Controls::WatchAgain | Controls::PlayAgainOrWatch)
+                .then_some(ResultCommand::Play(WatchRecording)),
+            (terminal && self.allow_new_squads).then_some(ResultCommand::ChooseSquads),
+            side.filter(|&side| terminal && self.allow_new_squads && matches!(side, 1 | 2))
+                .map(ResultCommand::SwitchSides),
+            (terminal && self.allow_freeplay_save).then_some(ResultCommand::Save),
+            Some(ResultCommand::Close),
+        ].into_iter().flatten()
     }
 
     /// Collect the authoritative transient sound cues during every
@@ -674,6 +707,7 @@ impl NativeClient {
             self.left_was_down = self.window.get_mouse_down(MouseButton::Left);
             self.right_was_down = self.window.get_mouse_down(MouseButton::Right);
             self.battle_menu_press = None;
+            self.result_press = None;
             self.spectator_press = None;
             self.selection_drag = None;
             self.renderer.selection_box = None;
@@ -811,7 +845,7 @@ impl NativeClient {
             } else if self.renderer.show_shooting_menu {
                 self.renderer.show_shooting_menu = false;
                 self.shooting_press = None;
-            } else if self.playback || view.terminal_result.is_some() {
+            } else if self.result_controls.is_some() || self.playback || view.terminal_result.is_some() {
                 return Ok(NativeClientAction::Quit);
             } else {
                 self.battle_menu_open = true;
@@ -962,27 +996,62 @@ impl NativeClient {
                 _ => {},
             }
         }
-        if self.result_controls.is_some() && view.terminal_result.is_some() &&
-            !self.show_controls_help && !self.dialogue_visible && self.window.is_active()
+        let mut result_hover = None;
+        if let Some(controls) = self.result_controls.filter(|_| !self.show_controls_help &&
+            !self.dialogue_visible && self.window.is_active())
         {
             if self.window.is_key_pressed(Key::F5, KeyRepeat::No) {
                 self.match_summary_visible = !self.match_summary_visible;
+                self.result_press = None;
             }
-            if self.allow_new_squads && self.window.is_key_pressed(Key::B, KeyRepeat::No) {
-                return Ok(NativeClientAction::ChooseNewSquads);
+            let side = view.player_authority.player_viewer_side();
+            let mut commands = self.result_commands(controls, side, view.terminal_result.is_some());
+            let summary_rows = self.match_summary.as_ref()
+                .filter(|(world, revision, owner, _)| {
+                    (*world, *revision, *owner) ==
+                        (view.world_id, view.episode_revision, side.unwrap_or(0))
+                })
+                .map(|(_, _, _, lines)| lines.len());
+            if let Some(rows) = summary_rows.filter(|_| self.match_summary_visible) {
+                result_hover = self.window.get_mouse_pos(MouseMode::Discard).and_then(|(x, y)| {
+                    let total = rows + commands.clone().count();
+                    self.renderer.help_panel_row_at(x, y, total)
+                        .and_then(|row| row.checked_sub(rows))
+                        .and_then(|row| commands.clone().nth(row))
+                });
             }
-            if self.allow_new_squads && self.window.is_key_pressed(Key::Z, KeyRepeat::No) {
-                if let Some(side) = view.player_authority.player_viewer_side()
-                    .filter(|&side| matches!(side, 1 | 2))
-                {
-                    return Ok(NativeClientAction::SwitchSides { from_side: side });
+            let left = self.window.get_mouse_down(MouseButton::Left);
+            let hover_target = result_hover.map(|command|
+                (view.world_id, view.episode_revision, command));
+            let clicked = if left && !self.left_was_down {
+                self.result_press = hover_target;
+                None
+            } else if !left && self.left_was_down {
+                self.result_press.take()
+                    .filter(|pressed| Some(*pressed) == hover_target)
+                    .map(|(_, _, command)| command)
+            } else {
+                None
+            };
+            self.left_was_down = left;
+            let command = commands.find(|command|
+                self.window.is_key_pressed(command.row(controls).1, KeyRepeat::No))
+                .or(clicked);
+            match command {
+                Some(ResultCommand::Play(action)) => return Ok(NativeClientAction::Result(action)),
+                Some(ResultCommand::ChooseSquads) => return Ok(NativeClientAction::ChooseNewSquads),
+                Some(ResultCommand::SwitchSides(from_side)) =>
+                    return Ok(NativeClientAction::SwitchSides { from_side }),
+                Some(ResultCommand::Save) => {
+                    self.level_name_input = Some(String::new());
+                    self.next_step = Instant::now();
+                    return Ok(NativeClientAction::Wait);
                 }
+                Some(ResultCommand::Close) => return Ok(NativeClientAction::Quit),
+                None => {}
             }
-            if self.allow_freeplay_save && self.window.is_key_pressed(Key::L, KeyRepeat::No) {
-                self.level_name_input = Some(String::new());
-                self.next_step = Instant::now();
-                return Ok(NativeClientAction::Wait);
-            }
+        } else {
+            self.result_press = None;
         }
         if self.window.is_key_pressed(Key::F1, KeyRepeat::No) &&
             self.held_fire_target.is_none() && !self.battle_menu_open
@@ -2327,22 +2396,24 @@ impl NativeClient {
         } else if self.show_controls_help {
             self.renderer.draw_controls_help(self.controls.wasd_camera(), spectator);
         } else if let Some(controls) = self.result_controls.filter(|_| self.match_summary_visible) {
-            if let Some(result) = view.terminal_result {
-                let owner = view.player_authority.player_viewer_side().unwrap_or(0);
-                let key = (view.world_id,view.episode_revision,owner);
-                if self.match_summary.as_ref().is_none_or(|(world,revision,side,_)|
-                    (*world,*revision,*side)!=key)
-                {
-                    let mut summary=vec![
-                        "BATTLE SUMMARY / ORIGINAL MATCH COUNTS".to_owned(),
+            let side = view.player_authority.player_viewer_side();
+            let owner = side.unwrap_or(0);
+            let key = (view.world_id, view.episode_revision, owner);
+            if self.match_summary.as_ref().is_none_or(|(world, revision, side, _)|
+                (*world, *revision, *side) != key)
+            {
+                let mut summary = Vec::new();
+                if let Some(result) = view.terminal_result {
+                    summary.extend([
+                        "BATTLE SUMMARY".to_owned(),
                         format!("{} - {}",
                             crate::presentation::battle_outcome_label(result),
-                            crate::presentation::battle_outcome_reason(&view,result)),
-                        format!("Duration: {:.1} s",result.duration_seconds),
-                    ];
-                    if let Some((score,counts))=view.player_match_for_side(owner) {
+                            crate::presentation::battle_outcome_reason(&view, result)),
+                        format!("Duration: {:.1} s", result.duration_seconds),
+                    ]);
+                    if let Some((score, counts)) = view.player_match_for_side(owner) {
                         summary.push(format!("Score: {score:+}"));
-                        if let Some((lost,returned,destroyed))=counts {
+                        if let Some((lost, returned, destroyed)) = counts {
                             summary.push(format!("Ships destroyed: {destroyed}"));
                             summary.push(format!("Ships safely returned: {returned}"));
                             summary.push(format!("Ships lost: {lost}"));
@@ -2350,54 +2421,40 @@ impl NativeClient {
                     } else {
                         summary.push("No owned player score for this battle".into());
                     }
-                    if let Some(mined)=view.minerals_mined_for_side(owner) {
+                    if let Some(mined) = view.minerals_mined_for_side(owner) {
                         summary.push(format!("Minerals physically mined: {mined}"));
                     }
-                    if let Some((ships,minerals))=self.campaign_ending_awards {
+                    if let Some((ships, minerals)) = self.campaign_ending_awards {
                         summary.push(format!("New FleetShips received: {ships}"));
                         summary.push(format!("Minerals received: {minerals}"));
                     }
-                    summary.push(" ".into());
-                    let advance = match controls {
-                        NativeResultControls::Close => "Esc: exit",
-                        NativeResultControls::PlayAgain => "Enter: play again  |  Esc: exit",
-                        NativeResultControls::PlayAgainOrWatch =>
-                            "Enter: play again  |  W: watch recording  |  Esc: exit",
-                        NativeResultControls::WatchAgain => "Enter: watch again  |  Esc: exit",
-                    };
-                    summary.push(advance.into());
-                    if self.allow_new_squads {
-                        summary.push(if matches!(owner, 1 | 2) {
-                            "B: choose new squads  |  Z: switch factions"
-                        } else {
-                            "B: choose new squads"
-                        }.into());
+                    if self.allow_freeplay_save && matches!(self.input_feedback,
+                        "Named Level saved to FreePlay library" | "FreePlay level could not be saved")
+                    {
+                        summary.push(self.input_feedback.into());
                     }
-                    if self.allow_freeplay_save {
-                        summary.push("L: save level setup".into());
-                        if matches!(self.input_feedback,
-                            "Named Level saved to FreePlay library" | "FreePlay level could not be saved")
-                        {
-                            summary.push(self.input_feedback.into());
-                        }
-                    }
-                    summary.push("F5: hide/show this summary".into());
-                    self.match_summary=Some((
-                        view.world_id,view.episode_revision,owner,summary,
-                    ));
+                } else {
+                    summary.push("RECORDING COMPLETE".into());
                 }
-                if let Some((_,_,_,lines))=&self.match_summary {
-                    // The cached result has a fixed small number of
-                    // original scoreboard fields. Borrow them directly;
-                    // no allocation is required on repeated render frames.
-                    let mut rows=[""; 16];
-                    let mut count=0;
-                    for line in lines.iter().take(rows.len()) {
-                        rows[count]=line.as_str();
-                        count+=1;
-                    }
-                    self.renderer.draw_match_summary(&rows[..count]);
+                summary.push("F5: hide/show this summary".into());
+                self.match_summary = Some((key.0, key.1, key.2, summary));
+            }
+            if let Some((_, _, _, lines)) = &self.match_summary {
+                // Borrow cached scoreboard fields and static action labels.
+                let mut rows = [""; 18];
+                for (slot, line) in rows.iter_mut().zip(lines) {
+                    *slot = line.as_str();
                 }
+                let mut count = lines.len();
+                let mut highlighted = None;
+                for command in self.result_commands(controls, side, view.terminal_result.is_some()) {
+                    if result_hover == Some(command) {
+                        highlighted = Some(count);
+                    }
+                    rows[count] = command.row(controls).0;
+                    count += 1;
+                }
+                self.renderer.draw_match_summary(&rows[..count], highlighted);
             }
         }
         self.render_wall_seconds += render_started.elapsed().as_secs_f64();

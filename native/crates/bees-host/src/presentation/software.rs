@@ -4376,14 +4376,29 @@ impl NativeSoftwareRenderer {
         pixels: &mut [u32], width: usize, height: usize,
         lines: &[&str], sections: &[usize],
     ) {
-        if width < 490 || height < 400 || pixels.len() != width * height {
-            return;
-        }
+        Self::draw_help_panel_with_highlight(pixels, width, height, lines, sections, None);
+    }
+
+    #[cfg(feature = "client")]
+    fn help_panel_bounds(width: usize, height: usize, rows: usize)
+        -> Option<(usize, usize, usize, usize)>
+    {
+        if width < 490 || height < 400 { return None; }
+        let panel_height = (rows * (text::HEIGHT + 5) + 28).min(height);
+        let panel_width = (width - 40).min(875);
+        Some(((width - panel_width) / 2, (height - panel_height) / 2,
+            panel_width, panel_height))
+    }
+
+    #[cfg(feature = "client")]
+    fn draw_help_panel_with_highlight(
+        pixels: &mut [u32], width: usize, height: usize,
+        lines: &[&str], sections: &[usize], highlighted: Option<usize>,
+    ) {
+        if pixels.len() != width * height { return; }
+        let Some((left, top, panel_width, panel_height)) =
+            Self::help_panel_bounds(width, height, lines.len()) else { return; };
         let line_height = text::HEIGHT + 5;
-        let panel_height = (lines.len() * line_height + 28).min(height);
-        let panel_width = width.saturating_sub(40).min(875);
-        let left = (width - panel_width) / 2;
-        let top = (height - panel_height) / 2;
         for y in top..top + panel_height {
             pixels[y * width + left..y * width + left + panel_width]
                 .fill(if y < top + 3 { 0x5985aa } else { 0x101c2b });
@@ -4391,7 +4406,13 @@ impl NativeSoftwareRenderer {
         for (index, line) in lines.iter().enumerate() {
             let y = top + 12 + index * line_height;
             if y + text::HEIGHT > top + panel_height { break; }
-            let color = if index == 0 { [239, 247, 255] }
+            let color = if highlighted == Some(index) {
+                for row in y.saturating_sub(2)..(y + text::HEIGHT + 3).min(top + panel_height) {
+                    pixels[row * width + left + 12..row * width + left + panel_width - 12]
+                        .fill(0x294763);
+                }
+                [255, 255, 255]
+            } else if index == 0 { [239, 247, 255] }
                 else if sections.contains(&index) { [137, 195, 235] }
                 else { [209, 220, 233] };
             let label = text::fit(line, panel_width.saturating_sub(32));
@@ -4404,10 +4425,23 @@ impl NativeSoftwareRenderer {
     /// only when the result/owner changes; this renderer merely rasterizes
     /// the already committed, read-only physical score counters.
     #[cfg(feature = "client")]
-    pub fn draw_match_summary(&mut self, lines: &[&str]) {
-        Self::draw_help_panel(
-            &mut self.pixels,self.width,self.height,lines,&[0,1],
+    pub fn draw_match_summary(&mut self, lines: &[&str], highlighted: Option<usize>) {
+        Self::draw_help_panel_with_highlight(
+            &mut self.pixels, self.width, self.height, lines, &[0, 1], highlighted,
         );
+    }
+
+    #[cfg(feature = "client")]
+    pub fn help_panel_row_at(&self, x: f32, y: f32, rows: usize) -> Option<usize> {
+        let (left, top, width, height) = Self::help_panel_bounds(self.width, self.height, rows)?;
+        let start = top + 12;
+        if !((left + 12) as f32..(left + width - 12) as f32).contains(&x) ||
+            !(start as f32..(top + height) as f32).contains(&y)
+        {
+            return None;
+        }
+        let row = (y as usize - start) / (text::HEIGHT + 5);
+        (row < rows).then_some(row)
     }
 
     /// Local settings draw into the existing window framebuffer. Gameplay
