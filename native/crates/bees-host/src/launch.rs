@@ -1817,6 +1817,7 @@ const USAGE: &str = "Usage: bees [play|run|serve] <run.json> [--output-dir <new-
 
 struct BattleRestart {
     replay_inputs: Option<PathBuf>,
+    switch_to_fish_tank: bool,
     /// The original FreePlay "Choose New Squads" returns to the actual
     /// authored fleet builder after the current World is fully retired.
     choose_new_squads: bool,
@@ -1826,7 +1827,15 @@ struct BattleRestart {
 }
 
 #[derive(Clone, Copy)]
+struct FishTankLibraryTarget<'a> {
+    save_root: &'a Path,
+    game_id: &'a str,
+    config: &'a Path,
+}
+
+#[derive(Clone, Copy)]
 struct CampaignMission<'a> {
+    fish_tank_target: Option<FishTankLibraryTarget<'a>>,
     campaign_id: &'a str,
     mission_id: &'a str,
     player_side: i32,
@@ -2017,6 +2026,7 @@ impl CampaignReplaySetup {
     // saved setup contains the original run's frozen victory rewards.
     fn mission(&self) -> CampaignMission<'_> {
         CampaignMission {
+            fish_tank_target: None,
             campaign_id: &self.campaign_id,
             mission_id: &self.mission_id,
             player_side: self.player_side,
@@ -2956,7 +2966,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             }
             let output = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
             if args.next().is_some() { return Err(invalid(USAGE).into()); }
-            return run_menu(&catalog, &output, false);
+            return run_menu(&catalog, &output, false, None);
         }
         #[cfg(not(feature = "client"))]
         return Err(invalid("The battle menu requires building with --features client").into());
@@ -3059,6 +3069,16 @@ fn run_session_with_queen_access(
             }
             active
         }))? {
+        #[cfg(feature = "client")]
+        if restart.switch_to_fish_tank {
+            let target = mission.and_then(|mission| mission.fish_tank_target)
+                .ok_or_else(|| invalid("the current campaign library has no Fish Tank"))?;
+            run_library_quick_battle(
+                target.save_root, target.game_id, target.config,
+                original_queen, original_factory, sources,
+            )?;
+            break;
+        }
         // The result screen may launch a rematch without returning to the
         // campaign menu. The initial career projection is still pinned in
         // this session, so do not issue an already-committed reward twice.
@@ -3688,6 +3708,7 @@ fn launch_catalog_battle(
     output_root: &Path,
     next_number: &mut u64,
     interactive: bool,
+    fish_tank_target: Option<FishTankLibraryTarget<'_>>,
 ) -> Result<PathBuf, Box<dyn Error>> {
     let _writer = battle_catalog::CampaignWriterLease::acquire(output_root)?;
     // Reconstruct progress after obtaining exclusive ownership so a menu
@@ -3763,8 +3784,10 @@ fn launch_catalog_battle(
                 "mission_id": chosen.id,
                 "run": output,
             }));
+            let mut mission = prior.recovery_mission()?;
+            mission.fish_tank_target = fish_tank_target;
             run_session(&prior.source_config, interactive, interactive,
-                Some(output.clone()), None, None, Some(prior.recovery_mission()?))?;
+                Some(output.clone()), None, None, Some(mission))?;
             return Ok(output);
         }
     }
@@ -3878,6 +3901,7 @@ fn launch_catalog_battle(
     let codex_known = catalog.codex_known_types(&progress);
     let mission = catalog.campaign_id.as_deref().zip(entry.mission.as_ref())
         .map(|(campaign_id, mission)| CampaignMission {
+            fish_tank_target,
             campaign_id, mission_id: &mission.id, player_side: mission.player_side,
             codex_known: codex_known.as_deref(),
             met_scientists: mission.met_scientists_after.as_deref()
@@ -5587,7 +5611,7 @@ fn run_all_campaign_missions(
             )).into());
         }
         let run = launch_catalog_battle(
-            &catalog, entry, root, output_root, &mut number, false,
+            &catalog, entry, root, output_root, &mut number, false, None,
         )?;
         let summary: Value = serde_json::from_slice(
             &fs::read(run.join("rollout-summary.json"))?,
@@ -5676,7 +5700,7 @@ fn run_campaign_mission(
 
     let mut number = 0_u64;
     launch_catalog_battle(&catalog, entry, root,
-        output_root, &mut number, false).map(|_| ())
+        output_root, &mut number, false, None).map(|_| ())
 }
 
 /// Offer original editable FleetShips from the selected upcoming routes,
@@ -7094,7 +7118,7 @@ fn run_library_host(settings: &NativeSavedHost, save_root: &Path,
         // unlocks and interrupted-World recovery. It returns a mission ID,
         // never starts another physics simulation in the parent window.
         let Some((mission_id, side)) =
-            run_campaign_game_menu(&games[index], &career_root, true, false)?
+            run_campaign_game_menu(&games[index], &career_root, true, false, None)?
         else { return Ok(()) };
         if !tokens.contains_key(&side.to_string()) {
             return Err(invalid("multiplayer host has no token for the campaign player side").into());
@@ -8326,9 +8350,16 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                 )
             })()
         } else if matches!(game_kind, "campaign" | "challenge") {
+            let fish_tank_target = if game_kind == "campaign" {
+                library.games.iter().zip(&games).find_map(|(game, config)| {
+                    game.unlock_after_playtime.as_ref()
+                        .filter(|gate| gate.campaign_id == game_id)
+                        .map(|_| FishTankLibraryTarget { save_root, game_id: &game.id, config })
+                })
+            } else { None };
             run_menu(&games[index], &save_root.join(
                 if game_kind == "challenge" { "challenges" } else { "campaigns" }
-            ).join(game_id), bee_queen_unlocked)
+            ).join(game_id), bee_queen_unlocked, fish_tank_target)
         } else {
             run_library_quick_battle(
                 save_root, game_id, &games[index],
@@ -8400,8 +8431,9 @@ fn show_original_challenge_completion(
 #[cfg(feature = "client")]
 fn run_menu(
     catalog_path: &Path, output_root: &Path, bee_queen_unlocked: bool,
+    fish_tank_target: Option<FishTankLibraryTarget<'_>>,
 ) -> Result<(), Box<dyn Error>> {
-    run_campaign_game_menu(catalog_path, output_root, false, bee_queen_unlocked)?;
+    run_campaign_game_menu(catalog_path, output_root, false, bee_queen_unlocked, fish_tank_target)?;
     Ok(())
 }
 
@@ -8413,6 +8445,7 @@ fn run_menu(
 fn run_campaign_game_menu(
     catalog_path: &Path, output_root: &Path, hosted: bool,
     bee_queen_unlocked: bool,
+    fish_tank_target: Option<FishTankLibraryTarget<'_>>,
 ) -> Result<Option<(String, i32)>, Box<dyn Error>> {
     use bees_host::game_audio::NativeUiFeedback;
     use bees_host::presentation::{
@@ -8475,7 +8508,7 @@ fn run_campaign_game_menu(
             let prior_matches = progress.career_match_results().played;
             let prior_challenge_complete = progress.completed("challenge-09");
             let result = launch_catalog_battle(
-                &catalog, entry, root, output_root, &mut number, true,
+                &catalog, entry, root, output_root, &mut number, true, fish_tank_target,
             );
             progress = catalog.load_progress(output_root)?;
             launch_failed = result.is_err();
@@ -9212,7 +9245,7 @@ fn run_campaign_game_menu(
         let prior_matches = progress.career_match_results().played;
         let prior_challenge_complete = progress.completed("challenge-09");
         let result = launch_catalog_battle(
-            &catalog, entry, root, output_root, &mut number, true,
+            &catalog, entry, root, output_root, &mut number, true, fish_tank_target,
         );
         if entry.mission.is_some() { progress = catalog.load_progress(output_root)?; }
         launch_failed = result.is_err();
@@ -11280,6 +11313,8 @@ fn run_battle(
     #[cfg(feature = "client")]
     let mut restart_requested = false;
     #[cfg(feature = "client")]
+    let mut switch_to_fish_tank = false;
+    #[cfg(feature = "client")]
     let mut choose_new_squads = false;
     #[cfg(feature = "client")]
     let mut preferred_player_side:Option<i32>=None;
@@ -12036,6 +12071,12 @@ fn run_battle(
                     restart_requested = true;
                     break;
                 },
+                Ok(bees_host::client::NativeClientAction::SwitchToFishTank) => {
+                    user_closed = true;
+                    restart_requested = true;
+                    switch_to_fish_tank = true;
+                    break;
+                }
                 Ok(bees_host::client::NativeClientAction::Quit) => { user_closed = true; break; },
                 Err(error) => { failed_window = Some(format!("native window: {error}")); break; },
             }
@@ -12180,7 +12221,7 @@ fn run_battle(
                 // Source FishTankTrigger's 1800-second ScaledTimer runs in
                 // Pluto I-IV only. Use actual fixed Level ticks, never idle
                 // wall time, a paused UI, or cumulative separate battles.
-                if pluto && live.fixed_step_seconds > 0.0 &&
+                if pluto && live.terminal_result.is_none() && live.fixed_step_seconds > 0.0 &&
                     live.tick as f64 * f64::from(live.fixed_step_seconds) >=
                         1800.0 - f64::from(live.fixed_step_seconds) * 0.5
                 {
@@ -12195,7 +12236,13 @@ fn run_battle(
                             }));
                             #[cfg(feature = "client")]
                             if let Some(client) = client.as_mut() {
-                                client.report_move("Fish Tank unlocked");
+                                if remote.is_none() && mission.is_some_and(|mission|
+                                    mission.fish_tank_target.is_some())
+                                {
+                                    client.offer_fish_tank();
+                                } else {
+                                    client.report_move("Fish Tank unlocked");
+                                }
                             }
                         }
                         Err(error) => {
@@ -13702,6 +13749,7 @@ fn run_battle(
                     };
                     return Ok(Some(BattleRestart {
                         replay_inputs,choose_new_squads:false,
+                        switch_to_fish_tank: false,
                         preferred_player_side:None,
                     }));
                 }
@@ -13712,7 +13760,7 @@ fn run_battle(
     if restart_requested {
         return Ok(Some(BattleRestart {
             replay_inputs:None,choose_new_squads,
-            preferred_player_side,
+            switch_to_fish_tank, preferred_player_side,
         }));
     }
     Ok(None)

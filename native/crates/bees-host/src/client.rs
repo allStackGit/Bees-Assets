@@ -23,7 +23,7 @@ use bees_sim::geometry::Vec2;
 #[derive(Clone, Debug, PartialEq)]
 pub enum NativeClientAction {
     Wait, Step, Quit, Restart, ChooseNewSquads, SwitchSides { from_side:i32 },
-    WorldChanged, SideChanged,
+    WorldChanged, SideChanged, SwitchToFishTank,
     SaveLevel { name: String },
     Input { action: NativePlayerInput, step: bool },
 }
@@ -183,6 +183,8 @@ pub struct NativeClient {
     /// (total, finished, Bee wins, Human wins, draws)
     fish_tank_series: Option<(u32, u64, crate::presentation::FishTankScore)>,
     fish_tank_history: Option<crate::presentation::FishTankScore>,
+    fish_tank_offer: bool,
+    fish_tank_offer_press: Option<bool>,
     spectator_follow: Option<i64>,
     spectator_press: Option<Vec2>,
     dialogue_sequence: Option<u32>,
@@ -333,6 +335,7 @@ impl NativeClient {
             match_summary_visible: false, match_summary: None,
             campaign_ending_awards: None,
             playback: false, fish_tank_series: None, fish_tank_history: None,
+            fish_tank_offer: false, fish_tank_offer_press: None,
             spectator_follow: None, spectator_press: None,
             dialogue_sequence: None,
             dialogue_line: 0,
@@ -564,6 +567,11 @@ impl NativeClient {
     }
     pub fn set_playback(&mut self) { self.playback = true; }
 
+    pub fn offer_fish_tank(&mut self) {
+        self.fish_tank_offer = true;
+        self.fish_tank_offer_press = None;
+    }
+
     pub fn set_fish_tank_history(&mut self, history: Option<crate::presentation::FishTankScore>) {
         self.fish_tank_history = history;
     }
@@ -686,6 +694,42 @@ impl NativeClient {
         self.renderer.spectator_mode = spectator;
         self.renderer.show_campaign_tooltips = self.controls.show_campaign_tooltips();
         self.renderer.pluto_control_tip_focus = None;
+        if self.fish_tank_offer {
+            self.audio.set_paused(true);
+            let hovered = self.window.get_mouse_pos(MouseMode::Discard)
+                .and_then(|(x, y)| self.renderer.fish_tank_offer_hit(x, y));
+            let left_down = self.window.get_mouse_down(MouseButton::Left);
+            let active = self.window.is_active();
+            if !active || resized { self.fish_tank_offer_press = None; }
+            else if left_down && !self.left_was_down { self.fish_tank_offer_press = hovered; }
+            let clicked = if active && !left_down && self.left_was_down {
+                self.fish_tank_offer_press.take().filter(|&pressed| Some(pressed) == hovered)
+            } else { None };
+            self.left_was_down = left_down;
+            self.right_was_down = self.window.get_mouse_down(MouseButton::Right);
+            self.selection_drag = None;
+            self.renderer.selection_box = None;
+            self.right_press = None;
+            self.hud_press = None;
+            self.squad_tab_press = None;
+            self.minimap_dragging = false;
+            self.next_step = Instant::now();
+            self.previous_frame = self.next_step;
+            if active && (clicked == Some(true) || self.window.is_key_pressed(Key::Y, KeyRepeat::No)) {
+                self.fish_tank_offer = false;
+                return Ok(NativeClientAction::SwitchToFishTank);
+            }
+            if active && (clicked == Some(false) || self.window.is_key_pressed(Key::N, KeyRepeat::No) ||
+                self.window.is_key_pressed(Key::Escape, KeyRepeat::No))
+            {
+                self.fish_tank_offer = false;
+                self.input_feedback = "Fish Tank is available in the game library";
+            }
+            self.renderer.render(&view, bounds);
+            self.renderer.draw_fish_tank_offer(hovered);
+            self.window.update_with_buffer(self.renderer.pixels(), window_width, window_height)?;
+            return Ok(if self.window.is_open() { NativeClientAction::Wait } else { NativeClientAction::Quit });
+        }
         if let Some((world, revision, side)) = self.surrender_confirmation {
             if (world, revision) != (view.world_id, view.episode_revision) ||
                 view.player_authority.player_viewer_side() != Some(side) ||

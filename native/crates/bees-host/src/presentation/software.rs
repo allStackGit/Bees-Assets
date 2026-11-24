@@ -4940,6 +4940,58 @@ impl NativeSoftwareRenderer {
     }
 
     #[cfg(feature = "client")]
+    fn fish_tank_offer_layout(&self) -> Option<(tactical_hud::HudRect, [tactical_hud::HudRect; 2])> {
+        let width = self.width.saturating_sub(20).min(470);
+        let height = 125;
+        if width < 220 || self.height < height + 20 { return None; }
+        let left = (self.width - width) / 2;
+        let top = (self.height - height) / 2;
+        let panel = tactical_hud::HudRect { left, top, right: left + width, bottom: top + height };
+        let button = |left, right| tactical_hud::HudRect {
+            left, right, top: top + 83, bottom: top + 111,
+        };
+        let middle = left + width / 2;
+        Some((panel, [button(left + 12, middle - 4), button(middle + 4, left + width - 12)]))
+    }
+
+    #[cfg(feature = "client")]
+    pub(crate) fn fish_tank_offer_hit(&self, x: f32, y: f32) -> Option<bool> {
+        let (_, [open, stay]) = self.fish_tank_offer_layout()?;
+        if open.contains(x, y) { Some(true) }
+        else if stay.contains(x, y) { Some(false) }
+        else { None }
+    }
+
+    #[cfg(feature = "client")]
+    pub(crate) fn draw_fish_tank_offer(&mut self, hovered: Option<bool>) {
+        let Some((panel, buttons)) = self.fish_tank_offer_layout() else { return; };
+        let mut fill = |rect: tactical_hud::HudRect, color| {
+            for y in rect.top..rect.bottom {
+                let start = y * self.width;
+                self.pixels[start + rect.left..start + rect.right].fill(color);
+            }
+        };
+        fill(panel, 0x101c2b);
+        for (index, button) in buttons.into_iter().enumerate() {
+            fill(button, if hovered == Some(index == 0) { 0x456c78 } else { 0x263e57 });
+        }
+        let lines = [
+            ("Fish Tank unlocked", 12),
+            ("Open Fish Tank and leave this battle?", 34),
+            ("You can also open it from the game library.", 54),
+        ];
+        let max_width = panel.right - panel.left - 24;
+        for (line, offset) in lines {
+            text::draw_at(&mut self.pixels, self.width, panel.left + 12, panel.top + offset,
+                text::fit(line, max_width), 1, [235, 244, 252]);
+        }
+        for (button, label) in buttons.into_iter().zip(["Open Fish Tank (Y)", "Keep playing (N)"]) {
+            text::draw_at(&mut self.pixels, self.width, button.left + 6, button.top + 8,
+                text::fit(label, button.right - button.left - 12), 1, [235, 244, 252]);
+        }
+    }
+
+    #[cfg(feature = "client")]
     pub(crate) fn draw_surrender_confirmation(&mut self) {
         Self::draw_surrender_panel(&mut self.pixels, self.width, self.height);
     }
