@@ -1717,6 +1717,78 @@ impl NativePhysicalScene {
         self.native_mission.as_ref()
     }
 
+    pub fn freeplay_deployable_squads(&self, side: i32) -> Vec<&NativeSourceSquad> {
+        self.source_squads.iter().filter(|squad|
+            squad.side == side && squad.player_permissions.user_controlled &&
+            squad.is_carrier_squad != Some(true) && !squad.members.is_empty()
+        ).collect()
+    }
+
+    /// Complete a saved level's starting roster before constructing the
+    /// World. A Carrier's original free deck follows its physical parent.
+    pub fn select_freeplay_squads(&mut self, side: i32, selected: &[i64])
+        -> Result<(HashSet<i64>, HashSet<i64>), NativeSnapshotError>
+    {
+        let invalid = NativeSnapshotError::InvalidNativeLayout;
+        if !matches!(side, 1 | 2) || self.source_episode.is_some() ||
+            self.source_policy_group.is_some() || !self.source_policy_bindings.is_empty() ||
+            self.native_mission.as_ref().is_some_and(|mission|
+                mission.campaign_dialogue.is_some() || mission.survival.is_some() ||
+                mission.escort.is_some() || mission.target_ship.is_some() ||
+                !mission.reinforcements.is_empty() || !mission.scripted_queues.is_empty())
+        {
+            return Err(invalid("FreePlay deployment requires an editable non-policy fleet"));
+        }
+        let candidates = self.freeplay_deployable_squads(side);
+        let eligible = candidates.iter().map(|squad| squad.item_id).collect::<HashSet<_>>();
+        let keep = selected.iter().copied().collect::<HashSet<_>>();
+        if keep.is_empty() || keep.len() != selected.len() || !keep.is_subset(&eligible) {
+            return Err(invalid("select at least one distinct squad from the original player fleet"));
+        }
+        let mut omitted_squads = eligible.difference(&keep).copied().collect::<HashSet<_>>();
+        let mut omitted_ships = candidates.iter()
+            .filter(|squad| omitted_squads.contains(&squad.item_id))
+            .flat_map(|squad| squad.members.iter().copied()).collect::<HashSet<_>>();
+        let mut deck = Vec::new();
+        for entity in &self.entities {
+            let NativeAuthoredEntity::Ship(ship) = entity else { continue; };
+            if Self::authored_carrier_parent(ship).is_some_and(|parent|
+                omitted_ships.contains(&parent))
+            {
+                if ship.side != side {
+                    return Err(invalid("a removed Carrier owns a different faction's deck"));
+                }
+                deck.push(ship.entity_id);
+            }
+        }
+        omitted_ships.extend(deck);
+        if self.source_squads.iter().any(|squad|
+            keep.contains(&squad.item_id) &&
+                squad.members.iter().any(|id| omitted_ships.contains(id)))
+        {
+            return Err(invalid("a selected squad depends on an omitted Carrier"));
+        }
+        self.source_squads.retain_mut(|squad| {
+            if omitted_squads.contains(&squad.item_id) { return false; }
+            let count = squad.members.len();
+            squad.members.retain(|id| !omitted_ships.contains(id));
+            if count > 0 && squad.members.is_empty() {
+                omitted_squads.insert(squad.item_id);
+                return false;
+            }
+            true
+        });
+        self.entities.retain(|entity| !omitted_ships.contains(&entity.entity_id()));
+        for id in &omitted_ships {
+            self.authored_ship_perceptions.remove(id);
+            self.source_vision.remove(id);
+            self.source_formation.remove(id);
+            self.source_policy_inputs.remove(id);
+            self.fleet.omit_initial_ship(*id);
+        }
+        Ok((omitted_squads, omitted_ships))
+    }
+
     /// The career owner may replace source briefing parameters only with
     /// its derived fleet/casualty progression before constructing a World.
     /// No live dialogue is mutated, and the following Level builder still

@@ -243,7 +243,12 @@ pub(super) fn list(
 pub(super) fn list_fleet_builds(save_root: &Path, include_rematches: bool)
     -> io::Result<Vec<RecordedBattle>>
 {
-    let game_id = "fleet-skirmish";
+    list_frozen_battles(save_root, "fleet-skirmish", "Fleet Skirmish", include_rematches)
+}
+
+pub(super) fn list_frozen_battles(
+    save_root: &Path, game_id: &str, title: &str, include_rematches: bool,
+) -> io::Result<Vec<RecordedBattle>> {
     let directory = save_root.join("battles").join(game_id);
     let mut clips = Vec::new();
     let mut sources = HashSet::new();
@@ -256,7 +261,7 @@ pub(super) fn list_fleet_builds(save_root: &Path, include_rematches: bool)
         else { continue; };
         if !include_rematches && !sources.insert(run.clone()) { continue; }
         clips.push(RecordedBattle {
-            title: quick_battle_title("Fleet Skirmish", number, rematch),
+            title: quick_battle_title(title, number, rematch),
             status: "  [Custom replay]".to_owned(),
             game_id: game_id.to_owned(),
             source: RecordedSource::QuickBattle(run),
