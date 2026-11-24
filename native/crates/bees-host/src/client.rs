@@ -181,7 +181,7 @@ pub struct NativeClient {
     /// View-only summary of the authoritative EpisodeFinal ledger for a
     /// local Fish Tank series. The Level still owns physics and results.
     /// (total, finished, Bee wins, Human wins, draws)
-    fish_tank_series: Option<(u32, u64, u64, u64, u64)>,
+    fish_tank_series: Option<(u32, u64, crate::presentation::FishTankScore)>,
     dialogue_sequence: Option<u32>,
     dialogue_line: usize,
     dialogue_pause_started: Option<(u32, usize, Instant)>,
@@ -564,9 +564,9 @@ impl NativeClient {
         &mut self, total: u32, finished: u64, bee_wins: u64,
         human_wins: u64, draws: u64,
     ) {
-        self.fish_tank_series = Some((
-            total, finished, bee_wins, human_wins, draws,
-        ));
+        self.fish_tank_series = Some((total, finished, crate::presentation::FishTankScore {
+            bees: bee_wins, humans: human_wins, draws,
+        }));
     }
 
     pub fn set_freeplay_fog_allowed(&mut self,allowed:bool) {
@@ -2119,6 +2119,12 @@ impl NativeClient {
         self.renderer.pluto_control_tip_focus = dialogue.and_then(|(cue, _, _)|
             crate::presentation::campaign_dialogue::pluto_control_tip_focus(cue, self.dialogue_line));
         let counts = self.renderer.render(&view, self.bounds);
+        if let Some((total, finished, score)) = self.fish_tank_series {
+            let total = u64::from(total);
+            self.renderer.draw_fish_tank_score(
+                view.episode_revision.saturating_add(1).min(total), total, finished, score,
+            );
+        }
         if !briefing && self.controls.show_campaign_tooltips() {
             if let Some(scout) = view.player_authority.player_viewer_side()
                 .and_then(|side| view.pluto_reinforcements_scout_for(side))
@@ -2308,15 +2314,6 @@ impl NativeClient {
                 counts.aim_points, counts.missing_aim_data) }
             else { "off".to_owned() },
         ) };
-        let title = if let Some((total, finished, bees, humans, draws)) =
-            self.fish_tank_series
-        {
-            format!(
-                "{title} | Fish Tank {}/{} | Finished {} | Bees {} Humans {} Draws {}",
-                (view.episode_revision.saturating_add(1)).min(u64::from(total)),
-                total, finished, bees, humans, draws,
-            )
-        } else { title };
         self.window.set_title(&title);
             self.last_title_update = Some(now);
         }

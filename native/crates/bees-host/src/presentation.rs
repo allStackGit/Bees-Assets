@@ -56,6 +56,38 @@ pub use selection::{NativeSquadSelection, NativeSupportMode};
 pub use tactical_hud::HudAction;
 pub(crate) use tactical_hud::retreat_button_rect;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FishTankScore {
+    pub bees: u64,
+    pub humans: u64,
+    pub draws: u64,
+}
+
+#[cfg(feature = "client")]
+fn draw_fish_tank_score(
+    pixels: &mut [u32], stride: usize, field_width: usize,
+    episode: u64, total: u64, finished: u64, score: FishTankScore,
+) {
+    if stride == 0 || field_width > stride || field_width < 220 { return; }
+    let FishTankScore { bees, humans, draws } = score;
+    let heading = format!("Fish Tank  |  Battle {episode}/{total}  |  Finished {finished}");
+    let score = format!("Bees {bees}   Humans {humans}   Draws {draws}");
+    let left = 12;
+    let top = 71;
+    let width = (text::width(&heading, 1).max(text::width(&score, 1)) + 16)
+        .min(field_width - left * 2);
+    let row_height = text::HEIGHT + 4;
+    for row in pixels.chunks_exact_mut(stride)
+        .skip(top).take(row_height * 2 + 10)
+    {
+        row[left..left + width].fill(0x16263b);
+    }
+    text::draw_at(pixels, stride, left + 8, top + 5,
+        text::fit(&heading, width - 16), 1, [198, 231, 248]);
+    text::draw_at(pixels, stride, left + 8, top + 5 + row_height,
+        text::fit(&score, width - 16), 1, [239, 247, 255]);
+}
+
 /// Recognize the released layout independently of the process working directory.
 pub(crate) fn packaged_asset_root() -> Option<std::path::PathBuf> {
     let executable = std::env::current_exe().ok()?;
