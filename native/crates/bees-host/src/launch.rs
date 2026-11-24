@@ -3040,6 +3040,8 @@ enum NativeRoundArchive {
     Nested,
     #[cfg(feature = "client")]
     QuickBattle,
+    #[cfg(feature = "client")]
+    GeneratedBattle,
 }
 
 fn run_session(
@@ -3182,7 +3184,7 @@ fn run_session_with_queen_access(
         }
         #[cfg(feature = "client")]
         if restart.fresh_round.is_some_and(|mode| matches!(mode, NativeBattleScoreMode::FishTank)
-            || matches!(round_archive, NativeRoundArchive::QuickBattle))
+            || matches!(round_archive, NativeRoundArchive::QuickBattle | NativeRoundArchive::GeneratedBattle))
         {
             if let Some((game, _)) = numbered_library_battle(source_output.as_deref()) {
                 let save_root = game.parent().and_then(Path::parent)
@@ -3190,9 +3192,13 @@ fn run_session_with_queen_access(
                 let game_id = game.file_name().and_then(|name| name.to_str())
                     .ok_or_else(|| invalid("quick battle has no library identity"))?;
                 let start = QuickBattleStart::capture(&config_path, false)?;
-                let next = stage_library_quick_battle(
-                    save_root, game_id, &config_path, start.as_ref(),
-                )?;
+                let next = if matches!(round_archive, NativeRoundArchive::GeneratedBattle) {
+                    let start = start.as_ref().ok_or_else(||
+                        invalid("generated rematch requires a frozen battle source"))?;
+                    stage_generated_library_round(save_root, game_id, start)?
+                } else {
+                    stage_library_quick_battle(save_root, game_id, &config_path, start.as_ref())?
+                };
                 println!("{}", json!({
                     "kind": "native_quick_battle_next_round",
                     "source": config_path, "run": next,
@@ -6728,10 +6734,61 @@ fn run_library_quick_battle(
     )
 }
 
-/// Generated fleet/policy matches cannot be recreated by a new menu
-/// choice: that would generate different source ships, controller routes
-/// and model identities. Resume only the archived run physically owned by
-/// this same numbered battle and the matching local/LAN launch mode.
+/// A generated rematch can share its original numbered battle's frozen
+/// scene and model files. Its independent start record still pins the
+/// exact source, and the source must belong to the same game directory.
+#[cfg(feature = "client")]
+fn generated_round_source(game: &Path, start: &QuickBattleStart) -> io::Result<PathBuf> {
+    let game = game.canonicalize()?;
+    let source = &start.source_config;
+    let battle = source.parent().ok_or_else(|| invalid("generated source has no archive"))?;
+    if battle.parent() != Some(game.as_path()) ||
+        battle.file_name().and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("battle-"))
+            .is_none_or(|number| number.len() < 6 ||
+                !number.bytes().all(|byte| byte.is_ascii_digit()) ||
+                number.parse::<u64>().is_err()) ||
+        source.file_name().is_none_or(|name| name != "replay-source-run.json") ||
+        !fs::symlink_metadata(source)?.file_type().is_file() ||
+        source.canonicalize()?.as_path() != source.as_path()
+    {
+        return Err(invalid("generated battle source is outside its frozen game archive"));
+    }
+    Ok(source.clone())
+}
+
+#[cfg(feature = "client")]
+fn stage_generated_library_round(
+    save_root: &Path, game_id: &str, start: &QuickBattleStart,
+) -> Result<PathBuf, Box<dyn Error>> {
+    generated_round_source(&save_root.join("battles").join(game_id), start)?;
+    let output = new_library_battle_output(save_root, game_id)?;
+    save_native_quick_battle_start(&output, start)?;
+    Ok(output)
+}
+
+#[cfg(feature = "client")]
+fn recorded_generated_round_source(folder: &Path, digests: &mut HashMap<PathBuf, String>)
+    -> Option<PathBuf>
+{
+    let marker = folder.join("native-quick-battle-start.json");
+    let meta = fs::symlink_metadata(&marker).ok()?;
+    if !meta.file_type().is_file() || meta.len() > 65536 { return None; }
+    let start = QuickBattleStart::load(&marker).ok()?;
+    let source = generated_round_source(folder.parent()?, &start).ok()?;
+    let digest = match digests.entry(source.clone()) {
+        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            let meta = fs::symlink_metadata(&source).ok()?;
+            if meta.len() > 1024 * 1024 { return None; }
+            entry.insert(format!("{:x}", Sha256::digest(fs::read(&source).ok()?)))
+        }
+    };
+    (digest.as_str() == start.source_sha256.as_str()).then_some(source)
+}
+
+/// Generated fleet/policy matches resume the pinned archived source and
+/// the matching local/LAN launch mode through their own World checkpoint.
 #[cfg(feature = "client")]
 fn recover_generated_library_battle(
     save_root: &Path, game_id: &str, remote_host: bool,
@@ -6750,13 +6807,11 @@ fn recover_generated_library_battle(
         let root = entry.path();
         let run = root.join("run");
         let checkpoint = run.join("native-host-checkpoint.json");
-        let source = root.join("replay-source-run.json");
         let saved_path = root.join("native-quick-battle-start.json");
         // A staged source alone is not a launched World, but a persisted
         // start remains authoritative even when startup died pre-checkpoint.
         if !checkpoint.exists() && !saved_path.exists() { continue; }
-        if run.is_symlink() || checkpoint.is_symlink() ||
-            source.is_symlink() || saved_path.is_symlink() ||
+        if run.is_symlink() || checkpoint.is_symlink() || saved_path.is_symlink() ||
             (checkpoint.exists() && !checkpoint.is_file())
         {
             return Err(invalid("generated battle recovery path is unsafe").into());
@@ -6783,11 +6838,7 @@ fn recover_generated_library_battle(
                 "older generated battle lacks pinned source assets or its first World checkpoint",
             ).into());
         }
-        if !source.is_file() {
-            return Err(invalid(
-                "interrupted generated battle lost its original source archive",
-            ).into());
-        }
+        let source = generated_round_source(&directory, &saved)?;
         let current = QuickBattleStart::capture(&source, remote_host)?
             .ok_or_else(|| invalid(
                 "interrupted generated game no longer enables native World recovery",
@@ -7980,8 +8031,8 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
         let mut reusable_fleets = HashSet::new();
         let saved_fleet_sources = recordings.iter().filter(|recording|
             recording.game_id == fleet_builder::GAME_ID &&
-            matches!(&recording.source, recorded_library::RecordedSource::QuickBattle(_)) &&
-            recording.quick_battle_folder().is_some_and(|root| reusable_fleets.insert(root.to_owned()))
+            matches!(&recording.source, recorded_library::RecordedSource::QuickBattle(source)
+                if reusable_fleets.insert(source.clone()))
         ).collect::<Vec<_>>();
         let saved_fleet_index = rows.len();
         rows.push(BattleMenuRow {
@@ -8120,7 +8171,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                     }));
                     return run_session_with_queen_access(&source, true, true,
                         Some(output), None, None, None, original_queen.as_ref(),
-                        original_factory.as_ref(), &original_fighters, NativeRoundArchive::Nested);
+                        original_factory.as_ref(), &original_fighters, NativeRoundArchive::GeneratedBattle);
                 }
                 let Some(choice) = fleet_builder::choose(
                     save_root, original_queen.as_ref(), original_factory.as_ref(),
@@ -8143,7 +8194,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                 run_session_with_queen_access(
                     &source, true, true, Some(output), None, None, None,
                     original_queen.as_ref(), original_factory.as_ref(),
-                    &original_fighters, NativeRoundArchive::Nested,
+                    &original_fighters, NativeRoundArchive::GeneratedBattle,
                 )
             })()
         } else if reusing_fleet {
@@ -8175,12 +8226,11 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                     // must be completed before another new fleet is minted.
                     return run_session_with_queen_access(&recovery_source, true, true,
                         Some(output), None, None, None, original_queen.as_ref(),
-                        original_factory.as_ref(), &original_fighters, NativeRoundArchive::Nested);
+                        original_factory.as_ref(), &original_fighters, NativeRoundArchive::GeneratedBattle);
                 }
-                let output = new_library_battle_output(save_root, fleet_builder::GAME_ID)?;
                 let start = QuickBattleStart::capture(source, false)?
                     .ok_or_else(|| invalid("saved fleet source is no longer playable"))?;
-                save_native_quick_battle_start(&output, &start)?;
+                let output = stage_generated_library_round(save_root, fleet_builder::GAME_ID, &start)?;
                 println!("{}", json!({
                     "kind": "native_saved_fleet_battle_ready",
                     "source": source, "run": output,
@@ -8189,7 +8239,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                 run_session_with_queen_access(
                     source, true, true, Some(output), None, None, None,
                     original_queen.as_ref(), original_factory.as_ref(),
-                    &original_fighters, NativeRoundArchive::Nested,
+                    &original_fighters, NativeRoundArchive::GeneratedBattle,
                 )
             })()
         } else if reusing_level {
@@ -8493,7 +8543,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                     return run_session_with_queen_access(
                         &source, true, true, Some(output), None, None, None,
                         original_queen.as_ref(), original_factory.as_ref(),
-                        &original_fighters, NativeRoundArchive::Nested,
+                        &original_fighters, NativeRoundArchive::GeneratedBattle,
                     );
                 }
                 let choices = [
@@ -8562,7 +8612,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                 run_session_with_queen_access(
                     &source, true, true, Some(output), None, None, None,
                     original_queen.as_ref(), original_factory.as_ref(),
-                    &original_fighters, NativeRoundArchive::Nested,
+                    &original_fighters, NativeRoundArchive::GeneratedBattle,
                 )
             })()
         } else if matches!(game_kind, "campaign" | "challenge") {

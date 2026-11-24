@@ -5,6 +5,7 @@
 //! battle is selectable only after its durable end record exists. This module
 //! never traverses arbitrary user directories or loads training records.
 
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -245,10 +246,15 @@ pub(super) fn list_fleet_builds(save_root: &Path, include_rematches: bool)
     let game_id = "fleet-skirmish";
     let directory = save_root.join("battles").join(game_id);
     let mut clips = Vec::new();
+    let mut sources = HashSet::new();
+    let mut digests = HashMap::new();
     for QuickRecording { number, rematch, folder, trace } in
         completed_quick_battles(&directory, include_rematches)?
     {
-        let Some(run) = frozen_quick_battle_source(&folder) else { continue; };
+        let Some(run) = frozen_quick_battle_source(&folder)
+            .or_else(|| super::recorded_generated_round_source(&folder, &mut digests))
+        else { continue; };
+        if !include_rematches && !sources.insert(run.clone()) { continue; }
         clips.push(RecordedBattle {
             title: quick_battle_title("Fleet Skirmish", number, rematch),
             status: "  [Custom replay]".to_owned(),
@@ -271,16 +277,22 @@ pub(super) fn list_trained(
     save_root: &Path, models: impl Iterator<Item = (String, String)>,
 ) -> io::Result<Vec<RecordedBattle>> {
     let mut clips = Vec::new();
+    let mut digests = HashMap::new();
     for (game_id, title) in models {
         let directory = save_root.join("battles").join(&game_id);
         for QuickRecording { number, rematch, folder, trace } in
             completed_quick_battles(&directory, true)?
         {
             let frozen = folder.join("replay-source-run.json");
-            let Ok(meta) = fs::symlink_metadata(&frozen) else { continue };
-            if !meta.file_type().is_file() || meta.len() > 1024 * 1024 {
-                continue;
-            }
+            let frozen = match fs::symlink_metadata(&frozen) {
+                Ok(meta) if meta.file_type().is_file() && meta.len() <= 1024 * 1024 => frozen,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    let Some(source) = super::recorded_generated_round_source(&folder, &mut digests)
+                    else { continue; };
+                    source
+                }
+                _ => continue,
+            };
             clips.push(RecordedBattle {
                 title: quick_battle_title(&title, number, rematch),
                 status: "  [Trained replay]".to_owned(),
