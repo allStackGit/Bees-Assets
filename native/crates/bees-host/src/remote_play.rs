@@ -1196,6 +1196,26 @@ impl NativeRemotePlay {
         Ok(())
     }
 
+    fn spectator_series_scoreboard(&self, view: &NativeRenderWorldView<'_>) -> Option<Value> {
+        if !self.spectator_only_host { return None; }
+        let [completed, bees, humans, draws] = self.spectator_series_results;
+        let mut score = json!({
+            "episode": view.episode_revision.saturating_add(1).min(u64::from(self.spectator_series_episodes)),
+            "total": self.spectator_series_episodes,
+            "completed": completed,
+            "bees_wins": bees,
+            "human_wins": humans,
+            "draws": draws,
+        });
+        if let Some(history) = self.spectator_series_history {
+            let total = history.with_series(crate::presentation::FishTankScore { bees, humans, draws });
+            score["all_runs"] = json!({
+                "bees_wins": total.bees, "human_wins": total.humans, "draws": total.draws,
+            });
+        }
+        Some(score)
+    }
+
     /// Poll at the authoritative world's fixed-tick boundary. An expired
     /// episode cannot retain a peer's old gesture lease. Disconnect releases
     /// are returned as canonical inputs before newly received player orders.
@@ -2384,15 +2404,7 @@ impl NativeRemotePlay {
         let camera_edge_scrolling = self.camera_edge_scrolling;
         let commander_paused = !self.pause_peers.is_empty();
         let game_speed = self.actual_game_speed();
-        let spectator_only_host = self.spectator_only_host;
-        let spectator_series_episodes = self.spectator_series_episodes;
-        let spectator_series_results = self.spectator_series_results;
-        let spectator_series_lifetime = self.spectator_series_history.map(|history|
-            history.with_series(crate::presentation::FishTankScore {
-                bees: spectator_series_results[1],
-                humans: spectator_series_results[2],
-                draws: spectator_series_results[3],
-            }));
+        let spectator_series_scoreboard = self.spectator_series_scoreboard(view);
         let two_sided = self.dedicated_briefing_gate &&
             self.side_tokens.len() == 2 && !self.archive_only && !self.spectator_only_host;
         let mut connected_commander_sides = Vec::new();
@@ -2547,24 +2559,8 @@ impl NativeRemotePlay {
                 );
                 state["commander_paused"] = json!(commander_paused);
                 state["game_speed"] = json!(game_speed);
-                if spectator_only_host {
-                    // A read-only hint derived from the canonical World
-                    // revision and immutable run configuration. No extra
-                    // scoreboard or competing battle lifecycle is kept.
-                    state["fish_tank_series"] = json!({
-                        "episode": (view.episode_revision.saturating_add(1))
-                            .min(u64::from(spectator_series_episodes)),
-                        "total": spectator_series_episodes,
-                        "completed": spectator_series_results[0],
-                        "bees_wins": spectator_series_results[1],
-                        "human_wins": spectator_series_results[2],
-                        "draws": spectator_series_results[3],
-                    });
-                    if let Some(score) = spectator_series_lifetime {
-                        state["fish_tank_series"]["all_runs"] = json!({
-                            "bees_wins": score.bees, "human_wins": score.humans, "draws": score.draws,
-                        });
-                    }
+                if let Some(score) = &spectator_series_scoreboard {
+                    state["fish_tank_series"] = score.clone();
                 }
                 if two_sided {
                     state["connected_commander_sides"] = json!(&connected_commander_sides);
@@ -2701,6 +2697,14 @@ impl NativeRemotePlay {
         }))
     }
 
+    pub fn session_battle_receipt(&self, view: &NativeRenderWorldView<'_>) -> Option<Value> {
+        let mut receipt = Self::authoritative_battle_receipt(view)?;
+        if let Some(score) = self.spectator_series_scoreboard(view) {
+            receipt["fish_tank_series"] = score;
+        }
+        Some(receipt)
+    }
+
     fn attach_authorized_match_score(
         receipt: &mut Value, viewer_side: i32,
         score: Option<(i32, i64)>, counts: Option<(u64, u64, u64)>,
@@ -2728,7 +2732,7 @@ impl NativeRemotePlay {
     /// The same actual Level result and source labels used by local play
     /// remain authoritative for both authenticated opposing commanders.
     pub fn publish_battle_result(&mut self, view: &NativeRenderWorldView<'_>) {
-        let Some(base_receipt) = Self::authoritative_battle_receipt(view) else { return };
+        let Some(base_receipt) = self.session_battle_receipt(view) else { return };
         for peer in self.peers.iter_mut().filter(|peer|
             !peer.closed && peer.side.is_some()
         ) {

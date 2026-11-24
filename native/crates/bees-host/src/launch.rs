@@ -13143,8 +13143,8 @@ fn run_battle(
     // before the peer receives its transient terminal notification.
     let battle_terminal_receipt = host.render_world(0).and_then(|view|
         bees_host::remote_play::NativeRemotePlay::authoritative_battle_receipt(&view));
-    let remote_terminal_receipt = remote.as_ref()
-        .and_then(|_| battle_terminal_receipt.clone());
+    let remote_terminal_receipt = remote.as_ref().and_then(|server|
+        host.render_world(0).and_then(|view| server.session_battle_receipt(&view)));
     let remote_session_id = remote.as_ref().map(|server| server.session_id().to_owned());
     let remote_authorized_sides = remote.as_ref().map(|server| server.authorized_sides());
     let remote_spectator_only = remote.as_ref().map(|server| server.spectator_only());

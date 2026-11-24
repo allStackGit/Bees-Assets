@@ -44,6 +44,37 @@ const FIELD: usize = 914;
 const MAX_INCOMING: usize = 4 * 1024 * 1024;
 const MAX_OUTGOING: usize = 128 * 1024;
 const READ_BUDGET: usize = 256 * 1024;
+
+#[derive(Clone, Copy)]
+struct FishTankScoreboard {
+    episode: u64,
+    total: u64,
+    finished: u64,
+    score: super::FishTankScore,
+    history: Option<super::FishTankScore>,
+}
+
+impl FishTankScoreboard {
+    fn from_wire(series: &Value) -> Option<Self> {
+        let read_score = |value: &Value| Some(super::FishTankScore {
+            bees: value["bees_wins"].as_u64()?,
+            humans: value["human_wins"].as_u64()?,
+            draws: value["draws"].as_u64()?,
+        });
+        let episode = series["episode"].as_u64()?;
+        let total = series["total"].as_u64()?;
+        let finished = series["completed"].as_u64()?;
+        let score = read_score(series)?;
+        if !(1..=64).contains(&total) || !(1..=total).contains(&episode) ||
+            finished > episode || score.bees.checked_add(score.humans)?.checked_add(score.draws)? != finished
+        {
+            return None;
+        }
+        Some(Self {
+            episode, total, finished, score, history: read_score(&series["all_runs"]),
+        })
+    }
+}
 const TEXT: [u8; 3] = [231, 240, 250];
 const MUTED: [u8; 3] = [161, 181, 201];
 const GREEN: u32 = 0x69d2a1;
@@ -646,6 +677,7 @@ struct PeerClient {
     // durably committed campaign receipt; never a client-side career ledger.
     campaign_reward_details: Vec<String>,
     battle_result_receipt: Option<String>,
+    fish_tank_result: Option<((u64, u64), FishTankScoreboard)>,
     battle_loss_breakdown: Vec<String>,
     metrics: WireCounts,
 }
@@ -733,7 +765,7 @@ impl PeerClient {
             notice: "Authenticating with native host".to_owned(),
             held_fire_begin_request: None, held_fire_rejected: false,
             campaign_receipt: None, campaign_reward_details: Vec::new(),
-            battle_result_receipt: None,
+            battle_result_receipt: None, fish_tank_result: None,
             battle_loss_breakdown: Vec::new(),
             metrics: WireCounts::default(),
         })
@@ -911,19 +943,22 @@ impl PeerClient {
                     }
                     if new_episode {
                         self.inspection_result = None;
-                        self.battle_result_receipt = None;
+                        let newer_receipt = self.fish_tank_result.as_ref().is_some_and(
+                            |((receipt_world, receipt_revision), _)| *receipt_world == world_id &&
+                                *receipt_revision >= revision,
+                        );
+                        if !newer_receipt {
+                            self.battle_result_receipt = None;
+                            self.fish_tank_result = None;
+                        }
                         self.battle_loss_breakdown.clear();
                         self.campaign_receipt = None;
                         self.campaign_reward_details.clear();
-                        self.notice = match (
-                            message["fish_tank_series"]["episode"].as_u64(),
-                            message["fish_tank_series"]["total"].as_u64(),
-                        ) {
-                            (Some(episode), Some(total)) if episode > 0 &&
-                                episode <= total && total <= 64 =>
-                                format!("Fish Tank battle {episode} of {total}"),
-                            _ => "New battle started".into(),
-                        };
+                        if !newer_receipt {
+                            self.notice = FishTankScoreboard::from_wire(&message["fish_tank_series"])
+                                .map_or_else(|| "New battle started".into(), |score|
+                                    format!("Fish Tank battle {} of {}", score.episode, score.total));
+                        }
                     }
                     if self.visual.snapshot(self.state.as_ref(), &message) {
                         self.metrics.snapshot_pairs_interpolated += 1;
@@ -1078,11 +1113,20 @@ impl PeerClient {
                     // Terminal receipts are reliable but belong to exactly
                     // one World episode. Never apply a late result for a
                     // previous battle to the current input and HUD gates.
-                    if self.state.as_ref().is_some_and(|state|
+                    let world = message["world_id"].as_u64().expect("validated world");
+                    let revision = message["episode_revision"].as_u64().expect("validated revision");
+                    let fish_tank_score = FishTankScoreboard::from_wire(&message["fish_tank_series"])
+                        .filter(|score| self.spectator && score.finished == score.episode &&
+                            revision.checked_add(1) == Some(score.episode));
+                    if self.state.as_ref().is_some_and(|state| {
                         state["world_id"] != message["world_id"] ||
-                        state["episode_revision"] != message["episode_revision"]) {
+                            (state["episode_revision"] != message["episode_revision"] &&
+                                !(fish_tank_score.is_some() &&
+                                  state["episode_revision"].as_u64().is_some_and(|prior| prior < revision)))
+                    }) {
                         return Err(invalid("battle result does not match current world episode").into());
                     }
+                    self.fish_tank_result = fish_tank_score.map(|score| ((world, revision), score));
                     let label = message["label"].as_str()
                         .filter(|text| !text.is_empty())
                         .ok_or_else(|| invalid("missing authoritative battle result label"))?;
@@ -5615,21 +5659,10 @@ pub fn connect_remote_with_trust(
                 &format!("Spectator camera following visible ship #{id}"),
                 1,[198,231,248]);
         }
-        if let Some((episode, total, finished, score, history)) = peer.state.as_ref().and_then(|state| {
-            let series = &state["fish_tank_series"];
-            let read_score = |value: &Value| Some(super::FishTankScore {
-                bees: value["bees_wins"].as_u64()?,
-                humans: value["human_wins"].as_u64()?,
-                draws: value["draws"].as_u64()?,
-            });
-            Some((
-                series["episode"].as_u64()?,
-                series["total"].as_u64()?,
-                series["completed"].as_u64()?,
-                read_score(series)?,
-                read_score(&series["all_runs"]),
-            ))
-        }) {
+        if let Some(FishTankScoreboard { episode, total, finished, score, history }) =
+            peer.fish_tank_result.map(|(_, score)| score).or_else(|| peer.state.as_ref()
+                .and_then(|state| FishTankScoreboard::from_wire(&state["fish_tank_series"])))
+        {
             super::draw_fish_tank_score(&mut pixels, WIDTH, FIELD, episode, total, finished, score, history);
         }
         if let Some(speed)=peer.state.as_ref()
