@@ -4501,11 +4501,11 @@ impl NativeSoftwareRenderer {
             count+=1;
         }
         if can_choose_squads {
-            lines[count]="B: choose new squads in the original Fleet Builder";
+            lines[count]="B: choose new squads";
             count+=1;
         }
         if can_switch_sides {
-            lines[count]="Z: switch sides in Squad Maker (new physical battle)";
+            lines[count]="Z: switch factions for a new battle";
             count+=1;
         }
         lines[count]=status;
@@ -4521,11 +4521,14 @@ impl NativeSoftwareRenderer {
         &self,x:f32,y:f32,can_restart:bool,can_save_level:bool,
         can_choose_squads:bool,can_switch_sides:bool,
     ) -> Option<usize> {
-        Self::battle_menu_hit(
-            self.width,self.height,x,y,
-            5 + usize::from(can_restart) + usize::from(can_save_level) +
-                usize::from(can_choose_squads) + usize::from(can_switch_sides),
-        )
+        let actions = [
+            Some(0), Some(1), Some(2), Some(3), Some(4),
+            can_restart.then_some(5), can_save_level.then_some(6),
+            can_choose_squads.then_some(7), can_switch_sides.then_some(8),
+        ];
+        let row = Self::battle_menu_hit(self.width, self.height, x, y,
+            actions.iter().flatten().count())?;
+        actions.into_iter().flatten().nth(row)
     }
 
     #[cfg(feature = "client")]

@@ -1717,6 +1717,48 @@ impl NativePhysicalScene {
         self.native_mission.as_ref()
     }
 
+    /// Author the next offline FreePlay commander's roster and perspective.
+    /// Hot-seat and LAN authorization are managed by their own callers.
+    pub fn set_freeplay_commander(&mut self, side: i32) -> Result<(), NativeSnapshotError> {
+        let invalid = NativeSnapshotError::InvalidNativeLayout;
+        if !matches!(side, 1 | 2) || !self.allows_campaign_fleet_edit(side) ||
+            !self.source_policy_bindings.is_empty() ||
+            !self.gameplay_sides().into_iter().all(|faction|
+                self.source_squads.iter().any(|squad| squad.side == faction && !squad.members.is_empty()))
+        {
+            return Err(invalid("saved faction switching requires two authored fleets and no policy controllers"));
+        }
+        let mut owned_ids = HashSet::new();
+        let mut numbered = Vec::new();
+        for (index, squad) in self.source_squads.iter_mut().enumerate() {
+            if squad.members.is_empty() || !matches!(squad.side, 1 | 2) { continue; }
+            let owns = squad.side == side;
+            squad.player_permissions.user_controlled = owns;
+            squad.player_permissions.can_accept_input = owns;
+            squad.hotkey_number = None;
+            squad.original_squad_count = None;
+            if owns {
+                owned_ids.extend(squad.members.iter().copied());
+                if squad.is_carrier_squad != Some(true) { numbered.push(index); }
+            }
+        }
+        let total = u32::try_from(numbered.len())
+            .map_err(|_| invalid("saved squad numbering exceeds source range"))?;
+        for (number, index) in numbered.into_iter().enumerate() {
+            self.source_squads[index].hotkey_number = Some(number as u32 + 1);
+            self.source_squads[index].original_squad_count = Some(total);
+        }
+        for entity in &mut self.entities {
+            if let NativeAuthoredEntity::Ship(ship) = entity {
+                ship.motion.user_controlled = owned_ids.contains(&ship.entity_id);
+            }
+        }
+        self.targeting_context = Some(bees_gameplay::squad_targeting::NativeTargetingContext {
+            has_player: true, user_side: side,
+        });
+        Ok(())
+    }
+
     pub fn freeplay_deployable_squads(&self, side: i32) -> Vec<&NativeSourceSquad> {
         self.source_squads.iter().filter(|squad|
             squad.side == side && squad.player_permissions.user_controlled &&

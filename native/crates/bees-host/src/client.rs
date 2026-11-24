@@ -763,7 +763,7 @@ impl NativeClient {
     /// both the old battle's cleanup and the next custom Level authoring.
     pub fn set_choose_new_squads_allowed(&mut self, allowed: bool, can_switch_sides: bool) {
         self.allow_new_squads = allowed;
-        self.allow_switch_sides = allowed && can_switch_sides;
+        self.allow_switch_sides = can_switch_sides;
     }
 
     pub fn campaign_briefing_completed(&self, view: &NativeRenderWorldView<'_>) -> bool {

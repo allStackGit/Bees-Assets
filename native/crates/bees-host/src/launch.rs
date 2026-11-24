@@ -153,6 +153,8 @@ struct LevelConfig {
     supply_capacity: Option<SourceSupplyCapacity>,
     #[serde(default)]
     freeplay_deployment: Option<FreeplayDeployment>,
+    #[serde(default)]
+    freeplay_commander_side: Option<i32>,
     /// The original full collision asteroid bodies are spawned inside
     /// CombatWorld before the Level's first navigation/vision snapshot.
     /// Zero preserves prior run files; no separate visual-only asteroids.
@@ -397,6 +399,64 @@ fn allows_freeplay_deployment(level: &LevelConfig, source: &NativePhysicalScene)
             mission.campaign_dialogue.is_none() && mission.survival.is_none() &&
             mission.escort.is_none() && mission.target_ship.is_none() &&
             mission.reinforcements.is_empty() && mission.scripted_queues.is_empty())
+}
+
+fn allows_freeplay_faction_switch(level: &LevelConfig, source: &NativePhysicalScene) -> bool {
+    allows_freeplay_deployment(level, source) && level.extraction.is_none() &&
+        level.demolition.is_none() && source.native_mission().is_none_or(|mission|
+            mission.extraction.is_none() && mission.demolition.is_none()) &&
+        source.gameplay_sides().into_iter().all(|side|
+            source.source_squads.iter().any(|squad| squad.side == side && !squad.members.is_empty()))
+}
+
+fn apply_freeplay_commander(
+    level: &mut LevelConfig, source: &mut NativePhysicalScene, side: i32,
+) -> io::Result<()> {
+    if !allows_freeplay_faction_switch(level, source) {
+        return Err(invalid("this saved objective retains its authored commander"));
+    }
+    let former_player = source.source_squads.iter().filter(|squad|
+        squad.player_permissions.user_controlled && squad.side != side && !squad.members.is_empty()
+    ).map(|squad| squad.item_id).collect::<HashSet<_>>();
+    let acquired = source.source_squads.iter().filter(|squad| squad.side == side)
+        .map(|squad| squad.item_id).collect::<HashSet<_>>();
+    level.scripted_queues.retain(|queue| !acquired.contains(&queue.squad_item_id));
+    let scripted = level.scripted_queues.iter().map(|queue| queue.squad_item_id)
+        .collect::<HashSet<_>>();
+    let ships = source.entities.iter().filter_map(|entity| match entity {
+        NativeAuthoredEntity::Ship(ship) => Some((ship.entity_id, ship)),
+        _ => None,
+    }).collect::<HashMap<_, _>>();
+    let has_ore = source.entities.iter().any(|entity|
+        matches!(entity, NativeAuthoredEntity::MiningAsteroid { .. }));
+    for squad in source.source_squads.iter().filter(|squad|
+        former_player.contains(&squad.item_id) && !scripted.contains(&squad.item_id))
+    {
+        let members = squad.members.iter().filter_map(|id| ships.get(id)).collect::<Vec<_>>();
+        // Same specialist commands as the source Fleet Builder's AI.
+        // Passive installations retain their normal physical turrets.
+        let order = if members.iter().any(|ship| ship.ship_type == 0) {
+            ScriptedOrderConfig::ChargeNearest
+        } else if members.iter().any(|ship| matches!(ship.ship_type, 10 | 19 | 22)) {
+            ScriptedOrderConfig::BombingNearest
+        } else if has_ore && members.iter().any(|ship|
+            bees_sim::combat_world::is_mining_ship_type(ship.ship_type))
+        {
+            ScriptedOrderConfig::MiningNearest
+        } else if members.iter().all(|ship| !ship.motion.mobile || ship.turrets.is_empty()) {
+            ScriptedOrderConfig::Hold
+        } else {
+            ScriptedOrderConfig::AggressiveNearest
+        };
+        level.scripted_queues.push(ScriptedQueueConfig {
+            squad_item_id: squad.item_id,
+            repeat: !matches!(&order, ScriptedOrderConfig::Hold),
+            activation: ScriptedActivationConfig::Immediate,
+            orders: vec![order],
+        });
+    }
+    source.set_freeplay_commander(side)
+        .map_err(|error| contextual("saved FreePlay commander", error))
 }
 
 fn apply_freeplay_deployment(
@@ -1281,6 +1341,9 @@ fn gameplay_config_sha256(
         level.freeplay_deployment.as_ref().map(|deployment| (level.world_id, deployment)))
         .collect::<Vec<_>>();
     if !deployments.is_empty() { inputs["freeplay_deployment"] = json!(deployments); }
+    let commanders = config.levels.iter().filter_map(|level|
+        level.freeplay_commander_side.map(|side| (level.world_id, side))).collect::<Vec<_>>();
+    if !commanders.is_empty() { inputs["freeplay_commander_side"] = json!(commanders); }
     let target_ships = config.levels.iter().filter_map(|level|
         level.target_ship.map(|objective| (level.world_id, objective)))
         .collect::<Vec<_>>();
@@ -3291,11 +3354,16 @@ fn run_session_with_queen_access(
             let prior_output = battle_output.as_deref()
                 .ok_or_else(|| invalid("saved-level squad selection needs its original run"))?;
             let level = saved_freeplay_edit_source(&config_path, prior_output)?;
-            let available = recorded_library::list_fleet_builds(save_root, false)?;
-            let fleets = available.iter().collect::<Vec<_>>();
-            let (source, output) = match choose_saved_freeplay_deployment(
-                &config_path, &level, &fleets,
-            )? {
+            let selection = if let Some(side) = restart.preferred_player_side {
+                SavedFreeplaySelection::Variant(
+                    switch_saved_freeplay_faction(&config_path, &level, side)?,
+                )
+            } else {
+                let available = recorded_library::list_fleet_builds(save_root, false)?;
+                let fleets = available.iter().collect::<Vec<_>>();
+                choose_saved_freeplay_deployment(&config_path, &level, &fleets)?
+            };
+            let (source, output) = match selection {
                 SavedFreeplaySelection::Cancelled => break,
                 SavedFreeplaySelection::Original => {
                     let start = QuickBattleStart::capture(&config_path, false)?;
@@ -6762,6 +6830,65 @@ fn choose_saved_freeplay_deployment(
         inputs.push((PathBuf::from(FREEPLAY_DONOR_FILE), fleet_bytes));
     }
     Ok(SavedFreeplaySelection::Variant(SavedFreeplayVariant { run: edited, assets: inputs }))
+}
+
+#[cfg(feature = "client")]
+fn switch_saved_freeplay_faction(source: &Path, saved: &SavedFreeplayLevel, side: i32)
+    -> Result<SavedFreeplayVariant, Box<dyn Error>>
+{
+    let bytes = fs::read(source)?;
+    let mut run: RunConfig = serde_json::from_slice(&bytes)?;
+    if saved.source_sha256 != format!("{:x}", Sha256::digest(&bytes)) ||
+        !can_archive_named_freeplay_level(&run) || run.episodes_per_world != 1 ||
+        uses_fish_tank_score(&run)
+    {
+        return Err(invalid("saved faction switching requires the original standalone battle").into());
+    }
+    let root = source.parent().ok_or_else(|| invalid("saved level has no asset directory"))?;
+    let assets = load_run_stage_assets(&run, root)?;
+    let level = &mut run.levels[0];
+    let donor_path = PathBuf::from(FREEPLAY_DONOR_FILE);
+    let donor = level.freeplay_deployment.as_ref().and_then(|deployment| deployment.donor.as_ref());
+    let mut inputs = Vec::new();
+    for (role, path) in [
+        ("scene:0", Some(&level.scene)),
+        ("collision_matrix", run.collision_matrix.as_ref()),
+        ("stage_palette", run.stage_palette.as_ref()),
+        ("freeplay_fleet", donor.map(|_| &donor_path)),
+    ] {
+        let Some(path) = path else { continue };
+        let bytes = fs::read(root.join(path))?;
+        if saved.assets_sha256.get(role) != Some(&format!("{:x}", Sha256::digest(&bytes))) {
+            return Err(invalid("saved level assets changed while switching factions").into());
+        }
+        inputs.push((path.clone(), bytes));
+    }
+    let mut scene = NativePhysicalScene::parse_scene_with_assets(std::str::from_utf8(&inputs[0].1)?, &assets)
+        .map_err(|error| contextual("saved faction switch scene", error))?;
+    if let Some(layout) = &level.native_layout {
+        scene.apply_native_layout(layout, assets.box_catalog(), assets.polygon_catalog())
+            .map_err(|error| contextual("saved faction switch layout", error))?;
+    }
+    let original_side = scene.targeting_context.filter(|context| context.has_player)
+        .map(|context| context.user_side);
+    if let Some(deployment) = &level.freeplay_deployment {
+        let donor = donor.map(|donor| parse_freeplay_donor(
+            &inputs.last().expect("captured fleet file").1, donor, &assets,
+        )).transpose()?;
+        apply_freeplay_deployment(level, &mut scene, deployment,
+            donor.as_ref().map(|fleet| (fleet, &assets)))?;
+    }
+    apply_freeplay_commander(level, &mut scene, side)?;
+    let mut edited: Value = serde_json::from_slice(&bytes)?;
+    let output_level = edited["levels"][0].as_object_mut()
+        .ok_or_else(|| invalid("saved FreePlay source has no level object"))?;
+    if original_side == Some(side) {
+        // Re-entering the original role also restores its exact authored AI.
+        output_level.remove("freeplay_commander_side");
+    } else {
+        output_level.insert("freeplay_commander_side".to_owned(), json!(side));
+    }
+    Ok(SavedFreeplayVariant { run: edited, assets: inputs })
 }
 
 #[cfg(feature = "client")]
@@ -10474,6 +10601,9 @@ fn run_battle(
     let mut saved_squad_sources = Vec::new();
     let mut source_supply_capacity_reports = Vec::new();
     let single_level = config.levels.len() == 1;
+    let offline_single_battle = single_level && config.episodes_per_world == 1 &&
+        config.hivemind.is_none() && config.model_manifest.is_none() &&
+        env::var_os("BEES_NATIVE_REMOTE_LISTEN").is_none();
     for level in &mut config.levels {
         if level.level_id <= 0 || level.world_id == 0 ||
             !level_ids.insert(level.level_id) ||
@@ -10531,6 +10661,13 @@ fn run_battle(
         };
         let started = Instant::now();
         let mut source = template.as_ref().clone();
+        if let Some(side) = level.freeplay_commander_side {
+            if mission.is_some() || fish_tank || !offline_single_battle
+            {
+                return Err(invalid("saved faction switching is for offline FreePlay").into());
+            }
+            apply_freeplay_commander(level, &mut source, side)?;
+        }
         source_template_clone_count += 1;
         source_template_clone_wall += started.elapsed();
         source_scene_templates.push(Arc::clone(&template));
@@ -11645,14 +11782,17 @@ fn run_battle(
         let local_freeplay = mission.is_none() && replay_inputs.is_none() &&
             remote_step_interval.is_none();
         let fleet_builder = local_freeplay && can_choose_new_native_fleet(output);
-        let saved_editor = local_freeplay && !fish_tank &&
+        let saved_map = local_freeplay && !fish_tank &&
             matches!(round_archive, NativeRoundArchive::SavedFreeplay) &&
             config.host_recovery_checkpoint.is_some() &&
             can_archive_named_freeplay_level(&config) &&
-            allows_freeplay_deployment(&config.levels[0], &source_levels[0]) &&
             source_levels[0].source_squads.iter().any(|squad|
                 squad.player_permissions.user_controlled && !squad.members.is_empty());
-        client.set_choose_new_squads_allowed(fleet_builder || saved_editor, fleet_builder);
+        let saved_editor = saved_map && config.levels[0].freeplay_commander_side.is_none() &&
+            allows_freeplay_deployment(&config.levels[0], &source_levels[0]);
+        let saved_switch = saved_map && config.episodes_per_world == 1 &&
+            allows_freeplay_faction_switch(&config.levels[0], &source_levels[0]);
+        client.set_choose_new_squads_allowed(fleet_builder || saved_editor, fleet_builder || saved_switch);
         client.set_source_zoom_limits(client_zoom_limits);
         client.set_music_locations(
             source_levels.iter().map(|source| source.music_location).collect(),
