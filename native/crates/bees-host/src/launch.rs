@@ -6561,7 +6561,7 @@ fn choose_saved_freeplay_deployment(
     let initial = [
         BattleMenuRow { title: "Play the saved fleet", status: "", unlocked: true },
         BattleMenuRow { title: "Choose deployed squads", status: "", unlocked: true },
-        BattleMenuRow { title: "Choose another saved fleet", status: "", unlocked: !fleets.is_empty() },
+        BattleMenuRow { title: "Use squads from another fleet", status: "", unlocked: !fleets.is_empty() },
     ];
     let Some(choice) = select_library(&initial, &mut menu, false)? else {
         return Ok(SavedFreeplaySelection::Cancelled);
@@ -6609,26 +6609,37 @@ fn choose_saved_freeplay_deployment(
         let fleet_scene = parse_freeplay_donor(&fleet_bytes, &plan, &assets)?;
         Some((fleet_bytes, plan, fleet_scene))
     } else { None };
-    let options = borrowed.as_ref().map_or(&scene, |(_, _, fleet)| fleet);
-    let ships = options.entities.iter().filter_map(|entity| match entity {
-        NativeAuthoredEntity::Ship(ship) => Some((ship.entity_id, ship)),
-        _ => None,
-    }).collect::<HashMap<_, _>>();
     let ship_catalog = assets.ship_catalog();
-    let mut squads = options.freeplay_deployable_squads(side).into_iter().map(|squad| {
-        let members = squad.members.iter().filter_map(|id| ships.get(id))
-            .filter(|ship| !ship.vitals.is_dead()).collect::<Vec<_>>();
-        let name = members.first().and_then(|ship|
-            ship_catalog.by_type(ship.ship_type)).map_or("Squad", |ship| ship.name.as_str());
-        let number = squad.hotkey_number.unwrap_or(0);
-        let supply = members.iter().map(|ship| u64::try_from(ship.vitals.max_tsv()).unwrap_or(0))
-            .fold(0_u64, u64::saturating_add);
-        FreeplaySquadRow {
-            item_id: squad.item_id, supply,
-            deployed: borrowed.is_some() || chosen.contains(&squad.item_id),
-            label: format!("{name} squad {number}  |  {} ships  |  {supply} TSV", members.len()),
+    let rows_for = |fleet: &NativePhysicalScene, imported: bool| {
+        let ships = fleet.entities.iter().filter_map(|entity| match entity {
+            NativeAuthoredEntity::Ship(ship) => Some((ship.entity_id, ship)),
+            _ => None,
+        }).collect::<HashMap<_, _>>();
+        fleet.freeplay_deployable_squads(side).into_iter().map(|squad| {
+            let living = squad.members.iter().filter_map(|id| ships.get(id))
+                .filter(|ship| !ship.vitals.is_dead()).collect::<Vec<_>>();
+            let name = living.first().and_then(|ship|
+                ship_catalog.by_type(ship.ship_type)).map_or("Squad", |ship| ship.name.as_str());
+            let number = squad.hotkey_number.unwrap_or(0);
+            let supply = living.iter().map(|ship| u64::try_from(ship.vitals.max_tsv()).unwrap_or(0))
+                .fold(0_u64, u64::saturating_add);
+            let origin = if imported { "Other fleet" } else { "Saved level" };
+            FreeplaySquadRow {
+                item_id: if imported { -squad.item_id } else { squad.item_id },
+                supply,
+                deployed: imported || (borrowed.is_none() && chosen.contains(&squad.item_id)),
+                label: format!("{origin}  |  {name} squad {number}  |  {} ships  |  {supply} TSV", living.len()),
+            }
+        }).collect::<Vec<_>>()
+    };
+    let mut squads = rows_for(&scene, false);
+    if let Some((_, _, fleet)) = &borrowed {
+        let imported = rows_for(fleet, true);
+        if imported.is_empty() {
+            return Err(invalid("selected fleet has no player squads for the saved map's faction").into());
         }
-    }).collect::<Vec<_>>();
+        squads.extend(imported);
+    }
     let base_ship_ids = candidates.iter().flat_map(|squad| squad.members.iter().copied())
         .collect::<HashSet<_>>();
     let base_supply = scene.entities.iter().filter_map(|entity| match entity {
@@ -6637,21 +6648,26 @@ fn choose_saved_freeplay_deployment(
         _ => None,
     }).fold(0_u64, u64::saturating_add);
     let fixed_supply = starting_fleet_supply(&scene, side)?.saturating_sub(base_supply);
-    let mut capacity = level.supply_capacity;
-    if borrowed.is_some() {
-        if let Some(capacity) = capacity.as_mut().filter(|capacity| capacity.player_side == side) {
-            capacity.basis = SupplyCapacityBasis::StartingFleet;
+    let cap_for = |deployment: &FreeplayDeployment| level.supply_capacity.map(|mut cap| {
+        if deployment.donor.is_some() && cap.player_side == side {
+            cap.basis = SupplyCapacityBasis::StartingFleet;
         }
-    }
-    let cap = capacity.filter(|capacity| capacity.player_side == side)
+        cap
+    });
+    let cap = level.supply_capacity.filter(|capacity| capacity.player_side == side)
         .map(|capacity| capacity.max_tsv);
     let make_deployment = |picked: &[i64]| {
-        let donor = borrowed.as_ref().map(|(_, template, _)| {
+        // Opposite signed keys are a picker detail. The stored plan keeps
+        // both source identity spaces separate and uses their original IDs.
+        let squads = picked.iter().copied().filter(|&id| id > 0).collect();
+        let imported = picked.iter().copied().filter(|&id| id < 0)
+            .map(|id| -id).collect::<Vec<_>>();
+        let donor = borrowed.as_ref().filter(|_| !imported.is_empty()).map(|(_, template, _)| {
             let mut plan = template.clone();
-            plan.squads = picked.to_vec();
+            plan.squads = imported;
             plan
         });
-        FreeplayDeployment { side, squads: if donor.is_some() { Vec::new() } else { picked.to_vec() }, donor }
+        FreeplayDeployment { side, squads, donor }
     };
     let mut highest_squad = 0;
     let picked = choose_freeplay_squads(&saved.name, &mut squads, fixed_supply, cap, |picked| {
@@ -6659,7 +6675,7 @@ fn choose_saved_freeplay_deployment(
         let mut selected_scene = scene.clone();
         apply_freeplay_deployment(level, &mut selected_scene, &deployment,
             borrowed.as_ref().map(|(_, _, fleet)| (fleet, &assets)))
-            .and_then(|_| capacity.map_or(Ok(0),
+            .and_then(|_| cap_for(&deployment).map_or(Ok(0),
                 |cap| validate_source_supply_capacity(&selected_scene, cap)))
             .map(|_| {
                 highest_squad = selected_scene.source_squads.iter()
@@ -6675,7 +6691,7 @@ fn choose_saved_freeplay_deployment(
     }
     let mut edited: Value = serde_json::from_slice(&bytes)?;
     edited["levels"][0]["freeplay_deployment"] = serde_json::to_value(&deployed)?;
-    if let Some(capacity) = capacity {
+    if let Some(capacity) = cap_for(&deployed) {
         edited["levels"][0]["supply_capacity"] = serde_json::to_value(capacity)?;
     }
     if highest_squad >= run.next_squad_item_id {
@@ -6698,7 +6714,7 @@ fn choose_saved_freeplay_deployment(
     {
         return Err(invalid("saved setup changed during fleet selection").into());
     }
-    if let Some((fleet_bytes, _, _)) = borrowed {
+    if let Some((fleet_bytes, _, _)) = borrowed.filter(|_| deployed.donor.is_some()) {
         inputs.push((PathBuf::from(FREEPLAY_DONOR_FILE), fleet_bytes));
     }
     Ok(SavedFreeplaySelection::Variant(SavedFreeplayVariant { run: edited, assets: inputs }))
@@ -11016,7 +11032,12 @@ fn run_battle(
             source.validate_campaign_deployment(mission.player_side)
                 .map_err(|error| contextual("final campaign deployment", error))?;
         }
-        if let Some(capacity) = level.supply_capacity {
+        if let Some(mut capacity) = level.supply_capacity {
+            if level.freeplay_deployment.as_ref().is_some_and(|deployment|
+                deployment.side == capacity.player_side && deployment.donor.is_some())
+            {
+                capacity.basis = SupplyCapacityBasis::StartingFleet;
+            }
             if mission.is_some_and(|mission| mission.player_side != capacity.player_side ||
                 matches!(capacity.basis, SupplyCapacityBasis::StartingFleet))
             {

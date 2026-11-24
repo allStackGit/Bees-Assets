@@ -2425,7 +2425,6 @@ impl NativePhysicalScene {
         let candidate = donor.freeplay_deployable_squads(side).into_iter()
             .map(|squad| (squad.item_id, squad)).collect::<HashMap<_, _>>();
         let mut seen = HashSet::new();
-        let mut installed_main = Vec::new();
         for &squad_id in squad_ids {
             let template = candidate.get(&squad_id).filter(|_| seen.insert(squad_id))
                 .ok_or(invalid("replacement squad must be a distinct saved player squad"))?;
@@ -2479,7 +2478,6 @@ impl NativePhysicalScene {
             let position = position.ok_or(invalid("saved map has no clear space for the squad formation"))?;
             let delta = position - anchor;
             let owner = self.add_freeplay_squad(template, &mut next_squad, false)?;
-            installed_main.push(owner);
             for (ship, deck) in families {
                 next_fleet = next_fleet.checked_add(1).filter(|&id| id < i64::MAX)
                     .ok_or(invalid("replacement FleetShip identities exhausted"))?;
@@ -2499,10 +2497,13 @@ impl NativePhysicalScene {
             }
             occupied.extend(footprint.into_iter().map(|(offset, half)| (position + offset, half)));
         }
-        let count = u32::try_from(installed_main.len())
+        let deployed = |squad: &&mut NativeSourceSquad| squad.side == side &&
+            squad.player_permissions.user_controlled && squad.is_carrier_squad != Some(true) &&
+            !squad.members.is_empty();
+        let mut squads = self.source_squads.iter_mut().filter(deployed).collect::<Vec<_>>();
+        let count = u32::try_from(squads.len())
             .map_err(|_| invalid("replacement squad count overflow"))?;
-        for (index, owner) in installed_main.into_iter().enumerate() {
-            let squad = &mut self.source_squads[owner];
+        for (index, squad) in squads.iter_mut().enumerate() {
             squad.hotkey_number = Some((index + 1) as u32);
             squad.original_squad_count = Some(count);
         }
