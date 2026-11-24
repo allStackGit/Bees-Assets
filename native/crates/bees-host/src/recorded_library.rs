@@ -24,12 +24,31 @@ pub(super) struct RecordedBattle {
     pub source: RecordedSource,
     pub trace: PathBuf,
     number: u64,
+    rematch: u64,
+}
+
+impl RecordedBattle {
+    pub(super) fn quick_battle_folder(&self) -> Option<&Path> {
+        let trace_directory = self.trace.parent()?;
+        let original_run = if self.rematch == 0 { trace_directory } else { trace_directory.parent()? };
+        original_run.parent()
+    }
+}
+
+fn quick_battle_title(label: &str, number: u64, rematch: u64) -> String {
+    let title = format!("{label}  |  Battle {number:06}");
+    if rematch == 0 { return title; }
+    format!("{title}  |  Rematch {rematch:04}")
 }
 
 /// The save layout is owned by new_library_battle_output: exactly one
 /// battle-NNNNNN directory and one run directory per launched battle.
 fn battle_number(name: &str, min_digits: usize) -> Option<u64> {
-    let digits = name.strip_prefix("battle-")?;
+    numbered_folder(name, "battle-", min_digits)
+}
+
+fn numbered_folder(name: &str, prefix: &str, min_digits: usize) -> Option<u64> {
+    let digits = name.strip_prefix(prefix)?;
     // The launcher uses a minimum display width, not a fixed maximum.
     // A long-running campaign must retain recordings after battle 9999,
     // just as quick battles must remain visible after battle 999999.
@@ -86,10 +105,17 @@ fn complete_or_recover_trace(run: &Path) -> bool {
     complete_trace(&trace).unwrap_or(false)
 }
 
-/// Enumerate one known game's numbered battle folders. Shared by
-/// packaged quick battles and frozen trained-model replays.
-fn completed_quick_battles(directory: &Path)
-    -> io::Result<Vec<(u64, PathBuf, PathBuf)>>
+struct QuickRecording {
+    number: u64,
+    rematch: u64,
+    folder: PathBuf,
+    trace: PathBuf,
+}
+
+/// Enumerate one known game's numbered battle folders, including
+/// completed rounds that share the original frozen battle source.
+fn completed_quick_battles(directory: &Path, include_rematches: bool)
+    -> io::Result<Vec<QuickRecording>>
 {
     match fs::symlink_metadata(directory) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -112,13 +138,32 @@ fn completed_quick_battles(directory: &Path)
     candidates.sort_unstable_by(|left, right| right.0.cmp(&left.0));
     let mut completed = Vec::new();
     for (number, folder) in candidates {
-        let run_dir = folder.join("run");
-        if !fs::symlink_metadata(&run_dir)
+        let run = folder.join("run");
+        if !fs::symlink_metadata(&run)
             .is_ok_and(|meta| meta.file_type().is_dir()) { continue; }
-        let trace = run_dir.join("player-inputs.jsonl");
-        if complete_or_recover_trace(&run_dir) {
-            completed.push((number, folder, trace));
-            if completed.len() == 256 { break; }
+        let mut rounds = vec![(0, run.clone())];
+        if include_rematches {
+            for entry in fs::read_dir(&run)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let Some(rematch) = name.to_str()
+                    .and_then(|name| numbered_folder(name, "replay-", 4))
+                else { continue; };
+                if rematch != 0 && entry.file_type()?.is_dir() {
+                    rounds.push((rematch, entry.path()));
+                }
+            }
+            rounds.sort_unstable_by_key(|(rematch, _)| std::cmp::Reverse(*rematch));
+        }
+        for (rematch, run) in rounds {
+            // Playback creates a verification summary, with no input trace
+            // of its own. Only completed live rounds can enter this browser.
+            if complete_or_recover_trace(&run) {
+                completed.push(QuickRecording {
+                    number, rematch, folder: folder.clone(), trace: run.join("player-inputs.jsonl"),
+                });
+                if completed.len() == 256 { return Ok(completed); }
+            }
         }
     }
     Ok(completed)
@@ -158,7 +203,9 @@ pub(super) fn list(
     let mut clips = Vec::new();
     for (game_id, title, config) in games {
         let directory = save_root.join("battles").join(&game_id);
-        for (number, folder, trace) in completed_quick_battles(&directory)? {
+        for QuickRecording { number, rematch, folder, trace } in
+            completed_quick_battles(&directory, true)?
+        {
             let archived = match fs::symlink_metadata(folder.join("replay-source-run.json")) {
                 Ok(_) => match frozen_quick_battle_source(&folder) {
                     Some(path) => Some(path),
@@ -170,7 +217,7 @@ pub(super) fn list(
                 Err(_) => continue,
             };
             clips.push(RecordedBattle {
-                title: format!("{title}  |  Battle {number:06}"),
+                title: quick_battle_title(&title, number, rematch),
                 status: if archived.is_some() {
                     "  [Archived source replay]".to_owned()
                 } else {"  [Recorded]".to_owned()},
@@ -180,6 +227,7 @@ pub(super) fn list(
                 ),
                 trace,
                 number,
+                rematch,
             });
         }
     }
@@ -191,19 +239,24 @@ pub(super) fn list(
 /// a different physical source layout. Replay must load the particular
 /// archived scene and run, not a mutable global quick-battle template.
 /// The same original player-input trace reader verifies all playbacks.
-pub(super) fn list_fleet_builds(save_root: &Path) -> io::Result<Vec<RecordedBattle>> {
+pub(super) fn list_fleet_builds(save_root: &Path, include_rematches: bool)
+    -> io::Result<Vec<RecordedBattle>>
+{
     let game_id = "fleet-skirmish";
     let directory = save_root.join("battles").join(game_id);
     let mut clips = Vec::new();
-    for (number, folder, trace) in completed_quick_battles(&directory)? {
+    for QuickRecording { number, rematch, folder, trace } in
+        completed_quick_battles(&directory, include_rematches)?
+    {
         let Some(run) = frozen_quick_battle_source(&folder) else { continue; };
         clips.push(RecordedBattle {
-            title: format!("Fleet Skirmish  |  Battle {number:06}"),
+            title: quick_battle_title("Fleet Skirmish", number, rematch),
             status: "  [Custom replay]".to_owned(),
             game_id: game_id.to_owned(),
             source: RecordedSource::QuickBattle(run),
             trace,
             number,
+            rematch,
         });
     }
     sort_recent(&mut clips);
@@ -220,19 +273,22 @@ pub(super) fn list_trained(
     let mut clips = Vec::new();
     for (game_id, title) in models {
         let directory = save_root.join("battles").join(&game_id);
-        for (number, folder, trace) in completed_quick_battles(&directory)? {
+        for QuickRecording { number, rematch, folder, trace } in
+            completed_quick_battles(&directory, true)?
+        {
             let frozen = folder.join("replay-source-run.json");
             let Ok(meta) = fs::symlink_metadata(&frozen) else { continue };
             if !meta.file_type().is_file() || meta.len() > 1024 * 1024 {
                 continue;
             }
             clips.push(RecordedBattle {
-                title: format!("{title}  |  Model battle {number:06}"),
+                title: quick_battle_title(&title, number, rematch),
                 status: "  [Trained replay]".to_owned(),
                 game_id: game_id.clone(),
                 source: RecordedSource::TrainedBattle(frozen),
                 trace,
                 number,
+                rematch,
             });
         }
     }
@@ -318,6 +374,7 @@ fn list_career_replays(
                 source: RecordedSource::CampaignSetup(setup),
                 trace,
                 number,
+                rematch: 0,
             });
             included += 1;
             if included == 256 { break; }
@@ -331,6 +388,7 @@ pub(super) fn sort_recent(clips: &mut Vec<RecordedBattle>) {
     // Recent launches first, deterministic within one game and across OSes.
     clips.sort_by(|left,right|
         right.number.cmp(&left.number)
-            .then_with(|| left.game_id.cmp(&right.game_id)));
+            .then_with(|| left.game_id.cmp(&right.game_id))
+            .then_with(|| right.rematch.cmp(&left.rematch)));
     clips.truncate(256);
 }

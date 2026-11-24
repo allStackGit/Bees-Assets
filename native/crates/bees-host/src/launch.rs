@@ -7253,7 +7253,7 @@ fn run_library_host(settings: &NativeSavedHost, save_root: &Path,
                 .expect("validated nonempty side token map").parse::<i32>()?)
         } else { None };
         if tokens.len() == 2 || single_remote_side.is_some() {
-            let saved = recorded_library::list_fleet_builds(save_root)?
+            let saved = recorded_library::list_fleet_builds(save_root, false)?
                 .into_iter().filter_map(|recording| {
                     let recorded_library::RecordedSource::QuickBattle(source) =
                         recording.source else { return None };
@@ -7836,7 +7836,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
             save_root, trained.iter().map(|model|
                 (model.id.clone(), model.title.clone())),
         )?);
-        recordings.extend(recorded_library::list_fleet_builds(save_root)?);
+        recordings.extend(recorded_library::list_fleet_builds(save_root, true)?);
         recorded_library::sort_recent(&mut recordings);
         let join_index = rows.len();
         rows.push(BattleMenuRow {
@@ -7868,9 +7868,11 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
             },
             unlocked: playable_freeplay,
         });
+        let mut reusable_fleets = HashSet::new();
         let saved_fleet_sources = recordings.iter().filter(|recording|
             recording.game_id == fleet_builder::GAME_ID &&
-            matches!(&recording.source, recorded_library::RecordedSource::QuickBattle(_))
+            matches!(&recording.source, recorded_library::RecordedSource::QuickBattle(_)) &&
+            recording.quick_battle_folder().is_some_and(|root| reusable_fleets.insert(root.to_owned()))
         ).collect::<Vec<_>>();
         let saved_fleet_index = rows.len();
         rows.push(BattleMenuRow {
@@ -7887,12 +7889,13 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
         // identity was durably saved; old traces without source proof may
         // still be WATCHED, but cannot become a newly played game.
         let named_freeplay_levels=list_saved_freeplay_levels(save_root)?;
+        let mut reusable_levels = HashSet::new();
         let saved_level_sources = recordings.iter().filter(|recording|
             recording.game_id != fleet_builder::GAME_ID &&
-            matches!(&recording.source,recorded_library::RecordedSource::QuickBattle(_)) &&
-            recording.trace.parent().and_then(Path::parent)
-                .is_some_and(|root|root.join("native-quick-battle-start.json")
-                    .is_file())
+            matches!(&recording.source, recorded_library::RecordedSource::QuickBattle(_)) &&
+            recording.quick_battle_folder().is_some_and(|root|
+                root.join("native-quick-battle-start.json").is_file() &&
+                reusable_levels.insert(root.to_owned()))
         ).collect::<Vec<_>>();
         let saved_level_index = rows.len();
         rows.push(BattleMenuRow {
@@ -8113,14 +8116,15 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                     &recording.source else {
                         return Err(invalid("saved FreePlay Level has no authored source").into());
                     };
-                let original = recording.trace.parent().and_then(Path::parent)
-                    .ok_or_else(||invalid("saved FreePlay level lacks a numbered battle root"))?
-                    .join("native-quick-battle-start.json");
-                let prior = QuickBattleStart::load(&original)?;
-                let current = QuickBattleStart::capture(source,false)?
-                    .ok_or_else(||invalid("saved FreePlay Level no longer has source recovery"))?;
-                if prior.remote_host || current.remote_host ||
-                    prior.source_config != current.source_config ||
+                let original = recording.quick_battle_folder()
+                    .ok_or_else(|| invalid("saved FreePlay level lacks a numbered battle root"))?;
+                let prior = QuickBattleStart::load(&original.join("native-quick-battle-start.json"))?;
+                let current = QuickBattleStart::capture(source, false)?
+                    .ok_or_else(|| invalid("saved FreePlay Level no longer has source recovery"))?;
+                let archived_source = original.join("replay-source-run.json").canonicalize();
+                let source_matches = prior.source_config == current.source_config ||
+                    archived_source.is_ok_and(|source| source == current.source_config);
+                if prior.remote_host || current.remote_host || !source_matches ||
                     prior.source_sha256 != current.source_sha256 ||
                     prior.assets_sha256.as_ref().is_none_or(|asset|
                         Some(asset)!=current.assets_sha256.as_ref())
