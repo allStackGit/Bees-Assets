@@ -976,9 +976,8 @@ impl NativeClient {
             self.previous_frame = self.next_step;
             return Ok(NativeClientAction::Wait);
         }
-        // Escape returns to the game menu rather than silently abandoning
-        // an active campaign. Keep playback/terminal close semantics intact.
-        if self.window.is_key_pressed(Key::Escape, KeyRepeat::No) {
+        // The menu shortcut keeps playback and terminal close semantics.
+        if self.controls.menu_pressed(&self.window) {
             if self.show_controls_help {
                 self.show_controls_help = false;
                 self.codex_open = false;
@@ -1925,7 +1924,8 @@ impl NativeClient {
             (clicked_hud == Some(HudAction::SelectAll) ||
              ((self.window.is_key_down(Key::LeftCtrl) ||
                self.window.is_key_down(Key::RightCtrl)) &&
-              self.window.is_key_pressed(Key::A, KeyRepeat::No)))
+              self.window.is_key_pressed(Key::A, KeyRepeat::No) &&
+              !self.controls.has_source_chord(&self.window)))
         {
             self.renderer.selection.select_all_player_squads(&view);
             self.renderer.selected_ship = self.renderer.selection
@@ -1940,19 +1940,14 @@ impl NativeClient {
         // original per-side count. Legacy exports retain PgUp/PgDn cycling
         // but do not guess 1-0 hotkey assignments from live roster order.
         if accepts_orders && pointer_active && self.held_fire_target.is_none() {
-            let selected = [
-                (Key::Key1, 1), (Key::Key2, 2), (Key::Key3, 3),
-                (Key::Key4, 4), (Key::Key5, 5), (Key::Key6, 6),
-                (Key::Key7, 7), (Key::Key8, 8), (Key::Key9, 9),
-                (Key::Key0, 0),
-            ].into_iter().find_map(|(key, number)| {
-                self.window.is_key_pressed(key, KeyRepeat::No)
-                    .then_some(number)
-            }).and_then(|number|
+            let selected = self.window.get_keys_pressed(KeyRepeat::No).into_iter()
+                .find_map(|key| self.controls.squad_number_for_key(&self.window, key))
+                .and_then(|number|
                 self.renderer.selection.select_source_number(&view, number)
             );
             let was_numbered = selected.is_some();
             let selected = selected.or_else(|| {
+                if self.controls.has_source_chord(&self.window) { return None; }
                 let forward = self.window.is_key_pressed(
                     Key::PageDown, KeyRepeat::No);
                 let backward = self.window.is_key_pressed(

@@ -2117,6 +2117,7 @@ const USAGE: &str = "Usage: bees [play|run|serve] <run.json> [--output-dir <new-
        bees campaign <catalog.json> --output-dir <battle-runs> --all
        bees campaign <catalog.json> --output-dir <battle-runs> --mission <mission-id> --serve
        bees replay-campaign <campaign-replay-setup.json> --output-dir <new-dir> --replay-inputs <player-inputs.jsonl>
+       bees import-unity-controls <user-settings.json>
        bees build <catalog.json> --output-dir <battle-runs> --side <n> --ship-type <n> --squad <saved-id>
        bees build-batch <catalog.json> --output-dir <battle-runs> --side <1|2> --ship-type <n> --squad <saved-id|0> --count <1-256>
        bees build-fleet <catalog.json> --output-dir <battle-runs> --side <1|2> --items <type:squad:count,...>
@@ -2657,6 +2658,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     };
     if first == "--help" || first == "-h" {
         println!("{USAGE}");
+        return Ok(());
+    }
+    #[cfg(feature = "client")]
+    if first == "import-unity-controls" {
+        let file = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
+        if args.next().is_some() { return Err(invalid(USAGE).into()); }
+        bees_host::presentation::import_unity_controls(&file)?;
         return Ok(());
     }
     if first == "generate-server-credentials" {

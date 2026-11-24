@@ -28,7 +28,7 @@ mod controls;
 #[cfg(feature = "client")]
 pub(crate) use controls::{NativeControls, WorldMoveDrag};
 #[cfg(feature = "client")]
-pub use controls::show_control_settings;
+pub use controls::{import_unity_controls, show_control_settings};
 #[cfg(feature = "client")]
 mod codex;
 #[cfg(feature = "client")]

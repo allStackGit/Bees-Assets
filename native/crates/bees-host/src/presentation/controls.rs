@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{self, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use bees_sim::geometry::Vec2;
 use minifb::{Key, KeyRepeat, ScaleMode, Window, WindowOptions};
@@ -113,6 +113,187 @@ const LETTERS: &[Key] = &[
 struct StoredBindings {
     schema_version: u32,
     bindings: BTreeMap<String,String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    unity_hotkeys: BTreeMap<String, Vec<u16>>,
+}
+
+const NUMBER_KEYS: [Key; 10] = [Key::Key0, Key::Key1, Key::Key2, Key::Key3, Key::Key4,
+    Key::Key5, Key::Key6, Key::Key7, Key::Key8, Key::Key9];
+const CAMERA_ACTIONS: [&str; 4] = [
+    "Move Camera Right", "Move Camera Left", "Move Camera Up", "Move Camera Down",
+];
+
+#[derive(Default)]
+struct UnityHotkeys {
+    codes: BTreeMap<String, Vec<u16>>,
+    chords: BTreeMap<String, Vec<Key>>,
+}
+
+fn unity_key(code: u16) -> Option<Key> {
+    const FUNCTION: [Key; 12] = [Key::F1, Key::F2, Key::F3, Key::F4, Key::F5, Key::F6,
+        Key::F7, Key::F8, Key::F9, Key::F10, Key::F11, Key::F12];
+    Some(match code {
+        97..=122 => LETTERS[usize::from(code - 97)],
+        48..=57 => NUMBER_KEYS[usize::from(code - 48)],
+        282..=293 => FUNCTION[usize::from(code - 282)],
+        8 => Key::Backspace, 9 => Key::Tab, 13 => Key::Enter, 27 => Key::Escape,
+        32 => Key::Space, 44 => Key::Comma, 45 => Key::Minus, 61 => Key::Equal,
+        127 => Key::Delete,
+        273 => Key::Up, 274 => Key::Down, 275 => Key::Right, 276 => Key::Left,
+        277 => Key::Insert, 278 => Key::Home, 279 => Key::End,
+        280 => Key::PageUp, 281 => Key::PageDown,
+        303 => Key::RightShift, 304 => Key::LeftShift,
+        305 => Key::RightCtrl, 306 => Key::LeftCtrl,
+        307 => Key::RightAlt, 308 => Key::LeftAlt,
+        _ => return None,
+    })
+}
+
+fn unity_action(name: &str) -> &str {
+    match name {
+        "Beacon" | "Tactic: Beacon" => "Drop Beacon",
+        "Mini Map" => "Toggle Mini Map",
+        _ => name.strip_prefix("Tactic: ").or_else(|| name.strip_prefix("Shooting: "))
+            .unwrap_or(name),
+    }
+}
+
+fn squad_action(number: u8) -> &'static str {
+    const NAMES: [&str; 10] = ["Select Squad #0", "Select Squad #1", "Select Squad #2",
+        "Select Squad #3", "Select Squad #4", "Select Squad #5", "Select Squad #6",
+        "Select Squad #7", "Select Squad #8", "Select Squad #9"];
+    NAMES[usize::from(number)]
+}
+
+impl UnityHotkeys {
+    fn parse(codes: BTreeMap<String, Vec<u16>>) -> io::Result<Self> {
+        let mut chords = BTreeMap::new();
+        for (action, values) in &codes {
+            let keys = Self::decode(values).ok_or_else(|| io::Error::new(
+                io::ErrorKind::InvalidData, format!("unsupported Unity hotkey for {action}")))?;
+            chords.insert(action.clone(), keys);
+        }
+        Ok(Self { codes, chords })
+    }
+
+    fn decode(codes: &[u16]) -> Option<Vec<Key>> {
+        if codes.len() > 8 { return None; }
+        let mut keys = Vec::new();
+        for &code in codes {
+            let key = unity_key(code)?;
+            if keys.contains(&key) { return None; }
+            keys.push(key);
+        }
+        Some(keys)
+    }
+
+    fn defaults() -> BTreeMap<String, Vec<u16>> {
+        let mut result = BTreeMap::new();
+        for &(action, key) in SHIFTED.iter().chain(TACTICAL_SHIFTED) {
+            let code = if key == Key::Comma { 44 } else {
+                97 + LETTERS.iter().position(|&item| item == key)
+                    .expect("source defaults use letters") as u16
+            };
+            result.insert(unity_action(action).to_owned(), vec![304, code]);
+        }
+        for (action, codes) in [
+            ("Open Menu", &[27][..]), ("Show Ranges", &[114]), ("Manual Fire", &[102]),
+            ("Show Ranges + Manual Fire", &[102, 114]), ("Toggle Mini Map", &[109]),
+            (CAMERA_ACTIONS[0], &[100]), (CAMERA_ACTIONS[1], &[97]),
+            (CAMERA_ACTIONS[2], &[119]), (CAMERA_ACTIONS[3], &[115]),
+        ] {
+            result.insert(action.to_owned(), codes.to_vec());
+        }
+        for number in 0..10 {
+            result.insert(squad_action(number).to_owned(), vec![48 + u16::from(number)]);
+        }
+        result
+    }
+
+    fn binding(&self, action: &str) -> Option<&[Key]> {
+        self.chords.get(unity_action(action)).map(Vec::as_slice)
+    }
+
+    fn exact(keys: &[Key], down: &[Key]) -> bool {
+        !keys.is_empty() && keys.len() == down.len() && keys.iter().all(|key| down.contains(key))
+    }
+
+    fn held(keys: &[Key], window: &Window) -> bool {
+        !keys.is_empty() && keys.iter().all(|&key| window.is_key_down(key)) &&
+            keys.len() == window.get_keys().len()
+    }
+
+    // A chord emits one action when the last required key goes down.
+    // Fixed chord order breaks ties when a frame receives multiple presses.
+    fn event(&self, key: Key, action: &str, window: &Window) -> Option<bool> {
+        self.binding(action).map(|keys| {
+            keys.contains(&key) && Self::held(keys, window) && keys.iter().rev().copied()
+                .find(|key| window.is_key_pressed(*key, KeyRepeat::No)) == Some(key)
+        })
+    }
+
+    fn pressed(&self, action: &str, window: &Window, repeat: KeyRepeat) -> Option<bool> {
+        self.binding(action).map(|keys| keys.iter().any(|&key| window.is_key_pressed(key, repeat)) &&
+            Self::held(keys, window))
+    }
+
+    fn down(&self, action: &str, window: &Window) -> Option<bool> {
+        self.binding(action).map(|keys| Self::held(keys, window))
+    }
+
+    fn claimed(&self, window: &Window) -> bool {
+        if self.chords.is_empty() { return false; }
+        let down = window.get_keys();
+        self.chords.values().any(|keys| Self::exact(keys, &down))
+    }
+
+    fn remove(&mut self, action: &str) {
+        let name = unity_action(action);
+        self.codes.remove(name);
+        self.chords.remove(name);
+    }
+}
+
+pub fn import_unity_controls(path: &Path) -> io::Result<()> {
+    #[derive(Deserialize)]
+    struct Source {
+        #[serde(rename = "HotKeys")]
+        hotkeys: Vec<BTreeMap<String, Vec<u16>>>,
+    }
+    const LIMIT: u64 = 64 * 1024;
+    let mut bytes = Vec::new();
+    fs::File::open(path)?.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Unity controls file is too large"));
+    }
+    let json = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
+    let source: Source = serde_json::from_slice(json).map_err(io::Error::other)?;
+    let mut codes = UnityHotkeys::defaults();
+    let mut seen = HashSet::new();
+    let mut skipped = Vec::new();
+    for (action, keys) in source.hotkeys.into_iter().flatten() {
+        if !seen.insert(action.clone()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData,
+                format!("duplicate Unity hotkey for {action}")));
+        }
+        if !codes.contains_key(&action) || UnityHotkeys::decode(&keys).is_none() {
+            skipped.push(action);
+            continue;
+        }
+        codes.insert(action, keys);
+    }
+    let mut controls = NativeControls::load()?;
+    if controls.settings_unreadable {
+        return Err(io::Error::new(io::ErrorKind::InvalidData,
+            "existing native controls must be readable before importing"));
+    }
+    controls.unity = UnityHotkeys::parse(codes)?;
+    controls.save()?;
+    println!("Imported Unity controls into {}", controls.path.display());
+    for action in skipped {
+        eprintln!("Kept default for unsupported Unity binding: {action}");
+    }
+    Ok(())
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -188,6 +369,7 @@ pub(crate) struct NativeControls {
     path: PathBuf,
     camera: BattleViewPreferences,
     keys: Vec<Key>,
+    unity: UnityHotkeys,
     selected: usize,
     mode: EditMode,
     settings_unreadable: bool,
@@ -208,11 +390,17 @@ impl NativeControls {
                     "no XDG_CONFIG_HOME, APPDATA or HOME for native controls"))?;
             root.join("bees-native").join("controls.json")
         };
-        let (keys, notice, settings_unreadable) = match Self::load_keys(&path) {
-            Ok(keys) => (keys, "Select an action, press Enter, then press a letter".into(), false),
+        let (keys, unity, notice, settings_unreadable) = match Self::load_keys(&path) {
+            Ok((keys, unity)) => {
+                let notice = if unity.chords.is_empty() {
+                    "Select an action, press Enter, then press a letter"
+                } else { "Unity shortcuts loaded. Rebind an action to use a native shortcut." };
+                (keys, unity, notice.into(), false)
+            }
             Err(error) => {
                 eprintln!("Using default native controls: {error}");
-                (Self::default_keys(), "Saved controls could not be read. Delete restores defaults.".into(), true)
+                (Self::default_keys(), UnityHotkeys::default(),
+                    "Saved controls could not be read. Delete restores defaults.".into(), true)
             }
         };
         let mut camera = BattleViewPreferences::load(&path.with_extension("camera.json"));
@@ -221,7 +409,7 @@ impl NativeControls {
             camera.render_fps = None;
         }
         Ok(Self {
-            path, camera, keys, selected: 0, mode: EditMode::Navigate, notice, settings_unreadable,
+            path, camera, keys, unity, selected: 0, mode: EditMode::Navigate, notice, settings_unreadable,
         })
     }
 
@@ -230,9 +418,10 @@ impl NativeControls {
             .map(|&(_, key)| key).collect()
     }
 
-    fn load_keys(path: &std::path::Path) -> io::Result<Vec<Key>> {
+    fn load_keys(path: &Path) -> io::Result<(Vec<Key>, UnityHotkeys)> {
         const LIMIT: u64 = 16 * 1024;
         let mut keys = Self::default_keys();
+        let mut unity = UnityHotkeys::default();
         match fs::symlink_metadata(path) {
             Ok(metadata) if !metadata.file_type().is_file() =>
                 return Err(io::Error::new(io::ErrorKind::InvalidData,
@@ -250,6 +439,7 @@ impl NativeControls {
                     return Err(io::Error::new(io::ErrorKind::InvalidData,
                         "unsupported native control settings schema"));
                 }
+                unity = UnityHotkeys::parse(stored.unity_hotkeys)?;
                 // Existing source hotkey settings predate tactical
                 // Shift aliases. Never invalidate a user's chosen direct
                 // shooting bindings simply because a newly supplied
@@ -323,7 +513,7 @@ impl NativeControls {
             return Err(io::Error::new(io::ErrorKind::InvalidData,
                 "native gameplay hotkeys must be unique"));
         }
-        Ok(keys)
+        Ok((keys, unity))
     }
 
     pub(crate) fn edge_scrolling(&self, level_default: bool) -> bool {
@@ -395,7 +585,7 @@ impl NativeControls {
     /// Bare WASD pans. Conflicting native bindings retain their saved
     /// letters and have an Alt chord in this camera layout.
     pub(crate) fn base_binding_matches(&self, window: &Window, key: Key) -> bool {
-        !Self::shift_held(window) && (!self.uses_camera_letter(key) ||
+        !self.unity.claimed(window) && !Self::shift_held(window) && (!self.uses_camera_letter(key) ||
             (Self::alt_held(window) && !Self::control_held(window)))
     }
 
@@ -403,12 +593,13 @@ impl NativeControls {
         if !window.is_active() { return Vec2::ZERO; }
         let use_letters = self.wasd_camera() && !Self::shift_held(window) &&
             !Self::alt_held(window) && !Self::control_held(window);
-        let down = |arrow, letter| window.is_key_down(arrow) ||
-            (use_letters && window.is_key_down(letter));
+        let down = |arrow, letter, action| window.is_key_down(arrow) ||
+            (self.wasd_camera() && self.unity.down(action, window)
+                .unwrap_or_else(|| use_letters && window.is_key_down(letter)));
         let axis = |positive, negative| f32::from(u8::from(positive)) - f32::from(u8::from(negative));
         Vec2::new(
-            axis(down(Key::Right, Key::D), down(Key::Left, Key::A)),
-            axis(down(Key::Up, Key::W), down(Key::Down, Key::S)),
+            axis(down(Key::Right, Key::D, CAMERA_ACTIONS[0]), down(Key::Left, Key::A, CAMERA_ACTIONS[1])),
+            axis(down(Key::Up, Key::W, CAMERA_ACTIONS[2]), down(Key::Down, Key::S, CAMERA_ACTIONS[3])),
         )
     }
 
@@ -426,13 +617,17 @@ impl NativeControls {
     pub(crate) fn pressed(
         &self, window: &Window, action: &str, repeat: KeyRepeat,
     ) -> bool {
-        let key = self.key(action);
-        self.base_binding_matches(window, key) && window.is_key_pressed(key, repeat)
+        self.unity.pressed(action, window, repeat).unwrap_or_else(|| {
+            let key = self.key(action);
+            window.is_key_pressed(key, repeat) && self.base_binding_matches(window, key)
+        })
     }
 
     pub(crate) fn down(&self, window: &Window, action: &str) -> bool {
-        let key = self.key(action);
-        self.base_binding_matches(window, key) && window.is_key_down(key)
+        self.unity.down(action, window).unwrap_or_else(|| {
+            let key = self.key(action);
+            window.is_key_down(key) && self.base_binding_matches(window, key)
+        })
     }
 
     /// Source UserSettingsData binds Show Ranges + Manual Fire as a chord
@@ -465,50 +660,67 @@ impl NativeControls {
     /// Accept the original source direct priority in IDs 1..16. This
     /// output is still sent through NativePlayerSquadShooting and validated
     /// by the one native Level, not applied to any client-owned weapon.
-    pub(crate) fn shooting_for_key(&self,key:Key,shift:bool) -> Option<u8> {
-        if !shift {return None;}
-        self.keys[DEFAULTS.len()..DEFAULTS.len()+SHIFTED.len()]
-            .iter().position(|&binding|binding==key)
-            .map(|index|(index+1) as u8)
+    pub(crate) fn shooting_for_key(&self, window: &Window, key: Key) -> Option<u8> {
+        SHIFTED.iter().enumerate().find_map(|(index, &(action, _))| {
+            let active = self.unity.event(key, action, window).unwrap_or_else(||
+                Self::shift_held(window) && !Self::control_held(window) &&
+                self.keys[DEFAULTS.len() + index] == key && !self.unity.claimed(window));
+            active.then_some((index + 1) as u8)
+        })
     }
 
-    pub(crate) fn shooting_pressed(&self,window:&Window) -> Option<u8> {
-        if !Self::shift_held(window) ||
-            window.is_key_down(Key::LeftCtrl) ||
-            window.is_key_down(Key::RightCtrl) {
-            return None;
-        }
-        self.keys[DEFAULTS.len()..DEFAULTS.len()+SHIFTED.len()]
-            .iter().enumerate().find_map(|(index,&key)|
-            window.is_key_pressed(key,KeyRepeat::No)
-                .then_some((index+1) as u8))
+    pub(crate) fn shooting_pressed(&self, window: &Window) -> Option<u8> {
+        SHIFTED.iter().enumerate().find_map(|(index, &(action, _))| {
+            let active = self.unity.pressed(action, window, KeyRepeat::No).unwrap_or_else(|| {
+                let key = self.keys[DEFAULTS.len() + index];
+                Self::shift_held(window) && !Self::control_held(window) &&
+                    window.is_key_pressed(key, KeyRepeat::No) && !self.unity.claimed(window)
+            });
+            active.then_some((index + 1) as u8)
+        })
     }
 
-    /// Source tactical combinations are interchangeable bindings for the
-    /// existing typed gameplay actions; only input recognition changes.
-    /// In particular, Shift+I is Detonate and Shift+O is Charge, not the
-    /// old native-only flanking gestures.
-    pub(crate) fn shifted_tactical_for_key(
-        &self,key:Key,shift:bool,
-    ) -> Option<&'static str> {
-        if !shift {return None;}
-        let start=DEFAULTS.len()+SHIFTED.len();
-        self.keys[start..].iter().position(|&binding|binding==key)
-            .and_then(|i| TACTICAL_SHIFTED[i].0.strip_prefix("Tactic: "))
+    fn native_shifted(&self, window: &Window, key: Key, action: &str) -> bool {
+        let start = DEFAULTS.len() + SHIFTED.len();
+        Self::shift_held(window) && !Self::control_held(window) && !self.unity.claimed(window) &&
+            TACTICAL_SHIFTED.iter().enumerate().any(|(i, &(label, _))|
+                label.strip_prefix("Tactic: ") == Some(action) && self.keys[start + i] == key)
     }
 
-    pub(crate) fn command_pressed(
-        &self,window:&Window,action:&str,repeat:KeyRepeat,
-    ) -> bool {
-        if window.is_key_down(Key::LeftCtrl) ||
-            window.is_key_down(Key::RightCtrl) {return false;}
-        if !Self::shift_held(window) {
-            return self.pressed(window,action,repeat);
-        }
-        let start=DEFAULTS.len()+SHIFTED.len();
-        TACTICAL_SHIFTED.iter().enumerate().any(|(i,&(label,_))|
-            label.strip_prefix("Tactic: ")==Some(action) &&
-            window.is_key_pressed(self.keys[start+i],repeat))
+    pub(crate) fn command_for_key(&self, window: &Window, key: Key, action: &str) -> bool {
+        self.unity.event(key, action, window).unwrap_or_else(||
+            self.native_shifted(window, key, action) ||
+            (self.base_binding_matches(window, key) && self.key(action) == key))
+    }
+
+    pub(crate) fn command_pressed(&self, window: &Window, action: &str, repeat: KeyRepeat) -> bool {
+        self.unity.pressed(action, window, repeat).unwrap_or_else(|| {
+            !Self::control_held(window) &&
+                (self.pressed(window, action, repeat) ||
+                 window.get_keys_pressed(repeat).into_iter()
+                    .any(|key| self.native_shifted(window, key, action)))
+        })
+    }
+
+    pub(crate) fn has_native_tactical_chord(&self, window: &Window, key: Key) -> bool {
+        let start = DEFAULTS.len() + SHIFTED.len();
+        Self::shift_held(window) && !Self::control_held(window) &&
+            self.keys[start..].contains(&key) && !self.unity.claimed(window)
+    }
+
+    pub(crate) fn has_source_chord(&self, window: &Window) -> bool {
+        self.unity.claimed(window)
+    }
+
+    pub(crate) fn menu_pressed(&self, window: &Window) -> bool {
+        window.is_key_pressed(Key::Escape, KeyRepeat::No) ||
+            self.unity.pressed("Open Menu", window, KeyRepeat::No) == Some(true)
+    }
+
+    pub(crate) fn squad_number_for_key(&self, window: &Window, key: Key) -> Option<u8> {
+        (0..10).find(|&number| self.unity.event(key, squad_action(number), window)
+            .unwrap_or_else(|| NUMBER_KEYS[usize::from(number)] == key &&
+                !self.unity.claimed(window)))
     }
 
     fn is_shifted(index:usize)->bool {index>=DEFAULTS.len()}
@@ -520,6 +732,10 @@ impl NativeControls {
     }
 
     fn display_key(&self, index: usize, key: Key) -> String {
+        if let Some(chord) = self.unity.binding(Self::name(index)) {
+            if chord.is_empty() { return "Unbound".to_owned(); }
+            return chord.iter().map(|key| format!("{key:?}")).collect::<Vec<_>>().join("+");
+        }
         if Self::is_shifted(index) { format!("Shift+{key:?}") }
         else if self.uses_camera_letter(key) { format!("Alt+{key:?}") }
         else { format!("{key:?}") }
@@ -539,7 +755,9 @@ impl NativeControls {
             .chain(TACTICAL_SHIFTED.iter()).zip(&self.keys) {
             bindings.insert((*name).to_string(),format!("{key:?}"));
         }
-        let record=StoredBindings {schema_version:1,bindings};
+        let record=StoredBindings {
+            schema_version: 1, bindings, unity_hotkeys: self.unity.codes.clone(),
+        };
         let parent=self.path.parent().ok_or_else(||io::Error::new(
             io::ErrorKind::InvalidInput,"native controls require a filename"))?;
         fs::create_dir_all(parent)?;
@@ -559,6 +777,7 @@ impl NativeControls {
                 self.notice = "Restore defaults cancelled".into();
             } else if window.is_key_pressed(Key::Enter, KeyRepeat::No) {
                 let previous = std::mem::replace(&mut self.keys, Self::default_keys());
+                let previous_unity = std::mem::take(&mut self.unity);
                 match self.save() {
                     Ok(()) => {
                         self.settings_unreadable = false;
@@ -566,6 +785,7 @@ impl NativeControls {
                     }
                     Err(error) => {
                         self.keys = previous;
+                        self.unity = previous_unity;
                         self.notice = format!("Could not restore default controls: {error}");
                     }
                 }
@@ -594,6 +814,8 @@ impl NativeControls {
                         .then_some(i));
                 if let Some(other)=swap { self.keys[other]=old; }
                 self.keys[self.selected]=key;
+                let previous_codes = self.unity.codes.clone();
+                self.unity.remove(Self::name(self.selected));
                 match self.save() {
                     Ok(())=> self.notice=format!(
                         "{} mapped to {key:?}{}",
@@ -601,6 +823,8 @@ impl NativeControls {
                         if swap.is_some() {" (previous action swapped)"} else {""}),
                     Err(error)=>{
                         self.keys[self.selected]=old;
+                        self.unity = UnityHotkeys::parse(previous_codes)
+                            .expect("previous Unity bindings were validated");
                         if let Some(other)=swap {self.keys[other]=key;}
                         self.notice=format!("Could not save binding: {error}");
                     }
@@ -699,7 +923,9 @@ impl NativeControls {
                 Some(false) => "Off",
             }),
             format!("F7: camera keys [{}]   F8: campaign tips [{}]",
-                if self.wasd_camera() { "WASD + arrows" } else { "Arrows" },
+                if !self.wasd_camera() { "Arrows" }
+                else if self.unity.binding(CAMERA_ACTIONS[0]).is_some() { "Unity shortcuts + arrows" }
+                else { "WASD + arrows" },
                 if self.show_campaign_tooltips() { "On" } else { "Off" }),
             format!("F9: native rendering [{}] (30 / 60 / 120 FPS)",
                 self.camera.render_fps.map_or_else(

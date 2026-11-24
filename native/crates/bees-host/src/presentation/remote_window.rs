@@ -4082,7 +4082,7 @@ pub fn connect_remote_with_trust(
         // without closing the battle. Escape still exits only when no
         // targeting or shooting UI is active.
         let cancel = window.is_key_pressed(Key::Backspace, KeyRepeat::No);
-        let escape = window.is_key_pressed(Key::Escape, KeyRepeat::No);
+        let escape = controls.menu_pressed(&window);
         if surrender_confirmation.is_some() && (escape || cancel) {
             surrender_confirmation=None;
         } else if !controls_open && !menu_action_consumed && escape && show_controls_help {
@@ -4681,10 +4681,10 @@ pub fn connect_remote_with_trust(
                 // through the same authenticated "shooting" command as
                 // the visible 40-entry picker. This takes priority over
                 // earlier native-only Shift+N InAndOut (still on the HUD).
-                if !control && !dialogue_skip_key &&
+                if !dialogue_skip_key &&
                     !peer.input_suppressed && !selected.is_empty()
                 {
-                    if let Some(strategy_id)=controls.shooting_for_key(key,shift) {
+                    if let Some(strategy_id)=controls.shooting_for_key(&window, key) {
                         match peer.order(&selected,"shooting",
                             json!({"strategy_id":strategy_id})) {
                             Ok(())=>peer.metrics.shooting_strategy_choices+=1,
@@ -4696,20 +4696,17 @@ pub fn connect_remote_with_trust(
                 // The unmodified I key is a display toggle, not a squad
                 // command; Shift+I remains the Circle tactical shortcut.
                 if base_binding && key==controls.key("Mini Map") { continue; }
-                let numbered=match key {
-                    Key::Key1=>Some(1),Key::Key2=>Some(2),Key::Key3=>Some(3),
-                    Key::Key4=>Some(4),Key::Key5=>Some(5),Key::Key6=>Some(6),
-                    Key::Key7=>Some(7),Key::Key8=>Some(8),Key::Key9=>Some(9),
-                    Key::Key0=>Some(0),_=>None,
-                };
-                if numbered.is_some()||key==Key::Tab||
-                    (!shift&&matches!(key,Key::PageUp|Key::PageDown)) {
+                let numbered = controls.squad_number_for_key(&window, key);
+                let source_chord = controls.has_source_chord(&window);
+                let cycle = !source_chord && (key == Key::Tab ||
+                    (!shift && matches!(key, Key::PageUp | Key::PageDown)));
+                if numbered.is_some() || cycle {
                     if held_fire_active { continue; }
                     if let Some(state)=peer.state.as_ref() {
                         let next=numbered.and_then(|number|numbered_squad(state,number))
-                            .or_else(||(key==Key::Tab||key==Key::PageDown||key==Key::PageUp)
-                                .then(||cycle_numbered_squad(state,&selected,
-                                    key!=Key::PageUp)).flatten());
+                            .or_else(|| cycle.then(|| cycle_numbered_squad(
+                                state, &selected, key != Key::PageUp,
+                            )).flatten());
                         if let Some(id)=next {
                             selected.clear();selected.push(id);
                             // Numbered and Tab selection can target any
@@ -4745,7 +4742,7 @@ pub fn connect_remote_with_trust(
                     }
                     continue;
                 }
-                if shift&&matches!(key,Key::PageUp|Key::PageDown) {
+                if shift && !source_chord && matches!(key, Key::PageUp | Key::PageDown) {
                     let current=first_selected(peer.state.as_ref(),&selected)
                         .and_then(|s|s["shooting"].as_u64()).unwrap_or(1).clamp(1,40);
                     let next=if key==Key::PageUp{(current+1).min(40)}
@@ -4756,11 +4753,11 @@ pub fn connect_remote_with_trust(
                     }
                     continue;
                 }
-                let shifted_tactic = (!control)
-                    .then(|| controls.shifted_tactical_for_key(key, shift)).flatten();
                 // Legacy targeting gestures are available when the chord
                 // is free in the source shooting and tactical bindings.
-                let shifted_action=if shift && !control && shifted_tactic.is_none() {
+                let shifted_action = if shift && !control && !source_chord &&
+                    !controls.has_native_tactical_chord(&window, key)
+                {
                     match key {
                         Key::T=>Some(HudAction::Attack),
                         Key::I=>Some(HudAction::Circle),
@@ -4770,7 +4767,7 @@ pub fn connect_remote_with_trust(
                         _=>None,
                     }
                 } else { None };
-                let action=if key==Key::A && control {
+                let action=if key == Key::A && control && !source_chord {
                     Some(HudAction::SelectAll)
                 } else if shifted_action.is_some() {
                     shifted_action
@@ -4798,7 +4795,7 @@ pub fn connect_remote_with_trust(
                         ("Shooting Priority",HudAction::Shooting),
                     ];
                     ACTIONS.iter().find_map(|&(name,action)|
-                        (shifted_tactic == Some(name) || (base_binding && key==controls.key(name)))
+                        controls.command_for_key(&window, key, name)
                             .then_some(action))
                 };
                 if let Some(action) = action.filter(|action|
