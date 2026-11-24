@@ -315,6 +315,12 @@ enum AdvanceOn {
     Finished,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UnityCareerMode {
+    Campaign,
+    Challenge,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BattleCatalog {
@@ -533,6 +539,7 @@ pub struct CampaignProgress<'a> {
     campaign_score: i64,
     score_history_complete: bool,
     match_results: CareerMatchResults,
+    imported_match_wins: Option<[u64; 2]>,
     player_match_totals: NativePlayerMatchCounts,
     player_match_history_complete: bool,
     loss_type_history_complete: bool,
@@ -566,6 +573,7 @@ struct FleetProgress {
     combat: NativeFleetCombatStats,
     combat_history_complete: bool,
     special_history_complete: bool,
+    imported_kill_breakdown_missing: bool,
 }
 
 #[derive(Default)]
@@ -595,6 +603,16 @@ struct MissionProgress {
 
 impl CampaignProgress<'_> {
     pub(super) fn seed_unity_fleet(&mut self, baseline: &super::unity_fleet_progress::FleetBaseline) {
+        if let Some(opening) = &baseline.opening {
+            self.banked_minerals = opening.balance;
+            self.campaign_score = opening.score;
+            self.imported_match_wins = Some([opening.bee_wins, opening.human_wins]);
+            if opening.next_level != 0 || opening.bee_wins != 0 || opening.human_wins != 0 {
+                self.player_match_history_complete = false;
+                self.loss_type_history_complete = false;
+                self.player_match_totals.player_minerals_mined = None;
+            }
+        }
         for ship in &baseline.fleet {
             self.fleet.insert(ship.id, FleetProgress {
                 side: baseline.side,
@@ -606,6 +624,7 @@ impl CampaignProgress<'_> {
                 loss_history_complete: true,
                 combat_history_complete: true,
                 special_history_complete: ship.fought == 0,
+                imported_kill_breakdown_missing: ship.kills != 0,
                 combat: NativeFleetCombatStats {
                     observed_turret_shots: ship.shots,
                     enemy_tsv_damage_done: ship.damage_done,
@@ -671,7 +690,12 @@ impl CampaignProgress<'_> {
     /// not only the latest mission result. Reconstruct side outcomes from
     /// the same receipt traversal used for the career score and FleetShips.
     pub fn career_match_results(&self) -> CareerMatchResults {
-        self.match_results
+        let mut summary = self.match_results;
+        if let Some([bees, humans]) = self.imported_match_wins {
+            summary.side_one_wins = summary.side_one_wins.saturating_add(bees);
+            summary.side_two_wins = summary.side_two_wins.saturating_add(humans);
+        }
+        summary
     }
 
     pub fn campaign_score_summary(&self) -> (i64, bool) {
@@ -2522,6 +2546,25 @@ impl BattleCatalog {
     /// Every FleetShip in a finished battle contributes one BattlesFought,
     /// one BattlesWon on its side's victory, and its exact settled mineral
     /// tally from that battle's Level-owned FleetShip inventory.
+    pub(super) fn unity_career_mode(&self, side: i32) -> Option<UnityCareerMode> {
+        if side != 2 || self.battles.iter().any(|entry|
+            entry.mission.as_ref().is_none_or(|mission| mission.player_side != side))
+        {
+            return None;
+        }
+        if self.campaign_id.as_deref() == Some("original-human-challenge") {
+            return Some(UnityCareerMode::Challenge);
+        }
+        if self.battles.iter().filter_map(|entry| entry.mission.as_ref()).any(|mission|
+            matches!(mission.preparation, Some(
+                bees_host::presentation::NativeCampaignPreparation::PlutoReinforcements
+            )))
+        {
+            return Some(UnityCareerMode::Campaign);
+        }
+        None
+    }
+
     pub(super) fn ensure_empty_unity_fleet_destination(&self, output: &Path) -> io::Result<()> {
         for prefix in [
             "battle-", "build-", "squad-", "tactics-", "transfer-", "squad-edit-",
@@ -2549,6 +2592,9 @@ impl BattleCatalog {
         let Some(campaign) = &self.campaign_id else { return Ok(progress) };
         if let Some(baseline) = super::unity_fleet_progress::FleetBaseline::read(output)? {
             baseline.validate(campaign)?;
+            if baseline.opening.is_some() && self.unity_career_mode(baseline.side).is_none() {
+                return Err(invalid("Unity opening balance is attached to an unrelated campaign"));
+            }
             if self.battles.iter().filter_map(|entry| entry.mission.as_ref())
                 .any(|mission| mission.player_side != baseline.side ||
                     mission.victory_squads.iter().any(|grant|
@@ -3537,10 +3583,12 @@ impl BattleCatalog {
                 "observed_turret_shots": record.combat.observed_turret_shots,
                 "enemy_tsv_damage_done": record.combat.enemy_tsv_damage_done,
                 "tsv_damage_received": record.combat.tsv_damage_received,
-                "attributed_enemy_kills": record.combat.attributed_enemy_kills,
+                "attributed_enemy_kills": (!record.imported_kill_breakdown_missing)
+                    .then_some(record.combat.attributed_enemy_kills),
                 "source_kills": record.combat.source_kills,
-                "friendly_fire_kills": record.combat.source_kills.map(|total|
-                    total.saturating_sub(record.combat.attributed_enemy_kills)),
+                "friendly_fire_kills": record.combat.source_kills
+                    .filter(|_| !record.imported_kill_breakdown_missing)
+                    .map(|total| total.saturating_sub(record.combat.attributed_enemy_kills)),
                 "combat_history_complete": record.combat_history_complete,
                 "special_history_complete": record.special_history_complete,
                 "striker_bombs_dropped": record.special_history_complete
@@ -3643,8 +3691,8 @@ impl BattleCatalog {
             "campaign_score": progress.campaign_score,
             "career_match_results": {
                 "played": progress.match_results.played,
-                "side_one_wins": progress.match_results.side_one_wins,
-                "side_two_wins": progress.match_results.side_two_wins,
+                "side_one_wins": progress.career_match_results().side_one_wins,
+                "side_two_wins": progress.career_match_results().side_two_wins,
             },
             "campaign_score_history_complete": progress.score_history_complete,
             "player_match_totals": progress.player_match_totals,

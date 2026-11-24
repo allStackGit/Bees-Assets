@@ -29,6 +29,66 @@ pub(super) struct FleetBaseline {
     pub squads: Vec<SquadBaseline>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assignments: Vec<ImportedAssignment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening: Option<CareerOpening>,
+}
+
+/// The original save holds a spendable balance and aggregate score.
+/// Individual pre-migration matches are not available as native receipts.
+#[derive(Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CareerOpening {
+    pub next_level: usize,
+    pub balance: u64,
+    pub score: i64,
+    pub bee_wins: u64,
+    pub human_wins: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct UnityCareerProfile {
+    current_human_campaign_level: usize,
+    #[serde(default)]
+    current_human_challenge_level: usize,
+    #[serde(default, rename = "MinedTSV")]
+    mined_tsv: u32,
+    #[serde(default)]
+    campaign_score: i32,
+    #[serde(default)]
+    challenge_score: i32,
+    #[serde(default)]
+    bee_campaign_wins: u32,
+    #[serde(default)]
+    human_campaign_wins: u32,
+    #[serde(default)]
+    bee_challenge_wins: u32,
+    #[serde(default)]
+    human_challenge_wins: u32,
+}
+
+impl CareerOpening {
+    pub fn read_profile(path: &Path, catalog: &BattleCatalog, side: i32) -> io::Result<Self> {
+        let profile: UnityCareerProfile = read_json(path, 128 * 1024)?;
+        let value = match catalog.unity_career_mode(side) {
+            Some(super::battle_catalog::UnityCareerMode::Challenge) => Self {
+                next_level: profile.current_human_challenge_level,
+                balance: 0,
+                score: i64::from(profile.challenge_score),
+                bee_wins: u64::from(profile.bee_challenge_wins),
+                human_wins: u64::from(profile.human_challenge_wins),
+            },
+            Some(super::battle_catalog::UnityCareerMode::Campaign) => Self {
+                next_level: profile.current_human_campaign_level,
+                balance: u64::from(profile.mined_tsv),
+                score: i64::from(profile.campaign_score),
+                bee_wins: u64::from(profile.bee_campaign_wins),
+                human_wins: u64::from(profile.human_campaign_wins),
+            },
+            None => return Err(invalid("Unity career profile needs the original human campaign or Challenge catalog")),
+        };
+        Ok(value)
+    }
 }
 
 #[derive(Debug, PartialEq, Deserialize, Serialize)]
@@ -331,7 +391,7 @@ impl FleetBaseline {
         saved.sort_unstable_by_key(|squad| squad.id);
         assignments.sort_unstable_by_key(|plan| plan.fleet_id);
         let baseline = Self {
-            campaign_id: campaign.clone(), side, fleet, squads: saved, assignments,
+            campaign_id: campaign.clone(), side, fleet, squads: saved, assignments, opening: None,
         };
         baseline.validate(campaign)?;
         println!("{}", serde_json::json!({
