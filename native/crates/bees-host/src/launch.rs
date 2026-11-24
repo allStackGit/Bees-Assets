@@ -2124,7 +2124,7 @@ const USAGE: &str = "Usage: bees [play|run|serve] <run.json> [--output-dir <new-
        bees replay-campaign <campaign-replay-setup.json> --output-dir <new-dir> --replay-inputs <player-inputs.jsonl>
        bees import-unity-controls <user-settings.json>
        bees import-unity-progress <user-progress.json> --output-dir <library-saves>
-       bees import-unity-fleet-history <catalog.json> --output-dir <new-career-dir> --side <1|2> --fleet <fleet.json> --squads <squads.json> [--progress <user-progress.json> [--resume [--outcomes <level-outcomes.json>]]]
+       bees import-unity-fleet-history <catalog.json> --output-dir <new-career-dir> --side <1|2> --fleet <fleet.json> --squads <squads.json> [--restore-owned] [--progress <user-progress.json> [--resume [--outcomes <level-outcomes.json>]]]
        bees build <catalog.json> --output-dir <battle-runs> --side <n> --ship-type <n> --squad <saved-id>
        bees build-batch <catalog.json> --output-dir <battle-runs> --side <1|2> --ship-type <n> --squad <saved-id|0> --count <1-256>
        bees build-fleet <catalog.json> --output-dir <battle-runs> --side <1|2> --items <type:squad:count,...>
@@ -2698,12 +2698,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         let squads = PathBuf::from(field("--squads")?);
         let mut profile = None;
         let mut resume = false;
+        let mut restore_owned = false;
         let mut outcomes = None;
         while let Some(flag) = args.next() {
             match flag.to_str() {
                 Some("--progress") if profile.is_none() =>
                     profile = Some(PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?)),
                 Some("--resume") if !resume => resume = true,
+                Some("--restore-owned") if !restore_owned => restore_owned = true,
                 Some("--outcomes") if outcomes.is_none() => {
                     let file = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
                     outcomes = Some(unity_library_progress::read_json(&file, 16 * 1024)?);
@@ -2715,7 +2717,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             return Err(invalid("Unity resume requires --progress and --resume").into());
         }
         return run_import_unity_fleet_history(&catalog, &output, side, &fleet, &squads,
-            profile.as_deref(), resume.then(|| outcomes.unwrap_or_default()));
+            profile.as_deref(), resume.then(|| outcomes.unwrap_or_default()), restore_owned);
     }
     if first == "generate-server-credentials" {
         if args.next().is_none_or(|flag| flag != "--output-dir") {
@@ -4851,13 +4853,16 @@ fn run_import_unity_fleet_history(
     catalog_path: &Path, output: &Path, side: i32, fleet: &Path, squads: &Path,
     profile: Option<&Path>,
     outcomes: Option<BTreeMap<usize, unity_fleet_progress::HistoricalOutcome>>,
+    restore_owned: bool,
 ) -> Result<(), Box<dyn Error>> {
     let catalog_path = catalog_path.canonicalize()?;
     let catalog: battle_catalog::BattleCatalog = serde_json::from_slice(&fs::read(&catalog_path)?)?;
     catalog.validate()?;
     let root = catalog_path.parent().ok_or_else(|| invalid("missing campaign catalog directory"))?;
     let _writer = battle_catalog::CampaignWriterLease::acquire(output)?;
-    let mut baseline = unity_fleet_progress::FleetBaseline::from_unity(&catalog, root, fleet, squads, side)?;
+    let mut baseline = unity_fleet_progress::FleetBaseline::from_unity(
+        &catalog, root, fleet, squads, side, restore_owned,
+    )?;
     baseline.opening = profile.map(|file| {
         let mut opening = unity_fleet_progress::CareerOpening::read_profile(file, &catalog, side)?;
         opening.resume_outcomes = outcomes;
@@ -4871,8 +4876,8 @@ fn run_import_unity_fleet_history(
     let mut projected = catalog.load_progress(output)?;
     projected.seed_unity_fleet(&baseline);
     catalog.seed_unity_resume(&mut projected, &baseline)?;
-    preflight_native_fleet_edit(&catalog, root, &projected, side, &[],
-        &projected.authored_roster_for_side(side), 0)?;
+    preflight_native_fleet_edit(&catalog, root, &projected, side,
+        &projected.purchases_for_side(side), &projected.authored_roster_for_side(side), 0)?;
     baseline.write(output)?;
     println!("{}", json!({
         "kind": "native_unity_fleet_history_imported",

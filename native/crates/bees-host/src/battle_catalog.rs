@@ -549,6 +549,7 @@ pub struct CampaignProgress<'a> {
     /// Awarded FleetShips share the ordinary deployment/transfer path
     /// with purchases, but never debit the source mineral account.
     awarded_fleet_ids: HashSet<i64>,
+    imported_fleet_ids: HashSet<i64>,
     awarded_saved_squad_ids: HashSet<i64>,
     created_squads: Vec<NativeCreatedSquad>,
     retired_squad_ids: HashSet<i64>,
@@ -639,6 +640,15 @@ impl CampaignProgress<'_> {
             if !ship.name.trim().is_empty() {
                 self.fleet_names.insert(ship.id, ship.name.clone());
             }
+        }
+        for hull in &baseline.owned_hulls {
+            self.purchases.push((baseline.side, NativePurchasedShip {
+                fleet_ship_id: hull.fleet_id,
+                saved_squad_id: hull.saved_squad_id,
+                ship_type: hull.ship_type,
+                price_tsv: hull.price_tsv,
+            }));
+            self.imported_fleet_ids.insert(hull.fleet_id);
         }
         for assignment in &baseline.assignments {
             self.authored_roster.insert(assignment.fleet_id, AuthoredRosterOwner {
@@ -1110,7 +1120,9 @@ impl CampaignProgress<'_> {
                 let unplayed = self.fleet.get(&id)
                     .is_none_or(|ship| ship.battles_fought == 0 && !ship.is_dead);
                 if unplayed {
-                    let origin = if self.awarded_fleet_ids.contains(&id) {
+                    let origin = if self.imported_fleet_ids.contains(&id) {
+                        "Imported"
+                    } else if self.awarded_fleet_ids.contains(&id) {
                         "Awarded"
                     } else { "Purchased" };
                     return Some(format!(
@@ -3767,7 +3779,9 @@ impl BattleCatalog {
             let squad = purchased.map(|(_, ship)| ship.saved_squad_id)
                 .or_else(|| authored.map(|owner| owner.current_saved_squad_id));
             let acquisition = if purchased.is_some() {
-                if progress.awarded_fleet_ids.contains(&id) {
+                if progress.imported_fleet_ids.contains(&id) {
+                    "unity_import"
+                } else if progress.awarded_fleet_ids.contains(&id) {
                     "victory_grant"
                 } else { "purchase" }
             } else if authored.is_some() {
@@ -3906,12 +3920,13 @@ impl BattleCatalog {
                 "fleet_ship_id": ship.fleet_ship_id,
                 "saved_squad_id": ship.saved_squad_id,
                 "ship_type": ship.ship_type,
-                "acquisition": if progress.awarded_fleet_ids.contains(&ship.fleet_ship_id) {
+                "acquisition": if progress.imported_fleet_ids.contains(&ship.fleet_ship_id) {
+                    "unity_import"
+                } else if progress.awarded_fleet_ids.contains(&ship.fleet_ship_id) {
                     "victory_grant"
                 } else { "purchase" },
-                "cost_tsv": if progress.awarded_fleet_ids.contains(&ship.fleet_ship_id) {
-                    0
-                } else { ship.price_tsv },
+                "cost_tsv": if progress.imported_fleet_ids.contains(&ship.fleet_ship_id) ||
+                    progress.awarded_fleet_ids.contains(&ship.fleet_ship_id) { 0 } else { ship.price_tsv },
                 "source_price_tsv": ship.price_tsv,
             })).collect::<Vec<_>>(),
         })
