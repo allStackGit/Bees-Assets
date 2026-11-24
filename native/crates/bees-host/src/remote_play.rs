@@ -3814,6 +3814,10 @@ fn current_state(
         "player_minerals_mined": if spectator { None } else {
             view.minerals_mined_for_side(side)
         },
+        "campaign_mining_progress": if spectator { None } else {
+            view.campaign_mining_progress_for_side(side)
+                .map(|(mined, capacity)| json!({ "mined": mined, "capacity": capacity }))
+        },
         // Source-owned story pacing, including genuine encounters
         // that occur after the first physics tick.
         "briefing_requires_ack": requires_briefing_ack,

@@ -310,6 +310,7 @@ pub struct NativeRenderWorldView<'a> {
     pub player_match_counts: Option<(u64, u64, u64)>,
     pub player_loss_types: Option<[u64; bees_sim::ship_assets::SHIP_TYPE_COUNT]>,
     pub player_minerals_mined: Option<u64>,
+    pub campaign_mining_capacity: Option<u64>,
     /// Independent score of the second genuinely player-controlled side,
     /// never an AI surrogate or a disclosure to the other player.
     pub opponent_score: Option<(i32, i64)>,
@@ -509,6 +510,13 @@ impl<'a> NativeRenderWorldView<'a> {
         }
         self.opponent_score.filter(|(owner, _)| *owner == side)?;
         self.opponent_minerals_mined
+    }
+
+    pub fn campaign_mining_progress_for_side(&self, side: i32) -> Option<(u64, u64)> {
+        if self.terminal_result.is_some() || self.campaign_dialogue_side != Some(side) {
+            return None;
+        }
+        self.minerals_mined_for_side(side).zip(self.campaign_mining_capacity)
     }
 
     pub fn loss_types_for_side(&self, side: i32)

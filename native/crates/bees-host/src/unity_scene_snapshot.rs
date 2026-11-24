@@ -4524,6 +4524,24 @@ impl NativePhysicalScene {
         ).map_err(NativePolicyOnlyLevelError::InvalidScriptedCommands)?;
         authored.stage_reinforcements(setup.reinforcements, dt, &vacant_squads)
             .map_err(NativePolicyOnlyLevelError::InvalidReinforcements)?;
+        if let Some(story) = authored.campaign_dialogue {
+            let player_side = story.player_side();
+            let factory_present = authored.entities.iter().any(|entity| matches!(entity,
+                NativeAuthoredEntity::Ship(ship) if ship.side == player_side &&
+                    ship.ship_type == bees_sim::combat_world::MINING_FACTORY_TYPE &&
+                    !ship.vitals.is_dead()));
+            if factory_present {
+                let mut ore = authored.entities.iter().filter_map(|entity| match entity {
+                    NativeAuthoredEntity::MiningAsteroid { obstacle, body } if body.active =>
+                        obstacle.vitals.and_then(|vitals| u64::try_from(vitals.original_health).ok()),
+                    _ => None,
+                }).peekable();
+                if ore.peek().is_some() || authored.metadata.activate_mining == Some(true) {
+                    authored.metadata.campaign_mining_capacity =
+                        Some(ore.fold(0_u64, u64::saturating_add));
+                }
+            }
+        }
         if let Some(CampaignDialogueSpec::TitaniaBeenoculars { player_side, .. }) =
             authored.campaign_dialogue
         {

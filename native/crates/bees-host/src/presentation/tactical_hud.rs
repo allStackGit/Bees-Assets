@@ -185,6 +185,34 @@ impl HudRect {
     }
 }
 
+/// Source GameMenus.UpdateMineralsMined displays credited ore against
+/// the mission's original resource capacity.
+pub(super) fn draw_campaign_mining_progress(
+    pixels: &mut [u32], stride: usize, field_width: usize, top: usize,
+    mined: u64, capacity: u64,
+) -> bool {
+    use super::text;
+    let label = format!("Minerals mined  {mined}/{capacity}");
+    let width = 425.min(field_width / 3).max(text::width(&label, 1));
+    let bottom = top + text::HEIGHT + 8;
+    if stride == 0 || stride < field_width || width + 12 > field_width ||
+        pixels.len() / stride < bottom
+    {
+        return false;
+    }
+    let left = (field_width - width) / 2;
+    text::draw_at(pixels, stride, left, top, &label, 1, [198, 231, 248]);
+    let fill = if capacity == 0 { 0 } else {
+        (u128::from(mined.min(capacity)) * width as u128 / u128::from(capacity)) as usize
+    };
+    for y in bottom - 5..bottom {
+        let row = &mut pixels[y * stride + left..y * stride + left + width];
+        row.fill(0x1a2639);
+        row[..fill].fill(0x79d7b0);
+    }
+    true
+}
+
 /// Source Pluto4BluerPastures updates PlutoShieldHealthBar in 200-HP
 /// civilian-loss increments, each worth one fifteenth of its 150-pixel
 /// meter. The actual protected ship is read in the owning local/remote

@@ -194,6 +194,9 @@ pub struct NativePolicyOnlyMetadata {
     /// the campaign start. Checkpoint recovery rebuilds it from the frozen
     /// setup; no second mutable gameplay or learning owner is added.
     campaign_codex: Option<(i32, [bool; bees_sim::ship_assets::SHIP_TYPE_COUNT])>,
+    /// Original ore capacity from the frozen starting scene. A depleted
+    /// asteroid slot can be reused without changing the mission meter.
+    pub(crate) campaign_mining_capacity: Option<u64>,
     pluto_finale_positions: HashMap<i64, Vec2>,
     /// Original Pluto II tutorial temporarily locks squad inputs, not
     /// squad ownership or physical movement. These source lifetimes are
@@ -975,7 +978,8 @@ impl NativePolicyOnlyMetadata {
             bounds, navigation, navigation_scheduler: None,
             navigation_worker_counts: NativeNavigationWorkerMeasurements::default(),
             activate_collision_asteroids, fleet,
-            campaign_codex: None, pluto_finale_positions: HashMap::new(),
+            campaign_codex: None, campaign_mining_capacity: None,
+            pluto_finale_positions: HashMap::new(),
             pluto_tutorial_locked: Vec::new(), ship_catalog,
             authored_ships, effective_vision,
             source_static_discovery_values,
@@ -1414,6 +1418,10 @@ impl NativeLevelRewardMetadata for NativePolicyOnlyMetadata {
 
     fn opponent_loss_types(&self) -> Option<[u64; bees_sim::ship_assets::SHIP_TYPE_COUNT]> {
         self.fleet.opponent_match_counts().map(|row| row.ships_lost_by_type)
+    }
+
+    fn campaign_mining_capacity(&self) -> Option<u64> {
+        self.campaign_mining_capacity
     }
 
     fn player_minerals_mined(&self) -> Option<u64> {

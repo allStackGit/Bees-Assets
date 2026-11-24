@@ -191,6 +191,7 @@ pub struct NativeRenderCounts {
     /// Real game/policy Striker loaded indicators drawn for visible hulls.
     pub striker_bomb_indicators: usize,
     pub scout_beacon_charge_bars: usize,
+    pub campaign_mining_progress_bars: usize,
     pub tactical_buttons_drawn: usize,
     pub selected_command_rows: usize,
     pub command_target_markers: usize,
@@ -3589,6 +3590,8 @@ impl NativeSoftwareRenderer {
                     &label, 1, [239, 196, 129]);
             }
         }
+        let mining_progress = view.player_authority.player_viewer_side()
+            .and_then(|side| view.campaign_mining_progress_for_side(side));
         // The player may inspect their current original campaign score
         // without waiting for the terminal summary. A LAN opponent or
         // spectator cannot inherit the campaign owner's private HUD.
@@ -3598,7 +3601,7 @@ impl NativeSoftwareRenderer {
             {
                     let mined = view.player_authority.player_viewer_side()
                         .and_then(|side| view.minerals_mined_for_side(side))
-                        .filter(|&mined| mined > 0)
+                        .filter(|&mined| mined > 0 && mining_progress.is_none())
                         .map_or(String::new(), |mined| format!(" | Mined {mined} TSV"));
                     let label = format!("Mission score {score:+}{mined}");
                     let y = if view.survival.is_some() || view.demolition.is_some() ||
@@ -3609,6 +3612,13 @@ impl NativeSoftwareRenderer {
                     text::draw_centered(&mut self.pixels, self.width, y,
                         &label, 1, [198, 231, 248]);
             }
+        }
+        if let Some((mined, capacity)) = mining_progress {
+            counts.campaign_mining_progress_bars = usize::from(
+                tactical_hud::draw_campaign_mining_progress(
+                    &mut self.pixels, self.width, self.width, 8 + 3 * (text::HEIGHT + 4),
+                    mined, capacity,
+                ));
         }
         if self.show_minimap && !self.opening_hud_locked {
             self.draw_minimap(view, bounds, &mut counts);

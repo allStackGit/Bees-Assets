@@ -113,6 +113,7 @@ pub trait NativeLevelRewardMetadata {
     fn player_loss_types(&self) -> Option<[u64; bees_sim::ship_assets::SHIP_TYPE_COUNT]> { None }
     fn opponent_loss_types(&self) -> Option<[u64; bees_sim::ship_assets::SHIP_TYPE_COUNT]> { None }
     fn player_minerals_mined(&self) -> Option<u64> { None }
+    fn campaign_mining_capacity(&self) -> Option<u64> { None }
     fn opponent_minerals_mined(&self) -> Option<u64> { None }
 
     /// A death-triggered Fire Barge explosion can credit the original

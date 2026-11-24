@@ -2053,6 +2053,7 @@ where
             player_match_counts: world.state.metadata.player_match_counts(),
             player_loss_types: world.state.metadata.player_loss_types(),
             player_minerals_mined: world.state.metadata.player_minerals_mined(),
+            campaign_mining_capacity: world.state.metadata.campaign_mining_capacity(),
             opponent_score: world.state.metadata.opponent_score_snapshot(),
             opponent_match_counts: world.state.metadata.opponent_match_counts(),
             opponent_loss_types: world.state.metadata.opponent_loss_types(),

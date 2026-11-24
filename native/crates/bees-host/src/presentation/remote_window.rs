@@ -210,6 +210,7 @@ struct WireCounts {
     pluto_scout_hint_frames: u64,
     pluto_scout_selection_marker_frames: u64,
     pluto_tutorial_control_highlights: u64,
+    campaign_mining_progress_draws: u64,
     ship_type_multiselections: u64,
     selection_drag_preview_frames: u64,
     weapon_range_draws: u64,
@@ -2567,7 +2568,7 @@ fn draw(pixels: &mut [u32], state: Option<&Value>, camera: Option<NativeCamera>,
     dialogue_elapsed_seconds: f32, show_campaign_tooltips: bool,
     artwork: &RemoteArtwork, show_art: bool, show_weapon_ranges: bool,
     show_minimap: bool, spectator: bool,
-    combat_hud_draws: &mut [u64; 11], obstacle_hull_draws: &mut u64,
+    combat_hud_draws: &mut [u64; 12], obstacle_hull_draws: &mut u64,
     map_object_health_bars: &mut u64,
     minimap_ship_markers: &mut u64, minimap_terrain_markers: &mut u64,
     minimap_objective_markers: &mut u64,
@@ -2943,10 +2944,16 @@ fn draw(pixels: &mut [u32], state: Option<&Value>, camera: Option<NativeCamera>,
                 _ => format!("Score {score:+}"),
             };
             let mined = state["player_minerals_mined"].as_u64()
-                .filter(|&amount| amount != 0)
+                .filter(|&amount| amount != 0 && state["campaign_mining_progress"].is_null())
                 .map_or(String::new(), |amount| format!("  M{amount}"));
             text::draw_at(pixels, WIDTH, FIELD+14, 131,
                 text::fit(&format!("{label}{mined}"), WIDTH-FIELD-24), 1, [198,231,248]);
+        }
+        let mining = &state["campaign_mining_progress"];
+        if let Some((mined, capacity)) = mining["mined"].as_u64().zip(mining["capacity"].as_u64()) {
+            combat_hud_draws[11] += u64::from(super::tactical_hud::draw_campaign_mining_progress(
+                pixels, WIDTH, FIELD, 36, mined, capacity,
+            ));
         }
         for (index,squad) in state["squads"].as_array().into_iter().flatten()
             .filter(|s|s["owned"]==true).skip(squad_list_offset).take(12).enumerate() {
@@ -5385,7 +5392,7 @@ pub fn connect_remote_with_trust(
         let mut map_objectives = 0_u64;
         let mut fog_masked = 0_u64;
         let mut fog_textured = 0_u64;
-        let mut combat_hud_draws = [0_u64; 11];
+        let mut combat_hud_draws = [0_u64; 12];
         let hud_started=Instant::now();
         draw(&mut pixels,peer.state.as_ref(),camera,&selected,squad_list_offset,&peer.notice,
             expected_side,mode,patrol_start,&peer.metrics,dialogue_line,
@@ -5625,6 +5632,7 @@ pub fn connect_remote_with_trust(
         peer.metrics.scout_alarm_frames += combat_hud_draws[8];
         peer.metrics.scout_beacon_charge_bar_draws += combat_hud_draws[9];
         peer.metrics.pluto_tutorial_control_highlights += combat_hud_draws[10];
+        peer.metrics.campaign_mining_progress_draws += combat_hud_draws[11];
         // The local client shows the selection box while dragging. Draw
         // only the current screen-space intent; the real ship collisions
         // are evaluated from the host-supplied hulls on release.
@@ -6006,6 +6014,7 @@ pub fn connect_remote_with_trust(
         "pluto_scout_hint_frames":peer.metrics.pluto_scout_hint_frames,
         "pluto_scout_selection_marker_frames":peer.metrics.pluto_scout_selection_marker_frames,
         "pluto_tutorial_control_highlights":peer.metrics.pluto_tutorial_control_highlights,
+        "campaign_mining_progress_draws":peer.metrics.campaign_mining_progress_draws,
         "ship_type_multiselections":peer.metrics.ship_type_multiselections,
         "selection_drag_preview_frames":peer.metrics.selection_drag_preview_frames,
         "weapon_range_draws":peer.metrics.weapon_range_draws,
