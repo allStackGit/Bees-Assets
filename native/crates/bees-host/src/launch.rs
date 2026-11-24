@@ -390,15 +390,21 @@ fn starting_fleet_supply(
     })
 }
 
+fn allows_freeplay_deployment(level: &LevelConfig, source: &NativePhysicalScene) -> bool {
+    level.groups.is_none() && level.campaign_dialogue.is_none() &&
+        level.survival.is_none() && level.escort.is_none() && level.target_ship.is_none() &&
+        level.reinforcements.is_empty() && source.native_mission().is_none_or(|mission|
+            mission.campaign_dialogue.is_none() && mission.survival.is_none() &&
+            mission.escort.is_none() && mission.target_ship.is_none() &&
+            mission.reinforcements.is_empty() && mission.scripted_queues.is_empty())
+}
+
 fn apply_freeplay_deployment(
     level: &LevelConfig, source: &mut NativePhysicalScene,
     deployment: &FreeplayDeployment,
     donor: Option<(&NativePhysicalScene, &NativeSceneAssets)>,
 ) -> io::Result<()> {
-    if level.groups.is_some() || level.campaign_dialogue.is_some() ||
-        level.survival.is_some() || level.escort.is_some() || level.target_ship.is_some() ||
-        !level.reinforcements.is_empty()
-    {
+    if !allows_freeplay_deployment(level, source) {
         return Err(invalid("this mission requires its original starting fleet"));
     }
     if deployment.squads.is_empty() && deployment.donor.is_none() {
@@ -3171,6 +3177,8 @@ enum NativeRoundArchive {
     QuickBattle,
     #[cfg(feature = "client")]
     GeneratedBattle,
+    #[cfg(feature = "client")]
+    SavedFreeplay,
 }
 
 fn run_session(
@@ -3235,8 +3243,6 @@ fn run_session_with_queen_access(
     original_factory: Option<&Value>, sources: &OriginalGameSources,
     round_archive: NativeRoundArchive,
 ) -> Result<(), Box<dyn Error>> {
-    #[cfg(not(feature = "client"))]
-    let _ = round_archive;
     let mut config_path = config_path.canonicalize()?;
     let mut replay_number = 0_u64;
     let mut source_output = output.clone();
@@ -3246,7 +3252,7 @@ fn run_session_with_queen_access(
     #[cfg(feature = "client")]
     let mut unsaved_rounds = None;
     while let Some(restart) = run_battle(&config_path, play, view, battle_output.as_deref(), battle_capture.as_deref(),
-        replay_number, replay_inputs.as_deref(), mission.map(|mut active| {
+        replay_number, replay_inputs.as_deref(), round_archive, mission.map(|mut active| {
             if grants_awarded {
                 active.victory_grants = &[];
                 active.victory_squads = &[];
@@ -3259,7 +3265,7 @@ fn run_session_with_queen_access(
                 .ok_or_else(|| invalid("the current campaign library has no Fish Tank"))?;
             run_library_quick_battle(
                 target.save_root, target.game_id, target.config,
-                original_queen, original_factory, sources,
+                original_queen, original_factory, sources, NativeRoundArchive::QuickBattle,
             )?;
             break;
         }
@@ -3277,6 +3283,37 @@ fn run_session_with_queen_access(
                     .iter().any(|field| receipt["campaign_outcome"][field]
                         .as_array().is_some_and(|rows| !rows.is_empty()));
             }
+        }
+        #[cfg(feature = "client")]
+        if restart.choose_new_squads && matches!(round_archive, NativeRoundArchive::SavedFreeplay) {
+            let save_root = native_library_save_root(battle_output.as_deref())
+                .ok_or_else(|| invalid("saved-level squad selection needs a game library"))?;
+            let prior_output = battle_output.as_deref()
+                .ok_or_else(|| invalid("saved-level squad selection needs its original run"))?;
+            let level = saved_freeplay_edit_source(&config_path, prior_output)?;
+            let available = recorded_library::list_fleet_builds(save_root, false)?;
+            let fleets = available.iter().collect::<Vec<_>>();
+            let (source, output) = match choose_saved_freeplay_deployment(
+                &config_path, &level, &fleets,
+            )? {
+                SavedFreeplaySelection::Cancelled => break,
+                SavedFreeplaySelection::Original => {
+                    let start = QuickBattleStart::capture(&config_path, false)?;
+                    let next = stage_repeat_library_battle(
+                        &config_path, prior_output, round_archive, start.as_ref(),
+                    )?;
+                    (config_path.clone(), next)
+                }
+                SavedFreeplaySelection::Variant(variant) =>
+                    stage_saved_freeplay_deployment(save_root, variant)?,
+            };
+            battle_capture = capture.as_ref().map(|_| output.join("final.ppm"));
+            config_path = source;
+            source_output = Some(output.clone());
+            battle_output = Some(output);
+            replay_number = 0;
+            replay_inputs = None;
+            continue;
         }
         #[cfg(feature = "client")]
         if restart.choose_new_squads {
@@ -3313,21 +3350,13 @@ fn run_session_with_queen_access(
         }
         #[cfg(feature = "client")]
         if restart.fresh_round.is_some_and(|mode| matches!(mode, NativeBattleScoreMode::FishTank)
-            || matches!(round_archive, NativeRoundArchive::QuickBattle | NativeRoundArchive::GeneratedBattle))
+            || !matches!(round_archive, NativeRoundArchive::Nested))
         {
-            if let Some((game, _)) = numbered_library_battle(source_output.as_deref()) {
-                let save_root = game.parent().and_then(Path::parent)
-                    .ok_or_else(|| invalid("quick battle has no library save root"))?;
-                let game_id = game.file_name().and_then(|name| name.to_str())
-                    .ok_or_else(|| invalid("quick battle has no library identity"))?;
+            if let Some(prior) = source_output.as_deref()
+                .filter(|path| numbered_library_battle(Some(path)).is_some())
+            {
                 let start = QuickBattleStart::capture(&config_path, false)?;
-                let next = if matches!(round_archive, NativeRoundArchive::GeneratedBattle) {
-                    let start = start.as_ref().ok_or_else(||
-                        invalid("generated rematch requires a frozen battle source"))?;
-                    stage_generated_library_round(save_root, game_id, start)?
-                } else {
-                    stage_library_quick_battle(save_root, game_id, &config_path, start.as_ref())?
-                };
+                let next = stage_repeat_library_battle(&config_path, prior, round_archive, start.as_ref())?;
                 println!("{}", json!({
                     "kind": "native_quick_battle_next_round",
                     "source": config_path, "run": next,
@@ -6568,7 +6597,9 @@ fn choose_saved_freeplay_deployment(
     };
     if choice == 0 { return Ok(SavedFreeplaySelection::Original); }
 
-    let borrowed = if choice == 2 {
+    let previous_donor = level.freeplay_deployment.as_ref().and_then(|deployment| deployment.donor.as_ref());
+    let replace_fleet_source = choice == 2;
+    let borrowed = if replace_fleet_source {
         let mut selection = 0;
         let rows = fleets.iter().map(|fleet| BattleMenuRow {
             title: &fleet.title, status: "", unlocked: true,
@@ -6608,6 +6639,13 @@ fn choose_saved_freeplay_deployment(
         };
         let fleet_scene = parse_freeplay_donor(&fleet_bytes, &plan, &assets)?;
         Some((fleet_bytes, plan, fleet_scene))
+    } else if let Some(plan) = previous_donor {
+        let fleet_bytes = fs::read(root.join(FREEPLAY_DONOR_FILE))?;
+        if saved.assets_sha256.get("freeplay_fleet") != Some(&plan.sha256) {
+            return Err(invalid("saved deployment lacks its original fleet hash").into());
+        }
+        let fleet_scene = parse_freeplay_donor(&fleet_bytes, plan, &assets)?;
+        Some((fleet_bytes, plan.clone(), fleet_scene))
     } else { None };
     let ship_catalog = assets.ship_catalog();
     let rows_for = |fleet: &NativePhysicalScene, imported: bool| {
@@ -6627,7 +6665,11 @@ fn choose_saved_freeplay_deployment(
             FreeplaySquadRow {
                 item_id: if imported { -squad.item_id } else { squad.item_id },
                 supply,
-                deployed: imported || (borrowed.is_none() && chosen.contains(&squad.item_id)),
+                deployed: if imported {
+                    replace_fleet_source || previous_donor.is_some_and(|plan| plan.squads.contains(&squad.item_id))
+                } else {
+                    !replace_fleet_source && chosen.contains(&squad.item_id)
+                },
                 label: format!("{origin}  |  {name} squad {number}  |  {} ships  |  {supply} TSV", living.len()),
             }
         }).collect::<Vec<_>>()
@@ -6684,8 +6726,8 @@ fn choose_saved_freeplay_deployment(
     })?;
     let Some(squads) = picked else { return Ok(SavedFreeplaySelection::Cancelled); };
     let deployed = make_deployment(&squads);
-    if deployed.donor.is_none() && deployed.squads == chosen &&
-        level.freeplay_deployment.as_ref().is_none_or(|prior| prior.donor.is_none())
+    if !replace_fleet_source && deployed.squads == chosen &&
+        deployed.donor.as_ref().map(|plan| &plan.squads) == previous_donor.map(|plan| &plan.squads)
     {
         return Ok(SavedFreeplaySelection::Original);
     }
@@ -7164,10 +7206,52 @@ fn archive_battle_physics(
 }
 
 #[cfg(feature = "client")]
+fn stage_repeat_library_battle(
+    config: &Path, prior_output: &Path, archive: NativeRoundArchive, start: Option<&QuickBattleStart>,
+) -> Result<PathBuf, Box<dyn Error>> {
+    let (game, _) = numbered_library_battle(Some(prior_output))
+        .ok_or_else(|| invalid("expected a numbered library battle"))?;
+    let root = game.parent().and_then(Path::parent)
+        .ok_or_else(|| invalid("quick battle has no library save root"))?;
+    let game_id = game.file_name().and_then(|name| name.to_str())
+        .ok_or_else(|| invalid("quick battle has no library identity"))?;
+    if matches!(archive, NativeRoundArchive::GeneratedBattle) ||
+        (matches!(archive, NativeRoundArchive::SavedFreeplay) && game_id == SAVED_FREEPLAY_ROSTER_GAME_ID)
+    {
+        let start = start.ok_or_else(|| invalid("generated rematch requires a frozen battle source"))?;
+        stage_generated_library_round(root, game_id, start)
+    } else {
+        stage_library_quick_battle(root, game_id, config, start)
+    }
+}
+
+#[cfg(feature = "client")]
+fn saved_freeplay_edit_source(config: &Path, prior_output: &Path)
+    -> Result<SavedFreeplayLevel, Box<dyn Error>>
+{
+    let folder = prior_output.parent().ok_or_else(|| invalid("missing saved level archive"))?;
+    let stored = QuickBattleStart::load(&folder.join("native-quick-battle-start.json"))?;
+    let current = QuickBattleStart::capture(config, false)?
+        .ok_or_else(|| invalid("saved level lacks its frozen start"))?;
+    if stored.remote_host || current.source_config != stored.source_config ||
+        current.source_sha256 != stored.source_sha256 || current.assets_sha256 != stored.assets_sha256
+    {
+        return Err(invalid("saved level source changed since the completed battle").into());
+    }
+    Ok(SavedFreeplayLevel {
+        schema_version: 3,
+        name: "Saved FreePlay Level".to_owned(),
+        source_config: stored.source_config,
+        source_sha256: stored.source_sha256,
+        assets_sha256: stored.assets_sha256.ok_or_else(|| invalid("saved level lacks asset hashes"))?,
+    })
+}
+
+#[cfg(feature = "client")]
 fn run_library_quick_battle(
     save_root: &Path, game_id: &str, config: &Path,
     original_queen: Option<&Value>, original_factory: Option<&Value>,
-    sources: &OriginalGameSources,
+    sources: &OriginalGameSources, round_archive: NativeRoundArchive,
 ) -> Result<(), Box<dyn Error>> {
     let root = save_root.join("battles").join(game_id);
     // Non-checkpointed quick battles remain independent: they can launch
@@ -7178,7 +7262,7 @@ fn run_library_quick_battle(
     let output = select_library_quick_battle_output(save_root, game_id, config, false)?;
     run_session_with_queen_access(
         config, true, true, Some(output), None, None, None,
-        original_queen, original_factory, sources, NativeRoundArchive::QuickBattle,
+        original_queen, original_factory, sources, round_archive,
     )
 }
 
@@ -8708,7 +8792,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                     return run_session_with_queen_access(
                         &source, true, true, Some(output), None, None, None,
                         original_queen.as_ref(), original_factory.as_ref(), &original_fighters,
-                        NativeRoundArchive::GeneratedBattle,
+                        NativeRoundArchive::SavedFreeplay,
                     );
                 }
                 let choices=named_freeplay_levels.iter().map(|level|
@@ -8735,13 +8819,15 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                         SavedFreeplaySelection::Original => run_library_quick_battle(
                             save_root, "saved-freeplay-level", &source,
                             original_queen.as_ref(), original_factory.as_ref(), &original_fighters,
+                            if level.schema_version == 3 { NativeRoundArchive::SavedFreeplay }
+                            else { NativeRoundArchive::QuickBattle },
                         ),
                         SavedFreeplaySelection::Variant(variant) => {
                             let (source, output) = stage_saved_freeplay_deployment(save_root, variant)?;
                             run_session_with_queen_access(
                                 &source, true, true, Some(output), None, None, None,
                                 original_queen.as_ref(), original_factory.as_ref(), &original_fighters,
-                                NativeRoundArchive::GeneratedBattle,
+                                NativeRoundArchive::SavedFreeplay,
                             )
                         }
                     };
@@ -8774,7 +8860,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                 run_library_quick_battle(
                     save_root, &recording.game_id, source,
                     original_queen.as_ref(), original_factory.as_ref(),
-                    &original_fighters,
+                    &original_fighters, NativeRoundArchive::QuickBattle,
                 )
             })()
         } else if training_fleet {
@@ -9104,7 +9190,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
             run_library_quick_battle(
                 save_root, game_id, &games[index],
                 original_queen.as_ref(), original_factory.as_ref(),
-                &original_fighters,
+                &original_fighters, NativeRoundArchive::QuickBattle,
             )
         };
         launch_failed = result.is_err();
@@ -10186,8 +10272,10 @@ fn load_run_stage_assets(config: &RunConfig, root: &Path) -> io::Result<NativeSc
 fn run_battle(
     config_path: &Path, play: bool, view: bool, output: Option<&Path>,
     capture: Option<&Path>, replay_number: u64, replay_inputs: Option<&Path>,
-    mission: Option<CampaignMission<'_>>,
+    round_archive: NativeRoundArchive, mission: Option<CampaignMission<'_>>,
 ) -> Result<Option<BattleRestart>, Box<dyn Error>> {
+    #[cfg(not(feature = "client"))]
+    let _ = round_archive;
     let run_start = Instant::now();
     let root = config_path.parent().ok_or_else(|| invalid("missing config directory"))?;
     let fish_tank_unlock_path = if replay_inputs.is_none() {
@@ -11531,11 +11619,17 @@ fn run_battle(
             &source_levels[0].level_name,
             freeplay_save_supply.map(|(cap, used)| (cap.max_tsv, used)),
         );
-        client.set_choose_new_squads_allowed(
-            mission.is_none() && replay_inputs.is_none() &&
-            remote_step_interval.is_none() &&
-            can_choose_new_native_fleet(output),
-        );
+        let local_freeplay = mission.is_none() && replay_inputs.is_none() &&
+            remote_step_interval.is_none();
+        let fleet_builder = local_freeplay && can_choose_new_native_fleet(output);
+        let saved_editor = local_freeplay && !fish_tank &&
+            matches!(round_archive, NativeRoundArchive::SavedFreeplay) &&
+            config.host_recovery_checkpoint.is_some() &&
+            can_archive_named_freeplay_level(&config) &&
+            allows_freeplay_deployment(&config.levels[0], &source_levels[0]) &&
+            source_levels[0].source_squads.iter().any(|squad|
+                squad.player_permissions.user_controlled && !squad.members.is_empty());
+        client.set_choose_new_squads_allowed(fleet_builder || saved_editor, fleet_builder);
         client.set_source_zoom_limits(client_zoom_limits);
         client.set_music_locations(
             source_levels.iter().map(|source| source.music_location).collect(),

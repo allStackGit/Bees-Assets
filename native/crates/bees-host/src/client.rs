@@ -270,6 +270,7 @@ pub struct NativeClient {
     allow_freeplay_restart: bool,
     allow_freeplay_save: bool,
     allow_new_squads: bool,
+    allow_switch_sides: bool,
     save_level_form: Option<SaveLevelForm>,
     save_level_name: String,
     save_level_capacity: Option<(u64, u64)>,
@@ -449,6 +450,7 @@ impl NativeClient {
             allow_freeplay_fog: false,
             allow_freeplay_restart: false, allow_freeplay_save: false,
             allow_new_squads: false,
+            allow_switch_sides: false,
             save_level_form: None,
             save_level_name: String::new(),
             save_level_capacity: None,
@@ -759,8 +761,9 @@ impl NativeClient {
     /// Only the Fleet Builder's own saved games can return directly to
     /// Squad Maker. Its host retains the exclusive save writer throughout
     /// both the old battle's cleanup and the next custom Level authoring.
-    pub fn set_choose_new_squads_allowed(&mut self,allowed:bool) {
-        self.allow_new_squads=allowed;
+    pub fn set_choose_new_squads_allowed(&mut self, allowed: bool, can_switch_sides: bool) {
+        self.allow_new_squads = allowed;
+        self.allow_switch_sides = allowed && can_switch_sides;
     }
 
     pub fn campaign_briefing_completed(&self, view: &NativeRenderWorldView<'_>) -> bool {
@@ -781,7 +784,7 @@ impl NativeClient {
             matches!(controls, Controls::WatchAgain | Controls::PlayAgainOrWatch)
                 .then_some(ResultCommand::Play(WatchRecording)),
             (terminal && self.allow_new_squads).then_some(ResultCommand::ChooseSquads),
-            side.filter(|&side| terminal && self.allow_new_squads && matches!(side, 1 | 2))
+            side.filter(|&side| terminal && self.allow_switch_sides && matches!(side, 1 | 2))
                 .map(ResultCommand::SwitchSides),
             (terminal && self.allow_freeplay_save).then_some(ResultCommand::Save),
             Some(ResultCommand::Close),
@@ -1051,7 +1054,7 @@ impl NativeClient {
                     self.renderer.battle_menu_at(
                         x,y,self.allow_freeplay_restart,self.allow_freeplay_save,
                         self.allow_new_squads,
-                        self.allow_new_squads &&
+                        self.allow_switch_sides &&
                             view.player_authority.player_viewer_side().is_some()));
             if left && !self.left_was_down {
                 self.battle_menu_press = hover;
@@ -1074,7 +1077,7 @@ impl NativeClient {
                 self.window.is_key_pressed(Key::L,KeyRepeat::No) {Some(6)}
             else if self.allow_new_squads &&
                 self.window.is_key_pressed(Key::B,KeyRepeat::No) {Some(7)}
-            else if self.allow_new_squads &&
+            else if self.allow_switch_sides &&
                 view.player_authority.player_viewer_side().is_some() &&
                 self.window.is_key_pressed(Key::Z,KeyRepeat::No) {Some(8)}
             else { click };
@@ -1123,7 +1126,7 @@ impl NativeClient {
                     self.battle_menu_press=None;
                     return Ok(NativeClientAction::ChooseNewSquads);
                 },
-                Some(8) if self.allow_new_squads => {
+                Some(8) if self.allow_switch_sides => {
                     if let Some(side)=view.player_authority.player_viewer_side()
                         .filter(|&side|matches!(side,1|2))
                     {
@@ -2540,7 +2543,7 @@ impl NativeClient {
                 self.paused,can_surrender,
                 self.allow_freeplay_restart,self.allow_freeplay_save,
                 self.allow_new_squads,
-                self.allow_new_squads &&
+                self.allow_switch_sides &&
                     view.player_authority.player_viewer_side().is_some(),
             );
         } else if self.codex_open {
