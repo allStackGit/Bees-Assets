@@ -2138,7 +2138,7 @@ const USAGE: &str = "Usage: bees [play|run|serve] <run.json> [--output-dir <new-
        bees replay-campaign <campaign-replay-setup.json> --output-dir <new-dir> --replay-inputs <player-inputs.jsonl>
        bees import-unity-controls <user-settings.json>
        bees import-unity-progress <user-progress.json> --output-dir <library-saves>
-       bees import-unity-freeplay <levels.json> --level <id> --template <run.json> --output-dir <library-saves> [--keep-template-obstacles]
+       bees import-unity-freeplay <levels.json> --level <id> --template <run.json> --output-dir <library-saves> [--keep-template-obstacles] [--enemy-squads <squads.json> --enemy-fleet <fleet.json>]
        bees import-unity-fleet-history <catalog.json> --output-dir <new-career-dir> --side <1|2> --fleet <fleet.json> --squads <squads.json> [--restore-owned] [--progress <user-progress.json> [--resume [--outcomes <level-outcomes.json>]]]
        bees build <catalog.json> --output-dir <battle-runs> --side <n> --ship-type <n> --squad <saved-id>
        bees build-batch <catalog.json> --output-dir <battle-runs> --side <1|2> --ship-type <n> --squad <saved-id|0> --count <1-256>
@@ -2711,13 +2711,25 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             .ok_or_else(|| invalid(USAGE))?;
         let template = PathBuf::from(field("--template")?);
         let output = PathBuf::from(field("--output-dir")?);
-        let keep_obstacles = match args.next() {
-            None => false,
-            Some(flag) if flag == "--keep-template-obstacles" => true,
-            _ => return Err(invalid(USAGE).into()),
+        let mut keep_obstacles = false;
+        let mut enemy_squads = None;
+        let mut enemy_fleet = None;
+        while let Some(flag) = args.next() {
+            match flag.to_str() {
+                Some("--keep-template-obstacles") if !keep_obstacles => keep_obstacles = true,
+                Some("--enemy-squads") if enemy_squads.is_none() =>
+                    enemy_squads = Some(PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?)),
+                Some("--enemy-fleet") if enemy_fleet.is_none() =>
+                    enemy_fleet = Some(PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?)),
+                _ => return Err(invalid(USAGE).into()),
+            }
+        }
+        let external = match (enemy_squads.as_deref(), enemy_fleet.as_deref()) {
+            (Some(squads), Some(fleet)) => Some(unity_freeplay::ExternalOpposition { squads, fleet }),
+            (None, None) => None,
+            _ => return Err(invalid("external Unity opposition needs both squad and fleet files").into()),
         };
-        if args.next().is_some() { return Err(invalid(USAGE).into()); }
-        unity_freeplay::import(&source, level, &template, &output, keep_obstacles)?;
+        unity_freeplay::import(&source, level, &template, &output, keep_obstacles, external)?;
         return Ok(());
     }
     if first == "import-unity-fleet-history" {

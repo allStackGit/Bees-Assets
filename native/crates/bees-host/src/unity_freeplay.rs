@@ -68,6 +68,7 @@ impl Point {
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct SourceSquad {
+    id: Option<i64>,
     side: i32,
     ships: Vec<SourceShip>,
     chosen_shooting_strategy: Option<String>,
@@ -78,7 +79,22 @@ struct SourceSquad {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
-struct SourceShip { ship_type: String, offset: Option<Point> }
+struct SourceShip { fleet_id: Option<i64>, ship_type: String, offset: Option<Point> }
+
+#[derive(Deserialize)]
+struct ExternalFleetShip {
+    #[serde(rename = "i")]
+    id: i64,
+    #[serde(rename = "t")]
+    kind: u8,
+    #[serde(rename = "d")]
+    dead: u8,
+}
+
+pub(super) struct ExternalOpposition<'a> {
+    pub squads: &'a Path,
+    pub fleet: &'a Path,
+}
 
 #[derive(Deserialize)]
 struct SourceColor { r: f32, g: f32, b: f32, a: f32 }
@@ -133,12 +149,65 @@ impl SourceLevel {
         Ok(())
     }
 
+    fn resolve_external_opposition(
+        &mut self, files: Option<ExternalOpposition<'_>>, ships: &bees_sim::ship_assets::ShipAssetCatalog,
+    ) -> Result<usize, Box<dyn Error>> {
+        if self.enemy_existing_squads.is_empty() { return Ok(0); }
+        let files = files.ok_or_else(|| invalid(
+            "saved Unity opponents reference external IDs and require --enemy-squads and --enemy-fleet",
+        ))?;
+        let mut squads = HashMap::new();
+        for squad in super::unity_library_progress::read_json::<Vec<SourceSquad>>(files.squads, 16 * 1024 * 1024)? {
+            let id = squad.id.ok_or_else(|| invalid("external Unity SavedSquad has no Id"))?;
+            if squads.insert(id, squad).is_some() {
+                return Err(invalid("external Unity squad library contains duplicate IDs").into());
+            }
+        }
+        let mut fleet = HashMap::new();
+        for ship in super::unity_library_progress::read_json::<Vec<ExternalFleetShip>>(files.fleet, 16 * 1024 * 1024)? {
+            if ship.dead > 1 || ships.by_type(ship.kind).is_none() || fleet.insert(ship.id, ship).is_some() {
+                return Err(invalid("external Unity fleet has a duplicate or invalid hull").into());
+            }
+        }
+        let mut squad_ids = self.enemy_squads.iter().filter_map(|squad| squad.id).collect::<HashSet<_>>();
+        let mut active_hulls = self.enemy_squads.iter().flat_map(|squad| &squad.ships)
+            .filter_map(|ship| ship.fleet_id).collect::<HashSet<_>>();
+        let mut added = 0;
+        for id in self.enemy_existing_squads.drain(..) {
+            if !squad_ids.insert(id) {
+                return Err(invalid(format!("Unity opponent squad {id} occurs more than once")).into());
+            }
+            let mut squad = squads.remove(&id)
+                .ok_or_else(|| invalid(format!("external Unity opponent squad {id} was not found")))?;
+            if squad.side != self.side {
+                return Err(invalid(format!("external Unity opponent squad {id} belongs to the wrong faction")).into());
+            }
+            let mut living = Vec::new();
+            for ship in squad.ships {
+                let fleet_id = ship.fleet_id.ok_or_else(|| invalid("external Unity squad member has no FleetId"))?;
+                let record = fleet.get(&fleet_id)
+                    .ok_or_else(|| invalid(format!("external Unity FleetShip {fleet_id} was not found")))?;
+                if ships.by_type(record.kind).is_none_or(|kind| kind.name != ship.ship_type) {
+                    return Err(invalid(format!("external Unity FleetShip {fleet_id} changed ship class")).into());
+                }
+                if record.dead == 1 { continue; }
+                if !active_hulls.insert(fleet_id) {
+                    return Err(invalid(format!("external Unity FleetShip {fleet_id} is assigned twice")).into());
+                }
+                living.push(ship);
+            }
+            // LevelConstructor omits empty squads after filtering deaths.
+            if living.is_empty() { continue; }
+            squad.ships = living;
+            self.enemy_squads.push(squad);
+            added += 1;
+        }
+        Ok(added)
+    }
+
     fn match_opposition(
         &self, scene: &NativePhysicalScene, assets: &bees_host::scene_assets::NativeSceneAssets,
     ) -> io::Result<Vec<OpponentMatch<'_>>> {
-        if !self.enemy_existing_squads.is_empty() {
-            return Err(invalid("this saved opponent references an external Unity squad library"));
-        }
         let ships = scene.entities.iter().filter_map(|entity| match entity {
             NativeAuthoredEntity::Ship(ship) if !ship.vitals.is_dead() =>
                 Some((ship.entity_id, ship.ship_type)),
@@ -565,10 +634,11 @@ fn rebuild_opposition<'a>(
 
 pub(super) fn import(
     source: &Path, level_id: i64, template: &Path, save_root: &Path, keep_template_obstacles: bool,
+    external: Option<ExternalOpposition<'_>>,
 ) -> Result<PathBuf, Box<dyn Error>> {
     let library: SourceLibrary = super::unity_library_progress::read_json(source, 16 * 1024 * 1024)?;
     let mut matches = library.levels.into_iter().filter(|level| level.id == level_id);
-    let level = matches.next().ok_or_else(|| invalid("Unity saved level ID was not found"))?;
+    let mut level = matches.next().ok_or_else(|| invalid("Unity saved level ID was not found"))?;
     if matches.next().is_some() { return Err(invalid("duplicate Unity saved level ID").into()); }
     if !super::valid_freeplay_level_name(&level.name) || !matches!(level.side, 1 | 2) ||
         level.obstacle_list.len() > 4096 || level.supply_capacity <= 0
@@ -607,8 +677,9 @@ pub(super) fn import(
         return Err(invalid("the native template must be an elimination battle with the saved player faction").into());
     }
     level.check_backdrop(&scene)?;
-    if level.enemy_squads.is_empty() || !level.enemy_existing_squads.is_empty() {
-        return Err(invalid("saved Unity opposition requires its complete squad definitions").into());
+    let external_squads = level.resolve_external_opposition(external, stage.ship_catalog())?;
+    if level.enemy_squads.is_empty() {
+        return Err(invalid("saved Unity opposition needs at least one living squad").into());
     }
 
     let mut layout = physical.native_layout.clone().unwrap_or_default();
@@ -745,6 +816,7 @@ pub(super) fn import(
         "kind": "native_unity_freeplay_imported", "level_id": level.id,
         "manifest": manifest, "opponent_squads": opposition.len(),
         "rebuilt_opposition": rebuilt.is_some(),
+        "resolved_external_opponent_squads": external_squads,
         "restored_opponent_slots": restored_slots,
         "player_tsv": used, "saved_scaled_obstacles": layout.add_static_boxes.len(),
     }));
