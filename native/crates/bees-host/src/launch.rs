@@ -1818,7 +1818,7 @@ const USAGE: &str = "Usage: bees [play|run|serve] <run.json> [--output-dir <new-
 struct BattleRestart {
     replay_inputs: Option<PathBuf>,
     switch_to_fish_tank: bool,
-    new_fish_tank_series: bool,
+    fresh_round: Option<NativeBattleScoreMode>,
     /// The original FreePlay "Choose New Squads" returns to the actual
     /// authored fleet builder after the current World is fully retired.
     choose_new_squads: bool,
@@ -3035,6 +3035,13 @@ fn require_replayable_remote_host(config: &RunConfig) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum NativeRoundArchive {
+    Nested,
+    #[cfg(feature = "client")]
+    QuickBattle,
+}
+
 fn run_session(
     config_path: &Path, play: bool, view: bool, output: Option<PathBuf>,
     capture: Option<PathBuf>, replay_inputs: Option<PathBuf>,
@@ -3042,7 +3049,7 @@ fn run_session(
 ) -> Result<(), Box<dyn Error>> {
     run_session_with_queen_access(
         config_path, play, view, output, capture, replay_inputs, mission,
-        None, None, &OriginalGameSources::default(),
+        None, None, &OriginalGameSources::default(), NativeRoundArchive::Nested,
     )
 }
 
@@ -3095,7 +3102,10 @@ fn run_session_with_queen_access(
     capture: Option<PathBuf>, mut replay_inputs: Option<PathBuf>,
     mission: Option<CampaignMission<'_>>, original_queen: Option<&Value>,
     original_factory: Option<&Value>, sources: &OriginalGameSources,
+    round_archive: NativeRoundArchive,
 ) -> Result<(), Box<dyn Error>> {
+    #[cfg(not(feature = "client"))]
+    let _ = round_archive;
     let mut config_path = config_path.canonicalize()?;
     let mut replay_number = 0_u64;
     let mut source_output = output.clone();
@@ -3171,18 +3181,22 @@ fn run_session_with_queen_access(
             continue;
         }
         #[cfg(feature = "client")]
-        if restart.new_fish_tank_series {
+        if restart.fresh_round.is_some_and(|mode| matches!(mode, NativeBattleScoreMode::FishTank)
+            || matches!(round_archive, NativeRoundArchive::QuickBattle))
+        {
             if let Some((game, _)) = numbered_library_battle(source_output.as_deref()) {
                 let save_root = game.parent().and_then(Path::parent)
-                    .ok_or_else(|| invalid("Fish Tank game has no library save root"))?;
+                    .ok_or_else(|| invalid("quick battle has no library save root"))?;
                 let game_id = game.file_name().and_then(|name| name.to_str())
-                    .ok_or_else(|| invalid("Fish Tank game has no library identity"))?;
+                    .ok_or_else(|| invalid("quick battle has no library identity"))?;
                 let start = QuickBattleStart::capture(&config_path, false)?;
-                let next = new_library_battle_output(save_root, game_id)?;
-                if let Some(start) = start {
-                    save_native_quick_battle_start(&next, &start)?;
-                }
-                archive_battle_physics(&config_path, &next)?;
+                let next = stage_library_quick_battle(
+                    save_root, game_id, &config_path, start.as_ref(),
+                )?;
+                println!("{}", json!({
+                    "kind": "native_quick_battle_next_round",
+                    "source": config_path, "run": next,
+                }));
                 battle_capture = capture.as_ref().map(|_| next.join("final.ppm"));
                 source_output = Some(next.clone());
                 battle_output = Some(next);
@@ -6560,9 +6574,11 @@ fn fish_tank_history_before_run(
 fn select_library_quick_battle_output(
     save_root: &Path, game_id: &str, config: &Path, remote_host: bool,
 ) -> Result<PathBuf, Box<dyn Error>> {
-    if let Some(start) = QuickBattleStart::capture(config, remote_host)? {
+    let start = QuickBattleStart::capture(config, remote_host)?;
+    if let Some(start) = &start {
         let root = save_root.join("battles").join(game_id);
-        if let Some(output) = recover_native_quick_battle(&root, &start)? {
+        if let Some(output) = recover_native_quick_battle(&root, start)? {
+            archive_battle_physics(config, &output)?;
             println!("{}", json!({
                 "kind": "native_quick_battle_recovered",
                 "source": start.source_config,
@@ -6570,12 +6586,20 @@ fn select_library_quick_battle_output(
             }));
             return Ok(output);
         }
-        let output = new_library_battle_output(save_root, game_id)?;
-        save_native_quick_battle_start(&output, &start)?;
-        Ok(output)
-    } else {
-        new_library_battle_output(save_root, game_id)
     }
+    stage_library_quick_battle(save_root, game_id, config, start.as_ref())
+}
+
+#[cfg(feature = "client")]
+fn stage_library_quick_battle(
+    save_root: &Path, game_id: &str, config: &Path, start: Option<&QuickBattleStart>,
+) -> Result<PathBuf, Box<dyn Error>> {
+    let output = new_library_battle_output(save_root, game_id)?;
+    archive_battle_physics(config, &output)?;
+    if let Some(start) = start {
+        save_native_quick_battle_start(&output, start)?;
+    }
+    Ok(output)
 }
 
 /// A physical archive preserves relative paths while keeping every file
@@ -6698,10 +6722,9 @@ fn run_library_quick_battle(
         Some(battle_catalog::CampaignWriterLease::acquire(&root)?)
     } else { None };
     let output = select_library_quick_battle_output(save_root, game_id, config, false)?;
-    archive_battle_physics(config,&output)?;
     run_session_with_queen_access(
         config, true, true, Some(output), None, None, None,
-        original_queen, original_factory, sources,
+        original_queen, original_factory, sources, NativeRoundArchive::QuickBattle,
     )
 }
 
@@ -7557,7 +7580,6 @@ fn run_library_host(settings: &NativeSavedHost, save_root: &Path,
             let output = select_library_quick_battle_output(
                 save_root, &settings.game_id, &source, true,
             )?;
-            archive_battle_physics(&source, &output)?;
             (source, output)
         };
         // The library's LAN host is a dedicated authoritative server.
@@ -8097,7 +8119,8 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                         "source": source, "run": output, "remote_host": false,
                     }));
                     return run_session_with_queen_access(&source, true, true,
-                        Some(output), None, None, None, original_queen.as_ref(), original_factory.as_ref(), &original_fighters);
+                        Some(output), None, None, None, original_queen.as_ref(),
+                        original_factory.as_ref(), &original_fighters, NativeRoundArchive::Nested);
                 }
                 let Some(choice) = fleet_builder::choose(
                     save_root, original_queen.as_ref(), original_factory.as_ref(),
@@ -8120,7 +8143,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                 run_session_with_queen_access(
                     &source, true, true, Some(output), None, None, None,
                     original_queen.as_ref(), original_factory.as_ref(),
-                    &original_fighters,
+                    &original_fighters, NativeRoundArchive::Nested,
                 )
             })()
         } else if reusing_fleet {
@@ -8151,7 +8174,8 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                     // Existing interrupted game owns its frozen start and
                     // must be completed before another new fleet is minted.
                     return run_session_with_queen_access(&recovery_source, true, true,
-                        Some(output), None, None, None, original_queen.as_ref(), original_factory.as_ref(), &original_fighters);
+                        Some(output), None, None, None, original_queen.as_ref(),
+                        original_factory.as_ref(), &original_fighters, NativeRoundArchive::Nested);
                 }
                 let output = new_library_battle_output(save_root, fleet_builder::GAME_ID)?;
                 let start = QuickBattleStart::capture(source, false)?
@@ -8165,7 +8189,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                 run_session_with_queen_access(
                     source, true, true, Some(output), None, None, None,
                     original_queen.as_ref(), original_factory.as_ref(),
-                    &original_fighters,
+                    &original_fighters, NativeRoundArchive::Nested,
                 )
             })()
         } else if reusing_level {
@@ -8277,7 +8301,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                                 config, true, true, Some(output),
                                 None, Some(recording.trace.clone()), None,
                                 original_queen.as_ref(), original_factory.as_ref(),
-                                &original_fighters,
+                                &original_fighters, NativeRoundArchive::Nested,
                             )?,
                         recorded_library::RecordedSource::CampaignSetup(path) => {
                             let setup = CampaignReplaySetup::load(path, true)?;
@@ -8469,7 +8493,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                     return run_session_with_queen_access(
                         &source, true, true, Some(output), None, None, None,
                         original_queen.as_ref(), original_factory.as_ref(),
-                        &original_fighters,
+                        &original_fighters, NativeRoundArchive::Nested,
                     );
                 }
                 let choices = [
@@ -8538,7 +8562,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                 run_session_with_queen_access(
                     &source, true, true, Some(output), None, None, None,
                     original_queen.as_ref(), original_factory.as_ref(),
-                    &original_fighters,
+                    &original_fighters, NativeRoundArchive::Nested,
                 )
             })()
         } else if matches!(game_kind, "campaign" | "challenge") {
@@ -14008,12 +14032,15 @@ fn run_battle(
                             replay_inputs: None,
                             choose_new_squads: true,
                             switch_to_fish_tank: false,
-                            new_fish_tank_series: false,
+                            fresh_round: None,
                             preferred_player_side,
                         }));
                     }
                     NativeClientAction::Result(action) => {
-                        let new_fish_tank_series = fish_tank && action == NativeResultAction::PlayAgain;
+                        let fresh_round = (action == NativeResultAction::PlayAgain).then_some(
+                            if fish_tank { NativeBattleScoreMode::FishTank }
+                            else { NativeBattleScoreMode::Freeplay },
+                        );
                         let replay_inputs = match action {
                             NativeResultAction::PlayAgain => None,
                             NativeResultAction::WatchRecording =>
@@ -14023,7 +14050,7 @@ fn run_battle(
                             replay_inputs,
                             choose_new_squads: false,
                             switch_to_fish_tank: false,
-                            new_fish_tank_series,
+                            fresh_round,
                             preferred_player_side: None,
                         }));
                     }
@@ -14037,7 +14064,10 @@ fn run_battle(
         return Ok(Some(BattleRestart {
             replay_inputs:None,choose_new_squads,
             switch_to_fish_tank, preferred_player_side,
-            new_fish_tank_series: fish_tank && !switch_to_fish_tank && !choose_new_squads,
+            fresh_round: (!switch_to_fish_tank && !choose_new_squads).then_some(
+                if fish_tank { NativeBattleScoreMode::FishTank }
+                else { NativeBattleScoreMode::Freeplay },
+            ),
         }));
     }
     Ok(None)
