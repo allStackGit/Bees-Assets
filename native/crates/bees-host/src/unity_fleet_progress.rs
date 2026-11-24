@@ -27,6 +27,16 @@ pub(super) struct FleetBaseline {
     pub side: i32,
     pub fleet: Vec<FleetShip>,
     pub squads: Vec<SquadBaseline>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assignments: Vec<ImportedAssignment>,
+}
+
+#[derive(Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ImportedAssignment {
+    pub fleet_id: i64,
+    pub source_squad: i64,
+    pub target_squad: i64,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
@@ -120,6 +130,13 @@ impl Color {
     }
 }
 
+struct ShipProof {
+    ship_type: u8,
+    source_squad: i64,
+    consistent_owner: bool,
+    movable: bool,
+}
+
 struct SquadProof {
     sightings: usize,
     matching_settings: bool,
@@ -152,8 +169,12 @@ impl FleetBaseline {
     pub fn validate(&self, campaign: &str) -> io::Result<()> {
         let mut ships = HashSet::new();
         let mut squads = HashSet::new();
+        let mut assigned = HashSet::new();
+        let live_ships = self.fleet.iter().filter(|ship| ship.dead == 0)
+            .map(|ship| ship.id).collect::<HashSet<_>>();
         if self.campaign_id != campaign || !matches!(self.side, 1 | 2) ||
             self.fleet.len() > MAX_RECORDS || self.squads.len() > MAX_RECORDS ||
+            self.assignments.len() > self.fleet.len() ||
             (self.fleet.is_empty() && self.squads.is_empty()) ||
             self.fleet.iter().any(|ship| ship.id <= 0 || !ships.insert(ship.id) ||
                 usize::from(ship.ship_type) >= bees_sim::ship_assets::SHIP_TYPE_COUNT ||
@@ -165,7 +186,11 @@ impl FleetBaseline {
                     !(1..=40).contains(&tactics.shooting_strategy_id) || !tactics.placements_valid() ||
                     tactics.formation.is_some() ||
                     tactics.placements.as_ref().is_some_and(|placements|
-                        placements.iter().any(|placement| !ships.contains(&placement.fleet_ship_id)))))
+                        placements.iter().any(|placement| !ships.contains(&placement.fleet_ship_id))))) ||
+            self.assignments.iter().any(|plan|
+                !assigned.insert(plan.fleet_id) || !live_ships.contains(&plan.fleet_id) ||
+                plan.source_squad <= 0 || plan.source_squad == plan.target_squad ||
+                !squads.contains(&plan.target_squad))
         {
             return Err(invalid("invalid or conflicting Unity fleet history"));
         }
@@ -188,10 +213,19 @@ impl FleetBaseline {
         if fleet.len() > MAX_RECORDS || squads.len() > MAX_RECORDS {
             return Err(invalid("Unity fleet history exceeds the supported roster size").into());
         }
+        squads.retain(|squad| squad.side == side);
+        let initial_squads = squads.len();
+        let mut memberships = HashMap::<i64, Option<i64>>::new();
+        for squad in &squads {
+            for ship in &squad.ships {
+                memberships.entry(ship.fleet_id)
+                    .and_modify(|target| *target = None).or_insert(Some(squad.id));
+            }
+        }
         let variant_paths = catalog.battles.iter()
             .filter(|battle| battle.mission.is_some()).flat_map(|battle| battle.configurations())
             .map(|config| resolve(root, config)).collect::<HashSet<_>>();
-        let mut source_fleet = HashMap::new();
+        let mut source_fleet = HashMap::<i64, ShipProof>::new();
         let mut source_squads = BTreeMap::<i64, SquadProof>::new();
         for path in &variant_paths {
             let scene = load_native_fleet_edit_scene(path)?;
@@ -208,9 +242,17 @@ impl FleetBaseline {
                 let mut offsets = HashMap::new();
                 for entity_id in &squad.members {
                     let Some(&(fleet_id, kind)) = ships.get(entity_id) else { continue; };
-                    if source_fleet.insert(fleet_id, kind).is_some_and(|old| old != kind) {
+                    let needs_move = memberships.get(&fleet_id).copied().flatten()
+                        .is_some_and(|target| target != id);
+                    let movable = !needs_move || scene.can_reassign_authored_ship(side, *entity_id);
+                    let proof = source_fleet.entry(fleet_id).or_insert(ShipProof {
+                        ship_type: kind, source_squad: id, consistent_owner: true, movable,
+                    });
+                    if proof.ship_type != kind {
                         return Err(invalid("authored campaign FleetShip changes class between levels").into());
                     }
+                    proof.consistent_owner &= proof.source_squad == id;
+                    proof.movable &= movable;
                     if let Some(offset) = scene.authored_formation_offset(*entity_id) {
                         offsets.insert(fleet_id, [offset.x, offset.y]);
                     }
@@ -225,11 +267,10 @@ impl FleetBaseline {
             }
         }
         let initial_ships = fleet.len();
-        fleet.retain(|ship| source_fleet.get(&ship.id) == Some(&ship.ship_type));
+        fleet.retain(|ship| source_fleet.get(&ship.id)
+            .is_some_and(|proof| proof.ship_type == ship.ship_type));
         fleet.sort_unstable_by_key(|ship| ship.id);
-        squads.retain(|squad| squad.side == side);
-        let initial_squads = squads.len();
-        let verified_ships = fleet.iter().map(|ship| (ship.id, ship.ship_type))
+        let verified_ships = fleet.iter().map(|ship| (ship.id, ship))
             .collect::<HashMap<_, _>>();
         let assets = bees_sim::ship_assets::ShipAssetCatalog::embedded()
             .map_err(|error| super::contextual("original ship catalog", error))?;
@@ -238,23 +279,28 @@ impl FleetBaseline {
             .map(|grant| grant.saved_squad_id).collect::<HashSet<_>>();
         let mut saved = Vec::new();
         let mut unmatched_placements = 0;
+        let mut assignments = Vec::new();
         for squad in squads {
             let Some(proof) = source_squads.get(&squad.id)
                 .filter(|_| !reserved_squads.contains(&squad.id))
             else { continue };
-            let tactics = if proof.sightings == variant_paths.len() && proof.matching_settings {
-                let registry = &bees_hivemind::protocol::SHOOTING_STRATEGIES;
-                let shooting_strategy_id = registry.iter().position(|name|
-                    *name == squad.chosen_shooting_strategy.as_str())
-                    .ok_or_else(|| invalid("unrecognized Unity saved shooting strategy"))? as u8 + 1;
-                let mut placements = Vec::new();
-                for ship in squad.ships {
-                    let verified = verified_ships.get(&ship.fleet_id)
-                        .and_then(|&kind| assets.by_type(kind))
-                        .is_some_and(|kind| kind.name == ship.ship_type);
-                    if let Some([x, y]) = proof.common_offsets.get(&ship.fleet_id)
-                        .copied().filter(|_| verified)
+            let mut placements = Vec::new();
+            for ship in squad.ships {
+                let verified = verified_ships.get(&ship.fleet_id)
+                    .filter(|owned| assets.by_type(owned.ship_type)
+                        .is_some_and(|kind| kind.name == ship.ship_type));
+                if let Some(owned) = verified {
+                    let source = &source_fleet[&ship.fleet_id];
+                    if owned.dead == 0 && source.consistent_owner && source.movable &&
+                        source.source_squad != squad.id && proof.sightings == variant_paths.len() &&
+                        memberships.get(&ship.fleet_id).copied().flatten() == Some(squad.id)
                     {
+                        assignments.push(ImportedAssignment {
+                            fleet_id: ship.fleet_id, source_squad: source.source_squad,
+                            target_squad: squad.id,
+                        });
+                    }
+                    if let Some([x, y]) = proof.common_offsets.get(&ship.fleet_id).copied() {
                         // SavedSquad stores the absolute slot offset. The
                         // native edit format stores a nudge from that slot.
                         let delta = [ship.offset.x - x, ship.offset.y - y];
@@ -263,10 +309,16 @@ impl FleetBaseline {
                                 fleet_ship_id: ship.fleet_id, offset: delta,
                             });
                         }
-                    } else {
-                        unmatched_placements += 1;
+                        continue;
                     }
                 }
+                unmatched_placements += 1;
+            }
+            let tactics = if proof.sightings == variant_paths.len() && proof.matching_settings {
+                let registry = &bees_hivemind::protocol::SHOOTING_STRATEGIES;
+                let shooting_strategy_id = registry.iter().position(|name|
+                    *name == squad.chosen_shooting_strategy.as_str())
+                    .ok_or_else(|| invalid("unrecognized Unity saved shooting strategy"))? as u8 + 1;
                 Some(NativeSavedSquadTactics {
                     side, saved_squad_id: squad.id, shooting_strategy_id,
                     should_chase: proof.should_chase, cease_fire: squad.cease_fire,
@@ -277,7 +329,10 @@ impl FleetBaseline {
             saved.push(SquadBaseline { id: squad.id, name: squad.name, stats: squad.stats, tactics });
         }
         saved.sort_unstable_by_key(|squad| squad.id);
-        let baseline = Self { campaign_id: campaign.clone(), side, fleet, squads: saved };
+        assignments.sort_unstable_by_key(|plan| plan.fleet_id);
+        let baseline = Self {
+            campaign_id: campaign.clone(), side, fleet, squads: saved, assignments,
+        };
         baseline.validate(campaign)?;
         println!("{}", serde_json::json!({
             "kind": "native_unity_fleet_identity_matches",
@@ -287,6 +342,7 @@ impl FleetBaseline {
             "unmatched_squads": initial_squads - baseline.squads.len(),
             "matched_tactics": baseline.squads.iter().filter(|squad| squad.tactics.is_some()).count(),
             "unmatched_placements": unmatched_placements,
+            "matched_reassignments": baseline.assignments.len(),
             "validated_stage_variants": variant_paths.len(),
         }));
         Ok(baseline)

@@ -618,6 +618,14 @@ impl CampaignProgress<'_> {
                 self.fleet_names.insert(ship.id, ship.name.clone());
             }
         }
+        for assignment in &baseline.assignments {
+            self.authored_roster.insert(assignment.fleet_id, AuthoredRosterOwner {
+                side: baseline.side,
+                initial_saved_squad_id: assignment.source_squad,
+                current_saved_squad_id: assignment.target_squad,
+                ship_type: self.fleet[&assignment.fleet_id].ship_type,
+            });
+        }
         for squad in &baseline.squads {
             let stats = &squad.stats;
             self.squads.insert(squad.id, SquadProgress {

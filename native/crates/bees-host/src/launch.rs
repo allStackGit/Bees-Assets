@@ -4844,12 +4844,14 @@ fn run_import_unity_fleet_history(
     catalog.ensure_empty_unity_fleet_destination(output)?;
     let mut projected = catalog.load_progress(output)?;
     projected.seed_unity_fleet(&baseline);
-    preflight_native_fleet_edit(&catalog, root, &projected, side, &[], &[], 0)?;
+    preflight_native_fleet_edit(&catalog, root, &projected, side, &[],
+        &projected.authored_roster_for_side(side), 0)?;
     baseline.write(output)?;
     println!("{}", json!({
         "kind": "native_unity_fleet_history_imported",
         "campaign_id": catalog.campaign_id, "side": side,
         "fleet_ships": baseline.fleet.len(), "saved_squads": baseline.squads.len(),
+        "restored_assignments": baseline.assignments.len(),
         "fleet_losses": baseline.fleet.iter().filter(|ship| ship.dead == 1).count(),
     }));
     Ok(())
