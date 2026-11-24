@@ -2116,7 +2116,7 @@ impl NativeSoftwareRenderer {
     pub fn tactical_action_at(
         &self, view: &NativeRenderWorldView<'_>, x: f32, y: f32,
     ) -> Option<super::HudAction> {
-        if self.show_shooting_menu || self.opening_hud_locked { return None; }
+        if self.show_shooting_menu || self.opening_hud_locked || self.spectator_mode { return None; }
         let action = tactical_hud::hit(self.width, self.height, x, y)?;
         let available = match action {
             super::HudAction::SelectAll => true,
@@ -4708,12 +4708,19 @@ impl NativeSoftwareRenderer {
             else { return false };
         let name = Self::source_ship_catalog().by_type(ship.ship_type)
             .map(|class| class.name.as_str()).unwrap_or("Unknown ship");
-        let banner = format!("{name}  |  {}",
-            if ship.side == 1 { "Bees" } else if ship.side == 2 {
-                "Humans"
-            } else { "Neutral" });
+        let human_side = view.player_authority.player_human_side().unwrap_or(2);
+        let faction = if ship.side == human_side { "Humans" }
+            else if ship.side == 3 - human_side { "Bees" } else { "Neutral" };
+        let banner = format!("{name}  |  {faction}");
         let life = format!("Health: {} / {}", ship.vitals.health(),
             ship.vitals.max_health());
+        if self.spectator_mode {
+            let identity = format!("Physical ship: {ship_id}");
+            Self::draw_ship_inspection_panel(
+                &mut self.pixels, self.width, self.height, &[&banner, &life, &identity],
+            );
+            return true;
+        }
         let resources = format!("TSV: {} / {}", ship.vitals.tsv(),
             ship.vitals.max_tsv());
         let state = view.combat.ship_cease_fire(ship_id)
@@ -4812,11 +4819,15 @@ impl NativeSoftwareRenderer {
     }
 
     #[cfg(feature = "client")]
-    pub(crate) fn draw_spectator_camera_status(&mut self, follow: Option<i64>) {
-        let label = follow.map_or_else(|| "Click a ship to follow it".to_owned(),
-            |id| format!("Following ship {id}  |  Pan to release"));
-        text::draw_at(&mut self.pixels, self.width, 12, 53,
-            text::fit(&label, self.width.saturating_sub(24)), 1, [198, 231, 248]);
+    pub(crate) fn draw_spectator_camera_status(
+        &mut self, view: &NativeRenderWorldView<'_>, follow: Option<i64>,
+    ) {
+        let target = follow.and_then(|id| view.combat.ship(id)).map(|ship| {
+            let name = Self::source_ship_catalog().by_type(ship.ship_type)
+                .map_or("Unknown ship", |class| class.name.as_str());
+            (name, ship.vitals.health(), ship.vitals.max_health())
+        });
+        super::draw_spectator_camera_status(&mut self.pixels, self.width, self.width, target);
     }
 
     /// F8 toggles measurements on the actual player window. Keep a small,

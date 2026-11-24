@@ -1469,7 +1469,9 @@ impl NativeClient {
         // Stop inspecting when a UI modal, drag, minimap or command gesture
         // owns the pointer. The source popup is purely observational, so
         // neither pause nor input admission depends on its dwell timer.
-        let inspecting = self.window.is_active() && allows_input &&
+        let can_inspect = allows_input ||
+            (spectator && !self.show_controls_help && !briefing && view.terminal_result.is_none());
+        let inspecting = self.window.is_active() && can_inspect && !camera_grab &&
             !self.renderer.show_shooting_menu && !self.window.get_mouse_down(MouseButton::Left) &&
             !self.window.get_mouse_down(MouseButton::Right) &&
             self.held_fire_target.is_none() && self.selection_drag.is_none();
@@ -2173,7 +2175,7 @@ impl NativeClient {
                 self.fish_tank_history.map(|history| history.with_series(score)),
             );
             if spectator {
-                self.renderer.draw_spectator_camera_status(self.spectator_follow);
+                self.renderer.draw_spectator_camera_status(&view, self.spectator_follow);
             }
         }
         if !briefing && self.controls.show_campaign_tooltips() {

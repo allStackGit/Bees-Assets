@@ -203,6 +203,7 @@ struct WireCounts {
     /// Frames in which the actual window edge moved the presentation camera.
     camera_edge_pan_frames: u64,
     keyboard_camera_pan_frames: u64,
+    spectator_follow_frames: u64,
     campaign_camera_follow_frames: u64,
     pluto_finale_camera_frames: u64,
     scout_alarm_frames: u64,
@@ -4630,6 +4631,7 @@ pub fn connect_remote_with_trust(
             minimap_dragging=false;
         }
         let finale_camera_before_input = camera;
+        let mut followed_ship_status = None;
         if !show_controls_help && surrender_confirmation.is_none() {
         if let Some(mut cam)=camera {
             let authored_zoom=peer.state.as_ref().and_then(camera_zoom_limits);
@@ -5255,6 +5257,15 @@ pub fn connect_remote_with_trust(
                 if let Some(point)=ship.and_then(|ship|
                     peer.visual.position(ship,0,peer.visual.fraction())) {
                     cam.center=point;
+                    peer.metrics.spectator_follow_frames += 1;
+                    followed_ship_status = ship.and_then(|ship| {
+                        let name = ship["ship_type"].as_u64()
+                            .and_then(|kind| u8::try_from(kind).ok())
+                            .and_then(|kind| source_ship_catalog().by_type(kind))
+                            .map_or("Unknown ship", |class| class.name.as_str());
+                        Some((name, i32::try_from(ship["health"].as_i64()?).ok()?,
+                            i32::try_from(ship["max_health"].as_i64()?).ok()?))
+                    });
                     if let Some(map)=current.and_then(bounds) {
                         cam.constrain_to_map(map,FIELD,HEIGHT);
                     }
@@ -5663,10 +5674,8 @@ pub fn connect_remote_with_trust(
             text::draw_at(&mut pixels, WIDTH, 10, HEIGHT-43,
                 text::fit(receipt, FIELD-20), 1, [255, 211, 130]);
         }
-        if let Some((_,_,id))=spectator_follow {
-            text::draw_at(&mut pixels,WIDTH,12,53,
-                &format!("Spectator camera following visible ship #{id}"),
-                1,[198,231,248]);
+        if peer.spectator && peer.connected {
+            super::draw_spectator_camera_status(&mut pixels, WIDTH, FIELD, followed_ship_status);
         }
         if let Some(FishTankScoreboard { episode, total, finished, score, history }) =
             peer.fish_tank_result.map(|(_, score)| score).or_else(|| peer.state.as_ref()
@@ -5990,6 +5999,7 @@ pub fn connect_remote_with_trust(
         "minimap_camera_moves":peer.metrics.minimap_camera_moves,
         "camera_edge_pan_frames":peer.metrics.camera_edge_pan_frames,
         "keyboard_camera_pan_frames":peer.metrics.keyboard_camera_pan_frames,
+        "spectator_follow_frames":peer.metrics.spectator_follow_frames,
         "campaign_camera_follow_frames":peer.metrics.campaign_camera_follow_frames,
         "pluto_finale_camera_frames":peer.metrics.pluto_finale_camera_frames,
         "scout_alarm_frames":peer.metrics.scout_alarm_frames,

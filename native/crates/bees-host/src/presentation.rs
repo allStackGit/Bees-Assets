@@ -83,6 +83,17 @@ impl FishTankScore {
 }
 
 #[cfg(feature = "client")]
+fn draw_spectator_camera_status(
+    pixels: &mut [u32], stride: usize, field_width: usize,
+    target: Option<(&str, i32, i32)>,
+) {
+    let label = target.map_or_else(|| "Click a ship to follow it".to_owned(),
+        |(name, health, max_health)| format!("Following {name}  |  HP {health}/{max_health}"));
+    text::draw_at(pixels, stride, 12, 53,
+        text::fit(&label, field_width.saturating_sub(24)), 1, [198, 231, 248]);
+}
+
+#[cfg(feature = "client")]
 fn draw_fish_tank_score(
     pixels: &mut [u32], stride: usize, field_width: usize,
     episode: u64, total: u64, finished: u64, score: FishTankScore,
