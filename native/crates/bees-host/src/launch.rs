@@ -391,6 +391,17 @@ fn authored_freeplay_side(source: &NativePhysicalScene) -> Option<i32> {
         .map(|context| context.user_side)
 }
 
+fn effective_freeplay_commander(
+    level: &LevelConfig, source: &NativePhysicalScene, opposition: Option<&FreeplayDeployment>,
+) -> Option<i32> {
+    level.freeplay_commander_side.or_else(|| {
+        // Opponent imports carry donor command permissions until the battle
+        // installs AI and restores the authored player's authority.
+        opposition.filter(|plan| plan.donor.is_some())
+            .and_then(|_| authored_freeplay_side(source))
+    })
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct FreeplayDonor {
@@ -6816,13 +6827,7 @@ fn choose_saved_freeplay_deployment(
         assets: capture_saved_freeplay_assets(root, &run, saved)?,
     };
     let assets = load_frozen_freeplay_stage(&run, &draft.assets)?;
-    let mut scene = NativePhysicalScene::parse_scene_with_assets(
-        std::str::from_utf8(draft.asset(&level.scene)?)?, &assets,
-    ).map_err(|error| contextual("saved level scene", error))?;
-    if let Some(layout) = &level.native_layout {
-        scene.apply_native_layout(layout, assets.box_catalog(), assets.polygon_catalog())
-            .map_err(|error| contextual("saved level layout", error))?;
-    }
+    let scene = parse_frozen_freeplay_scene(&draft, level, &assets)?;
     if !allows_freeplay_deployment(level, &scene) {
         return Ok(SavedFreeplaySelection::Original);
     }
@@ -6834,7 +6839,8 @@ fn choose_saved_freeplay_deployment(
         env::var_os("BEES_NATIVE_REMOTE_LISTEN").is_none() && allows_freeplay_faction_switch(level, &scene)).then(||
         scene.gameplay_sides().into_iter().find(|&side| side != player)).flatten();
     let faction_name = |side| if side == scene.gameplay_sides()[0] { "Bees" } else { "Humans" };
-    let commander = level.freeplay_commander_side.unwrap_or(player);
+    let original_commander = level.freeplay_commander_side.unwrap_or(player);
+    let mut commander = original_commander;
     let mut factions = vec![(FreeplayFleetSlot::Player, player)];
     if let Some(side) = opponent {
         factions.push((FreeplayFleetSlot::Opponent, side));
@@ -6846,9 +6852,11 @@ fn choose_saved_freeplay_deployment(
     }).collect::<Vec<_>>();
 
     let mut selected = 0_usize;
-    let mut changed = false;
+    let mut roster_changed = false;
     let mut launch_failed = false;
     loop {
+        let changed = roster_changed || commander != original_commander;
+        let switch_to = opponent.map(|side| if commander == player { side } else { player });
         let mut options = Vec::new();
         for &(slot, side, count) in &factions {
             let has_donor = draft.run["levels"][0][slot.field()]["donor"].is_object();
@@ -6859,30 +6867,55 @@ fn choose_saved_freeplay_deployment(
                 options.push((slot, side, true, format!("Import {} squads", faction_name(side))));
             }
         }
-        if options.is_empty() {
+        if options.is_empty() && switch_to.is_none() {
             return Ok(if changed { SavedFreeplaySelection::Variant(draft) }
                 else { SavedFreeplaySelection::Original });
         }
-        selected = selected.min(options.len());
         let play = format!("Start battle as {}", faction_name(commander));
-        let status = if changed { "  [Using edited fleets]" } else { "" };
-        let rows = std::iter::once(BattleMenuRow { title: &play, status, unlocked: true })
+        let status = if roster_changed { "  [Using edited fleets]" } else { "" };
+        let switch_label = switch_to.map(|side| format!("Command the {}", faction_name(side)));
+        let mut rows = std::iter::once(BattleMenuRow { title: &play, status, unlocked: true })
             .chain(options.iter().map(|(_, side, _, title)| BattleMenuRow {
                 title, status: if *side == commander { "  [Your faction]" } else { "  [Opposition]" },
                 unlocked: true,
             })).collect::<Vec<_>>();
+        if let Some(title) = &switch_label {
+            rows.push(BattleMenuRow { title, status: "", unlocked: true });
+        }
+        selected = selected.min(rows.len() - 1);
         let Some(choice) = select_library(&rows, &mut selected, launch_failed)? else {
             return Ok(SavedFreeplaySelection::Cancelled);
         };
         if choice == 0 {
-            return Ok(if changed { SavedFreeplaySelection::Variant(draft) }
-                else { SavedFreeplaySelection::Original });
+            if changed {
+                return Ok(SavedFreeplaySelection::Variant(draft));
+            }
+            if format!("{:x}", Sha256::digest(fs::read(source)?)) != saved.source_sha256 ||
+                native_start_asset_digests(source, &run)? != saved.assets_sha256
+            {
+                return Err(invalid("saved FreePlay setup changed while choosing squads").into());
+            }
+            return Ok(SavedFreeplaySelection::Original);
+        }
+        if let Some(side) = switch_to.filter(|_| choice == options.len() + 1) {
+            match set_saved_freeplay_commander(&mut draft, &scene, &assets, side) {
+                Ok(()) => {
+                    commander = side;
+                    selected = 0;
+                    launch_failed = false;
+                }
+                Err(error) => {
+                    eprintln!("Could not command the {}: {error}", faction_name(side));
+                    launch_failed = true;
+                }
+            }
+            continue;
         }
         let (slot, side, replace, _) = options[choice - 1];
         let title = format!("{} | {} squads", saved.name, faction_name(side));
         match edit_saved_freeplay_roster(&mut draft, &scene, &assets, slot, side, replace, &title, fleets) {
             Ok(edited) => {
-                changed |= edited;
+                roster_changed |= edited;
                 launch_failed = false;
                 if edited { selected = 0; }
             }
@@ -7050,7 +7083,8 @@ fn edit_saved_freeplay_roster(
                     })?;
                 }
             }
-            if let Some(side) = level.freeplay_commander_side {
+            let commander = effective_freeplay_commander(&level, scene, plans[1]);
+            if let Some(side) = commander {
                 selected_scene.set_freeplay_commander(side)
                     .map_err(|error| contextual("saved FreePlay commander", error))?;
             }
@@ -7085,7 +7119,7 @@ fn switch_saved_freeplay_faction(source: &Path, saved: &SavedFreeplayLevel, side
     -> Result<SavedFreeplayVariant, Box<dyn Error>>
 {
     let bytes = fs::read(source)?;
-    let mut run: RunConfig = serde_json::from_slice(&bytes)?;
+    let run: RunConfig = serde_json::from_slice(&bytes)?;
     if saved.source_sha256 != format!("{:x}", Sha256::digest(&bytes)) ||
         !can_archive_named_freeplay_level(&run) || run.episodes_per_world != 1 ||
         uses_fish_tank_score(&run)
@@ -7093,37 +7127,55 @@ fn switch_saved_freeplay_faction(source: &Path, saved: &SavedFreeplayLevel, side
         return Err(invalid("saved faction switching requires the original standalone battle").into());
     }
     let root = source.parent().ok_or_else(|| invalid("saved level has no asset directory"))?;
-    let inputs = capture_saved_freeplay_assets(root, &run, saved)?;
-    let assets = load_frozen_freeplay_stage(&run, &inputs)?;
-    let level = &mut run.levels[0];
-    let mut scene = NativePhysicalScene::parse_scene_with_assets(std::str::from_utf8(&inputs[0].1)?, &assets)
-        .map_err(|error| contextual("saved faction switch scene", error))?;
+    let mut draft = SavedFreeplayVariant {
+        run: serde_json::from_slice(&bytes)?,
+        assets: capture_saved_freeplay_assets(root, &run, saved)?,
+    };
+    let assets = load_frozen_freeplay_stage(&run, &draft.assets)?;
+    let scene = parse_frozen_freeplay_scene(&draft, &run.levels[0], &assets)?;
+    set_saved_freeplay_commander(&mut draft, &scene, &assets, side)?;
+    Ok(draft)
+}
+
+#[cfg(feature = "client")]
+fn parse_frozen_freeplay_scene(
+    draft: &SavedFreeplayVariant, level: &LevelConfig, assets: &NativeSceneAssets,
+) -> io::Result<NativePhysicalScene> {
+    let json = std::str::from_utf8(draft.asset(&level.scene)?)
+        .map_err(|error| contextual("saved level UTF-8", error))?;
+    let mut scene = NativePhysicalScene::parse_scene_with_assets(json, assets)
+        .map_err(|error| contextual("saved level scene", error))?;
     if let Some(layout) = &level.native_layout {
         scene.apply_native_layout(layout, assets.box_catalog(), assets.polygon_catalog())
-            .map_err(|error| contextual("saved faction switch layout", error))?;
+            .map_err(|error| contextual("saved level layout", error))?;
     }
-    let original_side = authored_freeplay_side(&scene);
+    Ok(scene)
+}
+
+#[cfg(feature = "client")]
+fn set_saved_freeplay_commander(
+    draft: &mut SavedFreeplayVariant, original: &NativePhysicalScene, assets: &NativeSceneAssets,
+    side: i32,
+) -> io::Result<()> {
+    let mut level: LevelConfig = serde_json::from_value(draft.run["levels"][0].clone())?;
+    let mut scene = (*original).clone();
     let plans = [level.freeplay_deployment.as_ref(), level.freeplay_opponent_deployment.as_ref()];
     if plans.iter().any(|plan| plan.is_some()) {
-        let retired = apply_freeplay_deployments(level, &mut scene, &assets, plans, |slot, side, plan| {
-            let (_, path) = slot.asset();
-            let (_, bytes) = inputs.iter().find(|(asset, _)| asset == Path::new(path))
-                .ok_or_else(|| invalid("missing captured FreePlay fleet"))?;
-            parse_freeplay_donor(bytes, plan, side, &assets).map(std::borrow::Cow::Owned)
+        let retired = apply_freeplay_deployments(&level, &mut scene, assets, plans, |slot, side, plan| {
+            parse_freeplay_donor(draft.asset(Path::new(slot.asset().1))?, plan, side, assets)
+                .map(std::borrow::Cow::Owned)
         })?;
         level.scripted_queues.retain(|queue| !retired.contains(&queue.squad_item_id));
     }
-    apply_freeplay_commander(level, &mut scene, side)?;
-    let mut edited: Value = serde_json::from_slice(&bytes)?;
-    let output_level = edited["levels"][0].as_object_mut()
+    apply_freeplay_commander(&mut level, &mut scene, side)?;
+    let output_level = draft.run["levels"][0].as_object_mut()
         .ok_or_else(|| invalid("saved FreePlay source has no level object"))?;
-    if original_side == Some(side) {
-        // Re-entering the original role also restores its exact authored AI.
+    if authored_freeplay_side(original) == Some(side) {
         output_level.remove("freeplay_commander_side");
     } else {
         output_level.insert("freeplay_commander_side".to_owned(), json!(side));
     }
-    Ok(SavedFreeplayVariant { run: edited, assets: inputs })
+    Ok(())
 }
 
 #[cfg(feature = "client")]
@@ -10886,12 +10938,7 @@ fn run_battle(
             parsed
         };
         let plans = [level.freeplay_deployment.as_ref(), level.freeplay_opponent_deployment.as_ref()];
-        let commander = level.freeplay_commander_side.or_else(|| {
-            // Imported opponent squads carry donor player permissions. Give
-            // them AI commands even when playing as the original faction.
-            plans[1].filter(|plan| plan.donor.is_some())
-                .and_then(|_| authored_freeplay_side(template.as_ref()))
-        });
+        let commander = effective_freeplay_commander(level, template.as_ref(), plans[1]);
         let template = if plans.iter().any(|plan| plan.is_some()) {
             if mission.is_some() || (plans[1].is_some() && (fish_tank || !offline_single_battle)) {
                 return Err(invalid("opposing deployments require offline FreePlay").into());
