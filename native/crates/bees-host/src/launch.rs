@@ -53,6 +53,9 @@ use sha2::{Digest, Sha256};
 mod battle_catalog;
 #[path = "terminal_recording.rs"]
 mod terminal_recording;
+#[path = "unity_library_progress.rs"]
+mod unity_library_progress;
+use unity_library_progress::UnityLibraryProgress;
 #[cfg(feature = "client")]
 #[path = "trained_library.rs"]
 mod trained_library;
@@ -2118,6 +2121,7 @@ const USAGE: &str = "Usage: bees [play|run|serve] <run.json> [--output-dir <new-
        bees campaign <catalog.json> --output-dir <battle-runs> --mission <mission-id> --serve
        bees replay-campaign <campaign-replay-setup.json> --output-dir <new-dir> --replay-inputs <player-inputs.jsonl>
        bees import-unity-controls <user-settings.json>
+       bees import-unity-progress <user-progress.json> --output-dir <library-saves>
        bees build <catalog.json> --output-dir <battle-runs> --side <n> --ship-type <n> --squad <saved-id>
        bees build-batch <catalog.json> --output-dir <battle-runs> --side <1|2> --ship-type <n> --squad <saved-id|0> --count <1-256>
        bees build-fleet <catalog.json> --output-dir <battle-runs> --side <1|2> --items <type:squad:count,...>
@@ -2665,6 +2669,16 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         let file = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
         if args.next().is_some() { return Err(invalid(USAGE).into()); }
         bees_host::presentation::import_unity_controls(&file)?;
+        return Ok(());
+    }
+    if first == "import-unity-progress" {
+        let source = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
+        if args.next().is_none_or(|flag| flag != "--output-dir") {
+            return Err(invalid(USAGE).into());
+        }
+        let output = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
+        if args.next().is_some() { return Err(invalid(USAGE).into()); }
+        UnityLibraryProgress::import(&source, &output)?;
         return Ok(());
     }
     if first == "generate-server-credentials" {
@@ -7482,8 +7496,12 @@ fn fish_tank_history_before_run(
 ) -> Result<Option<bees_host::presentation::FishTankScore>, Box<dyn Error>> {
     let Some((game, battle_name)) = numbered_library_battle(output) else { return Ok(None); };
     let score = archived_library_battle_history(game, true, Some(battle_name))?;
+    let imported = game.parent().and_then(Path::parent)
+        .map(UnityLibraryProgress::load).unwrap_or_default();
     Ok(Some(bees_host::presentation::FishTankScore {
-        bees: score.bee_wins, humans: score.human_wins, draws: score.draws,
+        bees: score.bee_wins.saturating_add(u64::from(imported.fish_tank_bee_wins)),
+        humans: score.human_wins.saturating_add(u64::from(imported.fish_tank_human_wins)),
+        draws: score.draws,
     }))
 }
 
@@ -8170,8 +8188,11 @@ fn run_library_host(settings: &NativeSavedHost, save_root: &Path,
         matches!(entry.kind.as_str(), "campaign" | "challenge"));
     let static_battle = library.games.iter().position(|entry|
         entry.id == settings.game_id && entry.kind == "battle");
-    if let Some(gate) = static_battle.or(campaign_index).and_then(|index|
-        library.games[index].unlock_after.as_ref())
+    let imported = UnityLibraryProgress::load(save_root);
+    if let Some(gate) = static_battle.or(campaign_index).and_then(|index| {
+        let game = &library.games[index];
+        (!imported_challenge_unlocked(game, &imported)).then_some(game.unlock_after.as_ref()).flatten()
+    })
     {
         // A saved multiplayer host selection must obey the same authored
         // progression as the visible local game menu. The only authority
@@ -8194,7 +8215,7 @@ fn run_library_host(settings: &NativeSavedHost, save_root: &Path,
         library.games[index].unlock_after_playtime.as_ref())
     {
         let career_root = save_root.join("campaigns").join(&gate.campaign_id);
-        if !fish_tank_unlocked_for_career(&career_root, || {
+        if !imported.fish_tank_unlocked && !fish_tank_unlocked_for_career(&career_root, || {
             let campaign = library.games.iter().position(|entry|
                 entry.kind == "campaign" && entry.id == gate.campaign_id)
                 .ok_or_else(|| invalid("Fish Tank unlock campaign is unavailable"))?;
@@ -8722,7 +8743,12 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
         // Refresh only between menu selections, never in the render loop.
         trained = trained_library::load(save_root)?;
         let battles = save_root.join("battles");
-        let (freeplay_totals, game_histories) = scan_library_match_history(&battles, &fish_tank_games)?;
+        let (mut freeplay_totals, game_histories) = scan_library_match_history(&battles, &fish_tank_games)?;
+        let imported = UnityLibraryProgress::load(save_root);
+        freeplay_totals.merge(NativeFreeplayTotals {
+            bees: u64::from(imported.freeplay_bee_wins),
+            humans: u64::from(imported.freeplay_human_wins), draws: 0,
+        });
         let mut completed_by_campaign = HashMap::<String, HashSet<String>>::new();
         // The source Uranus3Ending grants Bee FreePlay alongside Challenge
         // and Fish Tank. This authoring cue exists only in a complete
@@ -8738,8 +8764,11 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                 let empty = NativeArchivedMatchHistory::default();
                 let history = game_histories.get(std::ffi::OsStr::new(&item.id)).unwrap_or(&empty);
                 if fish_tank {
-                    return Ok(format!("  [Fish Tank {} | Bees {} / Humans {} / Draws {}]",
-                        history.played, history.bee_wins, history.human_wins, history.draws));
+                    let bees = u64::from(imported.fish_tank_bee_wins);
+                    let humans = u64::from(imported.fish_tank_human_wins);
+                    return Ok(format!("  [Fish Tank | Bees {} / Humans {} / Draws {} | {} native battles]",
+                        history.bee_wins.saturating_add(bees),
+                        history.human_wins.saturating_add(humans), history.draws, history.played));
                 }
                 return Ok(if history.played == 0 {
                     "  [Battle]".to_string()
@@ -8804,7 +8833,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
         // The source's final successful Challenge level reveals the Queen
         // for Bee FreePlay. Read all ten immutable mission completions from
         // the EXISTING career ledger; no independently mutable unlock file.
-        let bee_queen_unlocked = completed_by_campaign
+        let bee_queen_unlocked = imported.queen_unlocked || completed_by_campaign
             .get("original-human-challenge")
             .is_some_and(|completed| (0..10).all(|level|
                 completed.contains(&format!("challenge-{level:02}"))));
@@ -8838,7 +8867,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                 }
             })
         } else { None };
-        let freeplay_unlocked = original_freeplay_finales.is_empty() ||
+        let freeplay_unlocked = imported.bee_freeplay_unlocked || original_freeplay_finales.is_empty() ||
             original_freeplay_finales.iter().any(|(campaign, mission)|
                 completed_by_campaign.get(campaign)
                     .is_some_and(|completed| completed.contains(mission)));
@@ -8892,6 +8921,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
         let playable_freeplay = freeplay_unlocked && original_assets_ready;
         let unlocked_games = library.games.iter().map(|game| -> io::Result<bool> {
             if let Some(gate) = game.unlock_after_playtime.as_ref() {
+                if imported.fish_tank_unlocked { return Ok(true); }
                 return fish_tank_unlocked_for_career(
                     &save_root.join("campaigns").join(&gate.campaign_id),
                     || Ok(original_freeplay_finales.iter().any(|(campaign, mission)| {
@@ -8900,7 +8930,8 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                     })),
                 );
             }
-            Ok(game.unlock_after.as_ref().is_none_or(|gate|
+            Ok(imported_challenge_unlocked(game, &imported) ||
+                game.unlock_after.as_ref().is_none_or(|gate|
                 completed_by_campaign.get(&gate.campaign_id)
                     .is_some_and(|missions| missions.contains(&gate.mission_id))))
         }).collect::<io::Result<Vec<_>>>()?;
@@ -10582,6 +10613,12 @@ fn original_uranus_finale(
 }
 
 #[cfg(feature = "client")]
+fn imported_challenge_unlocked(game: &NativeLibraryGame, profile: &UnityLibraryProgress) -> bool {
+    game.id == "original-human-challenge" && game.kind == "challenge" &&
+        profile.human_challenge_unlocked
+}
+
+#[cfg(feature = "client")]
 fn fish_tank_unlocked_for_career(
     career_root: &Path, completed_finale: impl FnOnce() -> io::Result<bool>,
 ) -> io::Result<bool> {
@@ -10734,9 +10771,13 @@ fn run_battle(
         mission.as_ref().and_then(|mission| output.and_then(|path|
             fish_tank_unlock_for_campaign_run(mission, path)))
     } else { None };
-    let mut fish_tank_unlocked = fish_tank_unlock_path.as_ref()
-        .map(|path| read_fish_tank_unlocked(path))
-        .transpose()?.unwrap_or(false);
+    let imported_fish_tank = fish_tank_unlock_path.as_deref()
+        .and_then(Path::parent).and_then(Path::parent)
+        .filter(|root| root.file_name().is_some_and(|name| name == "campaigns"))
+        .and_then(Path::parent)
+        .is_some_and(|root| UnityLibraryProgress::load(root).fish_tank_unlocked);
+    let mut fish_tank_unlocked = imported_fish_tank || fish_tank_unlock_path.as_deref()
+        .map(read_fish_tank_unlocked).transpose()?.unwrap_or(false);
     let config_bytes = fs::read(config_path)?;
     let mut config: RunConfig = serde_json::from_slice(&config_bytes)?;
     if config.fish_tank && (mission.is_some() || config.levels.len() != 1 ||
