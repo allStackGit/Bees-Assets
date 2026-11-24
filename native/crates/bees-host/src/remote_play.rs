@@ -685,6 +685,7 @@ pub struct NativeRemotePlay {
     // episode revisions in Fish Tank snapshots. The Level owns resets.
     spectator_series_episodes: u32,
     spectator_series_sides: [i32; 2], // Bees, Humans
+    spectator_series_history: Option<crate::presentation::FishTankScore>,
     // Cached presentation-only projection of the original durable
     // EpisodeFinal sink; not command authority or game result ownership.
     // [finished, Bees wins, Human wins, draws]
@@ -858,6 +859,7 @@ impl NativeRemotePlay {
             listener, tls, host_session_id, recovered_session: false,
             archive_only: false, spectator_only_host: false,
             spectator_series_episodes: 1, spectator_series_sides: [1, 2],
+            spectator_series_history: None,
             spectator_series_results: [0; 4], dedicated_briefing_gate: dedicated,
             side_tokens, spectator_tokens,
             archived_receipts: HashMap::new(), peers: Vec::new(),
@@ -1155,7 +1157,10 @@ impl NativeRemotePlay {
     /// Record the authored AI-only session length before admitting viewers.
     /// This is presentation metadata, not a second scheduler or episode
     /// counter: every episode still comes from the one CombatWorld reset.
-    pub fn configure_spectator_series(&mut self, episodes: u32, sides: [i32; 2]) -> io::Result<()> {
+    pub fn configure_spectator_series(
+        &mut self, episodes: u32, sides: [i32; 2],
+        history: Option<crate::presentation::FishTankScore>,
+    ) -> io::Result<()> {
         if !self.spectator_only_host || !(1..=64).contains(&episodes) ||
             !matches!(sides, [1, 2] | [2, 1]) ||
             self.peers.iter().any(|peer| peer.side.is_some())
@@ -1165,6 +1170,7 @@ impl NativeRemotePlay {
         }
         self.spectator_series_episodes = episodes;
         self.spectator_series_sides = sides;
+        self.spectator_series_history = history;
         Ok(())
     }
 
@@ -1175,10 +1181,8 @@ impl NativeRemotePlay {
         &mut self, observed: &NativeDiagnosticMeasurements,
     ) -> io::Result<()> {
         if !self.spectator_only_host { return Ok(()); }
-        let [bee_side, human_side] = self.spectator_series_sides;
-        let bees = observed.victories_by_side.get(&bee_side).copied().unwrap_or(0);
-        let humans = observed.victories_by_side.get(&human_side).copied().unwrap_or(0);
-        let draws = observed.draws;
+        let crate::presentation::FishTankScore { bees, humans, draws } =
+            crate::presentation::FishTankScore::from_ledger(observed, self.spectator_series_sides);
         if observed.episodes_finished > u64::from(self.spectator_series_episodes) ||
             observed.victories_by_side.keys().any(|&side| !matches!(side, 1 | 2)) ||
             bees.checked_add(humans).and_then(|wins| wins.checked_add(draws))
@@ -2383,6 +2387,12 @@ impl NativeRemotePlay {
         let spectator_only_host = self.spectator_only_host;
         let spectator_series_episodes = self.spectator_series_episodes;
         let spectator_series_results = self.spectator_series_results;
+        let spectator_series_lifetime = self.spectator_series_history.map(|history|
+            history.with_series(crate::presentation::FishTankScore {
+                bees: spectator_series_results[1],
+                humans: spectator_series_results[2],
+                draws: spectator_series_results[3],
+            }));
         let two_sided = self.dedicated_briefing_gate &&
             self.side_tokens.len() == 2 && !self.archive_only && !self.spectator_only_host;
         let mut connected_commander_sides = Vec::new();
@@ -2550,6 +2560,11 @@ impl NativeRemotePlay {
                         "human_wins": spectator_series_results[2],
                         "draws": spectator_series_results[3],
                     });
+                    if let Some(score) = spectator_series_lifetime {
+                        state["fish_tank_series"]["all_runs"] = json!({
+                            "bees_wins": score.bees, "human_wins": score.humans, "draws": score.draws,
+                        });
+                    }
                 }
                 if two_sided {
                     state["connected_commander_sides"] = json!(&connected_commander_sides);

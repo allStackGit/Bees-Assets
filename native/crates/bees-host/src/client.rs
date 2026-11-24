@@ -182,6 +182,7 @@ pub struct NativeClient {
     /// local Fish Tank series. The Level still owns physics and results.
     /// (total, finished, Bee wins, Human wins, draws)
     fish_tank_series: Option<(u32, u64, crate::presentation::FishTankScore)>,
+    fish_tank_history: Option<crate::presentation::FishTankScore>,
     dialogue_sequence: Option<u32>,
     dialogue_line: usize,
     dialogue_pause_started: Option<(u32, usize, Instant)>,
@@ -328,7 +329,7 @@ impl NativeClient {
             result_controls: None,
             match_summary_visible: false, match_summary: None,
             campaign_ending_awards: None,
-            playback: false, fish_tank_series: None,
+            playback: false, fish_tank_series: None, fish_tank_history: None,
             dialogue_sequence: None,
             dialogue_line: 0,
             dialogue_pause_started: None, dialogue_reveal: None,
@@ -558,15 +559,17 @@ impl NativeClient {
     }
     pub fn set_playback(&mut self) { self.playback = true; }
 
-    /// The caller supplies only delivered EpisodeFinal counters. Do not
-    /// accumulate UI-side victories or infer results from visible damage.
+    pub fn set_fish_tank_history(&mut self, history: Option<crate::presentation::FishTankScore>) {
+        self.fish_tank_history = history;
+    }
+
+    /// The caller supplies only delivered EpisodeFinal counters.
     pub fn set_fish_tank_series(
-        &mut self, total: u32, finished: u64, bee_wins: u64,
-        human_wins: u64, draws: u64,
+        &mut self, total: u32, ledger: &crate::notification_file::NativeDiagnosticMeasurements,
+        sides: [i32; 2],
     ) {
-        self.fish_tank_series = Some((total, finished, crate::presentation::FishTankScore {
-            bees: bee_wins, humans: human_wins, draws,
-        }));
+        self.fish_tank_series = Some((total, ledger.episodes_finished,
+            crate::presentation::FishTankScore::from_ledger(ledger, sides)));
     }
 
     pub fn set_freeplay_fog_allowed(&mut self,allowed:bool) {
@@ -2123,6 +2126,7 @@ impl NativeClient {
             let total = u64::from(total);
             self.renderer.draw_fish_tank_score(
                 view.episode_revision.saturating_add(1).min(total), total, finished, score,
+                self.fish_tank_history.map(|history| history.with_series(score)),
             );
         }
         if !briefing && self.controls.show_campaign_tooltips() {

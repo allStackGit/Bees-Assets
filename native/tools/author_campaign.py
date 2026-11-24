@@ -2436,6 +2436,8 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
         scene_file = f"{prefix}.scene.json"
         run_file = f"{prefix}.run.json"
         game_run = copy.deepcopy(game_run)
+        if side == 0:
+            game_run["fish_tank"] = True
         provenance["stage_assets"] = package_stage_assets(
             source_path, game_run, stage_files,
         )

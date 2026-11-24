@@ -5615,20 +5615,22 @@ pub fn connect_remote_with_trust(
                 &format!("Spectator camera following visible ship #{id}"),
                 1,[198,231,248]);
         }
-        if let Some((episode, total, finished, score)) = peer.state.as_ref().and_then(|state| {
+        if let Some((episode, total, finished, score, history)) = peer.state.as_ref().and_then(|state| {
             let series = &state["fish_tank_series"];
+            let read_score = |value: &Value| Some(super::FishTankScore {
+                bees: value["bees_wins"].as_u64()?,
+                humans: value["human_wins"].as_u64()?,
+                draws: value["draws"].as_u64()?,
+            });
             Some((
                 series["episode"].as_u64()?,
                 series["total"].as_u64()?,
                 series["completed"].as_u64()?,
-                super::FishTankScore {
-                    bees: series["bees_wins"].as_u64()?,
-                    humans: series["human_wins"].as_u64()?,
-                    draws: series["draws"].as_u64()?,
-                },
+                read_score(series)?,
+                read_score(&series["all_runs"]),
             ))
         }) {
-            super::draw_fish_tank_score(&mut pixels, WIDTH, FIELD, episode, total, finished, score);
+            super::draw_fish_tank_score(&mut pixels, WIDTH, FIELD, episode, total, finished, score, history);
         }
         if let Some(speed)=peer.state.as_ref()
             .and_then(|state|state["game_speed"].as_f64())

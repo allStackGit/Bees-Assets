@@ -472,6 +472,8 @@ struct RunConfig {
     model_updates: Vec<ModelUpdateConfig>,
     #[serde(default = "one_episode")]
     episodes_per_world: u32,
+    #[serde(default)]
+    fish_tank: bool,
     rounds_per_window: u32,
     /// CPU workers for authoritative physics after one shared model pass.
     /// Omitted or one retains the original serial gameplay path.
@@ -6206,7 +6208,6 @@ fn new_library_battle_output(save_root: &Path, game_id: &str)
 /// closed, failed, interrupted or nonterminal run never creates a win.
 /// The immutable archive is the only durable owner: no parallel scoreboard
 /// file, background monitor or write on a simulation hot path.
-#[cfg(feature = "client")]
 #[derive(Default)]
 struct NativeArchivedMatchHistory {
     played: u64,
@@ -6217,11 +6218,9 @@ struct NativeArchivedMatchHistory {
     score_complete: bool,
 }
 
-#[cfg(feature = "client")]
 fn archived_library_battle_history(
-    save_root: &Path, game_id: &str, fish_tank: bool,
+    root: &Path, fish_tank: bool, skip_battle: Option<&std::ffi::OsStr>,
 ) -> Result<NativeArchivedMatchHistory, Box<dyn Error>> {
-    let root = save_root.join("battles").join(game_id);
     let mut history = NativeArchivedMatchHistory {
         score_complete: true, ..NativeArchivedMatchHistory::default()
     };
@@ -6230,6 +6229,7 @@ fn archived_library_battle_history(
         let entry = entry?;
         if !entry.file_type()?.is_dir() { continue; }
         let name = entry.file_name();
+        if skip_battle == Some(name.as_os_str()) { continue; }
         let Some(number) = name.to_str().and_then(|value|
             value.strip_prefix("battle-")).filter(|value|
                 value.len() >= 6 && value.bytes().all(|ch| ch.is_ascii_digit()))
@@ -6240,7 +6240,14 @@ fn archived_library_battle_history(
         if run.is_symlink() || receipt.is_symlink() || !receipt.is_file() {
             continue;
         }
-        let summary: Value = serde_json::from_slice(&fs::read(receipt)?)?;
+        let summary: Value = match serde_json::from_slice(&fs::read(&receipt)?) {
+            Ok(summary) => summary,
+            Err(error) if fish_tank => {
+                eprintln!("Skipping unreadable Fish Tank result {}: {error}", receipt.display());
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
         if summary["kind"] != "run_final" { continue; }
         if fish_tank && !summary["fish_tank_series"].is_null() {
             if let Some([played, bees, humans, draws]) = archived_fish_tank_series(&summary) {
@@ -6295,7 +6302,6 @@ fn archived_library_battle_history(
 
 /// Count only committed episodes from a series, including completed
 /// episodes in a run the viewer closed before the final battle.
-#[cfg(feature = "client")]
 fn archived_fish_tank_series(summary: &Value) -> Option<[u64; 4]> {
     let series = &summary["fish_tank_series"];
     if series["scope"] != "committed_native_episode_final" { return None; }
@@ -6304,7 +6310,7 @@ fn archived_fish_tank_series(summary: &Value) -> Option<[u64; 4]> {
     let mut bees = series["bees_wins"].as_u64()?;
     let mut humans = series["human_wins"].as_u64()?;
     let draws = series["draws"].as_u64()?;
-    if !(2..=64).contains(&requested) || played > requested ||
+    if !(1..=64).contains(&requested) || played > requested ||
         bees.checked_add(humans)?.checked_add(draws)? != played
     {
         return None;
@@ -6322,6 +6328,27 @@ fn archived_fish_tank_series(summary: &Value) -> Option<[u64; 4]> {
         return None;
     }
     Some([played, bees, humans, draws])
+}
+
+fn fish_tank_history_before_run(
+    output: Option<&Path>,
+) -> Result<Option<bees_host::presentation::FishTankScore>, Box<dyn Error>> {
+    let Some(run) = output.filter(|path| path.file_name().is_some_and(|name| name == "run"))
+    else { return Ok(None); };
+    let Some((battle, game)) = run.parent().and_then(|battle| Some((battle, battle.parent()?)))
+    else { return Ok(None); };
+    let Some(battle_name) = battle.file_name() else { return Ok(None); };
+    if !battle_name.to_str().is_some_and(|value|
+        value.strip_prefix("battle-").is_some_and(|number|
+            number.len() >= 6 && number.bytes().all(|byte| byte.is_ascii_digit()))) ||
+        !game.parent().and_then(Path::file_name).is_some_and(|name| name == "battles")
+    {
+        return Ok(None);
+    }
+    let score = archived_library_battle_history(game, true, Some(battle_name))?;
+    Ok(Some(bees_host::presentation::FishTankScore {
+        bees: score.bee_wins, humans: score.human_wins, draws: score.draws,
+    }))
 }
 
 /// The library and LAN host both pick a checkpointed quick battle under
@@ -7469,7 +7496,9 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
             // quick battles use the summary-of-recordings presentation.
             if item.kind == "battle" {
                 let fish_tank = item.unlock_after_playtime.is_some();
-                let history = archived_library_battle_history(save_root, &item.id, fish_tank)?;
+                let history = archived_library_battle_history(
+                    &save_root.join("battles").join(&item.id), fish_tank, None,
+                )?;
                 if fish_tank {
                     return Ok(format!("  [Fish Tank {} | Bees {} / Humans {} / Draws {}]",
                         history.played, history.bee_wins, history.human_wins, history.draws));
@@ -9308,6 +9337,18 @@ fn run_battle(
         .transpose()?.unwrap_or(false);
     let config_bytes = fs::read(config_path)?;
     let mut config: RunConfig = serde_json::from_slice(&config_bytes)?;
+    if config.fish_tank && (mission.is_some() || config.levels.len() != 1 ||
+        !(1..=64).contains(&config.episodes_per_world) || config.model_manifest.is_some() ||
+        config.policy_capture.is_some() || config.levels[0].groups.is_some() ||
+        config.levels[0].campaign_dialogue.is_some())
+    {
+        return Err(invalid("Fish Tank requires a single spectator Level with 1..64 battles").into());
+    }
+    let fish_tank = config.levels.len() == 1 && (config.fish_tank ||
+        (config.episodes_per_world > 1 && config.levels[0].game_timeout_seconds.is_some()));
+    let fish_tank_history = if fish_tank && replay_inputs.is_none() {
+        fish_tank_history_before_run(output)?
+    } else { None };
     if mission.is_some() && (config.levels.len() != 1 || config.episodes_per_world != 1) {
         return Err(invalid("A campaign mission requires one Level and one episode").into());
     }
@@ -9977,6 +10018,11 @@ fn run_battle(
             return Err(invalid("exported Level belongs to a different Stage").into());
         }
         let sides = source.gameplay_sides();
+        if config.fish_tank && (source.source_squads.iter().any(|squad|
+            squad.player_permissions.user_controlled) || !source.source_policy_bindings.is_empty())
+        {
+            return Err(invalid("Fish Tank requires AI-controlled factions").into());
+        }
         if config.hivemind.as_ref().is_some_and(|network| network.issue_source_commands) &&
             (source.schema_version < 27 ||
                 source.activate_hivemind.is_none() ||
@@ -10572,6 +10618,7 @@ fn run_battle(
     #[cfg(feature = "client")]
     let mut client = if view {
         let mut client = bees_host::client::NativeClient::new(client_bounds[0])?;
+        client.set_fish_tank_history(fish_tank_history);
         client.set_audio_preferences(
             default_native_user_save_root(root).join("audio-settings.json"),
         );
@@ -11091,7 +11138,9 @@ fn run_battle(
         );
         if !playable[0] && !playable[1] {
             server.require_spectator_only()?;
-            server.configure_spectator_series(config.episodes_per_world, source_sides[0])?;
+            server.configure_spectator_series(
+                config.episodes_per_world, source_sides[0], fish_tank_history,
+            )?;
         } else {
             // A human-commandeered LAN battle retains its original
             // one-episode authority and deterministic input trace.
@@ -11840,18 +11889,12 @@ fn run_battle(
         }
         #[cfg(feature = "client")]
         if let Some(client) = &mut client {
-            if config.levels.len() == 1 && config.episodes_per_world > 1 &&
-                config.levels[0].game_timeout_seconds.is_some()
-            {
+            if fish_tank {
                 // Local Fish Tank observes the same durable EpisodeFinal
-                // counters as the hosted view. This only updates a window
-                // title; the score never influences the native World.
+                // counters as the hosted view. The score never influences the native World.
                 let ledger = host.sink_mut().measurements();
                 client.set_fish_tank_series(
-                    config.episodes_per_world, ledger.episodes_finished,
-                    ledger.victories_by_side.get(&source_sides[0][0]).copied().unwrap_or(0),
-                    ledger.victories_by_side.get(&source_sides[0][1]).copied().unwrap_or(0),
-                    ledger.draws,
+                    config.episodes_per_world, ledger, source_sides[0],
                 );
             }
             // Borrow the real native Level for rendering with precisely
@@ -13105,21 +13148,19 @@ fn run_battle(
     let remote_session_id = remote.as_ref().map(|server| server.session_id().to_owned());
     let remote_authorized_sides = remote.as_ref().map(|server| server.authorized_sides());
     let remote_spectator_only = remote.as_ref().map(|server| server.spectator_only());
-    let fish_tank_series = if config.levels.len() == 1 &&
-        config.episodes_per_world > 1 &&
-        config.levels[0].game_timeout_seconds.is_some()
-    {
+    let fish_tank_series = if fish_tank {
         // Use the native terminal sink's already committed outcomes. A
         // partial or failed session is not promoted to a full tournament.
         let ledger = host.sink_mut().measurements();
+        let score = bees_host::presentation::FishTankScore::from_ledger(ledger, source_sides[0]);
         Some(json!({
             "scope": "committed_native_episode_final",
             "faction_sides": { "bees": source_sides[0][0], "humans": source_sides[0][1] },
             "requested_battles": config.episodes_per_world,
             "completed_battles": ledger.episodes_finished,
-            "bees_wins": ledger.victories_by_side.get(&source_sides[0][0]).copied().unwrap_or(0),
-            "human_wins": ledger.victories_by_side.get(&source_sides[0][1]).copied().unwrap_or(0),
-            "draws": ledger.draws,
+            "bees_wins": score.bees,
+            "human_wins": score.humans,
+            "draws": score.draws,
             "timed_out_battles": ledger.episodes_timed_out,
             "single_battle_timeout_seconds": config.levels[0].game_timeout_seconds,
             "series_fully_completed": failed_window.is_none() &&
@@ -13637,6 +13678,11 @@ fn run_battle(
                     .as_array().map_or(0,Vec::len);
                 client.set_campaign_ending_awards(
                     new_ships,campaign_banked_minerals.unwrap_or(0),
+                );
+            }
+            if fish_tank {
+                client.set_fish_tank_series(
+                    config.episodes_per_world, host.sink_mut().measurements(), source_sides[0],
                 );
             }
             client.show_result(controls);

@@ -4790,9 +4790,10 @@ impl NativeSoftwareRenderer {
     #[cfg(feature = "client")]
     pub(crate) fn draw_fish_tank_score(
         &mut self, episode: u64, total: u64, finished: u64, score: super::FishTankScore,
+        history: Option<super::FishTankScore>,
     ) {
         super::draw_fish_tank_score(&mut self.pixels, self.width, self.width,
-            episode, total, finished, score);
+            episode, total, finished, score, history);
     }
 
     /// F8 toggles measurements on the actual player window. Keep a small,
