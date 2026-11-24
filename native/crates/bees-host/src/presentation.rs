@@ -49,6 +49,7 @@ pub use battle_menu::{
     NativeTacticsMenuRow, NativeNameMenuRow, NativeNameTarget,
     NativeCampaignMenuStats, NativeCampaignDebrief, select_battle, select_library,
     show_audio_settings, show_campaign_intermission, show_campaign_debrief,
+    choose_freeplay_squads, FreeplaySquadRow,
 };
 pub use software::{NativeCamera, NativeSoftwareRenderer, NativeRenderCounts};
 pub(crate) use software::projectile_splash;

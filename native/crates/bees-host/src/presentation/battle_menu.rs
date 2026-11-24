@@ -594,6 +594,104 @@ pub fn select_library(
     }
 }
 
+pub struct FreeplaySquadRow {
+    pub item_id: i64,
+    pub label: String,
+    pub supply: u64,
+    pub deployed: bool,
+}
+
+/// Select a saved fleet in one window. The caller owns the authoritative
+/// preflight and writes the chosen deployment only after it passes.
+pub fn choose_freeplay_squads(
+    level_name: &str, squads: &mut [FreeplaySquadRow], fixed_supply: u64, cap: Option<u64>,
+    mut preflight: impl FnMut(&[i64]) -> Result<(), String>,
+) -> Result<Option<Vec<i64>>, minifb::Error> {
+    if squads.is_empty() { return Ok(None); }
+    let mut window = Window::new("Bees | Saved Level Squads", WIDTH, HEIGHT, WindowOptions {
+        resize: true, scale_mode: ScaleMode::AspectRatioStretch, ..WindowOptions::default()
+    })?;
+    window.set_target_fps(30);
+    let mut pixels = vec![0; WIDTH * HEIGHT];
+    let mut selected = 0;
+    let mut first = 0;
+    let mut mouse_down = false;
+    let mut pressed = None;
+    let mut feedback = None;
+    const START_TOP: usize = LIST_TOP + ROW_HEIGHT * PAGE_SIZE + 8;
+    while window.is_open() {
+        if window.is_key_pressed(Key::Escape, KeyRepeat::No) { return Ok(None); }
+        navigate_rows(&window, &mut selected, &mut first, squads.len());
+        let hover = super::virtual_window_mouse(&window, WIDTH, HEIGHT).and_then(|(x, y)| {
+            if !(52.0..(WIDTH - 52) as f32).contains(&x) { return None; }
+            let y = y as usize;
+            if (START_TOP..START_TOP + 32).contains(&y) { return Some(squads.len()); }
+            if !(LIST_TOP..LIST_TOP + ROW_HEIGHT * PAGE_SIZE).contains(&y) { return None; }
+            let index = first + (y - LIST_TOP) / ROW_HEIGHT;
+            (index < squads.len()).then_some(index)
+        });
+        let down = window.get_mouse_down(MouseButton::Left);
+        let activated = if down && !mouse_down {
+            pressed = hover;
+            None
+        } else if !down && mouse_down {
+            pressed.take().filter(|&index| hover == Some(index))
+        } else { None };
+        mouse_down = down;
+        let toggle = activated.filter(|&index| index < squads.len())
+            .or_else(|| (window.is_key_pressed(Key::Space, KeyRepeat::No) ||
+                window.is_key_pressed(Key::Enter, KeyRepeat::No)).then_some(selected));
+        if let Some(index) = toggle {
+            selected = index;
+            squads[index].deployed = !squads[index].deployed;
+            feedback = None;
+        }
+        let selected_supply = squads.iter().filter(|squad| squad.deployed)
+            .map(|squad| squad.supply).fold(0_u64, u64::saturating_add);
+        let used = fixed_supply.saturating_add(selected_supply);
+        let can_start = selected_supply > 0 && cap.is_none_or(|cap| used <= cap);
+        if can_start && (activated == Some(squads.len()) || window.is_key_pressed(Key::F, KeyRepeat::No)) {
+            let deployment = squads.iter().filter(|squad| squad.deployed)
+                .map(|squad| squad.item_id).collect::<Vec<_>>();
+            match preflight(&deployment) {
+                Ok(()) => return Ok(Some(deployment)),
+                Err(error) => feedback = Some(error),
+            }
+        }
+        pixels.fill(0x080e19);
+        text::draw_centered(&mut pixels, WIDTH, 20, "CHOOSE DEPLOYED SQUADS", 1, TEXT);
+        text::draw_centered(&mut pixels, WIDTH, 52, text::fit(level_name, WIDTH - 120), 1, MUTED);
+        let supply = cap.map_or_else(|| format!("{used} TSV selected"),
+            |cap| format!("{used}/{cap} TSV selected"));
+        text::draw_centered(&mut pixels, WIDTH, 83, &supply, 1,
+            if can_start { [117, 219, 171] } else { [255, 172, 146] });
+        for (offset, squad) in squads.iter().skip(first).take(PAGE_SIZE).enumerate() {
+            let index = first + offset;
+            let top = LIST_TOP + offset * ROW_HEIGHT;
+            if index == selected || hover == Some(index) {
+                for y in top..top + ROW_HEIGHT - 3 {
+                    pixels[y * WIDTH + 52..y * WIDTH + WIDTH - 52].fill(0x20354e);
+                }
+            }
+            text::draw_at(&mut pixels, WIDTH, 65, top + 6, text::fit(&squad.label, WIDTH - 250), 1, TEXT);
+            let state = if squad.deployed { "DEPLOY" } else { "RESERVE" };
+            text::draw_at(&mut pixels, WIDTH, WIDTH - 160, top + 6, state, 1,
+                if squad.deployed { [117, 219, 171] } else { MUTED });
+        }
+        for y in START_TOP..START_TOP + 32 {
+            pixels[y * WIDTH + 52..y * WIDTH + WIDTH - 52].fill(
+                if can_start { 0x1a3b40 } else { 0x17212f });
+        }
+        text::draw_centered(&mut pixels, WIDTH, START_TOP + 3,
+            "F: start battle", 1, if can_start { TEXT } else { MUTED });
+        let hint = feedback.as_deref().unwrap_or("Click or press Space to toggle   Esc: cancel");
+        text::draw_centered(&mut pixels, WIDTH, HEIGHT - 32,
+            text::fit(hint, WIDTH - 104), 1, MUTED);
+        window.update_with_buffer(&pixels, WIDTH, HEIGHT)?;
+    }
+    Ok(None)
+}
+
 fn select_battle_inner(
     rows: &[BattleMenuRow<'_>], selected: &mut usize, launch_failed: bool,
     fleet_rows: &[String], squad_rows: &[String],

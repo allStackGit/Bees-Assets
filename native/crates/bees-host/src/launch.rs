@@ -6472,7 +6472,7 @@ enum SavedFreeplaySelection {
 fn choose_saved_freeplay_deployment(
     source: &Path, saved: &SavedFreeplayLevel,
 ) -> Result<SavedFreeplaySelection, Box<dyn Error>> {
-    use bees_host::presentation::{select_library, BattleMenuRow};
+    use bees_host::presentation::{choose_freeplay_squads, select_library, BattleMenuRow, FreeplaySquadRow};
     let bytes = fs::read(source)?;
     let run: RunConfig = serde_json::from_slice(&bytes)?;
     if saved.schema_version != 3 || !can_archive_named_freeplay_level(&run) ||
@@ -6519,7 +6519,7 @@ fn choose_saved_freeplay_deployment(
         _ => None,
     }).collect::<HashMap<_, _>>();
     let ship_catalog = assets.ship_catalog();
-    let squads = candidates.iter().map(|squad| {
+    let mut squads = candidates.iter().map(|squad| {
         let members = squad.members.iter().filter_map(|id| ships.get(id))
             .filter(|ship| !ship.vitals.is_dead()).collect::<Vec<_>>();
         let name = members.first().and_then(|ship|
@@ -6527,55 +6527,25 @@ fn choose_saved_freeplay_deployment(
         let number = squad.hotkey_number.unwrap_or(0);
         let supply = members.iter().map(|ship| u64::try_from(ship.vitals.max_tsv()).unwrap_or(0))
             .fold(0_u64, u64::saturating_add);
-        (squad.item_id, supply,
-            format!("{name} squad {number}  |  {} ships  |  {supply} TSV", members.len()))
-    }).collect::<Vec<_>>();
-    let selectable_supply = squads.iter().map(|(_, supply, _)| *supply)
-        .fold(0_u64, u64::saturating_add);
-    let fixed_supply = starting_fleet_supply(&scene, side)?
-        .saturating_sub(selectable_supply);
-    let mut picked = chosen.iter().copied().collect::<HashSet<_>>();
-    let mut selected = 0;
-    let mut feedback = String::new();
-    let deployed = loop {
-        let used = squads.iter().filter(|(id, _, _)| picked.contains(id))
-            .map(|(_, tsv, _)| *tsv).fold(fixed_supply, u64::saturating_add);
-        let cap = level.supply_capacity
-            .filter(|capacity| capacity.player_side == side)
-            .map(|capacity| capacity.max_tsv);
-        let can_start = !picked.is_empty() && used > fixed_supply && cap.is_none_or(|cap| used <= cap);
-        let status = if !feedback.is_empty() { feedback.clone() }
-            else if let Some(cap) = cap { format!("  {used}/{cap} TSV selected") }
-            else { format!("  {used} TSV selected") };
-        let mut rows = vec![BattleMenuRow {
-            title: "Start battle", status: &status, unlocked: can_start,
-        }];
-        rows.extend(squads.iter().map(|(id, _, label)| BattleMenuRow {
-            title: label, status: if picked.contains(id) { "  [Deploy]" } else { "  [Reserve]" },
-            unlocked: true,
-        }));
-        let Some(index) = select_library(&rows, &mut selected, false)? else {
-            return Ok(SavedFreeplaySelection::Cancelled);
-        };
-        if index != 0 {
-            let id = squads[index - 1].0;
-            if !picked.remove(&id) { picked.insert(id); }
-            feedback.clear();
-            continue;
+        FreeplaySquadRow {
+            item_id: squad.item_id, supply, deployed: chosen.contains(&squad.item_id),
+            label: format!("{name} squad {number}  |  {} ships  |  {supply} TSV", members.len()),
         }
-        let deployment = FreeplayDeployment {
-            side, squads: original.iter().copied().filter(|id| picked.contains(id)).collect(),
-        };
+    }).collect::<Vec<_>>();
+    let selectable_supply = squads.iter().map(|squad| squad.supply).fold(0_u64, u64::saturating_add);
+    let fixed_supply = starting_fleet_supply(&scene, side)?.saturating_sub(selectable_supply);
+    let cap = level.supply_capacity.filter(|capacity| capacity.player_side == side)
+        .map(|capacity| capacity.max_tsv);
+    let picked = choose_freeplay_squads(&saved.name, &mut squads, fixed_supply, cap, |picked| {
+        let deployment = FreeplayDeployment { side, squads: picked.to_vec() };
         let mut selected_scene = scene.clone();
-        if let Err(error) = apply_freeplay_deployment(level, &mut selected_scene, &deployment)
+        apply_freeplay_deployment(level, &mut selected_scene, &deployment)
             .and_then(|_| level.supply_capacity.map_or(Ok(0),
                 |cap| validate_source_supply_capacity(&selected_scene, cap)))
-        {
-            feedback = format!("  [{error}]");
-            continue;
-        }
-        break deployment;
-    };
+            .map(|_| ()).map_err(|error| error.to_string())
+    })?;
+    let Some(squads) = picked else { return Ok(SavedFreeplaySelection::Cancelled); };
+    let deployed = FreeplayDeployment { side, squads };
     if deployed.squads == chosen { return Ok(SavedFreeplaySelection::Original); }
     let mut edited: Value = serde_json::from_slice(&bytes)?;
     edited["levels"][0]["freeplay_deployment"] = serde_json::to_value(&deployed)?;
