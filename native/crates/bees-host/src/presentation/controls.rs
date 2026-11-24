@@ -123,7 +123,7 @@ const CAMERA_ACTIONS: [&str; 4] = [
     "Move Camera Right", "Move Camera Left", "Move Camera Up", "Move Camera Down",
 ];
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct UnityHotkeys {
     codes: BTreeMap<String, Vec<u16>>,
     chords: BTreeMap<String, Vec<Key>>,
@@ -362,6 +362,7 @@ pub fn show_control_settings() -> Result<(), Box<dyn std::error::Error>> {
 enum EditMode {
     Navigate,
     Capture,
+    CaptureChord,
     ConfirmReset,
 }
 
@@ -372,6 +373,7 @@ pub(crate) struct NativeControls {
     unity: UnityHotkeys,
     selected: usize,
     mode: EditMode,
+    chord_capture: Vec<Key>,
     settings_unreadable: bool,
     notice: String,
 }
@@ -394,7 +396,7 @@ impl NativeControls {
             Ok((keys, unity)) => {
                 let notice = if unity.chords.is_empty() {
                     "Select an action, press Enter, then press a letter"
-                } else { "Unity shortcuts loaded. Rebind an action to use a native shortcut." };
+                } else { "Unity shortcuts loaded. Enter edits, Backspace restores the native shortcut." };
                 (keys, unity, notice.into(), false)
             }
             Err(error) => {
@@ -409,7 +411,8 @@ impl NativeControls {
             camera.render_fps = None;
         }
         Ok(Self {
-            path, camera, keys, unity, selected: 0, mode: EditMode::Navigate, notice, settings_unreadable,
+            path, camera, keys, unity, selected: 0, mode: EditMode::Navigate,
+            chord_capture: Vec::new(), notice, settings_unreadable,
         })
     }
 
@@ -571,7 +574,10 @@ impl NativeControls {
     }
 
     fn uses_camera_letter(&self, key: Key) -> bool {
-        self.wasd_camera() && matches!(key, Key::W | Key::A | Key::S | Key::D)
+        if !self.wasd_camera() { return false; }
+        [Key::D, Key::A, Key::W, Key::S].into_iter().zip(CAMERA_ACTIONS)
+            .any(|(letter, action)| key == letter &&
+                self.unity.binding(action).is_none_or(|chord| chord == [letter]))
     }
 
     fn control_held(window: &Window) -> bool {
@@ -593,9 +599,11 @@ impl NativeControls {
         if !window.is_active() { return Vec2::ZERO; }
         let use_letters = self.wasd_camera() && !Self::shift_held(window) &&
             !Self::alt_held(window) && !Self::control_held(window);
-        let down = |arrow, letter, action| window.is_key_down(arrow) ||
-            (self.wasd_camera() && self.unity.down(action, window)
-                .unwrap_or_else(|| use_letters && window.is_key_down(letter)));
+        let down = |arrow, letter, action| {
+            let native_arrow = window.is_key_down(arrow) && !self.unity.claimed(window);
+            native_arrow || (self.wasd_camera() && self.unity.down(action, window)
+                .unwrap_or_else(|| use_letters && window.is_key_down(letter)))
+        };
         let axis = |positive, negative| f32::from(u8::from(positive)) - f32::from(u8::from(negative));
         Vec2::new(
             axis(down(Key::Right, Key::D, CAMERA_ACTIONS[0]), down(Key::Left, Key::A, CAMERA_ACTIONS[1])),
@@ -725,20 +733,85 @@ impl NativeControls {
 
     fn is_shifted(index:usize)->bool {index>=DEFAULTS.len()}
 
-    fn name(index:usize)->&'static str {
-        DEFAULTS.iter().chain(SHIFTED.iter())
-            .chain(TACTICAL_SHIFTED.iter()).nth(index)
-            .expect("settings selection must be within the authored list").0
+    fn source_only_actions() -> impl Iterator<Item = &'static str> {
+        std::iter::once("Open Menu").chain(CAMERA_ACTIONS).chain((0..10).map(squad_action))
     }
 
-    fn display_key(&self, index: usize, key: Key) -> String {
-        if let Some(chord) = self.unity.binding(Self::name(index)) {
+    fn binding_count(&self) -> usize {
+        self.keys.len() + Self::source_only_actions().count()
+    }
+
+    fn name(index: usize) -> &'static str {
+        DEFAULTS.iter().chain(SHIFTED.iter()).chain(TACTICAL_SHIFTED.iter())
+            .map(|&(name, _)| name).chain(Self::source_only_actions()).nth(index)
+            .expect("settings selection must be within the authored list")
+    }
+
+    fn display_key(&self, index: usize) -> String {
+        let action = Self::name(index);
+        if let Some(chord) = self.unity.binding(action) {
             if chord.is_empty() { return "Unbound".to_owned(); }
             return chord.iter().map(|key| format!("{key:?}")).collect::<Vec<_>>().join("+");
         }
+        let Some(&key) = self.keys.get(index) else {
+            return match action {
+                "Open Menu" => "Escape".into(),
+                "Move Camera Right" => "D / Right".into(),
+                "Move Camera Left" => "A / Left".into(),
+                "Move Camera Up" => "W / Up".into(),
+                "Move Camera Down" => "S / Down".into(),
+                _ => action.chars().last().map_or_else(String::new, |digit| digit.to_string()),
+            };
+        };
         if Self::is_shifted(index) { format!("Shift+{key:?}") }
         else if self.uses_camera_letter(key) { format!("Alt+{key:?}") }
         else { format!("{key:?}") }
+    }
+
+    fn save_chord(&mut self, replacement: UnityHotkeys, message: String) {
+        let previous = std::mem::replace(&mut self.unity, replacement);
+        self.notice = match self.save() {
+            Ok(()) => message,
+            Err(error) => {
+                self.unity = previous;
+                format!("Could not save binding: {error}")
+            }
+        };
+    }
+
+    fn capture_chord(&mut self, window: &Window) {
+        if window.is_key_pressed(Key::Escape, KeyRepeat::No) {
+            self.chord_capture.clear();
+            self.mode = EditMode::Navigate;
+            self.notice = "Key change cancelled".into();
+            return;
+        }
+        let down = window.get_keys();
+        if !self.chord_capture.is_empty() &&
+            self.chord_capture.iter().any(|key| !down.contains(key))
+        {
+            let action = Self::name(self.selected);
+            let mut chord = std::mem::take(&mut self.chord_capture);
+            let mut codes = self.unity.codes.clone();
+            let mut encoded = Vec::new();
+            for key in chord.drain(..) {
+                let Some(code) = (0..=308).find(|&code| unity_key(code) == Some(key)) else {
+                    self.notice = "That key cannot be used in a gameplay shortcut".into();
+                    self.mode = EditMode::Navigate;
+                    return;
+                };
+                encoded.push(code);
+            }
+            encoded.sort_unstable_by_key(|&code| (code < 303, code));
+            codes.insert(unity_action(action).to_owned(), encoded);
+            match UnityHotkeys::parse(codes) {
+                Ok(bindings) => self.save_chord(bindings, format!("Shortcut saved for {action}")),
+                Err(error) => self.notice = error.to_string(),
+            }
+            self.mode = EditMode::Navigate;
+        } else if !window.get_keys_pressed(KeyRepeat::No).is_empty() {
+            self.chord_capture = down;
+        }
     }
 
     fn save(&self) -> io::Result<()> {
@@ -793,6 +866,10 @@ impl NativeControls {
             }
             return;
         }
+        if self.mode == EditMode::CaptureChord {
+            self.capture_chord(window);
+            return;
+        }
         if self.mode == EditMode::Capture {
             if window.is_key_pressed(Key::Escape,KeyRepeat::No) {
                 self.mode = EditMode::Navigate;
@@ -814,8 +891,6 @@ impl NativeControls {
                         .then_some(i));
                 if let Some(other)=swap { self.keys[other]=old; }
                 self.keys[self.selected]=key;
-                let previous_codes = self.unity.codes.clone();
-                self.unity.remove(Self::name(self.selected));
                 match self.save() {
                     Ok(())=> self.notice=format!(
                         "{} mapped to {key:?}{}",
@@ -823,8 +898,6 @@ impl NativeControls {
                         if swap.is_some() {" (previous action swapped)"} else {""}),
                     Err(error)=>{
                         self.keys[self.selected]=old;
-                        self.unity = UnityHotkeys::parse(previous_codes)
-                            .expect("previous Unity bindings were validated");
                         if let Some(other)=swap {self.keys[other]=key;}
                         self.notice=format!("Could not save binding: {error}");
                     }
@@ -889,25 +962,41 @@ impl NativeControls {
         } else if window.is_key_pressed(Key::Home, KeyRepeat::No) {
             self.selected = 0;
         } else if window.is_key_pressed(Key::End, KeyRepeat::No) {
-            self.selected = self.keys.len() - 1;
+            self.selected = self.binding_count() - 1;
         } else if window.is_key_pressed(Key::PageUp, KeyRepeat::Yes) {
             self.selected = self.selected.saturating_sub(BINDINGS_PER_PAGE);
         } else if window.is_key_pressed(Key::PageDown, KeyRepeat::Yes) {
-            self.selected = (self.selected + BINDINGS_PER_PAGE).min(self.keys.len() - 1);
+            self.selected = (self.selected + BINDINGS_PER_PAGE).min(self.binding_count() - 1);
         } else if window.is_key_pressed(Key::Up,KeyRepeat::Yes) {
             self.selected=self.selected.saturating_sub(1);
         } else if window.is_key_pressed(Key::Down,KeyRepeat::Yes) {
-            self.selected=(self.selected+1).min(self.keys.len()-1);
-        } else if window.is_key_pressed(Key::Enter,KeyRepeat::No) {
+            self.selected=(self.selected+1).min(self.binding_count() - 1);
+        } else if window.is_key_pressed(Key::Backspace, KeyRepeat::No) {
+            let action = Self::name(self.selected);
+            if self.unity.binding(action).is_some() {
+                let mut replacement = self.unity.clone();
+                replacement.remove(action);
+                self.save_chord(replacement, format!("Native shortcut restored for {action}"));
+            }
+        } else if window.is_key_pressed(Key::Enter, KeyRepeat::No) ||
+            window.is_key_pressed(Key::Space, KeyRepeat::No)
+        {
             if self.settings_unreadable {
                 self.notice = "Restore defaults with Delete before replacing unreadable settings".into();
                 return;
             }
-            self.mode = EditMode::Capture;
-            self.notice=format!("Choose a letter for {}{}",
-                Self::name(self.selected),
-                if Self::is_shifted(self.selected) {" (Shift is automatic)"}
-                else {""});
+            let action = Self::name(self.selected);
+            let use_chord = self.selected >= self.keys.len() || self.unity.binding(action).is_some() ||
+                window.is_key_pressed(Key::Space, KeyRepeat::No);
+            if use_chord {
+                self.chord_capture.clear();
+                self.mode = EditMode::CaptureChord;
+                self.notice = format!("{action}: press the keys together, then release");
+            } else {
+                self.mode = EditMode::Capture;
+                self.notice = format!("Choose a letter for {action}{}",
+                    if Self::is_shifted(self.selected) { " (Shift is automatic)" } else { "" });
+            }
         }
     }
 
@@ -916,7 +1005,7 @@ impl NativeControls {
         let mut lines=vec![
             "NATIVE GAMEPLAY HOTKEY SETTINGS".to_owned(),
             "Up/Down: choose   Enter: rebind   Delete: defaults   F5: close".to_owned(),
-            "Page Up/Down: jump   Esc: cancel rebind   Assigned letters swap".to_owned(),
+            "Space: set key combination   Backspace: use native shortcut".to_owned(),
             format!("Insert: mouse-edge scrolling [{}]", match self.camera.edge_scrolling {
                 None => "Level default",
                 Some(true) => "On",
@@ -932,15 +1021,13 @@ impl NativeControls {
                     || "Game default".to_owned(), |fps| format!("{fps} FPS")
                 )),
         ];
-        for i in start..(start + BINDINGS_PER_PAGE).min(self.keys.len()) {
+        for i in start..(start + BINDINGS_PER_PAGE).min(self.binding_count()) {
             lines.push(format!("{} {:<23} : {}",
                 if i==self.selected {">"} else {" "},
-                Self::name(i), self.display_key(i, self.keys[i])));
+                Self::name(i), self.display_key(i)));
         }
         lines.push(" ".to_owned());
-        lines.push(format!("{}",
-            if self.mode == EditMode::Capture {"Waiting for a letter (or comma for shooting)..."}
-            else {&self.notice}));
+        lines.push(self.notice.clone());
         let borrowed=lines.iter().map(String::as_str).collect::<Vec<_>>();
         NativeSoftwareRenderer::draw_help_panel(
             pixels,width,height,&borrowed,&[0,1,2],

@@ -4648,8 +4648,8 @@ pub fn connect_remote_with_trust(
             let control=window.is_key_down(Key::LeftCtrl)||
                 window.is_key_down(Key::RightCtrl);
             for key in keys {
-                let base_binding = controls.base_binding_matches(&window, key);
-                if peer.spectator && !(base_binding && key == controls.key("Fit Camera")) {
+                let fit_camera = controls.command_for_key(&window, key, "Fit Camera");
+                if peer.spectator && !fit_camera {
                     continue;
                 }
                 if shooting_menu {
@@ -4672,7 +4672,7 @@ pub fn connect_remote_with_trust(
                             Err(error)=>peer.notice=error.to_string(),
                         }
                     } else if key==Key::Backspace ||
-                        (base_binding && key==controls.key("Shooting Priority")) {
+                        controls.command_for_key(&window, key, "Shooting Priority") {
                         shooting_menu=false;shooting_press=None;
                     }
                     continue;
@@ -4695,7 +4695,7 @@ pub fn connect_remote_with_trust(
                 }
                 // The unmodified I key is a display toggle, not a squad
                 // command; Shift+I remains the Circle tactical shortcut.
-                if base_binding && key==controls.key("Mini Map") { continue; }
+                if controls.command_for_key(&window, key, "Mini Map") { continue; }
                 let numbered = controls.squad_number_for_key(&window, key);
                 let source_chord = controls.has_source_chord(&window);
                 let cycle = !source_chord && (key == Key::Tab ||
@@ -4733,7 +4733,7 @@ pub fn connect_remote_with_trust(
                 }
                 // Keyboard and on-screen buttons share one typed command
                 // dispatcher. Source local controls retain their meanings.
-                if base_binding && key==controls.key("Fit Camera") {
+                if fit_camera {
                     spectator_follow = None;
                     if let Some(map)=peer.state.as_ref().and_then(bounds) {
                         cam=NativeCamera::fit(map,FIELD,HEIGHT);
