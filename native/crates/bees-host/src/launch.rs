@@ -81,6 +81,10 @@ mod fleet_builder;
 #[path = "fleet_training.rs"]
 mod fleet_training;
 
+#[cfg(feature = "client")]
+#[path = "unity_freeplay.rs"]
+mod unity_freeplay;
+
 type MinionAllocator = Box<
     dyn FnMut(SquadLifetime, i64) -> Result<SquadLifetime, SquadRosterError> + Send,
 >;
@@ -2124,6 +2128,7 @@ const USAGE: &str = "Usage: bees [play|run|serve] <run.json> [--output-dir <new-
        bees replay-campaign <campaign-replay-setup.json> --output-dir <new-dir> --replay-inputs <player-inputs.jsonl>
        bees import-unity-controls <user-settings.json>
        bees import-unity-progress <user-progress.json> --output-dir <library-saves>
+       bees import-unity-freeplay <levels.json> --level <id> --template <run.json> --output-dir <library-saves> [--keep-template-obstacles]
        bees import-unity-fleet-history <catalog.json> --output-dir <new-career-dir> --side <1|2> --fleet <fleet.json> --squads <squads.json> [--restore-owned] [--progress <user-progress.json> [--resume [--outcomes <level-outcomes.json>]]]
        bees build <catalog.json> --output-dir <battle-runs> --side <n> --ship-type <n> --squad <saved-id>
        bees build-batch <catalog.json> --output-dir <battle-runs> --side <1|2> --ship-type <n> --squad <saved-id|0> --count <1-256>
@@ -2683,6 +2688,26 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         let output = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
         if args.next().is_some() { return Err(invalid(USAGE).into()); }
         UnityLibraryProgress::import(&source, &output)?;
+        return Ok(());
+    }
+    #[cfg(feature = "client")]
+    if first == "import-unity-freeplay" {
+        let source = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
+        let mut field = |name: &str| {
+            if args.next().is_none_or(|flag| flag != name) { return Err(invalid(USAGE)); }
+            args.next().ok_or_else(|| invalid(USAGE))
+        };
+        let level = field("--level")?.to_str().and_then(|value| value.parse::<i64>().ok())
+            .ok_or_else(|| invalid(USAGE))?;
+        let template = PathBuf::from(field("--template")?);
+        let output = PathBuf::from(field("--output-dir")?);
+        let keep_obstacles = match args.next() {
+            None => false,
+            Some(flag) if flag == "--keep-template-obstacles" => true,
+            _ => return Err(invalid(USAGE).into()),
+        };
+        if args.next().is_some() { return Err(invalid(USAGE).into()); }
+        unity_freeplay::import(&source, level, &template, &output, keep_obstacles)?;
         return Ok(());
     }
     if first == "import-unity-fleet-history" {
@@ -6515,11 +6540,10 @@ struct SavedFreeplayLevel {
 
 #[cfg(feature = "client")]
 fn valid_freeplay_level_name(name:&str)->bool {
-    (1..=80).contains(&name.len()) &&
-    name.trim()==name &&
-    name.bytes().any(|ch|ch.is_ascii_alphanumeric()) &&
-    name.bytes().all(|ch|ch.is_ascii_alphanumeric() ||
-        matches!(ch,b' ' | b'-' | b'_'))
+    (1..=80).contains(&name.chars().count()) &&
+        name.trim() == name &&
+        name.chars().any(char::is_alphanumeric) &&
+        name.chars().all(|character| !character.is_control() && character != '\u{2028}' && character != '\u{2029}')
 }
 
 /// Only Fleet Builder sessions in the numbered, source-pinned game
@@ -6656,79 +6680,98 @@ fn save_freeplay_level(
         }
         (None, Some(digests))
     };
-    let mut number=0_u64;
-    loop {
-        number=number.checked_add(1).ok_or_else(||
-            invalid("FreePlay saved-level count exhausted"))?;
-        let path=directory.join(format!("level-{number:06}.json"));
-        if path.exists() {continue;}
-        let record = if let Some(assets) = &archived_assets {
-            // A unique create-only directory is the crash-safe reservation.
-            // The adjacent manifest is written last; incomplete directories
-            // are ignored, never presented as playable saved Levels.
-            let folder=directory.join(format!("level-{number:06}"));
-            match fs::create_dir(&folder) {
-                Err(error) if error.kind()==ErrorKind::AlreadyExists=>continue,
-                Err(error)=>return Err(error.into()),
-                Ok(())=>{},
-            }
-            let mut archived:serde_json::Value=serde_json::from_slice(&bytes)?;
-            archived["levels"][0]["scene"]=json!("scene.json");
-            if run.native_stage.is_none() {
-                archived["collision_matrix"] = json!(SAVED_LEVEL_MATRIX);
-                archived["stage_palette"] = json!(SAVED_LEVEL_PALETTE);
-            }
-            if let Some(capacity) = supply_capacity {
-                archived["levels"][0]["supply_capacity"] = serde_json::to_value(capacity)?;
-            }
-            archived["connection_checkpoint"]=json!("connection.json");
-            archived["host_recovery_checkpoint"]=json!("native-host-checkpoint.json");
-            archived["notifications"]=json!("notifications.jsonl");
-            archived["rollout_summary"]=json!("rollout-summary.json");
-            archived["policy_capture"]=serde_json::Value::Null;
-            archived["recover_notifications"]=json!([]);
-            archived["recover_outcome_journals"]=json!([]);
-            // Preserve exact physical source bytes as well as relative
-            // layout. The manifest becomes visible after every asset.
-            for (name, bytes) in assets {
-                bees_host::checkpoint_file::persist_new_bytes(&folder.join(name), bytes)
-                    .map_err(|error| contextual("saved FreePlay Level asset", error))?;
-            }
-            let new_source=folder.join("run.json");
-            persist_new_json(&new_source, &archived)
-                .map_err(|error| contextual("saved FreePlay Level run", error))?;
-            let new_bytes=fs::read(&new_source)?;
-            let new_run:RunConfig=serde_json::from_slice(&new_bytes)?;
-            SavedFreeplayLevel {
-                schema_version:3,
-                name:name.to_owned(),
-                source_sha256:format!("{:x}",Sha256::digest(&new_bytes)),
-                assets_sha256:native_start_asset_digests(&new_source,&new_run)?,
-                // A relative path means that a user's complete saved-
-                // levels folder is relocatable across Windows and Linux.
-                // The original run and physical scene remain immutable.
-                source_config:PathBuf::from(format!(
-                    "level-{number:06}/run.json",
-                )),
-            }
-        } else {
-            SavedFreeplayLevel {
-                schema_version:1,
-                name:name.to_owned(),
-                source_sha256:format!("{:x}",Sha256::digest(&bytes)),
-                assets_sha256: reference_digests.as_ref().expect("reference save has source digests").clone(),
-                source_config:source.clone(),
-            }
-        };
-        match persist_new_json(&path,&record) {
-            Ok(())=>return Ok(path),
+    if let Some(assets) = archived_assets {
+        let mut archived: Value = serde_json::from_slice(&bytes)?;
+        archived["levels"][0]["scene"] = json!("scene.json");
+        if run.native_stage.is_none() {
+            archived["collision_matrix"] = json!(SAVED_LEVEL_MATRIX);
+            archived["stage_palette"] = json!(SAVED_LEVEL_PALETTE);
+        }
+        if let Some(capacity) = supply_capacity {
+            archived["levels"][0]["supply_capacity"] = serde_json::to_value(capacity)?;
+        }
+        let assets = assets.into_iter().map(|(name, bytes)| (PathBuf::from(name), bytes)).collect();
+        return publish_portable_freeplay(save_root, name, SavedFreeplayVariant { run: archived, assets });
+    }
+    let record = SavedFreeplayLevel {
+        schema_version: 1,
+        name: name.to_owned(),
+        source_sha256: format!("{:x}", Sha256::digest(&bytes)),
+        assets_sha256: reference_digests.expect("reference save has source digests"),
+        source_config: source,
+    };
+    for number in 1..=u64::MAX {
+        let path = directory.join(format!("level-{number:06}.json"));
+        // Portable saves also own a directory before publishing their
+        // sibling manifest. Keep the number reserved during that window.
+        if directory.join(format!("level-{number:06}")).exists() { continue; }
+        match persist_new_json(&path, &record) {
+            Ok(()) => return Ok(path),
             Err(bees_host::checkpoint_file::CheckpointFileError::Io(error))
-                if error.kind()==ErrorKind::AlreadyExists=>continue,
-            Err(error)=>return Err(invalid(format!(
-                "FreePlay level save could not commit: {error:?}"
-            )).into()),
+                if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(contextual("FreePlay level save", error).into()),
         }
     }
+    Err(invalid("FreePlay saved-level count exhausted").into())
+}
+
+#[cfg(feature = "client")]
+fn publish_portable_freeplay(
+    save_root: &Path, name: &str, mut variant: SavedFreeplayVariant,
+) -> Result<PathBuf, Box<dyn Error>> {
+    if !valid_freeplay_level_name(name) {
+        return Err(invalid("FreePlay level name must contain 1-80 safe characters").into());
+    }
+    variant.run["connection_checkpoint"] = json!("connection.json");
+    variant.run["host_recovery_checkpoint"] = json!("native-host-checkpoint.json");
+    variant.run["notifications"] = json!("notifications.jsonl");
+    variant.run["rollout_summary"] = json!("rollout-summary.json");
+    variant.run["policy_capture"] = Value::Null;
+    variant.run["recover_notifications"] = json!([]);
+    variant.run["recover_outcome_journals"] = json!([]);
+    let run: RunConfig = serde_json::from_value(variant.run.clone())?;
+    if !can_archive_named_freeplay_level(&run) {
+        return Err(invalid("portable FreePlay requires a standalone authored run").into());
+    }
+    let directory = save_root.join("saved-levels");
+    fs::create_dir_all(&directory)?;
+    for number in 1..=u64::MAX {
+        let folder_name = format!("level-{number:06}");
+        let path = directory.join(format!("{folder_name}.json"));
+        if path.exists() { continue; }
+        let folder = directory.join(&folder_name);
+        match fs::create_dir(&folder) {
+            Ok(()) => {},
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+        // The adjacent manifest is the commit marker. An interrupted
+        // directory is never exposed as a playable saved Level.
+        for (relative, bytes) in &variant.assets {
+            let asset = replay_asset_path(&folder, relative, true)?
+                .ok_or_else(|| invalid("unsafe portable FreePlay asset path"))?;
+            bees_host::checkpoint_file::persist_new_bytes(&asset, bytes)
+                .map_err(|error| contextual("saved FreePlay Level asset", error))?;
+        }
+        let new_source = folder.join("run.json");
+        persist_new_json(&new_source, &variant.run)
+            .map_err(|error| contextual("saved FreePlay Level run", error))?;
+        let new_bytes = fs::read(&new_source)?;
+        let record = SavedFreeplayLevel {
+            schema_version: 3,
+            name: name.to_owned(),
+            source_sha256: format!("{:x}", Sha256::digest(&new_bytes)),
+            assets_sha256: native_start_asset_digests(&new_source, &run)?,
+            source_config: PathBuf::from(folder_name).join("run.json"),
+        };
+        match persist_new_json(&path, &record) {
+            Ok(()) => return Ok(path),
+            Err(bees_host::checkpoint_file::CheckpointFileError::Io(error))
+                if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(contextual("portable FreePlay level save", error).into()),
+        }
+    }
+    Err(invalid("FreePlay saved-level count exhausted").into())
 }
 
 #[cfg(feature = "client")]
