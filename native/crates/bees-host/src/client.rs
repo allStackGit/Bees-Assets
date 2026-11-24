@@ -26,7 +26,7 @@ use bees_sim::geometry::Vec2;
 pub enum NativeClientAction {
     Wait, Step, Quit, Restart, ChooseNewSquads, SwitchSides { from_side:i32 },
     WorldChanged, SideChanged, SwitchToFishTank,
-    SaveLevel { name: String },
+    SaveLevel { name: String, supply_capacity: Option<u64> },
     Result(NativeResultAction),
     Input { action: NativePlayerInput, step: bool },
 }
@@ -71,6 +71,37 @@ impl NativeResultControls {
             Self::PlayAgainOrWatch => "Enter next round, W watch recording, ",
             Self::WatchAgain => "Enter watch again, ",
         }
+    }
+}
+
+struct SaveLevelForm {
+    name: String,
+    capacity: Option<(String, u64)>,
+    editing_capacity: bool,
+    invalid: bool,
+}
+
+impl SaveLevelForm {
+    fn input(&mut self) -> &mut String {
+        if self.editing_capacity {
+            if let Some((capacity, _)) = &mut self.capacity {
+                return capacity;
+            }
+        }
+        &mut self.name
+    }
+
+    fn finish(&self) -> Option<NativeClientAction> {
+        let name = self.name.trim();
+        if !name.bytes().any(|byte| byte.is_ascii_alphanumeric()) {
+            return None;
+        }
+        let supply_capacity = if let Some((capacity, minimum)) = &self.capacity {
+            let capacity = capacity.parse::<u64>().ok()?;
+            if capacity < *minimum || capacity > i32::MAX as u64 { return None; }
+            Some(capacity)
+        } else { None };
+        Some(NativeClientAction::SaveLevel { name: name.to_owned(), supply_capacity })
     }
 }
 
@@ -239,7 +270,9 @@ pub struct NativeClient {
     allow_freeplay_restart: bool,
     allow_freeplay_save: bool,
     allow_new_squads: bool,
-    level_name_input: Option<String>,
+    save_level_form: Option<SaveLevelForm>,
+    save_level_name: String,
+    save_level_capacity: Option<(u64, u64)>,
     /// Source per-Level Map.MinZoom/MaxZoom. No gameplay-state copy.
     source_zoom_by_world: Vec<Option<(f32, f32)>>,
     next_step: Instant,
@@ -416,7 +449,9 @@ impl NativeClient {
             allow_freeplay_fog: false,
             allow_freeplay_restart: false, allow_freeplay_save: false,
             allow_new_squads: false,
-            level_name_input: None,
+            save_level_form: None,
+            save_level_name: String::new(),
+            save_level_capacity: None,
             source_zoom_by_world: Vec::new(),
             next_step: now, pending_steps: 0, previous_frame: now, left_was_down: false,
             right_was_down: false, middle_drag_last: None, right_press: None, last_left_press: None, double_left_press: false,
@@ -703,8 +738,22 @@ impl NativeClient {
 
     /// Only the host can commit a named Level to the caller's user library.
     /// The local client edits a name but never saves a World or model.
-    pub fn set_freeplay_save_allowed(&mut self,allowed:bool) {
-        self.allow_freeplay_save=allowed;
+    pub fn set_freeplay_save_options(&mut self, allowed: bool, name: &str, capacity: Option<(u64, u64)>) {
+        self.allow_freeplay_save = allowed;
+        self.save_level_name = name.chars().filter(|&ch|
+            ch.is_ascii_alphanumeric() || matches!(ch, ' ' | '-' | '_')
+        ).take(80).collect();
+        self.save_level_capacity = capacity;
+    }
+
+    fn open_save_level_form(&mut self) {
+        self.save_level_form = Some(SaveLevelForm {
+            name: self.save_level_name.clone(),
+            capacity: self.save_level_capacity.map(|(capacity, minimum)| (capacity.to_string(), minimum)),
+            editing_capacity: false,
+            invalid: false,
+        });
+        self.next_step = Instant::now();
     }
 
     /// Only the Fleet Builder's own saved games can return directly to
@@ -869,40 +918,59 @@ impl NativeClient {
                 return Ok(NativeClientAction::Wait);
             }
         }
-        if let Some(name)=self.level_name_input.as_mut() {
+        if let Some(form) = self.save_level_form.as_mut() {
+            let shift = self.window.is_key_down(Key::LeftShift) ||
+                self.window.is_key_down(Key::RightShift);
+            let ctrl = self.window.is_key_down(Key::LeftCtrl) ||
+                self.window.is_key_down(Key::RightCtrl);
             for key in self.window.get_keys_pressed(KeyRepeat::No) {
                 match key {
-                    Key::Escape=>{
-                        self.level_name_input=None;
-                        self.show_controls_help=false;
-                        self.next_step=Instant::now();
+                    Key::Escape => {
+                        self.save_level_form = None;
+                        self.show_controls_help = false;
+                        self.next_step = Instant::now();
                         return Ok(NativeClientAction::Wait);
-                    },
-                    Key::Enter=>{
-                        let title=name.trim().to_owned();
-                        if !title.is_empty() && title.len()<=80 {
-                            self.level_name_input=None;
-                            self.show_controls_help=false;
-                            self.next_step=Instant::now();
-                            return Ok(NativeClientAction::SaveLevel {name:title});
+                    }
+                    Key::Enter => {
+                        if let Some(action) = form.finish() {
+                            self.save_level_form = None;
+                            self.show_controls_help = false;
+                            self.next_step = Instant::now();
+                            return Ok(action);
                         }
-                    },
-                    Key::Backspace=>{name.pop();},
-                    key=>{
-                        let shift=self.window.is_key_down(Key::LeftShift) ||
-                            self.window.is_key_down(Key::RightShift);
-                        if let Some(ch)=squad_name_key(key,shift) {
-                            if name.len()<80 {name.push(ch);}
+                        form.invalid = true;
+                    }
+                    Key::Tab if form.capacity.is_some() => {
+                        form.editing_capacity = !form.editing_capacity;
+                    }
+                    Key::A if ctrl => {
+                        form.input().clear();
+                        form.invalid = false;
+                    }
+                    Key::Backspace => {
+                        form.input().pop();
+                        form.invalid = false;
+                    }
+                    key if !ctrl => {
+                        if let Some(ch) = squad_name_key(key, shift) {
+                            let limit = if form.editing_capacity { 10 } else { 80 };
+                            if (!form.editing_capacity || ch.is_ascii_digit()) && form.input().len() < limit {
+                                form.input().push(ch);
+                                form.invalid = false;
+                            }
                         }
                     }
+                    _ => {}
                 }
             }
-            self.renderer.render(&view,bounds);
-            self.renderer.draw_save_level_name(name);
+            self.renderer.render(&view, bounds);
+            self.renderer.draw_save_level_form(&form.name,
+                form.capacity.as_ref().map(|(capacity, minimum)| (capacity.as_str(), *minimum)),
+                form.editing_capacity, form.invalid);
             self.window.update_with_buffer(self.renderer.pixels(), window_width, window_height)?;
             self.audio.set_paused(true);
-            self.next_step=Instant::now();
-            self.previous_frame=self.next_step;
+            self.next_step = Instant::now();
+            self.previous_frame = self.next_step;
             return Ok(NativeClientAction::Wait);
         }
         // Escape returns to the game menu rather than silently abandoning
@@ -1045,8 +1113,7 @@ impl NativeClient {
                     self.battle_menu_open=false;
                     self.battle_menu_press=None;
                     self.show_controls_help=true;
-                    self.level_name_input=Some(String::new());
-                    self.next_step=Instant::now();
+                    self.open_save_level_form();
                     return Ok(NativeClientAction::Wait);
                 },
                 Some(7) if self.allow_new_squads => {
@@ -1115,8 +1182,7 @@ impl NativeClient {
                 Some(ResultCommand::SwitchSides(from_side)) =>
                     return Ok(NativeClientAction::SwitchSides { from_side }),
                 Some(ResultCommand::Save) => {
-                    self.level_name_input = Some(String::new());
-                    self.next_step = Instant::now();
+                    self.open_save_level_form();
                     return Ok(NativeClientAction::Wait);
                 }
                 Some(ResultCommand::Close) => return Ok(NativeClientAction::Quit),

@@ -4557,14 +4557,24 @@ impl NativeSoftwareRenderer {
     /// Name an original authored FreePlay setup without stepping the World.
     /// The resulting manifest is committed by the host, not the renderer.
     #[cfg(feature = "client")]
-    pub fn draw_save_level_name(&mut self,name:&str) {
-        Self::draw_help_panel(&mut self.pixels,self.width,self.height,
-            &["SAVE FREEPLAY LEVEL",
-              "Name the original map, factions and physical obstacle setup",
-              "Enter: save   Esc: cancel   Backspace: erase",
-              name,
-              "1-80 letters, digits, spaces, underscores or hyphens"],
-            &[0,2,3],
+    pub fn draw_save_level_form(
+        &mut self, name: &str, supply: Option<(&str, u64)>, editing_supply: bool, invalid: bool,
+    ) {
+        let name = format!("Level name: {name}");
+        let capacity = supply.map(|(text, minimum)|
+            format!("Supply cap: {text} TSV  (starting fleet: {minimum} TSV)"));
+        let mut lines = vec!["SAVE FREEPLAY LEVEL", name.as_str()];
+        if let Some(capacity) = &capacity {
+            lines.push(capacity);
+            lines.push("Tab: switch fields");
+        }
+        lines.push("Enter: save   Esc: cancel   Ctrl+A: clear field");
+        if invalid {
+            lines.push("Enter a name and keep the supply cap at or above the starting fleet.");
+        }
+        Self::draw_help_panel_with_highlight(
+            &mut self.pixels, self.width, self.height, &lines, &[0],
+            Some(if editing_supply { 2 } else { 1 }),
         );
     }
 

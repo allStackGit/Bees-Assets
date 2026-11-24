@@ -321,6 +321,36 @@ struct SourceSupplyCapacity {
     /// Sum of each deployed FleetShip's immutable class MaxTSV, not its
     /// current damage-adjusted combat TSV or mined cargo.
     max_tsv: u64,
+    #[serde(default)]
+    basis: SupplyCapacityBasis,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SupplyCapacityBasis {
+    #[default]
+    SavedSquads,
+    StartingFleet,
+}
+
+fn starting_fleet_supply(
+    source: &bees_host::unity_scene_snapshot::NativePhysicalScene, side: i32,
+) -> io::Result<u64> {
+    // LevelConstructor counts the main squads before their Carrier
+    // decks are deployed. Each authored hull enters the total once.
+    let members = source.source_squads.iter()
+        .filter(|squad| squad.side == side && !squad.is_carrier_squad)
+        .flat_map(|squad| squad.members.iter().copied())
+        .collect::<HashSet<_>>();
+    source.entities.iter().filter_map(|entity| match entity {
+        NativeAuthoredEntity::Ship(ship)
+            if members.contains(&ship.entity_id) && !ship.vitals.is_dead() =>
+                Some(ship.vitals.max_tsv()),
+        _ => None,
+    }).try_fold(0_u64, |total, tsv| {
+        let tsv = u64::try_from(tsv).map_err(|_| invalid("invalid starting fleet TSV"))?;
+        total.checked_add(tsv).ok_or_else(|| invalid("starting fleet supply overflow"))
+    })
 }
 
 /// Source SquadMaker.ConfirmStartLevel rejects squads whose living
@@ -333,6 +363,15 @@ fn validate_source_supply_capacity(
 ) -> io::Result<u64> {
     if !(1..=2).contains(&capacity.player_side) || capacity.max_tsv == 0 {
         return Err(invalid("invalid original player side or supply capacity"));
+    }
+    if matches!(capacity.basis, SupplyCapacityBasis::StartingFleet) {
+        let used = starting_fleet_supply(source, capacity.player_side)?;
+        if used > capacity.max_tsv {
+            return Err(invalid(format!(
+                "starting fleet supply {used} exceeds the saved level cap {}", capacity.max_tsv,
+            )));
+        }
+        return Ok(used);
     }
     let ships = source.entities.iter().filter_map(|entity| match entity {
         NativeAuthoredEntity::Ship(ship) => Some((ship.entity_id, ship)),
@@ -6095,9 +6134,19 @@ fn valid_portable_level_source(source:&Path)->bool {
 }
 
 #[cfg(feature = "client")]
+fn can_archive_named_freeplay_level(run: &RunConfig) -> bool {
+    run.levels.len() == 1 && run.model_manifest.is_none() &&
+        run.model_updates.is_empty() && run.hivemind.is_none() &&
+        run.native_stage.is_some() && run.collision_matrix.is_none() &&
+        run.stage_palette.is_none() && run.python.is_none() &&
+        run.policy_worker.is_none() && run.recover_notifications.is_empty() &&
+        run.recover_outcome_journals.is_empty()
+}
+
+#[cfg(feature = "client")]
 fn save_freeplay_level(
-    save_root:&Path,source:&Path,name:&str,
-) -> Result<PathBuf,Box<dyn Error>> {
+    save_root: &Path, source: &Path, name: &str, supply_capacity: Option<SourceSupplyCapacity>,
+) -> Result<PathBuf, Box<dyn Error>> {
     if !valid_freeplay_level_name(name) {
         return Err(invalid("FreePlay level name must contain 1-80 safe characters").into());
     }
@@ -6111,14 +6160,10 @@ fn save_freeplay_level(
     // package cannot invalidate a player-made Level. Online HiveMind,
     // model and legacy external-asset battles retain source pins instead
     // of silently publishing an incomplete standalone copy.
-    let can_archive = run.levels.len()==1 &&
-        run.model_manifest.is_none() &&
-        run.model_updates.is_empty() && run.hivemind.is_none() &&
-        run.native_stage.is_some() &&
-        run.collision_matrix.is_none() && run.stage_palette.is_none() &&
-        run.python.is_none() && run.policy_worker.is_none() &&
-        run.recover_notifications.is_empty() &&
-        run.recover_outcome_journals.is_empty();
+    let can_archive = can_archive_named_freeplay_level(&run);
+    if supply_capacity.is_some() && !can_archive {
+        return Err(invalid("changing supply requires a standalone FreePlay level").into());
+    }
     let source_dir=source.parent().ok_or_else(||
         invalid("native FreePlay source lacks an authored directory"))?;
     let original_scene=if can_archive {
@@ -6151,6 +6196,9 @@ fn save_freeplay_level(
             }
             let mut archived:serde_json::Value=serde_json::from_slice(&bytes)?;
             archived["levels"][0]["scene"]=json!("scene.json");
+            if let Some(capacity) = supply_capacity {
+                archived["levels"][0]["supply_capacity"] = serde_json::to_value(capacity)?;
+            }
             archived["connection_checkpoint"]=json!("connection.json");
             archived["host_recovery_checkpoint"]=json!("native-host-checkpoint.json");
             archived["notifications"]=json!("notifications.jsonl");
@@ -9634,17 +9682,32 @@ fn save_freeplay_from_client(
     output: Option<&Path>,
     config_path: &Path,
     name: &str,
+    baseline: Option<(SourceSupplyCapacity, u64)>,
+    proposed: Option<u64>,
 ) {
-    let result = native_library_save_root(output)
-        .ok_or_else(|| invalid("Save Level needs a user-owned library"))
-        .and_then(|root| save_freeplay_level(root, config_path, name)
-            .map_err(|error| invalid(format!("could not save native FreePlay level: {error}"))));
+    let result = (|| -> Result<PathBuf, Box<dyn Error>> {
+        let root = native_library_save_root(output)
+            .ok_or_else(|| invalid("Save Level needs a user-owned library"))?;
+        let capacity = match proposed {
+            Some(max_tsv) => {
+                let (mut baseline, used) = baseline.ok_or_else(||
+                    invalid("this FreePlay level has no editable supply capacity"))?;
+                if max_tsv == 0 || max_tsv < used || max_tsv > i32::MAX as u64 {
+                    return Err(invalid("saved supply cannot be smaller than the starting fleet").into());
+                }
+                baseline.max_tsv = max_tsv;
+                Some(baseline)
+            }
+            None => None,
+        };
+        save_freeplay_level(root, config_path, name, capacity)
+    })();
     match result {
         Ok(path) => {
             client.report_level_save(true);
             println!("{}", json!({
                 "kind": "native_freeplay_level_saved",
-                "name": name, "manifest": path,
+                "name": name, "manifest": path, "supply_capacity": proposed,
             }));
         }
         Err(error) => {
@@ -10528,7 +10591,9 @@ fn run_battle(
                 .map_err(|error| contextual("final campaign deployment", error))?;
         }
         if let Some(capacity) = level.supply_capacity {
-            if mission.is_some_and(|mission| mission.player_side != capacity.player_side) {
+            if mission.is_some_and(|mission| mission.player_side != capacity.player_side ||
+                matches!(capacity.basis, SupplyCapacityBasis::StartingFleet))
+            {
                 return Err(invalid(
                     "authored campaign supply capacity must target the mission player side",
                 ).into());
@@ -10950,6 +11015,30 @@ fn run_battle(
     #[cfg(feature = "client")]
     let client_zoom_limits: Vec<_> =
         source_levels.iter().map(|scene| scene.camera_zoom).collect();
+    #[cfg(feature = "client")]
+    let freeplay_save_allowed = mission.is_none() && replay_inputs.is_none() &&
+        remote_step_interval.is_none() && native_library_save_root(output).is_some();
+    #[cfg(feature = "client")]
+    let freeplay_save_supply = if view && freeplay_save_allowed &&
+        can_archive_named_freeplay_level(&config) && !fish_tank
+    {
+        let source = &source_levels[0];
+        let player_side = source.targeting_context.as_ref()
+            .filter(|context| context.has_player)
+            .map_or(source.human_side, |context| context.user_side);
+        let player_controls_side = source.source_squads.iter().any(|squad|
+            squad.side == player_side && !squad.members.is_empty() &&
+                squad.player_permissions.user_controlled);
+        let used = starting_fleet_supply(source, player_side)?;
+        if player_controls_side && used > 0 && used <= i32::MAX as u64 {
+            let max_tsv = config.levels[0].supply_capacity
+                .filter(|capacity| capacity.player_side == player_side)
+                .map_or(used, |capacity| capacity.max_tsv.max(used).min(i32::MAX as u64));
+            Some((SourceSupplyCapacity {
+                player_side, max_tsv, basis: SupplyCapacityBasis::StartingFleet,
+            }, used))
+        } else { None }
+    } else { None };
     // Open the optional window before starting the model or creating durable
     // run outputs. A window setup failure leaves no live episode to abandon.
     #[cfg(feature = "client")]
@@ -10990,10 +11079,9 @@ fn run_battle(
             mission.is_none() && replay_inputs.is_none() && remote_step_interval.is_none() &&
             can_start_fresh_native_round(&config),
         );
-        client.set_freeplay_save_allowed(
-            mission.is_none() && replay_inputs.is_none() &&
-            remote_step_interval.is_none() &&
-            native_library_save_root(output).is_some(),
+        client.set_freeplay_save_options(freeplay_save_allowed,
+            &source_levels[0].level_name,
+            freeplay_save_supply.map(|(cap, used)| (cap.max_tsv, used)),
         );
         client.set_choose_new_squads_allowed(
             mission.is_none() && replay_inputs.is_none() &&
@@ -12323,8 +12411,9 @@ fn run_battle(
                     if !step { continue; }
                     client_step_budget = client.pending_steps();
                 },
-                Ok(bees_host::client::NativeClientAction::SaveLevel {name}) => {
-                    save_freeplay_from_client(client, output, config_path, &name);
+                Ok(bees_host::client::NativeClientAction::SaveLevel { name, supply_capacity }) => {
+                    save_freeplay_from_client(client, output, config_path, &name,
+                        freeplay_save_supply, supply_capacity);
                     continue;
                 },
                 Ok(bees_host::client::NativeClientAction::ChooseNewSquads) => {
@@ -14071,8 +14160,9 @@ fn run_battle(
                     host.simulation().world_count(), client_step_interval_by_level[index])?;
                 match action {
                     NativeClientAction::Quit => break,
-                    NativeClientAction::SaveLevel { name } => {
-                        save_freeplay_from_client(client, output, config_path, &name);
+                    NativeClientAction::SaveLevel { name, supply_capacity } => {
+                        save_freeplay_from_client(client, output, config_path, &name,
+                            freeplay_save_supply, supply_capacity);
                         continue;
                     }
                     NativeClientAction::ChooseNewSquads | NativeClientAction::SwitchSides { .. } => {
