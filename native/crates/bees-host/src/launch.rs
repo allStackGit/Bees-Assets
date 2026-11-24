@@ -3046,6 +3046,46 @@ fn run_session(
     )
 }
 
+#[cfg(feature = "client")]
+struct NativeUnsavedRounds(PathBuf);
+
+#[cfg(feature = "client")]
+impl NativeUnsavedRounds {
+    fn create() -> io::Result<Self> {
+        let prefix = format!("bees-rounds-{}", std::process::id());
+        let temp = env::temp_dir();
+        let directory = {
+            let builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            let builder = {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut builder = builder;
+                builder.mode(0o700);
+                builder
+            };
+            builder
+        };
+        for suffix in 0..1024 {
+            let path = temp.join(format!("{prefix}-{suffix}"));
+            match directory.create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(invalid("could not allocate a directory for unsaved native rounds"))
+    }
+}
+
+#[cfg(feature = "client")]
+impl Drop for NativeUnsavedRounds {
+    fn drop(&mut self) {
+        if let Err(error) = fs::remove_dir_all(&self.0) {
+            eprintln!("Could not remove unsaved native rounds {}: {error}", self.0.display());
+        }
+    }
+}
+
 /// Challenge completion is a player-side FreePlay entitlement, not a
 /// simulation flag or a second campaign ledger. The library reads only
 /// committed original Challenge mission outcomes before entering this
@@ -3062,6 +3102,8 @@ fn run_session_with_queen_access(
     let mut battle_output = source_output.clone();
     let mut battle_capture = capture.clone();
     let mut grants_awarded = false;
+    #[cfg(feature = "client")]
+    let mut unsaved_rounds = None;
     while let Some(restart) = run_battle(&config_path, play, view, battle_output.as_deref(), battle_capture.as_deref(),
         replay_number, replay_inputs.as_deref(), mission.map(|mut active| {
             if grants_awarded {
@@ -3152,12 +3194,19 @@ fn run_session_with_queen_access(
         replay_number = replay_number.checked_add(1).ok_or_else(|| invalid("replay count exhausted"))?;
         // Both post-match replay and an in-battle FreePlay restart use
         // the same complete World teardown and next-session construction.
-        // An ordinary unsaved FreePlay has no output directory and must
-        // remain restartable without inventing a persistent game receipt.
-        battle_output = source_output.as_ref().map(|root|
-            root.join(format!("replay-{replay_number:04}")));
+        let round_name = format!("replay-{replay_number:04}");
+        battle_output = source_output.as_ref().map(|root| root.join(&round_name));
+        #[cfg(feature = "client")]
+        if battle_output.is_none() {
+            // The first direct run may write to paths authored in its config.
+            // Later rounds must leave those files intact and own fresh output.
+            if unsaved_rounds.is_none() {
+                unsaved_rounds = Some(NativeUnsavedRounds::create()?);
+            }
+            battle_output = unsaved_rounds.as_ref().map(|scratch| scratch.0.join(&round_name));
+        }
         battle_capture = capture.as_ref().map(|path| {
-            battle_output.as_ref().map_or_else(|| {
+            battle_output.as_ref().filter(|_| source_output.is_some()).map_or_else(|| {
                 let mut name = path.file_stem().unwrap_or_default().to_os_string();
                 name.push(format!("-replay-{replay_number:04}"));
                 let mut result = path.with_file_name(name);
@@ -9407,6 +9456,14 @@ fn fish_tank_unlock_for_campaign_run(
 }
 
 #[cfg(feature = "client")]
+fn can_start_fresh_native_round(config: &RunConfig) -> bool {
+    // These options resume one external game rather than start a new one.
+    config.recover_notifications.is_empty() &&
+        config.recover_outcome_journals.is_empty() &&
+        config.hivemind.as_ref().is_none_or(|network| network.reconnect_game_id.is_none())
+}
+
+#[cfg(feature = "client")]
 fn save_freeplay_from_client(
     client: &mut bees_host::client::NativeClient,
     output: Option<&Path>,
@@ -10761,8 +10818,8 @@ fn run_battle(
         // FreePlay restart must not roll back durable Campaign/Challenge
         // rewards or the other commander's shared multiplayer clock.
         client.set_freeplay_restart_allowed(
-            mission.is_none() && replay_inputs.is_none() &&
-            remote_step_interval.is_none(),
+            mission.is_none() && replay_inputs.is_none() && remote_step_interval.is_none() &&
+            can_start_fresh_native_round(&config),
         );
         client.set_freeplay_save_allowed(
             mission.is_none() && replay_inputs.is_none() &&
@@ -13770,13 +13827,14 @@ fn run_battle(
             // A fresh campaign battle must reload its newly committed
             // fleet and mission progress. Never restart a rematch using
             // the pre-battle casualty snapshot still held by this session.
-            let controls = match (mission, replay_inputs, recorded_inputs.as_ref(), output) {
-                (Some(_), _, Some(_), _) => NativeResultControls::WatchAgain,
-                (Some(_), _, None, _) => NativeResultControls::Close,
-                (None, Some(_), _, _) => NativeResultControls::WatchAgain,
-                (None, None, Some(_), _) => NativeResultControls::PlayAgainOrWatch,
-                (None, None, None, Some(_)) => NativeResultControls::PlayAgain,
-                (None, None, None, None) => NativeResultControls::Close,
+            let start_next_round = mission.is_none() && replay_inputs.is_none() &&
+                remote_step_interval.is_none() && can_start_fresh_native_round(&config);
+            let has_recording = replay_inputs.is_some() || recorded_inputs.is_some();
+            let controls = match (start_next_round, has_recording) {
+                (true, true) => NativeResultControls::PlayAgainOrWatch,
+                (true, false) => NativeResultControls::PlayAgain,
+                (false, true) => NativeResultControls::WatchAgain,
+                (false, false) => NativeResultControls::Close,
             };
             if mission.is_some() {
                 let new_ships=final_summary["campaign_outcome"]["awarded_ships"]
