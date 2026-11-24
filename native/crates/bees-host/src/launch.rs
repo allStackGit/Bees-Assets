@@ -6535,6 +6535,8 @@ fn verify_saved_freeplay_level(
 }
 
 #[cfg(feature = "client")]
+const SAVED_FREEPLAY_GAME_ID: &str = "saved-freeplay-level";
+#[cfg(feature = "client")]
 const SAVED_FREEPLAY_ROSTER_GAME_ID: &str = "saved-freeplay-roster";
 
 #[cfg(feature = "client")]
@@ -8526,7 +8528,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
         )?);
         recordings.extend(recorded_library::list_fleet_builds(save_root, true)?);
         recordings.extend(recorded_library::list_frozen_battles(
-            save_root, "saved-freeplay-level", "Saved FreePlay Level", true,
+            save_root, SAVED_FREEPLAY_GAME_ID, "Saved FreePlay Level", true,
         )?);
         recordings.extend(recorded_library::list_frozen_battles(
             save_root, SAVED_FREEPLAY_ROSTER_GAME_ID, "Edited FreePlay Deployment", true,
@@ -8588,14 +8590,18 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
         // still be WATCHED, but cannot become a newly played game.
         let named_freeplay_levels=list_saved_freeplay_levels(save_root)?;
         let mut reusable_levels = HashSet::new();
-        let saved_level_sources = recordings.iter().filter(|recording|
+        let saved_level_sources = recordings.iter().filter(|recording| {
+            let recorded_library::RecordedSource::QuickBattle(source) = &recording.source
+                else { return false; };
             recording.game_id != fleet_builder::GAME_ID &&
-            recording.game_id != SAVED_FREEPLAY_ROSTER_GAME_ID &&
-            matches!(&recording.source, recorded_library::RecordedSource::QuickBattle(_)) &&
-            recording.quick_battle_folder().is_some_and(|root|
-                root.join("native-quick-battle-start.json").is_file() &&
-                reusable_levels.insert(root.to_owned()))
-        ).collect::<Vec<_>>();
+                recording.quick_battle_folder().is_some_and(|root|
+                    root.join("native-quick-battle-start.json").is_file() &&
+                    reusable_levels.insert(if recording.game_id == SAVED_FREEPLAY_ROSTER_GAME_ID {
+                        source.clone()
+                    } else {
+                        root.to_owned()
+                    }))
+        }).collect::<Vec<_>>();
         let saved_level_index = rows.len();
         rows.push(BattleMenuRow {
             title: "Play Saved Level Again",
@@ -8804,8 +8810,12 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                 ).chain(saved_level_sources.iter().map(|recording|
                     BattleMenuRow {
                         title:&recording.title,
-                        status:"  [Reopen source-verified recorded setup]",
-                        unlocked:true,
+                        status: if recording.game_id == SAVED_FREEPLAY_ROSTER_GAME_ID {
+                            "  [Reopen edited squad selection]"
+                        } else {
+                            "  [Reopen source-verified recorded setup]"
+                        },
+                        unlocked: true,
                     }
                 )).collect::<Vec<_>>();
                 let mut selected = 0_usize;
@@ -8817,7 +8827,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                     return match choose_saved_freeplay_deployment(&source, level, &saved_fleet_sources)? {
                         SavedFreeplaySelection::Cancelled => Ok(()),
                         SavedFreeplaySelection::Original => run_library_quick_battle(
-                            save_root, "saved-freeplay-level", &source,
+                            save_root, SAVED_FREEPLAY_GAME_ID, &source,
                             original_queen.as_ref(), original_factory.as_ref(), &original_fighters,
                             if level.schema_version == 3 { NativeRoundArchive::SavedFreeplay }
                             else { NativeRoundArchive::QuickBattle },
@@ -8854,13 +8864,26 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                         "saved FreePlay setup differs from its original source or asset manifest",
                     ).into());
                 }
-                // The normal library owner, crash recovery and fresh
-                // CombatWorld initialization apply unchanged. We replay
-                // neither the old physical World nor its recorded inputs.
+                if recording.game_id == SAVED_FREEPLAY_ROSTER_GAME_ID {
+                    // The saved-level launcher already owns the generated
+                    // battle writer. Stage a fresh World behind that lease.
+                    let output = stage_generated_library_round(
+                        save_root, SAVED_FREEPLAY_ROSTER_GAME_ID, &current,
+                    )?;
+                    return run_session_with_queen_access(
+                        source, true, true, Some(output), None, None, None,
+                        original_queen.as_ref(), original_factory.as_ref(), &original_fighters,
+                        NativeRoundArchive::SavedFreeplay,
+                    );
+                }
+                let archive = if recording.game_id == SAVED_FREEPLAY_GAME_ID {
+                    NativeRoundArchive::SavedFreeplay
+                } else {
+                    NativeRoundArchive::QuickBattle
+                };
                 run_library_quick_battle(
                     save_root, &recording.game_id, source,
-                    original_queen.as_ref(), original_factory.as_ref(),
-                    &original_fighters, NativeRoundArchive::QuickBattle,
+                    original_queen.as_ref(), original_factory.as_ref(), &original_fighters, archive,
                 )
             })()
         } else if training_fleet {
