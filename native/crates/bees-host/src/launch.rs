@@ -1818,6 +1818,7 @@ const USAGE: &str = "Usage: bees [play|run|serve] <run.json> [--output-dir <new-
 struct BattleRestart {
     replay_inputs: Option<PathBuf>,
     switch_to_fish_tank: bool,
+    new_fish_tank_series: bool,
     /// The original FreePlay "Choose New Squads" returns to the actual
     /// authored fleet builder after the current World is fully retired.
     choose_new_squads: bool,
@@ -3126,6 +3127,27 @@ fn run_session_with_queen_access(
             replay_number=0;
             replay_inputs=None;
             continue;
+        }
+        #[cfg(feature = "client")]
+        if restart.new_fish_tank_series {
+            if let Some((game, _)) = numbered_library_battle(source_output.as_deref()) {
+                let save_root = game.parent().and_then(Path::parent)
+                    .ok_or_else(|| invalid("Fish Tank game has no library save root"))?;
+                let game_id = game.file_name().and_then(|name| name.to_str())
+                    .ok_or_else(|| invalid("Fish Tank game has no library identity"))?;
+                let start = QuickBattleStart::capture(&config_path, false)?;
+                let next = new_library_battle_output(save_root, game_id)?;
+                if let Some(start) = start {
+                    save_native_quick_battle_start(&next, &start)?;
+                }
+                archive_battle_physics(&config_path, &next)?;
+                battle_capture = capture.as_ref().map(|_| next.join("final.ppm"));
+                source_output = Some(next.clone());
+                battle_output = Some(next);
+                replay_number = 0;
+                replay_inputs = None;
+                continue;
+            }
         }
         replay_number = replay_number.checked_add(1).ok_or_else(|| invalid("replay count exhausted"))?;
         // Both post-match replay and an in-battle FreePlay restart use
@@ -6354,21 +6376,21 @@ fn archived_fish_tank_series(summary: &Value) -> Option<[u64; 4]> {
     Some([played, bees, humans, draws])
 }
 
+fn numbered_library_battle(output: Option<&Path>) -> Option<(&Path, &std::ffi::OsStr)> {
+    let run = output.filter(|path| path.file_name().is_some_and(|name| name == "run"))?;
+    let battle = run.parent()?;
+    let game = battle.parent()?;
+    let battle_name = battle.file_name()?;
+    let number = battle_name.to_str()?.strip_prefix("battle-")?;
+    (number.len() >= 6 && number.bytes().all(|byte| byte.is_ascii_digit()) &&
+        game.parent().and_then(Path::file_name).is_some_and(|name| name == "battles"))
+        .then_some((game, battle_name))
+}
+
 fn fish_tank_history_before_run(
     output: Option<&Path>,
 ) -> Result<Option<bees_host::presentation::FishTankScore>, Box<dyn Error>> {
-    let Some(run) = output.filter(|path| path.file_name().is_some_and(|name| name == "run"))
-    else { return Ok(None); };
-    let Some((battle, game)) = run.parent().and_then(|battle| Some((battle, battle.parent()?)))
-    else { return Ok(None); };
-    let Some(battle_name) = battle.file_name() else { return Ok(None); };
-    if !battle_name.to_str().is_some_and(|value|
-        value.strip_prefix("battle-").is_some_and(|number|
-            number.len() >= 6 && number.bytes().all(|byte| byte.is_ascii_digit()))) ||
-        !game.parent().and_then(Path::file_name).is_some_and(|name| name == "battles")
-    {
-        return Ok(None);
-    }
+    let Some((game, battle_name)) = numbered_library_battle(output) else { return Ok(None); };
     let score = archived_library_battle_history(game, true, Some(battle_name))?;
     Ok(Some(bees_host::presentation::FishTankScore {
         bees: score.bee_wins, humans: score.human_wins, draws: score.draws,
@@ -13743,6 +13765,7 @@ fn run_battle(
                     break;
                 }
                 if let Some(action) = client.result_action() {
+                    let new_fish_tank_series = fish_tank && matches!(action, NativeResultAction::PlayAgain);
                     let replay_inputs = match action {
                         NativeResultAction::PlayAgain => None,
                         NativeResultAction::WatchRecording => replay_inputs.map(Path::to_path_buf).or(recorded_inputs),
@@ -13750,6 +13773,7 @@ fn run_battle(
                     return Ok(Some(BattleRestart {
                         replay_inputs,choose_new_squads:false,
                         switch_to_fish_tank: false,
+                        new_fish_tank_series,
                         preferred_player_side:None,
                     }));
                 }
@@ -13761,6 +13785,7 @@ fn run_battle(
         return Ok(Some(BattleRestart {
             replay_inputs:None,choose_new_squads,
             switch_to_fish_tank, preferred_player_side,
+            new_fish_tank_series: fish_tank && !switch_to_fish_tank && !choose_new_squads,
         }));
     }
     Ok(None)
