@@ -201,7 +201,7 @@ pub struct NativeClient {
     /// Post-battle GameMenus.ShowLevelSummary, projected once from the
     /// same completed physical match accounting as the remote receipts.
     match_summary_visible: bool,
-    freeplay_setup_results: Option<String>,
+    freeplay_results: Option<[String; 2]>,
     match_summary: Option<(WorldId,u64,i32,Vec<String>)>,
     result_press: Option<(WorldId, u64, ResultCommand)>,
     /// Already committed outcome rewards. These aren't inferred from
@@ -363,7 +363,7 @@ impl NativeClient {
             input_feedback: "",
             result_controls: None,
             match_summary_visible: false, match_summary: None,
-            freeplay_setup_results: None,
+            freeplay_results: None,
             result_press: None,
             campaign_ending_awards: None,
             playback: false, fish_tank_series: None, fish_tank_history: None,
@@ -590,10 +590,11 @@ impl NativeClient {
         self.audio.play_ui_feedback(cue);
     }
 
-    pub fn set_freeplay_setup_results(&mut self, bees: u64, humans: u64, draws: u64) {
-        self.freeplay_setup_results = Some(format!(
-            "Saved rounds for this game: Bees {bees}  Humans {humans}  Draws {draws}"
-        ));
+    pub fn set_freeplay_results(&mut self, game: [u64; 3], total: [u64; 3]) {
+        let label = |title, [bees, humans, draws]| format!(
+            "{title}: Bees {bees}  Humans {humans}  Draws {draws}"
+        );
+        self.freeplay_results = Some([label("This game", game), label("All FreePlay", total)]);
         self.match_summary = None;
     }
 
@@ -2420,8 +2421,8 @@ impl NativeClient {
                             crate::presentation::battle_outcome_reason(&view, result)),
                         format!("Duration: {:.1} s", result.duration_seconds),
                     ]);
-                    if let Some(results) = &self.freeplay_setup_results {
-                        summary.push(results.clone());
+                    if let Some(results) = &self.freeplay_results {
+                        summary.extend(results.iter().cloned());
                     }
                     if let Some((score, counts)) = view.player_match_for_side(owner) {
                         summary.push(format!("Score: {score:+}"));
@@ -2453,7 +2454,7 @@ impl NativeClient {
             }
             if let Some((_, _, _, lines)) = &self.match_summary {
                 // Borrow cached scoreboard fields and static action labels.
-                let mut rows = [""; 19];
+                let mut rows = [""; 20];
                 for (slot, line) in rows.iter_mut().zip(lines) {
                     *slot = line.as_str();
                 }

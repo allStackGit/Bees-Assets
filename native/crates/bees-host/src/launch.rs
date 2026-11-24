@@ -6298,6 +6298,28 @@ fn new_library_battle_output(save_root: &Path, game_id: &str)
     }
 }
 
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum NativeBattleScoreMode {
+    Freeplay,
+    FishTank,
+}
+
+#[derive(Default)]
+struct NativeFreeplayTotals {
+    bees: u64,
+    humans: u64,
+    draws: u64,
+}
+
+impl NativeFreeplayTotals {
+    fn merge(&mut self, other: Self) {
+        self.bees = self.bees.saturating_add(other.bees);
+        self.humans = self.humans.saturating_add(other.humans);
+        self.draws = self.draws.saturating_add(other.draws);
+    }
+}
+
 /// Project match history from committed results rather than keeping a
 /// second mutable record of faction wins.
 #[derive(Default)]
@@ -6308,6 +6330,7 @@ struct NativeArchivedMatchHistory {
     draws: u64,
     player_score: i64,
     score_complete: bool,
+    freeplay: NativeFreeplayTotals,
 }
 
 impl NativeArchivedMatchHistory {
@@ -6329,8 +6352,11 @@ impl NativeArchivedMatchHistory {
             }
         };
         let playback = summary.get("player_input_playback").and_then(Value::as_bool);
+        let mode = summary.get("battle_score_mode");
+        let expected_mode = if fish_tank { "fish_tank" } else { "freeplay" };
         if summary["kind"] != "run_final" || playback == Some(true) ||
-            (nested_rematch && playback != Some(false))
+            (nested_rematch && playback != Some(false)) ||
+            mode.is_some_and(|mode| mode.as_str() != Some(expected_mode))
         {
             return Ok(());
         }
@@ -6363,16 +6389,30 @@ impl NativeArchivedMatchHistory {
         if !matches!((bee, human), (Some(1), Some(2)) | (Some(2), Some(1))) {
             return Ok(());
         }
+        let score = summary["player_score"].as_i64();
+        // Older archives omitted the mode. An owned score in an ordinary
+        // local/LAN battle is positive evidence of FreePlay. A bare
+        // side result could also have come from a benchmark or spectator.
+        let freeplay = !fish_tank && (mode.is_some() ||
+            (score.is_some() && summary["campaign_outcome"].is_null() &&
+                result["campaign_mission"].is_null()));
         match winner {
-            Some(side) if Some(side) == human =>
-                self.human_wins = self.human_wins.saturating_add(1),
-            Some(side) if Some(side) == bee =>
-                self.bee_wins = self.bee_wins.saturating_add(1),
-            None => self.draws = self.draws.saturating_add(1),
+            Some(side) if Some(side) == human => {
+                self.human_wins = self.human_wins.saturating_add(1);
+                if freeplay { self.freeplay.humans = self.freeplay.humans.saturating_add(1); }
+            }
+            Some(side) if Some(side) == bee => {
+                self.bee_wins = self.bee_wins.saturating_add(1);
+                if freeplay { self.freeplay.bees = self.freeplay.bees.saturating_add(1); }
+            }
+            None => {
+                self.draws = self.draws.saturating_add(1);
+                if freeplay { self.freeplay.draws = self.freeplay.draws.saturating_add(1); }
+            }
             _ => return Ok(()),
         }
         self.played = self.played.saturating_add(1);
-        if let Some(delta) = summary["player_score"].as_i64() {
+        if let Some(delta) = score {
             self.player_score = self.player_score.checked_add(delta)
                 .ok_or_else(|| invalid("archived native match score overflow"))?;
         } else {
@@ -6388,7 +6428,12 @@ fn archived_library_battle_history(
     let mut history = NativeArchivedMatchHistory {
         score_complete: true, ..NativeArchivedMatchHistory::default()
     };
-    if !root.is_dir() { return Ok(history); }
+    match fs::symlink_metadata(root) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => return Ok(history),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(history),
+        Err(error) => return Err(error.into()),
+    }
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         if !entry.file_type()?.is_dir() { continue; }
@@ -6423,6 +6468,39 @@ fn archived_library_battle_history(
         }
     }
     Ok(history)
+}
+
+#[cfg(feature = "client")]
+fn scan_library_match_history(
+    battles: &Path, fish_tank_games: &HashSet<&str>,
+) -> Result<(NativeFreeplayTotals, HashMap<std::ffi::OsString, NativeArchivedMatchHistory>),
+    Box<dyn Error>>
+{
+    let mut total = NativeFreeplayTotals::default();
+    let mut games = HashMap::new();
+    let entries = match fs::symlink_metadata(battles) {
+        Ok(meta) if meta.file_type().is_dir() => fs::read_dir(battles)?,
+        Ok(_) => return Ok((total, games)),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok((total, games)),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() { continue; }
+        let name = entry.file_name();
+        let Some(id) = name.to_str() else { continue; };
+        if id == "fleet-benchmark" || id.starts_with("campaign-replay-") ||
+            id.starts_with("challenge-replay-")
+        {
+            continue;
+        }
+        let mut history = archived_library_battle_history(
+            &entry.path(), fish_tank_games.contains(id), None,
+        )?;
+        total.merge(std::mem::take(&mut history.freeplay));
+        games.insert(name, history);
+    }
+    Ok((total, games))
 }
 
 /// Count only committed episodes from a series, including completed
@@ -7520,6 +7598,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
     }
     let mut games = Vec::new();
     let mut seen = HashSet::new();
+    let mut fish_tank_games = HashSet::new();
     for entry in &library.games {
         if entry.id.is_empty() || entry.id.len() > 48 ||
             !entry.id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') ||
@@ -7542,7 +7621,10 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
             let catalog: battle_catalog::BattleCatalog = serde_json::from_slice(&fs::read(&config)?)?;
             catalog.validate()?;
         } else {
-            let _: RunConfig = serde_json::from_slice(&fs::read(&config)?)?;
+            let run: RunConfig = serde_json::from_slice(&fs::read(&config)?)?;
+            if uses_fish_tank_score(&run) || entry.unlock_after_playtime.is_some() {
+                fish_tank_games.insert(entry.id.as_str());
+            }
         }
         games.push(config);
     }
@@ -7609,6 +7691,8 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
         // register a second independent learner while this game is open.
         // Refresh only between menu selections, never in the render loop.
         trained = trained_library::load(save_root)?;
+        let battles = save_root.join("battles");
+        let (freeplay_totals, game_histories) = scan_library_match_history(&battles, &fish_tank_games)?;
         let mut completed_by_campaign = HashMap::<String, HashSet<String>>::new();
         // The source Uranus3Ending grants Bee FreePlay alongside Challenge
         // and Fish Tank. This authoring cue exists only in a complete
@@ -7620,10 +7704,9 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
             // Campaign, under a separate account root. Only ordinary
             // quick battles use the summary-of-recordings presentation.
             if item.kind == "battle" {
-                let fish_tank = item.unlock_after_playtime.is_some();
-                let history = archived_library_battle_history(
-                    &save_root.join("battles").join(&item.id), fish_tank, None,
-                )?;
+                let fish_tank = fish_tank_games.contains(item.id.as_str());
+                let empty = NativeArchivedMatchHistory::default();
+                let history = game_histories.get(std::ffi::OsStr::new(&item.id)).unwrap_or(&empty);
                 if fish_tank {
                     return Ok(format!("  [Fish Tank {} | Bees {} / Humans {} / Draws {}]",
                         history.played, history.bee_wins, history.human_wins, history.draws));
@@ -7856,6 +7939,10 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                 status: "  [Saved replays]", unlocked: true,
             });
         }
+        let freeplay_status = format!(
+            "  [FreePlay totals: Bees {} / Humans {} / Draws {}]",
+            freeplay_totals.bees, freeplay_totals.humans, freeplay_totals.draws,
+        );
         let fleet_builder_index = rows.len();
         rows.push(BattleMenuRow {
             title: "Build Fleet Skirmish",
@@ -7864,7 +7951,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
             } else if !original_assets_ready {
                 "  [Original campaign combat assets incomplete]"
             } else {
-                "  [Custom native fleets]"
+                freeplay_status.as_str()
             },
             unlocked: playable_freeplay,
         });
@@ -9493,6 +9580,11 @@ fn save_freeplay_from_client(
     }
 }
 
+fn uses_fish_tank_score(config: &RunConfig) -> bool {
+    config.levels.len() == 1 && (config.fish_tank ||
+        (config.episodes_per_world > 1 && config.levels[0].game_timeout_seconds.is_some()))
+}
+
 fn run_battle(
     config_path: &Path, play: bool, view: bool, output: Option<&Path>,
     capture: Option<&Path>, replay_number: u64, replay_inputs: Option<&Path>,
@@ -9516,8 +9608,7 @@ fn run_battle(
     {
         return Err(invalid("Fish Tank requires a single spectator Level with 1..64 battles").into());
     }
-    let fish_tank = config.levels.len() == 1 && (config.fish_tank ||
-        (config.episodes_per_world > 1 && config.levels[0].game_timeout_seconds.is_some()));
+    let fish_tank = uses_fish_tank_score(&config);
     let fish_tank_history = if fish_tank && replay_inputs.is_none() {
         fish_tank_history_before_run(output)?
     } else { None };
@@ -13333,8 +13424,20 @@ fn run_battle(
                 ledger.episodes_finished == u64::from(config.episodes_per_world),
         }))
     } else { None };
+    let battle_score_mode = if playback.is_some() || mission.is_some() ||
+        !(play || remote_step_interval.is_some())
+    {
+        None
+    } else if fish_tank {
+        Some(NativeBattleScoreMode::FishTank)
+    } else if config.levels.len() == 1 && config.episodes_per_world == 1 {
+        Some(NativeBattleScoreMode::Freeplay)
+    } else {
+        None
+    };
     let mut final_summary = json!({
         "kind": "run_final",
+        "battle_score_mode": battle_score_mode,
         "resident_policy_exit_clean": resident_policy_exit_clean,
         "remote_session_id": remote_session_id,
         "remote_authorized_sides": remote_authorized_sides,
@@ -13860,14 +13963,21 @@ fn run_battle(
                         .and_then(|run| numbered_library_battle(Some(run))));
                 if let Some((game, _)) = archive {
                     let started = Instant::now();
-                    match archived_library_battle_history(game, false, None) {
-                        Ok(history) => {
-                            client.set_freeplay_setup_results(
-                                history.bee_wins, history.human_wins, history.draws,
+                    let battles = game.parent().expect("numbered game has a battle root");
+                    match scan_library_match_history(battles, &HashSet::new()) {
+                        Ok((total, games)) => {
+                            let empty = NativeArchivedMatchHistory::default();
+                            let history = game.file_name().and_then(|name| games.get(name))
+                                .unwrap_or(&empty);
+                            client.set_freeplay_results(
+                                [history.bee_wins, history.human_wins, history.draws],
+                                [total.bees, total.humans, total.draws],
                             );
                             println!("{}", json!({
-                                "kind": "native_freeplay_setup_history",
-                                "completed_matches": history.played,
+                                "kind": "native_freeplay_history",
+                                "completed_game_matches": history.played,
+                                "mode_total": { "bees": total.bees, "humans": total.humans,
+                                    "draws": total.draws },
                                 "read_wall_seconds": started.elapsed().as_secs_f64(),
                             }));
                         }
