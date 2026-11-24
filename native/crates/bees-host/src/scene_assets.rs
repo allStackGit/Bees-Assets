@@ -169,16 +169,13 @@ impl NativeSceneAssets {
         let polygon_catalog = shared_catalog(&POLYGON_CATALOG, || {
             PolygonObstacleCatalog::embedded().map_err(NativeSceneAssetError::PolygonCatalog)
         }, &mut load_measurements)?;
-        let mut digest = Sha256::new();
-        for source in [&matrix_json, &stage_json] {
-            digest.update((source.len() as u64).to_le_bytes());
-            digest.update(source.as_bytes());
-        }
+        let source_assets_sha256 =
+            Self::stage_source_sha256(matrix_json.as_bytes(), stage_json.as_bytes());
         load_measurements.elapsed_wall_micros =
             started.elapsed().as_micros().min(u64::MAX as u128) as u64;
         Ok(Self {
             stage_name: expected_stage_name.to_owned(),
-            source_assets_sha256: format!("{:x}", digest.finalize()),
+            source_assets_sha256,
             collision_matrix, asteroid_stage, fragment_palette,
             ship_catalog, projectile_catalog, box_catalog, polygon_catalog,
             load_measurements,
@@ -192,6 +189,15 @@ impl NativeSceneAssets {
     }
 
     pub fn source_assets_sha256(&self) -> &str { &self.source_assets_sha256 }
+
+    pub fn stage_source_sha256(matrix: &[u8], palette: &[u8]) -> String {
+        let mut digest = Sha256::new();
+        for source in [matrix, palette] {
+            digest.update((source.len() as u64).to_le_bytes());
+            digest.update(source);
+        }
+        format!("{:x}", digest.finalize())
+    }
 
     pub fn stage_name(&self) -> &str { &self.stage_name }
 

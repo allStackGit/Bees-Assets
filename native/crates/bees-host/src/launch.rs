@@ -6151,15 +6151,28 @@ fn can_archive_named_freeplay_level(run: &RunConfig) -> bool {
 }
 
 #[cfg(feature = "client")]
+struct LoadedFreeplaySource<'a> {
+    path: &'a Path,
+    config_sha256: &'a str,
+    scene_sha256: &'a [String],
+    stage_sha256: &'a str,
+    supply: Option<(SourceSupplyCapacity, u64)>,
+}
+
+#[cfg(feature = "client")]
 fn save_freeplay_level(
-    save_root: &Path, source: &Path, name: &str, supply_capacity: Option<SourceSupplyCapacity>,
+    save_root: &Path, loaded: &LoadedFreeplaySource<'_>, name: &str,
+    supply_capacity: Option<SourceSupplyCapacity>,
 ) -> Result<PathBuf, Box<dyn Error>> {
     if !valid_freeplay_level_name(name) {
         return Err(invalid("FreePlay level name must contain 1-80 safe characters").into());
     }
-    let source=source.canonicalize()?;
-    let bytes=fs::read(&source)?;
-    let run:RunConfig=serde_json::from_slice(&bytes)?;
+    let source = loaded.path.canonicalize()?;
+    let bytes = fs::read(&source)?;
+    if format!("{:x}", Sha256::digest(&bytes)) != loaded.config_sha256 {
+        return Err(invalid("FreePlay run configuration changed after the battle loaded").into());
+    }
+    let run: RunConfig = serde_json::from_slice(&bytes)?;
     let directory=save_root.join("saved-levels");
     fs::create_dir_all(&directory)?;
     // Freeze the scene and its exact Stage physics inputs. Sessions
@@ -6170,14 +6183,38 @@ fn save_freeplay_level(
     }
     let source_dir=source.parent().ok_or_else(||
         invalid("native FreePlay source lacks an authored directory"))?;
-    let archived_assets = if can_archive {
-        let mut assets = vec![("scene.json", fs::read(resolve(source_dir, &run.levels[0].scene))?)];
-        if let Some((matrix, palette)) = run.collision_matrix.as_ref().zip(run.stage_palette.as_ref()) {
-            assets.push((SAVED_LEVEL_MATRIX, fs::read(resolve(source_dir, matrix))?));
-            assets.push((SAVED_LEVEL_PALETTE, fs::read(resolve(source_dir, palette))?));
+    let stage = run.collision_matrix.as_ref().zip(run.stage_palette.as_ref())
+        .map(|(matrix, palette)| -> io::Result<_> {
+            let matrix = fs::read(resolve(source_dir, matrix))?;
+            let palette = fs::read(resolve(source_dir, palette))?;
+            if NativeSceneAssets::stage_source_sha256(&matrix, &palette) != loaded.stage_sha256 {
+                return Err(invalid("FreePlay Stage physics changed after the battle loaded"));
+            }
+            Ok((matrix, palette))
+        }).transpose()?;
+    let (archived_assets, reference_digests) = if can_archive {
+        let scene = fs::read(resolve(source_dir, &run.levels[0].scene))?;
+        let scene_digest = format!("{:x}", Sha256::digest(&scene));
+        if loaded.scene_sha256.first() != Some(&scene_digest) {
+            return Err(invalid("FreePlay scene changed after the battle loaded").into());
         }
-        Some(assets)
-    } else { None };
+        let mut assets = vec![("scene.json", scene)];
+        if let Some((matrix, palette)) = stage {
+            assets.extend([(SAVED_LEVEL_MATRIX, matrix), (SAVED_LEVEL_PALETTE, palette)]);
+        }
+        (Some(assets), None)
+    } else {
+        let digests = native_start_asset_digests(&source, &run)?;
+        let scenes_match = loaded.scene_sha256.iter().enumerate().all(|(index, sha256)|
+            digests.get(&format!("scene:{index}")) == Some(sha256));
+        let stage_matches = stage.as_ref().is_none_or(|(matrix, palette)|
+            digests.get("collision_matrix") == Some(&format!("{:x}", Sha256::digest(matrix))) &&
+            digests.get("stage_palette") == Some(&format!("{:x}", Sha256::digest(palette))));
+        if !scenes_match || !stage_matches {
+            return Err(invalid("FreePlay physics changed after the battle loaded").into());
+        }
+        (None, Some(digests))
+    };
     let mut number=0_u64;
     loop {
         number=number.checked_add(1).ok_or_else(||
@@ -6238,7 +6275,7 @@ fn save_freeplay_level(
                 schema_version:1,
                 name:name.to_owned(),
                 source_sha256:format!("{:x}",Sha256::digest(&bytes)),
-                assets_sha256:native_start_asset_digests(&source,&run)?,
+                assets_sha256: reference_digests.as_ref().expect("reference save has source digests").clone(),
                 source_config:source.clone(),
             }
         };
@@ -9696,9 +9733,8 @@ fn can_start_fresh_native_round(config: &RunConfig) -> bool {
 fn save_freeplay_from_client(
     client: &mut bees_host::client::NativeClient,
     output: Option<&Path>,
-    config_path: &Path,
+    source: &LoadedFreeplaySource<'_>,
     name: &str,
-    baseline: Option<(SourceSupplyCapacity, u64)>,
     proposed: Option<u64>,
 ) {
     let result = (|| -> Result<PathBuf, Box<dyn Error>> {
@@ -9706,7 +9742,7 @@ fn save_freeplay_from_client(
             .ok_or_else(|| invalid("Save Level needs a user-owned library"))?;
         let capacity = match proposed {
             Some(max_tsv) => {
-                let (mut baseline, used) = baseline.ok_or_else(||
+                let (mut baseline, used) = source.supply.ok_or_else(||
                     invalid("this FreePlay level has no editable supply capacity"))?;
                 if max_tsv == 0 || max_tsv < used || max_tsv > i32::MAX as u64 {
                     return Err(invalid("saved supply cannot be smaller than the starting fleet").into());
@@ -9716,7 +9752,7 @@ fn save_freeplay_from_client(
             }
             None => None,
         };
-        save_freeplay_level(root, config_path, name, capacity)
+        save_freeplay_level(root, source, name, capacity)
     })();
     match result {
         Ok(path) => {
@@ -11157,6 +11193,14 @@ fn run_battle(
         play || view || remote_step_interval.is_some() || replay_inputs.is_some(),
     );
     let config_digest = format!("{:x}", Sha256::digest(&config_bytes));
+    #[cfg(feature = "client")]
+    let freeplay_save_source = LoadedFreeplaySource {
+        path: config_path,
+        config_sha256: &config_digest,
+        scene_sha256: &source_digests,
+        stage_sha256: assets.source_assets_sha256(),
+        supply: freeplay_save_supply,
+    };
     let trace_levels = config.levels.iter().zip(source_digests.iter()).map(|(level, digest)|
         NativeTraceLevel {
             world_id: level.world_id,
@@ -12428,8 +12472,7 @@ fn run_battle(
                     client_step_budget = client.pending_steps();
                 },
                 Ok(bees_host::client::NativeClientAction::SaveLevel { name, supply_capacity }) => {
-                    save_freeplay_from_client(client, output, config_path, &name,
-                        freeplay_save_supply, supply_capacity);
+                    save_freeplay_from_client(client, output, &freeplay_save_source, &name, supply_capacity);
                     continue;
                 },
                 Ok(bees_host::client::NativeClientAction::ChooseNewSquads) => {
@@ -14177,8 +14220,7 @@ fn run_battle(
                 match action {
                     NativeClientAction::Quit => break,
                     NativeClientAction::SaveLevel { name, supply_capacity } => {
-                        save_freeplay_from_client(client, output, config_path, &name,
-                            freeplay_save_supply, supply_capacity);
+                        save_freeplay_from_client(client, output, &freeplay_save_source, &name, supply_capacity);
                         continue;
                     }
                     NativeClientAction::ChooseNewSquads | NativeClientAction::SwitchSides { .. } => {
