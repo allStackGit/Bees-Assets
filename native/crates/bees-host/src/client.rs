@@ -554,6 +554,7 @@ impl NativeClient {
             ("FreePlay level could not be saved", NativeUiFeedback::Error)
         };
         self.report_move(message);
+        self.match_summary = None;
         self.audio.play_ui_feedback(cue);
     }
 
@@ -614,7 +615,11 @@ impl NativeClient {
     }
 
     pub fn result_action(&self) -> Option<NativeResultAction> {
-        if self.dialogue_visible { return None; }
+        if self.dialogue_visible || self.level_name_input.is_some() ||
+            self.show_controls_help || !self.window.is_active()
+        {
+            return None;
+        }
         let controls = self.result_controls?;
         if matches!(controls, NativeResultControls::PlayAgainOrWatch) &&
             self.window.is_key_pressed(Key::W, KeyRepeat::No)
@@ -958,9 +963,26 @@ impl NativeClient {
             }
         }
         if self.result_controls.is_some() && view.terminal_result.is_some() &&
-            self.window.is_key_pressed(Key::F5,KeyRepeat::No)
+            !self.show_controls_help && !self.dialogue_visible && self.window.is_active()
         {
-            self.match_summary_visible = !self.match_summary_visible;
+            if self.window.is_key_pressed(Key::F5, KeyRepeat::No) {
+                self.match_summary_visible = !self.match_summary_visible;
+            }
+            if self.allow_new_squads && self.window.is_key_pressed(Key::B, KeyRepeat::No) {
+                return Ok(NativeClientAction::ChooseNewSquads);
+            }
+            if self.allow_new_squads && self.window.is_key_pressed(Key::Z, KeyRepeat::No) {
+                if let Some(side) = view.player_authority.player_viewer_side()
+                    .filter(|&side| matches!(side, 1 | 2))
+                {
+                    return Ok(NativeClientAction::SwitchSides { from_side: side });
+                }
+            }
+            if self.allow_freeplay_save && self.window.is_key_pressed(Key::L, KeyRepeat::No) {
+                self.level_name_input = Some(String::new());
+                self.next_step = Instant::now();
+                return Ok(NativeClientAction::Wait);
+            }
         }
         if self.window.is_key_pressed(Key::F1, KeyRepeat::No) &&
             self.held_fire_target.is_none() && !self.battle_menu_open
@@ -2304,7 +2326,7 @@ impl NativeClient {
             self.renderer.draw_fleet_codex(&view, self.codex_selected);
         } else if self.show_controls_help {
             self.renderer.draw_controls_help(self.controls.wasd_camera(), spectator);
-        } else if self.match_summary_visible && self.result_controls.is_some() {
+        } else if let Some(controls) = self.result_controls.filter(|_| self.match_summary_visible) {
             if let Some(result) = view.terminal_result {
                 let owner = view.player_authority.player_viewer_side().unwrap_or(0);
                 let key = (view.world_id,view.episode_revision,owner);
@@ -2336,8 +2358,30 @@ impl NativeClient {
                         summary.push(format!("Minerals received: {minerals}"));
                     }
                     summary.push(" ".into());
+                    let advance = match controls {
+                        NativeResultControls::Close => "Esc: exit",
+                        NativeResultControls::PlayAgain => "Enter: play again  |  Esc: exit",
+                        NativeResultControls::PlayAgainOrWatch =>
+                            "Enter: play again  |  W: watch recording  |  Esc: exit",
+                        NativeResultControls::WatchAgain => "Enter: watch again  |  Esc: exit",
+                    };
+                    summary.push(advance.into());
+                    if self.allow_new_squads {
+                        summary.push(if matches!(owner, 1 | 2) {
+                            "B: choose new squads  |  Z: switch factions"
+                        } else {
+                            "B: choose new squads"
+                        }.into());
+                    }
+                    if self.allow_freeplay_save {
+                        summary.push("L: save level setup".into());
+                        if matches!(self.input_feedback,
+                            "Named Level saved to FreePlay library" | "FreePlay level could not be saved")
+                        {
+                            summary.push(self.input_feedback.into());
+                        }
+                    }
                     summary.push("F5: hide/show this summary".into());
-                    summary.push("Enter: play again when available  |  Esc: exit".into());
                     self.match_summary=Some((
                         view.world_id,view.episode_revision,owner,summary,
                     ));
@@ -2346,7 +2390,7 @@ impl NativeClient {
                     // The cached result has a fixed small number of
                     // original scoreboard fields. Borrow them directly;
                     // no allocation is required on repeated render frames.
-                    let mut rows=[""; 14];
+                    let mut rows=[""; 16];
                     let mut count=0;
                     for line in lines.iter().take(rows.len()) {
                         rows[count]=line.as_str();

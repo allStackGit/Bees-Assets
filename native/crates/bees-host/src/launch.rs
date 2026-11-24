@@ -9376,6 +9376,32 @@ fn fish_tank_unlock_for_campaign_run(
     Some(fish_tank_unlock_file(career))
 }
 
+#[cfg(feature = "client")]
+fn save_freeplay_from_client(
+    client: &mut bees_host::client::NativeClient,
+    output: Option<&Path>,
+    config_path: &Path,
+    name: &str,
+) {
+    let result = native_library_save_root(output)
+        .ok_or_else(|| invalid("Save Level needs a user-owned library"))
+        .and_then(|root| save_freeplay_level(root, config_path, name)
+            .map_err(|error| invalid(format!("could not save native FreePlay level: {error}"))));
+    match result {
+        Ok(path) => {
+            client.report_level_save(true);
+            println!("{}", json!({
+                "kind": "native_freeplay_level_saved",
+                "name": name, "manifest": path,
+            }));
+        }
+        Err(error) => {
+            client.report_level_save(false);
+            eprintln!("FreePlay Save Level: {error}");
+        }
+    }
+}
+
 fn run_battle(
     config_path: &Path, play: bool, view: bool, output: Option<&Path>,
     capture: Option<&Path>, replay_number: u64, replay_inputs: Option<&Path>,
@@ -12041,29 +12067,7 @@ fn run_battle(
                     client_step_budget = client.pending_steps();
                 },
                 Ok(bees_host::client::NativeClientAction::SaveLevel {name}) => {
-                    // Save source setup only: no mutable CombatWorld,
-                    // live FleetShip, RNG cursor or policy checkpoint is
-                    // serialized by the client. The host is the single
-                    // library writer; the battle itself keeps running.
-                    let result=native_library_save_root(output).ok_or_else(||
-                        invalid("in-battle Save Level needs a user-owned library"))
-                        .and_then(|root| save_freeplay_level(root,config_path,&name)
-                            .map_err(|error|invalid(format!(
-                                "could not save native FreePlay level: {error}"
-                            ))));
-                    match result {
-                        Ok(path)=>{
-                            client.report_level_save(true);
-                            println!("{}",json!({
-                                "kind":"native_freeplay_level_saved",
-                                "name":name,"manifest":path,
-                            }));
-                        },
-                        Err(error)=>{
-                            client.report_level_save(false);
-                            eprintln!("FreePlay Save Level: {error}");
-                        },
-                    }
+                    save_freeplay_from_client(client, output, config_path, &name);
                     continue;
                 },
                 Ok(bees_host::client::NativeClientAction::ChooseNewSquads) => {
@@ -13760,9 +13764,29 @@ fn run_battle(
                 let index = client.selected_world();
                 let current = host.render_world(index)
                     .ok_or_else(|| invalid("completed Level disappeared"))?;
-                if matches!(client.poll(current, client_bounds[index], host.simulation().world_count(),
-                    client_step_interval_by_level[index])?, bees_host::client::NativeClientAction::Quit) {
-                    break;
+                use bees_host::client::NativeClientAction;
+                let action = client.poll(current, client_bounds[index],
+                    host.simulation().world_count(), client_step_interval_by_level[index])?;
+                match action {
+                    NativeClientAction::Quit => break,
+                    NativeClientAction::SaveLevel { name } => {
+                        save_freeplay_from_client(client, output, config_path, &name);
+                        continue;
+                    }
+                    NativeClientAction::ChooseNewSquads | NativeClientAction::SwitchSides { .. } => {
+                        let preferred_player_side = match action {
+                            NativeClientAction::SwitchSides { from_side } => Some(3 - from_side),
+                            _ => None,
+                        };
+                        return Ok(Some(BattleRestart {
+                            replay_inputs: None,
+                            choose_new_squads: true,
+                            switch_to_fish_tank: false,
+                            new_fish_tank_series: false,
+                            preferred_player_side,
+                        }));
+                    }
+                    _ => {}
                 }
                 if let Some(action) = client.result_action() {
                     let new_fish_tank_series = fish_tank && matches!(action, NativeResultAction::PlayAgain);
