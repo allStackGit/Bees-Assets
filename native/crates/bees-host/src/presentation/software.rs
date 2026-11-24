@@ -273,6 +273,7 @@ pub struct NativeSoftwareRenderer {
     /// Presentation-only tactical overview, never used by headless worlds.
     pub show_minimap: bool,
     pub opening_hud_locked: bool,
+    pub(crate) spectator_mode: bool,
     pub(crate) show_campaign_tooltips: bool,
     pub(crate) pluto_control_tip_focus: Option<super::campaign_dialogue::PlutoControlTipFocus>,
     pub hide_terminal_banner: bool,
@@ -1239,6 +1240,7 @@ impl NativeSoftwareRenderer {
             sprite_raster_blended_pixels: 0,
             selection_box: None, show_weapon_ranges: false,
             show_minimap: true, opening_hud_locked: false, hide_terminal_banner: false,
+            spectator_mode: false,
             show_campaign_tooltips: true, pluto_control_tip_focus: None,
             pluto_finale_reveal: false, show_shooting_menu: false,
             focused_shooting_strategy: 1,
@@ -3630,7 +3632,7 @@ impl NativeSoftwareRenderer {
             self.selection.squads().iter().all(|&owner|
                 view.player_authority.player_permissions(owner)
                     .is_some_and(|permission| permission.locked_on));
-        if !self.opening_hud_locked {
+        if !self.opening_hud_locked && !self.spectator_mode {
             let show_beacon = self.selection_has_beacon_enabled_scout(view);
             counts.tactical_buttons_drawn = self.draw_tactical_bar(
                 self.show_campaign_tooltips && gunship_attack_prompt == Some(true), show_beacon,
@@ -4522,7 +4524,20 @@ impl NativeSoftwareRenderer {
         );
     }
 
-    pub fn draw_controls_help(&mut self, wasd_camera: bool) {
+    pub fn draw_controls_help(&mut self, wasd_camera: bool, spectator: bool) {
+        if spectator {
+            let lines = &[
+                "FISH TANK CONTROLS",
+                "Left click a ship to follow it. Click empty space or pan to release.",
+                if wasd_camera { "WASD / arrows / middle-drag: pan" }
+                else { "Arrows / middle-drag: pan" },
+                "Wheel: zoom   F: fit map   I: minimap   F6: edge pan",
+                "Space: pause   N: single step   F12: game speed",
+                "F1 or Escape: close controls",
+            ];
+            Self::draw_help_panel(&mut self.pixels, self.width, self.height, lines, &[0]);
+            return;
+        }
         let lines = &[
             "BEES NATIVE  /  CONTROLS",
             "F1/Esc: close   F2: Fleet Codex   F5: editable hotkeys",
@@ -4794,6 +4809,14 @@ impl NativeSoftwareRenderer {
     ) {
         super::draw_fish_tank_score(&mut self.pixels, self.width, self.width,
             episode, total, finished, score, history);
+    }
+
+    #[cfg(feature = "client")]
+    pub(crate) fn draw_spectator_camera_status(&mut self, follow: Option<i64>) {
+        let label = follow.map_or_else(|| "Click a ship to follow it".to_owned(),
+            |id| format!("Following ship {id}  |  Pan to release"));
+        text::draw_at(&mut self.pixels, self.width, 12, 53,
+            text::fit(&label, self.width.saturating_sub(24)), 1, [198, 231, 248]);
     }
 
     /// F8 toggles measurements on the actual player window. Keep a small,

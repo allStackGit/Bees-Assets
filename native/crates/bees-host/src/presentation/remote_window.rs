@@ -2565,7 +2565,7 @@ fn draw(pixels: &mut [u32], state: Option<&Value>, camera: Option<NativeCamera>,
     visual: &RemoteVisual, fraction: f32,
     dialogue_elapsed_seconds: f32, show_campaign_tooltips: bool,
     artwork: &RemoteArtwork, show_art: bool, show_weapon_ranges: bool,
-    show_minimap: bool,
+    show_minimap: bool, spectator: bool,
     combat_hud_draws: &mut [u64; 11], obstacle_hull_draws: &mut u64,
     map_object_health_bars: &mut u64,
     minimap_ship_markers: &mut u64, minimap_terrain_markers: &mut u64,
@@ -3322,7 +3322,7 @@ fn draw(pixels: &mut [u32], state: Option<&Value>, camera: Option<NativeCamera>,
         text::draw_at(pixels,WIDTH,15,HEIGHT-44,
             "MANUAL FIRE - release J to stop",1,[255,221,151]);
     }
-    let actions: &[HudAction] = if state.is_some_and(|state|
+    let actions: &[HudAction] = if spectator || state.is_some_and(|state|
         state["campaign_dialogue"]["opening_hud_locked"] == true) { &[] } else { &ACTIONS };
     let show_beacon = selection_has_beacon_enabled_scout(state, selected);
     for &action in actions {
@@ -3702,6 +3702,7 @@ pub fn connect_remote_with_trust(
     // Presentation-only spectator camera target. Scoped to the exact
     // authenticated World/episode and never sent to the game or host.
     let mut spectator_follow:Option<(u64,u64,i64)>=None;
+    let mut spectator_press: Option<(i32, i32)> = None;
     // One actual selection receipt per source lifetime change, not per
     // network snapshot or pointer hover. Follows the same authenticated
     // input stream as native tactical commands.
@@ -4639,6 +4640,9 @@ pub fn connect_remote_with_trust(
                 window.is_key_down(Key::RightCtrl);
             for key in keys {
                 let base_binding = controls.base_binding_matches(&window, key);
+                if peer.spectator && !(base_binding && key == controls.key("Fit Camera")) {
+                    continue;
+                }
                 if shooting_menu {
                     let current=usize::from(shooting_focus.saturating_sub(1));
                     let next=match key {
@@ -4724,6 +4728,7 @@ pub fn connect_remote_with_trust(
                 // Keyboard and on-screen buttons share one typed command
                 // dispatcher. Source local controls retain their meanings.
                 if base_binding && key==controls.key("Fit Camera") {
+                    spectator_follow = None;
                     if let Some(map)=peer.state.as_ref().and_then(bounds) {
                         cam=NativeCamera::fit(map,FIELD,HEIGHT);
                         cam.constrain_source_zoom(authored_zoom,HEIGHT);
@@ -4990,11 +4995,11 @@ pub fn connect_remote_with_trust(
             let battlefield_input = window.is_active() && !peer.input_suppressed && !held_fire_active;
             if left && !last_left && window.is_active() {
                 drag_start=None;patrol_start=None;
-                hud_press = mouse.filter(|_| !opening_hud_locked)
+                hud_press = mouse.filter(|_| !peer.spectator && !opening_hud_locked)
                     .and_then(|(x, y)| remote_tactical_hit(
                         x, y, selection_has_beacon_enabled_scout(peer.state.as_ref(), &selected),
                     ));
-                squad_tab_press=if hud_press.is_none() {
+                squad_tab_press=if hud_press.is_none() && !peer.spectator {
                     peer.state.as_ref().and_then(|state|
                         mouse.and_then(|(x,y)|remote_squad_tab_hit(state,x,y,squad_list_offset)))
                 }else{None};
@@ -5063,10 +5068,14 @@ pub fn connect_remote_with_trust(
                 }
                 last_middle=mouse;
             }else{last_middle=None;}
-            if !left && last_left && peer.spectator &&
-                window.is_active() && !minimap_release
-            {
-                if let (Some((x,y)),Some(state))=(within,peer.state.as_ref()) {
+            if !window.is_active() || !peer.spectator || middle || minimap_release || minimap_dragging {
+                spectator_press = None;
+            } else if left && !last_left {
+                spectator_press = within;
+            } else if !left && last_left {
+                let clicked = spectator_press.take().zip(within).and_then(|((sx, sy), (x, y))|
+                    ((sx - x).pow(2) + (sy - y).pow(2) <= 16).then_some((x, y)));
+                if let (Some((x,y)),Some(state))=(clicked,peer.state.as_ref()) {
                     // Spectators can inspect only ships in the current
                     // host-fog-filtered physical projection. This does
                     // not create a squad selection or player input.
@@ -5375,7 +5384,7 @@ pub fn connect_remote_with_trust(
                 now.saturating_duration_since(dialogue_reveal_started).as_secs_f32()
             },
             controls.show_campaign_tooltips(), &artwork,show_art,range_overlay_active,
-            minimap_visible && (finale_focus.is_none() || finale_reveal),
+            minimap_visible && (finale_focus.is_none() || finale_reveal), peer.spectator,
             &mut combat_hud_draws, &mut hulls, &mut map_object_health_bars,
             &mut map_ships, &mut map_terrain, &mut map_objectives,
             &mut fog_masked, &mut fog_textured);

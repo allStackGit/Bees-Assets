@@ -13482,6 +13482,7 @@ fn run_battle(
             "scout_beacon_charge_bar_draws": client.scout_beacon_charge_bar_draws,
             "minimap_camera_moves": client.minimap_camera_moves,
             "camera_pan_frames": client.camera_pan_frames,
+            "spectator_follow_frames": client.spectator_follow_frames,
             "campaign_camera_follow_frames": client.campaign_camera_follow_frames,
             "pluto_finale_camera_frames": client.pluto_finale_camera_frames,
             "scout_alarm_frames": client.scout_alarm_frames,

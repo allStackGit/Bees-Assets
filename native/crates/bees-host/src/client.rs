@@ -183,6 +183,8 @@ pub struct NativeClient {
     /// (total, finished, Bee wins, Human wins, draws)
     fish_tank_series: Option<(u32, u64, crate::presentation::FishTankScore)>,
     fish_tank_history: Option<crate::presentation::FishTankScore>,
+    spectator_follow: Option<i64>,
+    spectator_press: Option<Vec2>,
     dialogue_sequence: Option<u32>,
     dialogue_line: usize,
     dialogue_pause_started: Option<(u32, usize, Instant)>,
@@ -265,6 +267,7 @@ pub struct NativeClient {
     pub scout_beacon_charge_bar_draws: u64,
     pub minimap_camera_moves: u64,
     pub camera_pan_frames: u64,
+    pub spectator_follow_frames: u64,
     pub campaign_camera_follow_frames: u64,
     pub pluto_finale_camera_frames: u64,
     pub scout_alarm_frames: u64,
@@ -330,6 +333,7 @@ impl NativeClient {
             match_summary_visible: false, match_summary: None,
             campaign_ending_awards: None,
             playback: false, fish_tank_series: None, fish_tank_history: None,
+            spectator_follow: None, spectator_press: None,
             dialogue_sequence: None,
             dialogue_line: 0,
             dialogue_pause_started: None, dialogue_reveal: None,
@@ -374,6 +378,7 @@ impl NativeClient {
             striker_bomb_indicators_drawn: 0,
             scout_beacon_charge_bar_draws: 0,
             minimap_camera_moves: 0, camera_pan_frames: 0, campaign_camera_follow_frames: 0,
+            spectator_follow_frames: 0,
             scout_alarm_frames: 0, pluto_finale_camera_frames: 0,
             camera_wheel_pans: 0, camera_boundary_clamps: 0,
             camera_zoom_clamps: 0, pluto_scout_hint_frames: 0,
@@ -656,6 +661,7 @@ impl NativeClient {
             self.left_was_down = self.window.get_mouse_down(MouseButton::Left);
             self.right_was_down = self.window.get_mouse_down(MouseButton::Right);
             self.battle_menu_press = None;
+            self.spectator_press = None;
             self.selection_drag = None;
             self.renderer.selection_box = None;
             self.middle_drag_last = None;
@@ -675,6 +681,9 @@ impl NativeClient {
             self.previous_frame = Instant::now();
             return Ok(NativeClientAction::Wait);
         }
+        let spectator = self.fish_tank_series.is_some() &&
+            view.player_authority.player_viewer_side().is_none();
+        self.renderer.spectator_mode = spectator;
         self.renderer.show_campaign_tooltips = self.controls.show_campaign_tooltips();
         self.renderer.pluto_control_tip_focus = None;
         if let Some((world, revision, side)) = self.surrender_confirmation {
@@ -934,6 +943,8 @@ impl NativeClient {
         self.previous_frame = now;
         let owner = (view.world_id, view.episode_revision);
         if self.selection_owner != Some(owner) {
+            self.spectator_follow = None;
+            self.spectator_press = None;
             self.renderer.selected_ship = None;
             self.hovered_ship = None;
             self.hover_started = now;
@@ -1333,6 +1344,7 @@ impl NativeClient {
         let (width, height) = self.renderer.size();
         let authored_zoom = self.active_source_zoom();
         if self.controls.pressed(&self.window,"Fit Camera",KeyRepeat::No) {
+            self.spectator_follow = None;
             self.renderer.camera = NativeCamera::fit(self.bounds, width, height);
         }
         if self.window.is_active() && self.window.is_key_pressed(Key::F6, KeyRepeat::No) {
@@ -1378,6 +1390,7 @@ impl NativeClient {
             }
         }
         if pan_x != 0.0 || pan_y != 0.0 {
+            self.spectator_follow = None;
             self.renderer.camera.center += Vec2::new(pan_x, pan_y);
             self.camera_pan_frames += 1;
         }
@@ -1395,6 +1408,7 @@ impl NativeClient {
             if roster_scrolled {
                 self.squad_tab_press = None;
             } else {
+            if horizontal != 0.0 || vertical != 0.0 { self.spectator_follow = None; }
             let shift = self.window.is_key_down(Key::LeftShift) ||
                 self.window.is_key_down(Key::RightShift);
             let control = self.window.is_key_down(Key::LeftCtrl) ||
@@ -1450,7 +1464,7 @@ impl NativeClient {
             }
             self.campaign_camera_follow_frames += 1;
         }
-        let allows_input = !self.show_controls_help && !briefing &&
+        let allows_input = !spectator && !self.show_controls_help && !briefing &&
             !self.playback && view.terminal_result.is_none();
         // Stop inspecting when a UI modal, drag, minimap or command gesture
         // owns the pointer. The source popup is purely observational, so
@@ -1925,6 +1939,8 @@ impl NativeClient {
                 self.renderer.minimap_world_at(self.bounds, x, y).is_some())
         {
             self.minimap_dragging = true;
+            self.spectator_follow = None;
+            self.spectator_press = None;
             self.selection_drag = None;
             self.renderer.selection_box = None;
             self.last_left_press = None;
@@ -1940,7 +1956,24 @@ impl NativeClient {
                 }
             }
         }
-        if !cancel_support && !self.minimap_dragging &&
+        if spectator && pointer_active && !self.show_controls_help && !self.controls_open &&
+            !self.battle_menu_open && !self.codex_open && !camera_grab && !self.minimap_dragging
+        {
+            if left_down && !self.left_was_down {
+                self.spectator_press = mouse.map(|(x, y)| Vec2::new(x, y));
+            } else if !left_down && self.left_was_down {
+                if let (Some(start), Some((x, y))) = (self.spectator_press.take(), mouse) {
+                    if (start - Vec2::new(x, y)).length_squared() <= 16.0 &&
+                        self.renderer.minimap_world_at(bounds, x, y).is_none()
+                    {
+                        self.spectator_follow = self.renderer.pick_ship(&view, x, y);
+                    }
+                }
+            }
+        } else {
+            self.spectator_press = None;
+        }
+        if !spectator && !cancel_support && !self.minimap_dragging &&
             self.hud_press.is_none() && self.squad_tab_press.is_none() &&
             !menu_was_open &&
             left_down && !self.left_was_down {
@@ -1953,7 +1986,7 @@ impl NativeClient {
             self.selection_drag = mouse.map(|(x, y)| (
                 self.renderer.camera.screen_to_world(x, y, width, height), Vec2::new(x, y)));
         }
-        if !cancel_support && !self.minimap_dragging &&
+        if !spectator && !cancel_support && !self.minimap_dragging &&
             self.hud_press.is_none() && clicked_hud.is_none() &&
             self.squad_tab_press.is_none() && clicked_tab.is_none() &&
             !menu_was_open {
@@ -2100,6 +2133,17 @@ impl NativeClient {
             Some(NativeTargetMode::ManualFire) => Some(HudAction::PointFire),
             None => None,
         };
+        if let Some(id) = self.spectator_follow.filter(|_| spectator) {
+            let live = view.combat.ship(id).is_some_and(|ship| !ship.vitals.is_dead());
+            if let Some(body) = view.combat.ship_body(id).filter(|body|
+                live && body.active && body.motion.position.is_finite())
+            {
+                self.renderer.camera.center = body.motion.position;
+                self.spectator_follow_frames += 1;
+            } else {
+                self.spectator_follow = None;
+            }
+        }
         // Clamp after all navigation inputs, numbered-squad focus, minimap
         // drags and window resizing. Never let a game-control input move
         // the graphical camera beyond the authored map.
@@ -2128,6 +2172,9 @@ impl NativeClient {
                 view.episode_revision.saturating_add(1).min(total), total, finished, score,
                 self.fish_tank_history.map(|history| history.with_series(score)),
             );
+            if spectator {
+                self.renderer.draw_spectator_camera_status(self.spectator_follow);
+            }
         }
         if !briefing && self.controls.show_campaign_tooltips() {
             if let Some(scout) = view.player_authority.player_viewer_side()
@@ -2210,7 +2257,7 @@ impl NativeClient {
         } else if self.codex_open {
             self.renderer.draw_fleet_codex(&view, self.codex_selected);
         } else if self.show_controls_help {
-            self.renderer.draw_controls_help(self.controls.wasd_camera());
+            self.renderer.draw_controls_help(self.controls.wasd_camera(), spectator);
         } else if self.match_summary_visible && self.result_controls.is_some() {
             if let Some(result) = view.terminal_result {
                 let owner = view.player_authority.player_viewer_side().unwrap_or(0);
