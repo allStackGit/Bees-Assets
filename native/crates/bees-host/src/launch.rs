@@ -6212,13 +6212,14 @@ struct NativeArchivedMatchHistory {
     played: u64,
     human_wins: u64,
     bee_wins: u64,
+    draws: u64,
     player_score: i64,
     score_complete: bool,
 }
 
 #[cfg(feature = "client")]
 fn archived_library_battle_history(
-    save_root: &Path, game_id: &str,
+    save_root: &Path, game_id: &str, fish_tank: bool,
 ) -> Result<NativeArchivedMatchHistory, Box<dyn Error>> {
     let root = save_root.join("battles").join(game_id);
     let mut history = NativeArchivedMatchHistory {
@@ -6240,8 +6241,17 @@ fn archived_library_battle_history(
             continue;
         }
         let summary: Value = serde_json::from_slice(&fs::read(receipt)?)?;
-        if summary["kind"] != "run_final" ||
-            !summary["failed_window"].is_null() ||
+        if summary["kind"] != "run_final" { continue; }
+        if fish_tank && !summary["fish_tank_series"].is_null() {
+            if let Some([played, bees, humans, draws]) = archived_fish_tank_series(&summary) {
+                history.played = history.played.saturating_add(played);
+                history.bee_wins = history.bee_wins.saturating_add(bees);
+                history.human_wins = history.human_wins.saturating_add(humans);
+                history.draws = history.draws.saturating_add(draws);
+            }
+            continue;
+        }
+        if !summary["failed_window"].is_null() ||
             summary["cleanup_errors"] != json!([]) ||
             summary["user_closed"] != false
         {
@@ -6267,7 +6277,7 @@ fn archived_library_battle_history(
                 history.human_wins = history.human_wins.saturating_add(1),
             Some(side) if side == bee =>
                 history.bee_wins = history.bee_wins.saturating_add(1),
-            None => {}, // Completed draw or timeout is a real played match.
+            None => history.draws = history.draws.saturating_add(1),
             _ => continue,
         }
         history.played = history.played.saturating_add(1);
@@ -6281,6 +6291,37 @@ fn archived_library_battle_history(
         }
     }
     Ok(history)
+}
+
+/// Count only committed episodes from a series, including completed
+/// episodes in a run the viewer closed before the final battle.
+#[cfg(feature = "client")]
+fn archived_fish_tank_series(summary: &Value) -> Option<[u64; 4]> {
+    let series = &summary["fish_tank_series"];
+    if series["scope"] != "committed_native_episode_final" { return None; }
+    let requested = series["requested_battles"].as_u64()?;
+    let played = series["completed_battles"].as_u64()?;
+    let mut bees = series["bees_wins"].as_u64()?;
+    let mut humans = series["human_wins"].as_u64()?;
+    let draws = series["draws"].as_u64()?;
+    if !(2..=64).contains(&requested) || played > requested ||
+        bees.checked_add(humans)?.checked_add(draws)? != played
+    {
+        return None;
+    }
+    let bee_side = summary["battle_factions"]["bee_side"].as_u64()?;
+    let human_side = summary["battle_factions"]["human_side"].as_u64()?;
+    if !matches!((bee_side, human_side), (1, 2) | (2, 1)) { return None; }
+    let counted_sides = &series["faction_sides"];
+    if counted_sides.is_null() {
+        // Older series summaries labeled raw sides 1 and 2 as Bees and Humans.
+        if bee_side == 2 { std::mem::swap(&mut bees, &mut humans); }
+    } else if counted_sides["bees"].as_u64() != Some(bee_side) ||
+        counted_sides["humans"].as_u64() != Some(human_side)
+    {
+        return None;
+    }
+    Some([played, bees, humans, draws])
 }
 
 /// The library and LAN host both pick a checkpointed quick battle under
@@ -7427,7 +7468,12 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
             // Campaign, under a separate account root. Only ordinary
             // quick battles use the summary-of-recordings presentation.
             if item.kind == "battle" {
-                let history = archived_library_battle_history(save_root, &item.id)?;
+                let fish_tank = item.unlock_after_playtime.is_some();
+                let history = archived_library_battle_history(save_root, &item.id, fish_tank)?;
+                if fish_tank {
+                    return Ok(format!("  [Fish Tank {} | Bees {} / Humans {} / Draws {}]",
+                        history.played, history.bee_wins, history.human_wins, history.draws));
+                }
                 return Ok(if history.played == 0 {
                     "  [Battle]".to_string()
                 } else {
