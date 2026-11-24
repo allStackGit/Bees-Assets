@@ -6134,11 +6134,18 @@ fn valid_portable_level_source(source:&Path)->bool {
 }
 
 #[cfg(feature = "client")]
+const SAVED_LEVEL_MATRIX: &str = "collision-matrix.json";
+#[cfg(feature = "client")]
+const SAVED_LEVEL_PALETTE: &str = "stage-palette.json";
+
+#[cfg(feature = "client")]
 fn can_archive_named_freeplay_level(run: &RunConfig) -> bool {
-    run.levels.len() == 1 && run.model_manifest.is_none() &&
-        run.model_updates.is_empty() && run.hivemind.is_none() &&
-        run.native_stage.is_some() && run.collision_matrix.is_none() &&
-        run.stage_palette.is_none() && run.python.is_none() &&
+    let supported_stage = matches!(
+        (&run.native_stage, &run.collision_matrix, &run.stage_palette),
+        (Some(_), None, None) | (None, Some(_), Some(_))
+    );
+    run.levels.len() == 1 && supported_stage && run.model_manifest.is_none() &&
+        run.model_updates.is_empty() && run.hivemind.is_none() && run.python.is_none() &&
         run.policy_worker.is_none() && run.recover_notifications.is_empty() &&
         run.recover_outcome_journals.is_empty()
 }
@@ -6155,36 +6162,29 @@ fn save_freeplay_level(
     let run:RunConfig=serde_json::from_slice(&bytes)?;
     let directory=save_root.join("saved-levels");
     fs::create_dir_all(&directory)?;
-    // Self-contained scenes use only the native embedded physical catalogs.
-    // Freeze their actual scene with the run so updates to the original
-    // package cannot invalidate a player-made Level. Online HiveMind,
-    // model and legacy external-asset battles retain source pins instead
-    // of silently publishing an incomplete standalone copy.
+    // Freeze the scene and its exact Stage physics inputs. Sessions
+    // depending on external policy or HiveMind routes retain source pins.
     let can_archive = can_archive_named_freeplay_level(&run);
     if supply_capacity.is_some() && !can_archive {
         return Err(invalid("changing supply requires a standalone FreePlay level").into());
     }
     let source_dir=source.parent().ok_or_else(||
         invalid("native FreePlay source lacks an authored directory"))?;
-    let original_scene=if can_archive {
-        let scene=&run.levels[0].scene;
-        if scene.is_absolute() || scene.components().count()!=1 {
-            return Err(invalid(
-                "standalone native FreePlay scene must be adjacent to its run",
-            ).into());
+    let archived_assets = if can_archive {
+        let mut assets = vec![("scene.json", fs::read(resolve(source_dir, &run.levels[0].scene))?)];
+        if let Some((matrix, palette)) = run.collision_matrix.as_ref().zip(run.stage_palette.as_ref()) {
+            assets.push((SAVED_LEVEL_MATRIX, fs::read(resolve(source_dir, matrix))?));
+            assets.push((SAVED_LEVEL_PALETTE, fs::read(resolve(source_dir, palette))?));
         }
-        let scene=source_dir.join(scene);
-        let raw=fs::read(&scene)?;
-        let _:serde_json::Value=serde_json::from_slice(&raw)?;
-        Some(raw)
-    } else {None};
+        Some(assets)
+    } else { None };
     let mut number=0_u64;
     loop {
         number=number.checked_add(1).ok_or_else(||
             invalid("FreePlay saved-level count exhausted"))?;
         let path=directory.join(format!("level-{number:06}.json"));
         if path.exists() {continue;}
-        let record = if let Some(scene_bytes)=&original_scene {
+        let record = if let Some(assets) = &archived_assets {
             // A unique create-only directory is the crash-safe reservation.
             // The adjacent manifest is written last; incomplete directories
             // are ignored, never presented as playable saved Levels.
@@ -6196,6 +6196,10 @@ fn save_freeplay_level(
             }
             let mut archived:serde_json::Value=serde_json::from_slice(&bytes)?;
             archived["levels"][0]["scene"]=json!("scene.json");
+            if run.native_stage.is_none() {
+                archived["collision_matrix"] = json!(SAVED_LEVEL_MATRIX);
+                archived["stage_palette"] = json!(SAVED_LEVEL_PALETTE);
+            }
             if let Some(capacity) = supply_capacity {
                 archived["levels"][0]["supply_capacity"] = serde_json::to_value(capacity)?;
             }
@@ -6206,13 +6210,15 @@ fn save_freeplay_level(
             archived["policy_capture"]=serde_json::Value::Null;
             archived["recover_notifications"]=json!([]);
             archived["recover_outcome_journals"]=json!([]);
-            // These remain EXACT authored physical setup and input/seed
-            // configuration. The sole shared scene loader handles them;
-            // snapshots are not game-state serialization or new physics.
-            let scene_doc:serde_json::Value=serde_json::from_slice(scene_bytes)?;
-            persist_new_json(&folder.join("scene.json"),&scene_doc)?;
+            // Preserve exact physical source bytes as well as relative
+            // layout. The manifest becomes visible after every asset.
+            for (name, bytes) in assets {
+                bees_host::checkpoint_file::persist_new_bytes(&folder.join(name), bytes)
+                    .map_err(|error| contextual("saved FreePlay Level asset", error))?;
+            }
             let new_source=folder.join("run.json");
-            persist_new_json(&new_source,&archived)?;
+            persist_new_json(&new_source, &archived)
+                .map_err(|error| contextual("saved FreePlay Level run", error))?;
             let new_bytes=fs::read(&new_source)?;
             let new_run:RunConfig=serde_json::from_slice(&new_bytes)?;
             SavedFreeplayLevel {
@@ -6335,11 +6341,21 @@ fn verify_saved_freeplay_level(
             source.parent().is_none_or(|parent|
                 parent.file_name().is_none_or(|name|
                     !name.to_string_lossy().starts_with("level-"))) ||
-            run.levels.len()!=1 ||
-            run.levels[0].scene!=PathBuf::from("scene.json") ||
-            run.model_manifest.is_some() || run.hivemind.is_some() ||
-            run.native_stage.is_none() {
+            !can_archive_named_freeplay_level(&run) ||
+            run.levels[0].scene != Path::new("scene.json") ||
+            (run.native_stage.is_none() &&
+                (run.collision_matrix.as_deref() != Some(Path::new(SAVED_LEVEL_MATRIX)) ||
+                 run.stage_palette.as_deref() != Some(Path::new(SAVED_LEVEL_PALETTE))))
+        {
             return Err(invalid("saved standalone native Level has external dependencies").into());
+        }
+        let folder = source.parent().expect("saved source has a folder");
+        for asset in std::iter::once(&run.levels[0].scene)
+            .chain(run.collision_matrix.iter()).chain(run.stage_palette.iter())
+        {
+            if !fs::symlink_metadata(folder.join(asset))?.file_type().is_file() {
+                return Err(invalid("saved FreePlay Level assets must be local regular files").into());
+            }
         }
     }
     if native_start_asset_digests(&source,&run)? != level.assets_sha256 {
