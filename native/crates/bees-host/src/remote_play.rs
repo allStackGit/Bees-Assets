@@ -684,6 +684,7 @@ pub struct NativeRemotePlay {
     // Immutable authored session length, used only to annotate physical
     // episode revisions in Fish Tank snapshots. The Level owns resets.
     spectator_series_episodes: u32,
+    spectator_series_sides: [i32; 2], // Bees, Humans
     // Cached presentation-only projection of the original durable
     // EpisodeFinal sink; not command authority or game result ownership.
     // [finished, Bees wins, Human wins, draws]
@@ -856,7 +857,7 @@ impl NativeRemotePlay {
         Ok(Some(Self {
             listener, tls, host_session_id, recovered_session: false,
             archive_only: false, spectator_only_host: false,
-            spectator_series_episodes: 1,
+            spectator_series_episodes: 1, spectator_series_sides: [1, 2],
             spectator_series_results: [0; 4], dedicated_briefing_gate: dedicated,
             side_tokens, spectator_tokens,
             archived_receipts: HashMap::new(), peers: Vec::new(),
@@ -1154,14 +1155,16 @@ impl NativeRemotePlay {
     /// Record the authored AI-only session length before admitting viewers.
     /// This is presentation metadata, not a second scheduler or episode
     /// counter: every episode still comes from the one CombatWorld reset.
-    pub fn configure_spectator_series(&mut self, episodes: u32) -> io::Result<()> {
+    pub fn configure_spectator_series(&mut self, episodes: u32, sides: [i32; 2]) -> io::Result<()> {
         if !self.spectator_only_host || !(1..=64).contains(&episodes) ||
+            !matches!(sides, [1, 2] | [2, 1]) ||
             self.peers.iter().any(|peer| peer.side.is_some())
         {
             return Err(io::Error::new(io::ErrorKind::InvalidInput,
                 "Fish Tank series needs 1..64 episodes and spectator-only authority"));
         }
         self.spectator_series_episodes = episodes;
+        self.spectator_series_sides = sides;
         Ok(())
     }
 
@@ -1172,8 +1175,9 @@ impl NativeRemotePlay {
         &mut self, observed: &NativeDiagnosticMeasurements,
     ) -> io::Result<()> {
         if !self.spectator_only_host { return Ok(()); }
-        let bees = observed.victories_by_side.get(&1).copied().unwrap_or(0);
-        let humans = observed.victories_by_side.get(&2).copied().unwrap_or(0);
+        let [bee_side, human_side] = self.spectator_series_sides;
+        let bees = observed.victories_by_side.get(&bee_side).copied().unwrap_or(0);
+        let humans = observed.victories_by_side.get(&human_side).copied().unwrap_or(0);
         let draws = observed.draws;
         if observed.episodes_finished > u64::from(self.spectator_series_episodes) ||
             observed.victories_by_side.keys().any(|&side| !matches!(side, 1 | 2)) ||

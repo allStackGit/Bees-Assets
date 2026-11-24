@@ -11045,7 +11045,7 @@ fn run_battle(
         );
         if !playable[0] && !playable[1] {
             server.require_spectator_only()?;
-            server.configure_spectator_series(config.episodes_per_world)?;
+            server.configure_spectator_series(config.episodes_per_world, source_sides[0])?;
         } else {
             // A human-commandeered LAN battle retains its original
             // one-episode authority and deterministic input trace.
@@ -11803,8 +11803,8 @@ fn run_battle(
                 let ledger = host.sink_mut().measurements();
                 client.set_fish_tank_series(
                     config.episodes_per_world, ledger.episodes_finished,
-                    ledger.victories_by_side.get(&1).copied().unwrap_or(0),
-                    ledger.victories_by_side.get(&2).copied().unwrap_or(0),
+                    ledger.victories_by_side.get(&source_sides[0][0]).copied().unwrap_or(0),
+                    ledger.victories_by_side.get(&source_sides[0][1]).copied().unwrap_or(0),
                     ledger.draws,
                 );
             }
@@ -13068,10 +13068,11 @@ fn run_battle(
         let ledger = host.sink_mut().measurements();
         Some(json!({
             "scope": "committed_native_episode_final",
+            "faction_sides": { "bees": source_sides[0][0], "humans": source_sides[0][1] },
             "requested_battles": config.episodes_per_world,
             "completed_battles": ledger.episodes_finished,
-            "bees_wins": ledger.victories_by_side.get(&1).copied().unwrap_or(0),
-            "human_wins": ledger.victories_by_side.get(&2).copied().unwrap_or(0),
+            "bees_wins": ledger.victories_by_side.get(&source_sides[0][0]).copied().unwrap_or(0),
+            "human_wins": ledger.victories_by_side.get(&source_sides[0][1]).copied().unwrap_or(0),
             "draws": ledger.draws,
             "timed_out_battles": ledger.episodes_timed_out,
             "single_battle_timeout_seconds": config.levels[0].game_timeout_seconds,

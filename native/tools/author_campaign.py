@@ -421,6 +421,9 @@ def input_mission(run_path: Path, player_side: int,
                   require_career_fleet: bool = True) -> tuple[dict, dict, dict]:
     run = read(run_path)
     levels = run.get("levels")
+    # A zero player side is reserved for the non-career Fish Tank.
+    spectator = player_side == 0 and not require_career_fleet
+    episodes = run.get("episodes_per_world")
     inline_stage = (
         isinstance(run.get("native_stage"), dict) and
         run.get("collision_matrix") is None and
@@ -433,7 +436,7 @@ def input_mission(run_path: Path, player_side: int,
     )
     if (not isinstance(levels, list) or len(levels) != 1 or
             not isinstance(levels[0], dict) or
-            run.get("episodes_per_world") != 1 or
+            type(episodes) is not int or not 1 <= episodes <= (64 if spectator else 1) or
             not (inline_stage or legacy_stage) or
             run.get("model_updates") or
             run.get("recover_notifications") or
@@ -457,12 +460,13 @@ def input_mission(run_path: Path, player_side: int,
         # replay the full physical fleet, not only its two template hulls.
         # No separate ship stats, combat simulation or roster interpreter.
         scene, run, _ = materialize_native_fleet_layout(scene, run)
-    # A player-side value of zero is reserved for a *non-career* Fish Tank
-    # spectator game. The original setup has no player, so both factions
-    # receive real HiveMind requests through the one native command owner,
-    # with the same physics, weapons and game rules as ordinary play.
-    spectator = player_side == 0 and not require_career_fleet
+    # The original Fish Tank has no player. Both factions receive real
+    # HiveMind requests through the same command owner as ordinary play.
     if spectator:
+        timeout = levels[0].get("game_timeout_seconds")
+        if episodes > 1 and (
+                type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0):
+            raise ValueError("Fish Tank series requires a positive finite timeout for each battle")
         squads = scene.get("squads")
         ships = scene.get("ships")
         hive = run.get("hivemind")
@@ -537,6 +541,7 @@ def input_mission(run_path: Path, player_side: int,
                 for squad in squads
             }),
             "spectator": True,
+            "episodes_per_world": episodes,
         }
     # Original native live-HiveMind missions are playable campaign sources,
     # provided the player side remains authoritative and the opponent is
