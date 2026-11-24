@@ -8205,7 +8205,9 @@ fn run_library_host(settings: &NativeSavedHost, save_root: &Path,
         let progress = catalog.load_progress(
             &save_root.join("campaigns").join(&gate.campaign_id),
         )?;
-        if !progress.completed(&gate.mission_id) {
+        let imported_milestone = catalog.battles.iter().filter_map(|entry| entry.mission.as_ref())
+            .any(|mission| mission.id == gate.mission_id && imported_mode_milestone(mission, &imported));
+        if !progress.completed(&gate.mission_id) && !imported_milestone {
             return Err(invalid(
                 "multiplayer game mode is locked until its campaign mission is completed",
             ).into());
@@ -8750,6 +8752,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
             humans: u64::from(imported.freeplay_human_wins), draws: 0,
         });
         let mut completed_by_campaign = HashMap::<String, HashSet<String>>::new();
+        let mut imported_mode_milestones = HashMap::<String, HashSet<String>>::new();
         // The source Uranus3Ending grants Bee FreePlay alongside Challenge
         // and Fish Tank. This authoring cue exists only in a complete
         // original campaign; standalone native sandbox libraries stay
@@ -8801,6 +8804,12 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                 if item.kind == "challenge" { "challenges" } else { "campaigns" }
             ).join(&item.id);
             let progress = catalog.load_progress(&career_root)?;
+            if item.kind == "campaign" {
+                imported_mode_milestones.insert(item.id.clone(),
+                    catalog.battles.iter().filter_map(|entry| entry.mission.as_ref())
+                        .filter(|mission| imported_mode_milestone(mission, &imported))
+                        .map(|mission| mission.id.clone()).collect());
+            }
             completed_by_campaign.insert(item.id.clone(),
                 catalog.battles.iter().filter_map(|entry| entry.mission.as_ref())
                     .filter(|mission| progress.completed(&mission.id))
@@ -8933,6 +8942,8 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
             Ok(imported_challenge_unlocked(game, &imported) ||
                 game.unlock_after.as_ref().is_none_or(|gate|
                 completed_by_campaign.get(&gate.campaign_id)
+                    .is_some_and(|missions| missions.contains(&gate.mission_id)) ||
+                imported_mode_milestones.get(&gate.campaign_id)
                     .is_some_and(|missions| missions.contains(&gate.mission_id))))
         }).collect::<io::Result<Vec<_>>>()?;
         let status = status.into_iter().enumerate().map(|(index, text)| {
@@ -10610,6 +10621,16 @@ fn original_uranus_finale(
     preparation: Option<bees_host::presentation::NativeCampaignPreparation>,
 ) -> bool {
     matches!(preparation, Some(bees_host::presentation::NativeCampaignPreparation::UranusNewThreat))
+}
+
+#[cfg(feature = "client")]
+fn imported_mode_milestone(mission: &battle_catalog::Mission, profile: &UnityLibraryProgress) -> bool {
+    use bees_host::presentation::NativeCampaignPreparation::{PlutoBluerPastures, UranusNewThreat};
+    match mission.preparation {
+        Some(PlutoBluerPastures) => profile.human_freeplay_unlocked,
+        Some(UranusNewThreat) => profile.bee_freeplay_unlocked,
+        _ => false,
+    }
 }
 
 #[cfg(feature = "client")]

@@ -521,6 +521,7 @@ pub struct CareerMatchResults {
 #[derive(Default)]
 pub struct CampaignProgress<'a> {
     missions: HashMap<&'a str, MissionProgress>,
+    imported_codex: Vec<u8>,
     fleet: HashMap<i64, FleetProgress>,
     squads: HashMap<i64, SquadProgress>,
     battles_without_fleet_data: u64,
@@ -2481,6 +2482,12 @@ impl BattleCatalog {
             ..CampaignProgress::default()
         };
         let Some(campaign) = &self.campaign_id else { return Ok(progress) };
+        if campaign == "original-human-challenge" ||
+            self.battles.iter().filter_map(|entry| entry.mission.as_ref())
+                .any(|mission| mission.preparation.is_some())
+        {
+            progress.imported_codex = super::UnityLibraryProgress::for_career(output, campaign).codex_known;
+        }
         let record = |directory: &Path, progress: &mut CampaignProgress<'a>| -> io::Result<()> {
             #[derive(Deserialize)]
             struct Summary {
@@ -3329,6 +3336,7 @@ impl BattleCatalog {
             return None;
         }
         let mut types = self.codex_initial.clone();
+        types.extend_from_slice(&progress.imported_codex);
         for mission in self.battles.iter().filter_map(|battle| battle.mission.as_ref()) {
             let Some(result) = progress.missions.get(mission.id.as_str()) else { continue };
             for reveal in &mission.codex_reveals {

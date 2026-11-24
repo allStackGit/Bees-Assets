@@ -24,6 +24,10 @@ pub(super) struct UnityLibraryProgress {
     pub fish_tank_unlocked: bool,
     pub human_challenge_unlocked: bool,
     pub queen_unlocked: bool,
+    #[serde(default)]
+    pub human_freeplay_unlocked: bool,
+    #[serde(default)]
+    pub codex_known: Vec<u8>,
 }
 
 #[derive(Deserialize)]
@@ -44,6 +48,8 @@ struct SourceProfile {
     #[serde(default)]
     is_bee_free_play_unlocked: bool,
     #[serde(default)]
+    is_human_free_play_unlocked: bool,
+    #[serde(default)]
     is_fish_tank_unlocked: bool,
     #[serde(default)]
     is_human_challenge_unlocked: bool,
@@ -51,6 +57,8 @@ struct SourceProfile {
     visible_bee_ship_types: Vec<String>,
     #[serde(default)]
     visible_codex_bee_ship_types: Vec<String>,
+    #[serde(default)]
+    visible_codex_human_ship_types: Vec<String>,
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path, limit: u64) -> io::Result<T> {
@@ -70,7 +78,11 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path, limit: u64) -> io::Res
 impl UnityLibraryProgress {
     fn read(save_root: &Path) -> io::Result<Self> {
         let profile: Self = read_json(&save_root.join(FILENAME), MAX_BASELINE_BYTES)?;
-        if profile.schema_version != 1 {
+        if profile.schema_version != 1 ||
+            profile.codex_known.iter().any(|&kind|
+                usize::from(kind) >= bees_sim::ship_assets::SHIP_TYPE_COUNT) ||
+            profile.codex_known.windows(2).any(|types| types[0] >= types[1])
+        {
             return Err(super::invalid("unsupported imported Unity progress version"));
         }
         Ok(profile)
@@ -87,8 +99,36 @@ impl UnityLibraryProgress {
         }
     }
 
+    fn codex_types<'a>(names: impl Iterator<Item = &'a String>) -> io::Result<Vec<u8>> {
+        let catalog = bees_sim::ship_assets::ShipAssetCatalog::embedded()
+            .map_err(|error| super::contextual("original ship catalog", error))?;
+        let mut known = Vec::new();
+        for name in names {
+            if let Some(ship) = catalog.ships().iter().find(|ship| ship.name == *name) {
+                known.push(ship.ship_type);
+            } else {
+                eprintln!("Unknown Unity Codex ship class: {name:?}");
+            }
+        }
+        known.sort_unstable();
+        known.dedup();
+        Ok(known)
+    }
+
+    pub fn for_career(output: &Path, identity: &str) -> Self {
+        let Some(group) = output.parent().filter(|_|
+            output.file_name().is_some_and(|name| name == identity))
+        else { return Self::default() };
+        if group.file_name().is_none_or(|name| name != "campaigns" && name != "challenges") {
+            return Self::default();
+        }
+        group.parent().map(Self::load).unwrap_or_default()
+    }
+
     pub fn import(source: &Path, save_root: &Path) -> io::Result<()> {
         let input: SourceProfile = read_json(source, MAX_SOURCE_BYTES)?;
+        let codex_known = Self::codex_types(input.visible_codex_bee_ship_types.iter()
+            .chain(&input.visible_codex_human_ship_types))?;
         let profile = Self {
             schema_version: 1,
             freeplay_bee_wins: input.bee_free_play_wins,
@@ -96,6 +136,8 @@ impl UnityLibraryProgress {
             fish_tank_bee_wins: input.bee_fish_tank_wins,
             fish_tank_human_wins: input.human_fish_tank_wins,
             bee_freeplay_unlocked: input.is_bee_free_play_unlocked,
+            human_freeplay_unlocked: input.is_human_free_play_unlocked,
+            codex_known,
             fish_tank_unlocked: input.is_fish_tank_unlocked,
             human_challenge_unlocked: input.is_human_challenge_unlocked,
             queen_unlocked: input.visible_bee_ship_types.iter().any(|kind| kind == "Queen") &&
