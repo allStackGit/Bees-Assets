@@ -4860,14 +4860,21 @@ fn run_import_unity_fleet_history(
     catalog.validate()?;
     let root = catalog_path.parent().ok_or_else(|| invalid("missing campaign catalog directory"))?;
     let _writer = battle_catalog::CampaignWriterLease::acquire(output)?;
-    let mut baseline = unity_fleet_progress::FleetBaseline::from_unity(
-        &catalog, root, fleet, squads, side, restore_owned,
-    )?;
-    baseline.opening = profile.map(|file| {
+    let opening = profile.map(|file| {
         let mut opening = unity_fleet_progress::CareerOpening::read_profile(file, &catalog, side)?;
         opening.resume_outcomes = outcomes;
         Ok::<_, io::Error>(opening)
     }).transpose()?;
+    let mut resume = battle_catalog::CampaignProgress::default();
+    catalog.seed_unity_resume(&mut resume, side, opening.as_ref())?;
+    let claimed_squads = catalog.battles.iter().filter_map(|entry| entry.mission.as_ref())
+        .filter(|mission| resume.grants_claimed(&mission.id))
+        .flat_map(|mission| &mission.victory_squads).map(|grant| grant.saved_squad_id)
+        .collect::<HashSet<_>>();
+    let mut baseline = unity_fleet_progress::FleetBaseline::from_unity(
+        &catalog, root, fleet, squads, side, restore_owned, &claimed_squads,
+    )?;
+    baseline.opening = opening;
     if let Some(committed) = unity_fleet_progress::FleetBaseline::read(output)? {
         if committed == baseline { return Ok(()); }
         return Err(invalid("this campaign already has a different Unity fleet baseline").into());
@@ -4875,7 +4882,7 @@ fn run_import_unity_fleet_history(
     catalog.ensure_empty_unity_fleet_destination(output)?;
     let mut projected = catalog.load_progress(output)?;
     projected.seed_unity_fleet(&baseline);
-    catalog.seed_unity_resume(&mut projected, &baseline)?;
+    catalog.seed_unity_resume(&mut projected, side, baseline.opening.as_ref())?;
     preflight_native_fleet_edit(&catalog, root, &projected, side,
         &projected.purchases_for_side(side), &projected.authored_roster_for_side(side), 0)?;
     baseline.write(output)?;

@@ -1583,6 +1583,8 @@ struct NativeSourcePolicyInputs {
 #[serde(deny_unknown_fields)]
 pub struct NativeCreatedSquad {
     pub saved_squad_id: i64,
+    /// Zero is reserved for migrated Unity squads, which use the
+    /// authored input template of the current mission.
     pub template_saved_squad_id: i64,
     pub side: i32,
 }
@@ -2175,18 +2177,30 @@ impl NativePhysicalScene {
             .filter_map(|squad| squad.saved_squad_id).collect::<HashSet<_>>();
         let mut next_item_id = self.source_squads.iter()
             .map(|squad| squad.item_id).max().unwrap_or(0);
+        let owned_template = |squad: &&NativeSourceSquad| {
+            squad.side == side && squad.player_permissions.user_controlled &&
+                !squad.hivemind.as_ref().is_some_and(|source| source.hivemind_controlled)
+        };
+        let route_template = if created.iter().any(|squad| squad.template_saved_squad_id == 0) {
+            self.source_squads.iter().filter(owned_template)
+                .filter(|squad| squad.is_carrier_squad != Some(true))
+                .filter_map(|squad| squad.saved_squad_id.map(|id| (id, squad)))
+                .filter(|(id, _)| *id > 0).min_by_key(|(id, _)| *id)
+                .map(|(_, squad)| (*squad).clone())
+        } else { None };
         for new in created {
             if new.side != side || new.saved_squad_id <= 0 ||
-                new.template_saved_squad_id <= 0 ||
+                new.template_saved_squad_id < 0 ||
                 !ids.insert(new.saved_squad_id)
             {
                 return Err(invalid("invalid or duplicate persistent SavedSquad identity"));
             }
-            let template = self.source_squads.iter().find(|squad|
-                squad.saved_squad_id == Some(new.template_saved_squad_id) &&
-                squad.side == side && squad.player_permissions.user_controlled &&
-                !squad.hivemind.as_ref().is_some_and(|source| source.hivemind_controlled)
-            ).ok_or(invalid("new SavedSquad requires an authored player command template"))?;
+            let template = if new.template_saved_squad_id == 0 {
+                route_template.as_ref()
+            } else {
+                self.source_squads.iter().filter(owned_template)
+                    .find(|squad| squad.saved_squad_id == Some(new.template_saved_squad_id))
+            }.ok_or(invalid("new SavedSquad requires an authored player command template"))?;
             let mut squad = template.clone();
             next_item_id = next_item_id.checked_add(1)
                 .ok_or(invalid("native Stage squad identities exhausted"))?;

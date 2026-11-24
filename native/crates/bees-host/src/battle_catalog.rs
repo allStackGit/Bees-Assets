@@ -641,6 +641,8 @@ impl CampaignProgress<'_> {
                 self.fleet_names.insert(ship.id, ship.name.clone());
             }
         }
+        self.created_squads.extend(baseline.created_squad_ids.iter().map(|&saved_squad_id|
+            NativeCreatedSquad { saved_squad_id, template_saved_squad_id: 0, side: baseline.side }));
         for hull in &baseline.owned_hulls {
             self.purchases.push((baseline.side, NativePurchasedShip {
                 fleet_ship_id: hull.fleet_id,
@@ -2582,14 +2584,15 @@ impl BattleCatalog {
     }
 
     pub(super) fn seed_unity_resume<'a>(
-        &'a self, progress: &mut CampaignProgress<'a>, baseline: &super::unity_fleet_progress::FleetBaseline,
+        &'a self, progress: &mut CampaignProgress<'a>, side: i32,
+        opening: Option<&super::unity_fleet_progress::CareerOpening>,
     ) -> io::Result<()> {
         use bees_host::presentation::NativeCampaignPreparation as Story;
         use super::unity_fleet_progress::HistoricalOutcome::{Defeat, Victory};
 
-        let Some(opening) = &baseline.opening else { return Ok(()); };
+        let Some(opening) = opening else { return Ok(()); };
         let Some(outcomes) = &opening.resume_outcomes else { return Ok(()); };
-        let mode = self.unity_career_mode(baseline.side)
+        let mode = self.unity_career_mode(side)
             .ok_or_else(|| invalid("Unity resume requires the original human career"))?;
         const ORIGINAL_STORY: [Option<Story>; 12] = [
             None, Some(Story::PlutoReinforcements), Some(Story::PlutoPushback),
@@ -2721,15 +2724,16 @@ impl BattleCatalog {
             if baseline.opening.is_some() && self.unity_career_mode(baseline.side).is_none() {
                 return Err(invalid("Unity opening balance is attached to an unrelated campaign"));
             }
+            self.seed_unity_resume(&mut progress, baseline.side, baseline.opening.as_ref())?;
             if self.battles.iter().filter_map(|entry| entry.mission.as_ref())
                 .any(|mission| mission.player_side != baseline.side ||
-                    mission.victory_squads.iter().any(|grant|
-                        baseline.squads.iter().any(|squad| squad.id == grant.saved_squad_id)))
+                    (!progress.grants_claimed(&mission.id) &&
+                        mission.victory_squads.iter().any(|grant|
+                            baseline.squads.iter().any(|squad| squad.id == grant.saved_squad_id))))
             {
                 return Err(invalid("imported Unity fleet history conflicts with the authored campaign"));
             }
             progress.seed_unity_fleet(&baseline);
-            self.seed_unity_resume(&mut progress, &baseline)?;
         }
         if campaign == "original-human-challenge" ||
             self.battles.iter().filter_map(|entry| entry.mission.as_ref())
