@@ -339,6 +339,13 @@ impl Terrain {
 }
 
 #[derive(Clone, Copy)]
+enum TerrainSetup {
+    Fixed(Terrain),
+    RandomCover,
+    RandomLevel,
+}
+
+#[derive(Clone, Copy)]
 enum EnvironmentOption<T> {
     Fixed(T),
     Random,
@@ -1312,18 +1319,39 @@ fn choose_environment(
 ) -> Result<Option<BattleEnvironment>, Box<dyn Error>> {
     use EnvironmentOption::{Fixed, Random};
 
-    let Some(terrain) = choose_terrain(fleet_sizes, stock)? else { return Ok(None); };
-    let Some(planet) = choose_planet(stock)? else { return Ok(None); };
+    let Some(setup) = choose_terrain(fleet_sizes, stock)? else { return Ok(None); };
     let seed = if stock && !benchmark { new_environment_seed()? } else { BENCHMARK_SEED };
     let mut random = environment_random(seed);
+    let (terrain, random_level) = match setup {
+        TerrainSetup::Fixed(terrain) => (terrain, false),
+        TerrainSetup::RandomCover => {
+            let terrain = if random.next_below(2) == 0 { Terrain::RandomCover } else { Terrain::Open };
+            (terrain, false)
+        }
+        TerrainSetup::RandomLevel => (Terrain::Open, true),
+    };
+    let planet = if random_level {
+        Random
+    } else {
+        let Some(planet) = choose_planet(stock)? else { return Ok(None); };
+        planet
+    };
     let map_background = match planet {
         Fixed(backdrop) => backdrop,
         Random => SourceMap::random_backdrop(&mut random, terrain.minimum_arena())?,
     };
-    let Some((arena_size, lethal_borders, original_map)) =
-        choose_arena_size(terrain, map_background, stock)?
-    else { return Ok(None); };
-    let Some(asteroids) = choose_collision_asteroid_timer(stock)? else { return Ok(None); };
+    let (arena_size, lethal_borders, original_map) = if random_level {
+        (Some(original_planet_size(map_background)?), false, true)
+    } else {
+        let Some(arena) = choose_arena_size(terrain, map_background, stock)? else { return Ok(None); };
+        arena
+    };
+    let asteroids = if random_level {
+        Random
+    } else {
+        let Some(asteroids) = choose_collision_asteroid_timer(stock)? else { return Ok(None); };
+        asteroids
+    };
     let asteroid_timer = match asteroids {
         Fixed(timer) => timer,
         Random => if random_collision_asteroids(&mut random, terrain.has_static_obstacles()) {
@@ -1331,18 +1359,25 @@ fn choose_environment(
             Some([timer.minimum_seconds, timer.maximum_seconds])
         } else { None },
     };
-    let visibility = if allow_fog {
+    let visibility = if !allow_fog {
+        Fixed(false)
+    } else if random_level {
+        Random
+    } else {
         let Some(visibility) = choose_visibility(stock)? else { return Ok(None); };
         visibility
-    } else {
-        Fixed(false)
     };
     let fog_of_war = match visibility {
         Fixed(enabled) => enabled,
         Random => random_fog(&mut random),
     };
-    let Some(mineral_option) = choose_mining_field(terrain, arena_size, original_map, stock)?
-        else { return Ok(None); };
+    let mineral_option = if random_level {
+        Random
+    } else {
+        let Some(mineral_option) = choose_mining_field(terrain, arena_size, original_map, stock)?
+            else { return Ok(None); };
+        mineral_option
+    };
     let mining = match mineral_option {
         Fixed(field) => field,
         Random => {
@@ -1355,7 +1390,8 @@ fn choose_environment(
             }
         }
     };
-    let used_random = matches!(planet, Random) || matches!(asteroids, Random)
+    let used_random = !matches!(setup, TerrainSetup::Fixed(_)) ||
+        matches!(planet, Random) || matches!(asteroids, Random)
         || matches!(visibility, Random) || matches!(mineral_option, Random);
     Ok(Some(BattleEnvironment {
         terrain, map_background, fog_of_war, asteroid_timer, mining, arena_size,
@@ -1873,6 +1909,10 @@ fn choose_objective_side() -> Result<Option<i32>, Box<dyn Error>> {
         .map(|index| index as i32 + 1))
 }
 
+fn original_planet_size(backdrop: NativeMapBackdrop) -> io::Result<u32> {
+    Ok((SourceMap::for_backdrop(backdrop)?.half_extents[0] * 2.0) as u32)
+}
+
 fn choose_arena_size(
     terrain: Terrain, backdrop: NativeMapBackdrop, stock: bool,
 ) -> Result<Option<(Option<u32>, bool, bool)>, Box<dyn Error>> {
@@ -1885,9 +1925,7 @@ fn choose_arena_size(
         (Some(1024), true, false, "Large hazard arena", "  [1024 x 1024, lethal border contacts]"),
     ];
     if stock {
-        let map = SourceMap::for_backdrop(backdrop)?;
-        let size = (map.half_extents[0] * 2.0) as u32;
-        choices.push((Some(size), false, true, "Original planet map",
+        choices.push((Some(original_planet_size(backdrop)?), false, true, "Original planet map",
             "  [Original bounds, borders and camera zoom]"));
     }
     let minimum = terrain.minimum_arena();
@@ -1935,25 +1973,31 @@ fn choose_collision_asteroid_timer(stock: bool)
 }
 
 fn choose_terrain(fleet_sizes: [usize; 2], stock: bool)
-    -> Result<Option<Terrain>, Box<dyn Error>> {
+    -> Result<Option<TerrainSetup>, Box<dyn Error>> {
     let compact = fleet_sizes.into_iter().all(|size| size <= 16);
     let mut choices = vec![
-        (Terrain::Open, "Open field", "  [No static obstacles]", true),
-        (Terrain::Original, "Classic duel", "  [Original minor cover]", true),
-        (Terrain::Cover, "Flanking cover", "  [Two physical obstacles]", true),
-        (Terrain::DenseCover, "Dense cover", "  [Four physical obstacles]", true),
-        (Terrain::RandomCover, "Random original cover", "  [Random box obstacles]", true),
-        (Terrain::PolygonCover, "Polygon obstacle field", "  [Two source polygon colliders]", compact),
-        (Terrain::AsteroidField, "Moving asteroid field", "  [12 collision asteroids]", true),
-        (Terrain::AsteroidStorm, "Asteroid storm", "  [48 collision asteroids]", true),
+        (TerrainSetup::Fixed(Terrain::Open), "Open field", "  [No static obstacles]", true),
+        (TerrainSetup::Fixed(Terrain::Original), "Classic duel", "  [Original minor cover]", true),
+        (TerrainSetup::Fixed(Terrain::Cover), "Flanking cover", "  [Two physical obstacles]", true),
+        (TerrainSetup::Fixed(Terrain::DenseCover), "Dense cover", "  [Four physical obstacles]", true),
+        (TerrainSetup::Fixed(Terrain::RandomCover), "Random original cover", "  [Random box obstacles]", true),
+        (TerrainSetup::Fixed(Terrain::PolygonCover), "Polygon obstacle field", "  [Two source polygon colliders]", compact),
+        (TerrainSetup::Fixed(Terrain::AsteroidField), "Moving asteroid field", "  [12 collision asteroids]", true),
+        (TerrainSetup::Fixed(Terrain::AsteroidStorm), "Asteroid storm", "  [48 collision asteroids]", true),
     ];
     if stock {
+        choices.extend([
+            (TerrainSetup::RandomLevel, "Random Level",
+                "  [Original planet, asteroids, visibility and minerals]", true),
+            (TerrainSetup::RandomCover, "Randomly enable cover",
+                "  [Equal chance of an open field or random obstacles]", true),
+        ]);
         for (name, size) in [("Maze", 512), ("Three Paths", 512), ("Forest", 512),
             ("The Wall", 512), ("Bee-noculars", 512), ("Bluer Pastures", 512),
             ("Minesweeper", 512), ("On the Defensive", 1024), ("On the Offensive", 1024),
             ("Pressing Forward", 1024), ("Pushback", 512)]
         {
-            choices.push((Terrain::Named(name, size), name, "  [Original obstacle layout]", true));
+            choices.push((TerrainSetup::Fixed(Terrain::Named(name, size)), name, "  [Original obstacle layout]", true));
         }
     }
     let rows = choices.iter().map(|(_, title, status, unlocked)| BattleMenuRow {
