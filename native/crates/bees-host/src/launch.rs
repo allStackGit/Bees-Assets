@@ -9110,6 +9110,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
         let (mut freeplay_totals, game_histories) = scan_library_match_history(&battles, &fish_tank_games)?;
         let imported = UnityLibraryProgress::load(save_root);
         let mut freeplay_visible_ships = imported.freeplay_visible_ships.clone();
+        let mut freeplay_unlocks = [Vec::new(), Vec::new()];
         freeplay_totals.merge(NativeFreeplayTotals {
             bees: u64::from(imported.freeplay_bee_wins),
             humans: u64::from(imported.freeplay_human_wins), draws: 0,
@@ -9168,7 +9169,12 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
             ).join(&item.id);
             let progress = catalog.load_progress(&career_root)?;
             if item.kind == "campaign" {
-                catalog.merge_freeplay_visibility(&progress, &mut freeplay_visible_ships);
+                if let Some(initial) = &catalog.freeplay_initial {
+                    for (visible, starting) in freeplay_visible_ships.iter_mut().zip(initial) {
+                        if visible.is_none() { *visible = Some(starting.clone()); }
+                    }
+                }
+                catalog.collect_freeplay_unlocks(&progress, &mut freeplay_unlocks);
                 imported_mode_milestones.insert(item.id.clone(),
                     catalog.battles.iter().filter_map(|entry| entry.mission.as_ref())
                         .filter(|mission| imported_mode_milestone(mission, &imported))
@@ -9203,6 +9209,13 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                 Ok::<String, Box<dyn Error>>(format!("  [Career {complete}/{total}]"))
             }
         }).collect::<Result<Vec<_>,_>>()?;
+        for (visible, unlocks) in freeplay_visible_ships.iter_mut().zip(freeplay_unlocks) {
+            if let Some(types) = visible {
+                types.extend(unlocks);
+                types.sort_unstable();
+                types.dedup();
+            }
+        }
         // The source's final successful Challenge level reveals the Queen
         // for Bee FreePlay. Read all ten immutable mission completions from
         // the EXISTING career ledger; no independently mutable unlock file.

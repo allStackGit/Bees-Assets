@@ -2414,6 +2414,9 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
         "buildable_ships": fleet_classes,
         "codex_initial": args.codex_initial,
     }
+    if args.player_side == 2 and "pluto_anomaly" in mission_stories.values():
+        # UserProgressData's original new-profile VisibleShipTypes.
+        catalog["freeplay_initial"] = [[14], [13, 18]]
     if fleet_classes or args.victory_squad:
         catalog["max_squad_ships"] = args.max_squad_ships
     library = {

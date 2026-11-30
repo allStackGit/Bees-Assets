@@ -350,6 +350,9 @@ pub struct BattleCatalog {
     /// historical custom catalogs' source-sighting behavior unchanged.
     #[serde(default)]
     pub codex_initial: Vec<u8>,
+    /// The original new account's FreePlay ship pool for Bees and Humans.
+    #[serde(default)]
+    pub freeplay_initial: Option<[Vec<u8>; 2]>,
     /// An explicitly authored ship shop. Prices are the source
     /// ConfigData.GetShipInfo(type).Tsv and must match the canonical
     /// full-health ship prototype on every native campaign scene.
@@ -1349,6 +1352,12 @@ impl BattleCatalog {
                         .collect::<HashSet<_>>().len() != mission.codex_reveals.len())
         {
             return Err(invalid("campaign Codex requires distinct real ship classes 0..22"));
+        }
+        if self.freeplay_initial.as_ref().is_some_and(|initial| initial.iter().any(|types|
+            types.is_empty() || types.iter().any(|&kind| kind >= 23) ||
+                types.iter().copied().collect::<HashSet<_>>().len() != types.len()))
+        {
+            return Err(invalid("campaign FreePlay needs two distinct nonempty faction ship pools"));
         }
         for mission in self.battles.iter().filter_map(|battle| battle.mission.as_ref()) {
             let mut unique = HashSet::new();
@@ -3642,18 +3651,17 @@ impl BattleCatalog {
         Some(types)
     }
 
-    /// Merge durable FreePlay unlocks into a supplied faction profile.
-    pub fn merge_freeplay_visibility(
-        &self, progress: &CampaignProgress<'_>, visible: &mut [Option<Vec<u8>>; 2],
+    /// Collect earned FreePlay ship classes across campaign catalogs.
+    pub fn collect_freeplay_unlocks(
+        &self, progress: &CampaignProgress<'_>, unlocked: &mut [Vec<u8>; 2],
     ) {
         for mission in self.battles.iter().filter_map(|battle| battle.mission.as_ref()) {
             let Some(result) = progress.missions.get(mission.id.as_str()) else { continue };
             for reveal in &mission.freeplay_reveals {
                 if reveal.on.grants_visibility(result) {
-                    if let Some(types) = visible[(reveal.side - 1) as usize].as_mut() {
-                        if !types.contains(&reveal.ship_type) {
-                            types.push(reveal.ship_type);
-                        }
+                    let types = &mut unlocked[(reveal.side - 1) as usize];
+                    if !types.contains(&reveal.ship_type) {
+                        types.push(reveal.ship_type);
                     }
                 }
             }
