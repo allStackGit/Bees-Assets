@@ -247,6 +247,53 @@ def package_policy_runtime(destination: Path) -> None:
         shutil.copy2(ROOT / name, target)
 
 
+STOCK_FREEPLAY_ROLES = {
+    "configuration": "stock_configuration",
+    "collision_matrix": "stock_collision_matrix",
+}
+CARRIER_STOCK_KEYS = (
+    "CarrierSquadCount", "CarrierCarryDroneMax", "CarrierCarryStrikerMax",
+)
+
+
+def stock_freeplay_reference(data: dict) -> dict:
+    if not isinstance(data, dict) or set(data) != STOCK_FREEPLAY_ROLES.keys():
+        raise ValueError("stock FreePlay needs a configuration and a collision matrix")
+    return data
+
+
+def stock_configuration(data: dict, *, packaged: bool = False) -> dict:
+    if not isinstance(data, dict):
+        raise ValueError("stock FreePlay configuration must be a JSON object")
+    rotation = data.get("RotationMultiplier")
+    if type(rotation) is not int or not 1 <= rotation <= 2**31 - 1:
+        raise ValueError("invalid stock FreePlay RotationMultiplier")
+    result = {"RotationMultiplier": rotation}
+    if any(key in data for key in CARRIER_STOCK_KEYS):
+        counts = [data.get(key) for key in CARRIER_STOCK_KEYS]
+        if (any(type(value) is not int or value < 0 for value in counts) or
+                counts[0] > 4096 or max(counts[1:]) > 4 or
+                counts[0] * sum(counts[1:]) > 4096):
+            raise ValueError("invalid stock FreePlay Carrier capacity")
+        result.update(zip(CARRIER_STOCK_KEYS, counts))
+    if packaged and data != result:
+        raise ValueError("packaged stock FreePlay configuration contains unrelated settings")
+    return result
+
+
+def stock_collision_matrix(data: dict) -> dict:
+    if (not isinstance(data, dict) or data.get("schema_version") != 1 or
+            type(data.get("schema_version")) is not int):
+        raise ValueError("invalid stock FreePlay collision matrix schema")
+    rows = data.get("rows")
+    if (not isinstance(rows, list) or len(rows) != 32 or
+            any(type(row) is not int or not 0 <= row < 2**32 for row in rows) or
+            any(((rows[a] >> b) & 1) != ((rows[b] >> a) & 1)
+                for a in range(32) for b in range(a + 1, 32))):
+        raise ValueError("stock FreePlay collision matrix must have 32 reciprocal rows")
+    return {"schema_version": 1, "rows": rows}
+
+
 def package_game_library(
     destination: Path, library: Path, *,
     include_policies: bool = False, python_command: str = "python3",
@@ -275,6 +322,7 @@ def package_game_library(
         copied_manifests = set()
     pending = [(library.name, "library")]
     copied: dict[str, str] = {}
+    stock_files: dict[Path, bytes] = {}
     has_policy = False
 
     def catalog_config(value: str, label: str) -> str:
@@ -358,6 +406,21 @@ def package_game_library(
         if kind == "library":
             if data.get("library_schema") != 1 or not isinstance(data.get("games"), list):
                 raise ValueError("Native game library schema is invalid")
+            if data.get("stock_freeplay") is not None:
+                assets = stock_freeplay_reference(data["stock_freeplay"])
+                for key, role in STOCK_FREEPLAY_ROLES.items():
+                    relative = catalog_config(assets[key], "stock FreePlay " + key)
+                    stock_file = (source.parent / relative).resolve(strict=True)
+                    if not stock_file.is_relative_to(source_root) or not stock_file.is_file():
+                        raise ValueError("stock FreePlay asset escaped its library")
+                    payload = json.loads(stock_file.read_text(encoding="utf-8-sig"))
+                    frozen = (stock_configuration(payload) if key == "configuration"
+                              else stock_collision_matrix(payload))
+                    contents = (json.dumps(frozen, indent=2) + "\n").encode("utf-8")
+                    digest = hashlib.sha256(contents).hexdigest()
+                    path_in_release = Path("source-assets") / f"{digest}-{role}.json"
+                    stock_files[path_in_release] = contents
+                    assets[key] = path_in_release.as_posix()
             for game in data["games"]:
                 if game["kind"] not in ("campaign", "challenge", "battle"):
                     raise ValueError("Unknown native game library item")
@@ -459,6 +522,12 @@ def package_game_library(
         else:
             shutil.copy2(source, output)
         copied[label] = kind
+    for relative, contents in stock_files.items():
+        asset = destination / relative
+        if asset.exists() and asset.read_bytes() != contents:
+            raise ValueError("packaged stock FreePlay asset conflicts with a library file")
+        asset.parent.mkdir(parents=True, exist_ok=True)
+        asset.write_bytes(contents)
     return has_policy
 
 
@@ -522,6 +591,15 @@ def package_extra_career_library(
         }
     menu_path = destination / "native-library.json"
     menu = json.loads(menu_path.read_text(encoding="utf-8"))
+    if extra.get("stock_freeplay") is not None:
+        stock = {key: kind + "/" + value for key, value in
+                 stock_freeplay_reference(extra["stock_freeplay"]).items()}
+        if menu.get("stock_freeplay") is None:
+            menu["stock_freeplay"] = stock
+        elif any((destination / path).read_bytes() !=
+                 (destination / menu["stock_freeplay"][key]).read_bytes()
+                 for key, path in stock.items()):
+            raise ValueError("packaged libraries disagree on stock FreePlay settings")
     staged = [entry.copy() for entry in entries]
     for entry in staged:
         if any(game["id"] == entry["id"] for game in menu["games"]):
@@ -823,10 +901,18 @@ def verify_presentation_assets(directory: Path, manifest: dict, inventory: dict)
 
 def validate_packaged_library(data: dict) -> list[dict]:
     """Apply the desktop library's entry contract to the delivered menu."""
-    if (not isinstance(data, dict) or set(data) != {"library_schema", "games"} or
-            type(data["library_schema"]) is not int or data["library_schema"] != 1 or
-            not isinstance(data["games"], list) or not 1 <= len(data["games"]) <= 100):
+    if (not isinstance(data, dict) or set(data) - {"library_schema", "games", "stock_freeplay"} or
+            type(data.get("library_schema")) is not int or data["library_schema"] != 1 or
+            not isinstance(data.get("games"), list) or not 1 <= len(data["games"]) <= 100):
         raise ValueError("packaged native library requires 1..100 entries and schema 1")
+    if data.get("stock_freeplay") is not None:
+        stock = stock_freeplay_reference(data["stock_freeplay"])
+        for relative in stock.values():
+            if (not isinstance(relative, str) or not relative or '\\' in relative or
+                    ":" in relative or relative.startswith(("/", "./")) or
+                    ".." in PurePosixPath(relative).parts or
+                    PurePosixPath(relative).suffix != ".json"):
+                raise ValueError("invalid packaged stock FreePlay path")
     seen = set()
     for item in data["games"]:
         if not isinstance(item, dict) or set(item) - {
@@ -1031,6 +1117,10 @@ def verify_native_package(directory: Path) -> dict:
         data = json.loads(file.read_text(encoding="utf-8"))
         if kind == "library":
             games = validate_packaged_library(data)
+            if data.get("stock_freeplay") is not None:
+                for key, relative in data["stock_freeplay"].items():
+                    pending.append((owned_link(file, relative, "stock FreePlay " + key),
+                                    STOCK_FREEPLAY_ROLES[key]))
             for item in games:
                 game_kind = item["kind"]
                 source = owned_link(file, item["config"], "game configuration")
@@ -1079,6 +1169,11 @@ def verify_native_package(directory: Path) -> dict:
                 if model.parent not in policies:
                     verify_policy_package(model.parent)
                     policies.add(model.parent)
+        elif kind == "stock_configuration":
+            stock_configuration(data, packaged=True)
+        elif kind == "stock_collision_matrix":
+            if stock_collision_matrix(data) != data:
+                raise ValueError("packaged stock collision matrix contains unrelated fields")
         elif kind not in ("scene", "stage_asset"):
             raise ValueError("unknown packaged native JSON dependency")
     validate_packaged_unlocks(games, {
