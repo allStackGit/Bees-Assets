@@ -4123,6 +4123,14 @@ impl CombatWorld {
         self.add_obstacle(obstacle, body)
     }
 
+    /// A generated box keeps the same collider path as an authored placement.
+    pub fn spawn_next_authored_box_obstacle(
+        &mut self, catalog: &BoxObstacleCatalog, prefab_name: &str,
+        pose: Pose, corners: [Vec2; 4],
+    ) -> Result<(), CombatWorldError> {
+        self.spawn_authored_box_obstacle(catalog, prefab_name, self.next_entity_id, pose, corners)
+    }
+
     /// Spawn the standalone authored concave Polygon Obstacle without
     /// treating its proximity sensor as a second damage collider.
     pub fn spawn_polygon_obstacle(

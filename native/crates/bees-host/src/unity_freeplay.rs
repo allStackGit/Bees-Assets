@@ -172,7 +172,7 @@ struct SquadMatch<'a> {
     ships: Vec<(i64, &'a SourceShip)>,
 }
 
-enum Terrain<'a> { None, ScaledBoxes, Named(&'a str) }
+enum Terrain<'a> { None, ScaledBoxes, Random, Named(&'a str) }
 
 #[derive(Deserialize)]
 struct LegacyEnvironment {
@@ -295,6 +295,7 @@ impl SourceLevel {
         };
         if name == "No" { return Ok(Terrain::None); }
         if !self.obstacle_list.is_empty() { return Ok(Terrain::ScaledBoxes); }
+        if name.is_empty() { return Ok(Terrain::Random); }
         Ok(Terrain::Named(name))
     }
 
@@ -875,7 +876,10 @@ pub(super) fn import(
     } else { None };
     let named_obstacle_count = named.as_ref().map_or(0, |terrain| terrain.walls.len());
     let fire_tank_count = named.as_ref().map_or(0, |terrain| terrain.fire_tanks.len());
-    if !matches!(terrain, Terrain::Named(_)) || named.is_some() {
+    let randomize_terrain = matches!(terrain, Terrain::Random) && !keep_template_obstacles;
+    let replace_terrain = matches!(terrain, Terrain::None | Terrain::ScaledBoxes) ||
+        named.is_some() || randomize_terrain;
+    if replace_terrain {
         // A second layout can refer to static IDs in the scene's original layout.
         if physical.native_layout.is_some() {
             return Err(invalid("replacement obstacles need a template with its geometry in the scene").into());
@@ -897,6 +901,9 @@ pub(super) fn import(
 
     scene_json["level_name"] = json!(level.name);
     scene_json["map_background"] = json!(backdrop);
+    if replace_terrain {
+        scene_json["randomize_static_obstacles"] = json!(randomize_terrain);
+    }
     scene_json["activate_fog_of_war"] = json!(stage_switch(level.fog_of_war, scene.activate_fog_of_war)?);
     let mining = stage_switch(level.mining, scene.activate_mining)?;
     scene_json["activate_mining"] = json!(mining);
@@ -1080,6 +1087,7 @@ pub(super) fn import(
         "restored_player_squads": player_plan.as_ref().map_or(0, |plan| plan.matches.len()),
         "player_tsv": used, "named_layout_obstacles": named_obstacle_count,
         "named_layout_fire_tanks": fire_tank_count,
+        "randomize_static_obstacles": scene_json["randomize_static_obstacles"].as_bool().unwrap_or(false),
         "map_background": backdrop, "randomize_mining_asteroids": randomize_mining,
         "collision_asteroid_timer": final_level.collision_asteroid_timer,
         "saved_scaled_obstacles": if matches!(terrain, Terrain::ScaledBoxes) {

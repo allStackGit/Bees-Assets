@@ -6,6 +6,8 @@ use bees_sim::geometry::Vec2;
 use bees_sim::simulation::RandomStream;
 use serde::Deserialize;
 
+use super::freeplay_terrain::random_coordinate;
+
 const PREFABS: &str = include_str!("../../../../assets/unity-freeplay-mining.json");
 
 #[derive(Deserialize)]
@@ -51,27 +53,11 @@ pub(super) fn spawn(
     let palette = PALETTE.get_or_init(load_palette).as_ref()
         .ok_or(CombatWorldError::InvalidObstacle)?;
     let half = (bounds.max - bounds.min) * 0.5;
-    let center = bounds.min + half;
     let inset = Vec2::new(half.x.floor() - 64.0, half.y.floor() - 64.0);
     let count = 1 + random.next_below(5);
     for _ in 0..count {
         let prototype = &palette[random.next_below(palette.len() as u64) as usize];
-        let mut position = center;
-        // Unity retries local coordinates up to 35 times; only centers,
-        // without collider padding or overlap avoidance, are sampled.
-        for _ in 0..35 {
-            let mut component = |distance: f32| {
-                let fraction = (random.next_u64() >> 40) as f32 / 16_777_216.0;
-                let sign = if random.next_below(2) == 0 { -1.0 } else { 1.0 };
-                fraction * distance * sign
-            };
-            position = center + Vec2::new(component(inset.x), component(inset.y));
-            if position != center && position.x > bounds.min.x && position.x < bounds.max.x &&
-                position.y > bounds.min.y && position.y < bounds.max.y
-            {
-                break;
-            }
-        }
+        let position = random_coordinate(random, bounds, inset);
         world.spawn_mining_asteroid(
             Pose { position, rotation_degrees: prototype.rotation_degrees },
             prototype.layer, prototype.health, Arc::clone(&prototype.outline),

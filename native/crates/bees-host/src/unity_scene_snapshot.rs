@@ -1481,6 +1481,7 @@ pub struct NativePhysicalScene {
     /// source-palette randomized physical asteroids at World creation.
     native_initial_full_asteroids: Option<usize>,
     randomize_mining_asteroids: bool,
+    randomize_static_obstacles: bool,
     // Native authored reserve classes: complete physical source prototypes,
     // deliberately excluded from the gameplay and training World.
     fleet_templates: Vec<NativeFleetTemplate>,
@@ -4248,7 +4249,8 @@ impl NativePhysicalScene {
         if !layout.remove_static_ids.is_empty() || !layout.add_static_boxes.is_empty() ||
             !layout.add_static_polygons.is_empty()
         {
-            self.has_obstacles = !self.source_static_discovery_values.is_empty();
+            self.has_obstacles = !self.source_static_discovery_values.is_empty() ||
+                self.randomize_static_obstacles || self.activate_collision_asteroids;
         }
         if !omitted_ship_ids.is_empty() {
             self.entities.retain(|entity|
@@ -5203,6 +5205,7 @@ impl NativePhysicalScene {
             squads,
             initial_full_asteroids: setup.initial_full_asteroids,
             randomize_mining_asteroids: self.randomize_mining_asteroids,
+            randomize_static_obstacles: self.randomize_static_obstacles,
             collision_asteroid_timer: None,
             spawn_map_geometry: Some((
                 self.bounds,
@@ -6422,6 +6425,7 @@ impl NativePhysicalScene {
             native_mission: None,
             native_initial_full_asteroids: None,
             randomize_mining_asteroids: false,
+            randomize_static_obstacles: false,
             bee_side: raw.bee_side,
             human_side: raw.human_side,
             source_frame_count: raw.source_frame_count,

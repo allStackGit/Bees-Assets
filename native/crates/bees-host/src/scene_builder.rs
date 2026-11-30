@@ -34,6 +34,7 @@ use crate::durable_connection::DurableHiveMindConnection;
 use crate::ship_specials::NativeAuthoredShipSpecial;
 use crate::scene_assets::NativeSceneAssets;
 
+mod freeplay_terrain;
 mod mining_field;
 
 /// Exactly the values obtained from a live authored ship. The original
@@ -230,6 +231,7 @@ pub struct NativeAuthoredLevel<M, A> {
     /// Exact scenario count, not a population estimate.
     pub initial_full_asteroids: usize,
     pub randomize_mining_asteroids: bool,
+    pub randomize_static_obstacles: bool,
     pub collision_asteroid_timer:
         Option<bees_gameplay::level_rules::NativeCollisionAsteroidTimerSpec>,
     /// Map-local asteroid spawn bounds; imported Unity Levels must supply
@@ -500,6 +502,11 @@ impl NativeSceneAssets {
             state.configure_campaign_dialogue(dialogue).map_err(NativeSceneBuildError::CampaignDialogue)?;
         }
         let mut world = World::new(authored.world_id, authored.seed, state);
+        if authored.randomize_static_obstacles {
+            freeplay_terrain::spawn(&mut world.state.combat, &mut world.random,
+                authored.broadphase_bounds, self.box_catalog(),
+            ).map_err(NativeSceneBuildError::Combat)?;
+        }
         if let Some(timer) = authored.collision_asteroid_timer {
             world.state.configure_collision_asteroid_timer(timer, &mut world.random)
                 .map_err(NativeSceneBuildError::CollisionAsteroidTimer)?;

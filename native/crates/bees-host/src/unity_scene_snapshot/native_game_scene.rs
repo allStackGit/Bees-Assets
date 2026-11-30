@@ -50,6 +50,9 @@ struct GameScene {
     /// Ordinary FreePlay spawns one source mining field at world setup.
     #[serde(default)]
     randomize_mining_asteroids: bool,
+    /// Generate Unity's ordinary FreePlay rectangle field during setup.
+    #[serde(default)]
+    randomize_static_obstacles: bool,
     /// Exact physical full asteroids already present at initial game
     /// creation. This is not an extra random spawn request; the authentic
     /// prefab, speed, movement and durability are explicitly authored.
@@ -1342,6 +1345,9 @@ impl NativePhysicalScene {
         {
             return Err(invalid("random mining requires enabled mining and an unfrozen, unplaced field"));
         }
+        if raw.randomize_static_obstacles && raw.policy_episode.is_some() {
+            return Err(invalid("random terrain requires an unfrozen discovery baseline"));
+        }
         let mut world_ids = ship_sides.keys().copied().collect::<HashSet<_>>();
         world_ids.extend(special_weapon_ids.iter().copied());
         for resource in raw.mining_asteroids {
@@ -1626,12 +1632,13 @@ impl NativePhysicalScene {
             activate_hivemind: Some(raw.activate_hivemind),
             hivemind_initial_command_delay_seconds:
                 Some(raw.hivemind_initial_command_delay_seconds),
-            has_obstacles: false,
+            has_obstacles: raw.randomize_static_obstacles || raw.activate_collision_asteroids,
             command_settings: settings,
             entities,
             native_mission: raw.mission,
             native_initial_full_asteroids: Some(raw.initial_random_full_asteroids),
             randomize_mining_asteroids: raw.randomize_mining_asteroids,
+            randomize_static_obstacles: raw.randomize_static_obstacles,
             fleet_templates,
             fleet_template_squads,
             // Apply explicitly authored initial static layout before
