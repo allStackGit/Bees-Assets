@@ -2522,6 +2522,8 @@ struct ImportedFreeplayTracking {
     baseline: String,
     side: i32,
     ships: Vec<ImportedFreeplayShip>,
+    #[serde(default)]
+    tracks_saved_squads: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2530,6 +2532,8 @@ struct ImportedFreeplayShip {
     source_id: i64,
     battle_id: i64,
     ship_type: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    saved_squad_id: Option<i64>,
 }
 
 #[cfg(feature = "client")]

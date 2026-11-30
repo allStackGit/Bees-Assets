@@ -1275,6 +1275,35 @@ impl UnityFreeplayHistory {
         !self.fleet_ships.is_empty() || !self.squads.is_empty()
     }
 
+    fn lifetime_totals(&self, progress: &ImportedFreeplayProgress) -> Value {
+        let ships = self.fleet_ships.iter().map(|(&id, base)| {
+            let native = progress.fleet_ships.get(&id);
+            let kills = native.map_or(Some(0), |entry| entry.kills)
+                .map(|kills| base.kills.saturating_add(kills));
+            (id, json!({
+                "battles_fought": base.fought.saturating_add(native.map_or(0, |entry| entry.battles_fought)),
+                "battles_won": base.won.saturating_add(native.map_or(0, |entry| entry.battles_won)),
+                "minerals_mined": base.minerals.saturating_add(native.map_or(0, |entry| entry.minerals_mined)),
+                "kills": kills, "lost": base.dead == 1 || native.is_some_and(|entry| entry.lost),
+            }))
+        }).collect::<BTreeMap<_, _>>();
+        let squads = self.squads.iter().map(|(&id, base)| {
+            let native = progress.squads.get(&id);
+            let kills = native.map_or(Some(0), |entry| entry.kills)
+                .map(|kills| base.stats.kills.saturating_add(kills));
+            (id, json!({
+                "battles_fought": base.stats.battles_fought.saturating_add(native.map_or(0, |entry| entry.battles_fought)),
+                "battles_won": base.stats.battles_won.saturating_add(native.map_or(0, |entry| entry.battles_won)),
+                "ships_lost": base.stats.ships_lost.saturating_add(native.map_or(0, |entry| entry.ships_lost)),
+                "kills": kills,
+            }))
+        }).collect::<BTreeMap<_, _>>();
+        json!({
+            "fleet_ships": ships, "squads": squads,
+            "native_squad_attribution_complete": progress.battles_without_squad_attribution == 0,
+        })
+    }
+
     fn read_fleet(
         &mut self, file: &Path, catalog: &bees_sim::ship_assets::ShipAssetCatalog,
     ) -> Result<HashMap<i64, ExternalFleetShip>, Box<dyn Error>> {
@@ -1312,8 +1341,10 @@ impl UnityFreeplayHistory {
 #[derive(Default, Serialize)]
 pub(super) struct ImportedFreeplayProgress {
     settled_battles: usize,
+    battles_without_squad_attribution: usize,
     replaced_hulls: usize,
     fleet_ships: BTreeMap<i64, OwnedFreeplayShipStats>,
+    squads: BTreeMap<i64, OwnedFreeplaySquadStats>,
 }
 
 #[derive(Serialize)]
@@ -1329,11 +1360,23 @@ struct OwnedFreeplayShipStats {
     lost: bool,
 }
 
+#[derive(Serialize)]
+struct OwnedFreeplaySquadStats {
+    side: i32,
+    battles_fought: u64,
+    battles_won: u64,
+    ships_lost: u64,
+    enemy_damage_done_tsv: u64,
+    damage_received_tsv: u64,
+    kills: Option<u64>,
+}
+
 impl ImportedFreeplayProgress {
     fn record_battle(&mut self, outcome: SettledOwnedFreeplay)
         -> io::Result<HashSet<i64>>
     {
         let mut dead = HashSet::new();
+        let mut fought_squads = HashSet::new();
         for ship in outcome.ships {
             let kind = ship.ship_type.ok_or_else(|| invalid("FreePlay result is missing a ship class"))?;
             let stats = self.fleet_ships.entry(ship.fleet_ship_id).or_insert(OwnedFreeplayShipStats {
@@ -1357,12 +1400,37 @@ impl ImportedFreeplayProgress {
             } else {
                 stats.kills = None;
             }
+            if let Some(&saved_squad_id) = outcome.saved_squads.get(&ship.fleet_ship_id) {
+                let squad = self.squads.entry(saved_squad_id).or_insert(OwnedFreeplaySquadStats {
+                    side: ship.side, battles_fought: 0, battles_won: 0, ships_lost: 0,
+                    enemy_damage_done_tsv: 0, damage_received_tsv: 0, kills: Some(0),
+                });
+                if squad.side != ship.side {
+                    return Err(invalid("an imported FreePlay squad changed faction across battles"));
+                }
+                if fought_squads.insert(saved_squad_id) {
+                    squad.battles_fought = squad.battles_fought.saturating_add(1);
+                    squad.battles_won = squad.battles_won.saturating_add(
+                        u64::from(outcome.winner == Some(ship.side)));
+                }
+                squad.ships_lost = squad.ships_lost.saturating_add(u64::from(ship.is_dead == Some(true)));
+                if let Some(combat) = ship.combat {
+                    squad.enemy_damage_done_tsv = squad.enemy_damage_done_tsv
+                        .saturating_add(combat.enemy_tsv_damage_done);
+                    squad.damage_received_tsv = squad.damage_received_tsv
+                        .saturating_add(combat.tsv_damage_received);
+                    squad.kills = squad.kills.zip(combat.source_kills).map(|(a, b)| a.saturating_add(b));
+                } else {
+                    squad.kills = None;
+                }
+            }
             if ship.is_dead == Some(true) {
                 dead.insert(ship.fleet_ship_id);
                 stats.lost = true;
             }
         }
         self.settled_battles += 1;
+        self.battles_without_squad_attribution += usize::from(!outcome.tracks_saved_squads);
         Ok(dead)
     }
 }
@@ -1371,6 +1439,8 @@ struct SettledOwnedFreeplay {
     seed: u64,
     winner: Option<i32>,
     ships: Vec<super::CampaignFleetShipOutcome>,
+    saved_squads: HashMap<i64, i64>,
+    tracks_saved_squads: bool,
 }
 
 impl ImportedFreeplayFleet {
@@ -1538,10 +1608,12 @@ impl ImportedFreeplayFleet {
             .ok_or_else(|| invalid("this library has no imported Unity FreePlay fleet"))?;
         let baseline = fleet.baseline()?;
         let progress = fleet.project_battles(save_root, &baseline, &catalog)?;
+        let lifetime = fleet.unity_history.as_ref().map(|history| history.lifetime_totals(&progress));
         println!("{}", serde_json::to_string_pretty(&json!({
             "kind": "native_freeplay_fleet_status",
             "native_progress": progress,
             "unity_history": fleet.unity_history,
+            "lifetime_totals": lifetime,
             "living_squads": fleet.squads,
             "living_reserves": fleet.reserve.iter().map(|ship| json!({
                 "fleet_ship_id": ship.id, "ship_type": ship.kind,
@@ -1704,9 +1776,15 @@ fn owned_freeplay_result(path: &Path, baseline: &str)
             return Err(invalid("archived FreePlay result has an invalid tracked hull").into());
         }
     }
+    let saved_squads = owner.ships.iter().filter_map(|ship|
+        ship.saved_squad_id.map(|saved| (ship.source_id, saved))
+    ).collect::<HashMap<_, _>>();
     let seed = config.levels.first().and_then(|level| level.seed)
         .ok_or_else(|| invalid("archived FreePlay result has no original seed"))?;
-    Ok(Some(SettledOwnedFreeplay { seed, winner, ships: outcome.ships }))
+    Ok(Some(SettledOwnedFreeplay {
+        seed, winner, ships: outcome.ships, saved_squads,
+        tracks_saved_squads: owner.tracks_saved_squads,
+    }))
 }
 
 fn original_hull_supply(hull: &Value) -> Option<u64> {
@@ -2278,15 +2356,18 @@ fn prepare_freeplay(
     }
 
     if let (Some(baseline), Some(plan)) = (tracking_baseline, &player_plan) {
-        let ships = plan.matches.iter().flat_map(|squad| &squad.ships)
-            .map(|(battle_id, source)| Ok(super::ImportedFreeplayShip {
+        let catalog = stage.ship_catalog();
+        let ships = plan.matches.iter().flat_map(|squad| {
+            squad.ships.iter().map(move |(battle_id, source)| Ok(super::ImportedFreeplayShip {
                 source_id: source.fleet_id.ok_or_else(|| invalid("tracked FreePlay hull lacks its original ID"))?,
                 battle_id: *battle_id,
-                ship_type: stage.ship_catalog().ships().iter().find(|kind| kind.name == source.ship_type)
+                ship_type: catalog.ships().iter().find(|kind| kind.name == source.ship_type)
                     .ok_or_else(|| invalid("tracked FreePlay hull lacks its original ship class"))?.ship_type,
-            })).collect::<io::Result<Vec<_>>>()?;
+                saved_squad_id: squad.saved.id,
+            }))
+        }).collect::<io::Result<Vec<_>>>()?;
         document["imported_freeplay_fleet"] = serde_json::to_value(super::ImportedFreeplayTracking {
-            baseline, side: player_side, ships,
+            baseline, side: player_side, ships, tracks_saved_squads: true,
         })?;
     }
 
