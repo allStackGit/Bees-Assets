@@ -868,10 +868,26 @@ function lateTinyBrainsReceipt(job,report,raw,rule) {
         conflictingEvaluationReceipt(job,receipt))return null;
     return receipt;
 }
-function finalEvaluationPending(snapshot,job,observedAt) {
-    if(!missingFinalEvaluationRules(job).length&&
-        !(terminalTinyBrainsBacklog(job)&&job.evaluation_monitor.include_final===false))
-        return false;
+function finalEvaluationPending(snapshot,job,observedAt,history) {
+    let pending=missingFinalEvaluationRules(job).length>0;
+    if(terminalTinyBrainsBacklog(job)) {
+        if(job.evaluation_monitor.include_final===false)pending=true;
+        else if(!pending) {
+            // The candidate cache can commit before the archive append.
+            // Keep terminal Inspect eligible until the actual final receipt
+            // has been acknowledged by the durable evaluation history.
+            const cohort=job.evaluation_candidates?.find(row=>
+                row.checkpoint_sha256===job.checkpoint_model_sha256);
+            pending=evaluationRules(activeEvaluation(job)).some(rule=>{
+                if(!cohort?.receipts?.[rule.suite_id])return false;
+                try {
+                    return history.latestAccepted(job,rule.suite_id)?.checkpoint_sha256!==
+                        job.checkpoint_model_sha256;
+                }catch {return true;}
+            });
+        }
+    }
+    if(!pending)return false;
     const releasedAt=Date.parse(job.capacity_released_at);
     if(!Number.isFinite(releasedAt)||observedAt<releasedAt)return false;
     let deadline=releasedAt+FINAL_EVALUATION_GRACE_MS;
@@ -3116,7 +3132,7 @@ class ExperimentHub {
             return job.project_id===projectId&&job.assigned_machine_id===machineId&&
                 evaluationRules(activeEvaluation(job)).some(rule=>rule.suite_id===suiteId)&&
                 UUID.test(job.dispatch_id||'')&&UUID.test(job.artifact_lineage_root_id||job.id)&&
-                (finalEvaluationPending(snapshot,job,observedAt)&&snapshot.reservations.some(lease=>
+                (finalEvaluationPending(snapshot,job,observedAt,this.evaluationHistory)&&snapshot.reservations.some(lease=>
                     lease.id===job.lease_id&&lease.job_id===job.id&&lease.machine_id===machineId&&
                     lease.status==='released'&&lease.released_at)||
                 (job.status==='running'&&observed?.dispatch_id===job.dispatch_id&&
@@ -3176,7 +3192,7 @@ class ExperimentHub {
     hasPendingFinalEvaluations() {
         const snapshot=this.snapshot(),observedAt=Date.now();
         return snapshot.jobs.some(job=>
-            finalEvaluationPending(snapshot,job,observedAt));
+            finalEvaluationPending(snapshot,job,observedAt,this.evaluationHistory));
     }
     // Historical audits are read-only comparison sources, not native jobs.
     // Keep them out of lifecycle, scheduling, reservation and promotion state.
@@ -5368,7 +5384,7 @@ class ExperimentHub {
                 !j.capacity_released_at&&
                 ['finished','stopped'].includes(j.status)||
              j.dispatch_id&&supportsEvaluation(machine.evaluation_suites,j)&&
-                finalEvaluationPending(snapshot,j,observedAt)||
+                finalEvaluationPending(snapshot,j,observedAt,this.evaluationHistory)||
              j.dispatch_id&&j.status==='finished'&&
                 Boolean(j.checkpoint_reinspection_requested_at)||
              j.status==='waiting_adapter'&&
@@ -5411,7 +5427,7 @@ class ExperimentHub {
                 l.job_id===job.id&&l.project_id===job.project_id&&
                 l.machine_id===machineId&&(l.status==='acknowledged'||
                     (l.status==='released'&&l.released_at&&
-                        (finalEvaluationPending(snapshot,job,observedAt)||
+                        (finalEvaluationPending(snapshot,job,observedAt,this.evaluationHistory)||
                          Boolean(job.checkpoint_reinspection_requested_at)))));
             if(!lease)continue;
             const adapterInstalled=machine.installed_projects.includes(job.project_id);

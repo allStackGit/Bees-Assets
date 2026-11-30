@@ -500,8 +500,9 @@ def poll_checkpoint(args, project, suite, receipt_suite, find_checkpoint,
                 if not checkpoint:
                     continue
                 update, file = checkpoint[:2]
-                coordinate = checkpoint[2] if len(checkpoint) > 2 else update
                 is_final = "final_checkpoint_sha256" in job and update == 10**16
+                coordinate = (checkpoint[2] if len(checkpoint) > 2 else
+                              job.get("final_steps_completed") if is_final else update)
                 if not is_final:
                     previous = cursor[dispatch]
                     if update <= previous or (previous > 0 and
@@ -509,7 +510,8 @@ def poll_checkpoint(args, project, suite, receipt_suite, find_checkpoint,
                         continue
                     # Establish a durable cursor without evaluating the first
                     # available checkpoint when the baseline is disabled.
-                    if previous == 0 and job.get("include_baseline", True) is False:
+                    if (previous == 0 and not job.get("archived_evaluation")
+                        and job.get("include_baseline", True) is False):
                         cursor[dispatch] = update
                         continue
                     interval = job.get("min_minutes_between_evaluations")
@@ -713,15 +715,19 @@ def poll_batch(args, project, suites, find_checkpoint, evaluate_checkpoint,
                 for sid, (_, receipt_suite) in ordered:
                     job = target_sets[sid][dispatch]
                     destination = args.receipt_root / f"{dispatch}.{sid}.json"
+                    observation_job = dict(job)
+                    if job.get("drain_checkpoint_backlog"):
+                        observation_job.pop("final_checkpoint_sha256", None)
                     if not passed_receipt(
-                        destination, dispatch, receipt_suite, job, definitions[sid]):
+                        destination, dispatch, receipt_suite, observation_job, definitions[sid]):
                         break
                     seen.append(json.loads(read_bounded(destination, 4096))[
                         "checkpoint_sha256"])
                 else:
                     if len(set(seen)) == 1 and (
                         not jobs[0].get("monitor_only") or
-                        "final_checkpoint_sha256" in jobs[0]
+                        "final_checkpoint_sha256" in jobs[0] and
+                        seen[0] == jobs[0]["final_checkpoint_sha256"]
                     ):
                         continue
                 cadence = jobs[0].get("every_n_checkpoints", 1)
@@ -734,14 +740,16 @@ def poll_batch(args, project, suites, find_checkpoint, evaluate_checkpoint,
                 if not checkpoint:
                     continue
                 update, file = checkpoint[:2]
-                coordinate = checkpoint[2] if len(checkpoint) > 2 else update
                 is_final = "final_checkpoint_sha256" in jobs[0] and update == 10**16
+                coordinate = (checkpoint[2] if len(checkpoint) > 2 else
+                              jobs[0].get("final_steps_completed") if is_final else update)
                 if not is_final:
                     previous = cursor[dispatch]
                     if update <= previous or (previous > 0 and
                                               update - previous < cadence):
                         continue
-                    if previous == 0 and jobs[0].get("include_baseline", True) is False:
+                    if (previous == 0 and not any(job.get("archived_evaluation") for job in jobs)
+                            and jobs[0].get("include_baseline", True) is False):
                         cursor[dispatch] = update
                         continue
                     interval = jobs[0].get("min_minutes_between_evaluations")

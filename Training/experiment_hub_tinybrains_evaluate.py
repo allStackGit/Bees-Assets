@@ -2,7 +2,7 @@
 """Evaluate trusted TinyBrains checkpoints against immutable benchmark opponents."""
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import hashlib
 import json
 import re
@@ -350,23 +350,31 @@ def _evaluate(checkpoint, digest, suite, work, *, on_result=None, workers=1):
         # Keep at most one match per allocated CPU in flight, and aggregate
         # outcomes in the original suite order on the calling thread.
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            pending = []
-            next_job = iter(jobs)
+            pending = {}
+            results = {}
+            next_job = iter(enumerate(jobs))
+            def submit_next():
+                item = next(next_job, None)
+                if item is not None:
+                    index, job = item
+                    pending[pool.submit(play, job)] = index
             for _ in range(workers):
-                job = next(next_job, None)
-                if job is not None:
-                    pending.append(pool.submit(play, job))
+                submit_next()
             try:
                 while pending:
-                    result = pending.pop(0).result()
-                    record(result)
-                    job = next(next_job, None)
-                    if job is not None:
-                        pending.append(pool.submit(play, job))
+                    finished, _ = wait(pending, return_when=FIRST_COMPLETED)
+                    for future in finished:
+                        results[pending.pop(future)] = future.result()
+                    # Refill whichever worker finished, even if an earlier
+                    # match is still running on the other CPU.
+                    for _ in finished:
+                        submit_next()
             except BaseException:
                 for future in pending:
                     future.cancel()
                 raise
+        for index in range(len(jobs)):
+            record(results[index])
     if mixed:
         mixed_pins_ok(suite["opponents"], None)
     else:
