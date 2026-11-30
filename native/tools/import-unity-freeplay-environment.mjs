@@ -64,12 +64,41 @@ function staticObstacle(guid, layout) {
     return { ...asset.default_pose, health: asset.authored_health, shape };
 }
 
+function stageNumber(property) {
+    const entries = [...stage.matchAll(new RegExp(
+        'propertyPath: ' + property + '\\r?\\n +value: (\\d+)\\r?$', 'gm'))];
+    if (entries.length !== 1) throw new Error('Missing or ambiguous Stage override: ' + property);
+    return Number(entries[0][1]);
+}
+
+const collisionDirectory = path.join(prefabs, 'Collision Asteroids');
+const collisionPrefabs = new Map();
+for (const file of fs.readdirSync(collisionDirectory)) {
+    const match = /^Asteroid (\d+)\.prefab\.meta$/.exec(file);
+    if (!match) continue;
+    const metadata = fs.readFileSync(path.join(collisionDirectory, file), 'utf8');
+    const guid = /^guid: ([0-9a-f]{32})\r?$/m.exec(metadata)?.[1];
+    if (!guid || collisionPrefabs.has(guid)) throw new Error('Invalid asteroid metadata: ' + file);
+    collisionPrefabs.set(guid, Number(match[1]));
+}
+const asteroidStage = {
+    minimum_seconds: stageNumber('AsteroidMinimumSpawnRate'),
+    maximum_seconds: stageNumber('AsteroidMaxSpawnRate'),
+    max_speed_exclusive: stageNumber('AsteroidMaxSpeed'),
+    prefab_numbers: listedGuids('CollisionAsteroidPrefabs').map(guid => {
+        const number = collisionPrefabs.get(guid);
+        if (!number) throw new Error('Unresolved collision asteroid: ' + guid);
+        return number;
+    }),
+};
+
 const encodedLayouts = layouts.map(([name, property]) => {
     const records = listedGuids(property).map(guid => staticObstacle(guid, name));
-    return '  ' + JSON.stringify(name) + ': [\n' +
-        records.map(record => '    ' + JSON.stringify(record)).join(',\n') + '\n  ]';
+    return '    ' + JSON.stringify(name) + ': [\n' +
+        records.map(record => '      ' + JSON.stringify(record)).join(',\n') + '\n    ]';
 });
-const data = '{\n' + encodedLayouts.join(',\n') + '\n}\n';
+const data = '{\n  "collision_asteroids": ' + JSON.stringify(asteroidStage) +
+    ',\n  "layouts": {\n' + encodedLayouts.join(',\n') + '\n  }\n}\n';
 if (process.argv.includes('--check')) {
     if (!fs.existsSync(output) || fs.readFileSync(output, 'utf8') !== data) {
         process.stderr.write('FreePlay environment differs from Unity source: ' + output + '\n');

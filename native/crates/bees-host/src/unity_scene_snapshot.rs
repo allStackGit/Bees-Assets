@@ -4807,6 +4807,7 @@ impl NativePhysicalScene {
         })?;
         authored.extraction = setup.extraction;
         authored.campaign_dialogue = setup.campaign_dialogue;
+        authored.collision_asteroid_timer = setup.collision_asteroid_timer;
         // Validate scripted ownership against the complete source roster
         // before wave extraction removes deferred squads from the initial
         // scene. Deferred orders activate only after real deployment.
@@ -5107,7 +5108,7 @@ impl NativePhysicalScene {
             entities: self.entities,
             squads,
             initial_full_asteroids: setup.initial_full_asteroids,
-            collision_asteroid_timer: setup.collision_asteroid_timer,
+            collision_asteroid_timer: None,
             spawn_map_geometry: Some((
                 self.bounds,
                 Vec2::new(

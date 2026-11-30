@@ -7,6 +7,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use bees_gameplay::level_rules::NativeCollisionAsteroidTimerSpec;
 use bees_host::scene_builder::NativeAuthoredEntity;
 use bees_host::unity_scene_snapshot::{NativeMapBackdrop, NativePhysicalScene,
     NativeLevelLayout, NativePlacedStaticBox, NativePlacedStaticPolygon};
@@ -174,6 +175,32 @@ struct SquadMatch<'a> {
 enum Terrain<'a> { None, ScaledBoxes, Named(&'a str) }
 
 #[derive(Deserialize)]
+struct LegacyEnvironment {
+    layouts: HashMap<String, Vec<LegacyStaticObstacle>>,
+    collision_asteroids: LegacyCollisionAsteroids,
+}
+
+#[derive(Deserialize)]
+struct LegacyCollisionAsteroids {
+    minimum_seconds: u32,
+    maximum_seconds: u32,
+    max_speed_exclusive: u32,
+    prefab_numbers: Vec<u8>,
+}
+
+impl LegacyCollisionAsteroids {
+    fn timer(&self, option: i32) -> NativeCollisionAsteroidTimerSpec {
+        let mut minimum_seconds = self.minimum_seconds.max(1);
+        let mut maximum_seconds = self.maximum_seconds.max(minimum_seconds);
+        if option >= 2 {
+            minimum_seconds = if option == 3 { 1 } else { (minimum_seconds / 2).max(1) };
+            maximum_seconds = (maximum_seconds / 2).max(minimum_seconds);
+        }
+        NativeCollisionAsteroidTimerSpec { minimum_seconds, maximum_seconds }
+    }
+}
+
+#[derive(Deserialize)]
 struct LegacyStaticObstacle {
     position: [f32; 2],
     rotation_degrees: f32,
@@ -228,19 +255,15 @@ impl SourceLevel {
         Ok(Terrain::Named(name))
     }
 
-    fn check_backdrop(&self, scene: &NativePhysicalScene) -> io::Result<()> {
-        let expected = match self.map_index {
-            -1 => return Ok(()),
+    fn backdrop(&self) -> io::Result<Option<NativeMapBackdrop>> {
+        Ok(Some(match self.map_index {
+            -1 => return Ok(None),
             0 => NativeMapBackdrop::Pluto,
             1 => NativeMapBackdrop::Neptune,
             2 => NativeMapBackdrop::Titania,
             3 => NativeMapBackdrop::Uranus,
             _ => return Err(invalid("unknown Unity FreePlay MapIndex")),
-        };
-        if scene.map_background != Some(expected) {
-            return Err(invalid("the native Stage backdrop differs from the saved Unity map"));
-        }
-        Ok(())
+        }))
     }
 
     fn match_opposition(
@@ -740,7 +763,7 @@ pub(super) fn import(
     {
         return Err(invalid("the native template must be an elimination battle with the saved player faction").into());
     }
-    level.check_backdrop(&scene)?;
+    let backdrop = level.backdrop()?.or(scene.map_background);
     let mut donors = Vec::new();
     for path in hull_sources {
         let root = path.parent().ok_or_else(|| invalid("native hull source has no asset directory"))?;
@@ -789,15 +812,15 @@ pub(super) fn import(
     }
 
     let mut layout = physical.native_layout.clone().unwrap_or_default();
+    let mut environment: LegacyEnvironment = serde_json::from_str(
+        include_str!("../../../assets/unity-freeplay-environment.json"),
+    )?;
     let terrain = level.terrain()?;
     let named = if let Terrain::Named(name) = terrain {
         if keep_template_obstacles {
             None
         } else {
-            let mut layouts: HashMap<String, Vec<LegacyStaticObstacle>> = serde_json::from_str(
-                include_str!("../../../assets/unity-freeplay-environment.json"),
-            )?;
-            Some(layouts.remove(name).ok_or_else(|| invalid(format!(
+            Some(environment.layouts.remove(name).ok_or_else(|| invalid(format!(
                 "saved obstacle layout {name:?} needs authored native geometry and --keep-template-obstacles",
             )))?)
         }
@@ -835,6 +858,7 @@ pub(super) fn import(
     document["levels"][0]["native_layout"] = serde_json::to_value(&layout)?;
 
     scene_json["level_name"] = json!(level.name);
+    scene_json["map_background"] = json!(backdrop);
     scene_json["activate_fog_of_war"] = json!(stage_switch(level.fog_of_war, scene.activate_fog_of_war)?);
     let mining = stage_switch(level.mining, scene.activate_mining)?;
     scene_json["activate_mining"] = json!(mining);
@@ -846,20 +870,25 @@ pub(super) fn import(
         _ => return Err(invalid("unknown Unity collision asteroid option").into()),
     };
     scene_json["activate_collision_asteroids"] = json!(asteroids);
-    if !asteroids {
+    if !asteroids || level.asteroid_option > 0 {
         scene_json["full_collision_asteroids"] = json!([]);
         scene_json["initial_random_full_asteroids"] = json!(0);
         document["levels"][0]["initial_full_asteroids"] = json!(0);
-        document["levels"][0]["collision_asteroid_timer"] = Value::Null;
-    } else if level.asteroid_option > 0 {
-        let mut timer = physical.collision_asteroid_timer
-            .ok_or_else(|| invalid("asteroid-enabled Unity levels need the authored Stage spawn rate"))?;
-        if level.asteroid_option >= 2 {
-            timer.minimum_seconds = if level.asteroid_option == 3 { 1 }
-                else { (timer.minimum_seconds / 2).max(1) };
-            timer.maximum_seconds = (timer.maximum_seconds / 2).max(timer.minimum_seconds);
+    }
+    let source_asteroids = (level.asteroid_option > 0).then_some(&environment.collision_asteroids);
+    if let Some(source) = source_asteroids {
+        let timer = source.timer(level.asteroid_option);
+        if !timer.valid() {
+            return Err(invalid("invalid source FreePlay asteroid cadence").into());
         }
         document["levels"][0]["collision_asteroid_timer"] = serde_json::to_value(timer)?;
+        document["fragment_spawn"]["asteroid_max_speed_exclusive"] = json!(source.max_speed_exclusive);
+        document["fragment_spawn"]["training_health_ratio"] = Value::Null;
+        if config.native_stage.is_some() {
+            document["native_stage"]["asteroid_prefab_numbers"] = json!(source.prefab_numbers);
+        }
+    } else if !asteroids {
+        document["levels"][0]["collision_asteroid_timer"] = Value::Null;
     }
     move_fleet(&mut scene_json, &scene, 3 - level.side, level.user_starting_position)?;
     move_fleet(&mut scene_json, &scene, level.side, level.ai_starting_position)?;
@@ -895,7 +924,15 @@ pub(super) fn import(
         (&config.stage_palette, SAVED_LEVEL_PALETTE, "stage_palette"),
     ] {
         if let Some(original) = original {
-            bundled.push((PathBuf::from(output), draft.asset(original)?.to_vec()));
+            let bytes = match (key, source_asteroids) {
+                ("stage_palette", Some(source)) => serde_json::to_vec(&json!({
+                    "schema_version": 1, "stage_name": config.stage_name,
+                    "asteroid_max_speed_exclusive": source.max_speed_exclusive,
+                    "prefab_numbers": source.prefab_numbers,
+                }))?,
+                _ => draft.asset(original)?.to_vec(),
+            };
+            bundled.push((PathBuf::from(output), bytes));
             document[key] = json!(output);
         }
     }
@@ -906,10 +943,13 @@ pub(super) fn import(
     })?;
     let final_config: RunConfig = serde_json::from_value(document.clone())?;
     let mut variant = SavedFreeplayVariant { run: document, assets: bundled };
+    let imported_stage = source_asteroids.map(|_| load_frozen_freeplay_stage(&final_config, &variant.assets))
+        .transpose()?;
     let mut final_level = final_config.levels.into_iter().next()
         .ok_or_else(|| invalid("converted FreePlay run has no level"))?;
-    let result = parse_frozen_freeplay_scene(&variant, &final_level, &stage)?;
-    level.match_opposition(&result, &stage)?;
+    let stage = imported_stage.as_ref().unwrap_or(&stage);
+    let result = parse_frozen_freeplay_scene(&variant, &final_level, stage)?;
+    level.match_opposition(&result, stage)?;
     if let Some(plan) = &player_plan {
         if authored_freeplay_side(&result) != Some(player_side) {
             return Err(invalid("restored Unity fleet lost its player command authority").into());
@@ -973,6 +1013,8 @@ pub(super) fn import(
         "restored_opponent_slots": restored_slots,
         "restored_player_squads": player_plan.as_ref().map_or(0, |plan| plan.matches.len()),
         "player_tsv": used, "legacy_layout_obstacles": named_obstacle_count,
+        "map_background": backdrop,
+        "collision_asteroid_timer": final_level.collision_asteroid_timer,
         "saved_scaled_obstacles": if matches!(terrain, Terrain::ScaledBoxes) {
             layout.add_static_boxes.len()
         } else { 0 },
