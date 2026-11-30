@@ -2175,6 +2175,7 @@ const USAGE: &str = "Usage: bees [play|run|serve] <run.json> [--output-dir <new-
        bees import-unity-freeplay <levels.json> --level <id> --output-dir <library-saves> [--template <run.json>] [--campaign-catalog <catalog.json>] [--keep-template-obstacles] [--enemy-squads <squads.json> --enemy-fleet <fleet.json>]
            [--unity-configuration <configuration.json>] [--collision-matrix <collision-matrix.json>]
            [--player-squads <squads.json> --player-fleet <fleet.json> --deploy <id,id,...>] [--hull-source <run.json>]...
+       bees import-unity-freeplay-fleet <fleet.json> --squads <squads.json> --output-dir <library-saves>
        bees import-unity-fleet-history <catalog.json> --output-dir <new-career-dir> --side <1|2> --fleet <fleet.json> --squads <squads.json> [--restore-owned] [--progress <user-progress.json> [--resume [--outcomes <level-outcomes.json>]]]
        bees build <catalog.json> --output-dir <battle-runs> --side <n> --ship-type <n> --squad <saved-id>
        bees build-batch <catalog.json> --output-dir <battle-runs> --side <1|2> --ship-type <n> --squad <saved-id|0> --count <1-256>
@@ -2734,6 +2735,21 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         let output = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
         if args.next().is_some() { return Err(invalid(USAGE).into()); }
         UnityLibraryProgress::import(&source, &output)?;
+        return Ok(());
+    }
+    #[cfg(feature = "client")]
+    if first == "import-unity-freeplay-fleet" {
+        let fleet = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
+        let mut field = |name: &str| {
+            if args.next().is_none_or(|flag| flag != name) { return Err(invalid(USAGE)); }
+            args.next().map(PathBuf::from).ok_or_else(|| invalid(USAGE))
+        };
+        let squads = field("--squads")?;
+        let output = field("--output-dir")?;
+        if args.next().is_some() { return Err(invalid(USAGE).into()); }
+        unity_freeplay::ImportedFreeplayFleet::import(
+            unity_freeplay::FleetFiles { fleet: &fleet, squads: &squads }, &output,
+        )?;
         return Ok(());
     }
     #[cfg(feature = "client")]
@@ -8922,7 +8938,8 @@ fn run_library_host(settings: &NativeSavedHost, save_root: &Path,
 
 #[cfg(feature = "client")]
 fn choose_random_freeplay(
-    paths: &NativeLibraryStockFreeplay, stock: &OriginalGameSources, queen: Option<&Value>,
+    save_root: &Path, paths: &NativeLibraryStockFreeplay,
+    stock: &OriginalGameSources, queen: Option<&Value>,
     starting: Option<&unity_freeplay::StockStartingSettings>,
     visible_ships: &[Option<Vec<u8>>; 2], unlocked: [bool; 2],
 ) -> Result<Option<SavedFreeplayVariant>, Box<dyn Error>> {
@@ -8975,7 +8992,22 @@ fn choose_random_freeplay(
     }).collect::<Vec<_>>();
     let mut selected = 0;
     let Some(opposition) = select_library(&rows, &mut selected, false)? else { return Ok(None); };
-    let starting = if let Some(starting) = starting {
+    let mut imported = unity_freeplay::ImportedFreeplayFleet::load(save_root, &catalog)?
+        .filter(|fleet| fleet.has_squads(side));
+    let use_imported = if imported.is_some() {
+        let rows = ["Imported Unity FreePlay fleet", "Starting fleet"].map(|title|
+            BattleMenuRow { title, status: "", unlocked: true });
+        let mut selected = 0;
+        let Some(source) = select_library(&rows, &mut selected, false)? else { return Ok(None); };
+        source == 0
+    } else { false };
+    let starting = if use_imported {
+        let fleet = imported.take().ok_or_else(|| invalid("imported FreePlay roster is missing"))?;
+        let cap = starting.map(|settings| settings.supply_capacity(side));
+        let Some(fleet) = fleet.choose_fleet(side, cap, stock, queen, &catalog)?
+            else { return Ok(None); };
+        Some(fleet)
+    } else if let Some(starting) = starting {
         let Some(fleet) = starting.choose_fleet(side, stock, queen, &catalog)?
             else { return Ok(None); };
         Some(fleet)
@@ -9635,7 +9667,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                     let (stock, _) = stock_freeplay.as_ref()
                         .ok_or_else(|| invalid("random FreePlay needs original stock hulls"))?;
                     let Some(mut draft) = choose_random_freeplay(
-                        paths, stock, original_queen.as_ref(), stock_starting.as_ref(),
+                        save_root, paths, stock, original_queen.as_ref(), stock_starting.as_ref(),
                         &freeplay_visible_ships, random_freeplay_factions,
                     )? else { return Ok(()); };
                     if choose_freeplay_rosters(&mut draft, "Random FreePlay",
