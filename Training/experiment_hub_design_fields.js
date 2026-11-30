@@ -61,6 +61,7 @@ function fieldsFor(config,project) {
                 'training.colony_batch_size':[1,65536],
                 'training.rollout_batch_actions':[0,1048576],
                 'training.rollout_shard_actions':[0,1048576],
+                'training.completed_trajectory_pixels':[0,1000000000],
                 'training.checkpoint_every':[1,1000000],
                 'training.max_grad_norm':[0.000000001,1000000],
                 'training.entropy_coefficient':[0,1000000],
@@ -89,6 +90,8 @@ function fieldsFor(config,project) {
                     :TRAINING.test(joined)?'training':'environment',
                 label:joined==='training.checkpoint_every'
                     ?'Save training checkpoint every N PPO updates'
+                    :joined==='training.completed_trajectory_pixels'
+                    ?'Completed-trajectory board pixels per PPO update (0 = disabled)'
                     :key.replace(/_/g,' ').replace(/\b\w/g,c=>c.toUpperCase()),
                 type:typeof value==='boolean'?'boolean':integer?'integer':'number',
                 default:value,...(typeof value==='number'?{min,max}:{})});
@@ -112,6 +115,11 @@ function fieldsFor(config,project) {
                     label,type:'integer',default:0,min:0,max:1048576});
         }
     }
+    if(project==='tinybrains'&&base.training?.algorithm==='colony_ppo'&&
+        base.training.completed_trajectory_pixels===undefined)
+        fields.push({key:'training.completed_trajectory_pixels',section:'training',
+            label:'Completed-trajectory board pixels per PPO update (0 = disabled)',
+            type:'integer',default:0,min:0,max:1000000000});
     if(fields.length>128)throw Error('Installed configuration has too many editable fields.');
     return fields;
 }
@@ -133,6 +141,8 @@ function applyOverrides(config,project,overrides) {
             field.type==='integer'&&!Number.isSafeInteger(value)||
             value<field.min||value>field.max)
             throw Error('Invalid value for design parameter '+key+'.');
+        if(key==='training.completed_trajectory_pixels'&&value!==0&&value<65536)
+            throw Error('Completed-trajectory pixel budget must be 0 or at least 65536.');
         const segments=key.split('.');
         let target=root;
         for(const part of segments.slice(0,-1)) {
@@ -144,7 +154,7 @@ function applyOverrides(config,project,overrides) {
         if(!Object.hasOwn(target,segments.at(-1))&&
             !(project==='tinybrains'&&[
                 'training.colony_batch_size','training.rollout_batch_actions',
-                'training.rollout_shard_actions'].includes(key)&&
+                'training.rollout_shard_actions','training.completed_trajectory_pixels'].includes(key)&&
                 target.algorithm==='colony_ppo'))
             throw Error('Design parameter missing: '+key);
         target[segments.at(-1)]=value;

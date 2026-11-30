@@ -99,6 +99,10 @@ const TINYBRAINS_METRIC_CATALOG={
         'combat_kills_verified_matches','births_observed','deaths_observed',
         'population_peak','visible_food_mean','combat_exposure_fraction',
         'episodes_ended','terminal_rewards','carried_matches',
+        'completed_trajectory_pixels','completed_batch_pixels','collected_ant_decisions',
+        'completed_trajectories','completed_trajectory_turns','completed_trajectory_mean_turns',
+        'completed_buffer_states','completed_buffer_pixels','completed_buffer_actions',
+        'unfinished_trajectory_count','unfinished_trajectory_states',
         'collector_count','ppo_board_pixel_samples','ppo_max_board_cells',
         'ppo_packed_remote_behavior_states','rollout_onnx_calls',
         'rollout_onnx_batches','rollout_onnx_batched_states','rollout_onnx_states',
@@ -440,6 +444,11 @@ function recordedTinyBrainsMetrics(row,updateWall) {
         'collector_balance_trial_sps_gain','policy_lag_mean'])
         add(name,row[name],'scalar');
     add('gae_lambda',row.gae_lambda,'ratio');
+    for(const name of ['completed_trajectory_pixels','completed_batch_pixels','collected_ant_decisions',
+        'completed_trajectories','completed_trajectory_turns','completed_buffer_states',
+        'completed_buffer_pixels','completed_buffer_actions','unfinished_trajectory_count',
+        'unfinished_trajectory_states'])add(name,row[name],'count');
+    add('completed_trajectory_mean_turns',row.completed_trajectory_mean_turns,'scalar');
     for(const name of ['gae_trajectory_count','gae_trajectory_turns_min',
         'gae_trajectory_turns_p10','gae_trajectory_turns_p50',
         'gae_trajectory_turns_p90','gae_trajectory_turns_max',
@@ -1376,6 +1385,10 @@ function createTinyBrainsPersistentDockerAdapter({
         path.join(project,'src/ants_mapoca/pipeline.py'),'utf8')
         .includes("'training.rollout_shard_actions': 0");
     const rolloutFields=new Set(['training.rollout_batch_actions','training.rollout_shard_actions']);
+    const completedField='training.completed_trajectory_pixels';
+    const completedSupport=fs.readFileSync(path.join(project,'src/ants_mapoca/pipeline.py'),'utf8')
+        .includes('completed_pixels=completed_pixels')&&
+        fs.existsSync(path.join(project,'src/ants_mapoca/completed_trajectory.py'));
     const opponentSupport=installedLearningPath.includes('--hub-opponents-json')&&
         fs.readFileSync(path.join(project,'src/ants_mapoca/pipeline.py'),'utf8')
             .includes('hub_opponents=None')&&
@@ -1542,12 +1555,16 @@ function createTinyBrainsPersistentDockerAdapter({
     const designFields=described(originalSpec,'tinybrains');
     if(!rolloutDesignSupport)
         designFields.fields=designFields.fields.filter(field=>!rolloutFields.has(field.key));
+    if(!completedSupport)
+        designFields.fields=designFields.fields.filter(field=>field.key!==completedField);
     const designSourceSha256=crypto.createHash('sha256').update(frozen).digest('hex');
     function approvedDesign(overrides) {
         if(overrides!==undefined&&!designEnabled)
             throw Error('Install a trusted TinyBrains Design-capable runtime before running overrides.');
         if(!rolloutDesignSupport&&Object.keys(overrides||{}).some(key=>rolloutFields.has(key)))
             throw Error('Install the approved TinyBrains rollout-design runtime before selecting rollout action targets.');
+        if(!completedSupport&&Object.hasOwn(overrides||{},completedField))
+            throw Error('Install the approved completed-trajectory TinyBrains runtime before selecting its pixel budget.');
         applyOverrides(originalSpec,'tinybrains',overrides);
     }
     function checkpointDesign(out,expected,strict=false) {
