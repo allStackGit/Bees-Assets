@@ -234,7 +234,7 @@ impl ShipShape {
     }
 
     /// Conservative radius about the local origin; invariant under rotation.
-    fn maximum_extent(&self) -> f32 {
+    pub fn maximum_extent(&self) -> f32 {
         match self {
             Self::Polygon(points) => points.iter()
                 .map(|p| p.length_squared()).fold(0.0_f32, f32::max).sqrt(),

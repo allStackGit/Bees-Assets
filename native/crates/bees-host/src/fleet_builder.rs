@@ -2480,6 +2480,17 @@ fn find_named_deployment(ships: &[Aabb], terrain: &[Aabb], area: Aabb) -> Option
     candidates.into_iter().find(|&offset| valid(offset))
 }
 
+fn clear_objective_point(
+    point: Vec2, radius: f32, terrain: &[Aabb], area: Aabb,
+) -> io::Result<Vec2> {
+    if terrain.is_empty() {
+        return Ok(point);
+    }
+    let offset = find_named_deployment(&[Aabb::circle(point, radius)], terrain, area)
+        .ok_or_else(|| invalid("the original layout has no clear space for this objective"))?;
+    Ok(point + offset)
+}
+
 fn clear_named_deployments(
     scene: &mut Value, physical: &bees_host::unity_scene_snapshot::NativePhysicalScene,
     terrain: &[Aabb],
@@ -3613,6 +3624,17 @@ pub(super) fn archive(
     let extraction_x = selected.arena_size
         .map_or(125.0, |size| (size as f32 * 0.25 + 50.0)
             .min(size as f32 * 0.5 - 18.0));
+    let arena_bounds = Aabb {
+        min: Vec2::new(-half_x, -half_y), max: Vec2::new(half_x, half_y),
+    };
+    let mut objective_terrain = if matches!(selected.terrain, Terrain::Named(..)) {
+        named_terrain_bounds(&cloned)
+    } else {
+        Vec::new()
+    };
+    const EXTRACTION_RADIUS: f32 = 10.0;
+    let mut extraction_point = [0.0; 2];
+    let mut demolition_approaches = [[0.0; 2]; 2];
     let mut deferred_squads = Vec::new();
     if matches!(selected.objective, Objective::Survival) {
         let defender = selected.objective_side.ok_or_else(||
@@ -3628,11 +3650,24 @@ pub(super) fn archive(
     {
         let player = selected.objective_side.ok_or_else(||
             invalid("extraction and escort require a real objective faction"))?;
+        let destination = if player == 1 {
+            Aabb { min: Vec2::new(0.0, -half_y), max: arena_bounds.max }
+        } else {
+            Aabb { min: arena_bounds.min, max: Vec2::new(0.0, half_y) }
+        };
+        let point = clear_objective_point(
+            Vec2::new(if player == 1 { extraction_x } else { -extraction_x }, 0.0),
+            EXTRACTION_RADIUS, &objective_terrain, destination,
+        )?;
+        extraction_point = [point.x, point.y];
+        if !objective_terrain.is_empty() {
+            objective_terrain.push(Aabb::circle(point, EXTRACTION_RADIUS));
+        }
         run["levels"][0]["extraction"] = json!({
             "player_side": player,
-            "center": [if player == 1 { extraction_x } else { -extraction_x }, 0.0],
+            "center": extraction_point,
             "half_extents": [6.0, 6.0],
-            "activation_radius": 10.0,
+            "activation_radius": EXTRACTION_RADIUS,
             "layer": 19,
         });
         if matches!(selected.objective, Objective::Withdrawal) {
@@ -3701,7 +3736,7 @@ pub(super) fn archive(
         let map_objects = scene.as_object_mut().ok_or_else(||
             invalid("fleet source scene must be a JSON object"))?
             .entry("map_objects").or_insert_with(|| json!([]));
-        let target = if original_game {
+        let mut target = if original_game {
             let mut source = selected.original_map_object.clone()
                 .ok_or_else(|| invalid(
                     "original demolition game has no authored physical MapObject",
@@ -3730,6 +3765,21 @@ pub(super) fn archive(
                 "collider": { "kind": "circle", "offset": [0.0, 0.0], "radius": 7.0 },
             })
         };
+        let mut center = Vec2::new(0.0, 0.0);
+        if !objective_terrain.is_empty() {
+            let radius = bees_host::unity_scene_snapshot::NativePhysicalScene::authored_collider_radius(
+                target["collider"].clone(),
+            ).ok_or_else(|| invalid("demolition target has no valid collider"))?;
+            center = clear_objective_point(center, radius, &objective_terrain, arena_bounds)?;
+            target["position"] = json!([center.x, center.y]);
+            objective_terrain.push(Aabb::circle(center, radius));
+        }
+        for (side, approach) in demolition_approaches.iter_mut().enumerate() {
+            let distance = if attacker == side as i32 + 1 { 28.0 } else { 16.0 };
+            let ideal = center + Vec2::new(if side == 0 { -distance } else { distance }, 0.0);
+            let point = clear_objective_point(ideal, 4.0, &objective_terrain, arena_bounds)?;
+            *approach = [point.x, point.y];
+        }
         map_objects.as_array_mut().ok_or_else(||
             invalid("fleet scene has invalid MapObjects"))?.push(target);
         run["levels"][0]["demolition"] = json!({
@@ -4052,9 +4102,7 @@ pub(super) fn archive(
                 // The original Carrier is a mobile source ship. It must
                 // physically reach extraction alongside its fighters;
                 // passive Beehives and WarpGates remain immobile support.
-                vec![json!({"kind": "move_to_point", "destination": [
-                    -extraction_x, 0.0,
-                ]})]
+                vec![json!({"kind": "move_to_point", "destination": extraction_point})]
             } else if supporting && mission_owner && side == 1 &&
                 !matches!(selected.mix[side], FleetMix::Queen | FleetMix::Factories) &&
                 matches!(selected.objective, Objective::Escort)
@@ -4089,9 +4137,7 @@ pub(super) fn archive(
                 {
                     commands.push(json!({"kind": "mining_nearest"}));
                 }
-                commands.push(json!({"kind": "move_to_point", "destination": [
-                    if side == 0 { extraction_x } else { -extraction_x }, 0.0,
-                ]}));
+                commands.push(json!({"kind": "move_to_point", "destination": extraction_point}));
                 commands
             } else if mission_owner &&
                 matches!(selected.objective, Objective::Escort) &&
@@ -4100,9 +4146,7 @@ pub(super) fn archive(
                 // The first physical squad owns the escorted commander.
                 // Its remaining allies protect it using the original
                 // squad combat strategies.
-                vec![json!({"kind": "move_to_point", "destination": [
-                    if side == 0 { extraction_x } else { -extraction_x }, 0.0,
-                ]})]
+                vec![json!({"kind": "move_to_point", "destination": extraction_point})]
             } else if mission_owner &&
                 matches!(selected.objective, Objective::Escort)
             {
@@ -4122,9 +4166,7 @@ pub(super) fn archive(
                 // chasing the first decoy across the arena. Its weapons
                 // remain normal automatically acquired combat turrets.
                 vec![
-                    json!({"kind": "move_to_point", "destination": [
-                        if side == 0 { -16.0 } else { 16.0 }, 0.0,
-                    ]}),
+                    json!({"kind": "move_to_point", "destination": demolition_approaches[side]}),
                     json!({"kind": "hold"}),
                 ]
             } else if mission_owner &&
@@ -4135,9 +4177,7 @@ pub(super) fn archive(
                 // use the source point-fire controller against the live
                 // authored MapObject collider. No custom weapon simulator.
                 vec![
-                    json!({"kind": "move_to_point", "destination": [
-                        if side == 0 { -28.0 } else { 28.0 }, 0.0,
-                    ]}),
+                    json!({"kind": "move_to_point", "destination": demolition_approaches[side]}),
                     json!({"kind": "bombard_map_object", "target_map_object_id": 91}),
                 ]
             } else if mission_owner &&
@@ -4256,7 +4296,7 @@ pub(super) fn archive(
                 // evacuated fleet permanently in the battle.
                 vec![json!({
                     "kind": "move_to_point",
-                    "destination": [-extraction_x, 0.0],
+                    "destination": extraction_point,
                 })]
             } else if escort_guard {
                 vec![json!({
@@ -4380,7 +4420,7 @@ pub(super) fn archive(
     }
     let mut physical = parse_physical(&scene)?;
     if matches!(selected.terrain, Terrain::Named(..)) &&
-        clear_named_deployments(&mut scene, &physical, &named_terrain_bounds(&cloned))?
+        clear_named_deployments(&mut scene, &physical, &objective_terrain)?
     {
         physical = parse_physical(&scene)?;
     }

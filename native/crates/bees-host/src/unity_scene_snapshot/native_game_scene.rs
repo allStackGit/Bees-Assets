@@ -661,6 +661,12 @@ impl GameWeaponRange {
 }
 
 impl NativePhysicalScene {
+    /// Clearance from the local origin of an authored gameplay collider.
+    pub fn authored_collider_radius(collider: serde_json::Value) -> Option<f32> {
+        serde_json::from_value::<GameCollider>(collider).ok()?
+            .into_native().map(|shape| shape.maximum_extent())
+    }
+
     /// A complete native game scene with no live Unity export. Its original
     /// data is a native JSON file and the verified immutable native collider
     /// catalogs. It follows precisely the same Level and CombatWorld builder
