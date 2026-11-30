@@ -8922,6 +8922,7 @@ fn run_library_host(settings: &NativeSavedHost, save_root: &Path,
 fn choose_random_freeplay(
     paths: &NativeLibraryStockFreeplay, stock: &OriginalGameSources, queen: Option<&Value>,
     starting: Option<&unity_freeplay::StockStartingSettings>,
+    visible_ships: &[Option<Vec<u8>>; 2],
 ) -> Result<Option<SavedFreeplayVariant>, Box<dyn Error>> {
     use bees_host::presentation::{select_library, BattleMenuRow};
     use unity_freeplay::OpponentClasses;
@@ -8938,21 +8939,30 @@ fn choose_random_freeplay(
     let Some(count) = select_library(&rows, &mut selected, false)? else { return Ok(None); };
     let catalog = bees_sim::ship_assets::ShipAssetCatalog::embedded()
         .map_err(|error| contextual("random FreePlay ship catalog", error))?;
-    let mut choices = vec![(OpponentClasses::Mixed, "Mixed ship classes"),
-        (OpponentClasses::OneRandomClass, "One randomly selected class")];
-    choices.extend(stock.ships[1 - side].iter().filter_map(|hull| {
+    let opponent = 1 - side;
+    let visible = visible_ships[opponent].as_deref();
+    let mut classes = stock.ships[opponent].iter().filter_map(|hull| {
         let kind = u8::try_from(hull["ship_type"].as_u64()?).ok()?;
         if matches!(kind, 1 | 8 | 17 | 19 | 23) ||
-            kind == 5 && stock.stock_carrier_squads.is_none()
+            kind == 5 && stock.stock_carrier_squads.is_none() ||
+            visible.is_some_and(|types| !types.contains(&kind))
         {
             return None;
         }
-        Some((OpponentClasses::Fixed(kind), catalog.by_type(kind)?.name.as_str()))
-    }));
-    if side == 1 && queen.is_some() {
-        let queen = catalog.by_type(17).ok_or_else(|| invalid("original Queen hull missing"))?;
-        choices.push((OpponentClasses::Fixed(17), &queen.name));
+        Some(kind)
+    }).collect::<Vec<_>>();
+    if opponent == 0 && queen.is_some() {
+        classes.push(17);
     }
+    classes.sort_unstable();
+    classes.dedup();
+    if classes.is_empty() {
+        return Err(invalid("this faction has no available original opponent classes").into());
+    }
+    let mut choices = vec![(OpponentClasses::Mixed, "Mixed ship classes"),
+        (OpponentClasses::OneRandomClass, "One randomly selected class")];
+    choices.extend(classes.iter().filter_map(|&kind|
+        Some((OpponentClasses::Fixed(kind), catalog.by_type(kind)?.name.as_str()))));
     let rows = choices.iter().map(|(_, title)| BattleMenuRow {
         title, status: "", unlocked: true,
     }).collect::<Vec<_>>();
@@ -8966,7 +8976,7 @@ fn choose_random_freeplay(
     let mut seed = [0; 8];
     getrandom::getrandom(&mut seed).map_err(|_| invalid("random FreePlay requires OS entropy"))?;
     Ok(Some(unity_freeplay::prepare_random_freeplay(
-        side as i32 + 1, u64::from_le_bytes(seed), counts[count].0, choices[opposition].0, queen.is_some(),
+        side as i32 + 1, u64::from_le_bytes(seed), counts[count].0, choices[opposition].0, classes,
         unity_freeplay::OriginalSourceFiles {
             configuration: Some(&paths.configuration), collision_matrix: Some(&paths.collision_matrix),
         },
@@ -9593,6 +9603,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                         .ok_or_else(|| invalid("random FreePlay needs original stock hulls"))?;
                     let Some(mut draft) = choose_random_freeplay(
                         paths, stock, original_queen.as_ref(), stock_starting.as_ref(),
+                        &imported.freeplay_visible_ships,
                     )? else { return Ok(()); };
                     if choose_freeplay_rosters(&mut draft, "Random FreePlay", &saved_fleet_sources)?.is_none() {
                         return Ok(());

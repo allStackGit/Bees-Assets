@@ -1295,7 +1295,7 @@ struct RandomOpposition {
     seed: u64,
     squad_count: usize,
     classes: OpponentClasses,
-    queen_unlocked: bool,
+    available_classes: Vec<u8>,
     starting_fleet: Option<StartingFleet>,
 }
 
@@ -1362,10 +1362,8 @@ fn generate_opposition(
     for donor in donors {
         collect_hull_templates(donor, side, &mut prototypes)?;
     }
-    let mut palette = (0_u8..=22).filter(|kind|
-        prototypes.contains_key(kind) && !matches!(*kind, 1 | 8 | 19)
-            && (*kind != 17 || options.queen_unlocked)
-    ).collect::<Vec<_>>();
+    let mut palette = options.available_classes.iter().copied()
+        .filter(|kind| prototypes.contains_key(kind)).collect::<Vec<_>>();
     if palette.is_empty() || !(1..=12).contains(&options.squad_count) {
         return Err(invalid("random FreePlay requires an original faction roster and 1–12 squads"));
     }
@@ -1410,8 +1408,8 @@ fn generate_opposition(
 }
 
 pub(super) fn prepare_random_freeplay(
-    player_side: i32, seed: u64, squad_count: usize, classes: OpponentClasses, queen_unlocked: bool,
-    originals: OriginalSourceFiles<'_>, starting_fleet: Option<StartingFleet>,
+    player_side: i32, seed: u64, squad_count: usize, classes: OpponentClasses,
+    available_classes: Vec<u8>, originals: OriginalSourceFiles<'_>, starting_fleet: Option<StartingFleet>,
 ) -> Result<SavedFreeplayVariant, Box<dyn Error>> {
     let side = 3 - player_side;
     let level = SourceLevel {
@@ -1422,7 +1420,7 @@ pub(super) fn prepare_random_freeplay(
         enemy_squads: Vec::new(), enemy_existing_squads: Vec::new(),
         user_starting_position: Point::default(), ai_starting_position: Point::default(),
     };
-    let options = RandomOpposition { seed, squad_count, classes, queen_unlocked, starting_fleet };
+    let options = RandomOpposition { seed, squad_count, classes, available_classes, starting_fleet };
     let started = std::time::Instant::now();
     let (mut variant, mut report) = prepare_freeplay(
         level, None, false, None, None, &[], &[], originals, Some(options),
