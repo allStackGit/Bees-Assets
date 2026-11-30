@@ -128,8 +128,11 @@ def poll(args, suites):
             raise ValueError("TinyBrains checkpoint advanced during private copy; retry a stable snapshot.")
 
     def evaluated(job, file, digest, work, suite):
+        if args.gpu_pci and not job.get("monitor_only"):
+            raise ValueError("GPU strength evaluations cannot grant success-stop authority.")
         return evaluate_with_metrics(
             file, digest, suite, work, current_runtime=True,
+            gpu_pci=args.gpu_pci,
             on_breakdown=lambda details: publish_map_breakdown(
                 args.receipt_root, job, digest, suite, details))
 
@@ -207,6 +210,7 @@ def main():
     parser.add_argument("--port", type=int, default=7148)
     parser.add_argument("--hub-host", default="127.0.0.1")
     parser.add_argument("--engine-path", type=Path)
+    parser.add_argument("--gpu-pci", help="Explicitly reserved and isolated ROCm PCI device.")
     parser.add_argument("--suite", required=True, type=Path, action="append",
                         help="Repeat 2–8 times for one same-checkpoint evaluation batch.")
     for option in ("artifact-root", "scratch", "receipt-root"):

@@ -234,7 +234,7 @@ def evaluate(checkpoint, digest, suite, work, *, on_result=None):
         return _evaluate(checkpoint, digest, suite, work, on_result=on_result)
 
 
-def _evaluate(checkpoint, digest, suite, work, *, on_result=None, workers=1):
+def _evaluate(checkpoint, digest, suite, work, *, on_result=None, workers=1, gpu_pci=None):
     from ants_mapoca.artifacts import export
     from ants_mapoca.runtime import STARTER, configure, dump, run_cli
     from ants_mapoca.season import board_path
@@ -303,7 +303,7 @@ def _evaluate(checkpoint, digest, suite, work, *, on_result=None, workers=1):
                 }
                 jobs.append((match, definition, board, seed, seats, seat, roster))
 
-    def play(job):
+    def play(job, *, include_actions=False):
         match, definition, board, seed, seats, seat, roster = job
         # Separate files and replay directories for concurrent referee
         # processes. Candidate and opponent artifacts are read-only inputs.
@@ -325,13 +325,16 @@ def _evaluate(checkpoint, digest, suite, work, *, on_result=None, workers=1):
         best = min(ranks)
         outcome = ("win" if ranks[seat] == best and ranks.count(best) == 1
                    else "draw" if ranks[seat] == best else "loss")
-        return {"map": board, "seed": seed, "player_count": seats,
+        result = {"map": board, "seed": seed, "player_count": seats,
                 "candidate_seat": seat,
                 "placement": 1 + sum(rank < ranks[seat] for rank in ranks),
                 "opponent": opponent, "outcome": outcome,
                 "opponent_roster": [row["id"] for row in roster] if mixed else [opponent] * (seats - 1),
                 "ranks": ranks, "scores": replay.get("scores"),
                 "turns": replay.get("turns")}
+        if include_actions:
+            return result, [delta["a"] for delta in replay["deltas"]]
+        return result
 
     wins = trials = 0
 
@@ -342,7 +345,11 @@ def _evaluate(checkpoint, digest, suite, work, *, on_result=None, workers=1):
         if on_result is not None:
             on_result(result)
 
-    if workers == 1:
+    if gpu_pci is not None:
+        from experiment_hub_tinybrains_gpu_evaluate import run_gpu
+        for result in run_gpu(jobs, work, gpu_pci, play):
+            record(result)
+    elif workers == 1:
         for job in jobs:
             record(play(job))
     else:
@@ -383,7 +390,7 @@ def _evaluate(checkpoint, digest, suite, work, *, on_result=None, workers=1):
 
 
 def evaluate_with_metrics(checkpoint, digest, suite, work, *,
-                          current_runtime=False, on_breakdown=None):
+                          current_runtime=False, on_breakdown=None, gpu_pci=None):
     """Evaluate a frozen checkpoint and reconcile all independent outcomes."""
     counts = {"win": 0, "loss": 0, "draw": 0}
     by_players = {2: {"win": 0, "loss": 0, "draw": 0},
@@ -444,10 +451,13 @@ def evaluate_with_metrics(checkpoint, digest, suite, work, *,
                        else "pair_draw")
                 by_opponent[opponent][key] += 1
 
-    with pinned_runtime("tinybrains", suite, use_current=current_runtime) as runtime_sha256:
+    if gpu_pci is not None and not current_runtime:
+        raise ValueError("GPU evaluation requires its own current runtime fingerprint.")
+    with pinned_runtime("tinybrains", suite, use_current=current_runtime,
+                        gpu_pci=gpu_pci) as runtime_sha256:
         if current_runtime:
             wins, trials = _evaluate(checkpoint, digest, suite, work,
-                                     on_result=observe, workers=2)
+                                     on_result=observe, workers=2, gpu_pci=gpu_pci)
         else:
             wins, trials = _evaluate(checkpoint, digest, suite, work, on_result=observe)
     expected = suite_trials(suite)

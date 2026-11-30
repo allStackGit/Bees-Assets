@@ -38,7 +38,7 @@ def source_tree(package):
     return sources
 
 
-def describe(project, project_root=None):
+def describe(project, project_root=None, *, gpu_pci=None):
     files = {}
     training = Path(__file__).resolve().parent
     evaluator = training / f"experiment_hub_{project}_evaluate.py"
@@ -109,6 +109,20 @@ def describe(project, project_root=None):
                 files["export-reference-tensors/" + file.parent.name] = file_digest(file)
     else:
         raise ValueError("Unsupported evaluation project.")
+    backend = {}
+    if gpu_pci is not None:
+        if project != "tinybrains":
+            raise ValueError("GPU strength backend applies only to TinyBrains.")
+        import torch
+        from experiment_hub_tinybrains_rocm_verify import verify_runtime_device
+        verify_runtime_device(gpu_pci)
+        files["experiment_hub_tinybrains_gpu_evaluate.py"] = file_digest(
+            training / "experiment_hub_tinybrains_gpu_evaluate.py")
+        files["experiment_hub_tinybrains_rocm_verify.py"] = file_digest(
+            training / "experiment_hub_tinybrains_rocm_verify.py")
+        packages += ["onnx2torch", "torchvision"]
+        backend = {"backend": "rocm-batched-onnx-strength",
+                   "gpu": torch.cuda.get_device_name(0), "hip": torch.version.hip}
     try:
         versions = {name: importlib.metadata.version(name) for name in packages}
     except importlib.metadata.PackageNotFoundError as exc:
@@ -117,11 +131,11 @@ def describe(project, project_root=None):
             "python": platform.python_version(), "implementation": platform.python_implementation(),
             "platform": platform.system(), "machine": platform.machine(),
             "packages": versions,
-            "files": files, "sources": sources}
+            "files": files, "sources": sources, **backend}
 
 
 @contextmanager
-def pinned_runtime(project, suite, project_root=None, *, use_current=False):
+def pinned_runtime(project, suite, project_root=None, *, use_current=False, gpu_pci=None):
     """Verify actual runtime stability; keep direct historical audits pinned.
 
     Scheduled evaluations use the current compatible simulation and
@@ -131,11 +145,11 @@ def pinned_runtime(project, suite, project_root=None, *, use_current=False):
     if expected is None and not use_current:
         yield None
         return
-    observed = suite_digest(describe(project, project_root))
+    observed = suite_digest(describe(project, project_root, gpu_pci=gpu_pci))
     if not use_current and observed != expected:
         raise ValueError("Evaluation runtime differs from the suite's pinned SHA-256.")
     yield observed
-    if suite_digest(describe(project, project_root)) != observed:
+    if suite_digest(describe(project, project_root, gpu_pci=gpu_pci)) != observed:
         raise ValueError("Evaluation runtime changed during evaluation; no receipt published.")
 
 
