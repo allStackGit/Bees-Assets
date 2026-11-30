@@ -1331,6 +1331,7 @@ pub(super) fn import(
 
     scene_json["level_name"] = json!(level.name);
     scene_json["map_background"] = json!(backdrop);
+    scene_json["music_location"] = json!(backdrop.freeplay_music());
     if replace_terrain {
         scene_json["randomize_static_obstacles"] = json!(randomize_terrain);
     }

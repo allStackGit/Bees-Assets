@@ -1387,6 +1387,18 @@ pub enum NativeMapBackdrop {
     Pluto, Neptune, Titania, Uranus,
 }
 
+impl NativeMapBackdrop {
+    /// The matching MapData.Location used by original FreePlay.
+    pub fn freeplay_music(self) -> NativeMusicLocation {
+        match self {
+            Self::Pluto => NativeMusicLocation::Pluto,
+            Self::Neptune => NativeMusicLocation::Neptune,
+            Self::Titania => NativeMusicLocation::Titania,
+            Self::Uranus => NativeMusicLocation::Uranus,
+        }
+    }
+}
+
 /// Validated source ship that can be installed later into a persistent
 /// FleetShip but is not a physical body, squad member or training agent.
 #[derive(Clone)]

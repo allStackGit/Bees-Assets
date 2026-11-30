@@ -1299,9 +1299,8 @@ fn choose_squad_preferences()
     Ok(Some((colors, strategies)))
 }
 
-/// Source planetary Map.SpriteRenderer prefabs are independent of physical
-/// collision maps, gameplay, and the selected soundtrack. The same artwork
-/// is displayed to local and authenticated multiplayer commanders.
+/// Choose the source planetary artwork and regional soundtrack. The
+/// physical map is selected separately.
 fn choose_planet() -> Result<Option<NativeMapBackdrop>, Box<dyn Error>> {
     let planets = [
         (NativeMapBackdrop::Pluto, "Pluto", "Original 512-unit planet"),
@@ -2663,6 +2662,7 @@ pub(super) fn archive(
             json!(physics.asteroid_max_speed_exclusive);
     }
     scene["map_background"] = json!(selected.map_background);
+    scene["music_location"] = json!(selected.map_background.freeplay_music());
     // This is the same native FogOfWarVision switch consumed by the
     // actual Level; camera and policy perception read that shared state.
     scene["activate_fog_of_war"] = json!(selected.fog_of_war);
