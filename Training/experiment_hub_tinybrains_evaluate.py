@@ -481,6 +481,8 @@ def evaluate_with_metrics(checkpoint, digest, suite, work, *,
                 "value": placements[players] / total, "unit": "scalar"}
             metrics[f"top_half_rate_{players}p"] = {
                 "value": top_half[players] / total, "unit": "ratio"}
+    if gpu_pci is not None:
+        metrics["gpu_strength_backend"] = {"value": 1, "unit": "count"}
     metrics["mean_placement"] = {
         "value": sum(placements.values()) / trials, "unit": "scalar"}
     metrics["top_half_rate"] = {

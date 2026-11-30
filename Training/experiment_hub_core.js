@@ -3175,6 +3175,9 @@ class ExperimentHub {
                 min_success_rate:job.evaluation_monitor?0:rule.min_success_rate,
                 ...(job.evaluation_monitor?{
                     monitor_only:true,
+                    ...(projectId==='tinybrains'&&!job.evaluation_stop&&
+                        job.evaluation_monitor.regression_alert?.stop_on_regression!==true
+                        ?{gpu_strength_allowed:true}:{}),
                     ...((rule.min_minutes_between_evaluations||
                         job.evaluation_monitor.min_minutes_between_evaluations)
                         ?{min_minutes_between_evaluations:
@@ -3265,6 +3268,41 @@ class ExperimentHub {
             r.status!=='released'||retainedJobLeases.has(r.id))
             .concat(standaloneHistory,lease);
         return lease;
+    }
+    // A local independent evaluator uses the same durable capacity ledger
+    // as native training. Offers reserve capacity before Docker starts.
+    evaluatorGpuLease(value) {
+        if(!object(value)||!ID.test(String(value.machine_id||''))||
+            !['acquire','release'].includes(value.action))
+            throw Error('Invalid local evaluator GPU reservation request.');
+        const next=copy(this.state);
+        const existing=next.reservations.find(lease=>
+            lease.machine_id===value.machine_id&&lease.evaluator_owner==='tinybrains-local'&&
+            ['offered','acknowledged'].includes(lease.status));
+        if(value.action==='release') {
+            if(existing) {
+                if(existing.id!==value.lease_id)
+                    throw Error('Evaluator reservation identity differs.');
+                this.releaseIn(next,existing);
+                this.commit(next);
+                this.leaseReceipts.delete(existing.id);
+            }
+            return {released:true};
+        }
+        if(existing)return copy(existing);
+        const machine=this.snapshot().machines.find(m=>m.id===value.machine_id);
+        if(machine?.agent_platform!=='linux'||
+            !machine.installed_projects?.includes('tinybrains'))
+            return {unavailable:true};
+        const wanted=resourceRequest({cpus:2,ram_mb:8192,gpu_count:1,
+            min_gpu_vram_mb:8192});
+        if(this.softwareMaintenance||machine.software_update_blocked||
+            !resourcePlacements([machine],next.reservations,wanted)[0]?.capacity_fits)
+            return {unavailable:true};
+        const lease=this.offerIn(next,'tinybrains',machine.id,wanted,null,machine);
+        lease.evaluator_owner='tinybrains-local';
+        this.commit(next);
+        return copy(lease);
     }
     requestLease(value) {
         if(!object(value)||value.confirm_request!==true||
@@ -3359,6 +3397,8 @@ class ExperimentHub {
         const lease=next.reservations.find(x=>x.id===value.lease_id &&
             x.issued_by==='experiment-hub');
         if(!lease)throw Error('Hub-issued lease not found.');
+        if(lease.evaluator_owner&&lease.status!=='released')
+            throw Error('The independent evaluator owns this reservation until its container exits.');
         if(lease.status!=='released') {
             this.releaseIn(next,lease);
             this.commit(next);
@@ -6038,7 +6078,8 @@ class ExperimentHub {
                         this.evaluationHistory.record(job,receipt);
                         if(report.state==='running'&&job.status==='running'&&
                             acceptedReports.has(job.id)&&
-                            job.evaluation_monitor?.regression_alert?.stop_on_regression===true) {
+                            job.evaluation_monitor?.regression_alert?.stop_on_regression===true&&
+                            receipt.metrics?.gpu_strength_backend?.value!==1) {
                             const decision=this.evaluationHistory.regressionStopDecision(job,receipt);
                             if(decision)regressionStops.set(job.id,decision);
                         }

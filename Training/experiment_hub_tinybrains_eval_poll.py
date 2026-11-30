@@ -128,13 +128,23 @@ def poll(args, suites):
             raise ValueError("TinyBrains checkpoint advanced during private copy; retry a stable snapshot.")
 
     def evaluated(job, file, digest, work, suite):
-        if args.gpu_pci and not job.get("monitor_only"):
-            raise ValueError("GPU strength evaluations cannot grant success-stop authority.")
-        return evaluate_with_metrics(
-            file, digest, suite, work, current_runtime=True,
-            gpu_pci=args.gpu_pci,
-            on_breakdown=lambda details: publish_map_breakdown(
-                args.receipt_root, job, digest, suite, details))
+        def evaluate_in(folder, gpu_pci):
+            return evaluate_with_metrics(
+                file, digest, suite, folder, current_runtime=True,
+                gpu_pci=gpu_pci,
+                on_breakdown=lambda details: publish_map_breakdown(
+                    args.receipt_root, job, digest, suite, details))
+
+        if args.gpu_pci and job.get("gpu_strength_allowed") is True:
+            try:
+                with tempfile.TemporaryDirectory(prefix="gpu-", dir=work) as gpu_work:
+                    return evaluate_in(Path(gpu_work), args.gpu_pci)
+            except (RuntimeError, ValueError, TypeError, KeyError, OSError, ImportError, SystemExit) as error:
+                print(f"TinyBrains GPU strength evaluation rejected; using CPU referee: {error}",
+                      file=sys.stderr)
+                import torch
+                torch.cuda.empty_cache()
+        return evaluate_in(work, None)
 
     def find_checkpoint(job):
         if "final_checkpoint_sha256" in job:

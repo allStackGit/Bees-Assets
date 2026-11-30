@@ -340,7 +340,8 @@ function evaluationComplete(evidence,policy,dispatchId) {
             if(checkpoint!==null&&receipt.checkpoint_sha256!==checkpoint)
                 return false;
             checkpoint=receipt.checkpoint_sha256;
-            if(receipt.trials<rule.min_trials||
+            if(receipt.metrics?.gpu_strength_backend?.value===1||
+                receipt.trials<rule.min_trials||
                 receipt.successes/receipt.trials<rule.min_success_rate)
                 return false;
         }

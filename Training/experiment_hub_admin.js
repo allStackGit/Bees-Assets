@@ -22,6 +22,7 @@ const POST_ACTIONS={
     '/api/hub/machines/update':[200,'configureMachineUpdate'],
     '/api/hub/machines/install':[200,'requestMachineSoftware'],
     '/api/hub/leases':[201,'requestLease'],
+    '/api/hub/evaluation/local-gpu-lease':[200,'evaluatorGpuLease'],
     '/api/hub/leases/release':[200,'releaseLease'],
     '/api/hub/jobs':[201,'queueConfiguration'],
     '/api/hub/jobs/rename':[200,'renameJob'],

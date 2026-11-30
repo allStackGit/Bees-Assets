@@ -313,7 +313,7 @@ async function createMissingBaselineSuites(o) {
                 {flag:'wx',mode:0o600});
     }
 }
-function launcherText(o) {
+function launcherText(o,{legacy=false}={}) {
     // Only fixed, server-derived paths are interpolated. No request-controlled
     // Docker arguments, writable source mounts or shell commands.
     for(const value of [o.home,o.project,o.hubRoot,o.artifacts,o.cache,
@@ -322,6 +322,13 @@ function launcherText(o) {
     return [
         '#!/bin/sh',
         'set -eu',
+        ...(!legacy?[
+            'if [ "${EXPERIMENT_HUB_CPU_EVALUATOR:-}" != 1 ] && [ "$#" -ge 2 ] && [ "$1" = "-B" ] && [ "$2" = "'+
+                o.hubRoot+'/Training/experiment_hub_tinybrains_eval_poll.py" ]; then',
+            '  exec /usr/bin/flock -n -E 0 '+o.receipts+'/.tinybrains-launch.lock /usr/bin/node '+
+                o.hubRoot+'/Training/experiment_hub_tinybrains_gpu_launcher.js '+o.launcher+' "$@"',
+            'fi',
+        ]:[]),
         'exec /usr/bin/sudo -n /usr/bin/docker run --rm --pull=never --network host \\',
         '  --read-only --cap-drop ALL --security-opt no-new-privileges \\',
         '  --tmpfs /tmp:rw,nosuid,nodev,size=1g \\',
@@ -558,20 +565,28 @@ async function status(hub) {
             .map(({id,updates,batch_size})=>({id,updates,batch_size})),
         custom_library:library,custom_library_issue:library_issue};
 }
-async function setup(hub) {
-    const o=localOptions(hub);
-    prepareInstall(o);
+function reconcileLauncher(o) {
     const expected=launcherText(o);
     if(fs.existsSync(o.launcher)) {
         const stat=fs.lstatSync(o.launcher);
-        if(!stat.isFile()||stat.isSymbolicLink()||
-            stat.uid!==process.getuid()||
-            fs.readFileSync(o.launcher,'utf8')!==expected)
+        const actual=fs.readFileSync(o.launcher,'utf8');
+        if(!stat.isFile()||stat.isSymbolicLink()||stat.uid!==process.getuid()||
+            (actual!==expected&&actual!==launcherText(o,{legacy:true})))
             throw Error('An existing TinyBrains evaluator launcher is not the approved version.');
-    }else {
-        fs.writeFileSync(o.launcher,expected,{flag:'wx',mode:0o700});
-    }
+        if(actual!==expected) {
+            const temporary=o.launcher+'.'+crypto.randomUUID()+'.tmp';
+            try {
+                fs.writeFileSync(temporary,expected,{flag:'wx',mode:0o700});
+                fs.renameSync(temporary,o.launcher);
+            }finally {if(fs.existsSync(temporary))fs.unlinkSync(temporary);}
+        }
+    }else fs.writeFileSync(o.launcher,expected,{flag:'wx',mode:0o700});
     fs.chmodSync(o.launcher,0o700);
+}
+async function setup(hub) {
+    const o=localOptions(hub);
+    prepareInstall(o);
+    reconcileLauncher(o);
     await createMissingBaselineSuites(o);
     await createSeasonSuites(o);
     const defs=definitions(o);
@@ -773,6 +788,7 @@ async function freezeCheckpointOpponent(hub,candidateId,opponentName) {
         throw Error('Select a verified saved PPO checkpoint and enter an opponent name.');
     privateDirectory(o.suites);
     privateDirectory(o.scratch,true);
+    reconcileLauncher(o);
     const launcher=presentFile(o.launcher);
     if(fs.readFileSync(launcher,'utf8')!==launcherText(o))
         throw Error('The approved TinyBrains evaluator launcher has changed. Use Set up TinyBrains evaluations before freezing a checkpoint.');
@@ -1253,6 +1269,7 @@ async function action(hub,value) {
         throw Error('Unknown approved local evaluator action.');
     if(value.action==='refresh')return refreshSuite(hub,value.id);
     const o=localOptions(hub);
+    reconcileLauncher(o);
     const defs=definitions(o);
     const unit=await reconcileTimer(o,value.id,defs[value.id]);
     if(['start','restart','run'].includes(value.action)&&
@@ -1279,6 +1296,7 @@ async function action(hub,value) {
 async function ensureJobSchedules(hub,machine,suiteIds) {
     const o=localOptions(hub);
     if(o.machine!==machine)throw Error('Evaluator machine identity changed.');
+    reconcileLauncher(o);
     const names=suiteNames(o);
     const requested=[...new Set(suiteIds)];
     const issues=[];
