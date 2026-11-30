@@ -325,7 +325,9 @@ class LocalExecution {
                 });
                 try {
                     const result=localAdapter.readEvaluation(context);
-                    if(result!=null&&(state==='running'||result.checkpoint_sha256===job.final_checkpoint_sha256))
+                    if(result!=null&&(state==='running'||result.checkpoint_sha256===job.final_checkpoint_sha256||
+                        job.project_id==='tinybrains'&&job.drain_checkpoint_backlog===true&&
+                        job.evaluation_monitor&&!job.evaluation_stop))
                         results.push(evaluationEvidence(result,rule,order.dispatch_id));
                 }catch(error) {
                     issues.push((rule.suite_id+': '+

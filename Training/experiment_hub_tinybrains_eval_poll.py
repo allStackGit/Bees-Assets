@@ -124,7 +124,7 @@ def poll(args, suites):
         # Terminal snapshots already have a final-model SHA-256 pin.
         # Running snapshots also need to prove that their update coordinate
         # still matches the independently copied model bytes.
-        if len(checkpoint) == 3 and checkpoint[0] != 10**16 and checkpoint_update(file) != checkpoint[0]:
+        if checkpoint[0] != 10**16 and checkpoint_update(file) != checkpoint[0]:
             raise ValueError("TinyBrains checkpoint advanced during private copy; retry a stable snapshot.")
 
     def evaluated(job, file, digest, work, suite):
@@ -151,12 +151,19 @@ def poll(args, suites):
         # satisfying this run's update cadence before following latest.pt.
         # The shared poller still checks the durable receipt/archive cursor,
         # and the copied snapshot is verified against its recorded update.
-        newest = find_checkpoint(job)
-        if newest is None or "final_checkpoint_sha256" in job:
-            return newest
+        terminal = "final_checkpoint_sha256" in job
+        if terminal and not job.get("drain_checkpoint_backlog"):
+            return find_checkpoint(job)
+        newest = latest_numbered_checkpoint(args.artifact_root, job)
+        if newest is None:
+            return find_checkpoint(job) if terminal and job.get("include_final", True) else None
         directory = newest[1].parent
-        start = newest[0] - newest[2] if len(newest) == 3 else None
-        minimum = previous + cadence if previous else 1
+        start = newest[0] - newest[2] if len(newest) == 3 else 0
+        archived = job.get("archived_evaluation") or {}
+        archived_step = archived.get("steps_completed")
+        if type(archived_step) is int and 0 <= archived_step <= newest[0] - start:
+            previous = max(previous, start + archived_step)
+        minimum = previous + cadence if previous else max(1, start)
         selected = None
         for file in directory.iterdir():
             match = CHECKPOINT.fullmatch(file.name)
@@ -164,6 +171,7 @@ def poll(args, suites):
                 continue
             update = int(match[1])
             if (update < minimum or update > newest[0] or
+                terminal and update == newest[0] or
                 selected is not None and update >= selected[0]):
                 continue
             # Reject redirected snapshots; only the trainer-owned regular
@@ -173,7 +181,11 @@ def poll(args, suites):
             if start is not None and update < start:
                 continue
             selected = (update, file, update - start) if start is not None else (update, file)
-        return selected if selected is not None else newest
+        if selected is not None:
+            return selected
+        if terminal:
+            return find_checkpoint(job) if job.get("include_final", True) else None
+        return newest
 
     pairs = [(suite, {**suite, "trials":
                       suite_trials(suite)}) for suite in suites]

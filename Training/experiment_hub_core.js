@@ -843,8 +843,35 @@ function missingFinalEvaluationRules(job) {
 // A missing final receipt cannot justify inspecting a historical terminal
 // job forever. A waiting candidate plan extends the grace period until
 // 24 hours after its last contender releases verified native capacity.
+function terminalTinyBrainsBacklog(job) {
+    return job.project_id==='tinybrains'&&Boolean(job.evaluation_monitor)&&
+        !job.evaluation_stop&&Boolean(job.capacity_released_at)&&
+        ['finished','stopped'].includes(job.status)&&
+        (job.status==='finished'?job.checkpoint_ready_verified===true:
+            job.checkpoint_stop_verified===true)&&
+        SHA256.test(String(job.checkpoint_model_sha256||''))&&
+        Number.isSafeInteger(job.final_progress?.steps_completed)&&
+        job.final_progress.steps_completed>=0;
+}
+function lateTinyBrainsReceipt(job,report,raw,rule) {
+    if(!terminalTinyBrainsBacklog(job)||report.state!==job.status||
+        report.checkpoint_model_sha256!==job.checkpoint_model_sha256||
+        (job.status==='finished'?report.checkpoint_ready_verified!==true:
+            report.checkpoint_stop_verified!==true))return null;
+    const receipt=evaluationEvidence(raw,rule,job.dispatch_id);
+    const pinned=rule.suite_sha256||job.evaluation_suite_definitions?.[rule.suite_id];
+    if(receipt.checkpoint_sha256===job.checkpoint_model_sha256||
+        !receipt.suite_sha256||(pinned&&pinned!==receipt.suite_sha256)||
+        receipt.trials<rule.min_trials||
+        !Number.isSafeInteger(receipt.steps_completed)||
+        receipt.steps_completed<0||receipt.steps_completed>job.final_progress.steps_completed||
+        conflictingEvaluationReceipt(job,receipt))return null;
+    return receipt;
+}
 function finalEvaluationPending(snapshot,job,observedAt) {
-    if(!missingFinalEvaluationRules(job).length)return false;
+    if(!missingFinalEvaluationRules(job).length&&
+        !(terminalTinyBrainsBacklog(job)&&job.evaluation_monitor.include_final===false))
+        return false;
     const releasedAt=Date.parse(job.capacity_released_at);
     if(!Number.isFinite(releasedAt)||observedAt<releasedAt)return false;
     let deadline=releasedAt+FINAL_EVALUATION_GRACE_MS;
@@ -3117,6 +3144,10 @@ class ExperimentHub {
                 artifact_lineage_root_id:job.artifact_lineage_root_id||job.id,
                 ...(frozenSuite?{suite_sha256:frozenSuite}:{}),
                 ...(job.capacity_released_at?{final_checkpoint_sha256:job.checkpoint_model_sha256}:{}),
+                ...(terminalTinyBrainsBacklog(job)?{
+                    drain_checkpoint_backlog:true,
+                    ...(job.evaluation_monitor.include_final===false?{include_final:false}:{}),
+                }:{}),
                 ...(job.capacity_released_at&&Number.isSafeInteger(job.final_progress?.steps_completed)
                     ?{final_steps_completed:job.final_progress.steps_completed}:{}),
                 // The poller can advance its receipt cursor only after
@@ -4968,14 +4999,36 @@ class ExperimentHub {
                 lease.machine_id!==machine.id||job.assigned_machine_id!==machine.id||
                 lease.project_id!==job.project_id)
                 throw Error('Native execution report does not match its job and machine.');
-            // Released capacity stays released. A matching terminal Inspect
-            // may add evidence for the exact final checkpoint only.
+            // Released capacity stays released. Final-model qualification
+            // and observation-only TinyBrains backlog receipts are separate.
             if(lease.status==='released'&&lease.released_at&&
                 job.capacity_released_at&&
                 ['finished','failed','stopped'].includes(job.status)) {
                 if(finishCheckpointReinspection(job,report,observedAt))changed=true;
-                if(report.state===job.status&&supportsEvaluation(evaluationSuites,job)&&
-                    retainFinalEvaluations(job,report))changed=true;
+                if(report.state===job.status&&supportsEvaluation(evaluationSuites,job)) {
+                    if(retainFinalEvaluations(job,report))changed=true;
+                    if(terminalTinyBrainsBacklog(job)) {
+                        const policy=activeEvaluation(job);
+                        const raw=policy.all_of?report.evaluations:
+                            report.evaluation?[report.evaluation]:[];
+                        const rules=evaluationRules(policy);
+                        if(Array.isArray(raw)&&raw.length<=rules.length) {
+                            for(const rule of rules) {
+                                const matches=raw.filter(value=>value?.suite_id===rule.suite_id);
+                                if(matches.length!==1)continue;
+                                try {
+                                    const receipt=lateTinyBrainsReceipt(job,report,matches[0],rule);
+                                    if(receipt&&!job.evaluation_suite_definitions?.[rule.suite_id]) {
+                                        job.evaluation_suite_definitions={
+                                            ...job.evaluation_suite_definitions,
+                                            [rule.suite_id]:receipt.suite_sha256};
+                                        changed=true;
+                                    }
+                                }catch { /* Invalid observations grant no authority. */ }
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             if(lease.status!=='acknowledged')
@@ -5452,6 +5505,7 @@ class ExperimentHub {
                     ...(job.evaluation_stop?{evaluation_stop:copy(job.evaluation_stop)}:{}),
                     ...(job.evaluation_monitor?{evaluation_monitor:copy(job.evaluation_monitor)}:{}),
                     ...(lease.status==='released'?{final_checkpoint_sha256:job.checkpoint_model_sha256}:{}),
+                    ...(terminalTinyBrainsBacklog(job)?{drain_checkpoint_backlog:true}:{}),
                     ...(job.expected_parent_model_sha256
                         ?{expected_parent_model_sha256:job.expected_parent_model_sha256}:{}),
                 },
@@ -5954,6 +6008,16 @@ class ExperimentHub {
                     const stored=(job.evaluation_candidates||[])
                         .find(c=>c.checkpoint_sha256===receipt.checkpoint_sha256)
                         ?.receipts?.[receipt.suite_id];
+                    // Late monitor receipts are history-only and must not
+                    // enter the bounded candidate or success-stop cache.
+                    const late=terminalFailureReport&&raw.length<=evaluationRules(policy).length&&
+                        raw.filter(value=>value?.suite_id===rule.suite_id).length===1&&
+                        job.evaluation_suite_definitions?.[rule.suite_id]===receipt.suite_sha256&&
+                        lateTinyBrainsReceipt(job,report,value,rule);
+                    if(late) {
+                        this.evaluationHistory.record(job,late);
+                        continue;
+                    }
                     if(stored&&JSON.stringify(stored)===JSON.stringify(receipt)) {
                         this.evaluationHistory.record(job,receipt);
                         if(report.state==='running'&&job.status==='running'&&

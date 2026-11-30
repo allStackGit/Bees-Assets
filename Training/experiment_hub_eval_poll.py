@@ -372,7 +372,7 @@ def awaits_archive_ack(path: Path, job: dict, suite_id: str,
     # no longer enter the archive and must not block the required final
     # evaluation. Training and checkpoint ownership remain unchanged.
     final = job.get("final_checkpoint_sha256")
-    if final is not None and final != receipt["checkpoint_sha256"]:
+    if final is not None and final != receipt["checkpoint_sha256"] and not job.get("drain_checkpoint_backlog"):
         return False
     archived = job.get("archived_evaluation")
     # Compare complete, normalized measurement evidence. A matching model
@@ -492,7 +492,7 @@ def poll_checkpoint(args, project, suite, receipt_suite, find_checkpoint,
                 ):
                     continue
                 cadence = job.get("every_n_checkpoints", 1)
-                if ("final_checkpoint_sha256" not in job and
+                if (("final_checkpoint_sha256" not in job or job.get("drain_checkpoint_backlog")) and
                     (type(cadence) is not int or not 1 <= cadence <= 1000000)):
                     raise ValueError("Invalid checkpoint evaluation cadence.")
                 checkpoint = (select_checkpoint(job, cursor[dispatch], cadence)
@@ -501,7 +501,8 @@ def poll_checkpoint(args, project, suite, receipt_suite, find_checkpoint,
                     continue
                 update, file = checkpoint[:2]
                 coordinate = checkpoint[2] if len(checkpoint) > 2 else update
-                if "final_checkpoint_sha256" not in job:
+                is_final = "final_checkpoint_sha256" in job and update == 10**16
+                if not is_final:
                     previous = cursor[dispatch]
                     if update <= previous or (previous > 0 and
                                               update - previous < cadence):
@@ -530,7 +531,7 @@ def poll_checkpoint(args, project, suite, receipt_suite, find_checkpoint,
                     shutil.copyfile(file, frozen)
                     with frozen.open("rb") as stream:
                         checkpoint_digest = hashlib.file_digest(stream, "sha256").hexdigest()
-                    if job.get("final_checkpoint_sha256", checkpoint_digest) != checkpoint_digest:
+                    if is_final and job["final_checkpoint_sha256"] != checkpoint_digest:
                         raise ValueError("Final checkpoint no longer matches the Hub fingerprint.")
                     if verify_checkpoint is not None:
                         verify_checkpoint(frozen, checkpoint)
@@ -567,7 +568,10 @@ def poll_checkpoint(args, project, suite, receipt_suite, find_checkpoint,
                 raise
             cursor.pop(dispatch)
             cursor[dispatch] = update
-            pending = {"target": job, "receipt": receipt_with_suite_definition({
+            receipt_target = dict(job)
+            if not is_final:
+                receipt_target.pop("final_checkpoint_sha256", None)
+            pending = {"target": receipt_target, "receipt": receipt_with_suite_definition({
                 "schema_version": 1, "suite_id": suite_id, "suite_sha256": digest, "dispatch_id": dispatch,
                 "checkpoint_sha256": checkpoint_digest, "trials": receipt_suite["trials"], "successes": successes,
                 **({"metrics": measurements} if measurements else {}),
@@ -721,7 +725,7 @@ def poll_batch(args, project, suites, find_checkpoint, evaluate_checkpoint,
                     ):
                         continue
                 cadence = jobs[0].get("every_n_checkpoints", 1)
-                if ("final_checkpoint_sha256" not in jobs[0] and
+                if (("final_checkpoint_sha256" not in jobs[0] or jobs[0].get("drain_checkpoint_backlog")) and
                     (type(cadence) is not int or not 1 <= cadence <= 1000000 or
                      any(job.get("every_n_checkpoints", 1) != cadence for job in jobs))):
                     raise ValueError("Invalid or inconsistent checkpoint evaluation cadence.")
@@ -731,7 +735,8 @@ def poll_batch(args, project, suites, find_checkpoint, evaluate_checkpoint,
                     continue
                 update, file = checkpoint[:2]
                 coordinate = checkpoint[2] if len(checkpoint) > 2 else update
-                if "final_checkpoint_sha256" not in jobs[0]:
+                is_final = "final_checkpoint_sha256" in jobs[0] and update == 10**16
+                if not is_final:
                     previous = cursor[dispatch]
                     if update <= previous or (previous > 0 and
                                               update - previous < cadence):
@@ -774,8 +779,8 @@ def poll_batch(args, project, suites, find_checkpoint, evaluate_checkpoint,
                     shutil.copyfile(file, frozen)
                     with frozen.open("rb") as stream:
                         checkpoint_digest = hashlib.file_digest(stream, "sha256").hexdigest()
-                    if any(job.get("final_checkpoint_sha256", checkpoint_digest) != checkpoint_digest
-                           for job in jobs):
+                    if is_final and any(job.get("final_checkpoint_sha256") != checkpoint_digest
+                                        for job in jobs):
                         raise ValueError("Final checkpoint no longer matches the Hub fingerprint.")
                     if verify_checkpoint is not None:
                         verify_checkpoint(frozen, checkpoint)
@@ -810,7 +815,10 @@ def poll_batch(args, project, suites, find_checkpoint, evaluate_checkpoint,
                             result = evaluate_checkpoint(
                                 job, frozen, checkpoint_digest, Path(work), suite)
                         successes, measurements, runtime_sha256 = evaluation_outcome(result, receipt_suite["trials"])
-                        pending.append({"target": job, "receipt": receipt_with_suite_definition({
+                        receipt_target = dict(job)
+                        if not is_final:
+                            receipt_target.pop("final_checkpoint_sha256", None)
+                        pending.append({"target": receipt_target, "receipt": receipt_with_suite_definition({
                             "schema_version": 1, "suite_id": sid,
                             "suite_sha256": definitions[sid],
                             "dispatch_id": dispatch,
