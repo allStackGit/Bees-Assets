@@ -521,12 +521,25 @@ impl FleetMix {
             // A Queen is a Bee factory regardless of which physical
             // faction the original gameplay Level has assigned her.
             17
+        } else if matches!(self, Self::Gate) {
+            20
         } else if side == 0 {
-            if matches!(self, Self::Gate) { 20 } else { 2 }
+            2
         } else if matches!(self, Self::Factories) {
             9
         } else {
             5
+        }
+    }
+
+    fn support_label(self, side: usize) -> &'static str {
+        match self.support_type(side) {
+            2 => "Beehives",
+            5 => "Carriers",
+            9 => "Factories",
+            17 => "Queens",
+            20 => "Warp Gates",
+            _ => "support ships",
         }
     }
 
@@ -537,6 +550,7 @@ impl FleetMix {
     fn specialist_type_at(self, side: usize, slot: usize) -> u8 {
         match self {
             Self::Miners => 4,
+            Self::Scouts => 18,
             Self::ReconMiners => if slot % 2 == 0 { 18 } else { 4 },
             Self::Chargers => 0,
             Self::Siege => match slot % 3 {
@@ -797,7 +811,7 @@ pub(super) fn choose_for_preferred_side(
     let Some(ore_count) = choose_mining_field(terrain, arena_size)? else { return Ok(None); };
     let Some(mix) = choose_mix(
         fleet_sizes, ore_count > 0, arena_size, queen_archetype.is_some(),
-        factory_archetype.is_some(), fighters,
+        factory_archetype.is_some(), sources,
     )? else { return Ok(None); };
     let Some(original_roster) = choose_original_composition(mix, fleet_sizes, fighters)?
         else { return Ok(None); };
@@ -819,7 +833,7 @@ pub(super) fn choose_for_preferred_side(
             (mode == 0 && side == 1) || (mode == 1 && side == 0);
         if scripted {
             let Some(value) = choose_ai_tactics(
-                side, side == 0 && matches!(mix[side], FleetMix::Gate),
+                side, matches!(mix[side], FleetMix::Gate),
             )? else { return Ok(None); };
             ai_tactics[side] = value;
         }
@@ -1000,7 +1014,7 @@ pub(super) fn choose_multiplayer(
     let Some(asteroid_timer) = choose_collision_asteroid_timer()? else { return Ok(None); };
     let Some(ore_count) = choose_mining_field(terrain, arena_size)? else { return Ok(None); };
     let Some(mix) = choose_mix(fleet_sizes, ore_count > 0, arena_size,
-        queen_archetype.is_some(), factory_archetype.is_some(), fighters)? else { return Ok(None); };
+        queen_archetype.is_some(), factory_archetype.is_some(), sources)? else { return Ok(None); };
     let Some(original_roster) = choose_original_composition(mix, fleet_sizes, fighters)?
         else { return Ok(None); };
     let Some((colors, shooting_priorities)) = choose_squad_preferences()? else { return Ok(None); };
@@ -1022,7 +1036,7 @@ pub(super) fn choose_multiplayer(
         );
         if scripted {
             let Some(doctrine) = choose_ai_tactics(
-                side, side == 0 && matches!(mix[side], FleetMix::Gate),
+                side, matches!(mix[side], FleetMix::Gate),
             )? else { return Ok(None); };
             ai_tactics[side] = doctrine;
         }
@@ -1106,7 +1120,7 @@ pub(super) fn choose_benchmark(
     let Some(asteroid_timer) = choose_collision_asteroid_timer()? else { return Ok(None); };
     let Some(ore_count) = choose_mining_field(terrain, arena_size)? else { return Ok(None); };
     let Some(mix) = choose_mix(fleet_sizes, ore_count > 0, arena_size,
-        queen_archetype.is_some(), factory_archetype.is_some(), fighters)? else { return Ok(None); };
+        queen_archetype.is_some(), factory_archetype.is_some(), sources)? else { return Ok(None); };
     let Some(original_roster) = choose_original_composition(mix, fleet_sizes, fighters)?
         else { return Ok(None); };
     let Some((colors, shooting_priorities)) = choose_squad_preferences()? else { return Ok(None); };
@@ -1121,7 +1135,7 @@ pub(super) fn choose_benchmark(
         // doctrine set as playable native battles. In particular, the
         // source FullRetreat command requires a real allied WarpGate.
         let Some(value) = choose_ai_tactics(
-            side, side == 0 && matches!(mix[side], FleetMix::Gate),
+            side, matches!(mix[side], FleetMix::Gate),
         )? else { return Ok(None); };
         ai_tactics[side] = value;
     }
@@ -1385,9 +1399,11 @@ fn choose_original_composition(
 fn choose_mix(
     fleet_sizes: [usize; 2], mining_field: bool, arena_size: Option<u32>,
     bee_queen_unlocked: bool, factory_available: bool,
-    fighters: &[Vec<Value>; 2],
+    sources: &OriginalGameSources,
 ) -> Result<Option<[FleetMix; 2]>, Box<dyn Error>>
 {
+    let fighters = &sources.ships;
+    let stock = sources.stock_physics.is_some();
     let mut choices = [FleetMix::Fighters; 2];
     for side in 0..2 {
         let total = fleet_sizes[side];
@@ -1463,19 +1479,21 @@ fn choose_mix(
             choices[side] = options[index].0;
             continue;
         }
-        if side == 0 {
+        if side == usize::from(stock) {
             let scouts = FleetMix::Scouts.specialist_count(total);
             options.push((FleetMix::Scouts, format!(
-                "{} fighters, {} Scouts  |  Source deployed Beacons and vision",
-                total - scouts, scouts,
+                "{} fighters, {scouts} Scouts  |  Source deployed Beacons and vision",
+                total - scouts,
             )));
+        }
+        if side == 0 {
             if mining_field {
                 let miners = FleetMix::Miners.specialist_count(total);
                 options.push((FleetMix::Miners, format!(
                     "{} fighters, {} Carpenter Bees  |  Source mineral mining",
                     total - miners, miners,
                 )));
-                if total >= 3 {
+                if total >= 3 && !stock {
                     let mixed = FleetMix::ReconMiners.specialist_count(total);
                     options.push((FleetMix::ReconMiners, format!(
                         "{} fighters, {} Scouts and {} Carpenter Bees  |  Beacon recon + mining",
@@ -1483,10 +1501,16 @@ fn choose_mix(
                     )));
                 }
             }
-            options.push((FleetMix::Gate, format!(
-                "{} fighters, 1 WarpGate  |  Source FullRetreat evacuation",
-                total - 1,
-            )));
+            if !stock {
+                options.push((FleetMix::Gate, format!(
+                    "{} fighters, 1 Warp Gate  |  Source FullRetreat evacuation", total - 1,
+                )));
+            } else {
+                let count = FleetMix::Detonators.specialist_count(total);
+                options.push((FleetMix::Detonators, format!(
+                    "{} fighters, {count} Yellow Jackets  |  Source physical detonations", total - count,
+                )));
+            }
             if bee_queen_unlocked && arena_size.is_some_and(|size| size >= 1024) {
                 options.push((FleetMix::Queen, format!(
                     "{} fighters, 1 Bee Queen  |  Challenge completion reward",
@@ -1504,23 +1528,29 @@ fn choose_mix(
                 "{} fighters, {} Fire Barges  |  Source area-damage weapon crews",
                 total - barges, barges,
             )));
-            let detonators = FleetMix::Detonators.specialist_count(total);
-            options.push((FleetMix::Detonators, format!(
-                "{} fighters, {} Yellow Jackets  |  Source physical detonations",
-                total - detonators, detonators,
-            )));
-            if total >= 3 {
-                let siege = FleetMix::Siege.specialist_count(total);
-                options.push((FleetMix::Siege, format!(
-                    "{} fighters, {} Barges, {} Fire Barges, {} Yellow Jackets  |  Combined assault",
-                    total - siege, (siege + 2) / 3, (siege + 1) / 3, siege / 3,
+            if stock {
+                options.push((FleetMix::Gate, format!(
+                    "{} fighters, 1 Warp Gate  |  Source FullRetreat evacuation", total - 1,
                 )));
-            }
-            if bee_queen_unlocked && arena_size.is_some_and(|size| size >= 1024) {
-                options.push((FleetMix::Queen, format!(
-                    "{} fighters, 1 Queen  |  Source Yellow Jacket waves",
-                    total - 1,
+            } else {
+                let detonators = FleetMix::Detonators.specialist_count(total);
+                options.push((FleetMix::Detonators, format!(
+                    "{} fighters, {} Yellow Jackets  |  Source physical detonations",
+                    total - detonators, detonators,
                 )));
+                if total >= 3 {
+                    let siege = FleetMix::Siege.specialist_count(total);
+                    options.push((FleetMix::Siege, format!(
+                        "{} fighters, {} Barges, {} Fire Barges, {} Yellow Jackets  |  Combined assault",
+                        total - siege, (siege + 2) / 3, (siege + 1) / 3, siege / 3,
+                    )));
+                }
+                if bee_queen_unlocked && arena_size.is_some_and(|size| size >= 1024) {
+                    options.push((FleetMix::Queen, format!(
+                        "{} fighters, 1 Queen  |  Source Yellow Jacket waves",
+                        total - 1,
+                    )));
+                }
             }
             if factory_available {
                 let count = FleetMix::Factories.support_count(total);
@@ -1543,8 +1573,7 @@ fn choose_mix(
                     has_class(mix.support_type(side))) &&
                 (0..specialists).all(|slot|
                     has_class(mix.specialist_type_at(side, slot))) &&
-                !(side == 1 && supports > 0 &&
-                    !matches!(mix, FleetMix::Queen | FleetMix::Factories) &&
+                !(supports > 0 && mix.support_type(side) == 5 &&
                     !(has_class(8) && has_class(19)))
             });
         }
@@ -2523,9 +2552,7 @@ pub(super) fn archive(
                     ).into());
                 }
             }
-            if side == 1 && support > 0 &&
-                !matches!(selected.mix[1], FleetMix::Queen | FleetMix::Factories)
-            {
+            if support > 0 && selected.mix[side].support_type(side) == 5 {
                 for kind in [8, 19] {
                     if !selected.original_hulls[1].iter().any(|ship|
                         ship["ship_type"] == kind)
@@ -2561,9 +2588,7 @@ pub(super) fn archive(
             .ok_or_else(|| invalid("native source archetypes have no ship list"))?
             .push(factory.clone());
     }
-    if !original_game && support_count[1] > 0 &&
-        !matches!(selected.mix[1], FleetMix::Queen | FleetMix::Factories)
-    {
+    if !original_game && support_count[1] > 0 && selected.mix[1].support_type(1) == 5 {
         // The sandbox Carrier carries both Drone and Striker combat
         // complements. Reuse the exact source-authored Drone hull and
         // weapon from the existing native game scene, discarding only
@@ -2718,7 +2743,7 @@ pub(super) fn archive(
         // binds the real source Charge/Bomb/Detonation behavior.
         if ship["special_weapon"].is_object() {
             ship["special_weapon"]["weapon_id"] =
-                json!(7_000_i64 + fighter_count[side] as i64);
+                json!(7_000_i64 + side as i64 * 256 + fighter_count[side] as i64);
         }
         ship["position"] = json!([
             (if side == 0 { -75.0 } else { 75.0 }) + offset[0], offset[1],
@@ -2839,10 +2864,10 @@ pub(super) fn archive(
                     ).ok_or_else(|| invalid("multi-specialist fleet lacks physical source class"))?;
                     let expected_special = match ship_type {
                         4 if side == 0 => None,
-                        18 if side == 0 => Some("scout"),
+                        18 => Some("scout"),
                         0 if side == 1 => Some("barge"),
                         10 if side == 1 => Some("fire_barge"),
-                        22 if side == 1 => Some("yellow_jacket"),
+                        22 => Some("yellow_jacket"),
                         _ => return Err(invalid("source specialist class conflicts with faction").into()),
                     };
                     let scout = ship_type == 18;
@@ -2860,7 +2885,7 @@ pub(super) fn archive(
                     // their own runtime identities through CombatWorld.
                     let ship_id = 600_i64 + side as i64 * 200 + index as i64;
                     let squad_id = 700_i64 + side as i64 * 200 + index as i64;
-                    let weapon_id = 7_000_i64 + index as i64;
+                    let weapon_id = 7_000_i64 + side as i64 * 256 + index as i64;
                     let offset = offsets[side][index];
                     let controlled = !selected.ai_both &&
                         selected.player_side.is_none_or(|player| player == side as i32 + 1);
@@ -3186,9 +3211,9 @@ pub(super) fn archive(
     scene["level_name"] = json!(format!(
         "{level_name}  |  Support: {} {}, {} {}  |  Specialist hulls: {} Bees, {} Humans",
         support_count[0],
-        if matches!(selected.mix[0], FleetMix::Gate) { "WarpGates" } else { "Beehives" },
+        selected.mix[0].support_label(0),
         support_count[1],
-        if matches!(selected.mix[1], FleetMix::Queen) { "Queens" } else { "Carriers" },
+        selected.mix[1].support_label(1),
         specialist_count[0], specialist_count[1],
     ));
     if selected.ore_count > 0 {
@@ -3697,9 +3722,7 @@ pub(super) fn archive(
             selected.specialist_squad_sizes[0], selected.specialist_squad_sizes[1],
         ));
     }
-    if support_count[1] > 0 &&
-        !matches!(selected.mix[1], FleetMix::Queen | FleetMix::Factories)
-    {
+    if support_count[1] > 0 && selected.mix[1].support_type(1) == 5 {
         let id = run["run_id"].as_str()
             .ok_or_else(|| invalid("Carrier fleet is missing its saved source ID"))?;
         run["run_id"] = json!(format!("{id}-deck{}", selected.carrier_deck));
@@ -3970,9 +3993,7 @@ pub(super) fn archive(
                 // grants health; the scripted director advances to the
                 // ordinary source maneuver on its next fixed tick.
                 let mut orders = Vec::new();
-                if side == 0 && support_count[side] > 0 &&
-                    !matches!(selected.mix[side], FleetMix::Gate)
-                {
+                if support_count[side] > 0 && selected.mix[side].support_type(side) == 2 {
                     orders.push(json!({"kind": "heal_available"}));
                 }
                 orders.push(json!({"kind": selected.ai_tactics[side].source_order(position)}));
@@ -4098,6 +4119,12 @@ pub(super) fn archive(
                 level["seed"] = json!(347_u64 + (index as u64) * 1_009);
                 level
             }).collect());
+    }
+    if selected.stock_physics.is_some() {
+        for hull in scene["ships"].as_array_mut().into_iter().flatten() {
+            let controlled = hull["user_controlled"] == true;
+            super::unity_freeplay::set_ability_controller(hull, controlled)?;
+        }
     }
     let scene_path = parent.join("replay-source-scene.json");
     let run_path = parent.join("replay-source-run.json");

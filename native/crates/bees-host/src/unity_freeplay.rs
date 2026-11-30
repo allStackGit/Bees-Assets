@@ -572,6 +572,19 @@ fn clone_hull(
     if ship["special_weapon"].is_object() {
         ship["special_weapon"]["weapon_id"] = json!(next_identity(next_ship)?);
     }
+    set_ability_controller(&mut ship, user_controlled)?;
+    if let Some(parent) = parent {
+        if ship["ship_type"] == 8 {
+            ship["drone_carrier_id"] = json!(parent);
+        } else {
+            ship["special"]["carrier_id"] = json!(parent);
+            ship["special"]["offset_from_center"] = json!(offset);
+        }
+    }
+    Ok(ship)
+}
+
+pub(super) fn set_ability_controller(ship: &mut Value, user_controlled: bool) -> io::Result<()> {
     match ship["special"]["kind"].as_str() {
         Some("queen") => {
             let minion = &mut ship["special"]["spawn"]["minion"];
@@ -589,15 +602,7 @@ fn clone_hull(
         }
         _ => {}
     }
-    if let Some(parent) = parent {
-        if ship["ship_type"] == 8 {
-            ship["drone_carrier_id"] = json!(parent);
-        } else {
-            ship["special"]["carrier_id"] = json!(parent);
-            ship["special"]["offset_from_center"] = json!(offset);
-        }
-    }
-    Ok(ship)
+    Ok(())
 }
 
 fn position(value: &Value, field: &str) -> io::Result<[f32; 2]> {
