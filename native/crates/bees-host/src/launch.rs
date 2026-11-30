@@ -509,8 +509,7 @@ fn add_freeplay_ai_orders(
         NativeAuthoredEntity::Ship(ship) => Some((ship.entity_id, ship)),
         _ => None,
     }).collect::<HashMap<_, _>>();
-    let has_ore = source.entities.iter().any(|entity|
-        matches!(entity, NativeAuthoredEntity::MiningAsteroid { .. }));
+    let has_ore = source.has_initial_mining_field();
     let hive_side = source.gameplay_sides()[0];
     let human_side = source.gameplay_sides()[1];
     let has_hive = ships.values().any(|ship|

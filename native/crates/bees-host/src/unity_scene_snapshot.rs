@@ -1848,6 +1848,11 @@ impl NativePhysicalScene {
         }).collect()
     }
 
+    pub fn has_initial_mining_field(&self) -> bool {
+        self.randomize_mining_asteroids || self.entities.iter().any(|entity|
+            matches!(entity, NativeAuthoredEntity::MiningAsteroid { .. }))
+    }
+
     pub fn freeplay_deployable_squads(&self, side: i32) -> Vec<&NativeSourceSquad> {
         self.freeplay_squad_pool(side, false)
     }

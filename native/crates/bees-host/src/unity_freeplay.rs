@@ -14,6 +14,7 @@ use bees_host::unity_scene_snapshot::{NativeMapBackdrop, NativePhysicalScene,
 use bees_sim::collision::Aabb;
 use bees_sim::geometry::Vec2;
 use bees_sim::obstacle::ObstacleKind;
+use bees_sim::squad_movement::authored_placement_offset;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -458,14 +459,15 @@ fn apply_saved_squad_settings(document: &mut Value, squads: &[SquadMatch<'_>]) -
             slowest = Some(slowest.map_or(speed, |prior| prior.min(speed)));
             if let Some(offset) = saved.offset {
                 let [x, y] = offset.coordinates();
-                let old_x = ship["formation_offset"][0].as_f64()
-                    .ok_or_else(|| invalid("native hull has no authored x formation slot"))?;
-                let old_y = ship["formation_offset"][1].as_f64()
-                    .ok_or_else(|| invalid("native hull has no authored y formation slot"))?;
+                let old = position(ship, "formation_offset")?;
+                let kind = ship["ship_type"].as_u64().and_then(|kind| u8::try_from(kind).ok())
+                    .ok_or_else(|| invalid("native hull has no authored class"))?;
                 if !x.is_finite() || !y.is_finite() {
                     return Err(invalid("Unity squad slot must be finite"));
                 }
-                let delta = [f64::from(x) - old_x, f64::from(y) - old_y];
+                let adjustment = |[x, y]| authored_placement_offset(kind, entry.ships.len(), Vec2::new(x, y));
+                let movement = adjustment([x, y]) - adjustment(old);
+                let delta = [f64::from(movement.x), f64::from(movement.y)];
                 translate_ship(ship, delta)?;
                 ship["formation_offset"] = json!([x, y]);
                 parent_deltas.insert(entity, delta);
@@ -530,6 +532,7 @@ struct RebuiltFleet<'a> {
     retired_ships: HashSet<i64>,
     new_owners: HashSet<i64>,
     next_squad: i64,
+    formation_rows: usize,
 }
 
 fn carrier_parent(ship: &Value) -> Option<i64> {
@@ -644,6 +647,96 @@ fn highest_scene_identity(scene: &NativePhysicalScene, document: &Value) -> i64 
         .max().unwrap_or(0)
 }
 
+/// Place intact formations from a saved faction home. The source spacing
+/// remains between rows and columns even when the home is near a map edge.
+struct FormationRows {
+    bounds: Aabb,
+    home: Vec2,
+    left: f32,
+    right: f32,
+    bottom: f32,
+    top: f32,
+    current_y: f32,
+    row_floor: f32,
+    row_ceiling: f32,
+    prefer_right: bool,
+    toward_top: bool,
+    rows: usize,
+}
+
+impl FormationRows {
+    fn new(bounds: Aabb, home: Vec2) -> Self {
+        Self {
+            bounds, home, left: 0.0, right: 0.0, bottom: 0.0, top: 0.0,
+            current_y: home.y, row_floor: bounds.min.y, row_ceiling: bounds.max.y,
+            prefer_right: false,
+            toward_top: home.y <= bounds.min.y + (bounds.max.y - bounds.min.y) * 0.5,
+            rows: 0,
+        }
+    }
+
+    fn place(&mut self, footprint: Aabb) -> io::Result<Vec2> {
+        let available = Aabb {
+            min: self.bounds.min - footprint.min,
+            max: self.bounds.max - footprint.max,
+        };
+        let fits_x = |x| x >= available.min.x && x <= available.max.x;
+        let fits_y = |y| y >= available.min.y && y <= available.max.y;
+        if available.min.x > available.max.x || available.min.y > available.max.y {
+            return Err(invalid("saved Unity formation exceeds native map dimensions"));
+        }
+
+        if self.rows > 0 && self.current_y + footprint.min.y >= self.row_floor &&
+            self.current_y + footprint.max.y <= self.row_ceiling
+        {
+            let candidates = [
+                self.left - 10.0 - footprint.max.x, self.right + 10.0 - footprint.min.x,
+            ];
+            let preferred = usize::from(self.prefer_right);
+            for side in [preferred, 1 - preferred] {
+                let x = candidates[side];
+                if fits_x(x) {
+                    self.left = self.left.min(x + footprint.min.x);
+                    self.right = self.right.max(x + footprint.max.x);
+                    self.bottom = self.bottom.min(self.current_y + footprint.min.y);
+                    self.top = self.top.max(self.current_y + footprint.max.y);
+                    self.prefer_right = side == 0;
+                    return Ok(Vec2::new(x, self.current_y));
+                }
+            }
+        }
+
+        let x = self.home.x.clamp(available.min.x, available.max.x);
+        let y = if self.rows == 0 {
+            self.home.y.clamp(available.min.y, available.max.y)
+        } else {
+            let floor = self.top + 20.0;
+            let ceiling = self.bottom - 20.0;
+            let above = (floor - footprint.min.y, floor, self.bounds.max.y);
+            let below = (ceiling - footprint.max.y, self.bounds.min.y, ceiling);
+            let candidates = if self.toward_top { [above, below] } else { [below, above] };
+            let (y, row_floor, row_ceiling) = candidates.into_iter().find(|&(y, _, _)| fits_y(y))
+                .ok_or_else(|| invalid("saved Unity fleets exceed the native map deployment area"))?;
+            self.row_floor = row_floor;
+            self.row_ceiling = row_ceiling;
+            y
+        };
+        self.left = x + footprint.min.x;
+        self.right = x + footprint.max.x;
+        if self.rows == 0 {
+            self.bottom = y + footprint.min.y;
+            self.top = y + footprint.max.y;
+        } else {
+            self.bottom = self.bottom.min(y + footprint.min.y);
+            self.top = self.top.max(y + footprint.max.y);
+        }
+        self.current_y = y;
+        self.prefer_right = false;
+        self.rows += 1;
+        Ok(Vec2::new(x, y))
+    }
+}
+
 fn rebuild_fleet<'a>(
     saved_squads: &'a [SourceSquad], side: i32, document: &mut Value, scene: &NativePhysicalScene,
     assets: &bees_host::scene_assets::NativeSceneAssets, next_squad: i64,
@@ -706,67 +799,42 @@ fn rebuild_fleet<'a>(
     let mut generated_squads = Vec::new();
     let mut matches = Vec::new();
     let mut new_owners = HashSet::new();
-    let mut right = 0.0_f32;
-    let mut left = 0.0_f32;
-    let mut row_y = home[1];
-    let mut row_top = 0.0_f32;
-    let mut column = 0_usize;
+    let mut rows = FormationRows::new(scene.bounds, Vec2::new(home[0], home[1]));
     for (index, squad) in saved_squads.iter().enumerate() {
         if squad.side != side || squad.ships.is_empty() {
             return Err(invalid("saved Unity fleets must have nonempty squads of the saved faction"));
         }
-        let mut row = Vec::new();
+        let mut row = Vec::with_capacity(squad.ships.len());
+        let mut min = Vec2::new(f32::INFINITY, f32::INFINITY);
+        let mut max = Vec2::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
         for ship in &squad.ships {
             let kind = unit_catalog.ships().iter().find(|asset| asset.name == ship.ship_type)
                 .map(|asset| asset.ship_type).ok_or_else(|| invalid("saved Unity opponent has an unknown ship class"))?;
             let source = prototypes.get(&kind).ok_or_else(|| invalid(format!(
-                "native template lacks an authored hull on the selected faction for {}", ship.ship_type,
+                "native hull sources lack {} on the selected faction", ship.ship_type,
             )))?;
-            let slot = ship.offset.ok_or_else(|| invalid("reconstructed Unity hull needs its saved slot"))?.coordinates();
-            let size = unit_catalog.sprite_size(kind).ok_or_else(|| invalid("opponent lacks its original hull dimensions"))?;
-            row.push((ship, source, slot, size));
-        }
-        let mut min = [f32::INFINITY; 2];
-        let mut max = [f32::NEG_INFINITY; 2];
-        for (_, _, slot, size) in &row {
-            let size = [size.x, size.y];
-            for axis in 0..2 {
-                min[axis] = min[axis].min(slot[axis] - size[axis] * 0.5);
-                max[axis] = max[axis].max(slot[axis] + size[axis] * 0.5);
+            let [x, y] = ship.offset.ok_or_else(|| invalid("reconstructed Unity hull needs its saved slot"))?
+                .coordinates();
+            let slot = authored_placement_offset(kind, squad.ships.len(), Vec2::new(x, y));
+            if !x.is_finite() || !y.is_finite() || !slot.is_finite() {
+                return Err(invalid("Unity squad slot must be finite"));
             }
+            let half = unit_catalog.sprite_size(kind)
+                .ok_or_else(|| invalid("opponent lacks its original hull dimensions"))? * 0.5;
+            min.x = min.x.min(slot.x - half.x);
+            min.y = min.y.min(slot.y - half.y);
+            max.x = max.x.max(slot.x + half.x);
+            max.y = max.y.max(slot.y + half.y);
+            row.push((ship, source, [x, y], slot));
         }
-        // Alternate columns around the enemy home, with the source's
-        // ten-unit horizontal and twenty-unit next-row separation.
-        let mut x = if column == 0 { home[0] }
-            else if column % 2 == 0 { right + 10.0 - min[0] }
-            else { left - 10.0 - max[0] };
-        if x + min[0] < scene.bounds.min.x || x + max[0] > scene.bounds.max.x {
-            if column == 0 { return Err(invalid("saved Unity formation exceeds native Stage width")); }
-            row_y = row_top + 20.0 - min[1];
-            x = home[0];
-            column = 0;
-        }
-        if x + min[0] < scene.bounds.min.x || x + max[0] > scene.bounds.max.x ||
-            row_y + min[1] < scene.bounds.min.y || row_y + max[1] > scene.bounds.max.y
-        {
-            return Err(invalid("saved Unity formation exceeds the authored Stage bounds"));
-        }
-        if column == 0 {
-            left = x + min[0];
-            right = x + max[0];
-            row_top = row_y + max[1];
-        } else {
-            left = left.min(x + min[0]);
-            right = right.max(x + max[0]);
-            row_top = row_top.max(row_y + max[1]);
-        }
-        column += 1;
+        let center = rows.place(Aabb { min, max })?;
         let item = next_identity(&mut last_squad)?;
         let mut main = Vec::new();
         let mut decks = Vec::new();
-        for (saved, source, slot, _) in row {
+        for (saved, source, slot, adjusted) in row {
             let id = next_identity(&mut last_ship)?;
-            let at = [x + slot[0], row_y + slot[1]];
+            let placed = center + adjusted;
+            let at = [placed.x, placed.y];
             generated_ships.push(clone_hull(source.ship, id, &mut last_ship, at, slot, None, user_controlled)?);
             main.push((id, saved));
             if !source.decks.is_empty() {
@@ -813,7 +881,8 @@ fn rebuild_fleet<'a>(
     let squads = document["squads"].as_array_mut().expect("validated native squad list");
     squads.retain(|squad| squad["item_id"].as_i64().is_none_or(|id| !retired_squads.contains(&id)));
     squads.extend(generated_squads);
-    Ok(RebuiltFleet { matches, retired_squads, retired_ships, new_owners, next_squad })
+    Ok(RebuiltFleet { matches, retired_squads, retired_ships, new_owners,
+        next_squad, formation_rows: rows.rows })
 }
 
 fn built_in_stage(
@@ -1223,6 +1292,8 @@ pub(super) fn import(
         "validated_hull_sources": donors.len(),
         "campaign_hull_sources": campaign_donor_count, "built_in_stage": builtin,
         "restored_opponent_slots": restored_slots,
+        "opponent_formation_rows": rebuilt.as_ref().map(|plan| plan.formation_rows),
+        "player_formation_rows": player_plan.as_ref().map(|plan| plan.formation_rows),
         "restored_player_squads": player_plan.as_ref().map_or(0, |plan| plan.matches.len()),
         "player_tsv": used, "named_layout_obstacles": named_obstacle_count,
         "named_layout_fire_tanks": fire_tank_count,
