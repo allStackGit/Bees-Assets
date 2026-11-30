@@ -335,7 +335,7 @@ impl SourceMap {
         Ok(())
     }
 
-    fn bounds(&self) -> Aabb {
+    pub(super) fn bounds(&self) -> Aabb {
         let [x, y] = self.bounds_max;
         Aabb { min: Vec2::new(-x, -y), max: Vec2::new(x, y) }
     }

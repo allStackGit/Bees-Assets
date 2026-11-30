@@ -1928,7 +1928,7 @@ fn fleet_offsets(side: usize, count: usize) -> Vec<[f32; 2]> {
 /// This one-time authoring search does not run inside any simulation tick.
 fn mixed_fleet_offsets(
     side: usize, total: usize, mix: FleetMix,
-    arena_size: Option<u32>, catalog: &ShipAssetCatalog,
+    [half_map_x, half_map_y]: [f32; 2], catalog: &ShipAssetCatalog,
     original_classes: &[u8],
 ) -> Result<Vec<[f32; 2]>, Box<dyn Error>> {
     let support = mix.support_count(total);
@@ -1946,8 +1946,6 @@ fn mixed_fleet_offsets(
     let home = if side == 0 { -75.0 } else { 75.0 };
     let mut offsets = vec![[0.0, 0.0]; total];
     let mut occupied = vec![(home, 0.0, fighter_size.x * 0.5, fighter_size.y * 0.5)];
-    let half_map_x = arena_size.map_or(160.0, |size| size as f32 * 0.5);
-    let half_map_y = arena_size.map_or(100.0, |size| size as f32 * 0.5);
     // Preserve every old 320x200 placement. On a larger authored native
     // arena, expand only AFTER the established placement cells run out.
     // This allows original Dreadnoughts and Flagships to form substantial
@@ -1987,10 +1985,9 @@ fn mixed_fleet_offsets(
             // Yellow Jacket wave offset is rotated by its own body pose.
             // A large real Stage gives the Queen AND spawned minions enough
             // room without altering CombatWorld's source spawn rules.
-            let half = arena_size.map_or(0.0, |size| size as f32 * 0.5);
             let queen_x = if side == 0 { -200.0_f32 } else { 200.0_f32 };
-            if queen_x.abs() + half_x + 16.0 >= half ||
-                half_y + 16.0 >= half ||
+            if queen_x.abs() + half_x + 16.0 >= half_map_x ||
+                half_y + 16.0 >= half_map_y ||
                 occupied.iter().any(|&(x, y, half_other_x, half_other_y)|
                     (queen_x - x).abs() < half_x + half_other_x + 2.0 &&
                     y.abs() < half_y + half_other_y + 2.0)
@@ -2538,18 +2535,32 @@ pub(super) fn archive(
             ship["ship_type"].as_u64().and_then(|kind| u8::try_from(kind).ok())
         ).collect()
     );
+    let source_map = selected.original_map
+        .then(|| SourceMap::for_backdrop(selected.map_background)).transpose()?;
+    let deployed_home = selected.arena_size.map_or(75.0, |size| size as f32 * 0.25);
+    let [half_x, half_y] = if let Some(map) = &source_map {
+        let bounds = map.bounds();
+        [bounds.max.x, bounds.max.y]
+    } else if let Some(size) = selected.arena_size {
+        [size as f32 * 0.5; 2]
+    } else {
+        [160.0, 100.0]
+    };
+    // Offsets are authored around the template's +/-75 homes. Reserve
+    // the outward shift that will be applied to both roots and clones.
+    let placement_extents = [half_x - (deployed_home - 75.0), half_y];
     let offsets = [
         if matches!(selected.mix[0], FleetMix::Fighters) {
             fleet_offsets(0, selected.fleet_sizes[0])
         } else {
             mixed_fleet_offsets(0, selected.fleet_sizes[0], selected.mix[0],
-                selected.arena_size, &catalog, &original_kinds[0])?
+                placement_extents, &catalog, &original_kinds[0])?
         },
         if matches!(selected.mix[1], FleetMix::Fighters) {
             fleet_offsets(1, selected.fleet_sizes[1])
         } else {
             mixed_fleet_offsets(1, selected.fleet_sizes[1], selected.mix[1],
-                selected.arena_size, &catalog, &original_kinds[1])?
+                placement_extents, &catalog, &original_kinds[1])?
         },
     ];
     let support_count = [
@@ -3349,13 +3360,12 @@ pub(super) fn archive(
         }
     }
     if let Some(size) = selected.arena_size {
-        if selected.original_map {
-            let map = SourceMap::for_backdrop(selected.map_background)?;
+        if let Some(map) = &source_map {
             map.apply(&mut scene, &mut run);
             let mut last_border_id = 20_100;
             map.add_borders(&mut cloned, &mut last_border_id)?;
-            let home = size as f32 * 0.25;
-            scene["starting_positions"] = json!([[-home, 0.0], [home, 0.0]]);
+            scene["starting_positions"] =
+                json!([[-deployed_home, 0.0], [deployed_home, 0.0]]);
         } else {
             apply_native_arena(&mut scene, &mut run, &mut cloned, size)?;
             scene["lethal_map_borders"] = json!(selected.lethal_borders);
@@ -3366,7 +3376,7 @@ pub(super) fn archive(
         // Clones resolve against these shifted source ships in the SAME
         // native layout installer. The shared Stage homes now match real
         // initial player/HiveMind positions rather than empty map space.
-        let target_home = size as f64 * 0.25;
+        let target_home = f64::from(deployed_home);
         for ship in scene["ships"].as_array_mut()
             .ok_or_else(|| invalid("native arena lost its physical ship list"))?
         {
