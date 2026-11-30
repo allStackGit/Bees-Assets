@@ -2177,6 +2177,7 @@ const USAGE: &str = "Usage: bees [play|run|serve] <run.json> [--output-dir <new-
        bees import-unity-freeplay <levels.json> --level <id> --output-dir <library-saves> [--template <run.json>] [--campaign-catalog <catalog.json>] [--keep-template-obstacles] [--enemy-squads <squads.json> --enemy-fleet <fleet.json>]
            [--unity-configuration <configuration.json>] [--collision-matrix <collision-matrix.json>]
            [--player-squads <squads.json> --player-fleet <fleet.json> --deploy <id,id,...>] [--hull-source <run.json>]...
+       bees freeplay-fleet-status --output-dir <library-saves>
        bees import-unity-freeplay-fleet <fleet.json> --squads <squads.json> --output-dir <library-saves>
        bees import-unity-fleet-history <catalog.json> --output-dir <new-career-dir> --side <1|2> --fleet <fleet.json> --squads <squads.json> [--restore-owned] [--progress <user-progress.json> [--resume [--outcomes <level-outcomes.json>]]]
        bees build <catalog.json> --output-dir <battle-runs> --side <n> --ship-type <n> --squad <saved-id>
@@ -2761,6 +2762,16 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         let output = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
         if args.next().is_some() { return Err(invalid(USAGE).into()); }
         UnityLibraryProgress::import(&source, &output)?;
+        return Ok(());
+    }
+    #[cfg(feature = "client")]
+    if first == "freeplay-fleet-status" {
+        if args.next().is_none_or(|flag| flag != "--output-dir") {
+            return Err(invalid(USAGE).into());
+        }
+        let output = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
+        if args.next().is_some() { return Err(invalid(USAGE).into()); }
+        unity_freeplay::ImportedFreeplayFleet::print_status(&output)?;
         return Ok(());
     }
     #[cfg(feature = "client")]
@@ -9020,7 +9031,7 @@ fn choose_random_freeplay(
     let Some(opposition) = select_library(&rows, &mut selected, false)? else { return Ok(None); };
     let imported_capacity = starting.map(|settings| settings.supply_capacity(side));
     let mut imported = unity_freeplay::ImportedFreeplayFleet::load(save_root, &catalog)?
-        .map(|fleet| fleet.with_battle_losses(save_root, &catalog)).transpose()?
+        .map(|fleet| fleet.with_battle_progress(save_root, &catalog)).transpose()?
         .filter(|(fleet, _)| fleet.has_deployable_fleet(side, imported_capacity, stock, queen, &catalog));
     let use_imported = if imported.is_some() {
         let rows = ["Imported Unity FreePlay fleet", "Starting fleet"].map(|title|
@@ -15229,6 +15240,7 @@ fn run_battle(
         replay_number == 0 && battle_terminal_receipt.is_some() &&
         !user_closed && failed_window.is_none() && cleanup_errors.is_empty() &&
         config_path.file_name().is_some_and(|name| name == "replay-source-run.json") &&
+        output.and_then(Path::file_name).is_some_and(|name| name == "run") &&
         output.and_then(Path::parent).is_some_and(|parent|
             parent.canonicalize().ok().zip(root.canonicalize().ok())
                 .is_some_and(|(actual, source)| actual == source))
