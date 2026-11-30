@@ -185,15 +185,15 @@ struct LegacyEnvironment {
 }
 
 #[derive(Deserialize)]
-struct LegacyCollisionAsteroids {
+pub(super) struct LegacyCollisionAsteroids {
     minimum_seconds: u32,
     maximum_seconds: u32,
-    max_speed_exclusive: u32,
-    prefab_numbers: Vec<u8>,
+    pub(super) max_speed_exclusive: u32,
+    pub(super) prefab_numbers: Vec<u8>,
 }
 
 impl LegacyCollisionAsteroids {
-    fn timer(&self, option: i32) -> NativeCollisionAsteroidTimerSpec {
+    pub(super) fn timer(&self, option: i32) -> NativeCollisionAsteroidTimerSpec {
         let mut minimum_seconds = self.minimum_seconds.max(1);
         let mut maximum_seconds = self.maximum_seconds.max(minimum_seconds);
         if option >= 2 {
@@ -285,10 +285,10 @@ fn add_named_terrain(
 }
 
 #[derive(Deserialize)]
-struct SourceMap {
+pub(super) struct SourceMap {
     backdrop: NativeMapBackdrop,
     bounds_max: [f32; 2],
-    half_extents: [f32; 2],
+    pub(super) half_extents: [f32; 2],
     camera_zoom: [f32; 2],
     player_home: [f32; 2],
     ai_home: [f32; 2],
@@ -303,13 +303,44 @@ struct SourceMapBorder {
     corners: [[f32; 2]; 4],
 }
 
+fn source_maps() -> Result<Vec<SourceMap>, serde_json::Error> {
+    serde_json::from_str(include_str!("../../../assets/unity-freeplay-maps.json"))
+}
+
+fn stock_environment() -> Result<LegacyEnvironment, serde_json::Error> {
+    serde_json::from_str(include_str!("../../../assets/unity-freeplay-environment.json"))
+}
+
+pub(super) fn stock_collision_asteroids() -> Result<LegacyCollisionAsteroids, serde_json::Error> {
+    Ok(stock_environment()?.collision_asteroids)
+}
+
 impl SourceMap {
+    pub(super) fn for_backdrop(backdrop: NativeMapBackdrop) -> io::Result<Self> {
+        source_maps()?.into_iter().find(|map| map.backdrop == backdrop)
+            .ok_or_else(|| invalid("native FreePlay map catalog is missing the selected planet"))
+    }
+
+    pub(super) fn add_borders(
+        &self, layout: &mut NativeLevelLayout, last_id: &mut i64,
+    ) -> io::Result<()> {
+        for border in &self.borders {
+            layout.add_map_borders.push(NativePlacedStaticBox {
+                entity_id: next_identity(last_id)?, prefab_name: border.prefab_name.clone(),
+                position: border.position, rotation_degrees: border.rotation_degrees,
+                local_corners: Some(border.corners), local_scale: None,
+                kills_ships_on_contact: false, authored_health: None,
+            });
+        }
+        Ok(())
+    }
+
     fn bounds(&self) -> Aabb {
         let [x, y] = self.bounds_max;
         Aabb { min: Vec2::new(-x, -y), max: Vec2::new(x, y) }
     }
 
-    fn apply(&self, scene: &mut Value, run: &mut Value) {
+    pub(super) fn apply(&self, scene: &mut Value, run: &mut Value) {
         let [x, y] = self.bounds_max;
         let bounds = json!({ "min": [-x, -y], "max": [x, y] });
         scene["bounds"] = bounds.clone();
@@ -345,9 +376,7 @@ impl SourceLevel {
     }
 
     fn map(&self, random: &mut RandomStream) -> Result<SourceMap, Box<dyn Error>> {
-        let maps: Vec<SourceMap> = serde_json::from_str(
-            include_str!("../../../assets/unity-freeplay-maps.json"),
-        )?;
+        let maps = source_maps()?;
         if maps.is_empty() {
             return Err(invalid("native FreePlay map catalog is empty").into());
         }
@@ -1239,9 +1268,7 @@ pub(super) fn import(
     }
 
     let mut layout = physical.native_layout.clone().unwrap_or_default();
-    let mut environment: LegacyEnvironment = serde_json::from_str(
-        include_str!("../../../assets/unity-freeplay-environment.json"),
-    )?;
+    let mut environment = stock_environment()?;
     let terrain = level.terrain()?;
     let named = if let Terrain::Named(name) = terrain {
         if keep_template_obstacles { None } else {
@@ -1361,14 +1388,7 @@ pub(super) fn import(
             });
         }
     }
-    for border in &source_map.borders {
-        layout.add_map_borders.push(NativePlacedStaticBox {
-            entity_id: next_identity(&mut id)?, prefab_name: border.prefab_name.clone(),
-            position: border.position, rotation_degrees: border.rotation_degrees,
-            local_corners: Some(border.corners), local_scale: None,
-            kills_ships_on_contact: false, authored_health: None,
-        });
-    }
+    source_map.add_borders(&mut layout, &mut id)?;
     document["levels"][0]["native_layout"] = serde_json::to_value(&layout)?;
 
     let scene_bytes = serde_json::to_vec(&scene_json)?;
