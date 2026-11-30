@@ -180,6 +180,12 @@ function mountedPiece(docs, owner, rootId, name) {
     require(reference?.kind === 'GameObject', 'Missing projectile weapon reference');
     const corresponding = field(reference, 'm_CorrespondingSourceObject');
     const instanceId = fileId(field(reference, 'm_PrefabInstance'));
+    if (instanceId === '0') {
+        const [id, transform] = transformFor(docs, owner);
+        require(id === rootId, 'Inline stock full-hull turret must use the hull transform: ' + name);
+        const hullPose = pose(transform);
+        return { docs, id, name, pose: { ...hullPose, position: [0,0], angle: 0 } };
+    }
     const instance = docs.get(instanceId);
     require(instance?.kind === 'PrefabInstance' &&
         fileId(/m_TransformParent: ([^\r\n]+)/.exec(instance.text)?.[1]) === rootId,
@@ -226,8 +232,8 @@ function dualCannon() {
     return { kind: 'dual_cannon', left_offset: offset('Left'), right_offset: offset('Right') };
 }
 
-const bombs = new Map([[0, 'barge'], [10, 'fire_barge'], [22, 'yellow_jacket']]);
-const specialShips = new Set([5,8,11,19,23]);
+const bombs = new Map([[0, 'barge'], [10, 'fire_barge'], [19, 'striker'], [22, 'yellow_jacket']]);
+const specialShips = new Set([23]);
 const hulls = shipAssets.filter(ship => !specialShips.has(ship.ship_type)).map(asset => {
     const id = asset.ship_type;
     const name = asset.name;
@@ -260,7 +266,7 @@ const hulls = shipAssets.filter(ship => !specialShips.has(ship.ship_type)).map(a
         formation_offset: [0,0], path_clearance: Math.max(minimumClearance, Math.ceil(Math.max(...size)/2/pathScale)),
         sight: { source_sight: sight, trigger_range: vision, effective_range: vision, fog_radius: vision, enabled: vision > 0 },
         max_weapon_range: maxRange, target_max_range: maxRange,
-        is_bomber: id === 10 || id === 22 || field(source, 'IsBomber') === '1',
+        is_bomber: id === 10 || id === 19 || id === 22 || field(source, 'IsBomber') === '1',
         ship_type_letter: number(field(source, 'ShipTypeLetter'), name + ' targeting class'),
         front_offset: size[1]/2 - (front.get(enumName) ?? 0),
         combat_window_seconds: Math.max(maxFireInterval + 1, Math.min(5, maxFireInterval + 2)),
@@ -270,13 +276,17 @@ const hulls = shipAssets.filter(ship => !specialShips.has(ship.ship_type)).map(a
         if (stat.weapon === 'Bomb') {
             require(bombs.has(id), 'Unsupported stock bomb ship: ' + name);
             firepower = id === 22 ? Math.trunc(stat.power / 5) :
-                id === 0 ? Math.trunc(stat.power / 3) : stat.power * stat.value;
+                id === 0 || id === 19 ? Math.trunc(stat.power / 3) : stat.power * stat.value;
             fields.special = { kind: bombs.get(id), power: stat.power };
             fields.special_weapon = {
                 weapon_id: 100 + id, slot, power: stat.power, mount_offset: [0,0], linecast_offset: [0,0],
                 observation: { range: stat.range, rate_of_fire: 0, rotation_rate: 0,
                     projectile_value: stat.value, has_target_ship: false },
             };
+            if (id === 19) {
+                fields.special.offset_from_center = [0,0];
+                fields.special.refill_distance = number(/RefillDistanceToCarrier = ([0-9.]+)f?;/.exec(game)?.[1], 'Striker refill range');
+            }
             if (id === 0) {
                 fields.special.can_override_bounds = false;
                 fields.special_weapon.linecast_offset = mount.pose.position;
@@ -360,11 +370,20 @@ scout.special.beacon = {
 
 const filename = path.join(root, 'native/assets/unity-freeplay-hulls.json');
 const deployable = hulls.filter(hull => hull.ship_type !== 1);
-const content = '[\n' + deployable.map(hull => '  ' + JSON.stringify(hull)).join(',\n') + '\n]\n';
+const offset = /ShipOffset = new Vector2\(([\d.]+), ([\d.]+)\);/.exec(game).slice(1).map(Number);
+const form = /CarrierColumnFormationOffsets =\s*\{([^}]+)\}/.exec(game)[1];
+const fox = number(/const float FOX = ([.\d]+)f;/.exec(game)?.[1], 'Carrier column X');
+const foy = number(/const float FOY = ([.\d]+)f;/.exec(game)?.[1], 'Carrier column Y');
+const formationNumber = token => ({ '-FOX': -fox, '-FOY': -foy, '0': 0 })[token];
+const columns = [...form.matchAll(/ShipOffset \* new Vector2\(([^,]+), ([^)]+)\)/g)]
+    .map(([, x, y]) => [formationNumber(x) * offset[0], formationNumber(y) * offset[1]]);
+require(columns.length > 0 && columns.flat().every(Number.isFinite), 'Invalid stock Carrier columns');
+const content = '{\n  "carrier_columns": ' + JSON.stringify(columns) + ',\n  "ships": [\n' +
+    deployable.map(hull => '    ' + JSON.stringify(hull)).join(',\n') + '\n  ]\n}\n';
 if (process.argv.includes('--check')) {
     require(fs.existsSync(filename) && fs.readFileSync(filename, 'utf8') === content,
         'Stock hull catalog differs from Unity sources');
 } else {
     fs.writeFileSync(filename, content);
 }
-console.log('Verified ' + deployable.length + ' stock FreePlay hull definitions.');
+console.log('Verified ' + deployable.length + ' stock FreePlay hull and deck definitions.');

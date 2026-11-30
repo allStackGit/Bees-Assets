@@ -594,6 +594,7 @@ fn clone_hull(
             ship["drone_carrier_id"] = json!(parent);
         } else {
             ship["special"]["carrier_id"] = json!(parent);
+            ship["special"]["offset_from_center"] = json!(offset);
         }
     }
     Ok(ship)
@@ -608,6 +609,7 @@ fn position(value: &Value, field: &str) -> io::Result<[f32; 2]> {
 struct HullPrototype<'a> {
     ship: &'a Value,
     decks: Vec<Vec<&'a Value>>,
+    stock_decks: bool,
 }
 
 fn collect_hull_templates<'a>(
@@ -635,18 +637,21 @@ fn collect_hull_templates<'a>(
         }
         carrier_decks.entry(parent).or_default().push(members);
     }
+    let supplied_stock_decks = document["stock_hulls"] == true &&
+        document["carrier_decks_configured"] == true;
     for ship in all_ships() {
         let id = ship["entity_id"].as_i64().expect("validated native hull identity");
         if ship["side"].as_i64() != Some(i64::from(side)) ||
             !ship["policy"].is_null() || ship["health"] != ship["max_health"] ||
-            ship["mined_cargo"].as_i64().unwrap_or(0) != 0 || carrier_parent(ship).is_some()
+            ship["mined_cargo"].as_i64().unwrap_or(0) != 0 || ship["is_carrier_ship"] == true ||
+            carrier_parent(ship).is_some()
         {
             continue;
         }
         let Some(kind) = ship["ship_type"].as_u64().and_then(|kind| u8::try_from(kind).ok())
-            .filter(|kind| !matches!(*kind, 1 | 8 | 19 | 23))
+            .filter(|kind| !matches!(*kind, 1 | 23))
         else { continue };
-        if kind == 5 && !carrier_decks.get(&id).is_some_and(|decks|
+        if kind == 5 && !supplied_stock_decks && !carrier_decks.get(&id).is_some_and(|decks|
             [8, 19].into_iter().all(|class| decks.iter().flatten()
                 .any(|child| child["ship_type"] == class)))
         {
@@ -654,6 +659,7 @@ fn collect_hull_templates<'a>(
         }
         prototypes.entry(kind).or_insert_with(|| HullPrototype {
             ship, decks: carrier_decks.get(&id).cloned().unwrap_or_default(),
+            stock_decks: supplied_stock_decks,
         });
     }
     Ok(())
@@ -820,6 +826,7 @@ fn rebuild_fleet<'a>(
     }
     let mut generated_ships = Vec::new();
     let mut generated_squads = Vec::new();
+    let mut stock_decks: Vec<Vec<usize>> = Vec::new();
     let mut matches = Vec::new();
     let mut new_owners = HashSet::new();
     let mut rows = FormationRows::new(scene.bounds, Vec2::new(home[0], home[1]));
@@ -864,13 +871,24 @@ fn rebuild_fleet<'a>(
                 let origin = position(source.ship, "position")?;
                 for members in &source.decks {
                     let mut deck = Vec::new();
+                    let mut placements = Vec::new();
                     for child in members {
                         let id_child = next_identity(&mut last_ship)?;
                         let slot = position(child, "formation_offset")?;
-                        let start = position(child, "position")?;
-                        let at_child = [at[0] + start[0] - origin[0], at[1] + start[1] - origin[1]];
+                        let at_child = if source.stock_decks {
+                            let kind = child["ship_type"].as_u64().unwrap_or(0) as u8;
+                            let adjusted = authored_placement_offset(kind, members.len(), Vec2::new(slot[0], slot[1]));
+                            placements.push(generated_ships.len());
+                            [adjusted.x, adjusted.y]
+                        } else {
+                            let start = position(child, "position")?;
+                            [at[0] + start[0] - origin[0], at[1] + start[1] - origin[1]]
+                        };
                         generated_ships.push(clone_hull(child, id_child, &mut last_ship, at_child, slot, Some(id), user_controlled)?);
                         deck.push(id_child);
+                    }
+                    if !placements.is_empty() {
+                        stock_decks.push(placements);
                     }
                     decks.push((next_identity(&mut last_squad)?, deck));
                 }
@@ -897,6 +915,28 @@ fn rebuild_fleet<'a>(
         matches.push(SquadMatch { item_id: item, saved: squad, ships: main });
         if generated_ships.len() > 4096 { return Err(invalid("saved Unity fleet exceeds 4096 hulls")); }
     }
+    // Unity deploys the ordinary formations first, then each independent
+    // Carrier deck in its formation. Only authored donor decks retain a
+    // captured placement relative to their parent.
+    for members in stock_decks {
+        let mut min = Vec2::new(f32::INFINITY, f32::INFINITY);
+        let mut max = Vec2::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for &index in &members {
+            let child = &generated_ships[index];
+            let kind = child["ship_type"].as_u64().unwrap_or(0) as u8;
+            let [x, y] = position(child, "position")?;
+            let half = unit_catalog.sprite_size(kind)
+                .ok_or_else(|| invalid("Carrier child lacks source hull dimensions"))? * 0.5;
+            min.x = min.x.min(x - half.x);
+            min.y = min.y.min(y - half.y);
+            max.x = max.x.max(x + half.x);
+            max.y = max.y.max(y + half.y);
+        }
+        let offset = rows.place(Aabb { min, max })?;
+        for index in members {
+            translate_ship(&mut generated_ships[index], [f64::from(offset.x), f64::from(offset.y)])?;
+        }
+    }
     let next_squad = next_identity(&mut last_squad)?;
     let ships = document["ships"].as_array_mut().expect("validated native ship list");
     ships.retain(|ship| ship["entity_id"].as_i64().is_none_or(|id| !retired_ships.contains(&id)));
@@ -918,6 +958,17 @@ fn stock_hulls(configuration: &Path) -> Result<Value, Box<dyn Error>> {
     struct SourceConfiguration {
         #[serde(rename = "RotationMultiplier")]
         rotation_multiplier: u32,
+        #[serde(rename = "CarrierSquadCount")]
+        carrier_squads: Option<usize>,
+        #[serde(rename = "CarrierCarryDroneMax")]
+        drones: Option<usize>,
+        #[serde(rename = "CarrierCarryStrikerMax")]
+        strikers: Option<usize>,
+    }
+    #[derive(Deserialize)]
+    struct StockCatalog {
+        ships: Vec<Value>,
+        carrier_columns: Vec<[f32; 2]>,
     }
     let source: SourceConfiguration = super::unity_library_progress::read_json(configuration, 1024 * 1024)?;
     if source.rotation_multiplier == 0 || source.rotation_multiplier > i32::MAX as u32 {
@@ -925,7 +976,7 @@ fn stock_hulls(configuration: &Path) -> Result<Value, Box<dyn Error>> {
     }
     let rotation = source.rotation_multiplier as f32;
     let turning_radius = (360.0 / rotation) / (2.0 * std::f32::consts::PI);
-    let mut ships: Vec<Value> = serde_json::from_str(
+    let StockCatalog { mut ships, carrier_columns } = serde_json::from_str(
         include_str!("../../../assets/unity-freeplay-hulls.json"),
     )?;
     for ship in &mut ships {
@@ -953,7 +1004,51 @@ fn stock_hulls(configuration: &Path) -> Result<Value, Box<dyn Error>> {
             _ => ship["rotation_speed_degrees_per_second"] = json!(movement),
         }
     }
-    Ok(json!({ "ships": ships, "squads": [] }))
+    let mut deck_squads = Vec::new();
+    let carrier_decks_configured = match (source.carrier_squads, source.drones, source.strikers) {
+        (Some(count), Some(drones), Some(strikers)) => {
+            if count > 4096 || drones > carrier_columns.len() || strikers > carrier_columns.len() ||
+                count * (drones + strikers) > 4096
+            {
+                return Err(invalid("Unity Carrier capacity exceeds the source deck or native fleet limits").into());
+            }
+            let stock = |kind| ships.iter().find(|ship| ship["ship_type"] == kind).cloned()
+                .ok_or_else(|| invalid("stock Carrier deck hull is missing"));
+            let carrier = stock(5)?.get("entity_id").and_then(Value::as_i64)
+                .ok_or_else(|| invalid("stock Carrier has no identity"))?;
+            let prototypes = [(8, stock(8)?, drones), (19, stock(19)?, strikers)];
+            let mut identity = 1_000_i64;
+            for _ in 0..count {
+                for (kind, source, capacity) in &prototypes {
+                    let mut members = Vec::with_capacity(*capacity);
+                    for offset in carrier_columns.iter().take(*capacity).copied() {
+                        let mut child = source.clone();
+                        let id = next_identity(&mut identity)?;
+                        child["entity_id"] = json!(id);
+                        child["is_carrier_ship"] = json!(true);
+                        child["formation_offset"] = json!(offset);
+                        if *kind == 8 {
+                            child["drone_carrier_id"] = json!(carrier);
+                        } else {
+                            child["special"]["carrier_id"] = json!(carrier);
+                        }
+                        ships.push(child);
+                        members.push(id);
+                    }
+                    if !members.is_empty() {
+                        deck_squads.push(json!({ "is_carrier_squad": true, "members": members }));
+                    }
+                }
+            }
+            true
+        }
+        (None, None, None) => false,
+        _ => return Err(invalid("Unity configuration has an incomplete Carrier deck capacity").into()),
+    };
+    Ok(json!({
+        "ships": ships, "squads": deck_squads, "stock_hulls": true,
+        "carrier_decks_configured": carrier_decks_configured,
+    }))
 }
 
 fn original_collision_matrix(path: &Path) -> Result<[u32; 32], Box<dyn Error>> {
@@ -1107,7 +1202,9 @@ pub(super) fn import(
     let campaign_donor_count = campaign.donors.len();
     donors.append(&mut campaign.donors);
     let stock = originals.configuration.map(stock_hulls).transpose()?;
-    let stock_hull_count = stock.as_ref().and_then(|stock| stock["ships"].as_array()).map_or(0, Vec::len);
+    let stock_hull_count = stock.as_ref().and_then(|stock| stock["ships"].as_array())
+        .map_or(0, |ships| ships.iter().filter_map(|ship| ship["ship_type"].as_u64())
+            .collect::<HashSet<_>>().len());
     donors.extend(stock);
     let external_squads = if level.enemy_existing_squads.is_empty() {
         0
