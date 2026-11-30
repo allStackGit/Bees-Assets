@@ -72,6 +72,30 @@ struct OriginalGameSources {
     ships: [Vec<Value>; 2],
     mining_asteroid: Option<Value>,
     map_object: Option<Value>,
+    stock_physics: Option<StockFreeplayPhysics>,
+}
+
+#[derive(Clone, Copy)]
+struct StockFreeplayPhysics {
+    collision_rows: [u32; 32],
+    asteroid_max_speed_exclusive: u32,
+}
+
+#[cfg(feature = "client")]
+impl OriginalGameSources {
+    fn supply_missing_from(&mut self, stock: &Self) {
+        for (authored, fallback) in self.ships.iter_mut().zip(&stock.ships) {
+            for hull in fallback {
+                if !authored.iter().any(|source| source["ship_type"] == hull["ship_type"]) {
+                    authored.push(hull.clone());
+                }
+            }
+        }
+        if self.mining_asteroid.is_none() {
+            self.mining_asteroid.clone_from(&stock.mining_asteroid);
+        }
+        self.stock_physics = stock.stock_physics;
+    }
 }
 
 #[cfg(feature = "client")]
@@ -6527,6 +6551,38 @@ fn authored_menu_fleet(
 struct NativeLibrary {
     library_schema: u32,
     games: Vec<NativeLibraryGame>,
+    #[serde(default)]
+    stock_freeplay: Option<NativeLibraryStockFreeplay>,
+}
+
+#[cfg(feature = "client")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeLibraryStockFreeplay {
+    configuration: PathBuf,
+    collision_matrix: PathBuf,
+}
+
+#[cfg(feature = "client")]
+impl NativeLibraryStockFreeplay {
+    fn load(&self, root: &Path) -> Result<(OriginalGameSources, Value), Box<dyn Error>> {
+        let resolve_source = |path: &Path| -> io::Result<PathBuf> {
+            if path.as_os_str().is_empty() ||
+                !path.components().all(|part| matches!(part, std::path::Component::Normal(_))) ||
+                path.to_string_lossy().contains(['\\', ':'])
+            {
+                return Err(invalid("stock FreePlay source paths must be relative to the library"));
+            }
+            let source = root.join(path).canonicalize()?;
+            if !source.starts_with(root) || !source.is_file() {
+                return Err(invalid("stock FreePlay source escapes its library"));
+            }
+            Ok(source)
+        };
+        fleet_builder::original_stock_sources(
+            &resolve_source(&self.configuration)?, &resolve_source(&self.collision_matrix)?,
+        )
+    }
 }
 
 #[cfg(feature = "client")]
@@ -8853,6 +8909,16 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
         library.games.len() > 100 {
         return Err(invalid("native game library requires 1..100 entries and schema 1").into());
     }
+    let stock_freeplay = library.stock_freeplay.as_ref().map(|source| {
+        let start = Instant::now();
+        let loaded = source.load(base)?;
+        println!("{}", json!({
+            "kind": "native_stock_freeplay_sources_loaded",
+            "load_wall_seconds": start.elapsed().as_secs_f64(),
+            "ship_classes_by_side": loaded.0.ships.each_ref().map(Vec::len),
+        }));
+        Ok::<_, Box<dyn Error>>(loaded)
+    }).transpose()?;
     let mut games = Vec::new();
     let mut seen = HashSet::new();
     let mut fish_tank_games = HashSet::new();
@@ -9079,6 +9145,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                     }
                 }
             })
+            .or_else(|| stock_freeplay.as_ref().map(|(_, queen)| queen.clone()))
         } else { None };
         let freeplay_unlocked = imported.bee_freeplay_unlocked || original_freeplay_finales.is_empty() ||
             original_freeplay_finales.iter().any(|(campaign, mission)|
@@ -9088,7 +9155,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
         // never the zero-movement, 100-HP policy demonstration hull.
         // Discover its canonical source only from original campaign
         // mission catalogs; leave an unmodified sandbox game alone.
-        let original_fighters = if freeplay_unlocked {
+        let mut original_fighters = if freeplay_unlocked {
             original_freeplay_finales.iter().find_map(|(id, _)|
                 library.games.iter().enumerate().find(|(_, game)|
                     game.id == *id && game.kind == "campaign"
@@ -9119,6 +9186,11 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                 })
             ).unwrap_or_default()
         } else { OriginalGameSources::default() };
+        if freeplay_unlocked {
+            if let Some((stock, _)) = &stock_freeplay {
+                original_fighters.supply_missing_from(stock);
+            }
+        }
         // The same source traversal collected production hulls, fighter
         // classes, genuine specialist abilities, and Carrier children.
         // Do not reparse the entire campaign for one Factory or let a

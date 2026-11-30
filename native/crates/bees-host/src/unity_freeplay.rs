@@ -953,7 +953,7 @@ pub(super) struct OriginalSourceFiles<'a> {
     pub(super) collision_matrix: Option<&'a Path>,
 }
 
-fn stock_hulls(configuration: &Path) -> Result<Value, Box<dyn Error>> {
+pub(super) fn stock_hulls(configuration: &Path) -> Result<Value, Box<dyn Error>> {
     #[derive(Deserialize)]
     struct SourceConfiguration {
         #[serde(rename = "RotationMultiplier")]
@@ -1051,7 +1051,7 @@ fn stock_hulls(configuration: &Path) -> Result<Value, Box<dyn Error>> {
     }))
 }
 
-fn original_collision_matrix(path: &Path) -> Result<[u32; 32], Box<dyn Error>> {
+pub(super) fn original_collision_matrix(path: &Path) -> Result<[u32; 32], Box<dyn Error>> {
     let source: Value = super::unity_library_progress::read_json(path, 16 * 1024)?;
     let matrix = bees_sim::physics::CollisionMatrix::from_unity_export(&source.to_string())
         .map_err(|error| contextual("original Unity collision matrix", error))?;

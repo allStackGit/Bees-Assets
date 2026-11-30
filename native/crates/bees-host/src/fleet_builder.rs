@@ -24,13 +24,55 @@ use bees_sim::geometry::Vec2;
 use bees_sim::ship_assets::ShipAssetCatalog;
 use serde_json::{json, Value};
 
-use super::{HiveMindConfig, RunConfig, OriginalGameSources};
+use super::{HiveMindConfig, RunConfig, OriginalGameSources, StockFreeplayPhysics};
 
 const SOURCE_SCENE: &str = include_str!("../../../examples/native-two-player.scene.json");
 const SOURCE_RUN: &str = include_str!("../../../examples/native-two-player.run.json");
 const SOURCE_ARCHETYPES: &str = include_str!("../../../examples/native-skirmish.scene.json");
 const SOURCE_QUEEN: &str = include_str!("../../../examples/native-queen.scene.json");
 const FLEET_SIZES: [usize; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+
+pub(super) fn original_stock_sources(
+    configuration: &Path, collision_matrix: &Path,
+) -> Result<(OriginalGameSources, Value), Box<dyn Error>> {
+    let stock = super::unity_freeplay::stock_hulls(configuration)?;
+    let collision_rows = super::unity_freeplay::original_collision_matrix(collision_matrix)?;
+    let asteroid: Value = serde_json::from_str(include_str!(
+        "../../../assets/unity-freeplay-environment.json"
+    ))?;
+    let asteroid_max_speed_exclusive = asteroid["collision_asteroids"]["max_speed_exclusive"]
+        .as_u64().and_then(|value| u32::try_from(value).ok())
+        .ok_or_else(|| invalid("stock FreePlay has no source asteroid speed"))?;
+    let mining: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../assets/unity-freeplay-mining.json"
+    ))?;
+    let ore = mining.first().ok_or_else(|| invalid("stock FreePlay has no source mining prefab"))?;
+    let mut result = OriginalGameSources {
+        stock_physics: Some(StockFreeplayPhysics { collision_rows, asteroid_max_speed_exclusive }),
+        mining_asteroid: Some(json!({
+            "entity_id": 31, "position": [0, 0],
+            "rotation_degrees": ore["rotation_degrees"], "layer": ore["layer"],
+            "health": ore["health"], "local_vertices": ore["vertices"],
+        })),
+        ..OriginalGameSources::default()
+    };
+    let mut queen = None;
+    for source in stock["ships"].as_array().ok_or_else(|| invalid("stock FreePlay hull catalog is empty"))? {
+        if source["is_carrier_ship"] == true { continue; }
+        let side = source["side"].as_u64().and_then(|value| value.checked_sub(1))
+            .filter(|&value| value < 2).ok_or_else(|| invalid("stock FreePlay hull faction is invalid"))?;
+        let mut hull = source.clone();
+        // Fleet Builder gives persistent roots their own FleetShip IDs.
+        // The actual free Carrier children reset this flag when installed.
+        hull["persistent_fleet"] = json!(true);
+        if hull["ship_type"] == 17 {
+            queen = Some(hull);
+        } else {
+            result.ships[side as usize].push(hull);
+        }
+    }
+    Ok((result, queen.ok_or_else(|| invalid("stock FreePlay has no original Queen"))?))
+}
 
 fn original_battle_scene(root: &Path, run_name: &str) -> Result<Value, Box<dyn Error>> {
     let run_path = root.join(run_name).canonicalize()?;
@@ -62,8 +104,8 @@ fn original_regular_class(side: usize, kind: u8) -> bool {
 
 fn original_special_class(side: usize, kind: u8) -> bool {
     match side {
-        0 => matches!(kind, 2 | 4 | 18 | 20),
-        1 => matches!(kind, 0 | 5 | 8 | 9 | 10 | 19 | 22),
+        0 => matches!(kind, 2 | 4 | 18 | 20 | 22),
+        1 => matches!(kind, 0 | 5 | 8 | 9 | 10 | 18 | 19 | 20 | 22),
         _ => false,
     }
 }
@@ -668,6 +710,7 @@ pub(super) struct FleetChoice {
     original_hulls: [Vec<Value>; 2],
     original_mining_asteroid: Option<Value>,
     original_map_object: Option<Value>,
+    stock_physics: Option<StockFreeplayPhysics>,
     carrier_deck: usize,
     terrain: Terrain,
     map_background: NativeMapBackdrop,
@@ -858,6 +901,7 @@ pub(super) fn choose_for_preferred_side(
         original_hulls: fighters.clone(),
         original_mining_asteroid: sources.mining_asteroid.clone(),
         original_map_object: sources.map_object.clone(),
+        stock_physics: sources.stock_physics,
         carrier_deck, terrain, map_background, colors, shooting_priorities, fog_of_war, asteroid_timer, ore_count, arena_size, lethal_borders,
         ai_both: matches!(mode, 3 | 6), benchmark: false, spectator_episodes, ai_tactics, hivemind, objective,
         reinforcements, objective_side, benchmark_worlds: 1, benchmark_workers: 1,
@@ -1037,6 +1081,7 @@ pub(super) fn choose_multiplayer(
         original_hulls: fighters.clone(),
         original_mining_asteroid: sources.mining_asteroid.clone(),
         original_map_object: sources.map_object.clone(),
+        stock_physics: sources.stock_physics,
         carrier_deck, terrain, map_background, colors, shooting_priorities, fog_of_war, asteroid_timer, ore_count, arena_size, lethal_borders,
         ai_both: watch_scripted_ai || watch_hivemind,
         benchmark: false,
@@ -1132,6 +1177,7 @@ pub(super) fn choose_benchmark(
         original_hulls: fighters.clone(),
         original_mining_asteroid: sources.mining_asteroid.clone(),
         original_map_object: sources.map_object.clone(),
+        stock_physics: sources.stock_physics,
         carrier_deck, terrain, map_background, colors, shooting_priorities, fog_of_war, asteroid_timer, ore_count, arena_size, lethal_borders,
         ai_both: true,
         benchmark: true,
@@ -2298,6 +2344,11 @@ pub(super) fn archive(
 ) -> Result<PathBuf, Box<dyn Error>> {
     let mut scene: Value = serde_json::from_str(SOURCE_SCENE)?;
     let mut run: Value = serde_json::from_str(SOURCE_RUN)?;
+    if let Some(physics) = selected.stock_physics {
+        run["native_stage"]["collision_matrix_rows"] = json!(physics.collision_rows);
+        run["fragment_spawn"]["asteroid_max_speed_exclusive"] =
+            json!(physics.asteroid_max_speed_exclusive);
+    }
     scene["map_background"] = json!(selected.map_background);
     // This is the same native FogOfWarVision switch consumed by the
     // actual Level; camera and policy perception read that shared state.
@@ -2956,11 +3007,10 @@ pub(super) fn archive(
         let drone_template = available.iter().find(|ship|
             ship["side"] == 2 && ship["ship_type"] == 8
         ).ok_or_else(|| invalid("authored Carrier has no original Drone child template"))?;
-        if drone_template["drone_carrier_id"].as_i64().is_none() ||
-            !drone_template["turrets"].as_array().is_some_and(|weapons| !weapons.is_empty()) ||
+        if !drone_template["turrets"].as_array().is_some_and(|weapons| !weapons.is_empty()) ||
             drone_template.get("policy").is_some()
         {
-            return Err(invalid("native Carrier Drone needs an original, non-policy turret and parent source").into());
+            return Err(invalid("native Carrier Drone needs an original, non-policy turret").into());
         }
         let drone_size = catalog.sprite_size(8)
             .ok_or_else(|| invalid("original Drone sprite extents are missing"))?;
