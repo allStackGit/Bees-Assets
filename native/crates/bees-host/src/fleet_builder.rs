@@ -24,7 +24,7 @@ use bees_sim::geometry::Vec2;
 use bees_sim::ship_assets::ShipAssetCatalog;
 use serde_json::{json, Value};
 
-use super::{HiveMindConfig, RunConfig, OriginalGameSources, StockFreeplayPhysics};
+use super::{HiveMindConfig, RunConfig, OriginalGameSources, StockCarrierSquad, StockFreeplayPhysics};
 
 const SOURCE_SCENE: &str = include_str!("../../../examples/native-two-player.scene.json");
 const SOURCE_RUN: &str = include_str!("../../../examples/native-two-player.run.json");
@@ -47,8 +47,34 @@ pub(super) fn original_stock_sources(
         "../../../assets/unity-freeplay-mining.json"
     ))?;
     let ore = mining.first().ok_or_else(|| invalid("stock FreePlay has no source mining prefab"))?;
+    let stock_carrier_squads = if stock["carrier_decks_configured"] == true {
+        let ships = stock["ships"].as_array().ok_or_else(|| invalid("stock hull roster missing"))?;
+        let by_id = ships.iter().filter_map(|ship| ship["entity_id"].as_i64().map(|id| (id, ship)))
+            .collect::<HashMap<_, _>>();
+        let squads = stock["squads"].as_array().ok_or_else(|| invalid("stock Carrier roster missing"))?;
+        Some(squads.iter().map(|squad| {
+            let members = squad["members"].as_array().filter(|members| !members.is_empty())
+                .ok_or_else(|| invalid("empty stock Carrier squad"))?;
+            let mut kind = None;
+            let offsets = members.iter().map(|member| {
+                let ship = member.as_i64().and_then(|id| by_id.get(&id))
+                    .ok_or_else(|| invalid("stock Carrier squad member missing"))?;
+                let class = match ship["ship_type"].as_u64() {
+                    Some(8) => 8,
+                    Some(19) => 19,
+                    _ => return Err(invalid("invalid stock Carrier child class")),
+                };
+                if kind.replace(class).is_some_and(|prior| prior != class) {
+                    return Err(invalid("mixed stock Carrier squad"));
+                }
+                serde_json::from_value(ship["formation_offset"].clone()).map_err(io::Error::other)
+            }).collect::<io::Result<Vec<[f32; 2]>>>()?;
+            Ok::<_, io::Error>(StockCarrierSquad { kind: kind.expect("nonempty stock squad"), offsets })
+        }).collect::<io::Result<Vec<_>>>()?)
+    } else { None };
     let mut result = OriginalGameSources {
         stock_physics: Some(StockFreeplayPhysics { collision_rows, asteroid_max_speed_exclusive }),
+        stock_carrier_squads,
         mining_asteroid: Some(json!({
             "entity_id": 31, "position": [0, 0],
             "rotation_degrees": ore["rotation_degrees"], "layer": ore["layer"],
@@ -725,7 +751,7 @@ pub(super) struct FleetChoice {
     original_mining_asteroid: Option<Value>,
     original_map_object: Option<Value>,
     stock_physics: Option<StockFreeplayPhysics>,
-    carrier_deck: usize,
+    carrier_deck: CarrierDeck,
     terrain: Terrain,
     map_background: NativeMapBackdrop,
     /// Optional authored SavedSquad colors, applied to the same original
@@ -816,7 +842,7 @@ pub(super) fn choose_for_preferred_side(
     let Some(original_roster) = choose_original_composition(mix, fleet_sizes, fighters)?
         else { return Ok(None); };
     let Some((colors, shooting_priorities)) = choose_squad_preferences()? else { return Ok(None); };
-    let Some(carrier_deck) = choose_carrier_deck(fleet_sizes, mix)? else { return Ok(None); };
+    let Some(carrier_deck) = choose_carrier_deck(fleet_sizes, mix, sources)? else { return Ok(None); };
     let Some(squad_sizes) = choose_squad_sizes(fleet_sizes, mix)? else { return Ok(None); };
     let Some(specialist_squad_sizes) =
         choose_specialist_squad_sizes(fleet_sizes, mix)? else { return Ok(None); };
@@ -1018,7 +1044,7 @@ pub(super) fn choose_multiplayer(
     let Some(original_roster) = choose_original_composition(mix, fleet_sizes, fighters)?
         else { return Ok(None); };
     let Some((colors, shooting_priorities)) = choose_squad_preferences()? else { return Ok(None); };
-    let Some(carrier_deck) = choose_carrier_deck(fleet_sizes, mix)? else { return Ok(None); };
+    let Some(carrier_deck) = choose_carrier_deck(fleet_sizes, mix, sources)? else { return Ok(None); };
     let Some(squad_sizes) = choose_squad_sizes(fleet_sizes, mix)? else { return Ok(None); };
     let Some(specialist_squad_sizes) =
         choose_specialist_squad_sizes(fleet_sizes, mix)? else { return Ok(None); };
@@ -1124,7 +1150,7 @@ pub(super) fn choose_benchmark(
     let Some(original_roster) = choose_original_composition(mix, fleet_sizes, fighters)?
         else { return Ok(None); };
     let Some((colors, shooting_priorities)) = choose_squad_preferences()? else { return Ok(None); };
-    let Some(carrier_deck) = choose_carrier_deck(fleet_sizes, mix)? else { return Ok(None); };
+    let Some(carrier_deck) = choose_carrier_deck(fleet_sizes, mix, sources)? else { return Ok(None); };
     let Some(squad_sizes) = choose_squad_sizes(fleet_sizes, mix)? else { return Ok(None); };
     let Some(specialist_squad_sizes) =
         choose_specialist_squad_sizes(fleet_sizes, mix)? else { return Ok(None); };
@@ -1588,16 +1614,25 @@ fn choose_mix(
     Ok(Some(choices))
 }
 
+#[derive(Clone)]
+enum CarrierDeck {
+    Custom(usize),
+    Stock(Vec<StockCarrierSquad>),
+}
+
 /// Source CarrierShip complements are free game hulls, but must still
 /// occupy genuine physical space and execution work. Offer original
 /// independently commanded decks in small, medium and large versions.
 fn choose_carrier_deck(
-    fleet_sizes: [usize; 2], mix: [FleetMix; 2],
-) -> Result<Option<usize>, Box<dyn Error>> {
+    fleet_sizes: [usize; 2], mix: [FleetMix; 2], sources: &OriginalGameSources,
+) -> Result<Option<CarrierDeck>, Box<dyn Error>> {
     let carriers = if mix[1].support_type(1) == 5 {
         mix[1].support_count(fleet_sizes[1])
     } else { 0 };
-    if carriers == 0 { return Ok(Some(1)); }
+    if carriers == 0 { return Ok(Some(CarrierDeck::Custom(1))); }
+    if let Some(squads) = &sources.stock_carrier_squads {
+        return Ok(Some(CarrierDeck::Stock(squads.clone())));
+    }
     let choices = [1_usize, 2, 4].into_iter()
         .filter(|&per_type| carriers * per_type <= 48)
         .collect::<Vec<_>>();
@@ -1609,7 +1644,7 @@ fn choose_carrier_deck(
         title: label, status: "  [Authentic Carrier families]", unlocked: true,
     }).collect::<Vec<_>>();
     let mut selected = 0_usize;
-    Ok(select_library(&rows, &mut selected, false)?.map(|index| choices[index]))
+    Ok(select_library(&rows, &mut selected, false)?.map(|index| CarrierDeck::Custom(choices[index])))
 }
 
 /// Each original special ship keeps its individual physical weapon and
@@ -2476,7 +2511,7 @@ pub(super) fn archive(
     let mut charger_squads = Vec::new();
     // Carrier roots are source FleetShips; their individual free Strikers
     // are materialized after every ordinary hull position is known.
-    let mut carrier_parents: Vec<(i64, i64, usize, [f32; 2], bool)> = Vec::new();
+    let mut carrier_parents: Vec<(i64, i64, [f32; 2], bool)> = Vec::new();
     let catalog = ShipAssetCatalog::embedded()
         .map_err(|_| invalid("native source ship collider catalogue is incomplete"))?;
     let original_kinds: [Vec<u8>; 2] = std::array::from_fn(|side|
@@ -2701,9 +2736,7 @@ pub(super) fn archive(
         ship["user_controlled"] = json!(controlled);
         ship["fleet_ship_id"] = json!(ship_id);
         if side == 1 && archetype == 5 {
-            carrier_parents.push((ship_id, squad_id,
-                fighter_count[side] + specialist_count[side],
-                [75.0 + offset[0], offset[1]], controlled));
+            carrier_parents.push((ship_id, squad_id, [75.0 + offset[0], offset[1]], controlled));
         }
         scene["ships"].as_array_mut().ok_or_else(||
             invalid("native mixed fleet scene lost its physical roster"))?
@@ -2946,9 +2979,7 @@ pub(super) fn archive(
             let offset = offsets[side][index];
             let base = if supporting { offsets[side][support_origin] }
                 else { [0.0, 0.0] };
-            if supporting && side == 1 &&
-                !matches!(selected.mix[side], FleetMix::Queen)
-            {
+            if supporting && matches!(selected.mix[side].support_type(side), 5 | 9) {
                 // Both authentic Carriers (with source-owned Drone/Striker
                 // children) and real production Factories require independent
                 // physical FleetShip ownership. Use the original source
@@ -2992,7 +3023,7 @@ pub(super) fn archive(
                     }
                 } else {
                     carrier_parents.push((
-                        authored_ship_id, authored_squad_id, index,
+                        authored_ship_id, authored_squad_id,
                         [75.0 + offset[0], offset[1]], controlled,
                     ));
                 }
@@ -3018,6 +3049,8 @@ pub(super) fn archive(
     let mut carrier_children = HashMap::<i64, Vec<i64>>::new();
     let mut free_striker_squads = Vec::<(i64, bool)>::new();
     let mut free_drone_squads = Vec::<(i64, bool)>::new();
+    let mut deck_hulls = 0_i64;
+    let mut deck_squad_count = 0_i64;
     if !carrier_parents.is_empty() {
         let striker_template = available.iter().find(|ship|
             ship["side"] == 2 && ship["ship_type"] == 19
@@ -3063,70 +3096,78 @@ pub(super) fn archive(
                 occupied.push((x, offset[1], extents.x * 0.5, extents.y * 0.5));
             }
         }
-        for (parent_id, parent_squad, index, parent_position, controlled)
-            in carrier_parents
-        {
-            let mut children = Vec::with_capacity(selected.carrier_deck * 2);
-            for deck_slot in 0..selected.carrier_deck {
-            let child_index = index * selected.carrier_deck + deck_slot;
-            // These authored IDs stay below native layout clone IDs and
-            // above the source's original weapon IDs; no relationship is
-            // cloned without its owning parent or unique Bomb mount.
-            let child_id = 5_000 + child_index as i64;
-            let child_weapon_id = 6_000 + child_index as i64;
-            let child_squad_id = 1_400 + child_index as i64;
-            let position = place_free_carrier_child(parent_position,
-                [striker_size.x, striker_size.y], &mut occupied)?;
-            let mut striker = striker_template.clone();
-            striker["entity_id"] = json!(child_id);
-            striker["position"] = json!(position);
-            striker["user_controlled"] = json!(controlled);
-            striker["persistent_fleet"] = json!(false);
-            striker["fleet_ship_id"] = json!(parent_id);
-            striker["is_carrier_ship"] = json!(true);
-            striker["formation_offset"] = json!([0.0, 0.0]);
-            striker["special"]["carrier_id"] = json!(parent_id);
-            striker["special_weapon"]["weapon_id"] = json!(child_weapon_id);
-            scene["ships"].as_array_mut().ok_or_else(||
-                invalid("native Carrier source lost its ship registry"))?.push(striker);
-            scene["squads"].as_array_mut().ok_or_else(||
-                invalid("native Carrier source lost its squad registry"))?.push(json!({
-                    "item_id": child_squad_id, "side": 2,
-                    "members": [child_id], "shooting_strategy_id": 1,
-                    "user_controlled": controlled, "can_accept_input": controlled,
-                    "is_carrier_squad": true, "command_bans": [],
-                }));
-            free_striker_squads.push((child_squad_id, controlled));
-
-            // Separate real ship, weapon-turret, squad and formation
-            // identities. The same Carrier's persistent FleetShip owns
-            // both free complements; child deaths never purchase or
-            // deduct a new fleet hull. Drone's original turret enters
-            // CombatWorld directly and uses its source weapon timings.
-            let drone_id = 4_000 + child_index as i64;
-            let drone_squad_id = 400 + child_index as i64;
-            let drone_position = place_free_carrier_child(parent_position,
-                [drone_size.x, drone_size.y], &mut occupied)?;
-            let mut drone = drone_template.clone();
-            drone["entity_id"] = json!(drone_id);
-            drone["position"] = json!(drone_position);
-            drone["user_controlled"] = json!(controlled);
-            drone["persistent_fleet"] = json!(false);
-            drone["fleet_ship_id"] = json!(parent_id);
-            drone["is_carrier_ship"] = json!(true);
-            drone["drone_carrier_id"] = json!(parent_id);
-            drone["formation_offset"] = json!([0.0, 0.0]);
-            scene["ships"].as_array_mut().ok_or_else(||
-                invalid("native Carrier source lost its ship registry"))?.push(drone);
-            scene["squads"].as_array_mut().ok_or_else(||
-                invalid("native Carrier source lost its squad registry"))?.push(json!({
-                    "item_id": drone_squad_id, "side": 2,
-                    "members": [drone_id], "shooting_strategy_id": 1,
-                    "user_controlled": controlled, "can_accept_input": controlled,
-                    "is_carrier_squad": true, "command_bans": [],
-                }));
-            children.extend([drone_squad_id, child_squad_id]);
-            free_drone_squads.push((drone_squad_id, controlled));
+        let formations = match &selected.carrier_deck {
+            CarrierDeck::Stock(squads) => squads.clone(),
+            CarrierDeck::Custom(size) => (0..*size).flat_map(|_| [19, 8].map(|kind|
+                StockCarrierSquad { kind, offsets: vec![[0.0, 0.0]] }
+            )).collect(),
+        };
+        for (parent_id, parent_squad, parent_position, controlled) in carrier_parents {
+            let mut children = Vec::with_capacity(formations.len());
+            for formation in &formations {
+                let (template, size) = if formation.kind == 8 {
+                    (drone_template, drone_size)
+                } else {
+                    (striker_template, striker_size)
+                };
+                let slots = if formation.offsets.len() == 1 {
+                    &[[0.0, 0.0]][..]
+                } else {
+                    formation.offsets.as_slice()
+                };
+                // Reserve the complete formation before installing any member.
+                let footprint = Aabb::from_points(&slots.iter().map(|slot|
+                    Vec2::new(slot[0], slot[1])).collect::<Vec<_>>())
+                    .ok_or_else(|| invalid("Carrier formation must contain at least one hull"))?;
+                let midpoint = (footprint.min + footprint.max) * 0.5;
+                let extents = footprint.max - footprint.min + size;
+                let position = place_free_carrier_child(parent_position,
+                    [extents.x, extents.y], &mut occupied)?;
+                let mut members = Vec::with_capacity(slots.len());
+                for (slot, offset) in slots.iter().zip(&formation.offsets) {
+                    // Keep free deck IDs below every generated roster clone.
+                    if deck_hulls >= 2_000 {
+                        return Err(invalid("Carrier complement exceeds the native fleet layout capacity").into());
+                    }
+                    let id = 4_000 + deck_hulls;
+                    let mut ship = template.clone();
+                    ship["entity_id"] = json!(id);
+                    ship["position"] = json!([
+                        position[0] + slot[0] - midpoint.x,
+                        position[1] + slot[1] - midpoint.y,
+                    ]);
+                    ship["formation_offset"] = json!(offset);
+                    ship["user_controlled"] = json!(controlled);
+                    ship["persistent_fleet"] = json!(false);
+                    ship["fleet_ship_id"] = json!(parent_id);
+                    ship["is_carrier_ship"] = json!(true);
+                    if formation.kind == 8 {
+                        ship["drone_carrier_id"] = json!(parent_id);
+                    } else {
+                        ship["special"]["carrier_id"] = json!(parent_id);
+                        ship["special"]["offset_from_center"] = json!(offset);
+                        ship["special_weapon"]["weapon_id"] = json!(30_000 + deck_hulls);
+                    }
+                    scene["ships"].as_array_mut().ok_or_else(||
+                        invalid("native Carrier source lost its ship registry"))?.push(ship);
+                    members.push(id);
+                    deck_hulls += 1;
+                }
+                let squad_id = 4_000 + deck_squad_count;
+                deck_squad_count += 1;
+                scene["squads"].as_array_mut().ok_or_else(||
+                    invalid("native Carrier source lost its squad registry"))?.push(json!({
+                        "item_id": squad_id, "side": 2, "members": members,
+                        "shooting_strategy_id": selected.shooting_priorities[1],
+                        "user_controlled": controlled, "can_accept_input": controlled,
+                        "is_carrier_squad": true, "command_bans": [],
+                    }));
+                if formation.kind == 8 {
+                    free_drone_squads.push((squad_id, controlled));
+                } else {
+                    free_striker_squads.push((squad_id, controlled));
+                }
+                children.push(squad_id);
             }
             carrier_children.insert(parent_squad, children);
         }
@@ -3613,7 +3654,7 @@ pub(super) fn archive(
             }).collect::<Vec<_>>()
         );
     }
-    run["next_squad_item_id"] = json!(3_000);
+    run["next_squad_item_id"] = json!(if deck_squad_count == 0 { 3_000 } else { 4_000 + deck_squad_count });
     run["run_id"] = json!(format!(
         "native-fleet-{}v{}-squad-{}v{}-mix-{}v{}-support-{}v{}-specialist-{}v{}-{}-{}-owner{}-ore{}-fog{}",
         selected.fleet_sizes[0], selected.fleet_sizes[1],
@@ -3725,7 +3766,10 @@ pub(super) fn archive(
     if support_count[1] > 0 && selected.mix[1].support_type(1) == 5 {
         let id = run["run_id"].as_str()
             .ok_or_else(|| invalid("Carrier fleet is missing its saved source ID"))?;
-        run["run_id"] = json!(format!("{id}-deck{}", selected.carrier_deck));
+        run["run_id"] = json!(match &selected.carrier_deck {
+            CarrierDeck::Custom(count) => format!("{id}-deck{count}"),
+            CarrierDeck::Stock(_) => format!("{id}-stock-deck-{deck_squad_count}s-{deck_hulls}h"),
+        });
     }
     if let Some(hivemind) = &selected.hivemind {
         let id = run["run_id"].as_str()
@@ -4148,5 +4192,14 @@ pub(super) fn archive(
     // runner before publishing a discoverable replay-source-run file.
     let _: RunConfig = serde_json::from_value(run.clone())?;
     write_json_new(&run_path, &run)?;
+    if !carrier_children.is_empty() {
+        println!("{}", json!({
+            "kind": "native_freeplay_carrier_decks_authored",
+            "carriers": carrier_children.len(),
+            "carrier_squads": deck_squad_count,
+            "carrier_hulls": deck_hulls,
+            "source_configuration": matches!(&selected.carrier_deck, CarrierDeck::Stock(_)),
+        }));
+    }
     Ok(run_path)
 }

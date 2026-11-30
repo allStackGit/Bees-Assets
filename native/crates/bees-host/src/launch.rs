@@ -73,12 +73,19 @@ struct OriginalGameSources {
     mining_asteroid: Option<Value>,
     map_object: Option<Value>,
     stock_physics: Option<StockFreeplayPhysics>,
+    stock_carrier_squads: Option<Vec<StockCarrierSquad>>,
 }
 
 #[derive(Clone, Copy)]
 struct StockFreeplayPhysics {
     collision_rows: [u32; 32],
     asteroid_max_speed_exclusive: u32,
+}
+
+#[derive(Clone)]
+struct StockCarrierSquad {
+    kind: u8,
+    offsets: Vec<[f32; 2]>,
 }
 
 #[cfg(feature = "client")]
@@ -95,6 +102,7 @@ impl OriginalGameSources {
             self.mining_asteroid.clone_from(&stock.mining_asteroid);
         }
         self.stock_physics = stock.stock_physics;
+        self.stock_carrier_squads.clone_from(&stock.stock_carrier_squads);
     }
 }
 
