@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use bees_host::scene_builder::NativeAuthoredEntity;
 use bees_host::unity_scene_snapshot::{NativeMapBackdrop, NativePhysicalScene,
-    NativePlacedStaticBox};
+    NativeLevelLayout, NativePlacedStaticBox, NativePlacedStaticPolygon};
 use bees_sim::obstacle::ObstacleKind;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -171,7 +171,44 @@ struct SquadMatch<'a> {
     ships: Vec<(i64, &'a SourceShip)>,
 }
 
-enum Terrain<'a> { None, ScaledBoxes, Template(&'a str) }
+enum Terrain<'a> { None, ScaledBoxes, Named(&'a str) }
+
+#[derive(Deserialize)]
+struct LegacyStaticObstacle {
+    position: [f32; 2],
+    rotation_degrees: f32,
+    health: i32,
+    shape: LegacyStaticShape,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum LegacyStaticShape {
+    Box { corners: [[f32; 2]; 4] },
+    Polygon { vertices: Vec<[f32; 2]> },
+}
+
+fn add_legacy_terrain(
+    layout: &mut NativeLevelLayout, obstacles: Vec<LegacyStaticObstacle>, last_id: &mut i64,
+) -> io::Result<()> {
+    for obstacle in obstacles {
+        let entity_id = next_identity(last_id)?;
+        let LegacyStaticObstacle { position, rotation_degrees, health, shape } = obstacle;
+        match shape {
+            LegacyStaticShape::Box { corners } => layout.add_static_boxes.push(NativePlacedStaticBox {
+                entity_id, position, rotation_degrees, prefab_name: "_Obstacle Prefab".into(),
+                local_corners: Some(corners), local_scale: None,
+                kills_ships_on_contact: false, authored_health: Some(health),
+            }),
+            LegacyStaticShape::Polygon { vertices } =>
+                layout.add_static_polygons.push(NativePlacedStaticPolygon {
+                    entity_id, position, rotation_degrees, local_vertices: Some(vertices),
+                    local_scale: None, kills_ships_on_contact: false, authored_health: Some(health),
+                }),
+        }
+    }
+    Ok(())
+}
 
 impl SourceLevel {
     fn terrain(&self) -> io::Result<Terrain<'_>> {
@@ -188,7 +225,7 @@ impl SourceLevel {
         };
         if name == "No" { return Ok(Terrain::None); }
         if !self.obstacle_list.is_empty() { return Ok(Terrain::ScaledBoxes); }
-        Ok(Terrain::Template(name))
+        Ok(Terrain::Named(name))
     }
 
     fn check_backdrop(&self, scene: &NativePhysicalScene) -> io::Result<()> {
@@ -752,42 +789,48 @@ pub(super) fn import(
     }
 
     let mut layout = physical.native_layout.clone().unwrap_or_default();
-    match level.terrain()? {
-        terrain @ (Terrain::None | Terrain::ScaledBoxes) => {
-            // These edits are a separate run layout over the fully parsed
-            // scene layout. Reject a second layer of native edits whose
-            // ordering could otherwise target stale or removed IDs.
-            if physical.native_layout.is_some() {
-                return Err(invalid("replacement obstacles need a template with its geometry in the scene").into());
-            }
-            layout.remove_static_ids = scene.entities.iter().filter_map(|entity| match entity {
-                NativeAuthoredEntity::BoxObstacle { entity_id, prefab_name, .. }
-                    if stage.box_catalog().by_name(prefab_name)
-                        .is_some_and(|asset| asset.kind == ObstacleKind::StaticObstacle) => Some(*entity_id),
-                NativeAuthoredEntity::PolygonObstacle { entity_id, .. } => Some(*entity_id),
-                _ => None,
-            }).collect();
-            if matches!(terrain, Terrain::ScaledBoxes) {
-                let prefab = stage.box_catalog().by_name("_Obstacle Prefab")
-                    .ok_or_else(|| invalid("native Stage lacks Unity's pooled obstacle prefab"))?;
-                let mut id = scene.entities.iter().map(NativeAuthoredEntity::entity_id).max().unwrap_or(0);
-                for obstacle in &level.obstacle_list {
-                    id = id.checked_add(1).filter(|&value| value < i64::MAX)
-                        .ok_or_else(|| invalid("saved obstacle identities exhausted"))?;
-                    layout.add_static_boxes.push(NativePlacedStaticBox {
-                        entity_id: id, prefab_name: "_Obstacle Prefab".into(),
-                        position: obstacle.position.coordinates(),
-                        rotation_degrees: prefab.default_pose.rotation_degrees,
-                        local_corners: None, local_scale: Some(obstacle.scale.coordinates()),
-                        kills_ships_on_contact: false,
-                    });
-                }
+    let terrain = level.terrain()?;
+    let named = if let Terrain::Named(name) = terrain {
+        if keep_template_obstacles {
+            None
+        } else {
+            let mut layouts: HashMap<String, Vec<LegacyStaticObstacle>> = serde_json::from_str(
+                include_str!("../../../assets/unity-freeplay-environment.json"),
+            )?;
+            Some(layouts.remove(name).ok_or_else(|| invalid(format!(
+                "saved obstacle layout {name:?} needs authored native geometry and --keep-template-obstacles",
+            )))?)
+        }
+    } else { None };
+    let named_obstacle_count = named.as_ref().map_or(0, Vec::len);
+    if !matches!(terrain, Terrain::Named(_)) || named.is_some() {
+        // A second layout can refer to static IDs in the scene's original layout.
+        if physical.native_layout.is_some() {
+            return Err(invalid("replacement obstacles need a template with its geometry in the scene").into());
+        }
+        layout.remove_static_ids = scene.entities.iter().filter_map(|entity| match entity {
+            NativeAuthoredEntity::BoxObstacle { entity_id, prefab_name, .. }
+                if stage.box_catalog().by_name(prefab_name)
+                    .is_some_and(|asset| asset.kind == ObstacleKind::StaticObstacle) => Some(*entity_id),
+            NativeAuthoredEntity::PolygonObstacle { entity_id, .. } => Some(*entity_id),
+            _ => None,
+        }).collect();
+        let mut id = scene.entities.iter().map(NativeAuthoredEntity::entity_id).max().unwrap_or(0);
+        if let Some(obstacles) = named {
+            add_legacy_terrain(&mut layout, obstacles, &mut id)?;
+        } else if matches!(terrain, Terrain::ScaledBoxes) {
+            let prefab = stage.box_catalog().by_name("_Obstacle Prefab")
+                .ok_or_else(|| invalid("native Stage lacks Unity's pooled obstacle prefab"))?;
+            for obstacle in &level.obstacle_list {
+                layout.add_static_boxes.push(NativePlacedStaticBox {
+                    entity_id: next_identity(&mut id)?, prefab_name: "_Obstacle Prefab".into(),
+                    position: obstacle.position.coordinates(),
+                    rotation_degrees: prefab.default_pose.rotation_degrees,
+                    local_corners: None, local_scale: Some(obstacle.scale.coordinates()),
+                    kills_ships_on_contact: false, authored_health: None,
+                });
             }
         }
-        Terrain::Template(name) if !keep_template_obstacles => return Err(invalid(format!(
-            "saved obstacle layout {name:?} needs its authored native geometry and --keep-template-obstacles",
-        )).into()),
-        Terrain::Template(_) => {}
     }
     document["levels"][0]["native_layout"] = serde_json::to_value(&layout)?;
 
@@ -929,7 +972,10 @@ pub(super) fn import(
         "validated_hull_sources": donors.len(),
         "restored_opponent_slots": restored_slots,
         "restored_player_squads": player_plan.as_ref().map_or(0, |plan| plan.matches.len()),
-        "player_tsv": used, "saved_scaled_obstacles": layout.add_static_boxes.len(),
+        "player_tsv": used, "legacy_layout_obstacles": named_obstacle_count,
+        "saved_scaled_obstacles": if matches!(terrain, Terrain::ScaledBoxes) {
+            layout.add_static_boxes.len()
+        } else { 0 },
     }));
     Ok(manifest)
 }

@@ -1991,6 +1991,7 @@ fn original_random_cover(size: u32)
             local_corners:Some([
                 [-hw,-hh],[hw,-hh],[hw,hh],[-hw,hh],
             ]),
+            local_scale: None, kills_ships_on_contact: false, authored_health: None,
         });
     }
     Ok(result)
@@ -2077,6 +2078,7 @@ fn cover_box(id: i64, position: [f32; 2]) -> NativePlacedStaticBox {
     NativePlacedStaticBox {
         entity_id: id, prefab_name: "Box".to_owned(),
         position, rotation_degrees: 0.0, local_corners: None,
+        local_scale: None, kills_ships_on_contact: false, authored_health: None,
     }
 }
 
@@ -2282,6 +2284,7 @@ fn apply_native_arena(
                     [-half[0], -half[1]], [half[0], -half[1]],
                     [half[0], half[1]], [-half[0], half[1]],
                 ]),
+                local_scale: None, kills_ships_on_contact: false, authored_health: None,
             }
         ),
     );
@@ -3186,10 +3189,12 @@ pub(super) fn archive(
             NativePlacedStaticPolygon {
                 entity_id:20_301, position:[0.0,-100.0],
                 rotation_degrees:0.0,local_vertices:None,
+                local_scale: None, kills_ships_on_contact: false, authored_health: None,
             },
             NativePlacedStaticPolygon {
                 entity_id:20_302, position:[0.0,100.0],
                 rotation_degrees:0.0,local_vertices:None,
+                local_scale: None, kills_ships_on_contact: false, authored_health: None,
             },
         ]);
     }

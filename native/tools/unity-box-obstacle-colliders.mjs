@@ -39,7 +39,7 @@ function zQuaternion(str, label) {
         fail(label, 'non-planar prefab rotation');
     return [num(m[3],label),num(m[4],label)];
 }
-function rootBase(name, content, kind, isTrigger) {
+function rootBase(name, content, kind, isTrigger, localColliderId) {
     const docs=documents(name,content);
     const candidates=[...docs.entries()].filter(([,d]) =>
         d.kind==='MonoBehaviour' && property(d.text,'ObstacleType')===String(kind)
@@ -47,7 +47,7 @@ function rootBase(name, content, kind, isTrigger) {
     if (candidates.length!==1) fail(name,'expected one authored obstacle component');
     const [entityId,entity]=candidates[0];
     const gameId=id(property(entity.text,'m_GameObject'),name);
-    const collId=id(property(entity.text,'Collider'),name);
+    const collId=localColliderId ?? id(property(entity.text,'Collider'),name);
     const game=docs.get(gameId),coll=docs.get(collId);
     if (!game || game.kind!=='GameObject' || !coll ||
         coll.kind!=='BoxCollider2D' ||
@@ -131,6 +131,31 @@ function toAsset(name,src) {
         },
     };
 }
+// Legacy Stage layouts use both solid and trigger primary colliders.
+export function readLegacyBoxObstacle(name, source, parent) {
+    let definition;
+    if (parent) {
+        const base = rootBase(parent.name, parent.source, 0, 0);
+        definition = variant(name, source, base, parent.guid);
+        if (definition.kind !== 0 || definition.isTrigger !== 0)
+            fail(name, 'legacy variant changed primary collider behavior');
+    } else {
+        const root = [...documents(name, source)].filter(([, doc]) =>
+            doc.kind === 'BoxCollider2D');
+        if (root.length !== 1) fail(name, 'expected one box collider');
+        const [[colliderId, collider]] = root;
+        const trigger = num(property(collider.text, 'm_IsTrigger'), name);
+        if (![0, 1].includes(trigger)) fail(name, 'invalid collider trigger');
+        // This Forest copy has a cross-prefab script field, but Unity physics
+        // uses its sole attached root BoxCollider2D at the instance transform.
+        const localColliderId = name === 'Block (7)' &&
+            /^  Collider: .*guid: 71bf27c498ea15e4b9fb6c47fbd95970,/m.test(source)
+            ? colliderId : undefined;
+        definition = rootBase(name, source, 0, trigger, localColliderId);
+    }
+    return toAsset(name, definition);
+}
+
 export function createBoxObstacleBatch(rootSources) {
     // rootSources: [[name, source], ...] where each root is the base prefab
     // followed by only its directly verified variants.

@@ -1177,6 +1177,9 @@ pub struct NativePlacedStaticBox {
     pub local_scale: Option<[f32; 2]>,
     #[serde(default)]
     pub kills_ships_on_contact: bool,
+    /// Serialized source health for discovery, independent of static physics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authored_health: Option<i32>,
 }
 
 impl NativePlacedStaticBox {
@@ -1244,6 +1247,9 @@ pub struct NativePlacedStaticPolygon {
     /// polygon physics implementation used by playable and policy Levels.
     #[serde(default)]
     pub kills_ships_on_contact: bool,
+    /// Serialized source health for discovery, independent of static physics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authored_health: Option<i32>,
 }
 
 impl NativePlacedStaticPolygon {
@@ -3844,8 +3850,10 @@ impl NativePhysicalScene {
                 return Err(invalid("new obstacle requires a verified source box prefab"));
             };
             if asset.kind != kind ||
-                (kind == ObstacleKind::StaticObstacle && asset.authored_health <= 0) ||
-                (kind != ObstacleKind::StaticObstacle && placement.kills_ships_on_contact) {
+                (kind == ObstacleKind::StaticObstacle &&
+                    placement.authored_health.unwrap_or(asset.authored_health) < 0) ||
+                (kind != ObstacleKind::StaticObstacle &&
+                    (placement.kills_ships_on_contact || placement.authored_health.is_some())) {
                 return Err(invalid("native box placement must match the source static/border kind"));
             }
             // A source MapBorder can supply its exact four live corners or
@@ -3887,6 +3895,9 @@ impl NativePhysicalScene {
             let pose = Pose { position, rotation_degrees: placement.rotation_degrees };
             if !position.is_finite() || !pose.rotation_degrees.is_finite() {
                 return Err(invalid("new polygon has nonfinite authored placement"));
+            }
+            if placement.authored_health.is_some_and(|health| health < 0) {
+                return Err(invalid("native polygon discovery health cannot be negative"));
             }
             let prepared = match placement.resolved_vertices(polygons)? {
                 Some(vertices) => polygons.prepare_spawn_live_polygon(
@@ -4110,7 +4121,7 @@ impl NativePhysicalScene {
                 let asset = boxes.by_name(&placement.prefab_name)
                     .expect("validated immutable static box prefab");
                 self.source_static_discovery_values
-                    .insert(placement.entity_id, asset.authored_health);
+                    .insert(placement.entity_id, placement.authored_health.unwrap_or(asset.authored_health).max(1));
             }
             self.entities.push(NativeAuthoredEntity::BoxObstacle {
                 entity_id: placement.entity_id,
@@ -4128,7 +4139,8 @@ impl NativePhysicalScene {
         }
         for placement in &layout.add_static_polygons {
             self.source_static_discovery_values
-                .insert(placement.entity_id, polygons.authored_health);
+                .insert(placement.entity_id,
+                    placement.authored_health.unwrap_or(polygons.authored_health).max(1));
             self.entities.push(NativeAuthoredEntity::PolygonObstacle {
                 entity_id: placement.entity_id,
                 kills_ships_on_contact: placement.kills_ships_on_contact,
@@ -4139,8 +4151,10 @@ impl NativePhysicalScene {
                 live_vertices: placement.resolved_vertices(polygons)?,
             });
         }
-        if !layout.add_static_boxes.is_empty() || !layout.add_static_polygons.is_empty() {
-            self.has_obstacles = true;
+        if !removed.is_empty() || !layout.add_static_boxes.is_empty() ||
+            !layout.add_static_polygons.is_empty()
+        {
+            self.has_obstacles = !self.source_static_discovery_values.is_empty();
         }
         if !omitted_ship_ids.is_empty() {
             self.entities.retain(|entity|

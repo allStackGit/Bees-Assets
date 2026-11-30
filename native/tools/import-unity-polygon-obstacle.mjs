@@ -12,7 +12,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const sourcePath = path.join(root, 'Prefabs', 'Entities', 'Obstacles', 'Polygon Obstacle.prefab');
 const output = path.join(root, 'native', 'assets', 'polygon-obstacle-colliders.json');
 
-export function importPolygonObstacle(text) {
+export function importPolygonObstacle(text, name = 'Polygon Obstacle', isTrigger = 1) {
     const markers = [...text.matchAll(/^--- !u!\d+ &(-?\d+)\r?\n(\w+):/gm)];
     const docs = new Map(markers.map((match, i) => [
         match[1], {
@@ -21,7 +21,7 @@ export function importPolygonObstacle(text) {
                 markers[i + 1]?.index ?? text.length)
         }
     ]));
-    const fail = message => { throw new Error('Polygon Obstacle: ' + message); };
+    const fail = message => { throw new Error(name + ': ' + message); };
     const property = (body, name) =>
         new RegExp('^  ' + name + ': ([^\\r\\n]+)', 'm').exec(body)?.[1];
     const fileId = value => /fileID: (-?\d+)/.exec(value ?? '')?.[1];
@@ -49,8 +49,8 @@ export function importPolygonObstacle(text) {
     if (!collider || collider.type !== 'PolygonCollider2D' ||
         !game || game.type !== 'GameObject' ||
         fileId(property(collider.body, 'm_GameObject')) !== goId ||
-        property(collider.body, 'm_IsTrigger') !== '1')
-        fail('primary collider must be a root PolygonCollider2D trigger');
+        property(collider.body, 'm_IsTrigger') !== String(isTrigger))
+        fail('primary collider must be the expected root PolygonCollider2D');
 
     const transforms = [...docs.entries()].filter(([,doc]) =>
         doc.type === 'Transform' &&
@@ -106,7 +106,7 @@ export function importPolygonObstacle(text) {
         schema_version: 1,
         source: 'Prefabs/Entities/Obstacles/Polygon Obstacle.prefab gameplay Collider',
         obstacles: [{
-            name: 'Polygon Obstacle',
+            name,
             obstacle_type: 0,
             layer,
             authored_health: health,

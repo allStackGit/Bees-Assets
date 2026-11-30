@@ -20,6 +20,7 @@ const checks = [
     'import-unity-asteroid-fragments.mjs',
     'import-unity-box-obstacle-colliders.mjs',
     'import-unity-polygon-obstacle.mjs',
+    'import-unity-freeplay-environment.mjs',
 ];
 const flags = process.argv.slice(2);
 if (flags.some(flag => flag !== '--assets-only')) {
