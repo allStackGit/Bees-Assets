@@ -7119,7 +7119,7 @@ fn choose_saved_freeplay_deployment(
         run: serde_json::from_slice(&bytes)?,
         assets: capture_saved_freeplay_assets(root, &run, saved)?,
     };
-    match choose_freeplay_rosters(&mut draft, &saved.name, fleets)? {
+    match choose_freeplay_rosters(&mut draft, &saved.name, fleets, true)? {
         None => Ok(SavedFreeplaySelection::Cancelled),
         Some(true) => Ok(SavedFreeplaySelection::Variant(draft)),
         Some(false) => {
@@ -7136,6 +7136,7 @@ fn choose_saved_freeplay_deployment(
 #[cfg(feature = "client")]
 fn choose_freeplay_rosters(
     draft: &mut SavedFreeplayVariant, name: &str, fleets: &[&recorded_library::RecordedBattle],
+    commander_switch: bool,
 ) -> Result<Option<bool>, Box<dyn Error>> {
     use bees_host::presentation::{select_library, BattleMenuRow};
 
@@ -7171,7 +7172,8 @@ fn choose_freeplay_rosters(
     let mut launch_failed = false;
     loop {
         let changed = roster_changed || commander != original_commander;
-        let switch_to = opponent.map(|side| if commander == player { side } else { player });
+        let switch_to = opponent.filter(|_| commander_switch)
+            .map(|side| if commander == player { side } else { player });
         let mut options = Vec::new();
         for &(slot, side, count) in &factions {
             let has_donor = draft.run["levels"][0][slot.field()]["donor"].is_object();
@@ -8922,14 +8924,19 @@ fn run_library_host(settings: &NativeSavedHost, save_root: &Path,
 fn choose_random_freeplay(
     paths: &NativeLibraryStockFreeplay, stock: &OriginalGameSources, queen: Option<&Value>,
     starting: Option<&unity_freeplay::StockStartingSettings>,
-    visible_ships: &[Option<Vec<u8>>; 2],
+    visible_ships: &[Option<Vec<u8>>; 2], unlocked: [bool; 2],
 ) -> Result<Option<SavedFreeplayVariant>, Box<dyn Error>> {
     use bees_host::presentation::{select_library, BattleMenuRow};
     use unity_freeplay::OpponentClasses;
 
-    let factions = ["Command the Bees", "Command the Humans"].map(|title|
-        BattleMenuRow { title, status: "", unlocked: true });
-    let mut selected = 0;
+    let factions = ["Command the Bees", "Command the Humans"];
+    let milestones = ["  [Finish Uranus III to unlock]", "  [Finish Pluto IV to unlock]"];
+    let factions = std::array::from_fn::<_, 2, _>(|side| BattleMenuRow {
+        title: factions[side],
+        status: if unlocked[side] { "" } else { milestones[side] },
+        unlocked: unlocked[side],
+    });
+    let mut selected = usize::from(!unlocked[0]);
     let Some(side) = select_library(&factions, &mut selected, false)? else { return Ok(None); };
     let counts = [(1, "1 opponent squad"), (4, "4 opponent squads"),
         (8, "8 opponent squads"), (12, "12 opponent squads")];
@@ -9122,6 +9129,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
         // original campaign; standalone native sandbox libraries stay
         // playable without pretending they have that career.
         let mut original_freeplay_finales = Vec::<(String, String)>::new();
+        let mut original_training_room_finales = Vec::new();
         let status = library.games.iter().zip(&games).map(|(item, config)| {
             // Challenge has the SAME durable career/mission model as
             // Campaign, under a separate account root. Only ordinary
@@ -9157,6 +9165,10 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                         original_freeplay_finales.push((
                             item.id.clone(), mission.id.clone(),
                         ));
+                    } else if matches!(mission.preparation,
+                        Some(bees_host::presentation::NativeCampaignPreparation::PlutoBluerPastures))
+                    {
+                        original_training_room_finales.push((item.id.clone(), mission.id.clone()));
                     }
                 }
             }
@@ -9254,10 +9266,15 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
             })
             .or_else(|| stock_freeplay.as_ref().map(|(_, queen)| queen.clone()))
         } else { None };
-        let freeplay_unlocked = imported.bee_freeplay_unlocked || original_freeplay_finales.is_empty() ||
-            original_freeplay_finales.iter().any(|(campaign, mission)|
-                completed_by_campaign.get(campaign)
-                    .is_some_and(|completed| completed.contains(mission)));
+        let completed_finale = |finales: &[(String, String)]| finales.iter().any(|(campaign, mission)|
+            completed_by_campaign.get(campaign).is_some_and(|completed| completed.contains(mission)));
+        let bee_career_unlocked = imported.bee_freeplay_unlocked || completed_finale(&original_freeplay_finales);
+        let freeplay_unlocked = bee_career_unlocked || original_freeplay_finales.is_empty();
+        let standalone = original_freeplay_finales.is_empty() && original_training_room_finales.is_empty();
+        let random_freeplay_factions = [
+            standalone || bee_career_unlocked,
+            standalone || imported.human_freeplay_unlocked || completed_finale(&original_training_room_finales),
+        ];
         // The original Factory is a real persistent Human fleet asset,
         // never the zero-movement, 100-HP policy demonstration hull.
         // Discover its canonical source only from original campaign
@@ -9420,8 +9437,9 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
             let index = rows.len();
             rows.push(BattleMenuRow {
                 title: "Random FreePlay",
-                status: if playable_freeplay { "" } else { "  [FreePlay locked]" },
-                unlocked: playable_freeplay,
+                status: if random_freeplay_factions.contains(&true) { "" }
+                    else { "  [Finish Pluto IV to unlock the Training Room]" },
+                unlocked: random_freeplay_factions.contains(&true),
             });
             index
         });
@@ -9618,9 +9636,11 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                         .ok_or_else(|| invalid("random FreePlay needs original stock hulls"))?;
                     let Some(mut draft) = choose_random_freeplay(
                         paths, stock, original_queen.as_ref(), stock_starting.as_ref(),
-                        &freeplay_visible_ships,
+                        &freeplay_visible_ships, random_freeplay_factions,
                     )? else { return Ok(()); };
-                    if choose_freeplay_rosters(&mut draft, "Random FreePlay", &saved_fleet_sources)?.is_none() {
+                    if choose_freeplay_rosters(&mut draft, "Random FreePlay",
+                        &saved_fleet_sources, random_freeplay_factions == [true, true],
+                    )?.is_none() {
                         return Ok(());
                     }
                     stage_saved_freeplay_deployment(save_root, draft)?
