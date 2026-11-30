@@ -433,22 +433,18 @@ fn position(value: &Value, field: &str) -> io::Result<[f32; 2]> {
     Ok([read(0_usize)?, read(1_usize)?])
 }
 
-fn rebuild_fleet<'a>(
-    saved_squads: &'a [SourceSquad], side: i32, document: &mut Value, scene: &NativePhysicalScene,
-    assets: &bees_host::scene_assets::NativeSceneAssets, next_squad: i64,
-    layout: &bees_host::unity_scene_snapshot::NativeLevelLayout,
-) -> io::Result<RebuiltFleet<'a>> {
-    if configured_roster_edits(&document["layout"]) ||
-        configured_roster_edits(&serde_json::to_value(layout).map_err(io::Error::other)?)
-    {
-        return Err(invalid("fleet reconstruction requires physical hulls in the native scene"));
-    }
-    let user_controlled = authored_freeplay_side(scene) == Some(side);
-    let ships = document["ships"].as_array().ok_or_else(|| invalid("native template has no ships"))?;
-    let squads = document["squads"].as_array().ok_or_else(|| invalid("native template has no squads"))?;
+struct HullPrototype<'a> {
+    ship: &'a Value,
+    decks: Vec<Vec<&'a Value>>,
+}
+
+fn collect_hull_templates<'a>(
+    document: &'a Value, side: i32, prototypes: &mut HashMap<u8, HullPrototype<'a>>,
+) -> io::Result<()> {
+    let ships = document["ships"].as_array().ok_or_else(|| invalid("native hull source has no ships"))?;
+    let squads = document["squads"].as_array().ok_or_else(|| invalid("native hull source has no squads"))?;
     let all_ships = || ships.iter().chain(document["fleet_templates"].as_array().into_iter().flatten());
     let all_squads = || squads.iter().chain(document["fleet_template_squads"].as_array().into_iter().flatten());
-    let mut prototypes = HashMap::<u8, &Value>::new();
     let mut hulls_by_id = HashMap::new();
     for ship in all_ships() {
         let id = ship["entity_id"].as_i64().ok_or_else(|| invalid("native hull has no source identity"))?;
@@ -484,7 +480,32 @@ fn rebuild_fleet<'a>(
         {
             continue;
         }
-        prototypes.entry(kind).or_insert(ship);
+        prototypes.entry(kind).or_insert_with(|| HullPrototype {
+            ship, decks: carrier_decks.get(&id).cloned().unwrap_or_default(),
+        });
+    }
+    Ok(())
+}
+
+fn rebuild_fleet<'a>(
+    saved_squads: &'a [SourceSquad], side: i32, document: &mut Value, scene: &NativePhysicalScene,
+    assets: &bees_host::scene_assets::NativeSceneAssets, next_squad: i64,
+    layout: &bees_host::unity_scene_snapshot::NativeLevelLayout, donors: &[Value],
+) -> io::Result<RebuiltFleet<'a>> {
+    if configured_roster_edits(&document["layout"]) ||
+        configured_roster_edits(&serde_json::to_value(layout).map_err(io::Error::other)?)
+    {
+        return Err(invalid("fleet reconstruction requires physical hulls in the native scene"));
+    }
+    let user_controlled = authored_freeplay_side(scene) == Some(side);
+    let ships = document["ships"].as_array().ok_or_else(|| invalid("native template has no ships"))?;
+    let squads = document["squads"].as_array().ok_or_else(|| invalid("native template has no squads"))?;
+    let all_ships = || ships.iter().chain(document["fleet_templates"].as_array().into_iter().flatten());
+    let all_squads = || squads.iter().chain(document["fleet_template_squads"].as_array().into_iter().flatten());
+    let mut prototypes = HashMap::new();
+    collect_hull_templates(document, side, &mut prototypes)?;
+    for donor in donors {
+        collect_hull_templates(donor, side, &mut prototypes)?;
     }
     let mut retired_ships = scene.freeplay_squad_pool(side, !user_controlled).into_iter()
         .flat_map(|squad| squad.members.iter().copied()).collect::<HashSet<_>>();
@@ -541,7 +562,7 @@ fn rebuild_fleet<'a>(
         for ship in &squad.ships {
             let kind = unit_catalog.ships().iter().find(|asset| asset.name == ship.ship_type)
                 .map(|asset| asset.ship_type).ok_or_else(|| invalid("saved Unity opponent has an unknown ship class"))?;
-            let source = prototypes.get(&kind).copied().ok_or_else(|| invalid(format!(
+            let source = prototypes.get(&kind).ok_or_else(|| invalid(format!(
                 "native template lacks an authored hull on the selected faction for {}", ship.ship_type,
             )))?;
             let slot = ship.offset.ok_or_else(|| invalid("reconstructed Unity hull needs its saved slot"))?.coordinates();
@@ -589,15 +610,11 @@ fn rebuild_fleet<'a>(
         for (saved, source, slot, _) in row {
             let id = next_identity(&mut last_ship)?;
             let at = [x + slot[0], row_y + slot[1]];
-            generated_ships.push(clone_hull(source, id, &mut last_ship, at, slot, None, user_controlled)?);
+            generated_ships.push(clone_hull(source.ship, id, &mut last_ship, at, slot, None, user_controlled)?);
             main.push((id, saved));
-            if source["ship_type"] == 5 {
-                let source_id = source["entity_id"].as_i64()
-                    .ok_or_else(|| invalid("Carrier prototype has no identity"))?;
-                let origin = position(source, "position")?;
-                let source_decks = carrier_decks.get(&source_id)
-                    .ok_or_else(|| invalid("Carrier prototype needs its authored decks"))?;
-                for members in source_decks {
+            if !source.decks.is_empty() {
+                let origin = position(source.ship, "position")?;
+                for members in &source.decks {
                     let mut deck = Vec::new();
                     for child in members {
                         let id_child = next_identity(&mut last_ship)?;
@@ -644,7 +661,7 @@ fn rebuild_fleet<'a>(
 
 pub(super) fn import(
     source: &Path, level_id: i64, template: &Path, save_root: &Path, keep_template_obstacles: bool,
-    external: Option<FleetFiles<'_>>, player: Option<PlayerDeployment<'_>>,
+    external: Option<FleetFiles<'_>>, player: Option<PlayerDeployment<'_>>, hull_sources: &[PathBuf],
 ) -> Result<PathBuf, Box<dyn Error>> {
     let library: SourceLibrary = super::unity_library_progress::read_json(source, 16 * 1024 * 1024)?;
     let mut matches = library.levels.into_iter().filter(|level| level.id == level_id);
@@ -687,6 +704,30 @@ pub(super) fn import(
         return Err(invalid("the native template must be an elimination battle with the saved player faction").into());
     }
     level.check_backdrop(&scene)?;
+    let mut donors = Vec::new();
+    for path in hull_sources {
+        let root = path.parent().ok_or_else(|| invalid("native hull source has no asset directory"))?;
+        let run: RunConfig = super::unity_library_progress::read_json(path, 1024 * 1024)?;
+        if !can_archive_named_freeplay_level(&run) {
+            return Err(invalid("FreePlay hull sources need a standalone authored native run").into());
+        }
+        let donor: Value = super::unity_library_progress::read_json(
+            &resolve(root, &run.levels[0].scene), 4 * 1024 * 1024,
+        )?;
+        if donor["native_game_schema"] != 1 || !donor["policy_episode"].is_null() ||
+            donor["activate_hivemind"] == true
+        {
+            return Err(invalid("FreePlay hull sources must be ordinary native game scenes").into());
+        }
+        let source_json = serde_json::to_string(&donor)?;
+        let donor_stage = super::load_run_stage_assets(&run, root)?;
+        let verified = NativePhysicalScene::parse_scene_with_assets(&source_json, &donor_stage)
+            .map_err(|error| contextual("authored FreePlay hull source", error))?;
+        if verified.gameplay_sides() != scene.gameplay_sides() {
+            return Err(invalid("FreePlay hull source uses different faction IDs").into());
+        }
+        donors.push(donor);
+    }
     let player_side = 3 - level.side;
     let external_squads = if level.enemy_existing_squads.is_empty() {
         0
@@ -781,7 +822,7 @@ pub(super) fn import(
     move_fleet(&mut scene_json, &scene, level.side, level.ai_starting_position)?;
     let rebuilt = if level.match_opposition(&scene, &stage).is_err() {
         Some(rebuild_fleet(&level.enemy_squads, level.side, &mut scene_json, &scene,
-            &stage, config.next_squad_item_id, &layout)?)
+            &stage, config.next_squad_item_id, &layout, &donors)?)
     } else { None };
     let direct;
     let opposition = if let Some(plan) = &rebuilt {
@@ -794,7 +835,7 @@ pub(super) fn import(
     let restored_slots = apply_saved_squad_settings(&mut scene_json, opposition)?;
     let player_plan = player_squads.as_ref().map(|squads| {
         let next = rebuilt.as_ref().map_or(config.next_squad_item_id, |plan| plan.next_squad);
-        rebuild_fleet(squads, player_side, &mut scene_json, &scene, &stage, next, &layout)
+        rebuild_fleet(squads, player_side, &mut scene_json, &scene, &stage, next, &layout, &donors)
     }).transpose()?;
     if let Some(plan) = &player_plan {
         document["next_squad_item_id"] = json!(plan.next_squad);
@@ -885,6 +926,7 @@ pub(super) fn import(
         "manifest": manifest, "opponent_squads": opposition.len(),
         "rebuilt_opposition": rebuilt.is_some(),
         "resolved_external_opponent_squads": external_squads,
+        "validated_hull_sources": donors.len(),
         "restored_opponent_slots": restored_slots,
         "restored_player_squads": player_plan.as_ref().map_or(0, |plan| plan.matches.len()),
         "player_tsv": used, "saved_scaled_obstacles": layout.add_static_boxes.len(),
