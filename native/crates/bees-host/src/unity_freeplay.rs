@@ -891,6 +891,42 @@ fn rebuild_fleet<'a>(
         next_squad, formation_rows: rows.rows })
 }
 
+pub(super) struct OriginalSourceFiles<'a> {
+    pub(super) configuration: Option<&'a Path>,
+    pub(super) collision_matrix: Option<&'a Path>,
+}
+
+fn stock_hulls(configuration: &Path) -> Result<Value, Box<dyn Error>> {
+    #[derive(Deserialize)]
+    struct SourceConfiguration {
+        #[serde(rename = "RotationMultiplier")]
+        rotation_multiplier: u32,
+    }
+    let source: SourceConfiguration = super::unity_library_progress::read_json(configuration, 1024 * 1024)?;
+    if source.rotation_multiplier == 0 || source.rotation_multiplier > i32::MAX as u32 {
+        return Err(invalid("invalid Unity configuration RotationMultiplier").into());
+    }
+    let rotation = f64::from(source.rotation_multiplier);
+    let mut ships: Vec<Value> = serde_json::from_str(
+        include_str!("../../../assets/unity-freeplay-hulls.json"),
+    )?;
+    for ship in &mut ships {
+        let speed = ship["base_speed"].as_f64()
+            .filter(|speed| speed.is_finite() && *speed >= 0.0)
+            .ok_or_else(|| invalid("stock Unity hull has an invalid base speed"))?;
+        ship["rotation_speed_degrees_per_second"] = json!(speed * rotation);
+        ship["turning_radius"] = json!((360.0 / rotation) / (2.0 * std::f64::consts::PI));
+    }
+    Ok(json!({ "ships": ships, "squads": [] }))
+}
+
+fn original_collision_matrix(path: &Path) -> Result<[u32; 32], Box<dyn Error>> {
+    let source: Value = super::unity_library_progress::read_json(path, 16 * 1024)?;
+    let matrix = bees_sim::physics::CollisionMatrix::from_unity_export(&source.to_string())
+        .map_err(|error| contextual("original Unity collision matrix", error))?;
+    Ok(matrix.rows())
+}
+
 fn built_in_stage(
     player_side: i32, collision_rows: [u32; 32], level_id: i64,
 ) -> Result<(Value, Value), Box<dyn Error>> {
@@ -926,7 +962,7 @@ fn default_player_squad(
     let kind = preferred.into_iter().find(|kind| prototypes.get(kind).is_some_and(|source|
         source.ship["max_tsv"].as_i64().is_some_and(|tsv| tsv > 0 && tsv <= i64::from(capacity))))
         .and_then(|kind| catalog.by_type(kind))
-        .ok_or_else(|| invalid("campaign contains no affordable player fighter; supply a saved player deployment"))?;
+        .ok_or_else(|| invalid("the available stock or authored hulls contain no affordable player fighter"))?;
     Ok(SourceSquad {
         id: None, side: player_side, chosen_shooting_strategy: None, cease_fire: None,
         is_matching_speed: None, color: None,
@@ -937,7 +973,7 @@ fn default_player_squad(
 pub(super) fn import(
     source: &Path, level_id: i64, template: Option<&Path>, save_root: &Path, keep_template_obstacles: bool,
     external: Option<FleetFiles<'_>>, player: Option<PlayerDeployment<'_>>, hull_sources: &[PathBuf],
-    campaign_catalogs: &[PathBuf],
+    campaign_catalogs: &[PathBuf], originals: OriginalSourceFiles<'_>,
 ) -> Result<PathBuf, Box<dyn Error>> {
     let library: SourceLibrary = super::unity_library_progress::read_json(source, 16 * 1024 * 1024)?;
     let mut matches = library.levels.into_iter().filter(|level| level.id == level_id);
@@ -951,7 +987,10 @@ pub(super) fn import(
 
     let builtin = template.is_none();
     let player_side = 3 - level.side;
-    let mut campaign = CampaignSources::load(campaign_catalogs, builtin)?;
+    if template.is_some() && originals.collision_matrix.is_some() {
+        return Err(invalid("choose either the template's collision rules or --collision-matrix").into());
+    }
+    let mut campaign = CampaignSources::load(campaign_catalogs, builtin && originals.collision_matrix.is_none())?;
     let (mut document, mut scene_json, source_root) = if let Some(template) = template {
         let template = template.canonicalize()?;
         let root = template.parent().ok_or_else(|| invalid("native template has no asset directory"))?;
@@ -966,8 +1005,9 @@ pub(super) fn import(
         if keep_template_obstacles {
             return Err(invalid("retaining template obstacles requires --template").into());
         }
-        let rows = campaign.collision_rows
-            .ok_or_else(|| invalid("FreePlay import requires --template or an authored --campaign-catalog"))?;
+        let rows = originals.collision_matrix.map(original_collision_matrix).transpose()?
+            .or(campaign.collision_rows)
+            .ok_or_else(|| invalid("FreePlay import requires --template, --campaign-catalog or --collision-matrix"))?;
         let (run, scene) = built_in_stage(player_side, rows, level.id)?;
         (run, scene, None)
     };
@@ -1030,6 +1070,9 @@ pub(super) fn import(
     }
     let campaign_donor_count = campaign.donors.len();
     donors.append(&mut campaign.donors);
+    let stock = originals.configuration.map(stock_hulls).transpose()?;
+    let stock_hull_count = stock.as_ref().and_then(|stock| stock["ships"].as_array()).map_or(0, Vec::len);
+    donors.extend(stock);
     let external_squads = if level.enemy_existing_squads.is_empty() {
         0
     } else {
@@ -1302,7 +1345,8 @@ pub(super) fn import(
         "rebuilt_opposition": rebuilt.is_some(),
         "resolved_external_opponent_squads": external_squads,
         "validated_hull_sources": donors.len(),
-        "campaign_hull_sources": campaign_donor_count, "built_in_stage": builtin,
+        "campaign_hull_sources": campaign_donor_count, "stock_hull_classes": stock_hull_count,
+        "built_in_stage": builtin,
         "restored_opponent_slots": restored_slots,
         "opponent_formation_rows": rebuilt.as_ref().map(|plan| plan.formation_rows),
         "player_formation_rows": player_plan.as_ref().map(|plan| plan.formation_rows),

@@ -21,6 +21,7 @@ const checks = [
     'import-unity-box-obstacle-colliders.mjs',
     'import-unity-polygon-obstacle.mjs',
     'import-unity-freeplay-environment.mjs',
+    'import-unity-freeplay-hulls.mjs',
 ];
 const flags = process.argv.slice(2);
 if (flags.some(flag => flag !== '--assets-only')) {

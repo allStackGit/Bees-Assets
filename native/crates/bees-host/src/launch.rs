@@ -2141,6 +2141,7 @@ const USAGE: &str = "Usage: bees [play|run|serve] <run.json> [--output-dir <new-
        bees import-unity-controls <user-settings.json>
        bees import-unity-progress <user-progress.json> --output-dir <library-saves>
        bees import-unity-freeplay <levels.json> --level <id> --output-dir <library-saves> [--template <run.json>] [--campaign-catalog <catalog.json>] [--keep-template-obstacles] [--enemy-squads <squads.json> --enemy-fleet <fleet.json>]
+           [--unity-configuration <configuration.json>] [--collision-matrix <collision-matrix.json>]
            [--player-squads <squads.json> --player-fleet <fleet.json> --deploy <id,id,...>] [--hull-source <run.json>]...
        bees import-unity-fleet-history <catalog.json> --output-dir <new-career-dir> --side <1|2> --fleet <fleet.json> --squads <squads.json> [--restore-owned] [--progress <user-progress.json> [--resume [--outcomes <level-outcomes.json>]]]
        bees build <catalog.json> --output-dir <battle-runs> --side <n> --ship-type <n> --squad <saved-id>
@@ -2715,6 +2716,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         let mut template = None;
         let mut output = None;
         let mut campaign_catalogs = Vec::new();
+        let mut configuration = None;
+        let mut collision_matrix = None;
         let mut keep_obstacles = false;
         let mut enemy_squads = None;
         let mut enemy_fleet = None;
@@ -2730,6 +2733,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     output = Some(PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?)),
                 Some("--campaign-catalog") if campaign_catalogs.len() < 8 =>
                     campaign_catalogs.push(PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?)),
+                Some("--unity-configuration") if configuration.is_none() =>
+                    configuration = Some(PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?)),
+                Some("--collision-matrix") if collision_matrix.is_none() =>
+                    collision_matrix = Some(PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?)),
                 Some("--keep-template-obstacles") if !keep_obstacles => keep_obstacles = true,
                 Some("--enemy-squads") if enemy_squads.is_none() =>
                     enemy_squads = Some(PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?)),
@@ -2769,7 +2776,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         };
         let output = output.ok_or_else(|| invalid(USAGE))?;
         unity_freeplay::import(&source, level, template.as_deref(), &output, keep_obstacles,
-            external, player, &hull_sources, &campaign_catalogs)?;
+            external, player, &hull_sources, &campaign_catalogs,
+            unity_freeplay::OriginalSourceFiles {
+                configuration: configuration.as_deref(), collision_matrix: collision_matrix.as_deref(),
+            })?;
         return Ok(());
     }
     if first == "import-unity-fleet-history" {
