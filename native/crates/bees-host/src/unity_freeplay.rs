@@ -18,6 +18,7 @@ use bees_sim::simulation::RandomStream;
 use bees_sim::squad_movement::authored_placement_offset;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use super::unity_freeplay_campaign_sources::CampaignSources;
 use super::{authored_freeplay_side, can_archive_named_freeplay_level, contextual,
@@ -1334,6 +1335,63 @@ impl ImportedFreeplayFleet {
         Ok(())
     }
 
+    pub(super) fn with_battle_losses(
+        mut self, save_root: &Path, catalog: &bees_sim::ship_assets::ShipAssetCatalog,
+    ) -> Result<(Self, String), Box<dyn Error>> {
+        let baseline = format!("{:x}", Sha256::digest(serde_json::to_vec(&self)?));
+        let root = save_root.join("battles").join(super::SAVED_FREEPLAY_ROSTER_GAME_ID);
+        let mut battles = Vec::new();
+        match fs::read_dir(&root) {
+            Ok(entries) => for entry in entries {
+                let entry = entry?;
+                if !entry.file_type()?.is_dir() { continue; }
+                if let Some(number) = entry.file_name().to_str().and_then(|name|
+                    name.strip_prefix("battle-")).and_then(|number| number.parse::<u64>().ok())
+                {
+                    battles.push((number, entry.path()));
+                }
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        battles.sort_unstable_by_key(|(number, _)| *number);
+        let mut seen = HashSet::new();
+        let mut losses = 0_usize;
+        for (_, path) in battles {
+            let Some((seed, dead)) = owned_freeplay_losses(&path, &baseline)? else { continue; };
+            if seen.insert(seed) && !dead.is_empty() {
+                losses += dead.len();
+                self.apply_losses(&dead, catalog);
+            }
+        }
+        if !seen.is_empty() {
+            println!("{}", json!({
+                "kind": "native_imported_freeplay_progress_loaded",
+                "settled_battles": seen.len(), "fleet_losses": losses,
+                "remaining_reserve": self.reserve.len(),
+            }));
+        }
+        Ok((self, baseline))
+    }
+
+    fn apply_losses(&mut self, dead: &HashSet<i64>, catalog: &bees_sim::ship_assets::ShipAssetCatalog) {
+        self.reserve.retain(|ship| !dead.contains(&ship.id));
+        for squad in &mut self.squads {
+            squad.ships.retain_mut(|ship| {
+                if !ship.fleet_id.is_some_and(|id| dead.contains(&id)) {
+                    return true;
+                }
+                let Some(kind) = catalog.ships().iter().find(|kind| kind.name == ship.ship_type)
+                    else { return false; };
+                if let Some(index) = self.reserve.iter().position(|spare| spare.kind == kind.ship_type) {
+                    ship.fleet_id = Some(self.reserve.remove(index).id);
+                    true
+                } else { false }
+            });
+        }
+        self.squads.retain(|squad| !squad.ships.is_empty());
+    }
+
     pub(super) fn has_deployable_fleet(
         &self, side: usize, cap: Option<i32>, sources: &super::OriginalGameSources, queen: Option<&Value>,
         catalog: &bees_sim::ship_assets::ShipAssetCatalog,
@@ -1347,7 +1405,8 @@ impl ImportedFreeplayFleet {
     }
 
     pub(super) fn choose_fleet(
-        self, side: usize, cap: Option<i32>, sources: &super::OriginalGameSources, queen: Option<&Value>,
+        self, baseline: String, side: usize, cap: Option<i32>,
+        sources: &super::OriginalGameSources, queen: Option<&Value>,
         catalog: &bees_sim::ship_assets::ShipAssetCatalog,
     ) -> Result<Option<StartingFleet>, Box<dyn Error>> {
         let mut candidates = Vec::new();
@@ -1376,8 +1435,62 @@ impl ImportedFreeplayFleet {
                 candidates.push((squad, unit * ids.len() as u64));
             }
         }
-        pick_starting_fleet("Imported Unity FreePlay fleet", candidates, cap)
+        Ok(pick_starting_fleet("Imported Unity FreePlay fleet", candidates, cap)?
+            .map(|mut fleet| { fleet.tracking_baseline = Some(baseline); fleet }))
     }
+}
+
+fn owned_freeplay_losses(path: &Path, baseline: &str)
+    -> Result<Option<(u64, HashSet<i64>)>, Box<dyn Error>>
+{
+    let source = path.join("replay-source-run.json");
+    let source_document: Value = match super::unity_library_progress::read_json(&source, 1024 * 1024) {
+        Ok(document) => document,
+        Err(_) => return Ok(None),
+    };
+    if source_document["imported_freeplay_fleet"]["baseline"] != baseline {
+        return Ok(None);
+    }
+    let receipt_path = path.join("run").join("rollout-summary.json");
+    let summary: Value = match super::unity_library_progress::read_json(&receipt_path, 32 * 1024 * 1024) {
+        Ok(summary) => summary,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(contextual("archived FreePlay result", error).into()),
+    };
+    if summary["kind"] != "run_final" || summary["battle_score_mode"] != "freeplay" ||
+        summary["player_input_playback"] != false || summary["user_closed"] != false ||
+        !summary["failed_window"].is_null() || summary["cleanup_errors"] != json!([]) ||
+        summary["battle_terminal_receipt"]["kind"] != "battle_result" ||
+        summary["imported_freeplay_fleet"]["baseline"] != baseline
+    {
+        return Ok(None);
+    }
+    let outcome: super::ImportedFreeplayOutcome =
+        serde_json::from_value(summary["imported_freeplay_fleet"].clone())?;
+    let start = super::QuickBattleStart::load(&path.join("native-quick-battle-start.json"))?;
+    let bytes = fs::read(source)?;
+    if format!("{:x}", Sha256::digest(&bytes)) != start.source_sha256 {
+        return Err(invalid("archived FreePlay result no longer matches its source").into());
+    }
+    let config: RunConfig = serde_json::from_slice(&bytes)?;
+    let owner = config.imported_freeplay_fleet.filter(|plan| plan.baseline == baseline)
+        .ok_or_else(|| invalid("archived FreePlay result has no matching tracked fleet"))?;
+    let source_types = owner.ships.iter().map(|ship| (ship.source_id, ship.ship_type))
+        .collect::<HashMap<_, _>>();
+    let mut seen = HashSet::new();
+    let mut dead = HashSet::new();
+    for ship in outcome.ships {
+        if ship.side != owner.side ||
+            source_types.get(&ship.fleet_ship_id).copied() != ship.ship_type ||
+            ship.ship_type.is_none() || !seen.insert(ship.fleet_ship_id) || ship.is_dead.is_none()
+        {
+            return Err(invalid("archived FreePlay result has an invalid tracked hull").into());
+        }
+        if ship.is_dead == Some(true) { dead.insert(ship.fleet_ship_id); }
+    }
+    let seed = config.levels.first().and_then(|level| level.seed)
+        .ok_or_else(|| invalid("archived FreePlay result has no original seed"))?;
+    Ok(Some((seed, dead)))
 }
 
 fn original_hull_supply(hull: &Value) -> Option<u64> {
@@ -1414,6 +1527,7 @@ pub(super) struct StockStartingSettings {
 pub(super) struct StartingFleet {
     supply_capacity: i32,
     squads: Vec<SourceSquad>,
+    tracking_baseline: Option<String>,
 }
 
 impl StockStartingSettings {
@@ -1522,7 +1636,7 @@ fn pick_starting_fleet(
         }
     }
     let supply_capacity = cap.map_or_else(|| i32::try_from(supply), Ok)?;
-    Ok(Some(StartingFleet { supply_capacity, squads }))
+    Ok(Some(StartingFleet { supply_capacity, squads, tracking_baseline: None }))
 }
 
 struct RandomOpposition {
@@ -1882,12 +1996,14 @@ fn prepare_freeplay(
     } else {
         document["levels"][0]["collision_asteroid_timer"] = Value::Null;
     }
+    let mut tracking_baseline = None;
     if let Some(mut options) = generated {
         let catalog = stage.ship_catalog();
         level.enemy_squads = generate_opposition(&options, level.side, asteroids || has_static_terrain,
             &donors, catalog)?;
         if let Some(starting) = options.starting_fleet.take() {
             level.supply_capacity = starting.supply_capacity;
+            tracking_baseline = starting.tracking_baseline;
             player_squads = Some(starting.squads);
         } else {
             let mut player_random = RandomStream::new(options.seed ^ 0x6758_50ae_66ae_bdc3);
@@ -1943,6 +2059,19 @@ fn prepare_freeplay(
     if let Some(plan) = &player_plan {
         document["next_squad_item_id"] = json!(plan.next_squad);
         apply_saved_squad_settings(&mut scene_json, &plan.matches)?;
+    }
+
+    if let (Some(baseline), Some(plan)) = (tracking_baseline, &player_plan) {
+        let ships = plan.matches.iter().flat_map(|squad| &squad.ships)
+            .map(|(battle_id, source)| Ok(super::ImportedFreeplayShip {
+                source_id: source.fleet_id.ok_or_else(|| invalid("tracked FreePlay hull lacks its original ID"))?,
+                battle_id: *battle_id,
+                ship_type: stage.ship_catalog().ships().iter().find(|kind| kind.name == source.ship_type)
+                    .ok_or_else(|| invalid("tracked FreePlay hull lacks its original ship class"))?.ship_type,
+            })).collect::<io::Result<Vec<_>>>()?;
+        document["imported_freeplay_fleet"] = serde_json::to_value(super::ImportedFreeplayTracking {
+            baseline, side: player_side, ships,
+        })?;
     }
 
     // The run layout is applied after the complete rebuilt fleet is parsed.

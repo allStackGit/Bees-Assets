@@ -810,6 +810,8 @@ struct NativeStageConfig {
 struct RunConfig {
     run_id: String,
     stage_name: String,
+    #[serde(default)]
+    imported_freeplay_fleet: Option<ImportedFreeplayTracking>,
     /// Legacy Unity-exported Stage assets. Omit both when native_stage is
     /// supplied; the same validated collision/asteroid catalogs are used.
     collision_matrix: Option<PathBuf>,
@@ -2511,6 +2513,30 @@ struct CampaignFleetShipOutcome {
     is_dead: Option<bool>,
     #[serde(default)]
     combat: Option<NativeFleetCombatStats>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportedFreeplayTracking {
+    baseline: String,
+    side: i32,
+    ships: Vec<ImportedFreeplayShip>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportedFreeplayShip {
+    source_id: i64,
+    battle_id: i64,
+    ship_type: u8,
+}
+
+#[cfg(feature = "client")]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportedFreeplayOutcome {
+    baseline: String,
+    ships: Vec<CampaignFleetShipOutcome>,
 }
 
 /// An authored saved squad is not a transient Stage squad ItemId. Ship IDs
@@ -8994,7 +9020,8 @@ fn choose_random_freeplay(
     let Some(opposition) = select_library(&rows, &mut selected, false)? else { return Ok(None); };
     let imported_capacity = starting.map(|settings| settings.supply_capacity(side));
     let mut imported = unity_freeplay::ImportedFreeplayFleet::load(save_root, &catalog)?
-        .filter(|fleet| fleet.has_deployable_fleet(side, imported_capacity, stock, queen, &catalog));
+        .map(|fleet| fleet.with_battle_losses(save_root, &catalog)).transpose()?
+        .filter(|(fleet, _)| fleet.has_deployable_fleet(side, imported_capacity, stock, queen, &catalog));
     let use_imported = if imported.is_some() {
         let rows = ["Imported Unity FreePlay fleet", "Starting fleet"].map(|title|
             BattleMenuRow { title, status: "", unlocked: true });
@@ -9003,8 +9030,9 @@ fn choose_random_freeplay(
         source == 0
     } else { false };
     let starting = if use_imported {
-        let fleet = imported.take().ok_or_else(|| invalid("imported FreePlay roster is missing"))?;
-        let Some(fleet) = fleet.choose_fleet(side, imported_capacity, stock, queen, &catalog)?
+        let (fleet, baseline) =
+            imported.take().ok_or_else(|| invalid("imported FreePlay roster is missing"))?;
+        let Some(fleet) = fleet.choose_fleet(baseline, side, imported_capacity, stock, queen, &catalog)?
             else { return Ok(None); };
         Some(fleet)
     } else if let Some(starting) = starting {
@@ -11281,6 +11309,18 @@ fn run_battle(
         .map(read_fish_tank_unlocked).transpose()?.unwrap_or(false);
     let config_bytes = fs::read(config_path)?;
     let mut config: RunConfig = serde_json::from_slice(&config_bytes)?;
+    if let Some(tracking) = &config.imported_freeplay_fleet {
+        let mut source = HashSet::new();
+        let mut battle = HashSet::new();
+        if !matches!(tracking.side, 1 | 2) || tracking.baseline.len() != 64 ||
+            !tracking.baseline.bytes().all(|byte| byte.is_ascii_hexdigit()) ||
+            !(1..=4096).contains(&tracking.ships.len()) ||
+            tracking.ships.iter().any(|ship| ship.battle_id <= 0 || ship.ship_type >= 23 ||
+                !source.insert(ship.source_id) || !battle.insert(ship.battle_id))
+        {
+            return Err(invalid("invalid imported FreePlay tracking roster").into());
+        }
+    }
     if config.fish_tank && (mission.is_some() || config.levels.len() != 1 ||
         !(1..=64).contains(&config.episodes_per_world) || config.model_manifest.is_some() ||
         config.policy_capture.is_some() || config.levels[0].groups.is_some() ||
@@ -15183,6 +15223,40 @@ fn run_battle(
     } else {
         None
     };
+    #[cfg(feature = "client")]
+    let imported_freeplay_outcome = if matches!(battle_score_mode, Some(NativeBattleScoreMode::Freeplay)) &&
+        matches!(round_archive, NativeRoundArchive::SavedFreeplay) &&
+        replay_number == 0 && battle_terminal_receipt.is_some() &&
+        !user_closed && failed_window.is_none() && cleanup_errors.is_empty() &&
+        config_path.file_name().is_some_and(|name| name == "replay-source-run.json") &&
+        output.and_then(Path::parent).is_some_and(|parent|
+            parent.canonicalize().ok().zip(root.canonicalize().ok())
+                .is_some_and(|(actual, source)| actual == source))
+    {
+        if let Some(tracking) = &config.imported_freeplay_fleet {
+            let world = host.simulation().world(0)
+                .ok_or_else(|| invalid("completed FreePlay World is unavailable"))?;
+            let state = &world.state;
+            let mut ships = Vec::new();
+            for tracked in &tracking.ships {
+                let Some(ship) = state.combat.ship(tracked.battle_id).filter(|ship|
+                    ship.side == tracking.side && ship.ship_type == tracked.ship_type)
+                else { continue; };
+                let Some(value) = state.metadata.fleet.get(ship.entity_id)
+                    .filter(|value| value.has_persistent_fleet_value)
+                else { continue; };
+                ships.push(CampaignFleetShipOutcome {
+                    fleet_ship_id: tracked.source_id, side: ship.side, ship_type: Some(ship.ship_type),
+                    minerals_mined_this_level: value.minerals_mined_this_level,
+                    is_dead: Some(state.metadata.fleet.was_killed(ship.entity_id)),
+                    combat: state.metadata.fleet.combat_stats(ship.entity_id),
+                });
+            }
+            (!ships.is_empty()).then(|| ImportedFreeplayOutcome {
+                baseline: tracking.baseline.clone(), ships,
+            })
+        } else { None }
+    } else { None };
     let mut final_summary = json!({
         "kind": "run_final",
         "battle_score_mode": battle_score_mode,
@@ -15554,6 +15628,10 @@ fn run_battle(
             "culled_piece_draws": client.culled_piece_draws,
             "weapon_geometry_queries": client.weapon_geometry_queries,
             "weapon_range_candidates_culled": client.weapon_range_candidates_culled }));
+    }
+    #[cfg(feature = "client")]
+    if let Some(outcome) = imported_freeplay_outcome {
+        final_summary["imported_freeplay_fleet"] = serde_json::to_value(outcome)?;
     }
     if failed_window.is_some() || !cleanup_errors.is_empty() {
         // A failed session has no committed success summary or completed
