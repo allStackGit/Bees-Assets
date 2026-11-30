@@ -6573,7 +6573,7 @@ struct NativeLibraryStockFreeplay {
 
 #[cfg(feature = "client")]
 impl NativeLibraryStockFreeplay {
-    fn load(&self, root: &Path) -> Result<(OriginalGameSources, Value), Box<dyn Error>> {
+    fn paths(&self, root: &Path) -> io::Result<[PathBuf; 2]> {
         let resolve_source = |path: &Path| -> io::Result<PathBuf> {
             if path.as_os_str().is_empty() ||
                 !path.components().all(|part| matches!(part, std::path::Component::Normal(_))) ||
@@ -6587,9 +6587,7 @@ impl NativeLibraryStockFreeplay {
             }
             Ok(source)
         };
-        fleet_builder::original_stock_sources(
-            &resolve_source(&self.configuration)?, &resolve_source(&self.collision_matrix)?,
-        )
+        Ok([resolve_source(&self.configuration)?, resolve_source(&self.collision_matrix)?])
     }
 }
 
@@ -7099,7 +7097,6 @@ fn load_frozen_freeplay_stage(run: &RunConfig, inputs: &[(PathBuf, Vec<u8>)])
 fn choose_saved_freeplay_deployment(
     source: &Path, saved: &SavedFreeplayLevel, fleets: &[&recorded_library::RecordedBattle],
 ) -> Result<SavedFreeplaySelection, Box<dyn Error>> {
-    use bees_host::presentation::{select_library, BattleMenuRow};
     let bytes = fs::read(source)?;
     let run: RunConfig = serde_json::from_slice(&bytes)?;
     if saved.schema_version != 3 || !can_archive_named_freeplay_level(&run) ||
@@ -7116,10 +7113,32 @@ fn choose_saved_freeplay_deployment(
         run: serde_json::from_slice(&bytes)?,
         assets: capture_saved_freeplay_assets(root, &run, saved)?,
     };
+    match choose_freeplay_rosters(&mut draft, &saved.name, fleets)? {
+        None => Ok(SavedFreeplaySelection::Cancelled),
+        Some(true) => Ok(SavedFreeplaySelection::Variant(draft)),
+        Some(false) => {
+            if format!("{:x}", Sha256::digest(fs::read(source)?)) != saved.source_sha256 ||
+                native_start_asset_digests(source, &run)? != saved.assets_sha256
+            {
+                return Err(invalid("saved FreePlay setup changed while choosing squads").into());
+            }
+            Ok(SavedFreeplaySelection::Original)
+        }
+    }
+}
+
+#[cfg(feature = "client")]
+fn choose_freeplay_rosters(
+    draft: &mut SavedFreeplayVariant, name: &str, fleets: &[&recorded_library::RecordedBattle],
+) -> Result<Option<bool>, Box<dyn Error>> {
+    use bees_host::presentation::{select_library, BattleMenuRow};
+
+    let run: RunConfig = serde_json::from_value(draft.run.clone())?;
+    let level = &run.levels[0];
     let assets = load_frozen_freeplay_stage(&run, &draft.assets)?;
-    let scene = parse_frozen_freeplay_scene(&draft, level, &assets)?;
+    let scene = parse_frozen_freeplay_scene(draft, level, &assets)?;
     if !allows_freeplay_deployment(level, &scene) {
-        return Ok(SavedFreeplaySelection::Original);
+        return Ok(Some(false));
     }
     let authored_side = authored_freeplay_side(&scene);
     let player = authored_side.or_else(|| level.freeplay_deployment.as_ref().map(|plan| plan.side))
@@ -7158,8 +7177,7 @@ fn choose_saved_freeplay_deployment(
             }
         }
         if options.is_empty() && switch_to.is_none() {
-            return Ok(if changed { SavedFreeplaySelection::Variant(draft) }
-                else { SavedFreeplaySelection::Original });
+            return Ok(Some(changed));
         }
         let play = format!("Start battle as {}", faction_name(commander));
         let status = if roster_changed { "  [Using edited fleets]" } else { "" };
@@ -7174,21 +7192,13 @@ fn choose_saved_freeplay_deployment(
         }
         selected = selected.min(rows.len() - 1);
         let Some(choice) = select_library(&rows, &mut selected, launch_failed)? else {
-            return Ok(SavedFreeplaySelection::Cancelled);
+            return Ok(None);
         };
         if choice == 0 {
-            if changed {
-                return Ok(SavedFreeplaySelection::Variant(draft));
-            }
-            if format!("{:x}", Sha256::digest(fs::read(source)?)) != saved.source_sha256 ||
-                native_start_asset_digests(source, &run)? != saved.assets_sha256
-            {
-                return Err(invalid("saved FreePlay setup changed while choosing squads").into());
-            }
-            return Ok(SavedFreeplaySelection::Original);
+            return Ok(Some(changed));
         }
         if let Some(side) = switch_to.filter(|_| choice == options.len() + 1) {
-            match set_saved_freeplay_commander(&mut draft, &scene, &assets, side) {
+            match set_saved_freeplay_commander(draft, &scene, &assets, side) {
                 Ok(()) => {
                     commander = side;
                     selected = 0;
@@ -7202,8 +7212,8 @@ fn choose_saved_freeplay_deployment(
             continue;
         }
         let (slot, side, replace, _) = options[choice - 1];
-        let title = format!("{} | {} squads", saved.name, faction_name(side));
-        match edit_saved_freeplay_roster(&mut draft, &scene, &assets, slot, side, replace, &title, fleets) {
+        let title = format!("{name} | {} squads", faction_name(side));
+        match edit_saved_freeplay_roster(draft, &scene, &assets, slot, side, replace, &title, fleets) {
             Ok(edited) => {
                 roster_changed |= edited;
                 launch_failed = false;
@@ -8902,7 +8912,55 @@ fn run_library_host(settings: &NativeSavedHost, save_root: &Path,
     Ok(())
 }
 
-/// A single Unity-free home screen, not another simulation/campaign mode.
+#[cfg(feature = "client")]
+fn choose_random_freeplay(
+    configuration: &Path, matrix: &Path, stock: &OriginalGameSources, queen_unlocked: bool,
+) -> Result<Option<SavedFreeplayVariant>, Box<dyn Error>> {
+    use bees_host::presentation::{select_library, BattleMenuRow};
+    use unity_freeplay::OpponentClasses;
+
+    let factions = ["Command the Bees", "Command the Humans"].map(|title|
+        BattleMenuRow { title, status: "", unlocked: true });
+    let mut selected = 0;
+    let Some(side) = select_library(&factions, &mut selected, false)? else { return Ok(None); };
+    let counts = [(1, "1 opponent squad"), (4, "4 opponent squads"),
+        (8, "8 opponent squads"), (12, "12 opponent squads")];
+    let rows = counts.iter().map(|(_, title)|
+        BattleMenuRow { title, status: "", unlocked: true }).collect::<Vec<_>>();
+    let mut selected = 0;
+    let Some(count) = select_library(&rows, &mut selected, false)? else { return Ok(None); };
+    let catalog = bees_sim::ship_assets::ShipAssetCatalog::embedded()
+        .map_err(|error| contextual("random FreePlay ship catalog", error))?;
+    let mut choices = vec![(OpponentClasses::Mixed, "Mixed ship classes"),
+        (OpponentClasses::OneRandomClass, "One randomly selected class")];
+    choices.extend(stock.ships[1 - side].iter().filter_map(|hull| {
+        let kind = u8::try_from(hull["ship_type"].as_u64()?).ok()?;
+        if matches!(kind, 1 | 8 | 17 | 19 | 23) ||
+            kind == 5 && stock.stock_carrier_squads.is_none()
+        {
+            return None;
+        }
+        Some((OpponentClasses::Fixed(kind), catalog.by_type(kind)?.name.as_str()))
+    }));
+    if side == 1 && queen_unlocked {
+        let queen = catalog.by_type(17).ok_or_else(|| invalid("original Queen hull missing"))?;
+        choices.push((OpponentClasses::Fixed(17), &queen.name));
+    }
+    let rows = choices.iter().map(|(_, title)| BattleMenuRow {
+        title, status: "", unlocked: true,
+    }).collect::<Vec<_>>();
+    let mut selected = 0;
+    let Some(opposition) = select_library(&rows, &mut selected, false)? else { return Ok(None); };
+    let mut seed = [0; 8];
+    getrandom::getrandom(&mut seed).map_err(|_| invalid("random FreePlay requires OS entropy"))?;
+    Ok(Some(unity_freeplay::prepare_random_freeplay(
+        side as i32 + 1, u64::from_le_bytes(seed), counts[count].0, choices[opposition].0, queen_unlocked,
+        unity_freeplay::OriginalSourceFiles {
+            configuration: Some(configuration), collision_matrix: Some(matrix),
+        },
+    )?))
+}
+
 /// Each selected campaign uses the existing verified career ledger, shop,
 /// mission unlocks and battle picker; quick battles use run_session directly.
 #[cfg(feature = "client")]
@@ -8917,9 +8975,10 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
         library.games.len() > 100 {
         return Err(invalid("native game library requires 1..100 entries and schema 1").into());
     }
-    let stock_freeplay = library.stock_freeplay.as_ref().map(|source| {
+    let stock_paths = library.stock_freeplay.as_ref().map(|source| source.paths(base)).transpose()?;
+    let stock_freeplay = stock_paths.as_ref().map(|[configuration, matrix]| {
         let start = Instant::now();
-        let loaded = source.load(base)?;
+        let loaded = fleet_builder::original_stock_sources(configuration, matrix)?;
         println!("{}", json!({
             "kind": "native_stock_freeplay_sources_loaded",
             "load_wall_seconds": start.elapsed().as_secs_f64(),
@@ -9317,6 +9376,15 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
             },
             unlocked: playable_freeplay,
         });
+        let random_freeplay_index = stock_paths.as_ref().map(|_| {
+            let index = rows.len();
+            rows.push(BattleMenuRow {
+                title: "Random FreePlay",
+                status: if playable_freeplay { "" } else { "  [FreePlay locked]" },
+                unlocked: playable_freeplay,
+            });
+            index
+        });
         let mut reusable_fleets = HashSet::new();
         let saved_fleet_sources = recordings.iter().filter(|recording|
             recording.game_id == fleet_builder::GAME_ID &&
@@ -9409,6 +9477,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
         }
         menu_audio.set_paused(true);
         let creating_fleet = index == fleet_builder_index;
+        let random_freeplay = random_freeplay_index == Some(index);
         let reusing_fleet = index == saved_fleet_index;
         let reusing_level = index == saved_level_index;
         let training_fleet = index == fleet_train_index;
@@ -9422,6 +9491,8 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
         let watching = !recordings.is_empty() && index == recordings_index;
         let (game_id, game_kind, game_title) = if creating_fleet {
             (fleet_builder::GAME_ID, "custom_fleet", "Build Fleet Skirmish")
+        } else if random_freeplay {
+            (SAVED_FREEPLAY_ROSTER_GAME_ID, "random_freeplay", "Random FreePlay")
         } else if reusing_fleet {
             (fleet_builder::GAME_ID, "saved_fleet", "Play Saved Fleet Again")
         } else if reusing_level {
@@ -9489,6 +9560,34 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                     &source, true, true, Some(output), None, None, None,
                     original_queen.as_ref(), original_factory.as_ref(),
                     &original_fighters, NativeRoundArchive::GeneratedBattle,
+                )
+            })()
+        } else if random_freeplay {
+            (|| {
+                let _writer = battle_catalog::CampaignWriterLease::acquire(
+                    &save_root.join("battles").join(SAVED_FREEPLAY_ROSTER_GAME_ID),
+                )?;
+                let (source, output) = if let Some(pending) = recover_generated_library_battle(
+                    save_root, SAVED_FREEPLAY_ROSTER_GAME_ID, false,
+                )? {
+                    pending
+                } else {
+                    let [configuration, matrix] = stock_paths.as_ref()
+                        .ok_or_else(|| invalid("random FreePlay needs its original source files"))?;
+                    let (stock, _) = stock_freeplay.as_ref()
+                        .ok_or_else(|| invalid("random FreePlay needs original stock hulls"))?;
+                    let Some(mut draft) = choose_random_freeplay(
+                        configuration, matrix, stock, original_queen.is_some(),
+                    )? else { return Ok(()); };
+                    if choose_freeplay_rosters(&mut draft, "Random FreePlay", &saved_fleet_sources)?.is_none() {
+                        return Ok(());
+                    }
+                    stage_saved_freeplay_deployment(save_root, draft)?
+                };
+                run_session_with_queen_access(
+                    &source, true, true, Some(output), None, None, None,
+                    original_queen.as_ref(), original_factory.as_ref(), &original_fighters,
+                    NativeRoundArchive::SavedFreeplay,
                 )
             })()
         } else if reusing_fleet {
