@@ -886,6 +886,22 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                               (10, "finished"), (11, "finished"),
                               (20, "finished")],
     }
+    # Stage's random opponents use VisibleBee/HumanShipTypes. Several
+    # campaign endings reveal a different ship in the Codex at the same time.
+    story_freeplay = {
+        "pluto_anomaly": [(1, 15, "finished")],
+        "pluto_reinforcements": [(1, 21, "finished"), (1, 22, "finished"),
+                                 (2, 7, "finished"), (2, 12, "finished")],
+        "pluto_pushback": [(1, 16, "finished"), (1, 22, "finished")],
+        "pluto_bluer_pastures": [(1, 4, "finished")],
+        "neptune_seize_means": [(2, 9, "victory")],
+        "neptune_pressing_forward": [(1, 3, "finished")],
+        "titania_beenoculars": [(2, 5, "finished")],
+        "uranus_new_threat": [(1, 2, "finished"),
+                              (2, 0, "finished"), (2, 5, "finished"),
+                              (2, 9, "finished"), (2, 10, "finished"),
+                              (2, 11, "finished"), (2, 20, "finished")],
+    }
     explicit_codex = {}
     for index, kind, condition in args.mission_codex:
         explicit_codex.setdefault(index, []).append((kind, condition))
@@ -1916,6 +1932,12 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                 {"ship_type": kind, "on": condition}
                 for kind, condition in sorted(codex.items())
             ]
+        freeplay = story_freeplay.get(mission_stories.get(index))
+        if freeplay:
+            mission["freeplay_reveals"] = [
+                {"side": side, "ship_type": kind, "on": condition}
+                for side, kind, condition in freeplay
+            ]
         if args.persist_enemy_losses:
             mission["persist_enemy_fleet_losses"] = True
         # Mining income is a source Level.Ending action, not an automatic
@@ -2485,6 +2507,11 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
             {"mission_index": index, "reveals": mission["mission"].get("codex_reveals", [])}
             for index, mission in enumerate(missions, 1)
             if mission["mission"].get("codex_reveals")
+        ],
+        "freeplay_progression": [
+            {"mission_index": index, "reveals": mission["mission"]["freeplay_reveals"]}
+            for index, mission in enumerate(missions, 1)
+            if mission["mission"].get("freeplay_reveals")
         ],
         "shop_types": args.shop_types,
         "grant_only_types": args.grant_only_types,

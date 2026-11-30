@@ -139,6 +139,8 @@ pub struct Mission {
     /// whether this battle advances the campaign or grants FleetShips.
     #[serde(default)]
     pub codex_reveals: Vec<CampaignCodexReveal>,
+    #[serde(default)]
+    freeplay_reveals: Vec<CampaignFreeplayReveal>,
     /// Exactly Unity Stage.RecordStats for this authored mission; a
     /// successful battle must not invent FleetShip career progression
     /// if its source stage deliberately disables stat recording.
@@ -220,6 +222,15 @@ pub struct Mission {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CampaignCodexReveal {
+    ship_type: u8,
+    #[serde(default)]
+    on: AdvanceOn,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CampaignFreeplayReveal {
+    side: i32,
     ship_type: u8,
     #[serde(default)]
     on: AdvanceOn,
@@ -313,6 +324,15 @@ enum AdvanceOn {
     #[default]
     Victory,
     Finished,
+}
+
+impl AdvanceOn {
+    fn grants_visibility(self, result: &MissionProgress) -> bool {
+        match self {
+            Self::Finished => result.attempted,
+            Self::Victory => result.ever_victorious,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1329,6 +1349,15 @@ impl BattleCatalog {
                         .collect::<HashSet<_>>().len() != mission.codex_reveals.len())
         {
             return Err(invalid("campaign Codex requires distinct real ship classes 0..22"));
+        }
+        for mission in self.battles.iter().filter_map(|battle| battle.mission.as_ref()) {
+            let mut unique = HashSet::new();
+            if mission.freeplay_reveals.iter().any(|reveal|
+                !matches!(reveal.side, 1 | 2) || reveal.ship_type >= 23 ||
+                !unique.insert((reveal.side, reveal.ship_type)))
+            {
+                return Err(invalid("campaign FreePlay visibility requires distinct faction ship classes"));
+            }
         }
         // The original Codex belongs to the campaign's one human account.
         // Do not accidentally merge rival player sides into one career
@@ -3603,10 +3632,7 @@ impl BattleCatalog {
         for mission in self.battles.iter().filter_map(|battle| battle.mission.as_ref()) {
             let Some(result) = progress.missions.get(mission.id.as_str()) else { continue };
             for reveal in &mission.codex_reveals {
-                if match reveal.on {
-                    AdvanceOn::Finished => result.attempted,
-                    AdvanceOn::Victory => result.ever_victorious,
-                } {
+                if reveal.on.grants_visibility(result) {
                     types.push(reveal.ship_type);
                 }
             }
@@ -3614,6 +3640,24 @@ impl BattleCatalog {
         types.sort_unstable();
         types.dedup();
         Some(types)
+    }
+
+    /// Merge durable FreePlay unlocks into a supplied faction profile.
+    pub fn merge_freeplay_visibility(
+        &self, progress: &CampaignProgress<'_>, visible: &mut [Option<Vec<u8>>; 2],
+    ) {
+        for mission in self.battles.iter().filter_map(|battle| battle.mission.as_ref()) {
+            let Some(result) = progress.missions.get(mission.id.as_str()) else { continue };
+            for reveal in &mission.freeplay_reveals {
+                if reveal.on.grants_visibility(result) {
+                    if let Some(types) = visible[(reveal.side - 1) as usize].as_mut() {
+                        if !types.contains(&reveal.ship_type) {
+                            types.push(reveal.ship_type);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub fn status(&self, progress: &CampaignProgress<'_>) -> Value {

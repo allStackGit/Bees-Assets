@@ -9109,6 +9109,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
         let battles = save_root.join("battles");
         let (mut freeplay_totals, game_histories) = scan_library_match_history(&battles, &fish_tank_games)?;
         let imported = UnityLibraryProgress::load(save_root);
+        let mut freeplay_visible_ships = imported.freeplay_visible_ships.clone();
         freeplay_totals.merge(NativeFreeplayTotals {
             bees: u64::from(imported.freeplay_bee_wins),
             humans: u64::from(imported.freeplay_human_wins), draws: 0,
@@ -9167,6 +9168,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
             ).join(&item.id);
             let progress = catalog.load_progress(&career_root)?;
             if item.kind == "campaign" {
+                catalog.merge_freeplay_visibility(&progress, &mut freeplay_visible_ships);
                 imported_mode_milestones.insert(item.id.clone(),
                     catalog.battles.iter().filter_map(|entry| entry.mission.as_ref())
                         .filter(|mission| imported_mode_milestone(mission, &imported))
@@ -9603,7 +9605,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                         .ok_or_else(|| invalid("random FreePlay needs original stock hulls"))?;
                     let Some(mut draft) = choose_random_freeplay(
                         paths, stock, original_queen.as_ref(), stock_starting.as_ref(),
-                        &imported.freeplay_visible_ships,
+                        &freeplay_visible_ships,
                     )? else { return Ok(()); };
                     if choose_freeplay_rosters(&mut draft, "Random FreePlay", &saved_fleet_sources)?.is_none() {
                         return Ok(());
