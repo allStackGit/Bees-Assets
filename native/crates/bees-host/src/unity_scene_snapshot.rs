@@ -1141,6 +1141,10 @@ pub struct NativeLevelLayout {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub add_static_polygons: Vec<NativePlacedStaticPolygon>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove_map_object_ids: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub add_fire_tanks: Vec<NativePlacedFireTank>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub translate_squads: Vec<NativeSquadTranslation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clone_squads: Vec<NativeSquadClone>,
@@ -1180,6 +1184,46 @@ pub struct NativePlacedStaticBox {
     /// Serialized source health for discovery, independent of static physics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authored_health: Option<i32>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativePlacedFireTank {
+    pub entity_id: i64,
+    pub position: [f32; 2],
+    pub rotation_degrees: f32,
+    pub layer: u8,
+    pub local_vertices: Vec<[f32; 2]>,
+    pub max_health: i32,
+    pub explosion_power: i32,
+    pub linked_obstacle_id: i64,
+}
+
+impl NativePlacedFireTank {
+    fn prepare(&self) -> Result<NativeAuthoredEntity, NativeSnapshotError> {
+        let invalid = NativeSnapshotError::InvalidNativeLayout;
+        let pose = Pose {
+            position: Vec2::new(self.position[0], self.position[1]),
+            rotation_degrees: self.rotation_degrees,
+        };
+        if !pose.position.is_finite() || !pose.rotation_degrees.is_finite() ||
+            self.layer >= 32 || !(3..=8192).contains(&self.local_vertices.len())
+        {
+            return Err(invalid("invalid authored Fire Tank geometry"));
+        }
+        let vertices = self.local_vertices.iter().map(|&[x, y]| Vec2::new(x, y))
+            .collect::<Vec<_>>();
+        if vertices.iter().any(|point| !point.is_finite()) {
+            return Err(invalid("invalid authored Fire Tank outline"));
+        }
+        let body = ObstacleBody::new(self.entity_id, pose, self.layer,
+            ShipShape::Polygon(vertices.into()), Vec2::ZERO, 0.0)
+            .map_err(|_| invalid("invalid authored Fire Tank collider"))?;
+        let object = CombatMapObject::new_fire_tank(self.entity_id, self.max_health,
+            self.explosion_power, Some(self.linked_obstacle_id))
+            .map_err(|_| invalid("invalid authored Fire Tank health, power or target"))?;
+        Ok(NativeAuthoredEntity::MapObject { object, body })
+    }
 }
 
 impl NativePlacedStaticBox {
@@ -3788,6 +3832,7 @@ impl NativePhysicalScene {
         if layout.remove_static_ids.is_empty() && layout.add_static_boxes.is_empty() &&
             layout.add_map_borders.is_empty() &&
             layout.add_static_polygons.is_empty() && layout.translate_squads.is_empty() &&
+            layout.remove_map_object_ids.is_empty() && layout.add_fire_tanks.is_empty() &&
             layout.clone_squads.is_empty() && layout.merge_squads.is_empty() &&
             layout.number_squads.is_empty() && layout.remove_squads.is_empty()
         {
@@ -3806,6 +3851,7 @@ impl NativePhysicalScene {
             ));
         }
         if !self.source_policy_bindings.is_empty() && (
+            !layout.remove_map_object_ids.is_empty() || !layout.add_fire_tanks.is_empty() ||
             !layout.translate_squads.is_empty() ||
             !layout.clone_squads.is_empty() ||
             !layout.merge_squads.is_empty() ||
@@ -3834,18 +3880,49 @@ impl NativePhysicalScene {
             }
         }
 
+        for &id in &layout.remove_map_object_ids {
+            if !removed.insert(id) || !self.entities.iter().any(|entity|
+                matches!(entity, NativeAuthoredEntity::MapObject { object, .. }
+                    if object.entity_id == id))
+            {
+                return Err(invalid("only distinct present map objects may be removed"));
+            }
+        }
+        if self.entities.iter().any(|entity|
+            matches!(entity, NativeAuthoredEntity::MapObject { object, .. }
+                if !removed.contains(&object.entity_id) &&
+                    object.fire_tank.and_then(|tank| tank.target_obstacle_id)
+                        .is_some_and(|id| removed.contains(&id))))
+        {
+            return Err(invalid("a retained Fire Tank links to a removed static obstacle"));
+        }
+
         let highest_original_id = self.entities.iter()
             .map(NativeAuthoredEntity::entity_id).max().unwrap_or(0);
-        let mut new_ids = HashSet::new();
+        let mut new_ids = self.entities.iter().map(NativeAuthoredEntity::entity_id)
+            .collect::<HashSet<_>>();
+        new_ids.extend(self.entities.iter().filter_map(|entity| match entity {
+            NativeAuthoredEntity::Ship(ship) => ship.special_weapon.map(|weapon| weapon.weapon_id),
+            _ => None,
+        }));
+        for template in &self.fleet_templates {
+            new_ids.insert(template.ship.entity_id);
+            if let Some(weapon) = template.ship.special_weapon {
+                new_ids.insert(weapon.weapon_id);
+            }
+        }
+        // The native builder sorts static and roster entities together.
+        // Keep existing native terrain IDs when a later import adds new hulls.
+        let captured = self.native_initial_full_asteroids.is_none();
+        let valid_placement_id = |id: i64| id > 0 && id < i64::MAX &&
+            (!captured || id > highest_original_id);
         for (placement, kind) in layout.add_static_boxes.iter()
             .map(|p| (p, ObstacleKind::StaticObstacle))
             .chain(layout.add_map_borders.iter()
                 .map(|p| (p, ObstacleKind::MapBorder)))
         {
-            if placement.entity_id <= highest_original_id ||
-                placement.entity_id <= 0 || placement.entity_id == i64::MAX ||
-                !new_ids.insert(placement.entity_id) {
-                return Err(invalid("new obstacle identities must be unique and above the captured world"));
+            if !valid_placement_id(placement.entity_id) || !new_ids.insert(placement.entity_id) {
+                return Err(invalid("new obstacle needs a unique native or post-capture identity"));
             }
             let Some(asset) = boxes.by_name(&placement.prefab_name) else {
                 return Err(invalid("new obstacle requires a verified source box prefab"));
@@ -3887,10 +3964,8 @@ impl NativePhysicalScene {
             }
         }
         for placement in &layout.add_static_polygons {
-            if placement.entity_id <= highest_original_id ||
-                placement.entity_id <= 0 || placement.entity_id == i64::MAX ||
-                !new_ids.insert(placement.entity_id) {
-                return Err(invalid("new polygon identities must be unique and above the captured world"));
+            if !valid_placement_id(placement.entity_id) || !new_ids.insert(placement.entity_id) {
+                return Err(invalid("new polygon needs a unique native or post-capture identity"));
             }
             let position = Vec2::new(placement.position[0], placement.position[1]);
             let pose = Pose { position, rotation_degrees: placement.rotation_degrees };
@@ -3908,6 +3983,23 @@ impl NativePhysicalScene {
             };
             if prepared.is_err() {
                 return Err(invalid("native polygon collider vertices are invalid"));
+            }
+        }
+
+        let mut fire_tanks = Vec::with_capacity(layout.add_fire_tanks.len());
+        if !layout.add_fire_tanks.is_empty() {
+            let static_ids = self.source_static_discovery_values.keys()
+                .filter(|id| !removed.contains(*id)).copied()
+                .chain(layout.add_static_boxes.iter().map(|item| item.entity_id))
+                .chain(layout.add_static_polygons.iter().map(|item| item.entity_id))
+                .collect::<HashSet<_>>();
+            for placement in &layout.add_fire_tanks {
+                if !valid_placement_id(placement.entity_id) || !new_ids.insert(placement.entity_id) ||
+                    !static_ids.contains(&placement.linked_obstacle_id)
+                {
+                    return Err(invalid("new Fire Tank needs a fresh ID and a present static target"));
+                }
+                fire_tanks.push(placement.prepare()?);
             }
         }
 
@@ -4152,7 +4244,8 @@ impl NativePhysicalScene {
                 live_vertices: placement.resolved_vertices(polygons)?,
             });
         }
-        if !removed.is_empty() || !layout.add_static_boxes.is_empty() ||
+        self.entities.extend(fire_tanks);
+        if !layout.remove_static_ids.is_empty() || !layout.add_static_boxes.is_empty() ||
             !layout.add_static_polygons.is_empty()
         {
             self.has_obstacles = !self.source_static_discovery_values.is_empty();

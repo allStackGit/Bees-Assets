@@ -4,8 +4,8 @@
 // real maps can override transform at spawn without editing collider vertices.
 
 function fail(name, reason) { throw new Error(name + ': ' + reason); }
-function documents(name, source) {
-    const marks = [...source.matchAll(/^--- !u!\d+ &(-?\d+)\r?\n(\w+):/gm)];
+export function documents(name, source) {
+    const marks = [...source.matchAll(/^--- !u!\d+ &(-?\d+)(?: stripped)?\r?\n(\w+):/gm)];
     if (!marks.length) fail(name, 'missing YAML documents');
     return new Map(marks.map((m,i) => [
         m[1],
@@ -13,7 +13,7 @@ function documents(name, source) {
             marks[i+1]?.index ?? source.length)}
     ]));
 }
-function property(body, key) {
+export function property(body, key) {
     return body.match(new RegExp('^  ' + key + ': ([^\\r\\n]+)', 'm'))?.[1];
 }
 function id(value, label) {
@@ -39,10 +39,10 @@ function zQuaternion(str, label) {
         fail(label, 'non-planar prefab rotation');
     return [num(m[3],label),num(m[4],label)];
 }
-function rootBase(name, content, kind, isTrigger, localColliderId) {
+function rootBase(name, content, kind, isTrigger, localColliderId, obstacleId) {
     const docs=documents(name,content);
-    const candidates=[...docs.entries()].filter(([,d]) =>
-        d.kind==='MonoBehaviour' && property(d.text,'ObstacleType')===String(kind)
+    const candidates=[...docs.entries()].filter(([id,d]) =>
+        (obstacleId === undefined || obstacleId === id) && d.kind==='MonoBehaviour' && property(d.text,'ObstacleType')===String(kind)
         && property(d.text,'Collider'));
     if (candidates.length!==1) fail(name,'expected one authored obstacle component');
     const [entityId,entity]=candidates[0];
@@ -154,6 +154,10 @@ export function readLegacyBoxObstacle(name, source, parent) {
         definition = rootBase(name, source, 0, trigger, localColliderId);
     }
     return toAsset(name, definition);
+}
+
+export function readInlineBoxObstacle(name, source, obstacleId) {
+    return toAsset(name, rootBase(name, source, 0, 0, undefined, obstacleId));
 }
 
 export function createBoxObstacleBatch(rootSources) {

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use bees_gameplay::level_rules::NativeCollisionAsteroidTimerSpec;
 use bees_host::scene_builder::NativeAuthoredEntity;
 use bees_host::unity_scene_snapshot::{NativeMapBackdrop, NativePhysicalScene,
-    NativeLevelLayout, NativePlacedStaticBox, NativePlacedStaticPolygon};
+    NativeLevelLayout, NativePlacedFireTank, NativePlacedStaticBox, NativePlacedStaticPolygon};
 use bees_sim::obstacle::ObstacleKind;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -215,11 +215,44 @@ enum LegacyStaticShape {
     Polygon { vertices: Vec<[f32; 2]> },
 }
 
-fn add_legacy_terrain(
-    layout: &mut NativeLevelLayout, obstacles: Vec<LegacyStaticObstacle>, last_id: &mut i64,
+#[derive(Deserialize)]
+struct NamedLayout {
+    walls: Vec<LegacyStaticObstacle>,
+    fire_tanks: Vec<SourceFireTank>,
+}
+
+#[derive(Deserialize)]
+struct SourceFireTank {
+    wall: usize,
+    position: [f32; 2],
+    rotation_degrees: f32,
+    layer: u8,
+    max_health: i32,
+    explosion_power: i32,
+    local_vertices: Vec<[f32; 2]>,
+}
+
+fn find_named_layout(
+    name: &str, legacy: &mut HashMap<String, Vec<LegacyStaticObstacle>>,
+) -> Result<NamedLayout, Box<dyn Error>> {
+    if let Some(walls) = legacy.remove(name) {
+        return Ok(NamedLayout { walls, fire_tanks: Vec::new() });
+    }
+    let mut layouts: HashMap<String, NamedLayout> = serde_json::from_str(
+        include_str!("../../../assets/unity-freeplay-resource-layouts.json"),
+    )?;
+    layouts.remove(name).ok_or_else(|| invalid(format!(
+        "saved obstacle layout {name:?} needs authored native geometry and --keep-template-obstacles",
+    )).into())
+}
+
+fn add_named_terrain(
+    layout: &mut NativeLevelLayout, source: NamedLayout, last_id: &mut i64,
 ) -> io::Result<()> {
-    for obstacle in obstacles {
+    let mut wall_ids = Vec::with_capacity(source.walls.len());
+    for obstacle in source.walls {
         let entity_id = next_identity(last_id)?;
+        wall_ids.push(entity_id);
         let LegacyStaticObstacle { position, rotation_degrees, health, shape } = obstacle;
         match shape {
             LegacyStaticShape::Box { corners } => layout.add_static_boxes.push(NativePlacedStaticBox {
@@ -233,6 +266,16 @@ fn add_legacy_terrain(
                     local_scale: None, kills_ships_on_contact: false, authored_health: Some(health),
                 }),
         }
+    }
+    for tank in source.fire_tanks {
+        let linked_obstacle_id = *wall_ids.get(tank.wall)
+            .ok_or_else(|| invalid("authored Fire Tank references an unknown wall"))?;
+        layout.add_fire_tanks.push(NativePlacedFireTank {
+            entity_id: next_identity(last_id)?, linked_obstacle_id,
+            position: tank.position, rotation_degrees: tank.rotation_degrees,
+            layer: tank.layer, local_vertices: tank.local_vertices,
+            explosion_power: tank.explosion_power, max_health: tank.max_health,
+        });
     }
     Ok(())
 }
@@ -454,7 +497,7 @@ fn carrier_parent(ship: &Value) -> Option<i64> {
 
 fn next_identity(last: &mut i64) -> io::Result<i64> {
     *last = last.checked_add(1).filter(|&id| id < i64::MAX)
-        .ok_or_else(|| invalid("native FreePlay ship or squad identities exhausted"))?;
+        .ok_or_else(|| invalid("native FreePlay identities exhausted"))?;
     Ok(*last)
 }
 
@@ -547,6 +590,17 @@ fn collect_hull_templates<'a>(
     Ok(())
 }
 
+fn highest_scene_identity(scene: &NativePhysicalScene, document: &Value) -> i64 {
+    ["ships", "fleet_templates"].into_iter()
+        .flat_map(|key| document[key].as_array().into_iter().flatten())
+        .flat_map(|ship| [
+            ship["entity_id"].as_i64(), ship["fleet_ship_id"].as_i64(),
+            ship["special_weapon"]["weapon_id"].as_i64(),
+        ].into_iter().flatten())
+        .chain(scene.entities.iter().map(NativeAuthoredEntity::entity_id))
+        .max().unwrap_or(0)
+}
+
 fn rebuild_fleet<'a>(
     saved_squads: &'a [SourceSquad], side: i32, document: &mut Value, scene: &NativePhysicalScene,
     assets: &bees_host::scene_assets::NativeSceneAssets, next_squad: i64,
@@ -586,14 +640,12 @@ fn rebuild_fleet<'a>(
                 .ok_or_else(|| invalid("native squad has no source identity"))?);
         }
     }
-    let mut last_ship = all_ships().flat_map(|ship| [
-        ship["entity_id"].as_i64(), ship["fleet_ship_id"].as_i64(),
-        ship["special_weapon"]["weapon_id"].as_i64(),
-    ].into_iter().flatten())
-        .chain(scene.entities.iter().map(NativeAuthoredEntity::entity_id))
-        .chain(layout.add_static_boxes.iter().chain(&layout.add_map_borders).map(|box_| box_.entity_id))
-        .chain(layout.add_static_polygons.iter().map(|polygon| polygon.entity_id))
+    let last_placement = layout.add_static_boxes.iter().chain(&layout.add_map_borders)
+        .map(|item| item.entity_id)
+        .chain(layout.add_static_polygons.iter().map(|item| item.entity_id))
+        .chain(layout.add_fire_tanks.iter().map(|item| item.entity_id))
         .max().unwrap_or(0);
+    let mut last_ship = highest_scene_identity(scene, document).max(last_placement);
     let mut last_squad = all_squads().filter_map(|squad| squad["item_id"].as_i64())
         .max().unwrap_or(0).max(next_squad.saturating_sub(1));
     let unit_catalog = assets.ship_catalog();
@@ -817,45 +869,31 @@ pub(super) fn import(
     )?;
     let terrain = level.terrain()?;
     let named = if let Terrain::Named(name) = terrain {
-        if keep_template_obstacles {
-            None
-        } else {
-            Some(environment.layouts.remove(name).ok_or_else(|| invalid(format!(
-                "saved obstacle layout {name:?} needs authored native geometry and --keep-template-obstacles",
-            )))?)
+        if keep_template_obstacles { None } else {
+            Some(find_named_layout(name, &mut environment.layouts)?)
         }
     } else { None };
-    let named_obstacle_count = named.as_ref().map_or(0, Vec::len);
+    let named_obstacle_count = named.as_ref().map_or(0, |terrain| terrain.walls.len());
+    let fire_tank_count = named.as_ref().map_or(0, |terrain| terrain.fire_tanks.len());
     if !matches!(terrain, Terrain::Named(_)) || named.is_some() {
         // A second layout can refer to static IDs in the scene's original layout.
         if physical.native_layout.is_some() {
             return Err(invalid("replacement obstacles need a template with its geometry in the scene").into());
         }
-        layout.remove_static_ids = scene.entities.iter().filter_map(|entity| match entity {
-            NativeAuthoredEntity::BoxObstacle { entity_id, prefab_name, .. }
-                if stage.box_catalog().by_name(prefab_name)
-                    .is_some_and(|asset| asset.kind == ObstacleKind::StaticObstacle) => Some(*entity_id),
-            NativeAuthoredEntity::PolygonObstacle { entity_id, .. } => Some(*entity_id),
-            _ => None,
-        }).collect();
-        let mut id = scene.entities.iter().map(NativeAuthoredEntity::entity_id).max().unwrap_or(0);
-        if let Some(obstacles) = named {
-            add_legacy_terrain(&mut layout, obstacles, &mut id)?;
-        } else if matches!(terrain, Terrain::ScaledBoxes) {
-            let prefab = stage.box_catalog().by_name("_Obstacle Prefab")
-                .ok_or_else(|| invalid("native Stage lacks Unity's pooled obstacle prefab"))?;
-            for obstacle in &level.obstacle_list {
-                layout.add_static_boxes.push(NativePlacedStaticBox {
-                    entity_id: next_identity(&mut id)?, prefab_name: "_Obstacle Prefab".into(),
-                    position: obstacle.position.coordinates(),
-                    rotation_degrees: prefab.default_pose.rotation_degrees,
-                    local_corners: None, local_scale: Some(obstacle.scale.coordinates()),
-                    kills_ships_on_contact: false, authored_health: None,
-                });
+        for entity in &scene.entities {
+            match entity {
+                NativeAuthoredEntity::BoxObstacle { entity_id, prefab_name, .. }
+                    if stage.box_catalog().by_name(prefab_name)
+                        .is_some_and(|asset| asset.kind == ObstacleKind::StaticObstacle) =>
+                    layout.remove_static_ids.push(*entity_id),
+                NativeAuthoredEntity::PolygonObstacle { entity_id, .. } =>
+                    layout.remove_static_ids.push(*entity_id),
+                NativeAuthoredEntity::MapObject { object, .. } =>
+                    layout.remove_map_object_ids.push(object.entity_id),
+                _ => {}
             }
         }
     }
-    document["levels"][0]["native_layout"] = serde_json::to_value(&layout)?;
 
     scene_json["level_name"] = json!(level.name);
     scene_json["map_background"] = json!(backdrop);
@@ -915,6 +953,25 @@ pub(super) fn import(
         document["next_squad_item_id"] = json!(plan.next_squad);
         apply_saved_squad_settings(&mut scene_json, &plan.matches)?;
     }
+
+    // The run layout is applied after the complete rebuilt fleet is parsed.
+    let mut id = highest_scene_identity(&scene, &scene_json);
+    if let Some(obstacles) = named {
+        add_named_terrain(&mut layout, obstacles, &mut id)?;
+    } else if matches!(terrain, Terrain::ScaledBoxes) {
+        let prefab = stage.box_catalog().by_name("_Obstacle Prefab")
+            .ok_or_else(|| invalid("native Stage lacks Unity's pooled obstacle prefab"))?;
+        for obstacle in &level.obstacle_list {
+            layout.add_static_boxes.push(NativePlacedStaticBox {
+                entity_id: next_identity(&mut id)?, prefab_name: "_Obstacle Prefab".into(),
+                position: obstacle.position.coordinates(),
+                rotation_degrees: prefab.default_pose.rotation_degrees,
+                local_corners: None, local_scale: Some(obstacle.scale.coordinates()),
+                kills_ships_on_contact: false, authored_health: None,
+            });
+        }
+    }
+    document["levels"][0]["native_layout"] = serde_json::to_value(&layout)?;
 
     let scene_bytes = serde_json::to_vec(&scene_json)?;
     if scene_bytes.len() > 4 * 1024 * 1024 {
@@ -1005,6 +1062,13 @@ pub(super) fn import(
     {
         return Err(invalid("native template AI orders require a mining asteroid removed by this save").into());
     }
+    if final_level.scripted_queues.iter().flat_map(|queue| &queue.orders)
+        .any(|command| matches!(command, super::ScriptedOrderConfig::BombardMapObject {
+            target_map_object_id,
+        } if layout.remove_map_object_ids.contains(target_map_object_id)))
+    {
+        return Err(invalid("native template AI orders target a map object removed by this save").into());
+    }
     let manifest = publish_portable_freeplay(save_root, &level.name, variant)?;
     println!("{}", json!({
         "kind": "native_unity_freeplay_imported", "level_id": level.id,
@@ -1014,7 +1078,8 @@ pub(super) fn import(
         "validated_hull_sources": donors.len(),
         "restored_opponent_slots": restored_slots,
         "restored_player_squads": player_plan.as_ref().map_or(0, |plan| plan.matches.len()),
-        "player_tsv": used, "legacy_layout_obstacles": named_obstacle_count,
+        "player_tsv": used, "named_layout_obstacles": named_obstacle_count,
+        "named_layout_fire_tanks": fire_tank_count,
         "map_background": backdrop, "randomize_mining_asteroids": randomize_mining,
         "collision_asteroid_timer": final_level.collision_asteroid_timer,
         "saved_scaled_obstacles": if matches!(terrain, Terrain::ScaledBoxes) {

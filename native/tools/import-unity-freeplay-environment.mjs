@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 
 import { readLegacyBoxObstacle } from './unity-box-obstacle-colliders.mjs';
 import { importPolygonObstacle } from './import-unity-polygon-obstacle.mjs';
+import { readResourceObstacleLayouts } from './unity-freeplay-resource-layouts.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const stage = fs.readFileSync(path.join(root, 'Scenes', 'Space.unity'), 'utf8');
@@ -122,7 +123,16 @@ const encodedLayouts = layouts.map(([name, property]) => {
 });
 const data = '{\n  "collision_asteroids": ' + JSON.stringify(asteroidStage) +
     ',\n  "layouts": {\n' + encodedLayouts.join(',\n') + '\n  }\n}\n';
-for (const [filename, content] of [[output, data], [miningOutput, miningData]]) {
+const resourceOutput = path.join(root, 'native', 'assets', 'unity-freeplay-resource-layouts.json');
+const resourceLayoutEntries = Object.entries(readResourceObstacleLayouts(root)).map(([name, layout]) => {
+    const rows = entries => entries.map(entry => '      ' + JSON.stringify(entry)).join(',\n');
+    return '  ' + JSON.stringify(name) + ': {\n' +
+        '    "walls": [\n' + rows(layout.walls) + '\n    ],\n' +
+        '    "fire_tanks": [\n' + rows(layout.fire_tanks) + '\n    ]\n  }';
+});
+const resourceData = '{\n' + resourceLayoutEntries.join(',\n') + '\n}\n';
+
+for (const [filename, content] of [[output, data], [miningOutput, miningData], [resourceOutput, resourceData]]) {
     if (process.argv.includes('--check')) {
         if (!fs.existsSync(filename) || fs.readFileSync(filename, 'utf8') !== content) {
             process.stderr.write('FreePlay environment differs from Unity source: ' + filename + '\n');

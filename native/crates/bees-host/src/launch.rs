@@ -15163,6 +15163,8 @@ fn run_battle(
             level.native_layout.as_ref().map(|layout| json!({
                 "world_id": level.world_id,
                 "removed_static": layout.remove_static_ids.len(),
+                "removed_map_objects": layout.remove_map_object_ids.len(),
+                "placed_fire_tanks": layout.add_fire_tanks.len(),
                 "placed_boxes": layout.add_static_boxes.len(),
                 "placed_polygons": layout.add_static_polygons.len(),
                 "translated_squads": layout.translate_squads.len(),
