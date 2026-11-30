@@ -25,7 +25,8 @@ use bees_sim::ship_assets::ShipAssetCatalog;
 use serde_json::{json, Value};
 
 use super::unity_freeplay::{
-    add_stock_named_terrain, stock_collision_asteroids, validate_fire_tank_contacts, SourceMap,
+    add_stock_named_terrain, environment_random, random_collision_asteroids, random_fog,
+    random_mining, stock_collision_asteroids, validate_fire_tank_contacts, SourceMap,
 };
 use super::{HiveMindConfig, RunConfig, OriginalGameSources, StockCarrierSquad, StockFreeplayPhysics};
 
@@ -33,6 +34,7 @@ const SOURCE_SCENE: &str = include_str!("../../../examples/native-two-player.sce
 const SOURCE_RUN: &str = include_str!("../../../examples/native-two-player.run.json");
 const SOURCE_ARCHETYPES: &str = include_str!("../../../examples/native-skirmish.scene.json");
 const SOURCE_QUEEN: &str = include_str!("../../../examples/native-queen.scene.json");
+const BENCHMARK_SEED: u64 = 347;
 const FLEET_SIZES: [usize; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
 
 pub(super) fn original_stock_sources(
@@ -312,6 +314,47 @@ pub(super) const GAME_ID: &str = "fleet-skirmish";
 enum Terrain {
     Open, Original, Cover, DenseCover, RandomCover, PolygonCover,
     AsteroidField, AsteroidStorm, Named(&'static str, u32),
+}
+
+impl Terrain {
+    fn minimum_arena(self) -> u32 {
+        match self {
+            Self::Named(_, minimum) => minimum,
+            Self::RandomCover | Self::PolygonCover => 512,
+            _ => 0,
+        }
+    }
+
+    fn has_static_obstacles(self) -> bool {
+        !matches!(self, Self::Open | Self::AsteroidField | Self::AsteroidStorm)
+    }
+
+    fn initial_asteroids(self) -> usize {
+        match self {
+            Self::AsteroidField => 12,
+            Self::AsteroidStorm => 48,
+            _ => 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum EnvironmentOption<T> {
+    Fixed(T),
+    Random,
+}
+
+#[derive(Clone, Copy)]
+struct BattleEnvironment {
+    terrain: Terrain,
+    map_background: NativeMapBackdrop,
+    fog_of_war: bool,
+    asteroid_timer: Option<[u32; 2]>,
+    mining: MiningField,
+    arena_size: Option<u32>,
+    lethal_borders: bool,
+    original_map: bool,
+    seed: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -771,21 +814,10 @@ pub(super) struct FleetChoice {
     original_map_object: Option<Value>,
     stock_physics: Option<StockFreeplayPhysics>,
     carrier_deck: CarrierDeck,
-    terrain: Terrain,
-    map_background: NativeMapBackdrop,
-    /// Optional authored SavedSquad colors, applied to the same original
-    /// live source squads that native placement later clones.
+    environment: BattleEnvironment,
+    /// Existing SavedSquad colors and shooting strategy IDs.
     colors: [Option<[u8; 3]>; 2],
     shooting_priorities: [u8; 2],
-    fog_of_war: bool,
-    /// Source's live CollisionAsteroid timer configuration. No per-mode
-    /// implementation: the same native Level owns each timed spawn.
-    asteroid_timer: Option<[u32;2]>,
-    mining: MiningField,
-    /// None preserves the original authored 320x200 map.
-    arena_size: Option<u32>,
-    lethal_borders: bool,
-    original_map: bool,
     ai_both: bool,
     /// Headless benchmark allocation is independent of native game AI.
     /// FishTank spectators use both scripted factions but still need
@@ -850,17 +882,12 @@ pub(super) fn choose_for_preferred_side(
         return Ok(None);
     };
     let Some(fleet_sizes) = choose_sizes()? else { return Ok(None); };
-    let Some(terrain) = choose_terrain(fleet_sizes, sources.stock_physics.is_some())? else { return Ok(None); };
-    let Some(map_background) = choose_planet()? else { return Ok(None); };
-    let Some((arena_size, lethal_borders, original_map)) =
-        choose_arena_size(terrain, map_background, sources.stock_physics.is_some())?
-    else { return Ok(None); };
-    let Some(asteroid_timer) = choose_collision_asteroid_timer(sources.stock_physics.is_some())?
-        else { return Ok(None); };
-    let Some(mining) = choose_mining_field(terrain, arena_size, original_map)?
-        else { return Ok(None); };
+    // Shared-screen play and spectators use an unfiltered viewpoint.
+    let Some(environment) = choose_environment(
+        fleet_sizes, sources.stock_physics.is_some(), !matches!(mode, 2 | 3 | 6), false,
+    )? else { return Ok(None); };
     let Some(mix) = choose_mix(
-        fleet_sizes, mining.enabled(), arena_size, queen_archetype.is_some(),
+        fleet_sizes, environment.mining.enabled(), environment.arena_size, queen_archetype.is_some(),
         factory_archetype.is_some(), sources,
     )? else { return Ok(None); };
     let Some(original_roster) = choose_original_composition(mix, fleet_sizes, fighters)?
@@ -870,13 +897,6 @@ pub(super) fn choose_for_preferred_side(
     let Some(squad_sizes) = choose_squad_sizes(fleet_sizes, mix)? else { return Ok(None); };
     let Some(specialist_squad_sizes) =
         choose_specialist_squad_sizes(fleet_sizes, mix)? else { return Ok(None); };
-    // A single local window cannot present two opposing, independently
-    // fog-filtered viewpoints. LAN commanders have separate viewers and
-    // may enable authentic fog independently.
-    let fog_of_war = if matches!(mode, 2 | 3 | 6) { false } else {
-        let Some(enabled) = choose_visibility()? else { return Ok(None); };
-        enabled
-    };
     let mut ai_tactics = [AiTactics::Aggressive; 2];
     for side in 0..2_usize {
         let scripted = mode == 3 ||
@@ -966,7 +986,7 @@ pub(super) fn choose_for_preferred_side(
         original_mining_asteroid: sources.mining_asteroid.clone(),
         original_map_object: sources.map_object.clone(),
         stock_physics: sources.stock_physics,
-        carrier_deck, terrain, map_background, colors, shooting_priorities, fog_of_war, asteroid_timer, mining, arena_size, lethal_borders, original_map,
+        carrier_deck, environment, colors, shooting_priorities,
         ai_both: matches!(mode, 3 | 6), benchmark: false, spectator_episodes, ai_tactics, hivemind, objective,
         reinforcements, objective_side, benchmark_worlds: 1, benchmark_workers: 1,
     }))
@@ -1058,16 +1078,11 @@ pub(super) fn choose_multiplayer(
         })
     } else { None };
     let Some(fleet_sizes) = choose_sizes()? else { return Ok(None); };
-    let Some(terrain) = choose_terrain(fleet_sizes, sources.stock_physics.is_some())? else { return Ok(None); };
-    let Some(map_background) = choose_planet()? else { return Ok(None); };
-    let Some((arena_size, lethal_borders, original_map)) =
-        choose_arena_size(terrain, map_background, sources.stock_physics.is_some())?
-    else { return Ok(None); };
-    let Some(asteroid_timer) = choose_collision_asteroid_timer(sources.stock_physics.is_some())?
-        else { return Ok(None); };
-    let Some(mining) = choose_mining_field(terrain, arena_size, original_map)?
-        else { return Ok(None); };
-    let Some(mix) = choose_mix(fleet_sizes, mining.enabled(), arena_size,
+    // Remote commanders can each have a separately filtered viewpoint.
+    let Some(environment) = choose_environment(
+        fleet_sizes, sources.stock_physics.is_some(), !watch_scripted_ai && !watch_hivemind, false,
+    )? else { return Ok(None); };
+    let Some(mix) = choose_mix(fleet_sizes, environment.mining.enabled(), environment.arena_size,
         queen_archetype.is_some(), factory_archetype.is_some(), sources)? else { return Ok(None); };
     let Some(original_roster) = choose_original_composition(mix, fleet_sizes, fighters)?
         else { return Ok(None); };
@@ -1076,13 +1091,6 @@ pub(super) fn choose_multiplayer(
     let Some(squad_sizes) = choose_squad_sizes(fleet_sizes, mix)? else { return Ok(None); };
     let Some(specialist_squad_sizes) =
         choose_specialist_squad_sizes(fleet_sizes, mix)? else { return Ok(None); };
-    // The original Fish Tank displays the entire physical battle; it
-    // does not reveal faction-private information through an otherwise
-    // fog-filtered remote commander snapshot.
-    let fog_of_war = if watch_scripted_ai || watch_hivemind { false } else {
-        let Some(fog) = choose_visibility()? else { return Ok(None); };
-        fog
-    };
     let mut ai_tactics = [AiTactics::Aggressive; 2];
     for side in 0..2_usize {
         let scripted = watch_scripted_ai || (
@@ -1150,7 +1158,7 @@ pub(super) fn choose_multiplayer(
         original_mining_asteroid: sources.mining_asteroid.clone(),
         original_map_object: sources.map_object.clone(),
         stock_physics: sources.stock_physics,
-        carrier_deck, terrain, map_background, colors, shooting_priorities, fog_of_war, asteroid_timer, mining, arena_size, lethal_borders, original_map,
+        carrier_deck, environment, colors, shooting_priorities,
         ai_both: watch_scripted_ai || watch_hivemind,
         benchmark: false,
         spectator_episodes,
@@ -1168,16 +1176,10 @@ pub(super) fn choose_benchmark(
 ) -> Result<Option<FleetChoice>, Box<dyn Error>> {
     let fighters = &sources.ships;
     let Some(fleet_sizes) = choose_sizes()? else { return Ok(None); };
-    let Some(terrain) = choose_terrain(fleet_sizes, sources.stock_physics.is_some())? else { return Ok(None); };
-    let Some(map_background) = choose_planet()? else { return Ok(None); };
-    let Some((arena_size, lethal_borders, original_map)) =
-        choose_arena_size(terrain, map_background, sources.stock_physics.is_some())?
-    else { return Ok(None); };
-    let Some(asteroid_timer) = choose_collision_asteroid_timer(sources.stock_physics.is_some())?
-        else { return Ok(None); };
-    let Some(mining) = choose_mining_field(terrain, arena_size, original_map)?
-        else { return Ok(None); };
-    let Some(mix) = choose_mix(fleet_sizes, mining.enabled(), arena_size,
+    let Some(environment) = choose_environment(
+        fleet_sizes, sources.stock_physics.is_some(), true, true,
+    )? else { return Ok(None); };
+    let Some(mix) = choose_mix(fleet_sizes, environment.mining.enabled(), environment.arena_size,
         queen_archetype.is_some(), factory_archetype.is_some(), sources)? else { return Ok(None); };
     let Some(original_roster) = choose_original_composition(mix, fleet_sizes, fighters)?
         else { return Ok(None); };
@@ -1186,7 +1188,6 @@ pub(super) fn choose_benchmark(
     let Some(squad_sizes) = choose_squad_sizes(fleet_sizes, mix)? else { return Ok(None); };
     let Some(specialist_squad_sizes) =
         choose_specialist_squad_sizes(fleet_sizes, mix)? else { return Ok(None); };
-    let Some(fog_of_war) = choose_visibility()? else { return Ok(None); };
     let mut ai_tactics = [AiTactics::Aggressive; 2];
     for side in 0..2 {
         // The headless benchmark must use exactly the same available AI
@@ -1250,7 +1251,7 @@ pub(super) fn choose_benchmark(
         original_mining_asteroid: sources.mining_asteroid.clone(),
         original_map_object: sources.map_object.clone(),
         stock_physics: sources.stock_physics,
-        carrier_deck, terrain, map_background, colors, shooting_priorities, fog_of_war, asteroid_timer, mining, arena_size, lethal_borders, original_map,
+        carrier_deck, environment, colors, shooting_priorities,
         ai_both: true,
         benchmark: true,
         spectator_episodes: 1,
@@ -1299,63 +1300,131 @@ fn choose_squad_preferences()
     Ok(Some((colors, strategies)))
 }
 
+fn new_environment_seed() -> io::Result<u64> {
+    let mut seed = [0; 8];
+    getrandom::getrandom(&mut seed).map_err(|_|
+        invalid("original FreePlay environment needs a random seed"))?;
+    Ok(u64::from_le_bytes(seed))
+}
+
+fn choose_environment(
+    fleet_sizes: [usize; 2], stock: bool, allow_fog: bool, benchmark: bool,
+) -> Result<Option<BattleEnvironment>, Box<dyn Error>> {
+    use EnvironmentOption::{Fixed, Random};
+
+    let Some(terrain) = choose_terrain(fleet_sizes, stock)? else { return Ok(None); };
+    let Some(planet) = choose_planet(stock)? else { return Ok(None); };
+    let seed = if stock && !benchmark { new_environment_seed()? } else { BENCHMARK_SEED };
+    let mut random = environment_random(seed);
+    let map_background = match planet {
+        Fixed(backdrop) => backdrop,
+        Random => SourceMap::random_backdrop(&mut random, terrain.minimum_arena())?,
+    };
+    let Some((arena_size, lethal_borders, original_map)) =
+        choose_arena_size(terrain, map_background, stock)?
+    else { return Ok(None); };
+    let Some(asteroids) = choose_collision_asteroid_timer(stock)? else { return Ok(None); };
+    let asteroid_timer = match asteroids {
+        Fixed(timer) => timer,
+        Random => if random_collision_asteroids(&mut random, terrain.has_static_obstacles()) {
+            let timer = stock_collision_asteroids()?.timer(1);
+            Some([timer.minimum_seconds, timer.maximum_seconds])
+        } else { None },
+    };
+    let visibility = if allow_fog {
+        let Some(visibility) = choose_visibility(stock)? else { return Ok(None); };
+        visibility
+    } else {
+        Fixed(false)
+    };
+    let fog_of_war = match visibility {
+        Fixed(enabled) => enabled,
+        Random => random_fog(&mut random),
+    };
+    let Some(mineral_option) = choose_mining_field(terrain, arena_size, original_map, stock)?
+        else { return Ok(None); };
+    let mining = match mineral_option {
+        Fixed(field) => field,
+        Random => {
+            let obstacles = terrain.has_static_obstacles() || terrain.initial_asteroids() > 0
+                || asteroid_timer.is_some();
+            if random_mining(&mut random, obstacles) {
+                MiningField::Original
+            } else {
+                MiningField::Disabled
+            }
+        }
+    };
+    let used_random = matches!(planet, Random) || matches!(asteroids, Random)
+        || matches!(visibility, Random) || matches!(mineral_option, Random);
+    Ok(Some(BattleEnvironment {
+        terrain, map_background, fog_of_war, asteroid_timer, mining, arena_size,
+        lethal_borders, original_map, seed: used_random.then_some(seed),
+    }))
+}
+
 /// Choose the source planetary artwork and regional soundtrack. The
 /// physical map is selected separately.
-fn choose_planet() -> Result<Option<NativeMapBackdrop>, Box<dyn Error>> {
-    let planets = [
-        (NativeMapBackdrop::Pluto, "Pluto", "Original 512-unit planet"),
-        (NativeMapBackdrop::Neptune, "Neptune", "Original 1024-unit planet"),
-        (NativeMapBackdrop::Titania, "Titania", "Original 512-unit moon"),
-        (NativeMapBackdrop::Uranus, "Uranus", "Original 1024-unit planet with rings"),
+fn choose_planet(stock: bool)
+    -> Result<Option<EnvironmentOption<NativeMapBackdrop>>, Box<dyn Error>>
+{
+    use EnvironmentOption::{Fixed, Random};
+    let mut planets = vec![
+        (Fixed(NativeMapBackdrop::Pluto), "Pluto", "Original 512-unit planet"),
+        (Fixed(NativeMapBackdrop::Neptune), "Neptune", "Original 1024-unit planet"),
+        (Fixed(NativeMapBackdrop::Titania), "Titania", "Original 512-unit moon"),
+        (Fixed(NativeMapBackdrop::Uranus), "Uranus", "Original 1024-unit planet with rings"),
     ];
+    if stock {
+        planets.push((Random, "Random planet", "  [Choose an original planet that fits the terrain]"));
+    }
     let rows = planets.iter().map(|(_, title, caption)| BattleMenuRow {
         title, status: caption, unlocked: true,
     }).collect::<Vec<_>>();
     let mut selected = 0;
-    Ok(select_library(&rows, &mut selected, false)?
-        .map(|index| planets[index].0))
+    Ok(select_library(&rows, &mut selected, false)?.map(|index| planets[index].0))
 }
 
-/// The authored Stage owns FogOfWarVision for gameplay, headless AI and
-/// training. Selecting visibility changes only the shared native scene
-/// input, never introduces a second presentation-only sight model.
-fn choose_visibility() -> Result<Option<bool>, Box<dyn Error>> {
-    let options = [
-        ("All visible", "  [No fog of war]"),
-        ("Fog of war", "  [Source ship vision and discovery]"),
+fn choose_visibility(stock: bool) -> Result<Option<EnvironmentOption<bool>>, Box<dyn Error>> {
+    use EnvironmentOption::{Fixed, Random};
+    let mut options = vec![
+        (Fixed(false), "All visible", "  [No fog of war]"),
+        (Fixed(true), "Fog of war", "  [Source ship vision and discovery]"),
     ];
-    let rows = options.iter().map(|(title, status)| BattleMenuRow {
+    if stock {
+        options.push((Random, "Random visibility", "  [Equal chance of fog or full visibility]"));
+    }
+    let rows = options.iter().map(|(_, title, status)| BattleMenuRow {
         title, status, unlocked: true,
     }).collect::<Vec<_>>();
-    let mut selected = 0_usize;
-    Ok(select_library(&rows, &mut selected, false)?.map(|choice| choice == 1))
+    let mut selected = 0;
+    Ok(select_library(&rows, &mut selected, false)?.map(|index| options[index].0))
 }
 
-/// Instantiate actual original mineral asteroid colliders from the same
-/// source GameScene. Compact arenas preserve their two safe deposits;
-/// larger maps may host substantial neutral ore without intersecting the
-/// faction spawn lanes or authored cover.
 fn choose_mining_field(
-    terrain: Terrain, arena_size: Option<u32>, original_map: bool,
-) -> Result<Option<MiningField>, Box<dyn Error>> {
+    terrain: Terrain, arena_size: Option<u32>, original_map: bool, stock: bool,
+) -> Result<Option<EnvironmentOption<MiningField>>, Box<dyn Error>> {
+    use EnvironmentOption::{Fixed, Random};
     let spacious = arena_size.is_some_and(|size| size >= 512);
     if matches!(terrain, Terrain::Cover | Terrain::DenseCover | Terrain::RandomCover) && !spacious {
-        return Ok(Some(MiningField::Disabled));
+        return Ok(Some(Fixed(MiningField::Disabled)));
     }
-    let mut choices = vec![(MiningField::Disabled, "No mineral deposits", "")];
+    let mut choices = vec![(Fixed(MiningField::Disabled), "No mineral deposits", "")];
     if original_map || matches!(terrain, Terrain::Named(..)) {
-        choices.push((MiningField::Original, "Original mineral field",
+        choices.push((Fixed(MiningField::Original), "Original mineral field",
             "  [1–5 deposits from the original palette]"));
     }
-    // Original random cover exists only after World creation. The fixed
-    // deposits require authored cover to resolve their clearance at setup.
+    if stock {
+        choices.push((Random, "Random minerals", "  [May appear without obstacles or asteroids]"));
+    }
+    // Fixed deposits require authored cover to resolve their clearance at setup.
     if !matches!(terrain, Terrain::Named(..)) &&
         !(original_map && matches!(terrain, Terrain::RandomCover))
     {
-        choices.push((MiningField::Fixed(2), "Two mineable asteroids", ""));
+        choices.push((Fixed(MiningField::Fixed(2)), "Two mineable asteroids", ""));
         if spacious {
-            choices.push((MiningField::Fixed(8), "Eight mineable asteroids", ""));
-            choices.push((MiningField::Fixed(16), "Sixteen mineable asteroids", ""));
+            choices.push((Fixed(MiningField::Fixed(8)), "Eight mineable asteroids", ""));
+            choices.push((Fixed(MiningField::Fixed(16)), "Sixteen mineable asteroids", ""));
         }
     }
     let rows = choices.iter().map(|(_, title, status)| BattleMenuRow {
@@ -1821,11 +1890,7 @@ fn choose_arena_size(
         choices.push((Some(size), false, true, "Original planet map",
             "  [Original bounds, borders and camera zoom]"));
     }
-    let minimum = match terrain {
-        Terrain::Named(_, minimum) => minimum,
-        Terrain::RandomCover | Terrain::PolygonCover => 512,
-        _ => 0,
-    };
+    let minimum = terrain.minimum_arena();
     let rows = choices.iter().map(|(size, _, _, title, status)| BattleMenuRow {
         title, status, unlocked: size.unwrap_or(0) >= minimum,
     }).collect::<Vec<_>>();
@@ -1841,24 +1906,26 @@ fn choose_arena_size(
 }
 
 fn choose_collision_asteroid_timer(stock: bool)
-    -> Result<Option<Option<[u32; 2]>>, Box<dyn Error>>
+    -> Result<Option<EnvironmentOption<Option<[u32; 2]>>>, Box<dyn Error>>
 {
-    let mut choices = vec![(None, "No timed asteroids", "  [Initial physical field only]")];
+    use EnvironmentOption::{Fixed, Random};
+    let mut choices = vec![(Fixed(None), "No timed asteroids", "  [Initial physical field only]")];
     if stock {
+        choices.push((Random, "Random timed asteroids", "  [Original chance and timing]"));
         let source = stock_collision_asteroids()?;
         for (option, title) in [(1, "Original asteroid cadence"), (2, "Original frequent asteroids"),
             (3, "Original asteroid storm")]
         {
             let timer = source.timer(option);
-            choices.push((Some([timer.minimum_seconds, timer.maximum_seconds]), title,
+            choices.push((Fixed(Some([timer.minimum_seconds, timer.maximum_seconds])), title,
                 "  [Source Stage timing]"));
         }
     }
     choices.extend([
-        (Some([45, 90]), "Occasional arrivals", "  [Every 45-90 simulation seconds]"),
-        (Some([20, 45]), "Regular arrivals", "  [Every 20-45 simulation seconds]"),
-        (Some([10, 20]), "Frequent arrivals", "  [Every 10-20 simulation seconds]"),
-        (Some([1, 5]), "Constant asteroid hazard", "  [Every 1-5 simulation seconds]"),
+        (Fixed(Some([45, 90])), "Occasional arrivals", "  [Every 45-90 simulation seconds]"),
+        (Fixed(Some([20, 45])), "Regular arrivals", "  [Every 20-45 simulation seconds]"),
+        (Fixed(Some([10, 20])), "Frequent arrivals", "  [Every 10-20 simulation seconds]"),
+        (Fixed(Some([1, 5])), "Constant asteroid hazard", "  [Every 1-5 simulation seconds]"),
     ]);
     let rows = choices.iter().map(|(_, title, status)| BattleMenuRow {
         title, status, unlocked: true,
@@ -2654,6 +2721,7 @@ fn place_fleets(
 pub(super) fn archive(
     parent: &Path, selected: FleetChoice,
 ) -> Result<PathBuf, Box<dyn Error>> {
+    let environment = selected.environment;
     let mut scene: Value = serde_json::from_str(SOURCE_SCENE)?;
     let mut run: Value = serde_json::from_str(SOURCE_RUN)?;
     if let Some(physics) = selected.stock_physics {
@@ -2661,11 +2729,11 @@ pub(super) fn archive(
         run["fragment_spawn"]["asteroid_max_speed_exclusive"] =
             json!(physics.asteroid_max_speed_exclusive);
     }
-    scene["map_background"] = json!(selected.map_background);
-    scene["music_location"] = json!(selected.map_background.freeplay_music());
+    scene["map_background"] = json!(environment.map_background);
+    scene["music_location"] = json!(environment.map_background.freeplay_music());
     // This is the same native FogOfWarVision switch consumed by the
     // actual Level; camera and policy perception read that shared state.
-    scene["activate_fog_of_war"] = json!(selected.fog_of_war);
+    scene["activate_fog_of_war"] = json!(environment.fog_of_war);
     let original_game = selected.original_hulls.iter().any(|ships| !ships.is_empty());
     for side in 0..2 {
         let expected = if side == 0 { 21_u8 } else { 13_u8 };
@@ -2768,18 +2836,18 @@ pub(super) fn archive(
             ship["ship_type"].as_u64().and_then(|kind| u8::try_from(kind).ok())
         ).collect()
     );
-    let source_map = selected.original_map
-        .then(|| SourceMap::for_backdrop(selected.map_background)).transpose()?;
+    let source_map = environment.original_map
+        .then(|| SourceMap::for_backdrop(environment.map_background)).transpose()?;
     let player_side = selected.player_side.unwrap_or(2);
     let preferred_homes = source_map.as_ref().map(|map| map.faction_homes(player_side));
     let deployment_axis = if source_map.is_none() { DeploymentAxis::Horizontal }
         else if player_side == 1 { DeploymentAxis::North }
         else { DeploymentAxis::South };
-    let deployed_home = selected.arena_size.map_or(75.0, |size| size as f32 * 0.25);
+    let deployed_home = environment.arena_size.map_or(75.0, |size| size as f32 * 0.25);
     let [half_x, half_y] = if let Some(map) = &source_map {
         let bounds = map.bounds();
         [bounds.max.x, bounds.max.y]
-    } else if let Some(size) = selected.arena_size {
+    } else if let Some(size) = environment.arena_size {
         [size as f32 * 0.5; 2]
     } else {
         [160.0, 100.0]
@@ -2911,11 +2979,11 @@ pub(super) fn archive(
             .ok_or_else(|| invalid("native Carrier archetypes lost their ship list"))?
             .push(drone);
     }
-    if matches!(selected.mining, MiningField::Original) {
+    if matches!(environment.mining, MiningField::Original) {
         scene["activate_mining"] = json!(true);
         scene["randomize_mining_asteroids"] = json!(true);
     }
-    if let MiningField::Fixed(ore_count) = selected.mining {
+    if let MiningField::Fixed(ore_count) = environment.mining {
         // Duplicate the original authenticated physical mining collider
         // into a new, nonconflicting native scene identity. Its ore/health,
         // collision layer, and eventual depletion are handled by the shared
@@ -2949,10 +3017,10 @@ pub(super) fn archive(
         if !x.is_finite() || !y.is_finite() ||
             !matches!(ore_count, 2 | 8 | 16) ||
             (ore_count > 2 &&
-                !selected.arena_size.is_some_and(|size| size >= 512)) ||
-            (matches!(selected.terrain,
+                !environment.arena_size.is_some_and(|size| size >= 512)) ||
+            (matches!(environment.terrain,
                 Terrain::Cover | Terrain::DenseCover | Terrain::RandomCover) &&
-                !selected.arena_size.is_some_and(|size|size>=512))
+                !environment.arena_size.is_some_and(|size|size>=512))
         {
             return Err(invalid("native mineral field needs a valid physical arena and source ore").into());
         }
@@ -3495,12 +3563,8 @@ pub(super) fn archive(
     // prefab/speed RNG and later physical fragmentation remain canonical.
     // Only a scenario's initial count changes; no alternate obstacle or
     // spawn loop is introduced for the fleet builder.
-    let full_asteroids = match selected.terrain {
-        Terrain::AsteroidField => 12,
-        Terrain::AsteroidStorm => 48,
-        _ => 0,
-    };
-    if full_asteroids > 0 || selected.asteroid_timer.is_some() {
+    let full_asteroids = environment.terrain.initial_asteroids();
+    if full_asteroids > 0 || environment.asteroid_timer.is_some() {
         // Source two-player duels intentionally use one small prefab.
         // Asteroid scenarios instead author the complete REAL collider
         // palette. Each creation still draws its type and speed through
@@ -3516,9 +3580,9 @@ pub(super) fn archive(
         run["native_stage"]["asteroid_prefab_numbers"] = json!(palette);
     }
     scene["activate_collision_asteroids"] =
-        json!(full_asteroids > 0 || selected.asteroid_timer.is_some());
+        json!(full_asteroids > 0 || environment.asteroid_timer.is_some());
     scene["initial_random_full_asteroids"] = json!(full_asteroids);
-    if let Some([minimum,maximum])=selected.asteroid_timer {
+    if let Some([minimum,maximum])=environment.asteroid_timer {
         run["levels"][0]["collision_asteroid_timer"] = json!({
             "minimum_seconds":minimum,"maximum_seconds":maximum,
         });
@@ -3531,16 +3595,16 @@ pub(super) fn archive(
         selected.mix[1].support_label(1),
         specialist_count[0], specialist_count[1],
     ));
-    if selected.mining.enabled() {
+    if environment.mining.enabled() {
         let title = scene["level_name"].as_str().unwrap_or("Fleet Skirmish");
         scene["level_name"] = json!(format!("{title}  |  Physical mineral field"));
     }
-    if !matches!(selected.terrain, Terrain::Original) {
+    if !matches!(environment.terrain, Terrain::Original) {
         // The two-player template's id=30 tiny box is a real authored
         // static collider. Remove it when choosing a different map.
         cloned.remove_static_ids.push(30);
     }
-    let cover = match selected.terrain {
+    let cover = match environment.terrain {
         Terrain::Open | Terrain::Original |
         Terrain::AsteroidField | Terrain::AsteroidStorm |
         Terrain::RandomCover | Terrain::PolygonCover | Terrain::Named(..) => &[][..],
@@ -3563,8 +3627,8 @@ pub(super) fn archive(
     cloned.add_static_boxes.extend(cover.iter().enumerate().map(|(index, &position)|
         cover_box(20_001 + index as i64, position)
     ));
-    if let Terrain::Named(name, minimum) = selected.terrain {
-        if selected.arena_size.is_none_or(|size| size < minimum) {
+    if let Terrain::Named(name, minimum) = environment.terrain {
+        if environment.arena_size.is_none_or(|size| size < minimum) {
             return Err(invalid("the selected original layout needs a larger arena").into());
         }
         let mut last_terrain_id = 20_399;
@@ -3572,8 +3636,8 @@ pub(super) fn archive(
         let title = scene["level_name"].as_str().unwrap_or("Fleet Skirmish");
         scene["level_name"] = json!(format!("{title}  |  {name}"));
     }
-    if matches!(selected.terrain,Terrain::PolygonCover) {
-        if selected.arena_size.is_none_or(|size|size<512) ||
+    if matches!(environment.terrain,Terrain::PolygonCover) {
+        if environment.arena_size.is_none_or(|size|size<512) ||
             selected.fleet_sizes.into_iter().any(|size|size>16)
         {
             return Err(invalid(
@@ -3597,16 +3661,16 @@ pub(super) fn archive(
             },
         ]);
     }
-    if matches!(selected.terrain,Terrain::RandomCover) {
-        if selected.original_map {
+    if matches!(environment.terrain,Terrain::RandomCover) {
+        if environment.original_map {
             scene["randomize_static_obstacles"] = json!(true);
         } else {
-            let size = selected.arena_size.ok_or_else(||
+            let size = environment.arena_size.ok_or_else(||
                 invalid("random cover requires a sufficiently large map"))?;
             cloned.add_static_boxes.extend(original_random_cover(size)?);
         }
     }
-    if let Some(size) = selected.arena_size {
+    if let Some(size) = environment.arena_size {
         if let Some(map) = &source_map {
             map.apply(&mut scene, &mut run);
             let mut last_border_id = 20_100;
@@ -3616,8 +3680,8 @@ pub(super) fn archive(
                        deployment_axis.rotate([deployed_home, 0.0])]);
         } else {
             apply_native_arena(&mut scene, &mut run, &mut cloned, size)?;
-            scene["lethal_map_borders"] = json!(selected.lethal_borders);
-            scene["constrain_map_borders"] = json!(!selected.lethal_borders);
+            scene["lethal_map_borders"] = json!(environment.lethal_borders);
+            scene["constrain_map_borders"] = json!(!environment.lethal_borders);
         }
         // Move the original physical fleet and free Carrier complements
         // together, maintaining all authored relative hull/weapon offsets.
@@ -3646,8 +3710,8 @@ pub(super) fn archive(
         }
         let name = scene["level_name"].as_str().unwrap_or("Fleet Skirmish");
         scene["level_name"] = json!(format!("{name}  |  Arena: {size} x {size}{}",
-            if selected.original_map { " (original planet)" }
-            else if selected.lethal_borders { " (lethal borders)" } else { "" }));
+            if environment.original_map { " (original planet)" }
+            else if environment.lethal_borders { " (lethal borders)" } else { "" }));
     }
     // The sources and their true physical identities have all been
     // authored by now. Group only ordinary fighters, leaving original
@@ -3725,17 +3789,17 @@ pub(super) fn archive(
             });
         }
     }
-    if matches!(selected.mining, MiningField::Fixed(_)) &&
-        matches!(selected.terrain,
+    if matches!(environment.mining, MiningField::Fixed(_)) &&
+        matches!(environment.terrain,
             Terrain::Cover | Terrain::DenseCover | Terrain::RandomCover)
     {
-        let size=selected.arena_size.ok_or_else(||
+        let size=environment.arena_size.ok_or_else(||
             invalid("mixed cover-and-mining authoring needs a real large map"))?;
         place_minerals_around_cover(&mut scene,&cloned,size)?;
     }
-    if selected.original_map {
+    if environment.original_map {
         deployment_axis.rotate_fleet(&mut scene, &mut cloned)?;
-        if !matches!(selected.terrain, Terrain::Named(..)) {
+        if !matches!(environment.terrain, Terrain::Named(..)) {
             deployment_axis.rotate_custom_terrain(&mut scene, &mut cloned)?;
         }
     }
@@ -3745,13 +3809,13 @@ pub(super) fn archive(
     // Preserve the original quarter-arena travel distance on large maps:
     // pushing the destination to the distant border would make the
     // 90-second escort mission unreachable at authentic ship speeds.
-    let extraction_x = selected.arena_size
+    let extraction_x = environment.arena_size
         .map_or(125.0, |size| (size as f32 * 0.25 + 50.0)
             .min(size as f32 * 0.5 - 18.0));
     let arena_bounds = Aabb {
         min: Vec2::new(-half_x, -half_y), max: Vec2::new(half_x, half_y),
     };
-    let mut objective_terrain = if matches!(selected.terrain, Terrain::Named(..)) {
+    let mut objective_terrain = if matches!(environment.terrain, Terrain::Named(..)) {
         named_terrain_bounds(&cloned)
     } else {
         Vec::new()
@@ -3863,7 +3927,7 @@ pub(super) fn archive(
             invalid("fleet source scene must be a JSON object"))?
             .entry("map_objects").or_insert_with(|| json!([]));
         let mut target = if original_game {
-            let mut source = selected.original_map_object.clone()
+            let mut source = environment.original_map_object.clone()
                 .ok_or_else(|| invalid(
                     "original demolition game has no authored physical MapObject",
                 ))?;
@@ -4013,14 +4077,14 @@ pub(super) fn archive(
             Objective::TargetQueen => "queen-boss",
         },
         selected.objective_side.unwrap_or(0),
-        selected.mining.run_id(), u8::from(selected.fog_of_war),
+        environment.mining.run_id(), u8::from(environment.fog_of_war),
     ));
     // A change in terrain, physical border rules or map scale changes
     // gameplay and training outcomes. Keep those source parameters in
     // the saved run identity for comparable replays and experiments.
-    let arena_label = selected.arena_size
+    let arena_label = environment.arena_size
         .map_or_else(|| "source".to_owned(), |size| size.to_string());
-    let terrain_label = match selected.terrain {
+    let terrain_label = match environment.terrain {
         Terrain::Open => "open",
         Terrain::Original => "original",
         Terrain::Cover => "cover",
@@ -4035,9 +4099,9 @@ pub(super) fn archive(
         .ok_or_else(|| invalid("native fleet has no saved run identity"))?;
     run["run_id"] = json!(format!(
         "{run_id}-arena{arena_label}-{terrain_label}-borders{}",
-        if selected.original_map { "original-planet" }
-        else if selected.arena_size.is_none() { "source" }
-        else if selected.lethal_borders { "lethal" } else { "solid" },
+        if environment.original_map { "original-planet" }
+        else if environment.arena_size.is_none() { "source" }
+        else if environment.lethal_borders { "lethal" } else { "solid" },
     ));
     // Source hull classes can have identical menu/mix labels but very
     // different health, sight, weapons and terminal outcomes. Include
@@ -4067,14 +4131,14 @@ pub(super) fn archive(
     let id = run["run_id"].as_str()
         .ok_or_else(|| invalid("planetary art selection needs a saved run identity"))?
         .to_owned();
-    let planet = match selected.map_background {
+    let planet = match environment.map_background {
         NativeMapBackdrop::Pluto => "pluto",
         NativeMapBackdrop::Neptune => "neptune",
         NativeMapBackdrop::Titania => "titania",
         NativeMapBackdrop::Uranus => "uranus",
     };
     run["run_id"] = json!(format!("{id}-planet-{planet}"));
-    if let Some([minimum,maximum])=selected.asteroid_timer {
+    if let Some([minimum,maximum])=environment.asteroid_timer {
         let identity=run["run_id"].as_str()
             .ok_or_else(||invalid("timed asteroid battle has no run identity"))?
             .to_owned();
@@ -4259,7 +4323,7 @@ pub(super) fn archive(
                 // ore before returning; no model-only reward is invented.
                 let mut commands = Vec::new();
                 if matches!(selected.objective, Objective::Withdrawal) &&
-                    miner && selected.mining.enabled()
+                    miner && environment.mining.enabled()
                 {
                     commands.push(json!({"kind": "mining_nearest"}));
                 }
@@ -4475,15 +4539,12 @@ pub(super) fn archive(
         selected.shooting_priorities[0], selected.shooting_priorities[1],
         paint(selected.colors[0]), paint(selected.colors[1]),
     ));
-    if !selected.benchmark && (scene["randomize_static_obstacles"] == true ||
+    if let Some(seed) = environment.seed {
+        run["levels"][0]["seed"] = json!(seed);
+    } else if !selected.benchmark && (scene["randomize_static_obstacles"] == true ||
         scene["randomize_mining_asteroids"] == true)
     {
-        // Each new battle draws a seed. The saved run reuses it for the
-        // same startup geometry when the battle is replayed or redeployed.
-        let mut seed = [0; 8];
-        getrandom::getrandom(&mut seed).map_err(|_|
-            invalid("original FreePlay environment needs a random seed"))?;
-        run["levels"][0]["seed"] = json!(u64::from_le_bytes(seed));
+        run["levels"][0]["seed"] = json!(new_environment_seed()?);
     }
     if selected.benchmark {
         // Every independent World must have the same fully authored AI
@@ -4497,7 +4558,7 @@ pub(super) fn archive(
                 let mut level = original.clone();
                 level["world_id"] = json!(index as u64 + 1);
                 level["level_id"] = json!(index as i64 + 1);
-                level["seed"] = json!(347_u64 + (index as u64) * 1_009);
+                level["seed"] = json!(BENCHMARK_SEED + (index as u64) * 1_009);
                 level
             }).collect());
     }
@@ -4545,7 +4606,7 @@ pub(super) fn archive(
         validate_fire_tank_contacts(layout, &stage)?;
     }
     let mut physical = parse_physical(&scene)?;
-    if (selected.original_map || matches!(selected.terrain, Terrain::Named(..))) &&
+    if (environment.original_map || matches!(environment.terrain, Terrain::Named(..))) &&
         place_fleets(&mut scene, &physical, &objective_terrain, deployment_axis, preferred_homes)?
     {
         physical = parse_physical(&scene)?;

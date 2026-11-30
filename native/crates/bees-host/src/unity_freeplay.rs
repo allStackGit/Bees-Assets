@@ -345,6 +345,18 @@ impl SourceMap {
         else { [self.ai_home, self.player_home] }
     }
 
+    pub(super) fn random_backdrop(random: &mut RandomStream, minimum_size: u32)
+        -> io::Result<NativeMapBackdrop>
+    {
+        let eligible = source_maps()?.into_iter()
+            .filter(|map| map.half_extents[0] * 2.0 >= minimum_size as f32)
+            .collect::<Vec<_>>();
+        if eligible.is_empty() {
+            return Err(invalid("no original planet fits the selected obstacle layout"));
+        }
+        Ok(eligible[random.next_below(eligible.len() as u64) as usize].backdrop)
+    }
+
     pub(super) fn for_backdrop(backdrop: NativeMapBackdrop) -> io::Result<Self> {
         source_maps()?.into_iter().find(|map| map.backdrop == backdrop)
             .ok_or_else(|| invalid("native FreePlay map catalog is missing the selected planet"))
@@ -466,6 +478,22 @@ impl SourceLevel {
         Ok(matched)
     }
 
+}
+
+pub(super) fn environment_random(seed: u64) -> RandomStream {
+    RandomStream::new(seed ^ 0x052d_72a9_cd3e_8b14)
+}
+
+pub(super) fn random_collision_asteroids(random: &mut RandomStream, static_terrain: bool) -> bool {
+    random.next_below(if static_terrain { 4 } else { 2 }) == 0
+}
+
+pub(super) fn random_fog(random: &mut RandomStream) -> bool {
+    random.next_below(2) == 0
+}
+
+pub(super) fn random_mining(random: &mut RandomStream, obstacles_or_asteroids: bool) -> bool {
+    !obstacles_or_asteroids && random.next_below(2) == 0
 }
 
 fn stage_switch(option: i32, resolve_random: impl FnOnce() -> bool) -> io::Result<bool> {
@@ -1235,7 +1263,7 @@ pub(super) fn import(
     // Resolve Unity's unset environment options once so every copy of the
     // archived setup and every replay uses the same physical environment.
     let seed = physical.seed.unwrap_or_else(|| u64::from_le_bytes(level.id.to_le_bytes()));
-    let mut environment_random = RandomStream::new(seed ^ 0x052d_72a9_cd3e_8b14);
+    let mut environment_random = environment_random(seed);
     let source_map = level.map(&mut environment_random)?;
     let backdrop = source_map.backdrop;
     let mut donors = Vec::new();
@@ -1337,17 +1365,14 @@ pub(super) fn import(
     }
     let has_static_terrain = !matches!(terrain, Terrain::None);
     let asteroid_option = match level.asteroid_option {
-        -1 => {
-            let choices = if has_static_terrain { 4 } else { 2 };
-            i32::from(environment_random.next_below(choices) == 0)
-        }
+        -1 => i32::from(random_collision_asteroids(&mut environment_random, has_static_terrain)),
         option @ 0..=3 => option,
         _ => return Err(invalid("unknown Unity collision asteroid option").into()),
     };
     let asteroids = asteroid_option > 0;
-    let fog = stage_switch(level.fog_of_war, || environment_random.next_below(2) == 0)?;
+    let fog = stage_switch(level.fog_of_war, || random_fog(&mut environment_random))?;
     let mining = stage_switch(level.mining, ||
-        !has_static_terrain && !asteroids && environment_random.next_below(2) == 0)?;
+        random_mining(&mut environment_random, has_static_terrain || asteroids))?;
     scene_json["activate_fog_of_war"] = json!(fog);
     scene_json["activate_mining"] = json!(mining);
     if !mining { scene_json["mining_asteroids"] = json!([]); }
