@@ -6,8 +6,8 @@
 
 use std::collections::HashMap;
 use std::error::Error;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use bees_host::presentation::{select_library, BattleMenuRow, SQUAD_COLORS};
@@ -2323,14 +2323,6 @@ pub(super) fn show_benchmark_result(run_dir: &Path) -> Result<(), Box<dyn Error>
     Ok(())
 }
 
-fn write_json_new(path: &Path, value: &Value) -> Result<(), Box<dyn Error>> {
-    let mut output = OpenOptions::new().write(true).create_new(true).open(path)?;
-    serde_json::to_writer_pretty(&mut output, value)?;
-    output.write_all(b"\n")?;
-    output.sync_all()?;
-    Ok(())
-}
-
 /// Resize the source Map around its true center and install the exact four
 /// Unity MapBorder trigger boxes. This edits only the authored scene/layout
 /// and the rollout's fragment bounds: windowed, LAN, policy and benchmarks
@@ -4172,7 +4164,6 @@ pub(super) fn archive(
     }
     let scene_path = parent.join("replay-source-scene.json");
     let run_path = parent.join("replay-source-run.json");
-    write_json_new(&scene_path, &scene)?;
     // Saved battles, recorded replays, and trainable source archives own
     // their scene in this same directory. Resolve it relative to the run,
     // not the developer's absolute Windows/Linux save path, so moving or
@@ -4188,10 +4179,41 @@ pub(super) fn archive(
     if !selected.benchmark {
         run["host_recovery_checkpoint"] = json!("native-host-checkpoint.json");
     }
-    // Validate the exact RunConfig accepted by the ordinary gameplay
-    // runner before publishing a discoverable replay-source-run file.
-    let _: RunConfig = serde_json::from_value(run.clone())?;
-    write_json_new(&run_path, &run)?;
+    // Benchmark worlds share identical source and layout. Validate that
+    // physical roster once, before making the run discoverable.
+    let started = std::time::Instant::now();
+    let config: RunConfig = serde_json::from_value(run.clone())?;
+    let level = config.levels.first()
+        .ok_or_else(|| invalid("native fleet build has no physical Levels"))?;
+    let stage = super::load_run_stage_assets(&config, parent)?;
+    let mut physical = bees_host::unity_scene_snapshot::NativePhysicalScene::parse_scene_with_assets(
+        &serde_json::to_string(&scene)?, &stage,
+    ).map_err(|error| super::contextual("generated fleet scene", error))?;
+    if let Some(layout) = &level.native_layout {
+        physical.apply_native_layout(layout, stage.box_catalog(), stage.polygon_catalog())
+            .map_err(|error| super::contextual("generated fleet layout", error))?;
+    }
+    let validation_wall_seconds = started.elapsed().as_secs_f64();
+
+    super::persist_new_json(&scene_path, &scene)?;
+    // A run link can exist even if its final directory sync failed.
+    // Keep its scene whenever publication has reached that point.
+    if let Err(error) = super::persist_new_json(&run_path, &run) {
+        if matches!(run_path.try_exists(), Ok(false)) {
+            if let Err(cleanup) = fs::remove_file(&scene_path) {
+                return Err(io::Error::other(format!(
+                    "could not publish generated fleet ({error:?}) or remove its new scene ({cleanup})"
+                )).into());
+            }
+        }
+        return Err(error.into());
+    }
+    println!("{}", json!({
+        "kind": "native_freeplay_source_verified",
+        "physical_entities": physical.entities.len(),
+        "worlds": config.levels.len(),
+        "validation_wall_seconds": validation_wall_seconds,
+    }));
     if !carrier_children.is_empty() {
         println!("{}", json!({
             "kind": "native_freeplay_carrier_decks_authored",
