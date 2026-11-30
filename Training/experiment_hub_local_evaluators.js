@@ -358,14 +358,10 @@ function definitions(options,overrides={}) {
             suites,artifactRoot:options.artifacts,
             scratch:options.scratch,receiptRoot:options.receipts,
             enginePath:options.engine,cpus:'2',ramMb:'4096',
-            // Season-wide sweeps are expensive; keep their cadence separate
-            // from short basic-map evaluations, with a bounded six-hour run.
-            // The sweep contains 268 sequential games, each individually
-            // bounded to 180 seconds. The timer waits until the service
-            // finishes; permit the full bounded sweep instead of truncating
-            // it at the next six-hour cadence.
-            interval:(Object.hasOwn(SEASON_SUITES,id)||id.startsWith('history-')||id.startsWith('mix-'))
-                ?'21600':'180',
+            // Poll for due checkpoint work every minute. A one-shot timer
+            // waits until the current sweep finishes, so this does not
+            // overlap evaluations or change checkpoint-based cadence.
+            interval:'60',
             timeout:(Object.hasOwn(SEASON_SUITES,id)||id.startsWith('history-')||id.startsWith('mix-'))
                 ?'57600':'7200',
             unitId:id,
@@ -388,11 +384,43 @@ function approvedUnit(options,id,definition) {
         [names.timerFile,definition.timer],
     ]) {
         const stat=fs.lstatSync(file);
+        const actual=fs.readFileSync(file,'utf8');
+        // Recognize only the exact previously generated timer, not arbitrary
+        // locally edited units. Service arguments must still match exactly.
+        const legacy=file===names.timerFile&&actual===legacyTimer(id,definition);
         if(!stat.isFile()||stat.isSymbolicLink()||
             stat.uid!==process.getuid()||
-            fs.readFileSync(file,'utf8')!==expected)
+            (actual!==expected&&!legacy))
             throw Error('Existing evaluator systemd unit differs from its approved definition: '+file);
     }
+    return names;
+}
+function legacyTimer(id,definition) {
+    return definition.timer.replace('OnUnitInactiveSec=60s',
+        'OnUnitInactiveSec='+(expensiveEvaluation(id)?'21600':'180')+'s');
+}
+async function reconcileTimer(options,id,definition) {
+    const names=approvedUnit(options,id,definition);
+    const actual=fs.readFileSync(names.timerFile,'utf8');
+    if(actual===definition.timer)return names;
+    const before=await properties(names.timer);
+    // Revalidate after awaiting systemd; another caller may have migrated
+    // the same timer. Only the exact old generated content is replaceable.
+    approvedUnit(options,id,definition);
+    if(fs.readFileSync(names.timerFile,'utf8')===legacyTimer(id,definition)) {
+        const tmp=names.timerFile+'.'+crypto.randomBytes(12).toString('hex')+'.tmp';
+        try {
+            fs.writeFileSync(tmp,definition.timer,{flag:'wx',mode:0o600});
+            fs.renameSync(tmp,names.timerFile);
+        }finally {
+            if(fs.existsSync(tmp))fs.unlinkSync(tmp);
+        }
+    }
+    // Never stop the evaluation service: a running checkpoint evaluation
+    // is allowed to finish. Inactive timers stay inactive.
+    await systemctl(['daemon-reload']);
+    if(before.ActiveState==='active')
+        await systemctl(['restart',names.timer]);
     return names;
 }
 async function systemctl(args) {
@@ -545,7 +573,7 @@ async function setup(hub) {
     for(const [id,definition] of Object.entries(defs)) {
         const unit=unitFiles(o,id);
         if(fs.existsSync(unit.serviceFile)&&fs.existsSync(unit.timerFile))
-            approvedUnit(o,id,definition);
+            await reconcileTimer(o,id,definition);
         else installEvaluatorUnits(definition,o.home,{repairPartial:true});
     }
     await systemctl(['daemon-reload']);
@@ -1220,7 +1248,7 @@ async function action(hub,value) {
     if(value.action==='refresh')return refreshSuite(hub,value.id);
     const o=localOptions(hub);
     const defs=definitions(o);
-    const unit=approvedUnit(o,value.id,defs[value.id]);
+    const unit=await reconcileTimer(o,value.id,defs[value.id]);
     if(['start','restart','run'].includes(value.action)&&
         expensiveEvaluation(value.id)) {
         const capacity=evaluationCapacity(hub,o);
@@ -1254,12 +1282,12 @@ async function ensureJobSchedules(hub,machine,suiteIds) {
             const id=Object.keys(names).find(key=>names[key]===suite);
             if(!id)throw Error('No installed approved scheduler matches this frozen suite.');
             const unit=unitFiles(o,id);
+            // Reconcile existing legacy timers even if already active.
+            // Exact service and timer approval is required before migration.
+            if(!defs)defs=definitions(o);
+            const approved=await reconcileTimer(o,id,defs[id]);
             const current=await properties(unit.timer);
             if(current.LoadState==='loaded'&&current.ActiveState==='active')continue;
-            // Use exact definition validation, identical to an explicit Start
-            // action, before changing systemd state.
-            if(!defs)defs=definitions(o);
-            const approved=approvedUnit(o,id,defs[id]);
             if(expensiveEvaluation(id)) {
                 if(!remaining)remaining=evaluationCapacity(hub,o);
                 if(!remaining.ready||remaining.cpus<2||remaining.ram_mb<4096)
