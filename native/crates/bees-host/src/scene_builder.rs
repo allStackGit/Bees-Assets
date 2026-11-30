@@ -34,6 +34,8 @@ use crate::durable_connection::DurableHiveMindConnection;
 use crate::ship_specials::NativeAuthoredShipSpecial;
 use crate::scene_assets::NativeSceneAssets;
 
+mod mining_field;
+
 /// Exactly the values obtained from a live authored ship. The original
 /// health can differ from a training-adjusted MaxHealth. A controller
 /// and its frame are registered ONLY if the source supplies the binding.
@@ -227,6 +229,7 @@ pub struct NativeAuthoredLevel<M, A> {
     pub squads: Vec<NativeAuthoredSquad>,
     /// Exact scenario count, not a population estimate.
     pub initial_full_asteroids: usize,
+    pub randomize_mining_asteroids: bool,
     pub collision_asteroid_timer:
         Option<bees_gameplay::level_rules::NativeCollisionAsteroidTimerSpec>,
     /// Map-local asteroid spawn bounds; imported Unity Levels must supply
@@ -504,6 +507,11 @@ impl NativeSceneAssets {
         for _ in 0..authored.initial_full_asteroids {
             world.state.combat.spawn_next_full_collision_asteroid(
                 &mut world.random,
+            ).map_err(NativeSceneBuildError::Combat)?;
+        }
+        if authored.randomize_mining_asteroids {
+            mining_field::spawn(
+                &mut world.state.combat, &mut world.random, authored.broadphase_bounds,
             ).map_err(NativeSceneBuildError::Combat)?;
         }
         // Build the Level's pathfinding clearance from the same authored

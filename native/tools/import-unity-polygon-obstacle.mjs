@@ -12,7 +12,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const sourcePath = path.join(root, 'Prefabs', 'Entities', 'Obstacles', 'Polygon Obstacle.prefab');
 const output = path.join(root, 'native', 'assets', 'polygon-obstacle-colliders.json');
 
-export function importPolygonObstacle(text, name = 'Polygon Obstacle', isTrigger = 1) {
+export function importPolygonObstacle(text, name = 'Polygon Obstacle', isTrigger = 1, expectedType = 0) {
     const markers = [...text.matchAll(/^--- !u!\d+ &(-?\d+)\r?\n(\w+):/gm)];
     const docs = new Map(markers.map((match, i) => [
         match[1], {
@@ -41,7 +41,7 @@ export function importPolygonObstacle(text, name = 'Polygon Obstacle', isTrigger
     const obstacle = candidates[0][1].body;
     // Missing ObstacleType is the Unity enum's default 0 = StaticObstacle.
     const obstacleType = number(property(obstacle, 'ObstacleType') ?? '0', 'ObstacleType');
-    if (obstacleType !== 0) fail('not a static obstacle');
+    if (obstacleType !== expectedType) fail('unexpected obstacle type');
     const colliderId = fileId(property(obstacle, 'Collider'));
     const collider = docs.get(colliderId);
     const goId = fileId(property(obstacle, 'm_GameObject'));
@@ -107,7 +107,7 @@ export function importPolygonObstacle(text, name = 'Polygon Obstacle', isTrigger
         source: 'Prefabs/Entities/Obstacles/Polygon Obstacle.prefab gameplay Collider',
         obstacles: [{
             name,
-            obstacle_type: 0,
+            obstacle_type: obstacleType,
             layer,
             authored_health: health,
             default_pose: {

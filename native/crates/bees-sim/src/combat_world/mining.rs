@@ -3,6 +3,7 @@
 //! resources and must commit each yielded amount before reward processing.
 
 use super::*;
+use crate::obstacle::ObstacleVitals;
 
 /// Unity ConfigData.ShipTypes (authored enum IDs).
 pub const MINING_FACTORY_TYPE: u8 = 9;
@@ -21,6 +22,19 @@ pub(super) struct PolicyMiningRuntime {
 }
 
 impl CombatWorld {
+    /// Install a new stationary resource through the live obstacle registry.
+    pub fn spawn_mining_asteroid(
+        &mut self, pose: Pose, layer: u8, health: i32, outline: Arc<[Vec2]>,
+    ) -> Result<(), CombatWorldError> {
+        let id = self.next_entity_id;
+        let vitals = ObstacleVitals::new(health, health)
+            .ok_or(CombatWorldError::InvalidObstacle)?;
+        let body = ObstacleBody::new(id, pose, layer, ShipShape::Polygon(outline), Vec2::ZERO, 0.0)?;
+        self.add_obstacle(CombatObstacle {
+            entity_id: id, kind: ObstacleKind::MiningAsteroid, vitals: Some(vitals), size_class: 0,
+        }, body)
+    }
+
     /// Only Factory and CarpenterBee have a v26 mining action. Fleet
     /// identity must be present so persistent resources can be credited
     /// through the native Level's authoritative fleet-accounting adapter.

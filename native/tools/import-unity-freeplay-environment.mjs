@@ -92,6 +92,29 @@ const asteroidStage = {
     }),
 };
 
+const miningDirectory = path.join(prefabs, 'Mining Asteroids');
+const miningPrefabs = new Map();
+for (const file of fs.readdirSync(miningDirectory).filter(f => f.endsWith('.prefab'))) {
+    const filename = path.join(miningDirectory, file);
+    const metadata = fs.readFileSync(filename + '.meta', 'utf8');
+    const guid = /^guid: ([0-9a-f]{32})\r?$/m.exec(metadata)?.[1];
+    if (!guid || miningPrefabs.has(guid)) throw new Error('Invalid mining metadata: ' + file);
+    miningPrefabs.set(guid, filename);
+}
+const mining = listedGuids('MiningAsteroidPrefabs').map(guid => {
+    const filename = miningPrefabs.get(guid);
+    if (!filename) throw new Error('Unresolved mining asteroid: ' + guid);
+    const name = path.basename(filename, '.prefab');
+    const asset = importPolygonObstacle(fs.readFileSync(filename, 'utf8'), name, 1, 3).obstacles[0];
+    if (asset.authored_health <= 0) throw new Error('Invalid mining health: ' + name);
+    return {
+        layer: asset.layer, health: asset.authored_health,
+        rotation_degrees: asset.default_pose.rotation_degrees, vertices: asset.shape.vertices,
+    };
+});
+const miningOutput = path.join(root, 'native', 'assets', 'unity-freeplay-mining.json');
+const miningData = '[\n' + mining.map(prefab => '  ' + JSON.stringify(prefab)).join(',\n') + '\n]\n';
+
 const encodedLayouts = layouts.map(([name, property]) => {
     const records = listedGuids(property).map(guid => staticObstacle(guid, name));
     return '    ' + JSON.stringify(name) + ': [\n' +
@@ -99,11 +122,13 @@ const encodedLayouts = layouts.map(([name, property]) => {
 });
 const data = '{\n  "collision_asteroids": ' + JSON.stringify(asteroidStage) +
     ',\n  "layouts": {\n' + encodedLayouts.join(',\n') + '\n  }\n}\n';
-if (process.argv.includes('--check')) {
-    if (!fs.existsSync(output) || fs.readFileSync(output, 'utf8') !== data) {
-        process.stderr.write('FreePlay environment differs from Unity source: ' + output + '\n');
-        process.exitCode = 1;
+for (const [filename, content] of [[output, data], [miningOutput, miningData]]) {
+    if (process.argv.includes('--check')) {
+        if (!fs.existsSync(filename) || fs.readFileSync(filename, 'utf8') !== content) {
+            process.stderr.write('FreePlay environment differs from Unity source: ' + filename + '\n');
+            process.exitCode = 1;
+        }
+    } else {
+        fs.writeFileSync(filename, content);
     }
-} else {
-    fs.writeFileSync(output, data);
 }

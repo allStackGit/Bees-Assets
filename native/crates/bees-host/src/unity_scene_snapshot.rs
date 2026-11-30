@@ -1436,6 +1436,7 @@ pub struct NativePhysicalScene {
     /// initial asteroids. A standalone native scene may instead request
     /// source-palette randomized physical asteroids at World creation.
     native_initial_full_asteroids: Option<usize>,
+    randomize_mining_asteroids: bool,
     // Native authored reserve classes: complete physical source prototypes,
     // deliberately excluded from the gameplay and training World.
     fleet_templates: Vec<NativeFleetTemplate>,
@@ -5108,6 +5109,7 @@ impl NativePhysicalScene {
             entities: self.entities,
             squads,
             initial_full_asteroids: setup.initial_full_asteroids,
+            randomize_mining_asteroids: self.randomize_mining_asteroids,
             collision_asteroid_timer: None,
             spawn_map_geometry: Some((
                 self.bounds,
@@ -6326,6 +6328,7 @@ impl NativePhysicalScene {
         Ok(Self {
             native_mission: None,
             native_initial_full_asteroids: None,
+            randomize_mining_asteroids: false,
             bee_side: raw.bee_side,
             human_side: raw.human_side,
             source_frame_count: raw.source_frame_count,

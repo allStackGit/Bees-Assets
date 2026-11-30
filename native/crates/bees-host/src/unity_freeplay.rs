@@ -863,6 +863,8 @@ pub(super) fn import(
     let mining = stage_switch(level.mining, scene.activate_mining)?;
     scene_json["activate_mining"] = json!(mining);
     if !mining { scene_json["mining_asteroids"] = json!([]); }
+    let randomize_mining = mining && scene_json["mining_asteroids"].as_array().is_none_or(Vec::is_empty);
+    scene_json["randomize_mining_asteroids"] = json!(randomize_mining);
     let asteroids = match level.asteroid_option {
         -1 => scene.activate_collision_asteroids,
         0 => false,
@@ -1013,7 +1015,7 @@ pub(super) fn import(
         "restored_opponent_slots": restored_slots,
         "restored_player_squads": player_plan.as_ref().map_or(0, |plan| plan.matches.len()),
         "player_tsv": used, "legacy_layout_obstacles": named_obstacle_count,
-        "map_background": backdrop,
+        "map_background": backdrop, "randomize_mining_asteroids": randomize_mining,
         "collision_asteroid_timer": final_level.collision_asteroid_timer,
         "saved_scaled_obstacles": if matches!(terrain, Terrain::ScaledBoxes) {
             layout.add_static_boxes.len()

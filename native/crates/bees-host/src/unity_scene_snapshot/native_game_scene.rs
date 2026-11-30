@@ -47,6 +47,9 @@ struct GameScene {
     /// Native-authored physical resources and destructible level objects.
     #[serde(default)]
     mining_asteroids: Vec<GameMiningAsteroid>,
+    /// Ordinary FreePlay spawns one source mining field at world setup.
+    #[serde(default)]
+    randomize_mining_asteroids: bool,
     /// Exact physical full asteroids already present at initial game
     /// creation. This is not an extra random spawn request; the authentic
     /// prefab, speed, movement and durability are explicitly authored.
@@ -1334,6 +1337,11 @@ impl NativePhysicalScene {
             }
         }
 
+        if raw.randomize_mining_asteroids && (!raw.activate_mining ||
+            !raw.mining_asteroids.is_empty() || raw.policy_episode.is_some())
+        {
+            return Err(invalid("random mining requires enabled mining and an unfrozen, unplaced field"));
+        }
         let mut world_ids = ship_sides.keys().copied().collect::<HashSet<_>>();
         world_ids.extend(special_weapon_ids.iter().copied());
         for resource in raw.mining_asteroids {
@@ -1623,6 +1631,7 @@ impl NativePhysicalScene {
             entities,
             native_mission: raw.mission,
             native_initial_full_asteroids: Some(raw.initial_random_full_asteroids),
+            randomize_mining_asteroids: raw.randomize_mining_asteroids,
             fleet_templates,
             fleet_template_squads,
             // Apply explicitly authored initial static layout before
