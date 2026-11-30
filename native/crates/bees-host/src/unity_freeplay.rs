@@ -340,6 +340,11 @@ pub(super) fn stock_collision_asteroids() -> Result<LegacyCollisionAsteroids, se
 }
 
 impl SourceMap {
+    pub(super) fn faction_homes(&self, player_side: i32) -> [[f32; 2]; 2] {
+        if player_side == 1 { [self.player_home, self.ai_home] }
+        else { [self.ai_home, self.player_home] }
+    }
+
     pub(super) fn for_backdrop(backdrop: NativeMapBackdrop) -> io::Result<Self> {
         source_maps()?.into_iter().find(|map| map.backdrop == backdrop)
             .ok_or_else(|| invalid("native FreePlay map catalog is missing the selected planet"))

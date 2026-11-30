@@ -2424,6 +2424,103 @@ fn apply_native_arena(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum DeploymentAxis {
+    Horizontal,
+    North,
+    South,
+}
+
+impl DeploymentAxis {
+    fn rotate(self, [x, y]: [f32; 2]) -> [f32; 2] {
+        match self {
+            Self::Horizontal => [x, y],
+            Self::North => [-y, x],
+            Self::South => [y, -x],
+        }
+    }
+
+    fn heading(self) -> f32 {
+        match self {
+            Self::Horizontal => 0.0,
+            Self::North => 90.0,
+            Self::South => -90.0,
+        }
+    }
+
+    fn faction_area(self, bounds: Aabb, side: usize) -> Aabb {
+        let mut area = bounds;
+        match (self, side) {
+            (Self::Horizontal, 0) => area.max.x = 0.0,
+            (Self::Horizontal, _) => area.min.x = 0.0,
+            (Self::North, 0) | (Self::South, 1) => area.max.y = 0.0,
+            _ => area.min.y = 0.0,
+        }
+        area
+    }
+
+    fn world_position(self, x: f32) -> Vec2 {
+        let [x, y] = self.rotate([x, 0.0]);
+        Vec2::new(x, y)
+    }
+
+    fn rotate_field(self, entity: &mut Value, field: &str) -> io::Result<()> {
+        let position: [f32; 2] = serde_json::from_value(entity[field].take())
+            .map_err(io::Error::other)?;
+        entity[field] = json!(self.rotate(position));
+        Ok(())
+    }
+
+    fn rotate_heading(self, entity: &mut Value, field: &str) -> io::Result<()> {
+        let heading = entity[field].as_f64().filter(|value| value.is_finite())
+            .ok_or_else(|| invalid("original planet deployment needs a finite heading"))?;
+        entity[field] = json!((heading + f64::from(self.heading())).rem_euclid(360.0));
+        Ok(())
+    }
+
+    fn rotate_fleet(self, scene: &mut Value, layout: &mut NativeLevelLayout) -> io::Result<()> {
+        let ships = scene["ships"].as_array_mut()
+            .ok_or_else(|| invalid("original planet deployment needs a physical fleet"))?;
+        for ship in ships {
+            self.rotate_field(ship, "position")?;
+            self.rotate_field(ship, "formation_offset")?;
+            self.rotate_heading(ship, "rotation_degrees")?;
+            if let Some(turrets) = ship["turrets"].as_array_mut() {
+                for turret in turrets {
+                    self.rotate_heading(turret, "initial_rotation_degrees")?;
+                }
+            }
+            if ship["special"]["kind"] == "striker" {
+                self.rotate_field(&mut ship["special"], "offset_from_center")?;
+            }
+        }
+        for clone in &mut layout.clone_squads {
+            clone.by = self.rotate(clone.by);
+        }
+        Ok(())
+    }
+
+    fn rotate_custom_terrain(self, scene: &mut Value, layout: &mut NativeLevelLayout)
+        -> io::Result<()>
+    {
+        for wall in &mut layout.add_static_boxes {
+            wall.position = self.rotate(wall.position);
+            wall.rotation_degrees += self.heading();
+        }
+        for wall in &mut layout.add_static_polygons {
+            wall.position = self.rotate(wall.position);
+            wall.rotation_degrees += self.heading();
+        }
+        if let Some(deposits) = scene["mining_asteroids"].as_array_mut() {
+            for deposit in deposits {
+                self.rotate_field(deposit, "position")?;
+                self.rotate_heading(deposit, "rotation_degrees")?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Conservative clearance from the authored outlines. The runtime still
 /// uses the original polygons for all collisions and navigation.
 fn named_terrain_bounds(layout: &NativeLevelLayout) -> Vec<Aabb> {
@@ -2444,7 +2541,9 @@ fn named_terrain_bounds(layout: &NativeLevelLayout) -> Vec<Aabb> {
     })).collect()
 }
 
-fn find_named_deployment(ships: &[Aabb], terrain: &[Aabb], area: Aabb) -> Option<Vec2> {
+fn find_clear_placement(
+    ships: &[Aabb], terrain: &[Aabb], area: Aabb, preferred: Vec2,
+) -> Option<Vec2> {
     let first = *ships.first()?;
     let fleet = ships.iter().fold(first, |fleet, ship| Aabb {
         min: Vec2::new(fleet.min.x.min(ship.min.x), fleet.min.y.min(ship.min.y)),
@@ -2459,24 +2558,29 @@ fn find_named_deployment(ships: &[Aabb], terrain: &[Aabb], area: Aabb) -> Option
                 terrain.iter().all(|wall| !hull.overlaps(*wall))
             })
     };
-    if valid(Vec2::new(0.0, 0.0)) {
-        return Some(Vec2::new(0.0, 0.0));
+    if valid(preferred) {
+        return Some(preferred);
     }
     if min.x > max.x || min.y > max.y {
         return None;
     }
-    let axis = |min: f32, max: f32| {
-        let mut candidates = vec![min, max, 0.0_f32.clamp(min, max)];
+    let nearest = Vec2::new(preferred.x.clamp(min.x, max.x), preferred.y.clamp(min.y, max.y));
+    if valid(nearest) {
+        return Some(nearest);
+    }
+    let axis = |min: f32, max: f32, desired: f32| {
+        let mut candidates = vec![min, max, desired.clamp(min, max)];
         candidates.extend(((min / 8.0).ceil() as i32..=(max / 8.0).floor() as i32)
             .map(|step| step as f32 * 8.0));
         candidates
     };
-    let xs = axis(min.x, max.x);
-    let ys = axis(min.y, max.y);
+    let xs = axis(min.x, max.x, preferred.x);
+    let ys = axis(min.y, max.y, preferred.y);
     let mut candidates = xs.into_iter().flat_map(|x|
         ys.iter().map(move |&y| Vec2::new(x, y))
     ).collect::<Vec<_>>();
-    candidates.sort_by(|a, b| a.length_squared().total_cmp(&b.length_squared()));
+    candidates.sort_by(|&a, &b|
+        (a - preferred).length_squared().total_cmp(&(b - preferred).length_squared()));
     candidates.into_iter().find(|&offset| valid(offset))
 }
 
@@ -2486,20 +2590,28 @@ fn clear_objective_point(
     if terrain.is_empty() {
         return Ok(point);
     }
-    let offset = find_named_deployment(&[Aabb::circle(point, radius)], terrain, area)
+    let offset = find_clear_placement(&[Aabb::circle(point, radius)], terrain, area, Vec2::ZERO)
         .ok_or_else(|| invalid("the original layout has no clear space for this objective"))?;
     Ok(point + offset)
 }
 
-fn clear_named_deployments(
+fn place_fleets(
     scene: &mut Value, physical: &bees_host::unity_scene_snapshot::NativePhysicalScene,
-    terrain: &[Aabb],
+    terrain: &[Aabb], axis: DeploymentAxis, preferred_homes: Option<[[f32; 2]; 2]>,
 ) -> Result<bool, Box<dyn Error>> {
     use bees_host::scene_builder::NativeAuthoredEntity;
 
     let mut formations = [Vec::new(), Vec::new()];
+    let mut occupied = terrain.to_vec();
     for entity in &physical.entities {
-        let NativeAuthoredEntity::Ship(ship) = entity else { continue; };
+        let ship = match entity {
+            NativeAuthoredEntity::Ship(ship) => ship,
+            NativeAuthoredEntity::MiningAsteroid { body, .. } => {
+                occupied.extend(body.primary_bounds());
+                continue;
+            }
+            _ => continue,
+        };
         let side = match ship.side {
             1 => 0,
             2 => 1,
@@ -2513,16 +2625,16 @@ fn clear_named_deployments(
             min: ship.motion.position - half, max: ship.motion.position + half,
         });
     }
-    let bounds = physical.bounds;
-    let areas = [
-        Aabb { min: bounds.min, max: Vec2::new(0.0, bounds.max.y) },
-        Aabb { min: Vec2::new(0.0, bounds.min.y), max: bounds.max },
-    ];
     let homes = physical.starting_positions
-        .ok_or_else(|| invalid("named FreePlay layout is missing deployment homes"))?;
+        .ok_or_else(|| invalid("FreePlay layout is missing deployment homes"))?;
     let mut translated = false;
-    for (side, area) in areas.into_iter().enumerate() {
-        let offset = find_named_deployment(&formations[side], terrain, area)
+    for side in 0..2 {
+        let area = axis.faction_area(physical.bounds, side);
+        let preferred = preferred_homes.map_or(Vec2::ZERO, |points| {
+            let [x, y] = points[side];
+            Vec2::new(x, y) - homes[side]
+        });
+        let offset = find_clear_placement(&formations[side], &occupied, area, preferred)
             .ok_or_else(|| invalid("the original layout cannot fit these formations in this arena"))?;
         if offset == Vec2::new(0.0, 0.0) { continue; }
         for ship in scene["ships"].as_array_mut()
@@ -2658,6 +2770,11 @@ pub(super) fn archive(
     );
     let source_map = selected.original_map
         .then(|| SourceMap::for_backdrop(selected.map_background)).transpose()?;
+    let player_side = selected.player_side.unwrap_or(2);
+    let preferred_homes = source_map.as_ref().map(|map| map.faction_homes(player_side));
+    let deployment_axis = if source_map.is_none() { DeploymentAxis::Horizontal }
+        else if player_side == 1 { DeploymentAxis::North }
+        else { DeploymentAxis::South };
     let deployed_home = selected.arena_size.map_or(75.0, |size| size as f32 * 0.25);
     let [half_x, half_y] = if let Some(map) = &source_map {
         let bounds = map.bounds();
@@ -3495,7 +3612,8 @@ pub(super) fn archive(
             let mut last_border_id = 20_100;
             map.add_borders(&mut cloned, &mut last_border_id)?;
             scene["starting_positions"] =
-                json!([[-deployed_home, 0.0], [deployed_home, 0.0]]);
+                json!([deployment_axis.rotate([-deployed_home, 0.0]),
+                       deployment_axis.rotate([deployed_home, 0.0])]);
         } else {
             apply_native_arena(&mut scene, &mut run, &mut cloned, size)?;
             scene["lethal_map_borders"] = json!(selected.lethal_borders);
@@ -3615,6 +3733,12 @@ pub(super) fn archive(
             invalid("mixed cover-and-mining authoring needs a real large map"))?;
         place_minerals_around_cover(&mut scene,&cloned,size)?;
     }
+    if selected.original_map {
+        deployment_axis.rotate_fleet(&mut scene, &mut cloned)?;
+        if !matches!(selected.terrain, Terrain::Named(..)) {
+            deployment_axis.rotate_custom_terrain(&mut scene, &mut cloned)?;
+        }
+    }
     run["levels"][0]["native_layout"] = serde_json::to_value(&cloned)?;
     // Clamp the extraction trigger inside its physical arena, leaving
     // space for the collider and activation radius on smaller maps.
@@ -3650,13 +3774,15 @@ pub(super) fn archive(
     {
         let player = selected.objective_side.ok_or_else(||
             invalid("extraction and escort require a real objective faction"))?;
-        let destination = if player == 1 {
-            Aabb { min: Vec2::new(0.0, -half_y), max: arena_bounds.max }
-        } else {
-            Aabb { min: arena_bounds.min, max: Vec2::new(0.0, half_y) }
-        };
+        let destination = deployment_axis.faction_area(arena_bounds, (2 - player) as usize);
+        // Preserve the earlier travel budget when an authored planetary
+        // home is farther from the center than the custom arena's start.
+        let distance = preferred_homes.map_or(extraction_x, |homes| {
+            let home_distance = homes[(player - 1) as usize][1].abs();
+            (extraction_x + deployed_home - home_distance).max(EXTRACTION_RADIUS)
+        });
         let point = clear_objective_point(
-            Vec2::new(if player == 1 { extraction_x } else { -extraction_x }, 0.0),
+            deployment_axis.world_position(if player == 1 { distance } else { -distance }),
             EXTRACTION_RADIUS, &objective_terrain, destination,
         )?;
         extraction_point = [point.x, point.y];
@@ -3776,7 +3902,7 @@ pub(super) fn archive(
         }
         for (side, approach) in demolition_approaches.iter_mut().enumerate() {
             let distance = if attacker == side as i32 + 1 { 28.0 } else { 16.0 };
-            let ideal = center + Vec2::new(if side == 0 { -distance } else { distance }, 0.0);
+            let ideal = center + deployment_axis.world_position(if side == 0 { -distance } else { distance });
             let point = clear_objective_point(ideal, 4.0, &objective_terrain, arena_bounds)?;
             *approach = [point.x, point.y];
         }
@@ -3909,7 +4035,7 @@ pub(super) fn archive(
         .ok_or_else(|| invalid("native fleet has no saved run identity"))?;
     run["run_id"] = json!(format!(
         "{run_id}-arena{arena_label}-{terrain_label}-borders{}",
-        if selected.original_map { "original" }
+        if selected.original_map { "original-planet" }
         else if selected.arena_size.is_none() { "source" }
         else if selected.lethal_borders { "lethal" } else { "solid" },
     ));
@@ -4419,8 +4545,8 @@ pub(super) fn archive(
         validate_fire_tank_contacts(layout, &stage)?;
     }
     let mut physical = parse_physical(&scene)?;
-    if matches!(selected.terrain, Terrain::Named(..)) &&
-        clear_named_deployments(&mut scene, &physical, &objective_terrain)?
+    if (selected.original_map || matches!(selected.terrain, Terrain::Named(..))) &&
+        place_fleets(&mut scene, &physical, &objective_terrain, deployment_axis, preferred_homes)?
     {
         physical = parse_physical(&scene)?;
     }
