@@ -17,6 +17,7 @@ use bees_sim::obstacle::ObstacleKind;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::unity_freeplay_campaign_sources::CampaignSources;
 use super::{authored_freeplay_side, can_archive_named_freeplay_level, contextual,
     invalid, load_frozen_freeplay_stage, parse_frozen_freeplay_scene, publish_portable_freeplay,
     resolve, starting_fleet_supply, uses_fish_tank_score, validate_source_supply_capacity,
@@ -646,7 +647,7 @@ fn highest_scene_identity(scene: &NativePhysicalScene, document: &Value) -> i64 
 fn rebuild_fleet<'a>(
     saved_squads: &'a [SourceSquad], side: i32, document: &mut Value, scene: &NativePhysicalScene,
     assets: &bees_host::scene_assets::NativeSceneAssets, next_squad: i64,
-    layout: &bees_host::unity_scene_snapshot::NativeLevelLayout, donors: &[Value],
+    layout: &NativeLevelLayout, donors: &[Value], use_template_hulls: bool,
 ) -> io::Result<RebuiltFleet<'a>> {
     if configured_roster_edits(&document["layout"]) ||
         configured_roster_edits(&serde_json::to_value(layout).map_err(io::Error::other)?)
@@ -659,7 +660,9 @@ fn rebuild_fleet<'a>(
     let all_ships = || ships.iter().chain(document["fleet_templates"].as_array().into_iter().flatten());
     let all_squads = || squads.iter().chain(document["fleet_template_squads"].as_array().into_iter().flatten());
     let mut prototypes = HashMap::new();
-    collect_hull_templates(document, side, &mut prototypes)?;
+    if use_template_hulls {
+        collect_hull_templates(document, side, &mut prototypes)?;
+    }
     for donor in donors {
         collect_hull_templates(donor, side, &mut prototypes)?;
     }
@@ -813,9 +816,53 @@ fn rebuild_fleet<'a>(
     Ok(RebuiltFleet { matches, retired_squads, retired_ships, new_owners, next_squad })
 }
 
+fn built_in_stage(
+    player_side: i32, collision_rows: [u32; 32], level_id: i64,
+) -> Result<(Value, Value), Box<dyn Error>> {
+    let mut run: Value = serde_json::from_str(include_str!("../../../examples/native-two-player.run.json"))?;
+    let mut scene: Value = serde_json::from_str(include_str!("../../../examples/native-two-player.scene.json"))?;
+    const STAGE: &str = "Native FreePlay Import";
+    run["run_id"] = json!("native-freeplay-import");
+    run["stage_name"] = json!(STAGE);
+    run["native_stage"]["collision_matrix_rows"] = json!(collision_rows);
+    run["levels"][0]["seed"] = json!(u64::from_le_bytes(level_id.to_le_bytes()));
+    scene["stage_name"] = json!(STAGE);
+    scene["local_player_side"] = json!(player_side);
+    for ship in scene["ships"].as_array_mut().ok_or_else(|| invalid("embedded stage has no ships"))? {
+        ship["user_controlled"] = json!(ship["side"] == player_side);
+    }
+    for squad in scene["squads"].as_array_mut().ok_or_else(|| invalid("embedded stage has no squads"))? {
+        let controlled = squad["side"] == player_side;
+        squad["user_controlled"] = json!(controlled);
+        squad["can_accept_input"] = json!(controlled);
+    }
+    Ok((run, scene))
+}
+
+fn default_player_squad(
+    donors: &[Value], catalog: &bees_sim::ship_assets::ShipAssetCatalog,
+    player_side: i32, capacity: i32,
+) -> io::Result<SourceSquad> {
+    let mut prototypes = HashMap::new();
+    for donor in donors {
+        collect_hull_templates(donor, player_side, &mut prototypes)?;
+    }
+    let preferred = if player_side == 1 { [21, 3, 14, 15, 16] } else { [13, 12, 6, 7, 11] };
+    let kind = preferred.into_iter().find(|kind| prototypes.get(kind).is_some_and(|source|
+        source.ship["max_tsv"].as_i64().is_some_and(|tsv| tsv > 0 && tsv <= i64::from(capacity))))
+        .and_then(|kind| catalog.by_type(kind))
+        .ok_or_else(|| invalid("campaign contains no affordable player fighter; supply a saved player deployment"))?;
+    Ok(SourceSquad {
+        id: None, side: player_side, chosen_shooting_strategy: None, cease_fire: None,
+        is_matching_speed: None, color: None,
+        ships: vec![SourceShip { fleet_id: None, ship_type: kind.name.clone(), offset: Some(Point::default()) }],
+    })
+}
+
 pub(super) fn import(
-    source: &Path, level_id: i64, template: &Path, save_root: &Path, keep_template_obstacles: bool,
+    source: &Path, level_id: i64, template: Option<&Path>, save_root: &Path, keep_template_obstacles: bool,
     external: Option<FleetFiles<'_>>, player: Option<PlayerDeployment<'_>>, hull_sources: &[PathBuf],
+    campaign_catalogs: &[PathBuf],
 ) -> Result<PathBuf, Box<dyn Error>> {
     let library: SourceLibrary = super::unity_library_progress::read_json(source, 16 * 1024 * 1024)?;
     let mut matches = library.levels.into_iter().filter(|level| level.id == level_id);
@@ -827,9 +874,33 @@ pub(super) fn import(
         return Err(invalid("invalid Unity FreePlay name, faction, obstacle count or supply-capacity value").into());
     }
 
-    let template = template.canonicalize()?;
-    let root = template.parent().ok_or_else(|| invalid("native template has no asset directory"))?;
-    let mut document: Value = super::unity_library_progress::read_json(&template, 1024 * 1024)?;
+    let builtin = template.is_none();
+    let player_side = 3 - level.side;
+    let mut campaign = CampaignSources::load(campaign_catalogs, builtin)?;
+    let (mut document, mut scene_json, source_root) = if let Some(template) = template {
+        let template = template.canonicalize()?;
+        let root = template.parent().ok_or_else(|| invalid("native template has no asset directory"))?;
+        let document: Value = super::unity_library_progress::read_json(&template, 1024 * 1024)?;
+        let run: RunConfig = serde_json::from_value(document.clone())?;
+        let level = run.levels.first().ok_or_else(|| invalid("native template has no authored Level"))?;
+        let scene: Value = super::unity_library_progress::read_json(
+            &resolve(root, &level.scene), 4 * 1024 * 1024,
+        )?;
+        (document, scene, Some(root.to_owned()))
+    } else {
+        if keep_template_obstacles {
+            return Err(invalid("retaining template obstacles requires --template").into());
+        }
+        let rows = campaign.collision_rows
+            .ok_or_else(|| invalid("FreePlay import requires --template or an authored --campaign-catalog"))?;
+        let (run, scene) = built_in_stage(player_side, rows, level.id)?;
+        if level.map_index == -1 {
+            level.map_index = bees_sim::simulation::RandomStream::new(
+                u64::from_le_bytes(level.id.to_le_bytes()),
+            ).next_below(4) as i32;
+        }
+        (run, scene, None)
+    };
     let config: RunConfig = serde_json::from_value(document.clone())?;
     if !can_archive_named_freeplay_level(&config) || config.episodes_per_world != 1 ||
         uses_fish_tank_score(&config) || config.levels[0].freeplay_deployment.is_some() ||
@@ -840,14 +911,14 @@ pub(super) fn import(
     }
 
     let physical = &config.levels[0];
-    let scene_path = resolve(root, &physical.scene);
-    let mut scene_json: Value = super::unity_library_progress::read_json(&scene_path, 4 * 1024 * 1024)?;
     if scene_json["native_game_schema"] != 1 {
-        return Err(invalid("Unity FreePlay import requires a native game scene template").into());
+        return Err(invalid("Unity FreePlay import requires a native game scene").into());
     }
     let mut assets = vec![(physical.scene.clone(), serde_json::to_vec(&scene_json)?)];
-    for path in [&config.collision_matrix, &config.stage_palette].into_iter().flatten() {
-        assets.push((path.clone(), fs::read(resolve(root, path))?));
+    if let Some(root) = source_root.as_deref() {
+        for path in [&config.collision_matrix, &config.stage_palette].into_iter().flatten() {
+            assets.push((path.clone(), fs::read(resolve(root, path))?));
+        }
     }
     let stage = load_frozen_freeplay_stage(&config, &assets)?;
     let draft = SavedFreeplayVariant { run: document.clone(), assets };
@@ -883,7 +954,8 @@ pub(super) fn import(
         }
         donors.push(donor);
     }
-    let player_side = 3 - level.side;
+    let campaign_donor_count = campaign.donors.len();
+    donors.append(&mut campaign.donors);
     let external_squads = if level.enemy_existing_squads.is_empty() {
         0
     } else {
@@ -893,7 +965,7 @@ pub(super) fn import(
         resolve_saved_squads(&mut level.enemy_squads, &level.enemy_existing_squads,
             level.side, files, stage.ship_catalog())?
     };
-    let player_squads = player.map(|selection| {
+    let mut player_squads = player.map(|selection| {
         let mut squads = Vec::new();
         resolve_saved_squads(&mut squads, selection.squad_ids, player_side,
             selection.files, stage.ship_catalog())?;
@@ -902,6 +974,11 @@ pub(super) fn import(
         }
         Ok::<_, Box<dyn Error>>(squads)
     }).transpose()?;
+    if builtin && player_squads.is_none() {
+        player_squads = Some(vec![default_player_squad(
+            &donors, stage.ship_catalog(), player_side, level.supply_capacity,
+        )?]);
+    }
     if level.enemy_squads.is_empty() {
         return Err(invalid("saved Unity opposition needs at least one living squad").into());
     }
@@ -990,9 +1067,9 @@ pub(super) fn import(
     move_fleet(&mut scene_json, &scene, level.side,
         level.ai_starting_position.nonzero_coordinates()
             .or_else(|| source_map.as_ref().map(|map| map.ai_home)))?;
-    let rebuilt = if level.match_opposition(&scene, &stage).is_err() {
+    let rebuilt = if builtin || level.match_opposition(&scene, &stage).is_err() {
         Some(rebuild_fleet(&level.enemy_squads, level.side, &mut scene_json, &scene,
-            &stage, config.next_squad_item_id, &layout, &donors)?)
+            &stage, config.next_squad_item_id, &layout, &donors, !builtin)?)
     } else { None };
     let direct;
     let opposition = if let Some(plan) = &rebuilt {
@@ -1005,7 +1082,7 @@ pub(super) fn import(
     let restored_slots = apply_saved_squad_settings(&mut scene_json, opposition)?;
     let player_plan = player_squads.as_ref().map(|squads| {
         let next = rebuilt.as_ref().map_or(config.next_squad_item_id, |plan| plan.next_squad);
-        rebuild_fleet(squads, player_side, &mut scene_json, &scene, &stage, next, &layout, &donors)
+        rebuild_fleet(squads, player_side, &mut scene_json, &scene, &stage, next, &layout, &donors, !builtin)
     }).transpose()?;
     if let Some(plan) = &player_plan {
         document["next_squad_item_id"] = json!(plan.next_squad);
@@ -1144,6 +1221,7 @@ pub(super) fn import(
         "rebuilt_opposition": rebuilt.is_some(),
         "resolved_external_opponent_squads": external_squads,
         "validated_hull_sources": donors.len(),
+        "campaign_hull_sources": campaign_donor_count, "built_in_stage": builtin,
         "restored_opponent_slots": restored_slots,
         "restored_player_squads": player_plan.as_ref().map_or(0, |plan| plan.matches.len()),
         "player_tsv": used, "named_layout_obstacles": named_obstacle_count,

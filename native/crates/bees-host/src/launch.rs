@@ -84,6 +84,9 @@ mod fleet_training;
 #[cfg(feature = "client")]
 #[path = "unity_freeplay.rs"]
 mod unity_freeplay;
+#[cfg(feature = "client")]
+#[path = "unity_freeplay_campaign_sources.rs"]
+mod unity_freeplay_campaign_sources;
 
 type MinionAllocator = Box<
     dyn FnMut(SquadLifetime, i64) -> Result<SquadLifetime, SquadRosterError> + Send,
@@ -2138,7 +2141,7 @@ const USAGE: &str = "Usage: bees [play|run|serve] <run.json> [--output-dir <new-
        bees replay-campaign <campaign-replay-setup.json> --output-dir <new-dir> --replay-inputs <player-inputs.jsonl>
        bees import-unity-controls <user-settings.json>
        bees import-unity-progress <user-progress.json> --output-dir <library-saves>
-       bees import-unity-freeplay <levels.json> --level <id> --template <run.json> --output-dir <library-saves> [--keep-template-obstacles] [--enemy-squads <squads.json> --enemy-fleet <fleet.json>]
+       bees import-unity-freeplay <levels.json> --level <id> --output-dir <library-saves> [--template <run.json>] [--campaign-catalog <catalog.json>] [--keep-template-obstacles] [--enemy-squads <squads.json> --enemy-fleet <fleet.json>]
            [--player-squads <squads.json> --player-fleet <fleet.json> --deploy <id,id,...>] [--hull-source <run.json>]...
        bees import-unity-fleet-history <catalog.json> --output-dir <new-career-dir> --side <1|2> --fleet <fleet.json> --squads <squads.json> [--restore-owned] [--progress <user-progress.json> [--resume [--outcomes <level-outcomes.json>]]]
        bees build <catalog.json> --output-dir <battle-runs> --side <n> --ship-type <n> --squad <saved-id>
@@ -2710,8 +2713,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         };
         let level = field("--level")?.to_str().and_then(|value| value.parse::<i64>().ok())
             .ok_or_else(|| invalid(USAGE))?;
-        let template = PathBuf::from(field("--template")?);
-        let output = PathBuf::from(field("--output-dir")?);
+        let mut template = None;
+        let mut output = None;
+        let mut campaign_catalogs = Vec::new();
         let mut keep_obstacles = false;
         let mut enemy_squads = None;
         let mut enemy_fleet = None;
@@ -2721,6 +2725,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         let mut hull_sources = Vec::new();
         while let Some(flag) = args.next() {
             match flag.to_str() {
+                Some("--template") if template.is_none() =>
+                    template = Some(PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?)),
+                Some("--output-dir") if output.is_none() =>
+                    output = Some(PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?)),
+                Some("--campaign-catalog") if campaign_catalogs.len() < 8 =>
+                    campaign_catalogs.push(PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?)),
                 Some("--keep-template-obstacles") if !keep_obstacles => keep_obstacles = true,
                 Some("--enemy-squads") if enemy_squads.is_none() =>
                     enemy_squads = Some(PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?)),
@@ -2758,8 +2768,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             (None, None, None) => None,
             _ => return Err(invalid("Unity player deployment needs --player-squads, --player-fleet and --deploy").into()),
         };
-        unity_freeplay::import(&source, level, &template, &output, keep_obstacles,
-            external, player, &hull_sources)?;
+        let output = output.ok_or_else(|| invalid(USAGE))?;
+        unity_freeplay::import(&source, level, template.as_deref(), &output, keep_obstacles,
+            external, player, &hull_sources, &campaign_catalogs)?;
         return Ok(());
     }
     if first == "import-unity-fleet-history" {

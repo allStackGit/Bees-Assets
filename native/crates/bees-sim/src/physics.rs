@@ -146,6 +146,8 @@ impl CollisionMatrix {
         Self { rows }
     }
 
+    pub fn rows(&self) -> [u32; 32] { self.rows }
+
     /// Load the exact collision-layer relationships exported by the Unity
     /// Editor from Physics2D.GetIgnoreLayerCollision, not guesses from
     /// prefab layer numbers. Requires all 32 rows and symmetry because

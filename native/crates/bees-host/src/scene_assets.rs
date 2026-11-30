@@ -199,6 +199,10 @@ impl NativeSceneAssets {
         format!("{:x}", digest.finalize())
     }
 
+    pub fn collision_matrix_rows(&self) -> [u32; 32] {
+        self.collision_matrix.rows()
+    }
+
     pub fn stage_name(&self) -> &str { &self.stage_name }
 
     /// Original Stage.Prefabs.CollisionAsteroidPrefabs is the legal source
