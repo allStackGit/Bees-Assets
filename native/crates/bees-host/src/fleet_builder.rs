@@ -313,6 +313,27 @@ enum Terrain {
 }
 
 #[derive(Clone, Copy)]
+enum MiningField {
+    Disabled,
+    Original,
+    Fixed(usize),
+}
+
+impl MiningField {
+    fn enabled(self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+
+    fn run_id(self) -> String {
+        match self {
+            Self::Disabled => "0".into(),
+            Self::Original => "original".into(),
+            Self::Fixed(count) => count.to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 enum Objective {
     Elimination, Survival, Extraction, Withdrawal,
     Escort, Demolition, TargetFlagship, TargetFactory, TargetQueen,
@@ -758,7 +779,7 @@ pub(super) struct FleetChoice {
     /// Source's live CollisionAsteroid timer configuration. No per-mode
     /// implementation: the same native Level owns each timed spawn.
     asteroid_timer: Option<[u32;2]>,
-    ore_count: usize,
+    mining: MiningField,
     /// None preserves the original authored 320x200 map.
     arena_size: Option<u32>,
     lethal_borders: bool,
@@ -834,9 +855,10 @@ pub(super) fn choose_for_preferred_side(
     else { return Ok(None); };
     let Some(asteroid_timer) = choose_collision_asteroid_timer(sources.stock_physics.is_some())?
         else { return Ok(None); };
-    let Some(ore_count) = choose_mining_field(terrain, arena_size)? else { return Ok(None); };
+    let Some(mining) = choose_mining_field(terrain, arena_size, original_map)?
+        else { return Ok(None); };
     let Some(mix) = choose_mix(
-        fleet_sizes, ore_count > 0, arena_size, queen_archetype.is_some(),
+        fleet_sizes, mining.enabled(), arena_size, queen_archetype.is_some(),
         factory_archetype.is_some(), sources,
     )? else { return Ok(None); };
     let Some(original_roster) = choose_original_composition(mix, fleet_sizes, fighters)?
@@ -942,7 +964,7 @@ pub(super) fn choose_for_preferred_side(
         original_mining_asteroid: sources.mining_asteroid.clone(),
         original_map_object: sources.map_object.clone(),
         stock_physics: sources.stock_physics,
-        carrier_deck, terrain, map_background, colors, shooting_priorities, fog_of_war, asteroid_timer, ore_count, arena_size, lethal_borders, original_map,
+        carrier_deck, terrain, map_background, colors, shooting_priorities, fog_of_war, asteroid_timer, mining, arena_size, lethal_borders, original_map,
         ai_both: matches!(mode, 3 | 6), benchmark: false, spectator_episodes, ai_tactics, hivemind, objective,
         reinforcements, objective_side, benchmark_worlds: 1, benchmark_workers: 1,
     }))
@@ -1041,8 +1063,9 @@ pub(super) fn choose_multiplayer(
     else { return Ok(None); };
     let Some(asteroid_timer) = choose_collision_asteroid_timer(sources.stock_physics.is_some())?
         else { return Ok(None); };
-    let Some(ore_count) = choose_mining_field(terrain, arena_size)? else { return Ok(None); };
-    let Some(mix) = choose_mix(fleet_sizes, ore_count > 0, arena_size,
+    let Some(mining) = choose_mining_field(terrain, arena_size, original_map)?
+        else { return Ok(None); };
+    let Some(mix) = choose_mix(fleet_sizes, mining.enabled(), arena_size,
         queen_archetype.is_some(), factory_archetype.is_some(), sources)? else { return Ok(None); };
     let Some(original_roster) = choose_original_composition(mix, fleet_sizes, fighters)?
         else { return Ok(None); };
@@ -1125,7 +1148,7 @@ pub(super) fn choose_multiplayer(
         original_mining_asteroid: sources.mining_asteroid.clone(),
         original_map_object: sources.map_object.clone(),
         stock_physics: sources.stock_physics,
-        carrier_deck, terrain, map_background, colors, shooting_priorities, fog_of_war, asteroid_timer, ore_count, arena_size, lethal_borders, original_map,
+        carrier_deck, terrain, map_background, colors, shooting_priorities, fog_of_war, asteroid_timer, mining, arena_size, lethal_borders, original_map,
         ai_both: watch_scripted_ai || watch_hivemind,
         benchmark: false,
         spectator_episodes,
@@ -1150,8 +1173,9 @@ pub(super) fn choose_benchmark(
     else { return Ok(None); };
     let Some(asteroid_timer) = choose_collision_asteroid_timer(sources.stock_physics.is_some())?
         else { return Ok(None); };
-    let Some(ore_count) = choose_mining_field(terrain, arena_size)? else { return Ok(None); };
-    let Some(mix) = choose_mix(fleet_sizes, ore_count > 0, arena_size,
+    let Some(mining) = choose_mining_field(terrain, arena_size, original_map)?
+        else { return Ok(None); };
+    let Some(mix) = choose_mix(fleet_sizes, mining.enabled(), arena_size,
         queen_archetype.is_some(), factory_archetype.is_some(), sources)? else { return Ok(None); };
     let Some(original_roster) = choose_original_composition(mix, fleet_sizes, fighters)?
         else { return Ok(None); };
@@ -1224,7 +1248,7 @@ pub(super) fn choose_benchmark(
         original_mining_asteroid: sources.mining_asteroid.clone(),
         original_map_object: sources.map_object.clone(),
         stock_physics: sources.stock_physics,
-        carrier_deck, terrain, map_background, colors, shooting_priorities, fog_of_war, asteroid_timer, ore_count, arena_size, lethal_borders, original_map,
+        carrier_deck, terrain, map_background, colors, shooting_priorities, fog_of_war, asteroid_timer, mining, arena_size, lethal_borders, original_map,
         ai_both: true,
         benchmark: true,
         spectator_episodes: 1,
@@ -1311,29 +1335,31 @@ fn choose_visibility() -> Result<Option<bool>, Box<dyn Error>> {
 /// larger maps may host substantial neutral ore without intersecting the
 /// faction spawn lanes or authored cover.
 fn choose_mining_field(
-    terrain: Terrain, arena_size: Option<u32>,
-) -> Result<Option<usize>, Box<dyn Error>> {
-    // Original Level.RandomizeOptions supports explicitly enabled
-    // mining even with static obstacles. Constrain combined layouts to
-    // maps large enough for both genuine collider families.
-    if matches!(terrain,Terrain::Cover | Terrain::DenseCover | Terrain::RandomCover) &&
-        !arena_size.is_some_and(|size|size>=512) {
-        return Ok(Some(0));
+    terrain: Terrain, arena_size: Option<u32>, original_map: bool,
+) -> Result<Option<MiningField>, Box<dyn Error>> {
+    let spacious = arena_size.is_some_and(|size| size >= 512);
+    if matches!(terrain, Terrain::Cover | Terrain::DenseCover | Terrain::RandomCover) && !spacious {
+        return Ok(Some(MiningField::Disabled));
     }
-    let mut choices = vec![
-        (0_usize, "Combat only  |  No mineral deposits".to_owned()),
-        (2, "Two real mineable asteroids".to_owned()),
-    ];
-    if arena_size.is_some_and(|size| size >= 512) {
-        choices.push((8, "Eight original mineable asteroids".to_owned()));
-        choices.push((16, "Sixteen original mineable asteroids".to_owned()));
+    let mut choices = vec![(MiningField::Disabled, "No mineral deposits", "")];
+    if original_map {
+        choices.push((MiningField::Original, "Original mineral field",
+            "  [1–5 deposits from the original palette]"));
     }
-    let rows = choices.iter().map(|(_, title)| BattleMenuRow {
-        title, status: "  [Shared game and RL mineral economy]", unlocked: true,
+    // Original random cover exists only after World creation. The fixed
+    // deposits require authored cover to resolve their clearance at setup.
+    if !(original_map && matches!(terrain, Terrain::RandomCover)) {
+        choices.push((MiningField::Fixed(2), "Two mineable asteroids", ""));
+        if spacious {
+            choices.push((MiningField::Fixed(8), "Eight mineable asteroids", ""));
+            choices.push((MiningField::Fixed(16), "Sixteen mineable asteroids", ""));
+        }
+    }
+    let rows = choices.iter().map(|(_, title, status)| BattleMenuRow {
+        title, status, unlocked: true,
     }).collect::<Vec<_>>();
-    let mut selected = 0_usize;
-    Ok(select_library(&rows, &mut selected, false)?
-        .map(|index| choices[index].0))
+    let mut selected = 0;
+    Ok(select_library(&rows, &mut selected, false)?.map(|index| choices[index].0))
 }
 
 fn choose_resource(label: &str, options: &[usize]) -> Result<Option<usize>, Box<dyn Error>> {
@@ -2636,7 +2662,11 @@ pub(super) fn archive(
             .ok_or_else(|| invalid("native Carrier archetypes lost their ship list"))?
             .push(drone);
     }
-    if selected.ore_count > 0 {
+    if matches!(selected.mining, MiningField::Original) {
+        scene["activate_mining"] = json!(true);
+        scene["randomize_mining_asteroids"] = json!(true);
+    }
+    if let MiningField::Fixed(ore_count) = selected.mining {
         // Duplicate the original authenticated physical mining collider
         // into a new, nonconflicting native scene identity. Its ore/health,
         // collision layer, and eventual depletion are handled by the shared
@@ -2668,8 +2698,8 @@ pub(super) fn archive(
         let y = original.get(1).and_then(Value::as_f64)
             .ok_or_else(|| invalid("source mineable asteroid has no Y coordinate"))?;
         if !x.is_finite() || !y.is_finite() ||
-            !matches!(selected.ore_count, 2 | 8 | 16) ||
-            (selected.ore_count > 2 &&
+            !matches!(ore_count, 2 | 8 | 16) ||
+            (ore_count > 2 &&
                 !selected.arena_size.is_some_and(|size| size >= 512)) ||
             (matches!(selected.terrain,
                 Terrain::Cover | Terrain::DenseCover | Terrain::RandomCover) &&
@@ -2693,10 +2723,10 @@ pub(super) fn archive(
         ];
         let positions = [[x, y], [-x, -y]].into_iter()
             .chain(RICH_ORE)
-            .take(selected.ore_count);
+            .take(ore_count);
         // Keep these source body identities well below cloned fighter IDs,
         // and disjoint from every original live ship, MapObject and cover.
-        let mut resources = Vec::with_capacity(selected.ore_count);
+        let mut resources = Vec::with_capacity(ore_count);
         for (index, position) in positions.enumerate() {
             let mut ore = mine.clone();
             ore["entity_id"] = json!(31_i64 + index as i64);
@@ -3252,7 +3282,7 @@ pub(super) fn archive(
         selected.mix[1].support_label(1),
         specialist_count[0], specialist_count[1],
     ));
-    if selected.ore_count > 0 {
+    if selected.mining.enabled() {
         let title = scene["level_name"].as_str().unwrap_or("Fleet Skirmish");
         scene["level_name"] = json!(format!("{title}  |  Physical mineral field"));
     }
@@ -3310,12 +3340,13 @@ pub(super) fn archive(
         ]);
     }
     if matches!(selected.terrain,Terrain::RandomCover) {
-        // The archived, source-sized rectangles become ordinary static
-        // Collider2D geometry; no per-tick obstacle generation or separate
-        // RL/graphics implementation is introduced.
-        let size=selected.arena_size.ok_or_else(||
-            invalid("random original obstacles require a sufficiently large map"))?;
-        cloned.add_static_boxes.extend(original_random_cover(size)?);
+        if selected.original_map {
+            scene["randomize_static_obstacles"] = json!(true);
+        } else {
+            let size = selected.arena_size.ok_or_else(||
+                invalid("random cover requires a sufficiently large map"))?;
+            cloned.add_static_boxes.extend(original_random_cover(size)?);
+        }
     }
     if let Some(size) = selected.arena_size {
         if selected.original_map {
@@ -3436,7 +3467,7 @@ pub(super) fn archive(
             });
         }
     }
-    if selected.ore_count>0 &&
+    if matches!(selected.mining, MiningField::Fixed(_)) &&
         matches!(selected.terrain,
             Terrain::Cover | Terrain::DenseCover | Terrain::RandomCover)
     {
@@ -3677,7 +3708,7 @@ pub(super) fn archive(
             Objective::TargetQueen => "queen-boss",
         },
         selected.objective_side.unwrap_or(0),
-        selected.ore_count, u8::from(selected.fog_of_war),
+        selected.mining.run_id(), u8::from(selected.fog_of_war),
     ));
     // A change in terrain, physical border rules or map scale changes
     // gameplay and training outcomes. Keep those source parameters in
@@ -3924,7 +3955,7 @@ pub(super) fn archive(
                 // ore before returning; no model-only reward is invented.
                 let mut commands = Vec::new();
                 if matches!(selected.objective, Objective::Withdrawal) &&
-                    miner && selected.ore_count != 0
+                    miner && selected.mining.enabled()
                 {
                     commands.push(json!({"kind": "mining_nearest"}));
                 }
@@ -4148,6 +4179,16 @@ pub(super) fn archive(
         selected.shooting_priorities[0], selected.shooting_priorities[1],
         paint(selected.colors[0]), paint(selected.colors[1]),
     ));
+    if !selected.benchmark && (scene["randomize_static_obstacles"] == true ||
+        scene["randomize_mining_asteroids"] == true)
+    {
+        // Each new battle draws a seed. The saved run reuses it for the
+        // same startup geometry when the battle is replayed or redeployed.
+        let mut seed = [0; 8];
+        getrandom::getrandom(&mut seed).map_err(|_|
+            invalid("original FreePlay environment needs a random seed"))?;
+        run["levels"][0]["seed"] = json!(u64::from_le_bytes(seed));
+    }
     if selected.benchmark {
         // Every independent World must have the same fully authored AI
         // commands, physical hulls and objectives. Fan out only AFTER
