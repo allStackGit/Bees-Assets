@@ -6569,11 +6569,13 @@ struct NativeLibrary {
 struct NativeLibraryStockFreeplay {
     configuration: PathBuf,
     collision_matrix: PathBuf,
+    #[serde(default)]
+    starting_settings: Option<PathBuf>,
 }
 
 #[cfg(feature = "client")]
 impl NativeLibraryStockFreeplay {
-    fn paths(&self, root: &Path) -> io::Result<[PathBuf; 2]> {
+    fn paths(&self, root: &Path) -> io::Result<Self> {
         let resolve_source = |path: &Path| -> io::Result<PathBuf> {
             if path.as_os_str().is_empty() ||
                 !path.components().all(|part| matches!(part, std::path::Component::Normal(_))) ||
@@ -6587,7 +6589,11 @@ impl NativeLibraryStockFreeplay {
             }
             Ok(source)
         };
-        Ok([resolve_source(&self.configuration)?, resolve_source(&self.collision_matrix)?])
+        Ok(Self {
+            configuration: resolve_source(&self.configuration)?,
+            collision_matrix: resolve_source(&self.collision_matrix)?,
+            starting_settings: self.starting_settings.as_deref().map(resolve_source).transpose()?,
+        })
     }
 }
 
@@ -8914,7 +8920,8 @@ fn run_library_host(settings: &NativeSavedHost, save_root: &Path,
 
 #[cfg(feature = "client")]
 fn choose_random_freeplay(
-    configuration: &Path, matrix: &Path, stock: &OriginalGameSources, queen_unlocked: bool,
+    paths: &NativeLibraryStockFreeplay, stock: &OriginalGameSources, queen: Option<&Value>,
+    starting: Option<&unity_freeplay::StockStartingSettings>,
 ) -> Result<Option<SavedFreeplayVariant>, Box<dyn Error>> {
     use bees_host::presentation::{select_library, BattleMenuRow};
     use unity_freeplay::OpponentClasses;
@@ -8942,7 +8949,7 @@ fn choose_random_freeplay(
         }
         Some((OpponentClasses::Fixed(kind), catalog.by_type(kind)?.name.as_str()))
     }));
-    if side == 1 && queen_unlocked {
+    if side == 1 && queen.is_some() {
         let queen = catalog.by_type(17).ok_or_else(|| invalid("original Queen hull missing"))?;
         choices.push((OpponentClasses::Fixed(17), &queen.name));
     }
@@ -8951,13 +8958,19 @@ fn choose_random_freeplay(
     }).collect::<Vec<_>>();
     let mut selected = 0;
     let Some(opposition) = select_library(&rows, &mut selected, false)? else { return Ok(None); };
+    let starting = if let Some(starting) = starting {
+        let Some(fleet) = starting.choose_fleet(side, stock, queen, &catalog)?
+            else { return Ok(None); };
+        Some(fleet)
+    } else { None };
     let mut seed = [0; 8];
     getrandom::getrandom(&mut seed).map_err(|_| invalid("random FreePlay requires OS entropy"))?;
     Ok(Some(unity_freeplay::prepare_random_freeplay(
-        side as i32 + 1, u64::from_le_bytes(seed), counts[count].0, choices[opposition].0, queen_unlocked,
+        side as i32 + 1, u64::from_le_bytes(seed), counts[count].0, choices[opposition].0, queen.is_some(),
         unity_freeplay::OriginalSourceFiles {
-            configuration: Some(configuration), collision_matrix: Some(matrix),
+            configuration: Some(&paths.configuration), collision_matrix: Some(&paths.collision_matrix),
         },
+        starting,
     )?))
 }
 
@@ -8976,9 +8989,9 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
         return Err(invalid("native game library requires 1..100 entries and schema 1").into());
     }
     let stock_paths = library.stock_freeplay.as_ref().map(|source| source.paths(base)).transpose()?;
-    let stock_freeplay = stock_paths.as_ref().map(|[configuration, matrix]| {
+    let stock_freeplay = stock_paths.as_ref().map(|paths| {
         let start = Instant::now();
-        let loaded = fleet_builder::original_stock_sources(configuration, matrix)?;
+        let loaded = fleet_builder::original_stock_sources(&paths.configuration, &paths.collision_matrix)?;
         println!("{}", json!({
             "kind": "native_stock_freeplay_sources_loaded",
             "load_wall_seconds": start.elapsed().as_secs_f64(),
@@ -8986,6 +8999,8 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
         }));
         Ok::<_, Box<dyn Error>>(loaded)
     }).transpose()?;
+    let stock_starting = stock_paths.as_ref().and_then(|paths| paths.starting_settings.as_deref())
+        .map(unity_freeplay::StockStartingSettings::load).transpose()?;
     let mut games = Vec::new();
     let mut seen = HashSet::new();
     let mut fish_tank_games = HashSet::new();
@@ -9572,12 +9587,12 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                 )? {
                     pending
                 } else {
-                    let [configuration, matrix] = stock_paths.as_ref()
+                    let paths = stock_paths.as_ref()
                         .ok_or_else(|| invalid("random FreePlay needs its original source files"))?;
                     let (stock, _) = stock_freeplay.as_ref()
                         .ok_or_else(|| invalid("random FreePlay needs original stock hulls"))?;
                     let Some(mut draft) = choose_random_freeplay(
-                        configuration, matrix, stock, original_queen.is_some(),
+                        paths, stock, original_queen.as_ref(), stock_starting.as_ref(),
                     )? else { return Ok(()); };
                     if choose_freeplay_rosters(&mut draft, "Random FreePlay", &saved_fleet_sources)?.is_none() {
                         return Ok(());

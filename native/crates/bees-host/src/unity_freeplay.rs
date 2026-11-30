@@ -1199,29 +1199,134 @@ pub(super) enum OpponentClasses {
     Fixed(u8),
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub(super) struct StockStartingSettings {
+    supply_capacity: [i32; 2],
+    bee_starting_ships: Vec<BTreeMap<String, usize>>,
+    human_starting_ships: Vec<BTreeMap<String, usize>>,
+}
+
+pub(super) struct StartingFleet {
+    supply_capacity: i32,
+    squads: Vec<SourceSquad>,
+}
+
+impl StockStartingSettings {
+    pub(super) fn load(path: &Path) -> io::Result<Self> {
+        let settings: Self = super::unity_library_progress::read_json(path, 128 * 1024)?;
+        for entries in [&settings.bee_starting_ships, &settings.human_starting_ships] {
+            let mut names = HashSet::new();
+            let mut total = 0_usize;
+            for (name, &count) in entries.iter().flatten() {
+                if name.is_empty() || !names.insert(name) || count > 4096 {
+                    return Err(invalid("invalid original FreePlay starting ship count"));
+                }
+                total = total.checked_add(count).ok_or_else(|| invalid("starting ship count overflow"))?;
+            }
+            if !(1..=4096).contains(&total) {
+                return Err(invalid("original FreePlay needs 1–4096 starting ships per faction"));
+            }
+        }
+        if settings.supply_capacity.iter().any(|&cap| cap <= 0) {
+            return Err(invalid("original FreePlay supply capacity must be positive"));
+        }
+        Ok(settings)
+    }
+
+    pub(super) fn choose_fleet(
+        &self, side: usize, sources: &super::OriginalGameSources, queen: Option<&Value>,
+        catalog: &bees_sim::ship_assets::ShipAssetCatalog,
+    ) -> Result<Option<StartingFleet>, Box<dyn Error>> {
+        use bees_host::presentation::{choose_freeplay_squads, FreeplaySquadRow};
+
+        let cap = self.supply_capacity[side];
+        let entries = if side == 0 { &self.bee_starting_ships } else { &self.human_starting_ships };
+        let mut squads = Vec::new();
+        let mut rows = Vec::new();
+        let mut remaining = u64::try_from(cap)?;
+        for (name, &inventory) in entries.iter().flatten().filter(|(_, count)| **count > 0) {
+            let kind = catalog.ships().iter().find(|hull| hull.name == *name)
+                .ok_or_else(|| invalid(format!("unknown original starting ship class {name:?}")))?
+                .ship_type;
+            if kind == 17 && queen.is_none() || kind == 5 && sources.stock_carrier_squads.is_none() {
+                continue;
+            }
+            let hull = if kind == 17 && side == 0 { queen }
+                else { sources.ships[side].iter().find(|ship| ship["ship_type"] == kind) }
+                .ok_or_else(|| invalid(format!("starting ship {name:?} has no original faction hull")))?;
+            let unit = hull["max_tsv"].as_u64().filter(|&value| value > 0)
+                .ok_or_else(|| invalid(format!("starting ship {name:?} has invalid supply value")))?;
+            let (_, max_count) = generated_squad_size(kind)?;
+            let squad_limit = (cap as u64 / unit).min(max_count as u64) as usize;
+            if squad_limit == 0 { continue; }
+            let mut available = inventory;
+            while available > 0 {
+                let count = available.min(squad_limit);
+                let supply = unit * count as u64;
+                let deployed = supply <= remaining;
+                if deployed { remaining -= supply; }
+                squads.push(source_formation_squad(side as i32 + 1, kind, count, catalog)?);
+                rows.push(FreeplaySquadRow {
+                    item_id: squads.len() as i64, supply, deployed,
+                    label: format!("{name} squad  |  {count} ships  |  {supply} TSV"),
+                });
+                available -= count;
+            }
+        }
+        if rows.is_empty() {
+            return Err(invalid("no original starting squads fit this faction's FreePlay supply limit").into());
+        }
+        let picked = choose_freeplay_squads("Original starting fleet", &mut rows, 0,
+            Some(cap as u64), |ids| {
+                if ids.is_empty() { return Err("Choose at least one starting squad.".into()); }
+                Ok(())
+            })?;
+        Ok(picked.map(|ids| {
+            let selected = ids.into_iter().collect::<HashSet<_>>();
+            let squads = squads.into_iter().enumerate().filter_map(|(index, squad)|
+                selected.contains(&(index as i64 + 1)).then_some(squad)).collect();
+            StartingFleet { supply_capacity: cap, squads }
+        }))
+    }
+}
+
 struct RandomOpposition {
     seed: u64,
     squad_count: usize,
     classes: OpponentClasses,
     queen_unlocked: bool,
+    starting_fleet: Option<StartingFleet>,
 }
 
 fn source_armed_class(kind: u8) -> bool {
     matches!(kind, 3 | 6 | 7 | 11 | 12 | 13 | 15 | 16 | 17 | 21)
 }
 
+fn generated_squad_size(kind: u8) -> io::Result<(usize, usize)> {
+    Ok(match kind {
+        2 | 5 | 10 | 11 | 17 | 20 => (1, 1),
+        0 | 3 | 4 | 9 | 14 | 18 => (1, 3),
+        12 | 13 | 21 => (2, 7),
+        6 | 7 | 16 => (1, 5),
+        15 | 22 => (4, 9),
+        _ => return Err(invalid("unknown original random squad class")),
+    })
+}
+
 fn generated_squad(
     side: i32, kind: u8, names: &bees_sim::ship_assets::ShipAssetCatalog,
     random: &mut RandomStream,
 ) -> io::Result<SourceSquad> {
-    let count = match kind {
-        2 | 5 | 10 | 11 | 17 | 20 => 1,
-        0 | 3 | 4 | 9 | 14 | 18 => 1 + random.next_below(3) as usize,
-        12 | 13 | 21 => 2 + random.next_below(6) as usize,
-        6 | 7 | 16 => 1 + random.next_below(5) as usize,
-        15 | 22 => 4 + random.next_below(6) as usize,
-        _ => return Err(invalid("unknown original random squad class")),
-    };
+    let (minimum, maximum) = generated_squad_size(kind)?;
+    let count = if minimum == maximum { minimum }
+        else { minimum + random.next_below((maximum - minimum + 1) as u64) as usize };
+    source_formation_squad(side, kind, count, names)
+}
+
+fn source_formation_squad(
+    side: i32, kind: u8, count: usize, names: &bees_sim::ship_assets::ShipAssetCatalog,
+) -> io::Result<SourceSquad> {
     let name = &names.by_type(kind)
         .ok_or_else(|| invalid("original squad class is missing its hull name"))?.name;
     // ConfigData's GeneratedSquadFormationOffsets tables, expressed in
@@ -1306,7 +1411,7 @@ fn generate_opposition(
 
 pub(super) fn prepare_random_freeplay(
     player_side: i32, seed: u64, squad_count: usize, classes: OpponentClasses, queen_unlocked: bool,
-    originals: OriginalSourceFiles<'_>,
+    originals: OriginalSourceFiles<'_>, starting_fleet: Option<StartingFleet>,
 ) -> Result<SavedFreeplayVariant, Box<dyn Error>> {
     let side = 3 - player_side;
     let level = SourceLevel {
@@ -1317,7 +1422,7 @@ pub(super) fn prepare_random_freeplay(
         enemy_squads: Vec::new(), enemy_existing_squads: Vec::new(),
         user_starting_position: Point::default(), ai_starting_position: Point::default(),
     };
-    let options = RandomOpposition { seed, squad_count, classes, queen_unlocked };
+    let options = RandomOpposition { seed, squad_count, classes, queen_unlocked, starting_fleet };
     let started = std::time::Instant::now();
     let (mut variant, mut report) = prepare_freeplay(
         level, None, false, None, None, &[], &[], originals, Some(options),
@@ -1545,27 +1650,32 @@ fn prepare_freeplay(
     } else {
         document["levels"][0]["collision_asteroid_timer"] = Value::Null;
     }
-    if let Some(options) = &generated {
+    if let Some(mut options) = generated {
         let catalog = stage.ship_catalog();
-        level.enemy_squads = generate_opposition(options, level.side, asteroids || has_static_terrain,
+        level.enemy_squads = generate_opposition(&options, level.side, asteroids || has_static_terrain,
             &donors, catalog)?;
-        let mut player_random = RandomStream::new(options.seed ^ 0x6758_50ae_66ae_bdc3);
-        let starter = if player_side == 1 { 21 } else { 13 };
-        // Size the native starter fleet to the generated battle. It uses
-        // original homogeneous squad sizes and can be replaced in the roster menu.
-        let fleet = (0..options.squad_count).map(|_| generated_squad(
-            player_side, starter, catalog, &mut player_random,
-        )).collect::<io::Result<Vec<_>>>()?;
-        let mut prototypes = HashMap::new();
-        for donor in &donors {
-            collect_hull_templates(donor, player_side, &mut prototypes)?;
+        if let Some(starting) = options.starting_fleet.take() {
+            level.supply_capacity = starting.supply_capacity;
+            player_squads = Some(starting.squads);
+        } else {
+            let mut player_random = RandomStream::new(options.seed ^ 0x6758_50ae_66ae_bdc3);
+            let starter = if player_side == 1 { 21 } else { 13 };
+            // Size the native starter fleet to the generated battle. It uses
+            // original homogeneous squad sizes and can be replaced in the roster menu.
+            let fleet = (0..options.squad_count).map(|_| generated_squad(
+                player_side, starter, catalog, &mut player_random,
+            )).collect::<io::Result<Vec<_>>>()?;
+            let mut prototypes = HashMap::new();
+            for donor in &donors {
+                collect_hull_templates(donor, player_side, &mut prototypes)?;
+            }
+            let value = prototypes.get(&starter).and_then(|hull| hull.ship["max_tsv"].as_i64())
+                .and_then(|tsv| i32::try_from(tsv).ok()).filter(|&tsv| tsv > 0)
+                .ok_or_else(|| invalid("the random FreePlay starter is missing its original supply value"))?;
+            level.supply_capacity = value.checked_mul(fleet.iter().map(|squad| squad.ships.len() as i32).sum())
+                .ok_or_else(|| invalid("random FreePlay supply capacity overflow"))?;
+            player_squads = Some(fleet);
         }
-        let value = prototypes.get(&starter).and_then(|hull| hull.ship["max_tsv"].as_i64())
-            .and_then(|tsv| i32::try_from(tsv).ok()).filter(|&tsv| tsv > 0)
-            .ok_or_else(|| invalid("the random FreePlay starter is missing its original supply value"))?;
-        level.supply_capacity = value.checked_mul(fleet.iter().map(|squad| squad.ships.len() as i32).sum())
-            .ok_or_else(|| invalid("random FreePlay supply capacity overflow"))?;
-        player_squads = Some(fleet);
     } else if builtin && player_squads.is_none() {
         player_squads = Some(vec![default_player_squad(
             &donors, stage.ship_catalog(), player_side, level.supply_capacity,

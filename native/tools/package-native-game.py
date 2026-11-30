@@ -250,14 +250,17 @@ def package_policy_runtime(destination: Path) -> None:
 STOCK_FREEPLAY_ROLES = {
     "configuration": "stock_configuration",
     "collision_matrix": "stock_collision_matrix",
+    "starting_settings": "stock_starting_settings",
 }
+REQUIRED_STOCK_FREEPLAY = {"configuration", "collision_matrix"}
 CARRIER_STOCK_KEYS = (
     "CarrierSquadCount", "CarrierCarryDroneMax", "CarrierCarryStrikerMax",
 )
 
 
 def stock_freeplay_reference(data: dict) -> dict:
-    if not isinstance(data, dict) or set(data) != STOCK_FREEPLAY_ROLES.keys():
+    if (not isinstance(data, dict) or not REQUIRED_STOCK_FREEPLAY <= data.keys() or
+            not data.keys() <= STOCK_FREEPLAY_ROLES.keys()):
         raise ValueError("stock FreePlay needs a configuration and a collision matrix")
     return data
 
@@ -292,6 +295,33 @@ def stock_collision_matrix(data: dict) -> dict:
                 for a in range(32) for b in range(a + 1, 32))):
         raise ValueError("stock FreePlay collision matrix must have 32 reciprocal rows")
     return {"schema_version": 1, "rows": rows}
+
+
+def stock_starting_settings(data: dict) -> dict:
+    if not isinstance(data, dict):
+        raise ValueError("stock FreePlay starting settings must be a JSON object")
+    supply = data.get("SupplyCapacity")
+    if (not isinstance(supply, list) or len(supply) != 2 or
+            any(type(value) is not int or not 1 <= value < 2**31 for value in supply)):
+        raise ValueError("stock FreePlay needs a positive supply capacity per faction")
+    result = {"SupplyCapacity": supply}
+    for field in ("BeeStartingShips", "HumanStartingShips"):
+        entries = data.get(field)
+        if not isinstance(entries, list):
+            raise ValueError(f"missing stock FreePlay roster {field}")
+        roster = {}
+        for entry in entries:
+            if not isinstance(entry, dict) or not entry:
+                raise ValueError(f"invalid stock FreePlay roster {field}")
+            for name, count in entry.items():
+                if (not name or name in roster or type(count) is not int or
+                        not 0 <= count <= 4096):
+                    raise ValueError(f"invalid stock FreePlay ship count for {name}")
+                roster[name] = count
+        if not 1 <= sum(roster.values()) <= 4096:
+            raise ValueError(f"stock FreePlay roster {field} needs 1–4096 hulls")
+        result[field] = [{name: count} for name, count in roster.items()]
+    return result
 
 
 def package_game_library(
@@ -408,14 +438,19 @@ def package_game_library(
                 raise ValueError("Native game library schema is invalid")
             if data.get("stock_freeplay") is not None:
                 assets = stock_freeplay_reference(data["stock_freeplay"])
-                for key, role in STOCK_FREEPLAY_ROLES.items():
-                    relative = catalog_config(assets[key], "stock FreePlay " + key)
+                for key, reference in assets.items():
+                    role = STOCK_FREEPLAY_ROLES[key]
+                    relative = catalog_config(reference, "stock FreePlay " + key)
                     stock_file = (source.parent / relative).resolve(strict=True)
                     if not stock_file.is_relative_to(source_root) or not stock_file.is_file():
                         raise ValueError("stock FreePlay asset escaped its library")
                     payload = json.loads(stock_file.read_text(encoding="utf-8-sig"))
-                    frozen = (stock_configuration(payload) if key == "configuration"
-                              else stock_collision_matrix(payload))
+                    normalize = {
+                        "configuration": stock_configuration,
+                        "collision_matrix": stock_collision_matrix,
+                        "starting_settings": stock_starting_settings,
+                    }[key]
+                    frozen = normalize(payload)
                     contents = (json.dumps(frozen, indent=2) + "\n").encode("utf-8")
                     digest = hashlib.sha256(contents).hexdigest()
                     path_in_release = Path("source-assets") / f"{digest}-{role}.json"
@@ -507,6 +542,9 @@ def package_game_library(
                     )
             elif data.get("collision_matrix") or data.get("stage_palette"):
                 raise ValueError("native legacy Stage assets must include both matrix and palette")
+        elif kind == "stock_starting_settings":
+            if stock_starting_settings(data) != data:
+                raise ValueError("packaged stock starting settings contain unrelated fields")
         elif kind not in ("scene", "stage_asset"):
             raise ValueError(f"Unknown native package asset kind: {kind}")
         # A custom library can be named library.json, but the packaged
@@ -594,12 +632,12 @@ def package_extra_career_library(
     if extra.get("stock_freeplay") is not None:
         stock = {key: kind + "/" + value for key, value in
                  stock_freeplay_reference(extra["stock_freeplay"]).items()}
-        if menu.get("stock_freeplay") is None:
-            menu["stock_freeplay"] = stock
-        elif any((destination / path).read_bytes() !=
-                 (destination / menu["stock_freeplay"][key]).read_bytes()
-                 for key, path in stock.items()):
-            raise ValueError("packaged libraries disagree on stock FreePlay settings")
+        existing = menu.get("stock_freeplay") or {}
+        for key, path in stock.items():
+            if key in existing and (destination / path).read_bytes() != (
+                    destination / existing[key]).read_bytes():
+                raise ValueError("packaged libraries disagree on stock FreePlay settings")
+        menu["stock_freeplay"] = {**stock, **existing}
     staged = [entry.copy() for entry in entries]
     for entry in staged:
         if any(game["id"] == entry["id"] for game in menu["games"]):
