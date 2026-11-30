@@ -384,13 +384,13 @@ function approvedUnit(options,id,definition) {
         [names.timerFile,definition.timer],
     ]) {
         const stat=fs.lstatSync(file);
+        if(!stat.isFile()||stat.isSymbolicLink()||stat.uid!==process.getuid())
+            throw Error('Existing evaluator systemd unit differs from its approved definition: '+file);
         const actual=fs.readFileSync(file,'utf8');
         // Recognize only the exact previously generated timer, not arbitrary
         // locally edited units. Service arguments must still match exactly.
         const legacy=file===names.timerFile&&actual===legacyTimer(id,definition);
-        if(!stat.isFile()||stat.isSymbolicLink()||
-            stat.uid!==process.getuid()||
-            (actual!==expected&&!legacy))
+        if(actual!==expected&&!legacy)
             throw Error('Existing evaluator systemd unit differs from its approved definition: '+file);
     }
     return names;
@@ -402,7 +402,13 @@ function legacyTimer(id,definition) {
 async function reconcileTimer(options,id,definition) {
     const names=approvedUnit(options,id,definition);
     const actual=fs.readFileSync(names.timerFile,'utf8');
-    if(actual===definition.timer)return names;
+    if(actual===definition.timer) {
+        // A previous migration may have written the file immediately before
+        // a failed daemon reload. Reconcile that state without rewriting it.
+        const current=await systemctl(['show',names.timer,'--property=NeedDaemonReload','--value']);
+        if(current.trim()==='yes')await systemctl(['daemon-reload']);
+        return names;
+    }
     const before=await properties(names.timer);
     // Revalidate after awaiting systemd; another caller may have migrated
     // the same timer. Only the exact old generated content is replaceable.
