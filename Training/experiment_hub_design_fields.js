@@ -62,6 +62,7 @@ function fieldsFor(config,project) {
                 'training.rollout_batch_actions':[0,1048576],
                 'training.rollout_shard_actions':[0,1048576],
                 'training.completed_trajectory_pixels':[0,1000000000],
+                'training.rollout_batch_pixels':[0,1000000000],
                 'training.checkpoint_every':[1,1000000],
                 'training.max_grad_norm':[0.000000001,1000000],
                 'training.entropy_coefficient':[0,1000000],
@@ -91,7 +92,11 @@ function fieldsFor(config,project) {
                 label:joined==='training.checkpoint_every'
                     ?'Save training checkpoint every N PPO updates'
                     :joined==='training.completed_trajectory_pixels'
-                    ?'Completed-trajectory board pixels per PPO update (0 = disabled)'
+                    ?'Completed-trajectory board pixels per PPO update (legacy)'
+                    :joined==='training.completed_trajectories'
+                    ?'Use completed trajectories'
+                    :joined==='training.rollout_batch_pixels'
+                    ?'Board pixels per PPO update (0 = ant decisions)'
                     :key.replace(/_/g,' ').replace(/\b\w/g,c=>c.toUpperCase()),
                 type:typeof value==='boolean'?'boolean':integer?'integer':'number',
                 default:value,...(typeof value==='number'?{min,max}:{})});
@@ -120,6 +125,16 @@ function fieldsFor(config,project) {
         fields.push({key:'training.completed_trajectory_pixels',section:'training',
             label:'Completed-trajectory board pixels per PPO update (0 = disabled)',
             type:'integer',default:0,min:0,max:1000000000});
+    if(project==='tinybrains'&&base.training?.algorithm==='colony_ppo') {
+        const legacy=base.training.completed_trajectory_pixels||0;
+        if(base.training.completed_trajectories===undefined)
+            fields.push({key:'training.completed_trajectories',section:'training',
+                label:'Use completed trajectories',type:'boolean',default:legacy>0});
+        if(base.training.rollout_batch_pixels===undefined)
+            fields.push({key:'training.rollout_batch_pixels',section:'training',
+                label:'Board pixels per PPO update (0 = ant decisions)',type:'integer',
+                default:legacy,min:0,max:1000000000});
+    }
     if(fields.length>128)throw Error('Installed configuration has too many editable fields.');
     return fields;
 }
@@ -141,8 +156,8 @@ function applyOverrides(config,project,overrides) {
             field.type==='integer'&&!Number.isSafeInteger(value)||
             value<field.min||value>field.max)
             throw Error('Invalid value for design parameter '+key+'.');
-        if(key==='training.completed_trajectory_pixels'&&value!==0&&value<65536)
-            throw Error('Completed-trajectory pixel budget must be 0 or at least 65536.');
+        if(['training.completed_trajectory_pixels','training.rollout_batch_pixels'].includes(key)&&value!==0&&value<65536)
+            throw Error('Board-pixel budget must be 0 or at least 65536.');
         const segments=key.split('.');
         let target=root;
         for(const part of segments.slice(0,-1)) {
@@ -154,7 +169,8 @@ function applyOverrides(config,project,overrides) {
         if(!Object.hasOwn(target,segments.at(-1))&&
             !(project==='tinybrains'&&[
                 'training.colony_batch_size','training.rollout_batch_actions',
-                'training.rollout_shard_actions','training.completed_trajectory_pixels'].includes(key)&&
+                'training.rollout_shard_actions','training.completed_trajectory_pixels',
+                'training.completed_trajectories','training.rollout_batch_pixels'].includes(key)&&
                 target.algorithm==='colony_ppo'))
             throw Error('Design parameter missing: '+key);
         target[segments.at(-1)]=value;
