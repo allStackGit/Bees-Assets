@@ -2,6 +2,7 @@
 """Evaluate trusted TinyBrains checkpoints against immutable benchmark opponents."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import re
@@ -233,7 +234,7 @@ def evaluate(checkpoint, digest, suite, work, *, on_result=None):
         return _evaluate(checkpoint, digest, suite, work, on_result=on_result)
 
 
-def _evaluate(checkpoint, digest, suite, work, *, on_result=None):
+def _evaluate(checkpoint, digest, suite, work, *, on_result=None, workers=1):
     from ants_mapoca.artifacts import export
     from ants_mapoca.runtime import STARTER, configure, dump, run_cli
     from ants_mapoca.season import board_path
@@ -263,9 +264,9 @@ def _evaluate(checkpoint, digest, suite, work, *, on_result=None):
         mixed_pins_ok(suite["opponents"], None)
     else:
         verify_opponent(suite, fixed)
-    replay_root = work / "replays"
-    match_file = work / "match.json"
-    wins = trials = 0
+    if type(workers) is not int or not 1 <= workers <= 2:
+        raise ValueError("TinyBrains referee concurrency exceeds the evaluator CPU budget.")
+    jobs = []
     for map_index, board in enumerate(suite["maps"]):
         seats = board_seats(board)
         # The pinned cartridge ships basic-tiny-2p by name. Season boards
@@ -288,8 +289,8 @@ def _evaluate(checkpoint, digest, suite, work, *, on_result=None):
                            for index in range(seats)] if mixed else
                           [candidate if index == seat else fixed
                            for index in range(seats)])
-                match = f"heldout-{trials}"
-                dump(match_file, {
+                match = f"heldout-{len(jobs)}"
+                definition = {
                     "game": "ants", "vars": {"max_turns": suite["max_turns"]},
                     "rows": [{
                         "id": match, "seed": seed, "map": match_map, "seat_count": seats,
@@ -299,30 +300,73 @@ def _evaluate(checkpoint, digest, suite, work, *, on_result=None):
                                        seats_opponents[index]["id"] if mixed else opponent)}
                                   for index, model in enumerate(models)],
                     }],
-                })
-                transcript = work / "match-output.txt"
-                run_cli([match_file, "--out", replay_root, "--verbose"], timeout=180, log=transcript)
-                output = transcript.read_text(encoding="utf-8").lower()
-                if any(term in output for term in ("strike", "forfeit", "timed out", "inference error")):
-                    raise ValueError("TinyBrains match reported an execution error.")
-                replay = json.loads(read_bounded(replay_root / f"{match}.json", 32 * 1024 * 1024))
-                ranks = replay["engine_ranks"]
-                if not isinstance(ranks, list) or len(ranks) != seats or any(
-                        type(rank) is not int for rank in ranks):
-                    raise ValueError("TinyBrains replay has invalid engine ranks.")
-                best = min(ranks)
-                outcome = ("win" if ranks[seat] == best and ranks.count(best) == 1
-                           else "draw" if ranks[seat] == best else "loss")
-                wins += outcome == "win"
-                trials += 1
-                if on_result is not None:
-                    on_result({"map": board, "seed": seed, "player_count": seats,
-                               "candidate_seat": seat,
-                               "placement": 1 + sum(rank < ranks[seat] for rank in ranks),
-                               "opponent": opponent, "outcome": outcome,
-                               "opponent_roster": [row["id"] for row in roster] if mixed else [opponent] * (seats - 1),
-                               "ranks": ranks, "scores": replay.get("scores"),
-                               "turns": replay.get("turns")})
+                }
+                jobs.append((match, definition, board, seed, seats, seat, roster))
+
+    def play(job):
+        match, definition, board, seed, seats, seat, roster = job
+        # Separate files and replay directories for concurrent referee
+        # processes. Candidate and opponent artifacts are read-only inputs.
+        # Preserve the direct audit's existing sequential workspace layout.
+        folder = work / match if workers > 1 else work
+        match_file = folder / "match.json"
+        replay_root = folder / "replays"
+        dump(match_file, definition)
+        transcript = folder / "match-output.txt"
+        run_cli([match_file, "--out", replay_root, "--verbose"], timeout=180, log=transcript)
+        output = transcript.read_text(encoding="utf-8").lower()
+        if any(term in output for term in ("strike", "forfeit", "timed out", "inference error")):
+            raise ValueError("TinyBrains match reported an execution error.")
+        replay = json.loads(read_bounded(replay_root / f"{match}.json", 32 * 1024 * 1024))
+        ranks = replay["engine_ranks"]
+        if not isinstance(ranks, list) or len(ranks) != seats or any(
+                type(rank) is not int for rank in ranks):
+            raise ValueError("TinyBrains replay has invalid engine ranks.")
+        best = min(ranks)
+        outcome = ("win" if ranks[seat] == best and ranks.count(best) == 1
+                   else "draw" if ranks[seat] == best else "loss")
+        return {"map": board, "seed": seed, "player_count": seats,
+                "candidate_seat": seat,
+                "placement": 1 + sum(rank < ranks[seat] for rank in ranks),
+                "opponent": opponent, "outcome": outcome,
+                "opponent_roster": [row["id"] for row in roster] if mixed else [opponent] * (seats - 1),
+                "ranks": ranks, "scores": replay.get("scores"),
+                "turns": replay.get("turns")}
+
+    wins = trials = 0
+
+    def record(result):
+        nonlocal wins, trials
+        wins += result["outcome"] == "win"
+        trials += 1
+        if on_result is not None:
+            on_result(result)
+
+    if workers == 1:
+        for job in jobs:
+            record(play(job))
+    else:
+        # Each native invocation is already single-threaded by run_cli.
+        # Keep at most one match per allocated CPU in flight, and aggregate
+        # outcomes in the original suite order on the calling thread.
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            pending = []
+            next_job = iter(jobs)
+            for _ in range(workers):
+                job = next(next_job, None)
+                if job is not None:
+                    pending.append(pool.submit(play, job))
+            try:
+                while pending:
+                    result = pending.pop(0).result()
+                    record(result)
+                    job = next(next_job, None)
+                    if job is not None:
+                        pending.append(pool.submit(play, job))
+            except BaseException:
+                for future in pending:
+                    future.cancel()
+                raise
     if mixed:
         mixed_pins_ok(suite["opponents"], None)
     else:
@@ -393,7 +437,11 @@ def evaluate_with_metrics(checkpoint, digest, suite, work, *,
                 by_opponent[opponent][key] += 1
 
     with pinned_runtime("tinybrains", suite, use_current=current_runtime) as runtime_sha256:
-        wins, trials = _evaluate(checkpoint, digest, suite, work, on_result=observe)
+        if current_runtime:
+            wins, trials = _evaluate(checkpoint, digest, suite, work,
+                                     on_result=observe, workers=2)
+        else:
+            wins, trials = _evaluate(checkpoint, digest, suite, work, on_result=observe)
     expected = suite_trials(suite)
     if trials != expected or wins != counts["win"] or sum(counts.values()) != trials:
         raise ValueError("Unexpected TinyBrains independent match trial counts.")
