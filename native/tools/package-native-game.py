@@ -542,9 +542,6 @@ def package_game_library(
                     )
             elif data.get("collision_matrix") or data.get("stage_palette"):
                 raise ValueError("native legacy Stage assets must include both matrix and palette")
-        elif kind == "stock_starting_settings":
-            if stock_starting_settings(data) != data:
-                raise ValueError("packaged stock starting settings contain unrelated fields")
         elif kind not in ("scene", "stage_asset"):
             raise ValueError(f"Unknown native package asset kind: {kind}")
         # A custom library can be named library.json, but the packaged
@@ -1212,6 +1209,9 @@ def verify_native_package(directory: Path) -> dict:
         elif kind == "stock_collision_matrix":
             if stock_collision_matrix(data) != data:
                 raise ValueError("packaged stock collision matrix contains unrelated fields")
+        elif kind == "stock_starting_settings":
+            if stock_starting_settings(data) != data:
+                raise ValueError("packaged stock starting settings contain unrelated fields")
         elif kind not in ("scene", "stage_asset"):
             raise ValueError("unknown packaged native JSON dependency")
     validate_packaged_unlocks(games, {
