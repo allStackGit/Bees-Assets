@@ -2139,6 +2139,7 @@ const USAGE: &str = "Usage: bees [play|run|serve] <run.json> [--output-dir <new-
        bees import-unity-controls <user-settings.json>
        bees import-unity-progress <user-progress.json> --output-dir <library-saves>
        bees import-unity-freeplay <levels.json> --level <id> --template <run.json> --output-dir <library-saves> [--keep-template-obstacles] [--enemy-squads <squads.json> --enemy-fleet <fleet.json>]
+           [--player-squads <squads.json> --player-fleet <fleet.json> --deploy <id,id,...>]
        bees import-unity-fleet-history <catalog.json> --output-dir <new-career-dir> --side <1|2> --fleet <fleet.json> --squads <squads.json> [--restore-owned] [--progress <user-progress.json> [--resume [--outcomes <level-outcomes.json>]]]
        bees build <catalog.json> --output-dir <battle-runs> --side <n> --ship-type <n> --squad <saved-id>
        bees build-batch <catalog.json> --output-dir <battle-runs> --side <1|2> --ship-type <n> --squad <saved-id|0> --count <1-256>
@@ -2714,6 +2715,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         let mut keep_obstacles = false;
         let mut enemy_squads = None;
         let mut enemy_fleet = None;
+        let mut player_squads = None;
+        let mut player_fleet = None;
+        let mut deploy = None;
         while let Some(flag) = args.next() {
             match flag.to_str() {
                 Some("--keep-template-obstacles") if !keep_obstacles => keep_obstacles = true,
@@ -2721,15 +2725,37 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     enemy_squads = Some(PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?)),
                 Some("--enemy-fleet") if enemy_fleet.is_none() =>
                     enemy_fleet = Some(PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?)),
+                Some("--player-squads") if player_squads.is_none() =>
+                    player_squads = Some(PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?)),
+                Some("--player-fleet") if player_fleet.is_none() =>
+                    player_fleet = Some(PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?)),
+                Some("--deploy") if deploy.is_none() => {
+                    let input = args.next().ok_or_else(|| invalid(USAGE))?;
+                    let input = input.to_str().ok_or_else(|| invalid("invalid Unity squad ID list"))?;
+                    let mut ids = Vec::new();
+                    for value in input.split(',') {
+                        ids.push(value.trim().parse::<i64>()
+                            .map_err(|error| contextual("invalid Unity squad ID", error))?);
+                        if ids.len() > 4096 { return Err(invalid("too many selected Unity squads").into()); }
+                    }
+                    deploy = Some(ids);
+                }
                 _ => return Err(invalid(USAGE).into()),
             }
         }
         let external = match (enemy_squads.as_deref(), enemy_fleet.as_deref()) {
-            (Some(squads), Some(fleet)) => Some(unity_freeplay::ExternalOpposition { squads, fleet }),
+            (Some(squads), Some(fleet)) => Some(unity_freeplay::FleetFiles { squads, fleet }),
             (None, None) => None,
             _ => return Err(invalid("external Unity opposition needs both squad and fleet files").into()),
         };
-        unity_freeplay::import(&source, level, &template, &output, keep_obstacles, external)?;
+        let player = match (player_squads.as_deref(), player_fleet.as_deref(), deploy.as_deref()) {
+            (Some(squads), Some(fleet), Some(squad_ids)) => Some(unity_freeplay::PlayerDeployment {
+                files: unity_freeplay::FleetFiles { squads, fleet }, squad_ids,
+            }),
+            (None, None, None) => None,
+            _ => return Err(invalid("Unity player deployment needs --player-squads, --player-fleet and --deploy").into()),
+        };
+        unity_freeplay::import(&source, level, &template, &output, keep_obstacles, external, player)?;
         return Ok(());
     }
     if first == "import-unity-fleet-history" {

@@ -91,7 +91,7 @@ struct ExternalFleetShip {
     dead: u8,
 }
 
-pub(super) struct ExternalOpposition<'a> {
+pub(super) struct FleetFiles<'a> {
     pub squads: &'a Path,
     pub fleet: &'a Path,
 }
@@ -108,7 +108,64 @@ impl SourceColor {
     }
 }
 
-struct OpponentMatch<'a> {
+fn resolve_saved_squads(
+    squad_list: &mut Vec<SourceSquad>, ids: &[i64], side: i32, files: FleetFiles<'_>,
+    ships: &bees_sim::ship_assets::ShipAssetCatalog,
+) -> Result<usize, Box<dyn Error>> {
+    let mut squads = HashMap::new();
+    for squad in super::unity_library_progress::read_json::<Vec<SourceSquad>>(files.squads, 16 * 1024 * 1024)? {
+        let id = squad.id.ok_or_else(|| invalid("external Unity SavedSquad has no Id"))?;
+        if squads.insert(id, squad).is_some() {
+            return Err(invalid("external Unity squad library contains duplicate IDs").into());
+        }
+    }
+    let mut fleet = HashMap::new();
+    for ship in super::unity_library_progress::read_json::<Vec<ExternalFleetShip>>(files.fleet, 16 * 1024 * 1024)? {
+        if ship.dead > 1 || ships.by_type(ship.kind).is_none() || fleet.insert(ship.id, ship).is_some() {
+            return Err(invalid("external Unity fleet has a duplicate or invalid hull").into());
+        }
+    }
+    let mut squad_ids = squad_list.iter().filter_map(|squad| squad.id).collect::<HashSet<_>>();
+    let mut active_hulls = squad_list.iter().flat_map(|squad| &squad.ships)
+        .filter_map(|ship| ship.fleet_id).collect::<HashSet<_>>();
+    let prior_count = squad_list.len();
+    for id in ids.iter().copied() {
+        if !squad_ids.insert(id) {
+            return Err(invalid(format!("Unity saved squad {id} occurs more than once")).into());
+        }
+        let mut squad = squads.remove(&id)
+            .ok_or_else(|| invalid(format!("external Unity saved squad {id} was not found")))?;
+        if squad.side != side {
+            return Err(invalid(format!("external Unity saved squad {id} belongs to the wrong faction")).into());
+        }
+        let mut living = Vec::new();
+        for ship in squad.ships {
+            let fleet_id = ship.fleet_id.ok_or_else(|| invalid("external Unity squad member has no FleetId"))?;
+            let record = fleet.get(&fleet_id)
+                .ok_or_else(|| invalid(format!("external Unity FleetShip {fleet_id} was not found")))?;
+            if ships.by_type(record.kind).is_none_or(|kind| kind.name != ship.ship_type) {
+                return Err(invalid(format!("external Unity FleetShip {fleet_id} changed ship class")).into());
+            }
+            if record.dead == 1 { continue; }
+            if !active_hulls.insert(fleet_id) {
+                return Err(invalid(format!("external Unity FleetShip {fleet_id} is assigned twice")).into());
+            }
+            living.push(ship);
+        }
+        // LevelConstructor omits empty squads after filtering deaths.
+        if living.is_empty() { continue; }
+        squad.ships = living;
+        squad_list.push(squad);
+    }
+    Ok(squad_list.len() - prior_count)
+}
+
+pub(super) struct PlayerDeployment<'a> {
+    pub files: FleetFiles<'a>,
+    pub squad_ids: &'a [i64],
+}
+
+struct SquadMatch<'a> {
     item_id: i64,
     saved: &'a SourceSquad,
     ships: Vec<(i64, &'a SourceShip)>,
@@ -149,65 +206,9 @@ impl SourceLevel {
         Ok(())
     }
 
-    fn resolve_external_opposition(
-        &mut self, files: Option<ExternalOpposition<'_>>, ships: &bees_sim::ship_assets::ShipAssetCatalog,
-    ) -> Result<usize, Box<dyn Error>> {
-        if self.enemy_existing_squads.is_empty() { return Ok(0); }
-        let files = files.ok_or_else(|| invalid(
-            "saved Unity opponents reference external IDs and require --enemy-squads and --enemy-fleet",
-        ))?;
-        let mut squads = HashMap::new();
-        for squad in super::unity_library_progress::read_json::<Vec<SourceSquad>>(files.squads, 16 * 1024 * 1024)? {
-            let id = squad.id.ok_or_else(|| invalid("external Unity SavedSquad has no Id"))?;
-            if squads.insert(id, squad).is_some() {
-                return Err(invalid("external Unity squad library contains duplicate IDs").into());
-            }
-        }
-        let mut fleet = HashMap::new();
-        for ship in super::unity_library_progress::read_json::<Vec<ExternalFleetShip>>(files.fleet, 16 * 1024 * 1024)? {
-            if ship.dead > 1 || ships.by_type(ship.kind).is_none() || fleet.insert(ship.id, ship).is_some() {
-                return Err(invalid("external Unity fleet has a duplicate or invalid hull").into());
-            }
-        }
-        let mut squad_ids = self.enemy_squads.iter().filter_map(|squad| squad.id).collect::<HashSet<_>>();
-        let mut active_hulls = self.enemy_squads.iter().flat_map(|squad| &squad.ships)
-            .filter_map(|ship| ship.fleet_id).collect::<HashSet<_>>();
-        let mut added = 0;
-        for id in self.enemy_existing_squads.drain(..) {
-            if !squad_ids.insert(id) {
-                return Err(invalid(format!("Unity opponent squad {id} occurs more than once")).into());
-            }
-            let mut squad = squads.remove(&id)
-                .ok_or_else(|| invalid(format!("external Unity opponent squad {id} was not found")))?;
-            if squad.side != self.side {
-                return Err(invalid(format!("external Unity opponent squad {id} belongs to the wrong faction")).into());
-            }
-            let mut living = Vec::new();
-            for ship in squad.ships {
-                let fleet_id = ship.fleet_id.ok_or_else(|| invalid("external Unity squad member has no FleetId"))?;
-                let record = fleet.get(&fleet_id)
-                    .ok_or_else(|| invalid(format!("external Unity FleetShip {fleet_id} was not found")))?;
-                if ships.by_type(record.kind).is_none_or(|kind| kind.name != ship.ship_type) {
-                    return Err(invalid(format!("external Unity FleetShip {fleet_id} changed ship class")).into());
-                }
-                if record.dead == 1 { continue; }
-                if !active_hulls.insert(fleet_id) {
-                    return Err(invalid(format!("external Unity FleetShip {fleet_id} is assigned twice")).into());
-                }
-                living.push(ship);
-            }
-            // LevelConstructor omits empty squads after filtering deaths.
-            if living.is_empty() { continue; }
-            squad.ships = living;
-            self.enemy_squads.push(squad);
-            added += 1;
-        }
-        Ok(added)
-    }
-
     fn match_opposition(
         &self, scene: &NativePhysicalScene, assets: &bees_host::scene_assets::NativeSceneAssets,
-    ) -> io::Result<Vec<OpponentMatch<'_>>> {
+    ) -> io::Result<Vec<SquadMatch<'_>>> {
         let ships = scene.entities.iter().filter_map(|entity| match entity {
             NativeAuthoredEntity::Ship(ship) if !ship.vitals.is_dead() =>
                 Some((ship.entity_id, ship.ship_type)),
@@ -246,7 +247,7 @@ impl SourceLevel {
                 let id = available.get_mut(&kind).and_then(VecDeque::pop_front).ok_or_else(mismatch)?;
                 Ok((id, ship))
             }).collect::<io::Result<Vec<_>>>()?;
-            matched.push(OpponentMatch { item_id: authored.item_id, saved: squad, ships: slots });
+            matched.push(SquadMatch { item_id: authored.item_id, saved: squad, ships: slots });
         }
         if matched.is_empty() || candidates.values().any(|squads| !squads.is_empty()) {
             return Err(mismatch());
@@ -287,7 +288,7 @@ fn apply_squad_settings(squad: &mut Value, saved: &SourceSquad, slowest: Option<
     Ok(())
 }
 
-fn apply_opposition(document: &mut Value, squads: &[OpponentMatch<'_>]) -> io::Result<usize> {
+fn apply_saved_squad_settings(document: &mut Value, squads: &[SquadMatch<'_>]) -> io::Result<usize> {
     let ships_by_id = document["ships"].as_array().ok_or_else(|| invalid("native template has no ships"))?
         .iter().enumerate().filter_map(|(index, ship)| ship["entity_id"].as_i64().map(|id| (id, index)))
         .collect::<HashMap<_, _>>();
@@ -377,8 +378,8 @@ fn move_fleet(document: &mut Value, scene: &NativePhysicalScene, side: i32, poin
     Ok(())
 }
 
-struct RebuiltOpposition<'a> {
-    matches: Vec<OpponentMatch<'a>>,
+struct RebuiltFleet<'a> {
+    matches: Vec<SquadMatch<'a>>,
     retired_squads: HashSet<i64>,
     retired_ships: HashSet<i64>,
     new_owners: HashSet<i64>,
@@ -404,13 +405,13 @@ fn configured_roster_edits(layout: &Value) -> bool {
 
 fn clone_hull(
     source: &Value, id: i64, next_ship: &mut i64, position: [f32; 2], offset: [f32; 2],
-    parent: Option<i64>,
+    parent: Option<i64>, user_controlled: bool,
 ) -> io::Result<Value> {
     let mut ship = source.clone();
     ship["entity_id"] = json!(id);
     ship["fleet_ship_id"] = json!(id);
     ship["persistent_fleet"] = json!(parent.is_none());
-    ship["user_controlled"] = json!(false);
+    ship["user_controlled"] = json!(user_controlled);
     ship["position"] = json!(position);
     ship["formation_offset"] = json!(offset);
     if ship["special_weapon"].is_object() {
@@ -432,16 +433,17 @@ fn position(value: &Value, field: &str) -> io::Result<[f32; 2]> {
     Ok([read(0_usize)?, read(1_usize)?])
 }
 
-fn rebuild_opposition<'a>(
-    level: &'a SourceLevel, document: &mut Value, scene: &NativePhysicalScene,
-    assets: &bees_host::scene_assets::NativeSceneAssets, run: &RunConfig,
+fn rebuild_fleet<'a>(
+    saved_squads: &'a [SourceSquad], side: i32, document: &mut Value, scene: &NativePhysicalScene,
+    assets: &bees_host::scene_assets::NativeSceneAssets, next_squad: i64,
     layout: &bees_host::unity_scene_snapshot::NativeLevelLayout,
-) -> io::Result<RebuiltOpposition<'a>> {
+) -> io::Result<RebuiltFleet<'a>> {
     if configured_roster_edits(&document["layout"]) ||
         configured_roster_edits(&serde_json::to_value(layout).map_err(io::Error::other)?)
     {
-        return Err(invalid("opponent reconstruction requires physical hulls in the native scene"));
+        return Err(invalid("fleet reconstruction requires physical hulls in the native scene"));
     }
+    let user_controlled = authored_freeplay_side(scene) == Some(side);
     let ships = document["ships"].as_array().ok_or_else(|| invalid("native template has no ships"))?;
     let squads = document["squads"].as_array().ok_or_else(|| invalid("native template has no squads"))?;
     let all_ships = || ships.iter().chain(document["fleet_templates"].as_array().into_iter().flatten());
@@ -467,7 +469,7 @@ fn rebuild_opposition<'a>(
     }
     for ship in all_ships() {
         let id = ship["entity_id"].as_i64().expect("validated native hull identity");
-        if ship["side"].as_i64() != Some(i64::from(level.side)) ||
+        if ship["side"].as_i64() != Some(i64::from(side)) ||
             !ship["policy"].is_null() || ship["health"] != ship["max_health"] ||
             ship["mined_cargo"].as_i64().unwrap_or(0) != 0 || carrier_parent(ship).is_some()
         {
@@ -484,7 +486,7 @@ fn rebuild_opposition<'a>(
         }
         prototypes.entry(kind).or_insert(ship);
     }
-    let mut retired_ships = scene.freeplay_squad_pool(level.side, true).into_iter()
+    let mut retired_ships = scene.freeplay_squad_pool(side, !user_controlled).into_iter()
         .flat_map(|squad| squad.members.iter().copied()).collect::<HashSet<_>>();
     let children = ships.iter().filter(|ship| carrier_parent(ship)
         .is_some_and(|parent| retired_ships.contains(&parent)))
@@ -494,7 +496,7 @@ fn rebuild_opposition<'a>(
     for squad in squads {
         let members = squad["members"].as_array().ok_or_else(|| invalid("native squad has no member list"))?;
         if members.iter().filter_map(Value::as_i64).any(|id| retired_ships.contains(&id)) {
-            if squad["side"].as_i64() != Some(i64::from(level.side)) ||
+            if squad["side"].as_i64() != Some(i64::from(side)) ||
                 members.iter().any(|id| id.as_i64().is_none_or(|id| !retired_ships.contains(&id)))
             {
                 return Err(invalid("opposing fleet shares a squad with an unrelated authored hull"));
@@ -512,15 +514,15 @@ fn rebuild_opposition<'a>(
         .chain(layout.add_static_polygons.iter().map(|polygon| polygon.entity_id))
         .max().unwrap_or(0);
     let mut last_squad = all_squads().filter_map(|squad| squad["item_id"].as_i64())
-        .max().unwrap_or(0).max(run.next_squad_item_id.saturating_sub(1));
+        .max().unwrap_or(0).max(next_squad.saturating_sub(1));
     let unit_catalog = assets.ship_catalog();
     let homes = document["starting_positions"].as_array()
         .ok_or_else(|| invalid("native template has no faction homes"))?;
-    let home = homes.get((level.side - 1) as usize)
-        .ok_or_else(|| invalid("native template has no opposing home"))?;
+    let home = homes.get((side - 1) as usize)
+        .ok_or_else(|| invalid("native template has no faction home"))?;
     let home = [home[0].as_f64().unwrap_or(f64::NAN) as f32, home[1].as_f64().unwrap_or(f64::NAN) as f32];
     if !home.into_iter().all(f32::is_finite) {
-        return Err(invalid("native opposing home is invalid"));
+        return Err(invalid("native faction home is invalid"));
     }
     let mut generated_ships = Vec::new();
     let mut generated_squads = Vec::new();
@@ -531,16 +533,16 @@ fn rebuild_opposition<'a>(
     let mut row_y = home[1];
     let mut row_top = 0.0_f32;
     let mut column = 0_usize;
-    for squad in &level.enemy_squads {
-        if squad.side != level.side || squad.ships.is_empty() {
-            return Err(invalid("saved Unity opponents must have nonempty squads of the saved faction"));
+    for (index, squad) in saved_squads.iter().enumerate() {
+        if squad.side != side || squad.ships.is_empty() {
+            return Err(invalid("saved Unity fleets must have nonempty squads of the saved faction"));
         }
         let mut row = Vec::new();
         for ship in &squad.ships {
             let kind = unit_catalog.ships().iter().find(|asset| asset.name == ship.ship_type)
                 .map(|asset| asset.ship_type).ok_or_else(|| invalid("saved Unity opponent has an unknown ship class"))?;
             let source = prototypes.get(&kind).copied().ok_or_else(|| invalid(format!(
-                "native template lacks an authored opposition hull for {}", ship.ship_type,
+                "native template lacks an authored hull on the selected faction for {}", ship.ship_type,
             )))?;
             let slot = ship.offset.ok_or_else(|| invalid("reconstructed Unity hull needs its saved slot"))?.coordinates();
             let size = unit_catalog.sprite_size(kind).ok_or_else(|| invalid("opponent lacks its original hull dimensions"))?;
@@ -561,7 +563,7 @@ fn rebuild_opposition<'a>(
             else if column % 2 == 0 { right + 10.0 - min[0] }
             else { left - 10.0 - max[0] };
         if x + min[0] < scene.bounds.min.x || x + max[0] > scene.bounds.max.x {
-            if column == 0 { return Err(invalid("saved enemy formation exceeds native Stage width")); }
+            if column == 0 { return Err(invalid("saved Unity formation exceeds native Stage width")); }
             row_y = row_top + 20.0 - min[1];
             x = home[0];
             column = 0;
@@ -569,7 +571,7 @@ fn rebuild_opposition<'a>(
         if x + min[0] < scene.bounds.min.x || x + max[0] > scene.bounds.max.x ||
             row_y + min[1] < scene.bounds.min.y || row_y + max[1] > scene.bounds.max.y
         {
-            return Err(invalid("saved enemy formation exceeds the authored Stage bounds"));
+            return Err(invalid("saved Unity formation exceeds the authored Stage bounds"));
         }
         if column == 0 {
             left = x + min[0];
@@ -587,7 +589,7 @@ fn rebuild_opposition<'a>(
         for (saved, source, slot, _) in row {
             let id = next_identity(&mut last_ship)?;
             let at = [x + slot[0], row_y + slot[1]];
-            generated_ships.push(clone_hull(source, id, &mut last_ship, at, slot, None)?);
+            generated_ships.push(clone_hull(source, id, &mut last_ship, at, slot, None, user_controlled)?);
             main.push((id, saved));
             if source["ship_type"] == 5 {
                 let source_id = source["entity_id"].as_i64()
@@ -602,25 +604,33 @@ fn rebuild_opposition<'a>(
                         let slot = position(child, "formation_offset")?;
                         let start = position(child, "position")?;
                         let at_child = [at[0] + start[0] - origin[0], at[1] + start[1] - origin[1]];
-                        generated_ships.push(clone_hull(child, id_child, &mut last_ship, at_child, slot, Some(id))?);
+                        generated_ships.push(clone_hull(child, id_child, &mut last_ship, at_child, slot, Some(id), user_controlled)?);
                         deck.push(id_child);
                     }
                     decks.push((next_identity(&mut last_squad)?, deck));
                 }
             }
         }
-        let squad_json = |id, members, is_carrier| json!({
-            "item_id": id, "side": level.side, "members": members,
-            "shooting_strategy_id": 1, "is_carrier_squad": is_carrier,
-        });
+        let squad_json = |id, members, is_carrier: bool| {
+            let mut squad = json!({
+                "item_id": id, "side": side, "members": members,
+                "shooting_strategy_id": 1, "is_carrier_squad": is_carrier,
+                "user_controlled": user_controlled, "can_accept_input": user_controlled,
+            });
+            if user_controlled && !is_carrier {
+                squad["hotkey_number"] = json!(index + 1);
+                squad["original_squad_count"] = json!(saved_squads.len());
+            }
+            squad
+        };
         generated_squads.push(squad_json(item, main.iter().map(|(id, _)| *id).collect::<Vec<_>>(), false));
         new_owners.insert(item);
         for (deck_id, members) in decks {
             generated_squads.push(squad_json(deck_id, members, true));
             new_owners.insert(deck_id);
         }
-        matches.push(OpponentMatch { item_id: item, saved: squad, ships: main });
-        if generated_ships.len() > 4096 { return Err(invalid("saved opposing fleet exceeds 4096 hulls")); }
+        matches.push(SquadMatch { item_id: item, saved: squad, ships: main });
+        if generated_ships.len() > 4096 { return Err(invalid("saved Unity fleet exceeds 4096 hulls")); }
     }
     let next_squad = next_identity(&mut last_squad)?;
     let ships = document["ships"].as_array_mut().expect("validated native ship list");
@@ -629,12 +639,12 @@ fn rebuild_opposition<'a>(
     let squads = document["squads"].as_array_mut().expect("validated native squad list");
     squads.retain(|squad| squad["item_id"].as_i64().is_none_or(|id| !retired_squads.contains(&id)));
     squads.extend(generated_squads);
-    Ok(RebuiltOpposition { matches, retired_squads, retired_ships, new_owners, next_squad })
+    Ok(RebuiltFleet { matches, retired_squads, retired_ships, new_owners, next_squad })
 }
 
 pub(super) fn import(
     source: &Path, level_id: i64, template: &Path, save_root: &Path, keep_template_obstacles: bool,
-    external: Option<ExternalOpposition<'_>>,
+    external: Option<FleetFiles<'_>>, player: Option<PlayerDeployment<'_>>,
 ) -> Result<PathBuf, Box<dyn Error>> {
     let library: SourceLibrary = super::unity_library_progress::read_json(source, 16 * 1024 * 1024)?;
     let mut matches = library.levels.into_iter().filter(|level| level.id == level_id);
@@ -677,7 +687,25 @@ pub(super) fn import(
         return Err(invalid("the native template must be an elimination battle with the saved player faction").into());
     }
     level.check_backdrop(&scene)?;
-    let external_squads = level.resolve_external_opposition(external, stage.ship_catalog())?;
+    let player_side = 3 - level.side;
+    let external_squads = if level.enemy_existing_squads.is_empty() {
+        0
+    } else {
+        let files = external.ok_or_else(|| invalid(
+            "saved Unity opponents reference external IDs and require --enemy-squads and --enemy-fleet",
+        ))?;
+        resolve_saved_squads(&mut level.enemy_squads, &level.enemy_existing_squads,
+            level.side, files, stage.ship_catalog())?
+    };
+    let player_squads = player.map(|selection| {
+        let mut squads = Vec::new();
+        resolve_saved_squads(&mut squads, selection.squad_ids, player_side,
+            selection.files, stage.ship_catalog())?;
+        if squads.is_empty() {
+            return Err(invalid("selected Unity player squads contain no living ships").into());
+        }
+        Ok::<_, Box<dyn Error>>(squads)
+    }).transpose()?;
     if level.enemy_squads.is_empty() {
         return Err(invalid("saved Unity opposition needs at least one living squad").into());
     }
@@ -752,7 +780,8 @@ pub(super) fn import(
     move_fleet(&mut scene_json, &scene, 3 - level.side, level.user_starting_position)?;
     move_fleet(&mut scene_json, &scene, level.side, level.ai_starting_position)?;
     let rebuilt = if level.match_opposition(&scene, &stage).is_err() {
-        Some(rebuild_opposition(&level, &mut scene_json, &scene, &stage, &config, &layout)?)
+        Some(rebuild_fleet(&level.enemy_squads, level.side, &mut scene_json, &scene,
+            &stage, config.next_squad_item_id, &layout)?)
     } else { None };
     let direct;
     let opposition = if let Some(plan) = &rebuilt {
@@ -762,7 +791,15 @@ pub(super) fn import(
         direct = level.match_opposition(&scene, &stage)?;
         direct.as_slice()
     };
-    let restored_slots = apply_opposition(&mut scene_json, opposition)?;
+    let restored_slots = apply_saved_squad_settings(&mut scene_json, opposition)?;
+    let player_plan = player_squads.as_ref().map(|squads| {
+        let next = rebuilt.as_ref().map_or(config.next_squad_item_id, |plan| plan.next_squad);
+        rebuild_fleet(squads, player_side, &mut scene_json, &scene, &stage, next, &layout)
+    }).transpose()?;
+    if let Some(plan) = &player_plan {
+        document["next_squad_item_id"] = json!(plan.next_squad);
+        apply_saved_squad_settings(&mut scene_json, &plan.matches)?;
+    }
 
     let scene_bytes = serde_json::to_vec(&scene_json)?;
     if scene_bytes.len() > 4 * 1024 * 1024 {
@@ -789,14 +826,45 @@ pub(super) fn import(
         .ok_or_else(|| invalid("converted FreePlay run has no level"))?;
     let result = parse_frozen_freeplay_scene(&variant, &final_level, &stage)?;
     level.match_opposition(&result, &stage)?;
-    if let Some(plan) = &rebuilt {
-        final_level.scripted_queues.retain(|queue| !plan.retired_squads.contains(&queue.squad_item_id));
-        if final_level.scripted_queues.iter().any(|queue|
-            super::freeplay_queue_references_omission(queue, &plan.retired_squads, &plan.retired_ships))
-        {
-            return Err(invalid("player-side script refers to a replaced opposing hull or squad").into());
+    if let Some(plan) = &player_plan {
+        if authored_freeplay_side(&result) != Some(player_side) {
+            return Err(invalid("restored Unity fleet lost its player command authority").into());
         }
-        super::add_freeplay_ai_orders(&mut final_level.scripted_queues, &result, &plan.new_owners);
+        let deployed = result.freeplay_deployable_squads(player_side).into_iter()
+            .map(|squad| (squad.item_id, squad)).collect::<HashMap<_, _>>();
+        if plan.matches.iter().any(|restored|
+            deployed.get(&restored.item_id).is_none_or(|actual|
+                !actual.player_permissions.can_accept_input ||
+                !actual.members.iter().copied().eq(restored.ships.iter().map(|(id, _)| *id))))
+        {
+            return Err(invalid("restored Unity player squad membership differs from the saved roster").into());
+        }
+    }
+    if rebuilt.is_some() || player_plan.is_some() {
+        let retired_squads = rebuilt.iter().chain(&player_plan)
+            .flat_map(|plan| plan.retired_squads.iter().copied()).collect::<HashSet<_>>();
+        let retired_ships = rebuilt.iter().chain(&player_plan)
+            .flat_map(|plan| plan.retired_ships.iter().copied()).collect::<HashSet<_>>();
+        let ai_owners = result.source_squads.iter().filter(|squad|
+            squad.side == level.side && !squad.player_permissions.user_controlled)
+            .map(|squad| squad.item_id).collect::<HashSet<_>>();
+        let mut needs_ai = rebuilt.as_ref().map_or_else(HashSet::new, |plan| plan.new_owners.clone());
+        final_level.scripted_queues.retain(|queue| {
+            if retired_squads.contains(&queue.squad_item_id) { return false; }
+            if ai_owners.contains(&queue.squad_item_id) &&
+                super::freeplay_queue_references_omission(queue, &retired_squads, &retired_ships)
+            {
+                needs_ai.insert(queue.squad_item_id);
+                return false;
+            }
+            true
+        });
+        if final_level.scripted_queues.iter().any(|queue|
+            super::freeplay_queue_references_omission(queue, &retired_squads, &retired_ships))
+        {
+            return Err(invalid("the Stage retains an authored order that refers to a replaced fleet").into());
+        }
+        super::add_freeplay_ai_orders(&mut final_level.scripted_queues, &result, &needs_ai);
         variant.run["levels"][0]["scripted_queues"] = serde_json::to_value(&final_level.scripted_queues)?;
     }
     if let Some(capacity) = final_level.supply_capacity {
@@ -818,6 +886,7 @@ pub(super) fn import(
         "rebuilt_opposition": rebuilt.is_some(),
         "resolved_external_opponent_squads": external_squads,
         "restored_opponent_slots": restored_slots,
+        "restored_player_squads": player_plan.as_ref().map_or(0, |plan| plan.matches.len()),
         "player_tsv": used, "saved_scaled_obstacles": layout.add_static_boxes.len(),
     }));
     Ok(manifest)
