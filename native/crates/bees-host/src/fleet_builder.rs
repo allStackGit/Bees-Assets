@@ -24,7 +24,9 @@ use bees_sim::geometry::Vec2;
 use bees_sim::ship_assets::ShipAssetCatalog;
 use serde_json::{json, Value};
 
-use super::unity_freeplay::{stock_collision_asteroids, SourceMap};
+use super::unity_freeplay::{
+    add_stock_named_terrain, stock_collision_asteroids, validate_fire_tank_contacts, SourceMap,
+};
 use super::{HiveMindConfig, RunConfig, OriginalGameSources, StockCarrierSquad, StockFreeplayPhysics};
 
 const SOURCE_SCENE: &str = include_str!("../../../examples/native-two-player.scene.json");
@@ -309,7 +311,7 @@ pub(super) const GAME_ID: &str = "fleet-skirmish";
 #[derive(Clone, Copy)]
 enum Terrain {
     Open, Original, Cover, DenseCover, RandomCover, PolygonCover,
-    AsteroidField, AsteroidStorm,
+    AsteroidField, AsteroidStorm, Named(&'static str, u32),
 }
 
 #[derive(Clone, Copy)]
@@ -848,7 +850,7 @@ pub(super) fn choose_for_preferred_side(
         return Ok(None);
     };
     let Some(fleet_sizes) = choose_sizes()? else { return Ok(None); };
-    let Some(terrain) = choose_terrain(fleet_sizes)? else { return Ok(None); };
+    let Some(terrain) = choose_terrain(fleet_sizes, sources.stock_physics.is_some())? else { return Ok(None); };
     let Some(map_background) = choose_planet()? else { return Ok(None); };
     let Some((arena_size, lethal_borders, original_map)) =
         choose_arena_size(terrain, map_background, sources.stock_physics.is_some())?
@@ -1056,7 +1058,7 @@ pub(super) fn choose_multiplayer(
         })
     } else { None };
     let Some(fleet_sizes) = choose_sizes()? else { return Ok(None); };
-    let Some(terrain) = choose_terrain(fleet_sizes)? else { return Ok(None); };
+    let Some(terrain) = choose_terrain(fleet_sizes, sources.stock_physics.is_some())? else { return Ok(None); };
     let Some(map_background) = choose_planet()? else { return Ok(None); };
     let Some((arena_size, lethal_borders, original_map)) =
         choose_arena_size(terrain, map_background, sources.stock_physics.is_some())?
@@ -1166,7 +1168,7 @@ pub(super) fn choose_benchmark(
 ) -> Result<Option<FleetChoice>, Box<dyn Error>> {
     let fighters = &sources.ships;
     let Some(fleet_sizes) = choose_sizes()? else { return Ok(None); };
-    let Some(terrain) = choose_terrain(fleet_sizes)? else { return Ok(None); };
+    let Some(terrain) = choose_terrain(fleet_sizes, sources.stock_physics.is_some())? else { return Ok(None); };
     let Some(map_background) = choose_planet()? else { return Ok(None); };
     let Some((arena_size, lethal_borders, original_map)) =
         choose_arena_size(terrain, map_background, sources.stock_physics.is_some())?
@@ -1342,13 +1344,15 @@ fn choose_mining_field(
         return Ok(Some(MiningField::Disabled));
     }
     let mut choices = vec![(MiningField::Disabled, "No mineral deposits", "")];
-    if original_map {
+    if original_map || matches!(terrain, Terrain::Named(..)) {
         choices.push((MiningField::Original, "Original mineral field",
             "  [1–5 deposits from the original palette]"));
     }
     // Original random cover exists only after World creation. The fixed
     // deposits require authored cover to resolve their clearance at setup.
-    if !(original_map && matches!(terrain, Terrain::RandomCover)) {
+    if !matches!(terrain, Terrain::Named(..)) &&
+        !(original_map && matches!(terrain, Terrain::RandomCover))
+    {
         choices.push((MiningField::Fixed(2), "Two mineable asteroids", ""));
         if spacious {
             choices.push((MiningField::Fixed(8), "Eight mineable asteroids", ""));
@@ -1818,11 +1822,19 @@ fn choose_arena_size(
         choices.push((Some(size), false, true, "Original planet map",
             "  [Original bounds, borders and camera zoom]"));
     }
-    let needs_large = matches!(terrain, Terrain::RandomCover | Terrain::PolygonCover);
+    let minimum = match terrain {
+        Terrain::Named(_, minimum) => minimum,
+        Terrain::RandomCover | Terrain::PolygonCover => 512,
+        _ => 0,
+    };
     let rows = choices.iter().map(|(size, _, _, title, status)| BattleMenuRow {
-        title, status, unlocked: size.is_some() || !needs_large,
+        title, status, unlocked: size.unwrap_or(0) >= minimum,
     }).collect::<Vec<_>>();
-    let mut selected = if stock { choices.len() - 1 } else { usize::from(needs_large) };
+    let mut selected = if stock && rows.last().is_some_and(|row| row.unlocked) {
+        choices.len() - 1
+    } else {
+        rows.iter().position(|row| row.unlocked).expect("large arena is available")
+    };
     Ok(select_library(&rows, &mut selected, false)?.map(|index| {
         let (size, lethal, original, _, _) = choices[index];
         (size, lethal, original)
@@ -1856,38 +1868,33 @@ fn choose_collision_asteroid_timer(stock: bool)
     Ok(select_library(&rows, &mut selected, false)?.map(|index| choices[index].0))
 }
 
-fn choose_terrain(fleet_sizes:[usize;2])
+fn choose_terrain(fleet_sizes: [usize; 2], stock: bool)
     -> Result<Option<Terrain>, Box<dyn Error>> {
-    let choices = [
-        ("Open field", "  [No static obstacles]"),
-        ("Classic duel", "  [Original minor cover]"),
-        ("Flanking cover", "  [Two physical obstacles]"),
-        ("Dense cover", "  [Four physical obstacles]"),
-        ("Random original cover", "  [1-10 physical source-sized box obstacles]"),
-        ("Polygon obstacle field", "  [Two original 208-vertex polygon colliders]"),
-        ("Moving asteroid field", "  [12 real source CollisionAsteroids]"),
-        ("Asteroid storm", "  [48 real source CollisionAsteroids and fragments]"),
+    let compact = fleet_sizes.into_iter().all(|size| size <= 16);
+    let mut choices = vec![
+        (Terrain::Open, "Open field", "  [No static obstacles]", true),
+        (Terrain::Original, "Classic duel", "  [Original minor cover]", true),
+        (Terrain::Cover, "Flanking cover", "  [Two physical obstacles]", true),
+        (Terrain::DenseCover, "Dense cover", "  [Four physical obstacles]", true),
+        (Terrain::RandomCover, "Random original cover", "  [Random box obstacles]", true),
+        (Terrain::PolygonCover, "Polygon obstacle field", "  [Two source polygon colliders]", compact),
+        (Terrain::AsteroidField, "Moving asteroid field", "  [12 collision asteroids]", true),
+        (Terrain::AsteroidStorm, "Asteroid storm", "  [48 collision asteroids]", true),
     ];
-    let rows = choices.iter().enumerate().map(|(index,(title,status))|
-        BattleMenuRow {
-            title,status,
-            // A 100x150 source hull is too large for compact maps and
-            // can intersect wide 64/128-ship spawn grids before physics.
-            unlocked:index!=5 || fleet_sizes.into_iter().all(|size|size<=16),
-        }).collect::<Vec<_>>();
-    let mut choice = 0;
-    Ok(select_library(&rows, &mut choice, false)?.map(|index|
-        match index {
-            0 => Terrain::Open,
-            1 => Terrain::Original,
-            2 => Terrain::Cover,
-            3 => Terrain::DenseCover,
-            4 => Terrain::RandomCover,
-            5 => Terrain::PolygonCover,
-            6 => Terrain::AsteroidField,
-            _ => Terrain::AsteroidStorm,
+    if stock {
+        for (name, size) in [("Maze", 512), ("Three Paths", 512), ("Forest", 512),
+            ("The Wall", 512), ("Bee-noculars", 512), ("Bluer Pastures", 512),
+            ("Minesweeper", 512), ("On the Defensive", 1024), ("On the Offensive", 1024),
+            ("Pressing Forward", 1024), ("Pushback", 512)]
+        {
+            choices.push((Terrain::Named(name, size), name, "  [Original obstacle layout]", true));
         }
-    ))
+    }
+    let rows = choices.iter().map(|(_, title, status, unlocked)| BattleMenuRow {
+        title, status, unlocked: *unlocked,
+    }).collect::<Vec<_>>();
+    let mut choice = 0;
+    Ok(select_library(&rows, &mut choice, false)?.map(|index| choices[index].0))
 }
 
 /// Reuse the existing source collider prefab, not an approximate visual
@@ -2415,6 +2422,109 @@ fn apply_native_arena(
         ),
     );
     Ok(())
+}
+
+/// Conservative clearance from the authored outlines. The runtime still
+/// uses the original polygons for all collisions and navigation.
+fn named_terrain_bounds(layout: &NativeLevelLayout) -> Vec<Aabb> {
+    fn world_bounds(position: [f32; 2], rotation_degrees: f32, vertices: &[[f32; 2]])
+        -> Option<Aabb>
+    {
+        let pose = Pose { position: Vec2::new(position[0], position[1]), rotation_degrees };
+        let points = vertices.iter().map(|&[x, y]| pose.transform_point(Vec2::new(x, y)))
+            .collect::<Vec<_>>();
+        Aabb::from_points(&points)
+    }
+    layout.add_static_boxes.iter().filter_map(|wall| {
+        world_bounds(wall.position, wall.rotation_degrees, wall.local_corners.as_ref()?)
+    }).chain(layout.add_static_polygons.iter().filter_map(|wall| {
+        world_bounds(wall.position, wall.rotation_degrees, wall.local_vertices.as_deref()?)
+    })).chain(layout.add_fire_tanks.iter().filter_map(|tank| {
+        world_bounds(tank.position, tank.rotation_degrees, &tank.local_vertices)
+    })).collect()
+}
+
+fn find_named_deployment(ships: &[Aabb], terrain: &[Aabb], area: Aabb) -> Option<Vec2> {
+    let first = *ships.first()?;
+    let fleet = ships.iter().fold(first, |fleet, ship| Aabb {
+        min: Vec2::new(fleet.min.x.min(ship.min.x), fleet.min.y.min(ship.min.y)),
+        max: Vec2::new(fleet.max.x.max(ship.max.x), fleet.max.y.max(ship.max.y)),
+    });
+    let min = area.min - fleet.min;
+    let max = area.max - fleet.max;
+    let valid = |offset: Vec2| {
+        offset.x >= min.x && offset.y >= min.y && offset.x <= max.x && offset.y <= max.y &&
+            ships.iter().all(|ship| {
+                let hull = Aabb { min: ship.min + offset, max: ship.max + offset };
+                terrain.iter().all(|wall| !hull.overlaps(*wall))
+            })
+    };
+    if valid(Vec2::new(0.0, 0.0)) {
+        return Some(Vec2::new(0.0, 0.0));
+    }
+    if min.x > max.x || min.y > max.y {
+        return None;
+    }
+    let axis = |min: f32, max: f32| {
+        let mut candidates = vec![min, max, 0.0_f32.clamp(min, max)];
+        candidates.extend(((min / 8.0).ceil() as i32..=(max / 8.0).floor() as i32)
+            .map(|step| step as f32 * 8.0));
+        candidates
+    };
+    let xs = axis(min.x, max.x);
+    let ys = axis(min.y, max.y);
+    let mut candidates = xs.into_iter().flat_map(|x|
+        ys.iter().map(move |&y| Vec2::new(x, y))
+    ).collect::<Vec<_>>();
+    candidates.sort_by(|a, b| a.length_squared().total_cmp(&b.length_squared()));
+    candidates.into_iter().find(|&offset| valid(offset))
+}
+
+fn clear_named_deployments(
+    scene: &mut Value, physical: &bees_host::unity_scene_snapshot::NativePhysicalScene,
+    terrain: &[Aabb],
+) -> Result<bool, Box<dyn Error>> {
+    use bees_host::scene_builder::NativeAuthoredEntity;
+
+    let mut formations = [Vec::new(), Vec::new()];
+    for entity in &physical.entities {
+        let NativeAuthoredEntity::Ship(ship) = entity else { continue; };
+        let side = match ship.side {
+            1 => 0,
+            2 => 1,
+            _ => return Err(invalid("named FreePlay layout has an unknown faction").into()),
+        };
+        let (sin, cos) = ship.motion.rotation_degrees.to_radians().sin_cos();
+        let (w, h) = (ship.game_movement.half_width, ship.game_movement.half_height);
+        let half = Vec2::new(w * cos.abs() + h * sin.abs() + 2.0,
+                             w * sin.abs() + h * cos.abs() + 2.0);
+        formations[side].push(Aabb {
+            min: ship.motion.position - half, max: ship.motion.position + half,
+        });
+    }
+    let bounds = physical.bounds;
+    let areas = [
+        Aabb { min: bounds.min, max: Vec2::new(0.0, bounds.max.y) },
+        Aabb { min: Vec2::new(0.0, bounds.min.y), max: bounds.max },
+    ];
+    let homes = physical.starting_positions
+        .ok_or_else(|| invalid("named FreePlay layout is missing deployment homes"))?;
+    let mut translated = false;
+    for (side, area) in areas.into_iter().enumerate() {
+        let offset = find_named_deployment(&formations[side], terrain, area)
+            .ok_or_else(|| invalid("the original layout cannot fit these formations in this arena"))?;
+        if offset == Vec2::new(0.0, 0.0) { continue; }
+        for ship in scene["ships"].as_array_mut()
+            .ok_or_else(|| invalid("named FreePlay layout is missing its roster"))?
+            .iter_mut().filter(|ship| ship["side"].as_u64() == Some(side as u64 + 1))
+        {
+            super::unity_freeplay::translate_ship(ship, [f64::from(offset.x), f64::from(offset.y)])?;
+        }
+        let home = homes[side] + offset;
+        scene["starting_positions"][side] = json!([home.x, home.y]);
+        translated = true;
+    }
+    Ok(translated)
 }
 
 /// Freeze a complete custom battle beside its eventual input trace. Replays
@@ -3305,7 +3415,7 @@ pub(super) fn archive(
     let cover = match selected.terrain {
         Terrain::Open | Terrain::Original |
         Terrain::AsteroidField | Terrain::AsteroidStorm |
-        Terrain::RandomCover | Terrain::PolygonCover => &[][..],
+        Terrain::RandomCover | Terrain::PolygonCover | Terrain::Named(..) => &[][..],
         // Keep all cover in the map's central no-spawn lane. Native
         // 64- and 128-ship fleets occupy x<=-39 and x>=39; prefab
         // half-width is 25 and never overlaps a fresh ship by design.
@@ -3325,6 +3435,15 @@ pub(super) fn archive(
     cloned.add_static_boxes.extend(cover.iter().enumerate().map(|(index, &position)|
         cover_box(20_001 + index as i64, position)
     ));
+    if let Terrain::Named(name, minimum) = selected.terrain {
+        if selected.arena_size.is_none_or(|size| size < minimum) {
+            return Err(invalid("the selected original layout needs a larger arena").into());
+        }
+        let mut last_terrain_id = 20_399;
+        add_stock_named_terrain(name, &mut cloned, &mut last_terrain_id)?;
+        let title = scene["level_name"].as_str().unwrap_or("Fleet Skirmish");
+        scene["level_name"] = json!(format!("{title}  |  {name}"));
+    }
     if matches!(selected.terrain,Terrain::PolygonCover) {
         if selected.arena_size.is_none_or(|size|size<512) ||
             selected.fleet_sizes.into_iter().any(|size|size>16)
@@ -3734,7 +3853,8 @@ pub(super) fn archive(
         Terrain::PolygonCover => "polygon-cover",
         Terrain::AsteroidField => "asteroid-field",
         Terrain::AsteroidStorm => "asteroid-storm",
-    };
+        Terrain::Named(name, _) => name,
+    }.to_ascii_lowercase().replace(' ', "-");
     let run_id = run["run_id"].as_str()
         .ok_or_else(|| invalid("native fleet has no saved run identity"))?;
     run["run_id"] = json!(format!(
@@ -4245,12 +4365,24 @@ pub(super) fn archive(
     let level = config.levels.first()
         .ok_or_else(|| invalid("native fleet build has no physical Levels"))?;
     let stage = super::load_run_stage_assets(&config, parent)?;
-    let mut physical = bees_host::unity_scene_snapshot::NativePhysicalScene::parse_scene_with_assets(
-        &serde_json::to_string(&scene)?, &stage,
-    ).map_err(|error| super::contextual("generated fleet scene", error))?;
+    let parse_physical = |scene: &Value| -> Result<_, Box<dyn Error>> {
+        let mut physical = bees_host::unity_scene_snapshot::NativePhysicalScene::parse_scene_with_assets(
+            &serde_json::to_string(scene)?, &stage,
+        ).map_err(|error| super::contextual("generated fleet scene", error))?;
+        if let Some(layout) = &level.native_layout {
+            physical.apply_native_layout(layout, stage.box_catalog(), stage.polygon_catalog())
+                .map_err(|error| super::contextual("generated fleet layout", error))?;
+        }
+        Ok(physical)
+    };
     if let Some(layout) = &level.native_layout {
-        physical.apply_native_layout(layout, stage.box_catalog(), stage.polygon_catalog())
-            .map_err(|error| super::contextual("generated fleet layout", error))?;
+        validate_fire_tank_contacts(layout, &stage)?;
+    }
+    let mut physical = parse_physical(&scene)?;
+    if matches!(selected.terrain, Terrain::Named(..)) &&
+        clear_named_deployments(&mut scene, &physical, &named_terrain_bounds(&cloned))?
+    {
+        physical = parse_physical(&scene)?;
     }
     let validation_wall_seconds = started.elapsed().as_secs_f64();
 

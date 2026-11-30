@@ -250,6 +250,30 @@ fn find_named_layout(
     )).into())
 }
 
+pub(super) fn add_stock_named_terrain(
+    name: &str, layout: &mut NativeLevelLayout, last_id: &mut i64,
+) -> Result<(), Box<dyn Error>> {
+    let source = find_named_layout(name, &mut stock_environment()?.layouts)?;
+    add_named_terrain(layout, source, last_id)?;
+    Ok(())
+}
+
+pub(super) fn validate_fire_tank_contacts(
+    layout: &NativeLevelLayout, stage: &bees_host::scene_assets::NativeSceneAssets,
+) -> io::Result<()> {
+    let rows = stage.collision_matrix_rows();
+    let projectiles = stage.projectile_catalog();
+    let layers = layout.add_fire_tanks.iter().map(|tank| tank.layer).collect::<HashSet<_>>();
+    for layer in layers {
+        if layer >= 32 || !projectiles.projectiles().iter().any(|shot|
+            shot.shape.is_some() && rows[usize::from(layer)] & (1_u32 << shot.collision_layer) != 0)
+        {
+            return Err(invalid("the Fire Tank layer needs projectile contact in the source collision matrix"));
+        }
+    }
+    Ok(())
+}
+
 fn add_named_terrain(
     layout: &mut NativeLevelLayout, source: NamedLayout, last_id: &mut i64,
 ) -> io::Result<()> {
@@ -448,7 +472,7 @@ fn stage_switch(option: i32, resolve_random: impl FnOnce() -> bool) -> io::Resul
     }
 }
 
-fn translate_ship(ship: &mut Value, delta: [f64; 2]) -> io::Result<()> {
+pub(super) fn translate_ship(ship: &mut Value, delta: [f64; 2]) -> io::Result<()> {
     let x = ship["position"][0].as_f64().ok_or_else(|| invalid("native hull has no authored x position"))?;
     let y = ship["position"][1].as_f64().ok_or_else(|| invalid("native hull has no authored y position"))?;
     ship["position"] = json!([x + delta[0], y + delta[1]]);
@@ -1421,17 +1445,7 @@ pub(super) fn import(
     let final_config: RunConfig = serde_json::from_value(document.clone())?;
     let mut variant = SavedFreeplayVariant { run: document, assets: bundled };
     let stage = load_frozen_freeplay_stage(&final_config, &variant.assets)?;
-    if !layout.add_fire_tanks.is_empty() {
-        let rows = stage.collision_matrix_rows();
-        let projectiles = stage.projectile_catalog();
-        for layer in layout.add_fire_tanks.iter().map(|tank| tank.layer).collect::<HashSet<_>>() {
-            if layer >= 32 || !projectiles.projectiles().iter().any(|shot|
-                shot.shape.is_some() && rows[usize::from(layer)] & (1_u32 << shot.collision_layer) != 0)
-            {
-                return Err(invalid("the imported Fire Tank layer needs projectile contact in the source collision matrix").into());
-            }
-        }
-    }
+    validate_fire_tank_contacts(&layout, &stage)?;
     let mut final_level = final_config.levels.into_iter().next()
         .ok_or_else(|| invalid("converted FreePlay run has no level"))?;
     let result = parse_frozen_freeplay_scene(&variant, &final_level, &stage)?;
