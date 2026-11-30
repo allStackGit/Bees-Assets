@@ -8992,8 +8992,9 @@ fn choose_random_freeplay(
     }).collect::<Vec<_>>();
     let mut selected = 0;
     let Some(opposition) = select_library(&rows, &mut selected, false)? else { return Ok(None); };
+    let imported_capacity = starting.map(|settings| settings.supply_capacity(side));
     let mut imported = unity_freeplay::ImportedFreeplayFleet::load(save_root, &catalog)?
-        .filter(|fleet| fleet.has_squads(side));
+        .filter(|fleet| fleet.has_deployable_fleet(side, imported_capacity, stock, queen, &catalog));
     let use_imported = if imported.is_some() {
         let rows = ["Imported Unity FreePlay fleet", "Starting fleet"].map(|title|
             BattleMenuRow { title, status: "", unlocked: true });
@@ -9003,8 +9004,7 @@ fn choose_random_freeplay(
     } else { false };
     let starting = if use_imported {
         let fleet = imported.take().ok_or_else(|| invalid("imported FreePlay roster is missing"))?;
-        let cap = starting.map(|settings| settings.supply_capacity(side));
-        let Some(fleet) = fleet.choose_fleet(side, cap, stock, queen, &catalog)?
+        let Some(fleet) = fleet.choose_fleet(side, imported_capacity, stock, queen, &catalog)?
             else { return Ok(None); };
         Some(fleet)
     } else if let Some(starting) = starting {

@@ -87,7 +87,7 @@ struct SourceSquad {
 #[serde(rename_all = "PascalCase")]
 struct SourceShip { fleet_id: Option<i64>, ship_type: String, offset: Option<Point> }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, PartialEq)]
 struct ExternalFleetShip {
     #[serde(rename = "i")]
     id: i64,
@@ -932,6 +932,9 @@ fn rebuild_fleet<'a>(
     if !home.into_iter().all(f32::is_finite) {
         return Err(invalid("native faction home is invalid"));
     }
+    let mut saved_ids = all_squads().filter(|squad| squad["item_id"].as_i64()
+        .is_none_or(|id| !retired_squads.contains(&id)))
+        .filter_map(|squad| squad["saved_squad_id"].as_i64()).collect::<HashSet<_>>();
     let mut generated_ships = Vec::new();
     let mut generated_squads = Vec::new();
     let mut stock_decks: Vec<Vec<usize>> = Vec::new();
@@ -1014,7 +1017,13 @@ fn rebuild_fleet<'a>(
             }
             squad
         };
-        generated_squads.push(squad_json(item, main.iter().map(|(id, _)| *id).collect::<Vec<_>>(), false));
+        let mut root = squad_json(item, main.iter().map(|(id, _)| *id).collect::<Vec<_>>(), false);
+        if user_controlled {
+            if let Some(saved_id) = squad.id.filter(|&id| id > 0 && saved_ids.insert(id)) {
+                root["saved_squad_id"] = json!(saved_id);
+            }
+        }
+        generated_squads.push(root);
         new_owners.insert(item);
         for (deck_id, members) in decks {
             generated_squads.push(squad_json(deck_id, members, true));
@@ -1223,6 +1232,8 @@ const IMPORTED_FREEPLAY_FLEET: &str = "unity-freeplay-fleet.json";
 pub(super) struct ImportedFreeplayFleet {
     schema_version: u8,
     squads: Vec<SourceSquad>,
+    #[serde(default)]
+    reserve: Vec<ExternalFleetShip>,
 }
 
 impl ImportedFreeplayFleet {
@@ -1233,7 +1244,7 @@ impl ImportedFreeplayFleet {
         let fleet = read_original_fleet(files.fleet, &catalog)?;
         let original: Vec<SourceSquad> =
             super::unity_library_progress::read_json(files.squads, 16 * 1024 * 1024)?;
-        let mut imported = Self { schema_version: 1, squads: Vec::new() };
+        let mut imported = Self { schema_version: 1, squads: Vec::new(), reserve: Vec::new() };
         let mut ids = HashSet::new();
         for squad in original {
             if !matches!(squad.side, 1 | 2) || squad.id.is_none_or(|id| !ids.insert(id)) {
@@ -1244,6 +1255,11 @@ impl ImportedFreeplayFleet {
                 imported.squads.push(squad);
             }
         }
+        let assigned = imported.squads.iter().flat_map(|squad| &squad.ships)
+            .filter_map(|ship| ship.fleet_id).collect::<HashSet<_>>();
+        imported.reserve = fleet.into_values()
+            .filter(|ship| ship.dead == 0 && !assigned.contains(&ship.id)).collect();
+        imported.reserve.sort_by_key(|ship| ship.id);
         imported.validate(&catalog)?;
         if serde_json::to_vec(&imported)?.len() > 16 * 1024 * 1024 {
             return Err(invalid("native FreePlay fleet exceeds its portable file size").into());
@@ -1264,6 +1280,7 @@ impl ImportedFreeplayFleet {
             "kind": "native_unity_freeplay_fleet_imported", "file": path,
             "squads": imported.squads.len(),
             "living_squad_members": imported.squads.iter().map(|squad| squad.ships.len()).sum::<usize>(),
+            "living_reserve_hulls": imported.reserve.len(),
         }));
         Ok(())
     }
@@ -1283,12 +1300,14 @@ impl ImportedFreeplayFleet {
     }
 
     fn validate(&self, catalog: &bees_sim::ship_assets::ShipAssetCatalog) -> io::Result<()> {
-        if self.schema_version != 1 || !(1..=4096).contains(&self.squads.len()) ||
-            self.squads.iter().map(|squad| squad.ships.len()).sum::<usize>() > 32768
+        if self.schema_version != 1 || self.squads.len() > 4096 ||
+            (self.squads.is_empty() && self.reserve.is_empty()) ||
+            self.squads.iter().map(|squad| squad.ships.len()).sum::<usize>() + self.reserve.len() > 32768
         {
             return Err(invalid("invalid native FreePlay fleet schema or size"));
         }
         let mut ids = HashSet::new();
+        let mut assigned = HashSet::new();
         for squad in &self.squads {
             if !matches!(squad.side, 1 | 2) || squad.id.is_none_or(|id| !ids.insert(id)) ||
                 !(1..=1024).contains(&squad.ships.len())
@@ -1305,12 +1324,26 @@ impl ImportedFreeplayFleet {
                     return Err(invalid("invalid imported FreePlay fleet slot"));
                 }
             }
+            assigned.extend(members);
+        }
+        if self.reserve.iter().any(|ship|
+            ship.dead != 0 || !assigned.insert(ship.id) || catalog.by_type(ship.kind).is_none()
+        ) {
+            return Err(invalid("invalid imported FreePlay reserve hull"));
         }
         Ok(())
     }
 
-    pub(super) fn has_squads(&self, side: usize) -> bool {
-        self.squads.iter().any(|squad| squad.side == side as i32 + 1)
+    pub(super) fn has_deployable_fleet(
+        &self, side: usize, cap: Option<i32>, sources: &super::OriginalGameSources, queen: Option<&Value>,
+        catalog: &bees_sim::ship_assets::ShipAssetCatalog,
+    ) -> bool {
+        let fits = |cost: u64| cap.is_none_or(|cap| cost <= cap as u64);
+        self.squads.iter().filter(|squad| squad.side == side as i32 + 1)
+            .any(|squad| imported_squad_supply(squad, side, sources, queen, catalog).is_some_and(fits))
+            || self.reserve.iter().any(|ship|
+                stock_deployable_hull(side, ship.kind, sources, queen)
+                    .and_then(original_hull_supply).is_some_and(fits))
     }
 
     pub(super) fn choose_fleet(
@@ -1319,19 +1352,47 @@ impl ImportedFreeplayFleet {
     ) -> Result<Option<StartingFleet>, Box<dyn Error>> {
         let mut candidates = Vec::new();
         for squad in self.squads.into_iter().filter(|squad| squad.side == side as i32 + 1) {
-            let costs = squad.ships.iter().map(|ship| {
-                let kind = catalog.ships().iter().find(|kind| kind.name == ship.ship_type)?.ship_type;
-                let hull = stock_deployable_hull(side, kind, sources, queen)?;
-                hull["max_tsv"].as_u64().filter(|&tsv| tsv > 0)
-            }).collect::<Option<Vec<_>>>();
-            if let Some(costs) = costs {
-                let cost = costs.into_iter().try_fold(0_u64, u64::checked_add)
-                    .ok_or_else(|| invalid("imported FreePlay supply overflow"))?;
+            if let Some(cost) = imported_squad_supply(&squad, side, sources, queen, catalog) {
                 candidates.push((squad, cost));
+            }
+        }
+        let mut reserve_by_class = BTreeMap::<u8, Vec<i64>>::new();
+        for ship in self.reserve {
+            reserve_by_class.entry(ship.kind).or_default().push(ship.id);
+        }
+        for (kind, ids) in reserve_by_class {
+            let Some(hull) = stock_deployable_hull(side, kind, sources, queen) else { continue; };
+            let unit = original_hull_supply(hull)
+                .ok_or_else(|| invalid("original FreePlay reserve hull has invalid supply value"))?;
+            let (_, maximum) = generated_squad_size(kind)?;
+            let count = cap.map_or(maximum, |cap| (cap as u64 / unit).min(maximum as u64) as usize);
+            if count == 0 { continue; }
+            for ids in ids.chunks(count) {
+                let mut squad = source_formation_squad(side as i32 + 1, kind, ids.len(), catalog)?;
+                for (ship, &id) in squad.ships.iter_mut().zip(ids) {
+                    ship.fleet_id = Some(id);
+                }
+                squad.name = Some(format!("Reserve {} squad", squad.ships[0].ship_type));
+                candidates.push((squad, unit * ids.len() as u64));
             }
         }
         pick_starting_fleet("Imported Unity FreePlay fleet", candidates, cap)
     }
+}
+
+fn original_hull_supply(hull: &Value) -> Option<u64> {
+    hull["max_tsv"].as_u64().filter(|&tsv| tsv > 0)
+}
+
+fn imported_squad_supply(
+    squad: &SourceSquad, side: usize, sources: &super::OriginalGameSources, queen: Option<&Value>,
+    catalog: &bees_sim::ship_assets::ShipAssetCatalog,
+) -> Option<u64> {
+    squad.ships.iter().try_fold(0_u64, |total, ship| {
+        let kind = catalog.ships().iter().find(|kind| kind.name == ship.ship_type)?.ship_type;
+        let unit = original_hull_supply(stock_deployable_hull(side, kind, sources, queen)?)?;
+        total.checked_add(unit)
+    })
 }
 
 fn stock_deployable_hull<'a>(
@@ -1393,7 +1454,7 @@ impl StockStartingSettings {
             }
             let hull = stock_deployable_hull(side, kind, sources, queen)
                 .ok_or_else(|| invalid(format!("starting ship {name:?} has no original faction hull")))?;
-            let unit = hull["max_tsv"].as_u64().filter(|&value| value > 0)
+            let unit = original_hull_supply(hull)
                 .ok_or_else(|| invalid(format!("starting ship {name:?} has invalid supply value")))?;
             let (_, max_count) = generated_squad_size(kind)?;
             let squad_limit = (cap as u64 / unit).min(max_count as u64) as usize;
