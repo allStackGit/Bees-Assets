@@ -17,6 +17,9 @@ struct GameScene {
     #[serde(default)]
     map_background: Option<NativeMapBackdrop>,
     bounds: GameBounds,
+    /// Sprite half extents, before the authored five-unit movement inset.
+    #[serde(default)]
+    map_half_extents: Option<[f32; 2]>,
     fixed_dt_seconds: f32,
     #[serde(default = "default_time_scale")]
     time_scale: f32,
@@ -748,7 +751,11 @@ impl NativePhysicalScene {
             }
         }
         let bounds = Aabb { min, max };
-        let grid = NavigationGrid::new(span.x, span.y)
+        let physical_span = raw.map_half_extents.map_or(span, |[x, y]| Vec2::new(x * 2.0, y * 2.0));
+        if !physical_span.is_finite() || physical_span.x < span.x || physical_span.y < span.y {
+            return Err(invalid("physical map size must enclose the native movement bounds"));
+        }
+        let grid = NavigationGrid::new(physical_span.x, physical_span.y)
             .map_err(NativeSnapshotError::Navigation)?;
         // User-authored maps cannot allocate an unbounded pathfinding
         // workspace before a game or training worker becomes operational.
@@ -1648,7 +1655,7 @@ impl NativePhysicalScene {
             policy_game_timeout_seconds: None,
             source_policy_group: None,
             source_navigation: NativeSourceNavigation {
-                map_width: span.x, map_height: span.y, frame,
+                map_width: physical_span.x, map_height: physical_span.y, frame,
             },
             fleet: NativeFleetInventory::from_source(fleet)
                 .map_err(NativeSnapshotError::Fleet)?,

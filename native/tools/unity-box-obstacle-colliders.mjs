@@ -160,6 +160,22 @@ export function readInlineBoxObstacle(name, source, obstacleId) {
     return toAsset(name, rootBase(name, source, 0, 0, undefined, obstacleId));
 }
 
+export function readMapBorder(name, source, guid, top, instance, rootId) {
+    const base = rootBase(top.name, top.source, 1, 1);
+    const border = guid === top.guid ? base : variant(name, source, base, top.guid);
+    const mods = overrides(name, instance, guid);
+    for (const key of mods.keys()) {
+        const [target, property] = key.split('/');
+        if (target === rootId &&
+            /^m_Local(Position|Rotation|Scale|EulerAnglesHint)\.[xyzw]$/.test(property))
+            continue;
+        if (property === 'm_Name' || property.startsWith('m_Color.')) continue;
+        fail(name, 'unexpected live border override: ' + property);
+    }
+    const input = { ...border, ids: { ...border.ids, transform: rootId } };
+    return toAsset(name, variant(name, instance, input, guid));
+}
+
 export function createBoxObstacleBatch(rootSources) {
     // rootSources: [[name, source], ...] where each root is the base prefab
     // followed by only its directly verified variants.

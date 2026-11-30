@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { readLegacyBoxObstacle } from './unity-box-obstacle-colliders.mjs';
 import { importPolygonObstacle } from './import-unity-polygon-obstacle.mjs';
 import { readResourceObstacleLayouts } from './unity-freeplay-resource-layouts.mjs';
+import { readFreeplayMaps } from './unity-freeplay-maps.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const stage = fs.readFileSync(path.join(root, 'Scenes', 'Space.unity'), 'utf8');
@@ -132,7 +133,11 @@ const resourceLayoutEntries = Object.entries(readResourceObstacleLayouts(root)).
 });
 const resourceData = '{\n' + resourceLayoutEntries.join(',\n') + '\n}\n';
 
-for (const [filename, content] of [[output, data], [miningOutput, miningData], [resourceOutput, resourceData]]) {
+const mapOutput = path.join(root, 'native', 'assets', 'unity-freeplay-maps.json');
+const mapData = '[\n' + readFreeplayMaps(root, listedGuids('Maps'))
+    .map(map => '  ' + JSON.stringify(map)).join(',\n') + '\n]\n';
+
+for (const [filename, content] of [[output, data], [miningOutput, miningData], [resourceOutput, resourceData], [mapOutput, mapData]]) {
     if (process.argv.includes('--check')) {
         if (!fs.existsSync(filename) || fs.readFileSync(filename, 'utf8') !== content) {
             process.stderr.write('FreePlay environment differs from Unity source: ' + filename + '\n');

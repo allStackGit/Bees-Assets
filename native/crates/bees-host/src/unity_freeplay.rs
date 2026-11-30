@@ -11,6 +11,8 @@ use bees_gameplay::level_rules::NativeCollisionAsteroidTimerSpec;
 use bees_host::scene_builder::NativeAuthoredEntity;
 use bees_host::unity_scene_snapshot::{NativeMapBackdrop, NativePhysicalScene,
     NativeLevelLayout, NativePlacedFireTank, NativePlacedStaticBox, NativePlacedStaticPolygon};
+use bees_sim::collision::Aabb;
+use bees_sim::geometry::Vec2;
 use bees_sim::obstacle::ObstacleKind;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -60,9 +62,8 @@ struct Point { x: f32, y: f32 }
 impl Point {
     fn coordinates(self) -> [f32; 2] { [self.x, self.y] }
 
-    fn or_template(self, template: [f32; 2]) -> [f32; 2] {
-        if self.x == 0.0 && self.y == 0.0 { template }
-        else { self.coordinates() }
+    fn nonzero_coordinates(self) -> Option<[f32; 2]> {
+        (self.x != 0.0 || self.y != 0.0).then(|| self.coordinates())
     }
 }
 
@@ -280,6 +281,47 @@ fn add_named_terrain(
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct SourceMap {
+    backdrop: NativeMapBackdrop,
+    bounds_max: [f32; 2],
+    half_extents: [f32; 2],
+    camera_zoom: [f32; 2],
+    player_home: [f32; 2],
+    ai_home: [f32; 2],
+    borders: Vec<SourceMapBorder>,
+}
+
+#[derive(Deserialize)]
+struct SourceMapBorder {
+    prefab_name: String,
+    position: [f32; 2],
+    rotation_degrees: f32,
+    corners: [[f32; 2]; 4],
+}
+
+impl SourceMap {
+    fn bounds(&self) -> Aabb {
+        let [x, y] = self.bounds_max;
+        Aabb { min: Vec2::new(-x, -y), max: Vec2::new(x, y) }
+    }
+
+    fn apply(&self, scene: &mut Value, run: &mut Value) {
+        let [x, y] = self.bounds_max;
+        let bounds = json!({ "min": [-x, -y], "max": [x, y] });
+        scene["bounds"] = bounds.clone();
+        scene["map_half_extents"] = json!(self.half_extents);
+        scene["camera_zoom"] = json!(self.camera_zoom);
+        scene["lethal_map_borders"] = json!(false);
+        scene["constrain_map_borders"] = json!(false);
+        if let Some(layout) = scene.get_mut("layout").and_then(Value::as_object_mut) {
+            layout.remove("add_map_borders");
+        }
+        run["fragment_spawn"]["map_bounds"] = bounds;
+        run["fragment_spawn"]["half_map_extents"] = json!(self.half_extents);
+    }
+}
+
 impl SourceLevel {
     fn terrain(&self) -> io::Result<Terrain<'_>> {
         let name = match self.obstacles.as_deref() {
@@ -299,15 +341,13 @@ impl SourceLevel {
         Ok(Terrain::Named(name))
     }
 
-    fn backdrop(&self) -> io::Result<Option<NativeMapBackdrop>> {
-        Ok(Some(match self.map_index {
-            -1 => return Ok(None),
-            0 => NativeMapBackdrop::Pluto,
-            1 => NativeMapBackdrop::Neptune,
-            2 => NativeMapBackdrop::Titania,
-            3 => NativeMapBackdrop::Uranus,
-            _ => return Err(invalid("unknown Unity FreePlay MapIndex")),
-        }))
+    fn map(&self) -> Result<Option<SourceMap>, Box<dyn Error>> {
+        if self.map_index == -1 { return Ok(None); }
+        let maps: Vec<SourceMap> = serde_json::from_str(
+            include_str!("../../../assets/unity-freeplay-maps.json"),
+        )?;
+        maps.into_iter().nth(usize::try_from(self.map_index).unwrap_or(usize::MAX))
+            .map(Some).ok_or_else(|| invalid("unknown Unity FreePlay MapIndex").into())
     }
 
     fn match_opposition(
@@ -461,13 +501,14 @@ fn apply_saved_squad_settings(document: &mut Value, squads: &[SquadMatch<'_>]) -
     Ok(restored_slots)
 }
 
-fn move_fleet(document: &mut Value, scene: &NativePhysicalScene, side: i32, point: Point) -> io::Result<()> {
-    if point.x == 0.0 && point.y == 0.0 { return Ok(()); }
+fn move_fleet(
+    document: &mut Value, scene: &NativePhysicalScene, side: i32, destination: Option<[f32; 2]>,
+) -> io::Result<()> {
+    let Some([x, y]) = destination else { return Ok(()); };
     let homes = scene.starting_positions.ok_or_else(|| invalid("native Stage has no faction homes"))?;
     let index = usize::try_from(side - 1).ok().filter(|&value| value < 2)
         .ok_or_else(|| invalid("invalid Unity FreePlay faction"))?;
     let home = homes[index];
-    let [x, y] = point.or_template([home.x, home.y]);
     if !x.is_finite() || !y.is_finite() || x < scene.bounds.min.x || x > scene.bounds.max.x ||
         y < scene.bounds.min.y || y > scene.bounds.max.y
     {
@@ -810,13 +851,14 @@ pub(super) fn import(
     }
     let stage = load_frozen_freeplay_stage(&config, &assets)?;
     let draft = SavedFreeplayVariant { run: document.clone(), assets };
-    let scene = parse_frozen_freeplay_scene(&draft, physical, &stage)?;
+    let mut scene = parse_frozen_freeplay_scene(&draft, physical, &stage)?;
     if !super::allows_freeplay_faction_switch(physical, &scene) ||
         authored_freeplay_side(&scene) != Some(3 - level.side)
     {
         return Err(invalid("the native template must be an elimination battle with the saved player faction").into());
     }
-    let backdrop = level.backdrop()?.or(scene.map_background);
+    let source_map = level.map()?;
+    let backdrop = source_map.as_ref().map(|map| map.backdrop).or(scene.map_background);
     let mut donors = Vec::new();
     for path in hull_sources {
         let root = path.parent().ok_or_else(|| invalid("native hull source has no asset directory"))?;
@@ -937,8 +979,17 @@ pub(super) fn import(
     } else if !asteroids {
         document["levels"][0]["collision_asteroid_timer"] = Value::Null;
     }
-    move_fleet(&mut scene_json, &scene, 3 - level.side, level.user_starting_position)?;
-    move_fleet(&mut scene_json, &scene, level.side, level.ai_starting_position)?;
+    if let Some(map) = &source_map {
+        map.apply(&mut scene_json, &mut document);
+        scene.bounds = map.bounds();
+        layout.add_map_borders.clear();
+    }
+    move_fleet(&mut scene_json, &scene, player_side,
+        level.user_starting_position.nonzero_coordinates()
+            .or_else(|| source_map.as_ref().map(|map| map.player_home)))?;
+    move_fleet(&mut scene_json, &scene, level.side,
+        level.ai_starting_position.nonzero_coordinates()
+            .or_else(|| source_map.as_ref().map(|map| map.ai_home)))?;
     let rebuilt = if level.match_opposition(&scene, &stage).is_err() {
         Some(rebuild_fleet(&level.enemy_squads, level.side, &mut scene_json, &scene,
             &stage, config.next_squad_item_id, &layout, &donors)?)
@@ -978,6 +1029,16 @@ pub(super) fn import(
             });
         }
     }
+    if let Some(map) = &source_map {
+        for border in &map.borders {
+            layout.add_map_borders.push(NativePlacedStaticBox {
+                entity_id: next_identity(&mut id)?, prefab_name: border.prefab_name.clone(),
+                position: border.position, rotation_degrees: border.rotation_degrees,
+                local_corners: Some(border.corners), local_scale: None,
+                kills_ships_on_contact: false, authored_health: None,
+            });
+        }
+    }
     document["levels"][0]["native_layout"] = serde_json::to_value(&layout)?;
 
     let scene_bytes = serde_json::to_vec(&scene_json)?;
@@ -1009,8 +1070,8 @@ pub(super) fn import(
     })?;
     let final_config: RunConfig = serde_json::from_value(document.clone())?;
     let mut variant = SavedFreeplayVariant { run: document, assets: bundled };
-    let imported_stage = source_asteroids.map(|_| load_frozen_freeplay_stage(&final_config, &variant.assets))
-        .transpose()?;
+    let imported_stage = (source_asteroids.is_some() || source_map.is_some())
+        .then(|| load_frozen_freeplay_stage(&final_config, &variant.assets)).transpose()?;
     let mut final_level = final_config.levels.into_iter().next()
         .ok_or_else(|| invalid("converted FreePlay run has no level"))?;
     let stage = imported_stage.as_ref().unwrap_or(&stage);
@@ -1088,7 +1149,9 @@ pub(super) fn import(
         "player_tsv": used, "named_layout_obstacles": named_obstacle_count,
         "named_layout_fire_tanks": fire_tank_count,
         "randomize_static_obstacles": scene_json["randomize_static_obstacles"].as_bool().unwrap_or(false),
-        "map_background": backdrop, "randomize_mining_asteroids": randomize_mining,
+        "map_background": backdrop, "source_map_borders": source_map.as_ref().map_or(0, |map| map.borders.len()),
+        "source_map_half_extents": source_map.as_ref().map(|map| map.half_extents),
+        "randomize_mining_asteroids": randomize_mining,
         "collision_asteroid_timer": final_level.collision_asteroid_timer,
         "saved_scaled_obstacles": if matches!(terrain, Terrain::ScaledBoxes) {
             layout.add_static_boxes.len()

@@ -48,12 +48,11 @@ fn load_palette() -> Option<Vec<MiningPrototype>> {
 }
 
 pub(super) fn spawn(
-    world: &mut CombatWorld, random: &mut RandomStream, bounds: Aabb,
+    world: &mut CombatWorld, random: &mut RandomStream, bounds: Aabb, half: Vec2,
 ) -> Result<(), CombatWorldError> {
     let palette = PALETTE.get_or_init(load_palette).as_ref()
         .ok_or(CombatWorldError::InvalidObstacle)?;
-    let half = (bounds.max - bounds.min) * 0.5;
-    let inset = Vec2::new(half.x.floor() - 64.0, half.y.floor() - 64.0);
+    let inset = Vec2::new(half.x - 64.0, half.y - 64.0);
     let count = 1 + random.next_below(5);
     for _ in 0..count {
         let prototype = &palette[random.next_below(palette.len() as u64) as usize];

@@ -517,9 +517,11 @@ impl NativeSceneAssets {
             ).map_err(NativeSceneBuildError::Combat)?;
         }
         if authored.randomize_mining_asteroids {
-            mining_field::spawn(
-                &mut world.state.combat, &mut world.random, authored.broadphase_bounds,
-            ).map_err(NativeSceneBuildError::Combat)?;
+            let (bounds, half) = authored.spawn_map_geometry.unwrap_or_else(|| (
+                authored.broadphase_bounds,
+                (authored.broadphase_bounds.max - authored.broadphase_bounds.min) * 0.5,
+            ));
+            mining_field::spawn(&mut world.state.combat, &mut world.random, bounds, half).map_err(NativeSceneBuildError::Combat)?;
         }
         // Build the Level's pathfinding clearance from the same authored
         // physical objects that gameplay and rendering use. Once at world
