@@ -572,6 +572,23 @@ fn clone_hull(
     if ship["special_weapon"].is_object() {
         ship["special_weapon"]["weapon_id"] = json!(next_identity(next_ship)?);
     }
+    match ship["special"]["kind"].as_str() {
+        Some("queen") => {
+            let minion = &mut ship["special"]["spawn"]["minion"];
+            let range = minion["sight"]["effective_range"].as_i64()
+                .ok_or_else(|| invalid("Queen prototype is missing its minion vision range"))?;
+            minion["vision_registered"] = json!(!user_controlled);
+            minion["sight"]["enabled"] = json!(!user_controlled && range > 0);
+            minion["sight"]["trigger_range"] = json!(if user_controlled { 0 } else { range });
+            minion["sight"]["fog_radius"] = json!(user_controlled.then_some(range));
+        }
+        Some("scout") => {
+            let beacon = &mut ship["special"]["beacon"];
+            beacon["hivemind_registered"] = json!(!user_controlled);
+            beacon["hivemind_vision_enabled"] = json!(!user_controlled);
+        }
+        _ => {}
+    }
     if let Some(parent) = parent {
         if ship["ship_type"] == 8 {
             ship["drone_carrier_id"] = json!(parent);
@@ -906,7 +923,8 @@ fn stock_hulls(configuration: &Path) -> Result<Value, Box<dyn Error>> {
     if source.rotation_multiplier == 0 || source.rotation_multiplier > i32::MAX as u32 {
         return Err(invalid("invalid Unity configuration RotationMultiplier").into());
     }
-    let rotation = f64::from(source.rotation_multiplier);
+    let rotation = source.rotation_multiplier as f32;
+    let turning_radius = (360.0 / rotation) / (2.0 * std::f32::consts::PI);
     let mut ships: Vec<Value> = serde_json::from_str(
         include_str!("../../../assets/unity-freeplay-hulls.json"),
     )?;
@@ -914,8 +932,26 @@ fn stock_hulls(configuration: &Path) -> Result<Value, Box<dyn Error>> {
         let speed = ship["base_speed"].as_f64()
             .filter(|speed| speed.is_finite() && *speed >= 0.0)
             .ok_or_else(|| invalid("stock Unity hull has an invalid base speed"))?;
-        ship["rotation_speed_degrees_per_second"] = json!(speed * rotation);
-        ship["turning_radius"] = json!((360.0 / rotation) / (2.0 * std::f64::consts::PI));
+        let movement = speed as f32 * rotation;
+        ship["turning_radius"] = json!(turning_radius);
+        match ship["ship_type"].as_u64() {
+            Some(17) => {
+                ship["rotation_speed_degrees_per_second"] = json!(movement / 4.0);
+                let minion = &mut ship["special"]["spawn"]["minion"];
+                let speed = minion["base_speed"].as_f64()
+                    .ok_or_else(|| invalid("stock Queen has no minion speed"))? as f32;
+                minion["rotation_speed"] = json!(speed * rotation);
+                minion["turning_radius"] = json!(turning_radius);
+            }
+            Some(18) => {
+                ship["rotation_speed_degrees_per_second"] = json!(movement);
+                let beacon = &mut ship["special"]["beacon"];
+                let speed = beacon["base_speed"].as_f64()
+                    .ok_or_else(|| invalid("stock Scout has no Beacon speed"))? as f32;
+                beacon["rotation_speed"] = json!(speed * rotation);
+            }
+            _ => ship["rotation_speed_degrees_per_second"] = json!(movement),
+        }
     }
     Ok(json!({ "ships": ships, "squads": [] }))
 }

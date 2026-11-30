@@ -162,10 +162,14 @@ function circle(docs, collider, transforms, radiusOverride) {
     return { offset, radius, layer: number(field(owner, 'm_Layer'), 'circle layer'), enabled: true };
 }
 function mountedCircle(mount, expectedLayerName, radius) {
-    const [instance] = [...mount.docs.values()].filter(node => node.kind === 'PrefabInstance' &&
+    const select = (source, parentId) => [...source.values()].filter(node =>
+        node.kind === 'PrefabInstance' &&
         parts.get(guidOf(field(node, 'm_SourcePrefab'))) === expectedLayerName + '.prefab' &&
-        fileId(/m_TransformParent: ([^\r\n]+)/.exec(node.text)?.[1]) === mount.id);
-    require(instance, 'Missing range collider in ' + mount.name);
+        fileId(/m_TransformParent: ([^\r\n]+)/.exec(node.text)?.[1]) === parentId);
+    const candidates = select(mount.docs, mount.id);
+    if (mount.instanceRootId) candidates.push(...select(mount.ownerDocs, mount.instanceRootId));
+    require(candidates.length === 1, 'Missing or ambiguous range collider in ' + mount.name);
+    const [instance] = candidates;
     const range = instanceRoot(instance);
     const collider = only(range.docs.values(), node => node.kind === 'CircleCollider2D', range.name);
     const result = circle(range.docs, collider, [range.pose, { ...mount.pose, position: [0,0], angle: 0 }], radius);
@@ -180,7 +184,11 @@ function mountedPiece(docs, owner, rootId, name) {
     require(instance?.kind === 'PrefabInstance' &&
         fileId(/m_TransformParent: ([^\r\n]+)/.exec(instance.text)?.[1]) === rootId,
     'Stock weapon mount must be a direct part instance: ' + name);
-    return instanceRoot(instance, fileId(corresponding));
+    const mount = instanceRoot(instance, fileId(corresponding));
+    const outer = [...docs].find(([, node]) => node.kind === 'Transform' &&
+        fileId(field(node, 'm_PrefabInstance')) === instanceId &&
+        fileId(field(node, 'm_CorrespondingSourceObject')) === mount.id);
+    return { ...mount, ownerDocs: docs, instanceRootId: outer?.[0] };
 }
 function sourceCircle(docs, collider, rootId, radiusOverride) {
     const [transformId, tr] = transformFor(docs, fileId(field(collider, 'm_GameObject')));
@@ -218,8 +226,8 @@ function dualCannon() {
     return { kind: 'dual_cannon', left_offset: offset('Left'), right_offset: offset('Right') };
 }
 
-const bombs = new Map([[10, 'fire_barge'], [22, 'yellow_jacket']]);
-const specialShips = new Set([0,1,5,8,11,17,18,19,23]);
+const bombs = new Map([[0, 'barge'], [10, 'fire_barge'], [22, 'yellow_jacket']]);
+const specialShips = new Set([5,8,11,19,23]);
 const hulls = shipAssets.filter(ship => !specialShips.has(ship.ship_type)).map(asset => {
     const id = asset.ship_type;
     const name = asset.name;
@@ -251,7 +259,8 @@ const hulls = shipAssets.filter(ship => !specialShips.has(ship.ship_type)).map(a
         health, max_health: health, original_health: health, max_tsv: tsv,
         formation_offset: [0,0], path_clearance: Math.max(minimumClearance, Math.ceil(Math.max(...size)/2/pathScale)),
         sight: { source_sight: sight, trigger_range: vision, effective_range: vision, fog_radius: vision, enabled: vision > 0 },
-        max_weapon_range: maxRange, target_max_range: maxRange, is_bomber: field(source, 'IsBomber') === '1',
+        max_weapon_range: maxRange, target_max_range: maxRange,
+        is_bomber: id === 10 || id === 22 || field(source, 'IsBomber') === '1',
         ship_type_letter: number(field(source, 'ShipTypeLetter'), name + ' targeting class'),
         front_offset: size[1]/2 - (front.get(enumName) ?? 0),
         combat_window_seconds: Math.max(maxFireInterval + 1, Math.min(5, maxFireInterval + 2)),
@@ -260,14 +269,24 @@ const hulls = shipAssets.filter(ship => !specialShips.has(ship.ship_type)).map(a
         const mount = mountedPiece(docs, mounts[slot], rootId, name);
         if (stat.weapon === 'Bomb') {
             require(bombs.has(id), 'Unsupported stock bomb ship: ' + name);
-            firepower = id === 22 ? Math.trunc(stat.power / 5) : stat.power * stat.value;
+            firepower = id === 22 ? Math.trunc(stat.power / 5) :
+                id === 0 ? Math.trunc(stat.power / 3) : stat.power * stat.value;
             fields.special = { kind: bombs.get(id), power: stat.power };
             fields.special_weapon = {
                 weapon_id: 100 + id, slot, power: stat.power, mount_offset: [0,0], linecast_offset: [0,0],
-                proximity: auxCollider(docs, source, 'ProximityCollider', rootId, vision),
                 observation: { range: stat.range, rate_of_fire: 0, rotation_rate: 0,
                     projectile_value: stat.value, has_target_ship: false },
             };
+            if (id === 0) {
+                fields.special.can_override_bounds = false;
+                fields.special_weapon.linecast_offset = mount.pose.position;
+                const charge = mountedCircle(mount, 'Human Range Collider', stat.range);
+                charge.offset = mapPoint({ ...mount.pose, scale: [1,1] }, charge.offset);
+                fields.special_weapon.charge_range = charge;
+            } else {
+                require(field(source, 'HasProximityCollider') === '1', 'Missing bomber proximity: ' + name);
+                fields.special_weapon.proximity = auxCollider(docs, source, 'ProximityCollider', rootId, vision);
+            }
             continue;
         }
         const weapon = weaponTypes.get(stat.weapon);
@@ -296,15 +315,56 @@ const hulls = shipAssets.filter(ship => !specialShips.has(ship.ship_type)).map(a
         const trigger = auxCollider(docs, source, id === 2 ? 'HealCollider' : 'WarpCollider', rootId);
         fields.support_zone = { kind: 'circle', offset: trigger.offset, radius: trigger.radius };
     }
+    if (id === 17) {
+        require(field(source, 'MinionType') === '22', 'Queen prefab must spawn Yellow Jackets');
+        fields.special = { kind: 'queen', spawn: {
+            minions_per_wave: number(field(source, 'MinionCount'), 'Queen minion count'),
+            spawn_frequency_seconds: number(field(source, 'SpawnFrequency'), 'Queen wave interval'),
+            seconds_between_minions: number(field(source, 'TimeBetweenMinions'), 'Queen minion interval'),
+            spawn_point: values(source, 'SpawnPoint', 'xy'),
+        }};
+    }
+    if (id === 18) {
+        require(field(source, 'MinionType') === '1', 'Scout prefab must spawn Beacons');
+        fields.special = { kind: 'scout', enabled: true };
+    }
     return { ...fields, firepower, turrets };
 });
 
+const queen = hulls.find(hull => hull.ship_type === 17);
+const child = hulls.find(hull => hull.ship_type === 22);
+const scout = hulls.find(hull => hull.ship_type === 18);
+const beacon = hulls.find(hull => hull.ship_type === 1);
+require(queen.side === child.side && scout.side === beacon.side,
+    'Stock minion faction differs from its parent');
+function lifeStats(hull) {
+    const { health, original_health, max_tsv, size_class, base_speed, height,
+        front_offset, ship_type_letter, firepower, combat_window_seconds } = hull;
+    return { health, original_health, max_tsv, size_class, base_speed, height,
+        front_offset, ship_type_letter, firepower, combat_window_seconds };
+}
+queen.special.spawn.minion = {
+    ...lifeStats(child),
+    spawn_rotation_degrees: child.rotation_degrees,
+    path_clearance: child.path_clearance, sight: { ...child.sight, fog_radius: null },
+    max_weapon_range: child.max_weapon_range, combat_activity_enabled: false,
+    observed_weapon_type: weaponTypes.get('Bomb'),
+    special_weapon: { ...child.special_weapon, weapon_id: 0 },
+};
+scout.special.beacon = {
+    ...lifeStats(beacon),
+    longest_side: Math.max(...sizes.get('Beacon')),
+    effective_vision_range: beacon.sight.effective_range,
+    hivemind_registered: true, hivemind_vision_enabled: true,
+};
+
 const filename = path.join(root, 'native/assets/unity-freeplay-hulls.json');
-const content = '[\n' + hulls.map(hull => '  ' + JSON.stringify(hull)).join(',\n') + '\n]\n';
+const deployable = hulls.filter(hull => hull.ship_type !== 1);
+const content = '[\n' + deployable.map(hull => '  ' + JSON.stringify(hull)).join(',\n') + '\n]\n';
 if (process.argv.includes('--check')) {
     require(fs.existsSync(filename) && fs.readFileSync(filename, 'utf8') === content,
         'Stock hull catalog differs from Unity sources');
 } else {
     fs.writeFileSync(filename, content);
 }
-console.log('Verified ' + hulls.length + ' stock FreePlay hull definitions.');
+console.log('Verified ' + deployable.length + ' stock FreePlay hull definitions.');
