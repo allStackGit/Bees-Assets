@@ -7599,19 +7599,35 @@ fn stage_saved_freeplay_deployment(
 }
 
 #[cfg(feature = "client")]
+fn latest_library_battle_number(root: &Path) -> io::Result<u64> {
+    let mut latest = 0;
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if let Some(number) = entry.file_name().to_str().and_then(|name| {
+            let digits = name.strip_prefix("battle-")?;
+            digits.bytes().all(|value| value.is_ascii_digit())
+                .then(|| digits.parse::<u64>().ok()).flatten()
+        }) {
+            latest = latest.max(number);
+        }
+    }
+    Ok(latest)
+}
+
+#[cfg(feature = "client")]
 fn new_library_battle_output(save_root: &Path, game_id: &str)
     -> Result<PathBuf, Box<dyn Error>> {
-    let root=save_root.join("battles").join(game_id);
+    let root = save_root.join("battles").join(game_id);
     fs::create_dir_all(&root)?;
-    let mut number=0_u64;
+    let mut number = latest_library_battle_number(&root)?;
     loop {
-        number=number.checked_add(1)
+        number = number.checked_add(1)
             .ok_or_else(|| invalid("quick battle count exhausted"))?;
-        let dir=root.join(format!("battle-{number:06}"));
+        let dir = root.join(format!("battle-{number:06}"));
         match fs::create_dir(&dir) {
-            Ok(())=>return Ok(dir.join("run")),
-            Err(error) if error.kind()==ErrorKind::AlreadyExists=>continue,
-            Err(error)=>return Err(error.into()),
+            Ok(()) => return Ok(dir.join("run")),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
         }
     }
 }
