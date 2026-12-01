@@ -2775,7 +2775,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         }
         let output = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
         if args.next().is_some() { return Err(invalid(USAGE).into()); }
-        unity_freeplay::ImportedFreeplayFleet::print_status(&output)?;
+        unity_freeplay::OwnedFreeplayFleet::print_status(&output)?;
         return Ok(());
     }
     #[cfg(feature = "client")]
@@ -2788,7 +2788,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         let squads = field("--squads")?;
         let output = field("--output-dir")?;
         if args.next().is_some() { return Err(invalid(USAGE).into()); }
-        unity_freeplay::ImportedFreeplayFleet::import(
+        unity_freeplay::OwnedFreeplayFleet::import(
             unity_freeplay::FleetFiles { fleet: &fleet, squads: &squads }, &output,
         )?;
         return Ok(());
@@ -9033,21 +9033,28 @@ fn choose_random_freeplay(
     }).collect::<Vec<_>>();
     let mut selected = 0;
     let Some(opposition) = select_library(&rows, &mut selected, false)? else { return Ok(None); };
-    let imported_capacity = starting.map(|settings| settings.supply_capacity(side));
-    let mut imported = unity_freeplay::ImportedFreeplayFleet::load(save_root, &catalog)?
-        .map(|fleet| fleet.with_battle_progress(save_root, &catalog)).transpose()?
-        .filter(|(fleet, _)| fleet.has_deployable_fleet(side, imported_capacity, stock, queen, &catalog));
-    let use_imported = if imported.is_some() {
-        let rows = ["Imported Unity FreePlay fleet", "Starting fleet"].map(|title|
-            BattleMenuRow { title, status: "", unlocked: true });
-        let mut selected = 0;
-        let Some(source) = select_library(&rows, &mut selected, false)? else { return Ok(None); };
-        source == 0
+    let mut owned = unity_freeplay::OwnedFreeplayFleet::open_or_seed(save_root, starting, &catalog)?
+        .map(|fleet| fleet.with_battle_progress(save_root, &catalog)).transpose()?;
+    let configured_supply = starting.map(|settings| settings.supply_capacity(side));
+    let supply = configured_supply.or_else(|| owned.as_ref().and_then(|(fleet, _)| fleet.owned_supply(side)));
+    let use_owned = if let Some((fleet, _)) = &owned {
+        let deployable = fleet.has_deployable_fleet(side, supply, stock, queen, &catalog);
+        if fleet.is_native() {
+            if !deployable {
+                return Err(invalid("the owned FreePlay fleet has no squads available within its supply cap").into());
+            }
+            true
+        } else if deployable {
+            let rows = ["Imported Unity FreePlay fleet", "Starting fleet"].map(|title|
+                BattleMenuRow { title, status: "", unlocked: true });
+            let mut selected = 0;
+            let Some(source) = select_library(&rows, &mut selected, false)? else { return Ok(None); };
+            source == 0
+        } else { false }
     } else { false };
-    let starting = if use_imported {
-        let (fleet, baseline) =
-            imported.take().ok_or_else(|| invalid("imported FreePlay roster is missing"))?;
-        let Some(fleet) = fleet.choose_fleet(baseline, side, imported_capacity, stock, queen, &catalog)?
+    let starting = if use_owned {
+        let (fleet, baseline) = owned.take().ok_or_else(|| invalid("owned FreePlay roster is missing"))?;
+        let Some(fleet) = fleet.choose_fleet(baseline, side, supply, stock, queen, &catalog)?
             else { return Ok(None); };
         Some(fleet)
     } else if let Some(starting) = starting {

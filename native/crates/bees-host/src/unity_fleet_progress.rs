@@ -234,7 +234,7 @@ fn saved_name(name: &str) -> bool {
 
 // Unity Utilities.ConvertShipTypeToSide assigns a faction to FleetShip
 // after reading the legacy file, which stores class but has no side field.
-fn unity_faction(kind: u8) -> i32 {
+pub(super) fn unity_faction(kind: u8) -> i32 {
     if matches!(kind, 2 | 3 | 4 | 14 | 15 | 16 | 17 | 21 | 22) { 1 } else { 2 }
 }
 

@@ -1235,16 +1235,19 @@ pub(super) enum OpponentClasses {
 }
 
 const IMPORTED_FREEPLAY_FLEET: &str = "unity-freeplay-fleet.json";
+const NATIVE_FREEPLAY_FLEET: &str = "native-freeplay-fleet.json";
 
 #[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ImportedFreeplayFleet {
+pub(super) struct OwnedFreeplayFleet {
     schema_version: u8,
     squads: Vec<SourceSquad>,
     #[serde(default)]
     reserve: Vec<ExternalFleetShip>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     unity_history: Option<UnityFreeplayHistory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_supply: Option<[i32; 2]>,
 }
 
 #[derive(Default, Deserialize, Serialize, PartialEq)]
@@ -1443,7 +1446,7 @@ struct SettledOwnedFreeplay {
     tracks_saved_squads: bool,
 }
 
-impl ImportedFreeplayFleet {
+impl OwnedFreeplayFleet {
     pub(super) fn import(files: FleetFiles<'_>, save_root: &Path) -> Result<(), Box<dyn Error>> {
         use bees_host::checkpoint_file::{CheckpointFileError, persist_atomic_json, persist_new_json};
         let catalog = bees_sim::ship_assets::ShipAssetCatalog::embedded()
@@ -1453,7 +1456,8 @@ impl ImportedFreeplayFleet {
         let original: Vec<UnitySquadWithHistory> =
             super::unity_library_progress::read_json(files.squads, 16 * 1024 * 1024)?;
         let mut imported = Self {
-            schema_version: 1, squads: Vec::new(), reserve: Vec::new(), unity_history: None,
+            schema_version: 1, squads: Vec::new(), reserve: Vec::new(),
+            unity_history: None, native_supply: None,
         };
         let mut ids = HashSet::new();
         for UnitySquadWithHistory { squad, stats } in original {
@@ -1480,11 +1484,15 @@ impl ImportedFreeplayFleet {
             return Err(invalid("native FreePlay fleet exceeds its portable file size").into());
         }
         let _writer = super::battle_catalog::CampaignWriterLease::acquire(save_root)?;
+        if Self::load_file(&save_root.join(NATIVE_FREEPLAY_FLEET), &catalog)?.is_some() {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists,
+                "this library already owns a native FreePlay fleet").into());
+        }
         let path = save_root.join(IMPORTED_FREEPLAY_FLEET);
         match persist_new_json(&path, &imported) {
             Ok(()) => {}
             Err(CheckpointFileError::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists => {
-                let existing = Self::load(save_root, &catalog)?
+                let existing = Self::load_file(&save_root.join(IMPORTED_FREEPLAY_FLEET), &catalog)?
                     .ok_or_else(|| invalid("imported FreePlay fleet disappeared"))?;
                 if existing != imported {
                     // Upgrade older roster-only imports without changing
@@ -1512,18 +1520,60 @@ impl ImportedFreeplayFleet {
         Ok(())
     }
 
-    pub(super) fn load(save_root: &Path, catalog: &bees_sim::ship_assets::ShipAssetCatalog)
+    fn load_file(path: &Path, catalog: &bees_sim::ship_assets::ShipAssetCatalog)
         -> io::Result<Option<Self>>
     {
-        let stored: Self = match super::unity_library_progress::read_json(
-            &save_root.join(IMPORTED_FREEPLAY_FLEET), 16 * 1024 * 1024,
-        ) {
+        let stored: Self = match super::unity_library_progress::read_json(path, 16 * 1024 * 1024) {
             Ok(stored) => stored,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
         stored.validate(catalog)?;
+        let native = path.file_name().is_some_and(|file| file == NATIVE_FREEPLAY_FLEET);
+        if native != stored.is_native() {
+            return Err(invalid("FreePlay fleet has an invalid ownership source"));
+        }
         Ok(Some(stored))
+    }
+
+    pub(super) fn load_owned(
+        save_root: &Path, catalog: &bees_sim::ship_assets::ShipAssetCatalog,
+    ) -> io::Result<Option<Self>> {
+        if let Some(fleet) = Self::load_file(&save_root.join(IMPORTED_FREEPLAY_FLEET), catalog)? {
+            return Ok(Some(fleet));
+        }
+        Self::load_file(&save_root.join(NATIVE_FREEPLAY_FLEET), catalog)
+    }
+
+    pub(super) fn open_or_seed(
+        save_root: &Path, settings: Option<&StockStartingSettings>,
+        catalog: &bees_sim::ship_assets::ShipAssetCatalog,
+    ) -> Result<Option<Self>, Box<dyn Error>> {
+        if let Some(fleet) = Self::load_owned(save_root, catalog)? {
+            return Ok(Some(fleet));
+        }
+        let Some(settings) = settings else { return Ok(None); };
+        let _writer = super::battle_catalog::CampaignWriterLease::acquire(save_root)?;
+        if let Some(fleet) = Self::load_owned(save_root, catalog)? {
+            return Ok(Some(fleet));
+        }
+        let fleet = settings.seed_owned_fleet(catalog)?;
+        fleet.validate(catalog)?;
+        bees_host::checkpoint_file::persist_new_json(&save_root.join(NATIVE_FREEPLAY_FLEET), &fleet)
+            .map_err(|error| contextual("native FreePlay fleet bootstrap", error))?;
+        println!("{}", json!({
+            "kind": "native_freeplay_fleet_initialized", "owned_hulls": fleet.reserve.len(),
+            "supply_capacity": fleet.native_supply,
+        }));
+        Ok(Some(fleet))
+    }
+
+    pub(super) fn is_native(&self) -> bool {
+        self.native_supply.is_some()
+    }
+
+    pub(super) fn owned_supply(&self, side: usize) -> Option<i32> {
+        self.native_supply.map(|caps| caps[side])
     }
 
     fn validate(&self, catalog: &bees_sim::ship_assets::ShipAssetCatalog) -> io::Result<()> {
@@ -1532,6 +1582,11 @@ impl ImportedFreeplayFleet {
             self.squads.iter().map(|squad| squad.ships.len()).sum::<usize>() + self.reserve.len() > 32768
         {
             return Err(invalid("invalid native FreePlay fleet schema or size"));
+        }
+        if self.native_supply.is_some_and(|caps| self.unity_history.is_some() ||
+            caps.into_iter().any(|cap| cap <= 0))
+        {
+            return Err(invalid("native FreePlay fleet has invalid starting supply"));
         }
         if let Some(history) = &self.unity_history {
             history.validate(catalog)?;
@@ -1581,7 +1636,12 @@ impl ImportedFreeplayFleet {
         let roster = Roster {
             schema_version: self.schema_version, squads: &self.squads, reserve: &self.reserve,
         };
-        Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&roster)?)))
+        let mut digest = Sha256::new();
+        if self.is_native() {
+            digest.update(b"native-freeplay-fleet-v1\0");
+        }
+        digest.update(serde_json::to_vec(&roster)?);
+        Ok(format!("{:x}", digest.finalize()))
     }
 
     pub(super) fn with_battle_progress(
@@ -1591,7 +1651,7 @@ impl ImportedFreeplayFleet {
         let progress = self.project_battles(save_root, &baseline, catalog)?;
         if progress.settled_battles != 0 {
             println!("{}", json!({
-                "kind": "native_imported_freeplay_progress_loaded",
+                "kind": "native_owned_freeplay_progress_loaded",
                 "settled_battles": progress.settled_battles,
                 "fleet_losses": progress.fleet_ships.values().filter(|ship| ship.lost).count(),
                 "replaced_hulls": progress.replaced_hulls,
@@ -1604,13 +1664,15 @@ impl ImportedFreeplayFleet {
     pub(super) fn print_status(save_root: &Path) -> Result<(), Box<dyn Error>> {
         let catalog = bees_sim::ship_assets::ShipAssetCatalog::embedded()
             .map_err(|error| contextual("original FreePlay ship catalog", error))?;
-        let mut fleet = Self::load(save_root, &catalog)?
-            .ok_or_else(|| invalid("this library has no imported Unity FreePlay fleet"))?;
+        let mut fleet = Self::load_owned(save_root, &catalog)?
+            .ok_or_else(|| invalid("this library has no owned FreePlay fleet"))?;
         let baseline = fleet.baseline()?;
         let progress = fleet.project_battles(save_root, &baseline, &catalog)?;
         let lifetime = fleet.unity_history.as_ref().map(|history| history.lifetime_totals(&progress));
         println!("{}", serde_json::to_string_pretty(&json!({
             "kind": "native_freeplay_fleet_status",
+            "fleet_source": if fleet.is_native() { "native" } else { "unity" },
+            "native_supply_capacity": fleet.native_supply,
             "native_progress": progress,
             "unity_history": fleet.unity_history,
             "lifetime_totals": lifetime,
@@ -1695,6 +1757,7 @@ impl ImportedFreeplayFleet {
         sources: &super::OriginalGameSources, queen: Option<&Value>,
         catalog: &bees_sim::ship_assets::ShipAssetCatalog,
     ) -> Result<Option<StartingFleet>, Box<dyn Error>> {
+        let title = if self.is_native() { "Owned FreePlay fleet" } else { "Imported Unity FreePlay fleet" };
         let mut candidates = Vec::new();
         for squad in self.squads.into_iter().filter(|squad| squad.side == side as i32 + 1) {
             if let Some(cost) = imported_squad_supply(&squad, side, sources, queen, catalog) {
@@ -1721,7 +1784,7 @@ impl ImportedFreeplayFleet {
                 candidates.push((squad, unit * ids.len() as u64));
             }
         }
-        Ok(pick_starting_fleet("Imported Unity FreePlay fleet", candidates, cap)?
+        Ok(pick_starting_fleet(title, candidates, cap)?
             .map(|mut fleet| { fleet.tracking_baseline = Some(baseline); fleet }))
     }
 }
@@ -1844,6 +1907,29 @@ impl StockStartingSettings {
             return Err(invalid("original FreePlay supply capacity must be positive"));
         }
         Ok(settings)
+    }
+
+    fn seed_owned_fleet(
+        &self, catalog: &bees_sim::ship_assets::ShipAssetCatalog,
+    ) -> io::Result<OwnedFreeplayFleet> {
+        let mut reserve = Vec::new();
+        for (side, entries) in [&self.bee_starting_ships, &self.human_starting_ships].into_iter().enumerate() {
+            for (name, &count) in entries.iter().flatten() {
+                if count == 0 { continue; }
+                let kind = catalog.ships().iter().find(|ship| ship.name == *name)
+                    .ok_or_else(|| invalid(format!("unknown original starting ship class {name:?}")))?.ship_type;
+                if super::unity_fleet_progress::unity_faction(kind) != side as i32 + 1 {
+                    return Err(invalid(format!("original starting ship {name:?} belongs to the other faction")));
+                }
+                for _ in 0..count {
+                    reserve.push(ExternalFleetShip { id: reserve.len() as i64 + 1, kind, dead: 0 });
+                }
+            }
+        }
+        Ok(OwnedFreeplayFleet {
+            schema_version: 1, squads: Vec::new(), reserve,
+            unity_history: None, native_supply: Some(self.supply_capacity),
+        })
     }
 
     pub(super) fn choose_fleet(
