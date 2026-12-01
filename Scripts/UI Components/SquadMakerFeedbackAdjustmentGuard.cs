@@ -404,7 +404,7 @@ namespace Assets.Scripts.UIComponents
             text.fontSize = 17f;
             text.color = Color.white;
             text.alignment = TextAlignmentOptions.TopLeft;
-            text.enableWordWrapping = true;
+            text.textWrappingMode = TextWrappingModes.Normal;
             text.raycastTarget = false;
 
             GameObject closeObject = new GameObject(

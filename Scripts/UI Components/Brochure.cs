@@ -162,7 +162,7 @@ namespace Assets.Scripts.UI_Components
             }
 
             BrochureText.color = Color.white;
-            BrochureText.enableWordWrapping = true;
+            BrochureText.textWrappingMode = TextWrappingModes.Normal;
 
             Image panelImage = FindLargestPanelImage();
             if (panelImage != null)

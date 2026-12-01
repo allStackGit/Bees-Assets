@@ -284,7 +284,7 @@ public class Tooltip : MonoBehaviour
 
         _authoredFontSize = TooltipText.fontSize;
         TooltipText.fontSize = Mathf.Max(_authoredFontSize + 2f, _authoredFontSize * 1.1f);
-        TooltipText.enableWordWrapping = true;
+        TooltipText.textWrappingMode = TextWrappingModes.Normal;
 
         ConfigureTextPadding();
         ConfigureCloseButton();

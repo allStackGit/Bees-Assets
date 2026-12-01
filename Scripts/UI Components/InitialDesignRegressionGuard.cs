@@ -591,7 +591,7 @@ namespace Assets.Scripts.UIComponents
                 target.fontStyle = source.fontStyle;
                 target.alignment = source.alignment;
                 target.margin = source.margin;
-                target.enableWordWrapping = source.enableWordWrapping;
+                target.textWrappingMode = source.textWrappingMode;
             }
         }
 
