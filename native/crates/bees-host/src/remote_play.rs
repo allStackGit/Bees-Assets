@@ -3540,6 +3540,9 @@ fn current_state(
                 view.combat.game_striker_bomb_ready(ship.entity_id)
                     .or_else(|| view.combat.policy_striker_bomb_ready(ship.entity_id))
             } else { None },
+            "rocket_flare_bank": if crate::presentation::has_rocket_flare_art(ship.ship_type) {
+                view.combat.ship_rocket_flare_bank(ship.entity_id, &body.motion)
+            } else { None },
             // Only physical, already fog-visible ships expose their real
             // Barge charge visual phase. The LAN viewer never runs its
             // own charge timer or a parallel client-side combat machine.

@@ -109,6 +109,7 @@ pub struct NativeRenderCounts {
     /// Original wind-up / active Barge charge clip overlays, drawn on
     /// physically charged hulls only, never on an inferred UI timer.
     pub barge_charge_effect_draws: usize,
+    pub rocket_flare_draws: usize,
     /// Original Queen.prefab crown/eye sprites rendered from the real hull.
     pub queen_part_sprite_draws: usize,
     /// Frames from original Carpenter, Factory and WarpGate clips.
@@ -469,7 +470,7 @@ fn source_art_sprite(
 }
 
 const SOURCE_SHIP_TYPES: usize = 24;
-const SOURCE_SHIP_ANIMATION_VARIANTS: usize = 4;
+const SOURCE_SHIP_ANIMATION_VARIANTS: usize = 6;
 const SOURCE_PROJECTILE_TYPES: usize = 16;
 const SOURCE_ASTEROID_PREFABS: usize = 29; // zero is unused
 
@@ -688,6 +689,58 @@ fn decode_ship_clip(
         });
     }
     Ok(SourceShipAnimationArt { frames_per_second: fps as f32, frames })
+}
+
+#[derive(Clone, Copy)]
+struct RocketFlare {
+    clip_ship: usize,
+    variant: usize,
+    x: f32,
+    y: f32,
+    angle: f32,
+    foreground: bool,
+}
+
+const fn flare(clip_ship: usize, variant: usize, x: f32, y: f32) -> RocketFlare {
+    RocketFlare { clip_ship, variant, x, y, angle: 0.0, foreground: false }
+}
+
+/// The original prefab lists center and side mounts separately. Right
+/// mounts mirror the left transforms, including the Factory turn jets.
+type RocketFlareLayout = (&'static [RocketFlare], &'static [RocketFlare], bool);
+
+const NO_FLARES: RocketFlareLayout = (&[], &[], false);
+const BARGE_FLARES: RocketFlareLayout =
+    (&[], &[flare(0, 4, -5.55, -4.75), flare(0, 4, -2.45, -4.75)], false);
+const ROCKET_FLARES: [RocketFlareLayout; 23] = [
+    BARGE_FLARES, NO_FLARES, NO_FLARES, NO_FLARES, NO_FLARES,
+    (&[], &[flare(5, 4, -4.95, -7.5)], false),
+    (&[], &[flare(6, 4, -3.0, -4.75)], false),
+    (&[], &[flare(7, 4, -3.25, -3.6), flare(7, 5, -0.945, -4.5)], false),
+    (&[flare(8, 4, 0.0, -1.75)], &[], false),
+    (&[flare(9, 4, 0.0, -8.65)], &[
+        RocketFlare { angle: -90.0, ..flare(20, 5, -3.1, -4.8) },
+    ], true),
+    BARGE_FLARES,
+    (&[flare(11, 4, 0.0, -8.0)], &[
+        flare(5, 4, -7.05, -4.5), flare(5, 4, -4.95, -4.5), flare(5, 4, -5.2, 0.75),
+    ], false),
+    (&[flare(12, 5, 0.0, -2.6)], &[flare(12, 4, -2.0, -3.35)], false),
+    (&[RocketFlare { foreground: true, ..flare(13, 4, 0.0, -3.5) }], &[], false),
+    NO_FLARES, NO_FLARES, NO_FLARES, NO_FLARES,
+    (&[RocketFlare { foreground: true, ..flare(18, 4, 0.0, -1.6) }], &[], false),
+    (&[], &[RocketFlare { foreground: true, ..flare(19, 4, -1.25, -1.75) }], false),
+    (&[], &[flare(20, 4, -11.5, -9.0), flare(20, 5, -5.55, -7.1)], false),
+    NO_FLARES, NO_FLARES,
+];
+
+fn rocket_flare_layout(ship: u8) -> RocketFlareLayout {
+    ROCKET_FLARES.get(usize::from(ship)).copied().unwrap_or(NO_FLARES)
+}
+
+pub(crate) fn has_rocket_flare_art(ship_type: u8) -> bool {
+    let (center, sides, _) = rocket_flare_layout(ship_type);
+    !(center.is_empty() && sides.is_empty())
 }
 
 struct SourceShipAnimationAtlas {
@@ -1950,12 +2003,42 @@ impl NativeSoftwareRenderer {
         drawn
     }
 
+    fn draw_rocket_flares(
+        &mut self, ship_type: u8, motion: Option<(u8, f32)>, point: Vec2,
+        radians: f32, foreground: bool,
+    ) -> usize {
+        let Some((bank, seconds)) = motion.filter(|(bank, seconds)|
+            *bank <= 2 && seconds.is_finite() && *seconds >= 0.0
+        ) else { return 0; };
+        let Some(atlas) = source_ship_animation_art() else { return 0; };
+        let (center, sides, turn_only) = rocket_flare_layout(ship_type);
+        let (sin, cos) = radians.sin_cos();
+        let can_draw_sides = bank != 0 || !turn_only;
+        let mounts = center.iter().map(|mount| (mount, 1.0))
+            .chain(sides.iter().filter(|_| can_draw_sides && bank != 2).map(|mount| (mount, 1.0)))
+            .chain(sides.iter().filter(|_| can_draw_sides && bank != 1).map(|mount| (mount, -1.0)));
+        let mut draws = 0;
+        for (mount, mirror) in mounts.filter(|(mount, _)| mount.foreground == foreground) {
+            let key = mount.clip_ship * SOURCE_SHIP_ANIMATION_VARIANTS + mount.variant;
+            let Some(clip) = atlas.clips[key].as_ref() else { continue; };
+            let frame = (seconds * clip.frames_per_second).floor() as usize % clip.frames.len();
+            let art = &clip.frames[frame];
+            let x = mount.x * mirror;
+            let position = point + Vec2::new(x * cos - mount.y * sin, x * sin + mount.y * cos);
+            draws += usize::from(self.draw_sprite(
+                &art.sprite, position, radians + (mount.angle * mirror).to_radians(),
+                self.camera.pixels_per_unit / art.pixels_per_unit, 1.0,
+            ));
+        }
+        draws
+    }
+
     #[cfg(feature = "client")]
     pub(super) fn remote_ship_art(
         &mut self, ship_type: u8, point: Vec2, rotation_degrees: f32,
         color_rgb: Option<[u8; 3]>, animation: Option<(u8, f32)>,
-        barge_charge: Option<(u8, f32)>, beacon_alert: bool,
-    ) -> Option<(bool, usize, usize)> {
+        barge_charge: Option<(u8, f32)>, beacon_alert: bool, mut rocket_flares: Option<(u8, f32)>,
+    ) -> Option<(bool, usize, usize, usize)> {
         // Authenticated host packets select a presentation clip only for
         // already visible ships. Both local and remote use the *same*
         // native original-art decoder and exact source squad recolor mask.
@@ -2011,6 +2094,10 @@ impl NativeSoftwareRenderer {
             });
         let sprite = recolored.as_deref().unwrap_or(&art.sprite);
         let radians = rotation_degrees.to_radians();
+        if ship_type == 0 && barge_charge.is_some_and(|(phase, _)| phase == 2) {
+            rocket_flares = None;
+        }
+        let behind = self.draw_rocket_flares(ship_type, rocket_flares, point, radians, false);
         self.draw_sprite(
             sprite, point, radians,
             self.camera.pixels_per_unit / art.pixels_per_unit, 1.0,
@@ -2021,6 +2108,7 @@ impl NativeSoftwareRenderer {
             } else { 0 },
             if ship_type == 17 { self.draw_queen_parts(point, radians) }
             else { 0 },
+            behind + self.draw_rocket_flares(ship_type, rocket_flares, point, radians, true),
         ))
     }
 
@@ -3007,11 +3095,24 @@ impl NativeSoftwareRenderer {
                             .expect("just inserted static source recolor"))
                     }
                 });
+            let barge_charge = (ship.ship_type == 0)
+                .then(|| view.combat.barge_charge_visual_phase(ship.entity_id)).flatten();
+            let rocket_flares = (art.is_some() && has_rocket_flare_art(ship.ship_type) &&
+                !barge_charge.is_some_and(|(phase, _)| phase == 2))
+                .then(|| view.combat.ship_rocket_flare_bank(ship.entity_id, &body.motion))
+                .flatten().map(|bank| (bank, view.tick as f32 * view.fixed_step_seconds));
+            let radians = pose.rotation_degrees.to_radians();
+            counts.rocket_flare_draws += self.draw_rocket_flares(
+                ship.ship_type, rocket_flares, pose.position, radians, false,
+            );
             let drew_art = art.is_some_and(|art| {
                 let sprite = tinted.as_deref().unwrap_or(&art.sprite);
-                self.draw_sprite(sprite, pose.position, pose.rotation_degrees.to_radians(),
+                self.draw_sprite(sprite, pose.position, radians,
                     self.camera.pixels_per_unit / art.pixels_per_unit, 1.0)
             });
+            counts.rocket_flare_draws += self.draw_rocket_flares(
+                ship.ship_type, rocket_flares, pose.position, radians, true,
+            );
             if drew_art {
                 counts.ship_sprite_draws += 1;
                 counts.ship_animated_sprite_draws += usize::from(animated.is_some());
@@ -3024,7 +3125,7 @@ impl NativeSoftwareRenderer {
                 }
                 if ship.ship_type == 0 {
                     counts.barge_charge_effect_draws += self.draw_barge_charge_effect(
-                        view.combat.barge_charge_visual_phase(ship.entity_id),
+                        barge_charge,
                         custom_rgb, pose.position, pose.rotation_degrees.to_radians(),
                     );
                 }

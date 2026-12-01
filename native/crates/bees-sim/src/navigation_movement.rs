@@ -95,6 +95,14 @@ impl GameShipSteering {
         self.tracked_replan_wait_seconds = 0.0;
     }
 
+    pub(crate) fn movement_heading(&self, motion: &ShipMotion) -> Option<f32> {
+        if motion.has_target_coordinates {
+            Some(heading_towards(motion.target_coordinates - motion.position))
+        } else {
+            self.target_direction
+        }
+    }
+
     /// Direct movement order after the game controller has applied the
     /// Level bounds and checked that no pathfinding is needed.
     pub fn set_direct_destination(
@@ -306,13 +314,7 @@ impl GameShipSteering {
                 self.set_direct_destination(motion, destination);
             }
         }
-        let desired_heading = if motion.has_target_coordinates {
-            let difference = motion.target_coordinates - motion.position;
-            Some(heading_towards(difference))
-        } else {
-            self.target_direction
-        };
-        let Some(desired_heading) = desired_heading else {
+        let Some(desired_heading) = self.movement_heading(motion) else {
             return MotionUpdate::NotPolicyControlled;
         };
         let old_rotation = motion.rotation_degrees;

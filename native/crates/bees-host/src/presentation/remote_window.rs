@@ -167,6 +167,7 @@ struct WireCounts {
     map_ring_layer_draws: u64,
     carrier_deck_overlay_draws: u64,
     barge_charge_effect_draws: u64,
+    rocket_flare_draws: u64,
     queen_part_sprite_draws: u64,
     projectile_sprite_draws: u64,
     asteroid_sprite_draws: u64,
@@ -430,15 +431,18 @@ impl RemoteArtwork {
                     u8::try_from(values[0].as_u64()?).ok()?,
                     values[1].as_f64()? as f32,
                 )));
-            if let Some((deck, barge, queen)) = self.raster.remote_ship_art(
+            let rocket_flares = ship["rocket_flare_bank"].as_u64()
+                .filter(|&bank| bank <= 2).map(|bank| (bank as u8, tick as f32 * dt));
+            if let Some((deck, barge, queen, flares)) = self.raster.remote_ship_art(
                 kind, point, visual.heading(ship, fraction), color_rgb,
                 animation, barge_charge,
-                ship["beacon_alert"].as_bool().unwrap_or(false),
+                ship["beacon_alert"].as_bool().unwrap_or(false), rocket_flares,
             ) {
                 self.ships.insert(id);
                 stats.ship_sprite_draws += 1;
                 stats.carrier_deck_overlay_draws += u64::from(deck);
                 stats.barge_charge_effect_draws += barge as u64;
+                stats.rocket_flare_draws += flares as u64;
                 stats.queen_part_sprite_draws += queen as u64;
             }
         }
@@ -5970,6 +5974,7 @@ pub fn connect_remote_with_trust(
         "ship_sprite_draws":peer.metrics.ship_sprite_draws,
         "carrier_deck_overlay_draws":peer.metrics.carrier_deck_overlay_draws,
         "barge_charge_effect_draws":peer.metrics.barge_charge_effect_draws,
+        "rocket_flare_draws":peer.metrics.rocket_flare_draws,
         "queen_part_sprite_draws":peer.metrics.queen_part_sprite_draws,
         "ship_deaths_received":peer.metrics.ship_deaths_received,
         "combat_impacts_received":peer.metrics.combat_impacts_received,

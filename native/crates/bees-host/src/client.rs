@@ -358,6 +358,7 @@ pub struct NativeClient {
     pub map_fog_texture_pixels: u64,
     pub carrier_deck_overlay_draws: u64,
     pub barge_charge_effect_draws: u64,
+    pub rocket_flare_draws: u64,
     pub queen_part_sprite_draws: u64,
     pub queen_explosion_layer_draws: u64,
     pub combat_impacts_observed: u64,
@@ -495,6 +496,7 @@ impl NativeClient {
             map_ring_layer_draws: 0, map_fog_texture_pixels: 0,
             carrier_deck_overlay_draws: 0,
             barge_charge_effect_draws: 0,
+            rocket_flare_draws: 0,
             queen_part_sprite_draws: 0,
             queen_explosion_layer_draws: 0,
             combat_impacts_observed: 0, combat_impact_visual_draws: 0,
@@ -2693,6 +2695,7 @@ impl NativeClient {
             .saturating_add(counts.carrier_deck_overlay_draws as u64);
         self.barge_charge_effect_draws = self.barge_charge_effect_draws
             .saturating_add(counts.barge_charge_effect_draws as u64);
+        self.rocket_flare_draws = self.rocket_flare_draws.saturating_add(counts.rocket_flare_draws as u64);
         self.queen_part_sprite_draws = self.queen_part_sprite_draws
             .saturating_add(counts.queen_part_sprite_draws as u64);
         self.queen_explosion_layer_draws = self.queen_explosion_layer_draws

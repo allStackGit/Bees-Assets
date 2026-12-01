@@ -44,6 +44,26 @@ SHIP_ANIMATIONS = (
     (20, 1, "warpgate_loop.png", "Warp Gate Loop.anim"),
 )
 
+# Ordinary rocket flares share BSA1 with the living ship animations.
+# A clip may mount on multiple classes, so store it once at its source key.
+ROCKET_FLARES = (
+    (0, 4, "barge_tail.png", "Barge Rocket Flare.anim"),
+    (5, 4, "carrier_tail.png", "Carrier Rocket Flare.anim"),
+    (6, 4, "cruiser_tail.png", "Cruiser Rocket Flare.anim"),
+    (7, 4, "dreadnought_tail.png", "Dreadnought Rocket Flare.anim"),
+    (7, 5, "dreadnought_tail_smaller.png", "Dreadnought Minor Rocket Flare.anim"),
+    (8, 4, "drone_tail.png", "Drone Rocket Flare.anim"),
+    (9, 4, "factory_tail.png", "Factory Rocket Flare.anim"),
+    (11, 4, "flagship_tail.png", "Flagship Rocket Flare.anim"),
+    (12, 4, "frigate_tail.png", "Frigate Rocket Flare.anim"),
+    (12, 5, "frigate_tail_smaller.png", "Frigate Minor Rocket Flare.anim"),
+    (13, 4, "gunship_tail.png", "Gunship Rocket Flare.anim"),
+    (18, 4, "Scout Rocket Flare.png", "Scout Rocket Flare.anim"),
+    (19, 4, "striker_tail.png", "Striker Rocket Flare.anim"),
+    (20, 4, "warpgate_tail.png", "Warp Gate Rocket Flare.anim"),
+    (20, 5, "warpgate_tail_small.png", "Warp Gate Minor Rocket Flare.anim"),
+)
+
 # Queen.prefab draws its original Crown (0) and Queen Eye (1) child
 # sprites above the massive source Queen hull. Their authored transforms
 # are reconstructed in the common native local/LAN presentation path.
@@ -426,8 +446,12 @@ def pack_carrier_decks():
 
 def pack_ship_animations(palettes):
     """Portable BSA1 animation sheets with genuine source recolor masks."""
-    data = bytearray(struct.pack("<4sH", b"BSA1", len(SHIP_ANIMATIONS)))
-    for ship_type, variant, name, clip in SHIP_ANIMATIONS:
+    clips = SHIP_ANIMATIONS + tuple(
+        (ship_type, variant, f"Parts/Rocket Flares/{name}", clip)
+        for ship_type, variant, name, clip in ROCKET_FLARES
+    )
+    data = bytearray(struct.pack("<4sH", b"BSA1", len(clips)))
+    for ship_type, variant, name, clip in clips:
         ppu, frames = source_frames(ROOT / "Sprites/Ships" / name, True)
         text = (ROOT / "Sprites/Ships/Animations" / clip).read_text(encoding="utf-8")
         match = re.search(r"^  m_SampleRate: (\d+)(?:\.0+)?$", text, re.MULTILINE)
@@ -440,8 +464,8 @@ def pack_ship_animations(palettes):
         for frame in frames:
             data.extend(struct.pack("<HH", frame.width, frame.height))
             packed_pixels(data, frame)
-            packed_color_mask(data, frame, palettes[ship_type])
-    return data, len(SHIP_ANIMATIONS)
+            packed_color_mask(data, frame, palettes[ship_type] if variant < 4 else ())
+    return data, len(clips)
 
 
 def pack_ship_remains(palettes):

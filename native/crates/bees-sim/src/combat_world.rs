@@ -3689,6 +3689,19 @@ impl CombatWorld {
         Ok(self.navigation_requests.invalidate(ship_id)?)
     }
 
+    /// Cosmetic state of the already moving ship: straight, left, or right.
+    /// Only the selected banks should be visible instead of a target heading.
+    pub fn ship_rocket_flare_bank(&self, ship_id: i64, motion: &ShipMotion) -> Option<u8> {
+        if !motion.is_moving { return None; }
+        let heading = if motion.is_policy_controlled && !motion.user_controlled {
+            (motion.movement_direction < 360).then_some(f32::from(motion.movement_direction))
+        } else {
+            self.game_ship_steering.get(&ship_id).and_then(|steering| steering.movement_heading(motion))
+        };
+        let angle = heading.map_or(0.0, |heading| crate::geometry::delta_angle(motion.rotation_degrees, heading));
+        Some(if angle < -5.0 { 1 } else if angle > 5.0 { 2 } else { 0 })
+    }
+
     pub fn ship_is_pathfinding(&self, ship_id: i64) -> bool {
         self.navigation_requests.is_pathfinding(ship_id)
     }
