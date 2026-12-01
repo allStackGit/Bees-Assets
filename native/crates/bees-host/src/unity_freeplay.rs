@@ -1382,6 +1382,8 @@ const IMPORTED_FREEPLAY_FLEET: &str = "unity-freeplay-fleet.json";
 const NATIVE_FREEPLAY_FLEET: &str = "native-freeplay-fleet.json";
 const FREEPLAY_SQUAD_EDIT: &str = "freeplay-squad-edit.json";
 const FREEPLAY_SQUAD_EDIT_BYTES: u64 = 256 * 1024;
+const FREEPLAY_FACTION_RESET: &str = "freeplay-faction-reset.json";
+const FREEPLAY_FACTION_RESET_BYTES: u64 = 4 * 1024 * 1024;
 pub(super) const LEGACY_FREEPLAY_SQUAD_SIZE: usize = 10;
 const FREEPLAY_SQUAD_SIZE_LIMIT: usize = 1024;
 
@@ -1391,6 +1393,73 @@ struct FreeplaySquadEditRecord {
     schema_version: u8,
     baseline: String,
     edit: FreeplaySquadEdit,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct FreeplayFactionReset {
+    schema_version: u8,
+    baseline: String,
+    side: i32,
+    hulls: Vec<FreeplayResetHull>,
+    score_before_reset: super::NativeFreeplayTotals,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct FreeplayResetHull {
+    old_id: i64,
+    new_id: i64,
+    kind: u8,
+}
+
+fn read_faction_reset(path: &Path) -> io::Result<Option<FreeplayFactionReset>> {
+    let file = path.join(FREEPLAY_FACTION_RESET);
+    let reset = match super::unity_library_progress::read_json::<FreeplayFactionReset>(
+        &file, FREEPLAY_FACTION_RESET_BYTES,
+    ) {
+        Ok(reset) => reset,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if reset.schema_version != 1 || !matches!(reset.side, 1 | 2) ||
+        reset.baseline.len() != 64 ||
+        !reset.baseline.bytes().all(|byte| byte.is_ascii_hexdigit()) || reset.hulls.len() > 32768 ||
+        path.join("native-quick-battle-start.json").exists() || path.join(FREEPLAY_SQUAD_EDIT).exists()
+    {
+        return Err(invalid("invalid native FreePlay faction reset record"));
+    }
+    Ok(Some(reset))
+}
+
+/// The same archive record owns the roster change and the scoreboard cutoff.
+pub(super) fn latest_faction_reset_score(
+    save_root: &Path,
+) -> io::Result<Option<super::NativeFreeplayTotals>> {
+    let root = save_root.join("battles").join(super::SAVED_FREEPLAY_ROSTER_GAME_ID);
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut latest = None;
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() { continue; }
+        let name = entry.file_name();
+        let Some(number) = name.to_str().and_then(|name| name.strip_prefix("battle-"))
+            .and_then(|name| name.parse::<u64>().ok()) else { continue; };
+        if latest.as_ref().is_some_and(|(prior, _)| number <= *prior) { continue; }
+        let path = entry.path();
+        match fs::symlink_metadata(path.join(FREEPLAY_FACTION_RESET)) {
+            Ok(_) => latest = Some((number, path)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {},
+            Err(error) => return Err(error),
+        }
+    }
+    let Some((_, path)) = latest else { return Ok(None); };
+    let reset = read_faction_reset(&path)?.ok_or_else(|| invalid("latest FreePlay reset is missing"))?;
+    Ok(Some(reset.score_before_reset))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1446,6 +1515,8 @@ pub(super) struct OwnedFreeplayFleet {
     lost_hulls: HashSet<i64>,
     #[serde(skip)]
     retired_squads: BTreeMap<i64, (i32, Option<String>)>,
+    #[serde(skip)]
+    reset_hulls: BTreeMap<i64, u8>,
     #[serde(skip)]
     hull_names: BTreeMap<i64, String>,
 }
@@ -1631,6 +1702,8 @@ pub(super) struct ImportedFreeplayProgress {
     saved_reserve_squads: usize,
     squad_edits: usize,
     imported_vacancies: usize,
+    faction_resets: usize,
+    reissued_hulls: usize,
     fleet_ships: BTreeMap<i64, OwnedFreeplayShipStats>,
     squads: BTreeMap<i64, OwnedFreeplaySquadStats>,
 }
@@ -1757,7 +1830,8 @@ impl OwnedFreeplayFleet {
         let mut imported = Self {
             schema_version: 1, squads: Vec::new(), reserve: Vec::new(),
             unity_history: None, unity_vacancies: None, native_supply: None, highest_saved_squad_id: 0,
-            lost_hulls: HashSet::new(), retired_squads: BTreeMap::new(), hull_names: BTreeMap::new(),
+            lost_hulls: HashSet::new(), retired_squads: BTreeMap::new(),
+            reset_hulls: BTreeMap::new(), hull_names: BTreeMap::new(),
         };
         let mut ids = HashSet::new();
         let mut casualties = Vec::new();
@@ -1990,7 +2064,9 @@ impl OwnedFreeplayFleet {
     ) -> Result<(Self, String, ImportedFreeplayProgress), Box<dyn Error>> {
         let baseline = self.baseline()?;
         let progress = self.project_battles(save_root, &baseline, catalog)?;
-        if progress.settled_battles != 0 || progress.squad_edits != 0 || progress.imported_vacancies != 0 {
+        if progress.settled_battles != 0 || progress.squad_edits != 0 ||
+            progress.imported_vacancies != 0 || progress.faction_resets != 0
+        {
             println!("{}", json!({
                 "kind": "native_owned_freeplay_progress_loaded",
                 "settled_battles": progress.settled_battles,
@@ -1999,6 +2075,8 @@ impl OwnedFreeplayFleet {
                 "saved_reserve_squads": progress.saved_reserve_squads,
                 "squad_edits": progress.squad_edits,
                 "imported_vacancies": progress.imported_vacancies,
+                "faction_resets": progress.faction_resets,
+                "reissued_hulls": progress.reissued_hulls,
                 "remaining_reserve": self.reserve.len(),
             }));
         }
@@ -2068,6 +2146,15 @@ impl OwnedFreeplayFleet {
                 progress.imported_vacancies += self.restore_unity_vacancies(
                     &vacancies.take().expect("historical FreePlay casualties are pending"),
                 );
+            }
+            if let Some(reset) = read_faction_reset(&path)? {
+                if reset.baseline != baseline {
+                    return Err(invalid("FreePlay faction reset belongs to a different fleet").into());
+                }
+                let reissued = self.apply_faction_reset(&reset, &progress, catalog)?;
+                progress.reissued_hulls += reissued;
+                progress.faction_resets += 1;
+                continue;
             }
             let edit = super::unity_library_progress::read_json::<FreeplaySquadEditRecord>(
                 &path.join(FREEPLAY_SQUAD_EDIT), FREEPLAY_SQUAD_EDIT_BYTES,
@@ -2173,6 +2260,7 @@ impl OwnedFreeplayFleet {
     pub(super) fn manage_squads(
         save_root: &Path, settings: Option<&StockStartingSettings>, sources: &super::OriginalGameSources,
         queen: Option<&Value>, unlocked: [bool; 2],
+        score_before_reset: impl Fn() -> Result<super::NativeFreeplayTotals, Box<dyn Error>>,
     ) -> Result<(), Box<dyn Error>> {
         use bees_host::presentation::{select_library_list, BattleMenuRow};
 
@@ -2222,6 +2310,7 @@ impl OwnedFreeplayFleet {
             let mut rows = vec![
                 BattleMenuRow { title: "Create saved squad", status: &available, unlocked: can_create },
                 BattleMenuRow { title: "Fleet and squad records", status: "", unlocked: true },
+                BattleMenuRow { title: "Reset this faction", status: "", unlocked: true },
             ];
             rows.extend(squads.iter().map(|(_, name, status)| BattleMenuRow {
                 title: name, status, unlocked: true,
@@ -2249,8 +2338,24 @@ impl OwnedFreeplayFleet {
                 let Some(edit) = fleet.choose_career_record(side as i32 + 1, &progress, &catalog)?
                     else { continue; };
                 edit
+            } else if choice == 2 {
+                let confirmation = [
+                    BattleMenuRow { title: "Keep this fleet", status: "", unlocked: true },
+                    BattleMenuRow {
+                        title: "Reset fleet and FreePlay scores",
+                        status: "  [Both scores start over. This faction's hulls return to reserve.]",
+                        unlocked: true,
+                    },
+                ];
+                if select_library_list(faction, &confirmation, &mut 0, false)? != Some(1) {
+                    continue;
+                }
+                let _writer = super::battle_catalog::CampaignWriterLease::acquire(save_root)?;
+                return fleet.commit_faction_reset(
+                    save_root, &baseline, side as i32 + 1, &progress, &catalog, score_before_reset()?,
+                );
             } else {
-                let (id, name, _) = &squads[choice - 2];
+                let (id, name, _) = &squads[choice - 3];
                 let squad = fleet.squads.iter().find(|squad| squad.id == Some(*id))
                     .ok_or_else(|| invalid("FreePlay squad to edit no longer exists"))?;
                 let mut vacancies = HashMap::new();
@@ -2373,7 +2478,7 @@ impl OwnedFreeplayFleet {
     }
 
     fn knows_hull(&self, id: i64) -> bool {
-        self.lost_hulls.contains(&id) || self.reserve.iter().any(|ship| ship.id == id) ||
+        self.reset_hulls.contains_key(&id) || self.lost_hulls.contains(&id) || self.reserve.iter().any(|ship| ship.id == id) ||
             self.squads.iter().flat_map(|squad| &squad.ships).any(|ship| ship.fleet_id == Some(id)) ||
             self.unity_history.as_ref().is_some_and(|history| history.fleet_ships.contains_key(&id))
     }
@@ -2423,9 +2528,11 @@ impl OwnedFreeplayFleet {
                 }
             }
         }
+        known.extend(self.reset_hulls.iter().filter(|(_, kind)| known_kind(**kind))
+            .map(|(&id, &kind)| (id, (kind, "Retired"))));
         let items = known.into_iter().filter_map(|(id, (kind, placement))| {
             let class = &catalog.by_type(kind)?.name;
-            Some((id, self.hull_title(id, class), format!("  [{placement}]"), placement != "Lost"))
+            Some((id, self.hull_title(id, class), format!("  [{placement}]"), !matches!(placement, "Lost" | "Retired")))
         }).collect::<Vec<_>>();
         if items.is_empty() {
             show_freeplay_record("Fleet Hull Records", &["No hulls recorded for this faction".to_owned()], false)?;
@@ -2538,6 +2645,96 @@ impl OwnedFreeplayFleet {
             show_freeplay_record(title, &details, false)?;
         }
         Ok(())
+    }
+
+    fn roster_hull_kinds(
+        &self, catalog: &bees_sim::ship_assets::ShipAssetCatalog,
+    ) -> io::Result<BTreeMap<i64, u8>> {
+        let mut kinds = self.reserve.iter().map(|ship| (ship.id, ship.kind)).collect::<BTreeMap<_, _>>();
+        for ship in self.squads.iter().flat_map(|squad| &squad.ships) {
+            if let Some(id) = ship.fleet_id {
+                let kind = catalog.ships().iter().find(|kind| kind.name == ship.ship_type)
+                    .ok_or_else(|| invalid("FreePlay reset found an unknown owned ship class"))?;
+                kinds.insert(id, kind.ship_type);
+            }
+        }
+        Ok(kinds)
+    }
+
+    fn historical_hull_kinds<'a>(
+        &'a self, progress: &'a ImportedFreeplayProgress,
+    ) -> impl Iterator<Item = (i64, u8)> + 'a {
+        self.unity_history.iter().flat_map(|history| history.fleet_ships.iter())
+            .map(|(&id, ship)| (id, ship.ship_type))
+            .chain(progress.fleet_ships.iter().map(|(&id, ship)| (id, ship.ship_type)))
+            .chain(self.reset_hulls.iter().map(|(&id, &kind)| (id, kind)))
+    }
+
+    fn commit_faction_reset(
+        &mut self, save_root: &Path, baseline: &str, side: i32,
+        progress: &ImportedFreeplayProgress, catalog: &bees_sim::ship_assets::ShipAssetCatalog,
+        score_before_reset: super::NativeFreeplayTotals,
+    ) -> Result<(), Box<dyn Error>> {
+        let started = std::time::Instant::now();
+        let mut known = self.roster_hull_kinds(catalog)?;
+        known.extend(self.historical_hull_kinds(progress));
+        // Unity FleetShip IDs are signed 32-bit. This leaves room for a
+        // later enriched import while keeping all prior native IDs unique.
+        let mut last_id = known.last_key_value().map_or(0, |(&id, _)| id).max(i64::from(i32::MAX));
+        let hulls = known.into_iter().filter(|(id, kind)|
+            super::unity_fleet_progress::unity_faction(*kind) == side && !self.reset_hulls.contains_key(id)
+        ).map(|(old_id, kind)| Ok(FreeplayResetHull {
+            old_id, new_id: next_identity(&mut last_id)?, kind,
+        })).collect::<io::Result<Vec<_>>>()?;
+        let reset = FreeplayFactionReset {
+            schema_version: 1, baseline: baseline.to_owned(), side, hulls, score_before_reset,
+        };
+        let reissued_hulls = self.apply_faction_reset(&reset, progress, catalog)?;
+        let output = super::new_library_battle_output(save_root, super::SAVED_FREEPLAY_ROSTER_GAME_ID)?;
+        let directory = output.parent().ok_or_else(|| invalid("FreePlay reset has no archive directory"))?;
+        bees_host::checkpoint_file::persist_new_json(&directory.join(FREEPLAY_FACTION_RESET), &reset)
+            .map_err(|error| contextual("commit FreePlay faction reset", error))?;
+        println!("{}", json!({
+            "kind": "native_freeplay_faction_reset", "side": side,
+            "reissued_hulls": reissued_hulls, "commit_wall_seconds": started.elapsed().as_secs_f64(),
+        }));
+        Ok(())
+    }
+
+    fn apply_faction_reset(
+        &mut self, reset: &FreeplayFactionReset, progress: &ImportedFreeplayProgress,
+        catalog: &bees_sim::ship_assets::ShipAssetCatalog,
+    ) -> io::Result<usize> {
+        let kind_belongs = |kind| super::unity_fleet_progress::unity_faction(kind) == reset.side;
+        let roster = self.roster_hull_kinds(catalog)?;
+        let mut known = roster.clone();
+        known.extend(self.historical_hull_kinds(progress));
+        let mut replaced = HashSet::new();
+        let mut issued = HashSet::new();
+        if reset.hulls.len() > 32768 || reset.hulls.iter().any(|hull|
+            !kind_belongs(hull.kind) || known.get(&hull.old_id) != Some(&hull.kind) ||
+            self.reset_hulls.contains_key(&hull.old_id) || !replaced.insert(hull.old_id) ||
+            hull.new_id <= i64::from(i32::MAX) || hull.new_id == i64::MAX ||
+            known.contains_key(&hull.new_id) || !issued.insert(hull.new_id)
+        ) || roster.iter().any(|(id, &kind)| kind_belongs(kind) && !replaced.contains(id))
+        {
+            return Err(invalid("FreePlay reset does not match the owned faction roster"));
+        }
+
+        self.reserve.retain(|ship| !kind_belongs(ship.kind));
+        let retired_squads = &mut self.retired_squads;
+        self.squads.retain(|squad| {
+            if squad.side != reset.side { return true; }
+            if let Some(id) = squad.id {
+                retired_squads.insert(id, (squad.side, squad.name.clone()));
+            }
+            false
+        });
+        for hull in &reset.hulls {
+            self.reset_hulls.insert(hull.old_id, hull.kind);
+            self.reserve.push(ExternalFleetShip { id: hull.new_id, kind: hull.kind, dead: 0 });
+        }
+        Ok(reset.hulls.len())
     }
 
     fn commit_squad_edit(
@@ -3287,7 +3484,8 @@ impl StockStartingSettings {
         Ok(OwnedFreeplayFleet {
             schema_version: 1, squads: Vec::new(), reserve,
             unity_history: None, unity_vacancies: None, native_supply: Some(self.supply_capacity), highest_saved_squad_id: 0,
-            lost_hulls: HashSet::new(), retired_squads: BTreeMap::new(), hull_names: BTreeMap::new(),
+            lost_hulls: HashSet::new(), retired_squads: BTreeMap::new(),
+            reset_hulls: BTreeMap::new(), hull_names: BTreeMap::new(),
         })
     }
 

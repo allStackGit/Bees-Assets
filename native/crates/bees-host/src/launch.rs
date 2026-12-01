@@ -7784,7 +7784,8 @@ enum NativeBattleScoreMode {
     FishTank,
 }
 
-#[derive(Default)]
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct NativeFreeplayTotals {
     bees: u64,
     humans: u64,
@@ -7796,6 +7797,19 @@ impl NativeFreeplayTotals {
         self.bees = self.bees.saturating_add(other.bees);
         self.humans = self.humans.saturating_add(other.humans);
         self.draws = self.draws.saturating_add(other.draws);
+    }
+
+    fn include_imported(&mut self, progress: &UnityLibraryProgress) {
+        self.bees = self.bees.saturating_add(u64::from(progress.freeplay_bee_wins));
+        self.humans = self.humans.saturating_add(u64::from(progress.freeplay_human_wins));
+    }
+
+    #[cfg(feature = "client")]
+    fn since_reset(mut self, previous: Self) -> Self {
+        self.bees = self.bees.saturating_sub(previous.bees);
+        self.humans = self.humans.saturating_sub(previous.humans);
+        self.draws = self.draws.saturating_sub(previous.draws);
+        self
     }
 }
 
@@ -9566,10 +9580,11 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
         let commander_name = imported.commander_display_name(save_root);
         let mut freeplay_visible_ships = imported.freeplay_visible_ships.clone();
         let mut freeplay_unlocks = [Vec::new(), Vec::new()];
-        freeplay_totals.merge(NativeFreeplayTotals {
-            bees: u64::from(imported.freeplay_bee_wins),
-            humans: u64::from(imported.freeplay_human_wins), draws: 0,
-        });
+        if let Some(previous) = unity_freeplay::latest_faction_reset_score(save_root)? {
+            freeplay_totals = freeplay_totals.since_reset(previous);
+        } else {
+            freeplay_totals.include_imported(&imported);
+        }
         let mut completed_by_campaign = HashMap::<String, HashSet<String>>::new();
         let mut imported_mode_milestones = HashMap::<String, HashSet<String>>::new();
         // The source Uranus3Ending grants Bee FreePlay alongside Challenge
@@ -10161,7 +10176,9 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                 let _writer = battle_catalog::CampaignWriterLease::acquire(
                     &save_root.join("battles").join(SAVED_FREEPLAY_ROSTER_GAME_ID),
                 )?;
-                if recover_generated_library_battle(save_root, SAVED_FREEPLAY_ROSTER_GAME_ID, false)?.is_some() {
+                if recover_generated_library_battle(save_root, SAVED_FREEPLAY_ROSTER_GAME_ID, false)?.is_some() ||
+                    recover_generated_library_battle(save_root, SAVED_FREEPLAY_ROSTER_GAME_ID, true)?.is_some()
+                {
                     let rows = [BattleMenuRow {
                         title: "Resume the pending FreePlay battle first",
                         status: "", unlocked: true,
@@ -10172,7 +10189,11 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                 let (stock, _, _) = stock_freeplay.as_ref()
                     .ok_or_else(|| invalid("fleet management needs original stock hulls"))?;
                 unity_freeplay::OwnedFreeplayFleet::manage_squads(
-                    save_root, stock_starting.as_ref(), stock, original_queen.as_ref(), random_freeplay_factions,
+                    save_root, stock_starting.as_ref(), stock, original_queen.as_ref(),
+                    random_freeplay_factions, || {
+                        let (totals, _) = scan_library_match_history(&battles, &fish_tank_games)?;
+                        Ok(totals)
+                    },
                 )
             })()
         } else if random_freeplay || custom_freeplay {
