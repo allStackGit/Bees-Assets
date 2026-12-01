@@ -3717,11 +3717,20 @@ fn current_state(
     // Visual-only projectiles are sampled from the authoritative physical
     // world after the completed step, never simulated by the remote client.
     // The source fog restricts shots just as it restricts enemy hulls.
+    let mut audible_beam_ids = Vec::new();
     let projectiles: Vec<_> = view.combat.render_projectiles().filter_map(|(shot, body)| {
         let position = body.motion.position;
-        if fog && !sources.covers(position, measurements) {
-            return None;
+        let shot_visible = !fog || sources.covers(position, measurements);
+        // Unity emits the sound at the cannon, even after the growing
+        // beam's center leaves view. A hidden shot and hidden shooter do
+        // not disclose a projectile identity to the other side.
+        if shot.projectile_type == 8 &&
+            (shot_visible || shot.owner.shooter_side == side ||
+                visible_ids.as_ref().is_some_and(|ids| ids.contains(&shot.owner.shooter_id)))
+        {
+            audible_beam_ids.push(shot.entity_id);
         }
+        if !shot_visible { return None; }
         let mut snapshot = json!({
             "id": shot.entity_id,
             "type": shot.projectile_type,
@@ -3746,6 +3755,7 @@ fn current_state(
         }
         Some(snapshot)
     }).collect();
+    audible_beam_ids.sort_unstable();
     // Preserve the authoritative source registration order for LAN tab,
     // type-selection and keyboard cycling, including dynamically admitted
     // source squads. Retired lifetimes are skipped by the same live roster.
@@ -3822,6 +3832,7 @@ fn current_state(
         "music_location": music_location, "map_background": map_background,
         "camera_zoom": camera_zoom,
         "camera_edge_scrolling": camera_edge_scrolling, "audio_events": audio_events,
+        "audible_beam_ids": audible_beam_ids,
         "viewer_side": viewer,
         "human_side": view.player_authority.player_human_side(),
         // Only the authenticated side's live scoreboard, projected with

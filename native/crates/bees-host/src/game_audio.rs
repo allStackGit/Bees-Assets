@@ -171,26 +171,43 @@ impl Effect {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SoundCue {
+    effect: Effect,
+    beam_id: Option<i64>,
+}
+
+impl From<Effect> for SoundCue {
+    fn from(effect: Effect) -> Self { Self { effect, beam_id: None } }
+}
+
+struct EffectVoice {
+    sink: Sink,
+    gain: f32,
+    priority: u8,
+    beam_id: Option<i64>,
+}
+
 /// Retain the eight highest-value original sound cues without heap
 /// allocations or a new event clock. On an overfull frame, replace only a
 /// strictly lower-priority sound. Ties preserve the source's event order.
 fn queue_frame_effect(
-    effects: &mut [Option<Effect>; MAX_NEW_EFFECTS_PER_FRAME],
-    count: &mut usize, effect: Effect,
+    effects: &mut [Option<SoundCue>; MAX_NEW_EFFECTS_PER_FRAME],
+    count: &mut usize, cue: SoundCue,
     measurements: &mut NativeAudioMeasurements,
 ) {
     if *count < effects.len() {
-        effects[*count] = Some(effect);
+        effects[*count] = Some(cue);
         *count += 1;
         return;
     }
     // The stack queue is full; replace only a strictly lower-priority
     // cue. When equal, keep original source-event ordering.
     let lowest = effects.iter().enumerate()
-        .min_by_key(|(_, queued)| queued.expect("full effect queue").priority())
+        .min_by_key(|(_, queued)| queued.expect("full effect queue").effect.priority())
         .expect("bounded queue has eight slots").0;
-    if effects[lowest].expect("full effect queue").priority() < effect.priority() {
-        effects[lowest] = Some(effect);
+    if effects[lowest].expect("full effect queue").effect.priority() < cue.effect.priority() {
+        effects[lowest] = Some(cue);
         measurements.high_priority_frame_cues_preserved += 1;
     }
     measurements.sound_effects_dropped += 1;
@@ -232,6 +249,8 @@ pub struct NativeAudioMeasurements {
     pub sound_clips_missing: usize,
     pub sound_effects_started: u64,
     pub sound_effects_dropped: u64,
+    pub beam_voices_stopped: u64,
+    pub expired_beam_cues_skipped: u64,
     /// Actual important source events admitted after displacing an
     /// ordinary shot in the same bounded rendered-frame sound budget.
     pub high_priority_frame_cues_preserved: u64,
@@ -265,7 +284,7 @@ pub struct NativeGameAudio {
     effects: HashMap<Effect, Arc<[u8]>>,
     // Gain and priority stay with the original source clip for both live
     // volume changes and selective admission under 16-voice saturation.
-    voices: Vec<(Sink, f32, u8)>,
+    voices: Vec<EffectVoice>,
     music: Vec<Sink>,
     level_intro_active: bool,
     level_intro_voice: Option<Sink>,
@@ -438,7 +457,7 @@ impl NativeGameAudio {
             voice.set_volume(self.level_intro_volume());
         }
         for sink in &self.music { sink.set_volume(self.music_volume()); }
-        for (sink, gain, _) in &self.voices { sink.set_volume(self.effect_volume() * *gain); }
+        for voice in &self.voices { voice.sink.set_volume(self.effect_volume() * voice.gain); }
         for sink in self.warp_gate_openings.values()
             .chain(self.warp_gate_loops.values()) {
             sink.set_volume(self.effect_volume());
@@ -655,7 +674,7 @@ impl NativeGameAudio {
     pub fn reset_remote_session(&mut self) {
         self.set_level_intro_ambience(false);
         self.reset_warp_gate_audio();
-        for (sink, _, _) in self.voices.drain(..) { sink.stop(); }
+        for voice in self.voices.drain(..) { voice.sink.stop(); }
         self.current_episode = None;
         self.last_tick = None;
         self.seen_projectiles.clear();
@@ -665,12 +684,12 @@ impl NativeGameAudio {
     /// Authentic game UI click; completely separate from gameplay
     /// commands and the durable player-input trace.
     pub fn click_ui(&mut self) {
-        self.voices.retain(|(sink, _, _)| !sink.empty());
+        self.voices.retain(|voice| !voice.sink.empty());
         self.play(Effect::Button);
     }
 
     pub fn play_ui_feedback(&mut self, feedback: NativeUiFeedback) {
-        self.voices.retain(|(sink, _, _)| !sink.empty());
+        self.voices.retain(|voice| !voice.sink.empty());
         self.play(match feedback {
             NativeUiFeedback::Saved => Effect::Save,
             NativeUiFeedback::SquadDeleted => Effect::DeleteSquad,
@@ -683,12 +702,12 @@ impl NativeGameAudio {
     /// It is a local user-command sound, never a fabricated CombatEvent
     /// or a headless training cost. Bound the burst for large selections.
     pub fn campaign_dialogue_presented(&mut self) {
-        self.voices.retain(|(sink, _, _)| !sink.empty());
+        self.voices.retain(|voice| !voice.sink.empty());
         self.play(Effect::Intercom);
     }
 
     pub fn click_fire_barge_detonation(&mut self, count: usize) {
-        self.voices.retain(|(sink, _, _)| !sink.empty());
+        self.voices.retain(|voice| !voice.sink.empty());
         self.measurements.sound_effects_dropped +=
             count.saturating_sub(MAX_NEW_EFFECTS_PER_FRAME) as u64;
         for _ in 0..count.min(MAX_NEW_EFFECTS_PER_FRAME) {
@@ -697,6 +716,14 @@ impl NativeGameAudio {
     }
 
     fn play(&mut self, effect: Effect) {
+        self.play_cue(effect.into());
+    }
+
+    fn play_cue(&mut self, cue: SoundCue) {
+        let effect = cue.effect;
+        if cue.beam_id.is_some_and(|id| self.voices.iter().any(|voice| voice.beam_id == Some(id))) {
+            return;
+        }
         let Some(handle) = self.handle.as_ref() else { return };
         // The original UIAudioController is independent of the Level's
         // paused combat soundtrack. Dialogue and menu clicks remain
@@ -711,8 +738,7 @@ impl NativeGameAudio {
         // A missing source MP3 must never silence an existing voice.
         let Some(data) = self.effects.get(&effect) else { return };
         if self.voices.len() >= MAX_EFFECT_VOICES &&
-            self.voices.iter().all(|(_, _, priority)|
-                *priority >= effect.priority())
+            self.voices.iter().all(|voice| voice.priority >= effect.priority())
         {
             self.measurements.sound_effects_dropped += 1;
             return;
@@ -727,11 +753,10 @@ impl NativeGameAudio {
         };
         if self.voices.len() >= MAX_EFFECT_VOICES {
             let lowest = self.voices.iter().enumerate()
-                .min_by_key(|(_, (_, _, priority))| *priority)
+                .min_by_key(|(_, voice)| voice.priority)
                 .map(|(index, _)| index)
                 .expect("saturated audio has active voices");
-            let (former, _, _) = self.voices.swap_remove(lowest);
-            former.stop();
+            self.voices.swap_remove(lowest).sink.stop();
             self.measurements.high_priority_voice_preemptions += 1;
         }
         let gain = if matches!(effect, Effect::Save | Effect::DeleteSquad) {
@@ -739,8 +764,22 @@ impl NativeGameAudio {
         } else { 1.0 };
         sink.set_volume(self.effect_volume() * gain);
         sink.append(source);
-        self.voices.push((sink, gain, effect.priority()));
+        self.voices.push(EffectVoice { sink, gain, priority: effect.priority(), beam_id: cue.beam_id });
         self.measurements.sound_effects_started += 1;
+    }
+
+    fn stop_ended_beams(&mut self, mut is_live: impl FnMut(i64) -> bool) {
+        let mut stopped = 0;
+        self.voices.retain(|voice| {
+            if voice.sink.empty() { return false; }
+            if voice.beam_id.is_some_and(|id| !is_live(id)) {
+                voice.sink.stop();
+                stopped += 1;
+                return false;
+            }
+            true
+        });
+        self.measurements.beam_voices_stopped += stopped;
     }
 
     /// Start a client-only WarpGate audio stem on its original animation
@@ -856,6 +895,7 @@ impl NativeGameAudio {
         let scope = (WorldId(world), revision);
         if self.current_episode != Some(scope) {
             self.reset_warp_gate_audio();
+            self.stop_ended_beams(|_| false);
             self.current_episode = Some(scope);
             self.last_tick = None;
             self.seen_projectiles.clear();
@@ -867,7 +907,13 @@ impl NativeGameAudio {
                 tick.saturating_sub(previous).saturating_sub(1);
         }
         self.last_tick = Some(tick);
-        self.voices.retain(|(sink, _, _)| !sink.empty());
+        // A full availability snapshot covers short beams that spawn and
+        // die between updates, as well as skipped snapshots. Older hosts
+        // leave the field absent and keep source sound playback as a one-shot.
+        let active_beams = state["audible_beam_ids"].as_array();
+        let beam_is_live = |id| active_beams.is_none_or(|beams|
+            beams.binary_search_by_key(&id, |entry| entry.as_i64().unwrap_or(0)).is_ok());
+        self.stop_ended_beams(beam_is_live);
         // At most eight sounds can be admitted per frame: keep the
         // mixing queue on the stack, including during large battles.
         let mut effects = [None; MAX_NEW_EFFECTS_PER_FRAME];
@@ -909,8 +955,14 @@ impl NativeGameAudio {
                 !on_screen(visible, Vec2::new(x as f32, y as f32)) {
                 continue;
             }
+            let beam_id = (active_beams.is_some() && event["projectile_type"].as_u64() == Some(8))
+                .then(|| event["projectile_id"].as_i64()).flatten();
+            if beam_id.is_some_and(|id| !beam_is_live(id)) {
+                self.measurements.expired_beam_cues_skipped += 1;
+                continue;
+            }
             queue_frame_effect(
-                &mut effects, &mut effects_len, effect, &mut self.measurements,
+                &mut effects, &mut effects_len, SoundCue { effect, beam_id }, &mut self.measurements,
             );
         }
         // The fallback still supports earlier hosts that only transmit
@@ -927,13 +979,19 @@ impl NativeGameAudio {
             }
             let Some(effect) = u8::try_from(kind).ok().and_then(Effect::projectile)
                 else { continue };
+            let beam_id = (active_beams.is_some() && kind == 8).then_some(id);
+            if beam_id.is_some_and(|id| !beam_is_live(id)) {
+                self.measurements.expired_beam_cues_skipped += 1;
+                continue;
+            }
             queue_frame_effect(
-                &mut effects, &mut effects_len, effect, &mut self.measurements,
+                &mut effects, &mut effects_len, SoundCue { effect, beam_id }, &mut self.measurements,
             );
         }
-        self.seen_projectiles.retain(|_, seen| *seen == tick);
-        for effect in effects[..effects_len].iter().flatten().copied() {
-            self.play(effect);
+        self.seen_projectiles.retain(|&id, seen|
+            *seen == tick || (active_beams.is_some() && beam_is_live(id)));
+        for cue in effects[..effects_len].iter().flatten().copied() {
+            self.play_cue(cue);
         }
         // Ship records were filtered by the host's fog and the player's
         // current viewport. A hidden or retired gate cannot keep an
@@ -974,6 +1032,7 @@ impl NativeGameAudio {
         let scope = (world_id, episode_revision);
         if self.current_episode != Some(scope) {
             self.reset_warp_gate_audio();
+            self.stop_ended_beams(|_| false);
             self.current_episode = Some(scope);
             self.last_tick = None;
             self.seen_projectiles.clear();
@@ -988,7 +1047,7 @@ impl NativeGameAudio {
                 tick.saturating_sub(previous).saturating_sub(1);
         }
         self.last_tick = Some(tick);
-        self.voices.retain(|(sink, _, _)| !sink.empty());
+        self.stop_ended_beams(|id| combat.render_projectile(id).is_some());
         let mut new_effects = [None; MAX_NEW_EFFECTS_PER_FRAME];
         let mut new_effects_len = 0;
         // Source Weapon.PlaySoundEffect runs on the firing command, not on
@@ -1027,8 +1086,13 @@ impl NativeGameAudio {
             let Some(point) = combat.ship_body(ship_id)
                 .map(|body| body.motion.position) else { continue };
             if !on_screen(visible, point) { continue; }
+            let beam_id = (kind == 8).then_some(projectile_id);
+            if beam_id.is_some_and(|id| combat.render_projectile(id).is_none()) {
+                self.measurements.expired_beam_cues_skipped += 1;
+                continue;
+            }
             queue_frame_effect(
-                &mut new_effects, &mut new_effects_len, effect,
+                &mut new_effects, &mut new_effects_len, SoundCue { effect, beam_id },
                 &mut self.measurements,
             );
         }
@@ -1093,12 +1157,12 @@ impl NativeGameAudio {
                 continue;
             }
             queue_frame_effect(
-                &mut new_effects, &mut new_effects_len, effect,
+                &mut new_effects, &mut new_effects_len, effect.into(),
                 &mut self.measurements,
             );
         }
-        for effect in new_effects[..new_effects_len].iter().flatten().copied() {
-            self.play(effect);
+        for cue in new_effects[..new_effects_len].iter().flatten().copied() {
+            self.play_cue(cue);
         }
         // Query only the two physical WarpGate registries, not every
         // deployed ship. This remains client-only presentation cost;
