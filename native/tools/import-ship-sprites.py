@@ -64,6 +64,12 @@ ROCKET_FLARES = (
     (20, 5, "warpgate_tail_small.png", "Warp Gate Minor Rocket Flare.anim"),
 )
 
+# Weapon charge clips use only the sprite keys from their authored animations.
+WEAPON_CHARGE_ANIMATIONS = (
+    (11, 6, "Ships/Parts/Flagship_Charge_Up.png", "Ships/Animations/Flagship Laser Charging.anim"),
+    (16, 6, "Projectiles/Leafcutter Shot.png", "Projectiles/Animations/Leaf Cutter Shot Form.anim"),
+)
+
 # Queen.prefab draws its original Crown (0) and Queen Eye (1) child
 # sprites above the massive source Queen hull. Their authored transforms
 # are reconstructed in the common native local/LAN presentation path.
@@ -446,17 +452,37 @@ def pack_carrier_decks():
 
 def pack_ship_animations(palettes):
     """Portable BSA1 animation sheets with genuine source recolor masks."""
-    clips = SHIP_ANIMATIONS + tuple(
-        (ship_type, variant, f"Parts/Rocket Flares/{name}", clip)
+    clips = tuple(
+        (ship_type, variant, f"Ships/{name}", f"Ships/Animations/{clip}")
+        for ship_type, variant, name, clip in SHIP_ANIMATIONS
+    ) + tuple(
+        (ship_type, variant, f"Ships/Parts/Rocket Flares/{name}", f"Ships/Animations/{clip}")
         for ship_type, variant, name, clip in ROCKET_FLARES
-    )
+    ) + WEAPON_CHARGE_ANIMATIONS
     data = bytearray(struct.pack("<4sH", b"BSA1", len(clips)))
     for ship_type, variant, name, clip in clips:
-        ppu, frames = source_frames(ROOT / "Sprites/Ships" / name, True)
-        text = (ROOT / "Sprites/Ships/Animations" / clip).read_text(encoding="utf-8")
+        sheet = ROOT / "Sprites" / name
+        ppu, frames = source_frames(sheet, True)
+        text = (ROOT / "Sprites" / clip).read_text(encoding="utf-8")
         match = re.search(r"^  m_SampleRate: (\d+)(?:\.0+)?$", text, re.MULTILINE)
         if match is None or not 1 <= int(match[1]) <= 120:
             raise ValueError(f"Missing native ship animation frame rate: {clip}")
+        if variant >= 4:
+            metadata = sheet.with_suffix(".png.meta").read_text(encoding="utf-8")
+            ids = re.findall(r"^      internalID: (-?\d+)$", metadata, re.MULTILINE)
+            guid = re.search(r"^guid: (\w+)$", metadata, re.MULTILINE)
+            keys = re.findall(
+                r"^    - time: (\S+)\n      value: \{fileID: (-?\d+), guid: (\w+),",
+                text, re.MULTILINE,
+            )
+            frames_by_id = dict(zip(ids, frames))
+            if len(frames_by_id) != len(frames) or guid is None or any(
+                sprite not in frames_by_id or source_guid != guid[1] or
+                abs(float(time) * int(match[1]) - index) > 1e-4
+                for index, (time, sprite, source_guid) in enumerate(keys)
+            ):
+                raise ValueError(f"Invalid or unevenly spaced native ship animation keys: {clip}")
+            frames = [frames_by_id[sprite] for _, sprite, _ in keys]
         if not 1 <= len(frames) <= 64:
             raise ValueError(f"Invalid native ship animation frame count: {name}")
         data.extend(struct.pack("<BBHHH", ship_type, variant, ppu,

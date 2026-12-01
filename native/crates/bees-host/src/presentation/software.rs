@@ -110,6 +110,7 @@ pub struct NativeRenderCounts {
     /// physically charged hulls only, never on an inferred UI timer.
     pub barge_charge_effect_draws: usize,
     pub rocket_flare_draws: usize,
+    pub weapon_charge_sprite_draws: usize,
     /// Original Queen.prefab crown/eye sprites rendered from the real hull.
     pub queen_part_sprite_draws: usize,
     /// Frames from original Carpenter, Factory and WarpGate clips.
@@ -469,8 +470,19 @@ fn source_art_sprite(
     Ok(NativeSprite::new(width, height, pixels))
 }
 
+#[cfg(feature = "client")]
+pub(super) struct RemoteShipArtDraws {
+    pub hull: bool,
+    pub carrier_deck: bool,
+    pub barge_charge: usize,
+    pub queen_parts: usize,
+    pub rocket_flares: usize,
+    pub weapon_charge: bool,
+}
+
 const SOURCE_SHIP_TYPES: usize = 24;
-const SOURCE_SHIP_ANIMATION_VARIANTS: usize = 6;
+const SOURCE_SHIP_ANIMATION_VARIANTS: usize = 7;
+const WEAPON_CHARGE_ANIMATION_VARIANT: usize = 6;
 const SOURCE_PROJECTILE_TYPES: usize = 16;
 const SOURCE_ASTEROID_PREFABS: usize = 29; // zero is unused
 
@@ -2033,12 +2045,35 @@ impl NativeSoftwareRenderer {
         draws
     }
 
+    fn draw_weapon_charge_art(
+        &mut self, ship_type: u8, seconds: Option<f32>, position: Vec2, radians: f32,
+        foreground: bool,
+    ) -> bool {
+        // Flagship's charge is above its hull. Leafcutter's builder is below it.
+        let y = match (ship_type, foreground) {
+            (11, true) => 1.9,
+            (16, false) => 3.35,
+            _ => return false,
+        };
+        let Some(seconds) = seconds.filter(|s| s.is_finite() && *s >= 0.0) else { return false; };
+        let key = usize::from(ship_type) * SOURCE_SHIP_ANIMATION_VARIANTS + WEAPON_CHARGE_ANIMATION_VARIANT;
+        let Some(clip) = source_ship_animation_art().and_then(|atlas| atlas.clips[key].as_ref())
+        else { return false; };
+        let frame = (seconds * clip.frames_per_second).floor() as usize;
+        let Some(art) = clip.frames.get(frame) else { return false; };
+        let position = position + Vec2::new(-y * radians.sin(), y * radians.cos());
+        self.draw_sprite(
+            &art.sprite, position, radians, self.camera.pixels_per_unit / art.pixels_per_unit, 1.0,
+        )
+    }
+
     #[cfg(feature = "client")]
     pub(super) fn remote_ship_art(
         &mut self, ship_type: u8, point: Vec2, rotation_degrees: f32,
         color_rgb: Option<[u8; 3]>, animation: Option<(u8, f32)>,
         barge_charge: Option<(u8, f32)>, beacon_alert: bool, mut rocket_flares: Option<(u8, f32)>,
-    ) -> Option<(bool, usize, usize, usize)> {
+        weapon_charge: Option<f32>,
+    ) -> Option<RemoteShipArtDraws> {
         // Authenticated host packets select a presentation clip only for
         // already visible ships. Both local and remote use the *same*
         // native original-art decoder and exact source squad recolor mask.
@@ -2098,18 +2133,23 @@ impl NativeSoftwareRenderer {
             rocket_flares = None;
         }
         let behind = self.draw_rocket_flares(ship_type, rocket_flares, point, radians, false);
-        self.draw_sprite(
+        let charge_behind = self.draw_weapon_charge_art(ship_type, weapon_charge, point, radians, false);
+        let hull = self.draw_sprite(
             sprite, point, radians,
             self.camera.pixels_per_unit / art.pixels_per_unit, 1.0,
-        ).then(|| (
-            ship_type == 5 && self.draw_carrier_deck(color_rgb, point, radians),
-            if ship_type == 0 {
+        );
+        Some(RemoteShipArtDraws {
+            hull,
+            carrier_deck: hull && ship_type == 5 && self.draw_carrier_deck(color_rgb, point, radians),
+            barge_charge: if hull && ship_type == 0 {
                 self.draw_barge_charge_effect(barge_charge, color_rgb, point, radians)
             } else { 0 },
-            if ship_type == 17 { self.draw_queen_parts(point, radians) }
+            queen_parts: if hull && ship_type == 17 { self.draw_queen_parts(point, radians) }
             else { 0 },
-            behind + self.draw_rocket_flares(ship_type, rocket_flares, point, radians, true),
-        ))
+            rocket_flares: behind + self.draw_rocket_flares(ship_type, rocket_flares, point, radians, true),
+            weapon_charge: charge_behind ||
+                self.draw_weapon_charge_art(ship_type, weapon_charge, point, radians, true),
+        })
     }
 
     #[cfg(feature = "client")]
@@ -3105,6 +3145,10 @@ impl NativeSoftwareRenderer {
             counts.rocket_flare_draws += self.draw_rocket_flares(
                 ship.ship_type, rocket_flares, pose.position, radians, false,
             );
+            let weapon_charge = view.combat.ship_weapon_charge_seconds(ship.entity_id, ship.ship_type);
+            counts.weapon_charge_sprite_draws += usize::from(self.draw_weapon_charge_art(
+                ship.ship_type, weapon_charge, pose.position, radians, false,
+            ));
             let drew_art = art.is_some_and(|art| {
                 let sprite = tinted.as_deref().unwrap_or(&art.sprite);
                 self.draw_sprite(sprite, pose.position, radians,
@@ -3113,6 +3157,9 @@ impl NativeSoftwareRenderer {
             counts.rocket_flare_draws += self.draw_rocket_flares(
                 ship.ship_type, rocket_flares, pose.position, radians, true,
             );
+            counts.weapon_charge_sprite_draws += usize::from(self.draw_weapon_charge_art(
+                ship.ship_type, weapon_charge, pose.position, radians, true,
+            ));
             if drew_art {
                 counts.ship_sprite_draws += 1;
                 counts.ship_animated_sprite_draws += usize::from(animated.is_some());

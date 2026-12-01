@@ -593,6 +593,18 @@ impl CombatWorld {
         }))
     }
 
+    /// Visible wind-up for the two hull-mounted charge animations.
+    pub fn ship_weapon_charge_seconds(&self, ship_id: i64, ship_type: u8) -> Option<f32> {
+        let pattern = match ship_type {
+            11 => NativeFirePattern::FullShipTurret,
+            16 => NativeFirePattern::LaserBuilder,
+            _ => return None,
+        };
+        self.ship_weapons.get(&ship_id)?.turrets.iter().flatten().find_map(|mount| {
+            (mount.spec.fire_pattern == pattern).then_some(mount.charge_elapsed_seconds).flatten()
+        })
+    }
+
     pub fn policy_self_weapons(
         &self, ship_id: i64,
     ) -> Result<[Option<SelfWeapon>; 5], CombatWorldError> {
