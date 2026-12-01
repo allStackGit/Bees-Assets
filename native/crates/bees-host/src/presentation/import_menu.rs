@@ -17,7 +17,9 @@ pub fn choose_unity_save_folder(initial: &Path) -> Result<Option<PathBuf>, Box<d
     loop {
         let mut children = fs::read_dir(&folder)?.filter_map(|entry| {
             let entry = entry.ok()?;
-            entry.file_type().ok()?.is_dir().then(|| (entry.file_name(), entry.path()))
+            let name = entry.file_name();
+            if name.to_str().is_some_and(|name| name.starts_with(".pending-")) { return None; }
+            entry.file_type().ok()?.is_dir().then(|| (name, entry.path()))
         }).collect::<Vec<_>>();
         children.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let title = format!("Unity save folder | {}", folder.display());

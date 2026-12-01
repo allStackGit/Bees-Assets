@@ -4,16 +4,101 @@ use std::collections::BTreeMap;
 use std::env;
 use std::error::Error;
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use bees_host::presentation::{
     BattleMenuRow, choose_unity_save_folder, select_library_list, show_library_notice,
 };
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use super::battle_catalog::{BattleCatalog, CampaignProgress, MissingUnityOutcome, UnityCareerMode};
 use super::unity_fleet_progress::{CareerOpening, HistoricalOutcome};
 use super::{NativeLibraryGame, NativeLibraryStockFreeplay, UnityLibraryProgress, career_saves, unity_freeplay};
 use unity_freeplay::{FleetFiles, OriginalSourceFiles, StockStartingSettings};
+
+const EXPORT_MANIFEST: &str = "bees-unity-export.json";
+const EXPORT_FILES: [(&str, u64); 11] = [
+    ("user_progress.json", 128 * 1024),
+    ("user_settings_data.json", 64 * 1024),
+    ("fleet_data.json", 16 * 1024 * 1024),
+    ("saved_squads_data.json", 16 * 1024 * 1024),
+    ("levels_data.json", 16 * 1024 * 1024),
+    ("campaign_fleet_data.json", 16 * 1024 * 1024),
+    ("campaign_saved_squads_data.json", 16 * 1024 * 1024),
+    ("campaign_levels_data.json", 16 * 1024 * 1024),
+    ("challenge_fleet_data.json", 16 * 1024 * 1024),
+    ("challenge_saved_squads_data.json", 16 * 1024 * 1024),
+    ("challenge_levels_data.json", 16 * 1024 * 1024),
+];
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnitySaveManifest {
+    schema_version: u8,
+    kind: String,
+    files_sha256: BTreeMap<String, String>,
+}
+
+impl UnitySaveManifest {
+    fn read(folder: &Path) -> io::Result<Option<Self>> {
+        if folder.file_name().and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(".pending-"))
+        {
+            return Err(super::invalid("Unity is still exporting this save folder"));
+        }
+        let manifest: Self = match super::unity_library_progress::read_json(
+            &folder.join(EXPORT_MANIFEST), 8192,
+        ) {
+            Ok(manifest) => manifest,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if manifest.schema_version != 1 || manifest.kind != "bees_unity_save_export" ||
+            manifest.files_sha256.len() != EXPORT_FILES.len() ||
+            EXPORT_FILES.iter().any(|(name, _)|
+                manifest.files_sha256.get(*name).is_none_or(|sha|
+                    sha.len() != 64 || !sha.bytes().all(|byte|
+                        byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))))
+        {
+            return Err(super::invalid("Unity save export has an invalid manifest"));
+        }
+        Ok(Some(manifest))
+    }
+
+    fn verify_file(&self, path: &Path) -> io::Result<()> {
+        let name = path.file_name().and_then(|name| name.to_str())
+            .ok_or_else(|| super::invalid("missing Unity export filename"))?;
+        let &(_, limit) = EXPORT_FILES.iter().find(|(file, _)| *file == name)
+            .ok_or_else(|| super::invalid("unrecognized file in the Unity export"))?;
+        let metadata = fs::symlink_metadata(path)?;
+        if !metadata.file_type().is_file() || metadata.len() > limit {
+            return Err(super::invalid(format!("{name} is not a supported export file")));
+        }
+        let mut source = fs::File::open(path)?.take(limit + 1);
+        let mut hash = Sha256::new();
+        let mut buffer = [0; 32 * 1024];
+        let mut total = 0;
+        loop {
+            let count = source.read(&mut buffer)?;
+            if count == 0 { break; }
+            total += count as u64;
+            hash.update(&buffer[..count]);
+        }
+        if total > limit || self.files_sha256[name] != format!("{:x}", hash.finalize()) {
+            return Err(super::invalid(format!("{name} changed after the Unity export")));
+        }
+        Ok(())
+    }
+}
+
+fn verify_export_files(manifest: Option<&UnitySaveManifest>, paths: &[&Path]) -> io::Result<()> {
+    if let Some(manifest) = manifest {
+        for path in paths { manifest.verify_file(path)?; }
+    }
+    Ok(())
+}
 
 fn default_folder() -> std::io::Result<PathBuf> {
     let current = env::current_dir()?;
@@ -21,6 +106,8 @@ fn default_folder() -> std::io::Result<PathBuf> {
     if editor_save.is_dir() { return Ok(editor_save); }
     let home = env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .map(PathBuf::from).filter(|path| path.is_dir()).unwrap_or(current);
+    let exports = home.join("Documents").join("Bees Unity Exports");
+    if exports.is_dir() { return Ok(exports); }
     let installed = if cfg!(windows) {
         home.join("AppData").join("LocalLow")
     } else {
@@ -64,11 +151,40 @@ pub(super) fn run(
         }
     }
     let mut selected = 0;
+    let mut verified_folder = None;
+    let mut expected_export = None;
     loop {
         if last_folder.as_ref().is_none_or(|path| !path.is_dir()) {
             *last_folder = choose_unity_save_folder(&default_folder()?)?.map(normalize_save_folder);
         }
         let Some(folder) = last_folder.as_ref() else { return Ok(()); };
+        if verified_folder.as_ref() != Some(folder) {
+            let verification = UnitySaveManifest::read(folder).and_then(|manifest| {
+                if let Some(manifest) = &manifest {
+                    let started = std::time::Instant::now();
+                    for (name, _) in EXPORT_FILES {
+                        manifest.verify_file(&folder.join(name))?;
+                    }
+                    println!("{}", serde_json::json!({
+                        "kind": "native_unity_save_export_verified",
+                        "files": EXPORT_FILES.len(),
+                        "verify_wall_seconds": started.elapsed().as_secs_f64(),
+                    }));
+                }
+                Ok(manifest)
+            });
+            match verification {
+                Ok(manifest) => expected_export = manifest,
+                Err(error) => {
+                    show_library_notice("Unity Export Could Not Be Read", &[error.to_string()])?;
+                    let initial = folder.parent().unwrap_or(folder);
+                    let Some(chosen) = choose_unity_save_folder(initial)? else { return Ok(()); };
+                    *last_folder = Some(normalize_save_folder(chosen));
+                    continue;
+                }
+            }
+            verified_folder = Some(folder.clone());
+        }
         let profile = folder.join("user_progress.json");
         let controls = folder.join("user_settings_data.json");
         let fleet = folder.join("fleet_data.json");
@@ -111,10 +227,12 @@ pub(super) fn run(
         let result = (|| -> Result<Option<Vec<String>>, Box<dyn Error>> {
             Ok(Some(match choice {
                 1 => {
+                    verify_export_files(expected_export.as_ref(), &[&profile])?;
                     UnityLibraryProgress::import(&profile, save_root)?;
                     vec!["Commander profile and unlocks imported.".into()]
                 }
                 2 => {
+                    verify_export_files(expected_export.as_ref(), &[&controls])?;
                     let skipped = bees_host::presentation::import_unity_controls_for_profile(
                         &controls, Some(save_root),
                     )?;
@@ -123,10 +241,14 @@ pub(super) fn run(
                     details
                 }
                 3 => {
+                    verify_export_files(expected_export.as_ref(), &[&fleet, &squads])?;
                     unity_freeplay::OwnedFreeplayFleet::import(FleetFiles { fleet: &fleet, squads: &squads }, save_root)?;
                     vec!["FreePlay fleet and squads imported.".into()]
                 }
                 4 => {
+                    let mut inputs = vec![levels.as_path()];
+                    if owned_fleet { inputs.extend([fleet.as_path(), squads.as_path()]); }
+                    verify_export_files(expected_export.as_ref(), &inputs)?;
                     let report = unity_freeplay::import(
                         &levels, None, None, save_root, false,
                         owned_fleet.then_some(FleetFiles { fleet: &fleet, squads: &squads }),
@@ -145,7 +267,7 @@ pub(super) fn run(
                     details.extend(report.first_failure);
                     details
                 }
-                index => return careers[index - career_start].import(folder, &profile),
+                index => return careers[index - career_start].import(folder, &profile, expected_export.as_ref()),
             }))
         })();
         match result {
@@ -184,8 +306,12 @@ impl CareerImport<'_> {
          folder.join(format!("{prefix}_saved_squads_data.json"))]
     }
 
-    fn import(&self, folder: &Path, profile: &Path) -> Result<Option<Vec<String>>, Box<dyn Error>> {
+    fn import(
+        &self, folder: &Path, profile: &Path, expected_export: Option<&UnitySaveManifest>,
+    ) -> Result<Option<Vec<String>>, Box<dyn Error>> {
         let started = std::time::Instant::now();
+        let [fleet, squads] = self.source_files(folder);
+        verify_export_files(expected_export, &[profile, &fleet, &squads])?;
         let mut opening = CareerOpening::read_profile(profile, &self.catalog, 2, Some(BTreeMap::new()))?;
         let recorded_outcomes = opening.resume_outcomes.as_ref().map_or(0, BTreeMap::len);
         loop {
@@ -211,7 +337,7 @@ impl CareerImport<'_> {
                 }
             }
         }
-        let [fleet, squads] = self.source_files(folder);
+        verify_export_files(expected_export, &[profile, &fleet, &squads])?;
         let next_level = opening.next_level;
         let outcomes = opening.resume_outcomes.take();
         let supplied_outcomes = outcomes.as_ref().map_or(0, BTreeMap::len) - recorded_outcomes;
