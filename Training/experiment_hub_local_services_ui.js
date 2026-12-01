@@ -170,6 +170,20 @@
         }
         return details;
     }
+    function evaluatorTitle(item,info) {
+        return item.project==='courier'?'Courier survival':
+                item.id==='nano'?'TinyBrains Nano (separate cadence)':
+                    item.id==='micro'?'TinyBrains Micro (separate cadence)':
+                        item.id==='mini'?'TinyBrains vs Frozen Mini (Batch 128)':
+                        item.id==='nano-season'?'TinyBrains Nano · all 76 season maps (2/4/6 players)':
+                        item.id==='micro-season'?'TinyBrains Micro · all 76 season maps (2/4/6 players)':
+                        item.id==='mini-season'?'TinyBrains Frozen Mini · all 76 season maps (2/4/6 players)':
+                        item.id.startsWith('history-')?'TinyBrains Frozen checkpoint '+item.id.slice(-10)+' · all 76 maps':
+                        item.id.startsWith('mix-')?('TinyBrains Mixed · '+(
+                            info.custom_library?.templates?.find(t=>t.suite_id===item.suite_id)?.name||
+                            item.suite_id)):
+                            'TinyBrains Nano + Micro (same checkpoint)';
+    }
     function renderEvaluators(info) {
         if(!evaluatorRows||!evaluatorSetup)return;
         const openQueues=new Set([...evaluatorRows.querySelectorAll('details[data-evaluator-queue][open]')]
@@ -228,18 +242,7 @@
             const line=document.createElement('div');
             line.className='hub-controls';
             const title=document.createElement('strong');
-            title.textContent=item.project==='courier'?'Courier survival':
-                item.id==='nano'?'TinyBrains Nano (separate cadence)':
-                    item.id==='micro'?'TinyBrains Micro (separate cadence)':
-                        item.id==='mini'?'TinyBrains vs Frozen Mini (Batch 128)':
-                        item.id==='nano-season'?'TinyBrains Nano · all 76 season maps (2/4/6 players)':
-                        item.id==='micro-season'?'TinyBrains Micro · all 76 season maps (2/4/6 players)':
-                        item.id==='mini-season'?'TinyBrains Frozen Mini · all 76 season maps (2/4/6 players)':
-                        item.id.startsWith('history-')?'TinyBrains Frozen checkpoint '+item.id.slice(-10)+' · all 76 maps':
-                        item.id.startsWith('mix-')?('TinyBrains Mixed · '+(
-                            info.custom_library?.templates?.find(t=>t.suite_id===item.suite_id)?.name||
-                            item.suite_id)):
-                            'TinyBrains Nano + Micro (same checkpoint)';
+            title.textContent=evaluatorTitle(item,info);
             const status=document.createElement('span');
             status.textContent=!item.installed?(item.reason||'Not installed'):
                 !item.managed?'Not ready: '+(item.reason||'unmanaged service'):
@@ -291,12 +294,31 @@
                     evaluatorButton('Refresh suite','refresh',item.id,
                         busy||item.running,item.project));
             }
+            if(item.project==='tinybrains')
+                line.append(evaluatorButton('Delete','delete-scheduler',item.id,
+                    busy||item.running,item.project));
             evaluatorRows.append(line);
             if(item.project==='tinybrains') {
                 const queue=evaluationQueue(item,openQueues.has(item.id)||
                     !knownQueues.has(item.id)&&Boolean(item.eligible_jobs));
                 if(queue)evaluatorRows.append(queue);
             }
+        }
+        if(info.retired_entries?.length) {
+            const restore=document.createElement('details');
+            restore.open=evaluatorRows.dataset.restoreOpen==='true';
+            restore.addEventListener('toggle',()=>{evaluatorRows.dataset.restoreOpen=String(restore.open);});
+            const heading=document.createElement('summary');
+            heading.textContent='Restore removed evaluation suites ('+info.retired_entries.length+')';
+            restore.append(heading);
+            for(const item of info.retired_entries) {
+                const row=document.createElement('div');
+                row.className='hub-controls';
+                row.append(document.createTextNode(evaluatorTitle({...item,project:'tinybrains'},info)),
+                    evaluatorButton('Restore','restore-scheduler',item.id,busy||!info.tinybrains_available,'tinybrains'));
+                restore.append(row);
+            }
+            evaluatorRows.append(restore);
         }
     }
     function renderRemoteEvaluators(info) {
@@ -487,6 +509,10 @@
                 :'Set up TinyBrains evaluators? The Hub preserves existing frozen Nano/Micro/Mini suites, adds 76-map season-wide benchmarks for 2/4/6 players and installs their separate timers without activating them. Full-season evaluations use significant CPU, so select Start or Run now for each new suite. This does not start or stop training.')
             :action==='refresh'
                 ?'Create a new immutable '+id+' evaluation suite pinned to the installed runtime and replace its local schedule? Old suite files and receipts are preserved. Restart the local agent afterward.'
+            :action==='delete-scheduler'
+                ?'Delete this evaluation scheduler? Unfinished experiments that require it block deletion. Historical results and frozen definitions remain available, and the scheduler can be restored.'
+            :action==='restore-scheduler'
+                ?'Restore this evaluation scheduler to the available list? This does not start its timer.'
             :action==='stop'
                 ?'Stop the '+id+' evaluation schedule? An evaluation already running may finish.'
                 :action==='run'
