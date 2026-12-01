@@ -482,6 +482,44 @@ function evaluationCapacity(hub,options) {
             reason:'At least two unreserved CPUs and 4 GiB RAM (plus 1 GiB live headroom) are required before starting a full-season evaluator.'};
     return {ready:true,cpus,ram_mb:ramMb,reason:null};
 }
+function evaluatorSuiteIds(options,id) {
+    const names=suiteNames(options);
+    return id===BATCH_ID?[names.nano,names.micro]:[names[id]].filter(Boolean);
+}
+function eligibleTargets(hub,options,id) {
+    const suites=evaluatorSuiteIds(options,id);
+    const expected=[...suites].sort().join(',');
+    if(!suites.length)return [];
+    return hub.evaluationTargets('tinybrains',options.machine,suites[0])
+        .filter(job=>[...(job.required_suite_ids||[suites[0]])].sort().join(',')===expected);
+}
+// Only live service invocations can expose an activity marker. A crash may
+// leave one behind; never display it for a later systemd invocation.
+function activeEvaluationStatus(options,id,service,targets,hub) {
+    const started=Date.parse(service?.ExecMainStartTimestamp||'');
+    if(!Number.isFinite(started))return null;
+    for(const suite of evaluatorSuiteIds(options,id)) {
+        try {
+            const file=path.join(options.scratch,'active-'+options.machine+'.'+suite+'.json');
+            const stat=fs.lstatSync(file);
+            if(!stat.isFile()||stat.isSymbolicLink()||stat.uid!==process.getuid()||
+                stat.size>2048||stat.mtimeMs<started-1000)continue;
+            const record=JSON.parse(fs.readFileSync(file,'utf8'));
+            if(record.suite_id!==suite||!UUID.test(record.job_id||'')||
+                !UUID.test(record.dispatch_id||'')||
+                !/^[a-f0-9]{64}$/.test(record.checkpoint_sha256||'')||
+                !Number.isSafeInteger(record.completed)||!Number.isSafeInteger(record.total)||
+                record.completed<0||record.completed>record.total||
+                !['CPU referee','GPU strength'].includes(record.backend)||
+                Date.parse(record.started_at)<started-1000)continue;
+            const job=hub.state.jobs.find(row=>row.id===record.job_id&&
+                row.dispatch_id===record.dispatch_id&&row.assigned_machine_id===options.machine);
+            if(!job)continue;
+            return {...record,job_name:job.run_name||job.configuration_name||job.id.slice(0,8)};
+        }catch { /* No live checkpoint observation for this service. */ }
+    }
+    return null;
+}
 async function status(hub) {
     let options;
     try { options=localOptions(hub,{observationOnly:true}); }
@@ -498,7 +536,7 @@ async function status(hub) {
         try {
             const units=installed.flatMap(item=>[item.timer,item.service]);
             const result=await systemctl(['show','--no-pager',
-                '--property=Id,LoadState,ActiveState,Result,ExecMainStatus,ExecMainExitTimestamp',
+                '--property=Id,LoadState,ActiveState,Result,ExecMainStatus,ExecMainExitTimestamp,ExecMainStartTimestamp',
                 ...units]);
             for(const block of result.trim().split(/\r?\n\r?\n/)) {
                 const fields=Object.fromEntries(block.split(/\r?\n/).filter(line=>
@@ -544,8 +582,15 @@ async function status(hub) {
                 if(!managed)reason='Installed evaluator requires systemd reload.';
             }catch(error){reason=String(error.message||error);}
         }
+        let targets=null,activity=null;
+        try {
+            targets=eligibleTargets(hub,options,id);
+            if(running)activity=activeEvaluationStatus(options,id,
+                propertiesByUnit.get(names.service),targets,hub);
+        }catch { /* Eligibility unavailable is not evidence of an empty queue. */ }
         entries.push({id,suite_id:id===BATCH_ID?null:suiteNames(options)[id],installed,managed,
-            active,running,last_result:lastResult,last_error:lastError,reason});
+            active,running,eligible_jobs:targets?.length??null,evaluation_activity:activity,
+            last_result:lastResult,last_error:lastError,reason});
     }
     // Saved-library diagnostics are independent of scheduler health. A
     // damaged optional catalog cannot hide otherwise healthy evaluators.
@@ -599,13 +644,13 @@ async function setup(hub) {
     }
     await systemctl(['daemon-reload']);
     for(const id of scheduledIds(o)) {
-        // Full-season sweeps are expensive. Install their units without
-        // taking CPU from an ongoing learner unless the operator explicitly
-        // starts each schedule or invokes Run now.
-        if(!Object.hasOwn(SEASON_SUITES,id)&&!id.startsWith('history-')&&!id.startsWith('mix-'))
+        // Installing a suite is not a request to run it. Only attached
+        // job policies authorize automatic schedules; existing timers remain
+        // under their current operator control.
+        if(eligibleTargets(hub,o,id).length)
             await systemctl(['start',unitFiles(o,id).timer]);
     }
-    return {message:'Fast TinyBrains evaluation timers started. Full-season 2/4/6-player suites installed; use Start or Run now for each expensive sweep.'};
+    return {message:'TinyBrains evaluator units reconciled. Schedules start for eligible job policies; unused suites are installed without starting their timers.'};
 }
 async function refreshSuite(hub,id) {
     const o=localOptions(hub);
@@ -1301,10 +1346,19 @@ async function ensureJobSchedules(hub,machine,suiteIds) {
     const requested=[...new Set(suiteIds)];
     const issues=[];
     let defs=null,remaining=null;
+    const schedulerIds=new Set();
     for(const suite of requested) {
+        const candidates=[...Object.keys(names),BATCH_ID].filter(id=>
+            evaluatorSuiteIds(o,id).includes(suite)&&eligibleTargets(hub,o,id).length);
+        if(!candidates.length) {
+            issues.push(suite+': No approved scheduler matches the required same-checkpoint suite set.');
+            continue;
+        }
+        for(const id of candidates)schedulerIds.add(id);
+    }
+    for(const id of schedulerIds) {
+        const suite=evaluatorSuiteIds(o,id).join('+');
         try {
-            const id=Object.keys(names).find(key=>names[key]===suite);
-            if(!id)throw Error('No installed approved scheduler matches this frozen suite.');
             const unit=unitFiles(o,id);
             // Reconcile existing legacy timers even if already active.
             // Exact service and timer approval is required before migration.
@@ -1320,7 +1374,7 @@ async function ensureJobSchedules(hub,machine,suiteIds) {
             // Recheck that the frozen policy still has work on this machine
             // after the asynchronous service observation. Released final
             // checkpoint targets are included by the existing worklist.
-            if(!hub.evaluationTargets('tinybrains',machine,suite).length)continue;
+            if(!eligibleTargets(hub,o,id).length)continue;
             await systemctl(['start',approved.timer]);
             if(expensiveEvaluation(id)) {
                 remaining.cpus-=2;

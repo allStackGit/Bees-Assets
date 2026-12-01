@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 from experiment_hub_eval_io import read_bounded, SHA256, suite_digest
@@ -128,12 +129,41 @@ def poll(args, suites):
             raise ValueError("TinyBrains checkpoint advanced during private copy; retry a stable snapshot.")
 
     def evaluated(job, file, digest, work, suite):
+        # Observation-only marker, never an evaluation receipt or queue
+        # cursor. Its lifetime is scoped to actual checkpoint evaluation.
+        marker = args.scratch / f"active-{args.machine}.{suite['suite_id']}.json"
         def evaluate_in(folder, gpu_pci):
-            return evaluate_with_metrics(
-                file, digest, suite, folder, current_runtime=True,
-                gpu_pci=gpu_pci,
-                on_breakdown=lambda details: publish_map_breakdown(
-                    args.receipt_root, job, digest, suite, details))
+            status = {"job_id": job["job_id"], "dispatch_id": job["dispatch_id"],
+                      "suite_id": suite["suite_id"], "checkpoint_sha256": digest,
+                      "backend": "GPU strength" if gpu_pci else "CPU referee",
+                      "started_at": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                      "total": suite_trials(suite), "completed": 0}
+            def progress(completed):
+                status["completed"] = completed
+                # Atomic replacement; an unreadable diagnostic must not
+                # interfere with the official evaluation outcome.
+                try:
+                    fd, pending = tempfile.mkstemp(prefix=".active-evaluation-", dir=args.scratch)
+                    try:
+                        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                            json.dump(status, stream)
+                        os.replace(pending, marker)
+                    finally:
+                        Path(pending).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            progress(0)
+            try:
+                return evaluate_with_metrics(
+                    file, digest, suite, folder, current_runtime=True,
+                    gpu_pci=gpu_pci, on_progress=progress,
+                    on_breakdown=lambda details: publish_map_breakdown(
+                        args.receipt_root, job, digest, suite, details))
+            finally:
+                try:
+                    marker.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
         if args.gpu_pci and job.get("gpu_strength_allowed") is True:
             try:

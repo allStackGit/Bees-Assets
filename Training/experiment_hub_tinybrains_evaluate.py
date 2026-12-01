@@ -234,7 +234,7 @@ def evaluate(checkpoint, digest, suite, work, *, on_result=None):
         return _evaluate(checkpoint, digest, suite, work, on_result=on_result)
 
 
-def _evaluate(checkpoint, digest, suite, work, *, on_result=None, workers=1, gpu_pci=None):
+def _evaluate(checkpoint, digest, suite, work, *, on_result=None, workers=1, gpu_pci=None, on_progress=None):
     from ants_mapoca.artifacts import export
     from ants_mapoca.runtime import STARTER, configure, dump, run_cli
     from ants_mapoca.season import board_path
@@ -372,6 +372,8 @@ def _evaluate(checkpoint, digest, suite, work, *, on_result=None, workers=1, gpu
                     finished, _ = wait(pending, return_when=FIRST_COMPLETED)
                     for future in finished:
                         results[pending.pop(future)] = future.result()
+                    if on_progress is not None:
+                        on_progress(len(results))
                     # Refill whichever worker finished, even if an earlier
                     # match is still running on the other CPU.
                     for _ in finished:
@@ -390,7 +392,7 @@ def _evaluate(checkpoint, digest, suite, work, *, on_result=None, workers=1, gpu
 
 
 def evaluate_with_metrics(checkpoint, digest, suite, work, *,
-                          current_runtime=False, on_breakdown=None, gpu_pci=None):
+                          current_runtime=False, on_breakdown=None, gpu_pci=None, on_progress=None):
     """Evaluate a frozen checkpoint and reconcile all independent outcomes."""
     counts = {"win": 0, "loss": 0, "draw": 0}
     by_players = {2: {"win": 0, "loss": 0, "draw": 0},
@@ -457,9 +459,12 @@ def evaluate_with_metrics(checkpoint, digest, suite, work, *,
                         gpu_pci=gpu_pci) as runtime_sha256:
         if current_runtime:
             wins, trials = _evaluate(checkpoint, digest, suite, work,
-                                     on_result=observe, workers=2, gpu_pci=gpu_pci)
+                                     on_result=observe, workers=2, gpu_pci=gpu_pci,
+                                     on_progress=on_progress)
         else:
             wins, trials = _evaluate(checkpoint, digest, suite, work, on_result=observe)
+    if on_progress is not None:
+        on_progress(trials)
     expected = suite_trials(suite)
     if trials != expected or wins != counts["win"] or sum(counts.values()) != trials:
         raise ValueError("Unexpected TinyBrains independent match trial counts.")

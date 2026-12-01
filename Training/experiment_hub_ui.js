@@ -87,14 +87,18 @@ function hubLatestEvaluatedReceipt(job,rule,rows) {
     }
     return latest;
 }
-// Both suite and runtime fingerprints are part of one independently
-// comparable measurement. Do not combine a changed evaluation engine with
-// an older result merely because the suite ID remained the same. Reserve
-// 25 characters for a full project metric suffix within the 64-char limit.
+// Group verified TinyBrains observations of the same frozen suite on one
+// chart, not one chart per implementation revision. Runtime identity stays
+// on every point; traces and statistical overlays never span runtime changes.
+function hubSharedEvaluationChart(row) {
+    return String(row.suite_id||'').startsWith('tinybrains_')&&
+        /^[a-f0-9]{64}$/.test(String(row.runtime_sha256||''));
+}
 function hubEvaluationMetricPrefix(row) {
     return 'eval_'+String(row.suite_id||'').replace(/-/g,'_').slice(0,12)+
         '_'+String(row.suite_sha256||'').slice(0,12)+
-        '_'+String(row.runtime_sha256||'unverified').slice(0,8);
+        '_'+(hubSharedEvaluationChart(row)?'combined':
+            String(row.runtime_sha256||'unverified').slice(0,8));
 }
 // Metric keys intentionally carry compact fingerprints for safe matching, not
 // for display. Resolve the full frozen suite from the original receipt.
@@ -143,9 +147,12 @@ function hubEvaluationMetricPresentation(runs,metricKey) {
             if(typeof receipt.suite_definition_canonical==='string')
                 definition=JSON.parse(receipt.suite_definition_canonical);
         }catch { /* The immutable suite ID and hashes remain authoritative. */ }
+        const runtimeShas=[...new Set(runs.flatMap(item=>item.evaluation_points||[])
+            .filter(row=>hubEvaluationMetricPrefix(row)===prefix)
+            .map(row=>row.runtime_sha256||null))].sort();
         return {title:suiteName+' — '+metricName,suiteName,metricName,
             suiteId:receipt.suite_id,suiteSha:receipt.suite_sha256,
-            runtimeSha:receipt.runtime_sha256||null,definition};
+            runtimeSha:receipt.runtime_sha256||null,runtimeShas,definition};
     }
     return null;
 }
@@ -160,7 +167,10 @@ function hubEvaluationMetricSummary(runs,metricKey,identity) {
     const represented=recorded.filter(entry=>entry.points.length).length;
     const descriptor='Suite '+identity.suiteId+
         ' · definition '+String(identity.suiteSha||'').slice(0,12)+
-        ' · runtime '+(identity.runtimeSha?.slice(0,12)||'unverified')+'.';
+        ' · '+(identity.runtimeShas.length>1
+            ?'Multiple evaluator runtimes: '+identity.runtimeShas.map(sha=>sha?.slice(0,8)||'unverified').join(', ')+
+                '. Displayed together for inspection only; compare like runtimes. Different marker shapes identify runtimes; guides stop when runtime changes. Pooled means are disabled'
+            :'runtime '+(identity.runtimeSha?.slice(0,12)||'unverified'))+'.';
     const definition=identity.definition;
     const conditions=definition&&Array.isArray(definition.maps)&&
         Array.isArray(definition.seeds)
@@ -262,7 +272,7 @@ function hubEvaluationPrefixConflicts(runs) {
     for(const run of runs)for(const row of run.evaluation_points||[]) {
         const prefix=hubEvaluationMetricPrefix(row);
         const identity=JSON.stringify([
-            row.suite_id,row.suite_sha256,row.runtime_sha256||null,
+            row.suite_id,row.suite_sha256,hubSharedEvaluationChart(row)?'combined':row.runtime_sha256||null,
         ]);
         if(seen.has(prefix)&&seen.get(prefix)!==identity||
             runs.length>1&&!/^[a-f0-9]{64}$/.test(
@@ -2375,7 +2385,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 label:details?(identity?.title||
                     'Evaluation '+details.suite_id+' · '+measurement)+
                     ' (suite '+details.suite_sha256.slice(0,12)+
-                    ' · runtime '+(details.runtime_sha256?.slice(0,12)||'unverified')+')':
+                    ' · '+(identity?.runtimeShas.length>1?'multiple runtimes':
+                        'runtime '+(details.runtime_sha256?.slice(0,12)||'unverified'))+')':
                     metric.key+' ('+metric.units.join('/')+')',
                 units:metric.units};
         });
@@ -2388,9 +2399,10 @@ document.addEventListener('DOMContentLoaded', () => {
             option.title=option.dataset.description;
             if(m.identity) {
                 const identity=m.identity;
-                const runtime=identity.runtimeSha?.slice(0,8)||'unverified';
+                const runtime=identity.runtimeShas.length>1?'multiple runtimes':
+                    'runtime '+(identity.runtimeSha?.slice(0,8)||'unverified');
                 option.dataset.category='Independent evaluation · '+identity.suiteName+
-                    ' · runtime '+runtime+' · suite '+String(identity.suiteSha||'').slice(0,8);
+                    ' · suite '+String(identity.suiteSha||'').slice(0,8);
                 option.dataset.displayName=identity.metricName;
                 option.dataset.displayNote=m.units.includes('ratio')?'Percent':
                     m.units.includes('count')?'Count':m.units.join(' / ');
@@ -2401,7 +2413,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 const rank=order.indexOf(identity.metricName);
                 option.dataset.metricOrder=String(rank<0?100:rank);
                 option.dataset.description=identity.title+' · suite '+identity.suiteId+
-                    ' · definition '+identity.suiteSha+' · runtime '+(identity.runtimeSha||'unverified');
+                    ' · definition '+identity.suiteSha+' · runtimes '+
+                    identity.runtimeShas.map(sha=>sha||'unverified').join(', ');
             }else option.dataset.category=knownLearningMetrics.includes(key)
                 ?'Learning outcomes':knownPerformanceMetrics.includes(key)
                     ?'Performance and resources':'Other recorded metrics';
@@ -3226,6 +3239,11 @@ document.addEventListener('DOMContentLoaded', () => {
             chart.runs=runs;chart.xKey=xKey;
             const metricKey=chart.key.slice(7);
             const identity=hubEvaluationMetricPresentation(runs,metricKey);
+            const mixed=Boolean(identity&&identity.runtimeShas.length>1);
+            for(const control of [chart.average,chart.rolling,chart.rollingSize]) {
+                control.disabled=mixed;
+                control.title=mixed?'Statistical overlays are disabled across different evaluator runtimes.':'';
+            }
             section.querySelector('.hub-plot-header h3').textContent=
                 identity?.title||metricKey.replaceAll('_',' ');
             section.querySelector('.hub-plot-description').textContent=
@@ -3278,6 +3296,10 @@ document.addEventListener('DOMContentLoaded', () => {
                 const prefix=hubEvaluationMetricPrefix(row);
                 return genericKey===prefix||genericKey.startsWith(prefix+'_');
             }));
+        const mixedRuntimes=Boolean(discreteEvaluation&&displayIdentity?.runtimeShas.length>1);
+        if(mixedRuntimes) {showAverage=false;showRolling=false;}
+        const runtimeIndex=point=>displayIdentity?.runtimeShas.indexOf(
+            point.evaluation_identity?.runtime_sha256||null)??0;
         const units=genericKey?[...new Set(runs.flatMap(run=>
             hubComparisonPoints(run).map(point=>
                 point.metrics?.[genericKey]?.unit).filter(Boolean)))]:[];
@@ -3338,7 +3360,9 @@ document.addEventListener('DOMContentLoaded', () => {
                         unit==='scalar'||unit==='count'?'':' '+unit);
             legendItem.append(checkbox,swatch,document.createTextNode(
                 run.slot+' · '+hubJobLabel(run.job)+
-                (discreteEvaluation?' · '+samples.length+' evaluations':'')+
+                (discreteEvaluation?' · '+samples.length+' evaluations'+
+                    (mixedRuntimes&&samples.length?' · runtime '+[...new Set(run.valid.filter(usable)
+                        .map(point=>String(point.evaluation_identity?.runtime_sha256||'unverified').slice(0,8)))].join(', '):''):'')+
                 (showAverage&&mean!==null?' · mean '+formatted(mean):'')+
                 (showRolling?' · rolling up to '+rollingSamples+' samples':'')));
             checkbox.addEventListener('change',()=>{
@@ -3493,7 +3517,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 // Make successive measured checkpoints legible at a glance.
                 // Dashed paths are a visual ordering guide, never additional
                 // evaluation samples or an inferred score between checkpoints.
-                let segment=[],previousX=null;
+                let segment=[],previousX=null,previousRuntime=null;
                 const drawGuide=()=>{
                     if(segment.length>1)
                         node('path',{d:segment.map((point,i)=>
@@ -3508,22 +3532,31 @@ document.addEventListener('DOMContentLoaded', () => {
                 const recorded=run.valid.filter(usable);
                 for(const point of recorded) {
                     const currentX=hubComparisonAxisValue(point,xKey);
-                    if(point.break_before||
-                        previousX!==null&&currentX<=previousX)drawGuide();
+                    const runtime=point.evaluation_identity.runtime_sha256;
+                    if(point.break_before||previousX!==null&&
+                        (currentX<=previousX||runtime!==previousRuntime))drawGuide();
                     segment.push(point);
-                    previousX=currentX;
+                    previousX=currentX;previousRuntime=runtime;
                 }
                 drawGuide();
                 // One batched SVG path per run keeps discrete checkpoints
                 // visible even on saturated 100% and all-zero plots.
-                const dots=recorded.map(point=>{
+                for(const point of recorded) {
                     const cx=x(hubComparisonAxisValue(point,xKey));
                     const cy=y(hubMetricValue(point,key));
-                    return 'M'+(cx-5).toFixed(1)+' '+cy.toFixed(1)+
-                        ' a5 5 0 1 0 10 0 a5 5 0 1 0 -10 0';
-                }).join(' ');
-                if(dots)node('path',{d:dots,fill:run.color,
-                    class:'plot-evaluation-points'});
+                    const runtime=runtimeIndex(point);
+                    // Distinct runtime shapes use the same run colour.
+                    // Full fingerprint remains in the checkpoint inspector.
+                    const shape=runtime%3;
+                    const dot=shape===0?node('circle',{cx,cy,r:5,fill:run.color}):
+                        shape===1?node('rect',{x:cx-4.5,y:cy-4.5,width:9,height:9,fill:run.color}):
+                        node('path',{d:'M'+cx+' '+(cy-6)+' L'+(cx+6)+' '+cy+
+                            ' L'+cx+' '+(cy+6)+' L'+(cx-6)+' '+cy+' Z',fill:run.color});
+                    const title=document.createElementNS(ns,'title');
+                    title.textContent='Runtime '+(point.evaluation_identity.runtime_sha256||'unverified');
+                    dot.append(title);
+                    if(runtime>=3){dot.setAttribute('fill','white');dot.setAttribute('stroke',run.color);}
+                }
                 continue;
             }
             let part=[],previousX=null;

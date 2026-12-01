@@ -152,7 +152,17 @@
             status.textContent=!item.installed?(item.reason||'Not installed'):
                 !item.managed?'Not ready: '+(item.reason||'unmanaged service'):
                     (item.active?'Schedule active':'Schedule stopped')+
-                    (item.running?' · evaluation running':'')+
+                    (item.project==='tinybrains'
+                        ?item.evaluation_activity
+                            ?' · Evaluating '+item.evaluation_activity.job_name+
+                                ' · checkpoint '+item.evaluation_activity.checkpoint_sha256.slice(0,10)+
+                                ' · '+item.evaluation_activity.backend+' · '+
+                                item.evaluation_activity.completed+'/'+item.evaluation_activity.total+' games'
+                            :item.running?' · Checking for work / preparing checkpoint':
+                                item.eligible_jobs===0?' · No eligible jobs':
+                                Number.isSafeInteger(item.eligible_jobs)
+                                    ?' · '+item.eligible_jobs+' eligible job(s)':''
+                        :item.running?' · evaluation running':'')+
                     (item.last_result&&item.last_result!=='success'
                         ?' · last result: '+item.last_result:'')+
                     (item.last_error?' · '+item.last_error:'');

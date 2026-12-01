@@ -64,10 +64,9 @@ function deviceFor(pci) {
     return '/dev/dri/'+found[0];
 }
 async function main() {
-    let gpuImage;
+    let gpuImage=null;
     try {gpuImage=inspect(['image','inspect','--format={{.Id}}',image]);}
-    catch {return cpu();}
-    if(!/^sha256:[a-f0-9]{64}$/.test(gpuImage))return cpu();
+    catch { /* CPU remains available when the evaluator image is missing. */ }
     // Never release or reuse capacity while an earlier Docker container
     // might still be alive after an interrupted launcher process.
     if(!containerAbsent())throw Error('Previous GPU evaluator container still exists; preserving its lease.');
@@ -76,14 +75,20 @@ async function main() {
         row.evaluator_owner==='tinybrains-local'&&['offered','acknowledged'].includes(row.status));
     if(prior)await api(leaseApi,{machine_id:machine,action:'release',lease_id:prior.id});
     const suites=args.flatMap((arg,i)=>arg==='--suite'?[args[i+1]]:[]);
-    let eligible=false;
-    for(const suite of suites) {
-        const def=JSON.parse(fs.readFileSync(suite,'utf8'));
-        const query=new URLSearchParams({project_id:'tinybrains',machine_id:machine,suite_id:def.suite_id});
-        const response=await api('/api/hub/evaluation/targets?'+query);
-        if(response.targets.some(job=>job.gpu_strength_allowed===true))eligible=true;
+    const ids=suites.map(suite=>JSON.parse(fs.readFileSync(suite,'utf8')).suite_id);
+    const expected=[...ids].sort().join(',');
+    const query=new URLSearchParams({project_id:'tinybrains',machine_id:machine,suite_id:ids[0]});
+    const response=await api('/api/hub/evaluation/targets?'+query);
+    const eligible=response.targets.filter(job=>
+        [...(job.required_suite_ids||[ids[0]])].sort().join(',')===expected);
+    // Do not start a Docker container merely to discover there is no job
+    // for this suite (or that the job needs a different paired scheduler).
+    if(!eligible.length) {
+        console.log('TinyBrains evaluator idle: no eligible jobs for this suite set.');
+        return 0;
     }
-    if(!eligible)return cpu();
+    if(!/^sha256:[a-f0-9]{64}$/.test(gpuImage||'')||
+        !eligible.some(job=>job.gpu_strength_allowed===true))return cpu();
     const lease=await api(leaseApi,{machine_id:machine,action:'acquire'});
     if(lease.unavailable)return cpu();
     let code;
