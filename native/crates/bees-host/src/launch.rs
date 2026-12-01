@@ -9098,7 +9098,6 @@ fn choose_generated_freeplay(
     visible_ships: &[Option<Vec<u8>>; 2], unlocked: [bool; 2], custom: bool,
 ) -> Result<Option<SavedFreeplayVariant>, Box<dyn Error>> {
     use bees_host::presentation::{select_library, BattleMenuRow};
-    use unity_freeplay::OpponentClasses;
 
     let factions = ["Command the Bees", "Command the Humans"];
     let milestones = ["  [Finish Uranus III to unlock]", "  [Finish Pluto IV to unlock]"];
@@ -9113,47 +9112,13 @@ fn choose_generated_freeplay(
         let Some(setup) = unity_freeplay::choose_custom_freeplay()? else { return Ok(None); };
         Some(setup)
     } else { None };
-    let counts = if custom { (1..=12).collect::<Vec<_>>() } else { vec![1, 4, 8, 12] };
-    let count_titles = counts.iter().map(|&count| {
-        if count == 1 { "1 opponent squad".to_owned() } else { format!("{count} opponent squads") }
-    }).collect::<Vec<_>>();
-    let rows = count_titles.iter().map(|title|
-        BattleMenuRow { title, status: "", unlocked: true }).collect::<Vec<_>>();
-    let mut selected = 0;
-    let Some(count) = select_library(&rows, &mut selected, false)? else { return Ok(None); };
     let catalog = bees_sim::ship_assets::ShipAssetCatalog::embedded()
         .map_err(|error| contextual("FreePlay ship catalog", error))?;
-    let opponent = 1 - side;
-    let visible = visible_ships[opponent].as_deref();
-    let mut classes = stock.ships[opponent].iter().filter_map(|hull| {
-        let kind = u8::try_from(hull["ship_type"].as_u64()?).ok()?;
-        if matches!(kind, 1 | 8 | 17 | 19 | 23) ||
-            kind == 5 && stock.stock_carrier_squads.is_none() ||
-            visible.is_some_and(|types| !types.contains(&kind))
-        {
-            return None;
-        }
-        Some(kind)
-    }).collect::<Vec<_>>();
-    if opponent == 0 && queen.is_some() {
-        classes.push(17);
-    }
-    classes.sort_unstable();
-    classes.dedup();
-    if classes.is_empty() {
-        return Err(invalid("this faction has no available original opponent classes").into());
-    }
-    let mut choices = vec![(OpponentClasses::Mixed, "Mixed ship classes"),
-        (OpponentClasses::OneRandomClass, "One randomly selected class")];
-    choices.extend(classes.iter().filter_map(|&kind|
-        Some((OpponentClasses::Fixed(kind), catalog.by_type(kind)?.name.as_str()))));
-    let rows = choices.iter().map(|(_, title)| BattleMenuRow {
-        title, status: "", unlocked: true,
-    }).collect::<Vec<_>>();
-    let mut selected = 0;
-    let Some(opposition) = select_library(&rows, &mut selected, false)? else { return Ok(None); };
     let mut owned = unity_freeplay::OwnedFreeplayFleet::open_or_seed(save_root, starting, &catalog)?
         .map(|fleet| fleet.with_battle_progress(save_root, &catalog)).transpose()?;
+    let Some(opposition) = choose_freeplay_opposition(1 - side, custom, stock, queen,
+        visible_ships[1 - side].as_deref(), owned.as_ref().map(|(fleet, _)| fleet), &catalog)?
+        else { return Ok(None); };
     let requested_supply = setup.and_then(|settings| settings.supply);
     let configured_supply = requested_supply.or_else(|| starting.map(|settings| settings.supply_capacity(side)));
     let supply = configured_supply.or_else(|| owned.as_ref().and_then(|(fleet, _)| fleet.owned_supply(side)));
@@ -9187,12 +9152,79 @@ fn choose_generated_freeplay(
     let mut seed = [0; 8];
     getrandom::getrandom(&mut seed).map_err(|_| invalid("FreePlay requires OS entropy"))?;
     Ok(Some(unity_freeplay::prepare_generated_freeplay(
-        side as i32 + 1, u64::from_le_bytes(seed), counts[count], choices[opposition].0, classes,
+        side as i32 + 1, u64::from_le_bytes(seed), opposition,
         unity_freeplay::OriginalSourceFiles {
             configuration: Some(&paths.configuration), collision_matrix: Some(&paths.collision_matrix),
         },
         starting, setup,
     )?))
+}
+
+#[cfg(feature = "client")]
+fn choose_freeplay_opposition(
+    side: usize, custom: bool, stock: &OriginalGameSources, queen: Option<&Value>,
+    visible: Option<&[u8]>, owned: Option<&unity_freeplay::OwnedFreeplayFleet>,
+    catalog: &bees_sim::ship_assets::ShipAssetCatalog,
+) -> Result<Option<unity_freeplay::FreeplayOpposition>, Box<dyn Error>> {
+    use bees_host::presentation::{select_library_list, BattleMenuRow};
+    use unity_freeplay::{FreeplayOpposition, OpponentClasses};
+
+    let mut classes = stock.ships[side].iter().filter_map(|hull| {
+        let kind = u8::try_from(hull["ship_type"].as_u64()?).ok()?;
+        if matches!(kind, 1 | 8 | 17 | 19 | 23) ||
+            kind == 5 && stock.stock_carrier_squads.is_none() ||
+            visible.is_some_and(|types| !types.contains(&kind))
+        {
+            return None;
+        }
+        Some(kind)
+    }).collect::<Vec<_>>();
+    if side == 0 && queen.is_some() {
+        classes.push(17);
+    }
+    classes.sort_unstable();
+    classes.dedup();
+
+    if let Some(fleet) = owned.filter(|fleet| fleet.has_saved_opposition(side, stock, queen, catalog)) {
+        let rows = [
+            BattleMenuRow { title: "Generate opposing squads", status: "", unlocked: !classes.is_empty() },
+            BattleMenuRow { title: "Copy saved opposing squads", status: "", unlocked: true },
+        ];
+        match select_library_list("Opposing Fleet", &rows, &mut usize::from(classes.is_empty()), false)? {
+            Some(0) => {}
+            Some(1) => return Ok(fleet.choose_saved_opposition(side, stock, queen, catalog)?
+                .map(FreeplayOpposition::Saved)),
+            _ => return Ok(None),
+        }
+    }
+    if classes.is_empty() {
+        return Err(invalid("this faction has no available original opponent classes").into());
+    }
+
+    let counts = if custom { (1..=12).collect::<Vec<_>>() } else { vec![1, 4, 8, 12] };
+    let titles = counts.iter().map(|&count| {
+        if count == 1 { "1 opponent squad".to_owned() } else { format!("{count} opponent squads") }
+    }).collect::<Vec<_>>();
+    let rows = titles.iter().map(|title| BattleMenuRow {
+        title, status: "", unlocked: true,
+    }).collect::<Vec<_>>();
+    let Some(count) = select_library_list("Opposing Squad Count", &rows, &mut 0, false)?
+        else { return Ok(None); };
+    let mut modes = vec![(OpponentClasses::Mixed, "Mixed ship classes"),
+        (OpponentClasses::Swarms, "Swarm ships"),
+        (OpponentClasses::Powerful, "Powerful ships"),
+        (OpponentClasses::OneRandomClass, "One randomly selected class")];
+    modes.extend(classes.iter().filter_map(|&kind|
+        Some((OpponentClasses::Fixed(kind), catalog.by_type(kind)?.name.as_str()))));
+    let rows = modes.iter().map(|&(mode, title)| BattleMenuRow {
+        title, status: "",
+        unlocked: classes.iter().any(|&kind| mode.includes(side as i32 + 1, kind)),
+    }).collect::<Vec<_>>();
+    let Some(choice) = select_library_list("Opposing Ship Classes", &rows, &mut 0, false)?
+        else { return Ok(None); };
+    Ok(Some(FreeplayOpposition::Generated {
+        count: counts[count], classes: modes[choice].0, available: classes,
+    }))
 }
 
 /// Each selected campaign uses the existing verified career ledger, shop,

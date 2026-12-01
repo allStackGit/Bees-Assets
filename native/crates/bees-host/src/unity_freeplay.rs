@@ -1347,8 +1347,31 @@ fn default_player_squad(
 #[derive(Clone, Copy)]
 pub(super) enum OpponentClasses {
     Mixed,
+    Swarms,
+    Powerful,
     OneRandomClass,
     Fixed(u8),
+}
+
+impl OpponentClasses {
+    pub(super) fn includes(self, side: i32, kind: u8) -> bool {
+        // ConfigData's faction-specific SwarmShips and PowerfulShips.
+        match self {
+            Self::Mixed | Self::OneRandomClass => true,
+            Self::Swarms if side == 1 => matches!(kind, 14 | 15 | 22),
+            Self::Swarms => matches!(kind, 18 | 5 | 13),
+            Self::Powerful if side == 1 => matches!(kind, 17 | 3 | 16),
+            Self::Powerful => matches!(kind, 11 | 10 | 6 | 7),
+            Self::Fixed(class) => class == kind,
+        }
+    }
+}
+
+pub(super) struct SavedOpposition(Vec<SourceSquad>);
+
+pub(super) enum FreeplayOpposition {
+    Generated { count: usize, classes: OpponentClasses, available: Vec<u8> },
+    Saved(SavedOpposition),
 }
 
 const IMPORTED_FREEPLAY_FLEET: &str = "unity-freeplay-fleet.json";
@@ -2733,6 +2756,43 @@ impl OwnedFreeplayFleet {
                     .and_then(original_hull_supply).is_some_and(fits))
     }
 
+    fn saved_opposition_candidates<'a>(
+        &'a self, side: usize, stock: &'a super::OriginalGameSources, queen: Option<&'a Value>,
+        catalog: &'a bees_sim::ship_assets::ShipAssetCatalog,
+    ) -> impl Iterator<Item = (&'a SourceSquad, u64)> + 'a {
+        self.squads.iter().filter(move |squad| {
+            squad.side == side as i32 + 1 &&
+                squad.ships.iter().any(|ship| !is_freeplay_casualty(ship, &self.lost_hulls))
+        }).filter_map(move |squad| {
+            imported_squad_supply(squad.ships.iter(), side, stock, queen, catalog)
+                .map(|cost| (squad, cost))
+        })
+    }
+
+    pub(super) fn has_saved_opposition(
+        &self, side: usize, stock: &super::OriginalGameSources, queen: Option<&Value>,
+        catalog: &bees_sim::ship_assets::ShipAssetCatalog,
+    ) -> bool {
+        self.saved_opposition_candidates(side, stock, queen, catalog).next().is_some()
+    }
+
+    pub(super) fn choose_saved_opposition(
+        &self, side: usize, stock: &super::OriginalGameSources, queen: Option<&Value>,
+        catalog: &bees_sim::ship_assets::ShipAssetCatalog,
+    ) -> Result<Option<SavedOpposition>, Box<dyn Error>> {
+        let candidates = self.saved_opposition_candidates(side, stock, queen, catalog)
+            .map(|(squad, cost)| (squad.clone(), cost)).collect::<Vec<_>>();
+        let Some(mut selection) = pick_starting_fleet("Opposing squad copies", candidates, None)?
+            else { return Ok(None); };
+        // Squad Maker's ConvertToUnsavedSquad restores every template slot
+        // with a fresh combatant. Partially vacant squads may still be copied.
+        for squad in &mut selection.squads {
+            squad.id = None;
+            for ship in &mut squad.ships { ship.fleet_id = None; }
+        }
+        Ok(Some(SavedOpposition(selection.squads)))
+    }
+
     pub(super) fn choose_fleet(
         self, baseline: String, side: usize, cap: Option<i32>, squad_limit: usize,
         sources: &super::OriginalGameSources, queen: Option<&Value>,
@@ -3317,11 +3377,9 @@ fn pick_starting_fleet(
     }))
 }
 
-struct RandomOpposition {
+struct GeneratedFreeplay {
     seed: u64,
-    squad_count: usize,
-    classes: OpponentClasses,
-    available_classes: Vec<u8>,
+    opposition: FreeplayOpposition,
     starting_fleet: Option<StartingFleet>,
     setup: Option<FreeplaySetup>,
 }
@@ -3382,41 +3440,32 @@ fn source_formation_squad(
 }
 
 fn generate_opposition(
-    options: &RandomOpposition, side: i32, obstacles: bool, donors: &[Value],
-    catalog: &bees_sim::ship_assets::ShipAssetCatalog,
+    seed: u64, count: usize, classes: OpponentClasses, available: &[u8],
+    side: i32, obstacles: bool, donors: &[Value], catalog: &bees_sim::ship_assets::ShipAssetCatalog,
 ) -> io::Result<Vec<SourceSquad>> {
     let mut prototypes = HashMap::new();
     for donor in donors {
         collect_hull_templates(donor, side, &mut prototypes)?;
     }
-    let mut palette = options.available_classes.iter().copied()
-        .filter(|kind| prototypes.contains_key(kind)).collect::<Vec<_>>();
-    if palette.is_empty() || !(1..=12).contains(&options.squad_count) {
+    let mut palette = available.iter().copied()
+        .filter(|&kind| prototypes.contains_key(&kind) && classes.includes(side, kind)).collect::<Vec<_>>();
+    if palette.is_empty() || !(1..=12).contains(&count) {
         return Err(invalid("random FreePlay requires an original faction roster and 1–12 squads"));
     }
-    let mut random = RandomStream::new(options.seed ^ 0xcae9_71f2_3a65_b013);
-    match options.classes {
-        OpponentClasses::Mixed => {}
-        OpponentClasses::OneRandomClass => {
-            let selected = palette[random.next_below(palette.len() as u64) as usize];
-            palette = vec![selected];
-        }
-        OpponentClasses::Fixed(kind) => {
-            if !palette.contains(&kind) {
-                return Err(invalid("the selected opponent class is unavailable"));
-            }
-            palette = vec![kind];
-        }
+    let mut random = RandomStream::new(seed ^ 0xcae9_71f2_3a65_b013);
+    if matches!(classes, OpponentClasses::OneRandomClass) {
+        let selected = palette[random.next_below(palette.len() as u64) as usize];
+        palette = vec![selected];
     }
     let mut has_armed = false;
     let mut queens = 0;
-    let mut squads = Vec::with_capacity(options.squad_count);
+    let mut squads = Vec::with_capacity(count);
     let mut eligible = Vec::with_capacity(palette.len());
-    for index in 0..options.squad_count {
+    for index in 0..count {
         let allow_queen = palette.len() == 1 || (!obstacles && queens < 2);
         eligible.clear();
         eligible.extend(palette.iter().copied().filter(|&kind| kind != 17 || allow_queen));
-        if index + 1 == options.squad_count && !has_armed &&
+        if index + 1 == count && !has_armed &&
             eligible.iter().any(|&kind| source_armed_class(kind))
         {
             eligible.retain(|&kind| source_armed_class(kind));
@@ -3641,8 +3690,8 @@ fn place_freeplay_formations(
 }
 
 pub(super) fn prepare_generated_freeplay(
-    player_side: i32, seed: u64, squad_count: usize, classes: OpponentClasses,
-    available_classes: Vec<u8>, originals: OriginalSourceFiles<'_>, starting_fleet: Option<StartingFleet>,
+    player_side: i32, seed: u64, opposition: FreeplayOpposition,
+    originals: OriginalSourceFiles<'_>, starting_fleet: Option<StartingFleet>,
     setup: Option<FreeplaySetup>,
 ) -> Result<SavedFreeplayVariant, Box<dyn Error>> {
     let side = 3 - player_side;
@@ -3665,13 +3714,15 @@ pub(super) fn prepare_generated_freeplay(
         enemy_squads: Vec::new(), enemy_existing_squads: Vec::new(),
         user_starting_position: Point::default(), ai_starting_position: Point::default(),
     };
-    let options = RandomOpposition { seed, squad_count, classes, available_classes, starting_fleet, setup };
+    let copied_opposition = matches!(&opposition, FreeplayOpposition::Saved(_));
+    let options = GeneratedFreeplay { seed, opposition, starting_fleet, setup };
     let started = std::time::Instant::now();
     let (mut variant, mut report) = prepare_freeplay(
         level, None, false, None, None, &[], &[], originals, Some(options),
     )?;
     report["kind"] = json!(if setup.is_some() { "native_custom_freeplay_prepared" } else { "native_random_freeplay_prepared" });
     report["seed"] = json!(seed);
+    report["opposition_source"] = json!(if copied_opposition { "saved_squad_copies" } else { "generated" });
     report["prepare_wall_seconds"] = json!(started.elapsed().as_secs_f64());
     println!("{report}");
     variant.run["run_id"] = json!(if setup.is_some() { "native-custom-freeplay" } else { "native-random-freeplay" });
@@ -3704,7 +3755,7 @@ fn prepare_freeplay(
     mut level: SourceLevel, template: Option<&Path>, keep_template_obstacles: bool,
     external: Option<FleetFiles<'_>>, player: Option<PlayerDeployment<'_>>, hull_sources: &[PathBuf],
     campaign_catalogs: &[PathBuf], originals: OriginalSourceFiles<'_>,
-    generated: Option<RandomOpposition>,
+    generated: Option<GeneratedFreeplay>,
 ) -> Result<(SavedFreeplayVariant, Value), Box<dyn Error>> {
     if !super::valid_freeplay_level_name(&level.name) || !matches!(level.side, 1 | 2) ||
         level.obstacle_list.len() > 4096 || level.supply_capacity <= 0
@@ -3893,13 +3944,19 @@ fn prepare_freeplay(
     } else {
         document["levels"][0]["collision_asteroid_timer"] = Value::Null;
     }
-    let fit_generated_formations = generated.as_ref().is_some_and(|options| options.setup.is_some());
+    let fit_generated_formations = generated.as_ref().is_some_and(|options|
+        options.setup.is_some() || matches!(&options.opposition, FreeplayOpposition::Saved(_)));
     let mut tracking_baseline = None;
     let mut created_squad_ids = Vec::new();
     if let Some(mut options) = generated {
         let catalog = stage.ship_catalog();
-        level.enemy_squads = generate_opposition(&options, level.side, asteroids || has_static_terrain,
-            &donors, catalog)?;
+        level.enemy_squads = match options.opposition {
+            FreeplayOpposition::Saved(SavedOpposition(squads)) => squads,
+            FreeplayOpposition::Generated { count, classes, available } => generate_opposition(
+                options.seed, count, classes, &available, level.side, asteroids || has_static_terrain,
+                &donors, catalog,
+            )?,
+        };
         if let Some(starting) = options.starting_fleet.take() {
             level.supply_capacity = starting.supply_capacity;
             tracking_baseline = starting.tracking_baseline;
@@ -3913,7 +3970,7 @@ fn prepare_freeplay(
             let starter = if player_side == 1 { 21 } else { 13 };
             // Size the native starter fleet to the generated battle. It uses
             // original homogeneous squad sizes and can be replaced in the roster menu.
-            let fleet = (0..options.squad_count).map(|_| generated_squad(
+            let fleet = (0..level.enemy_squads.len().min(12)).map(|_| generated_squad(
                 player_side, starter, catalog, &mut player_random,
             )).collect::<io::Result<Vec<_>>>()?;
             let mut prototypes = HashMap::new();
