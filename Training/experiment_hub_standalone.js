@@ -131,7 +131,9 @@ function renderPage(html,runtime={}) {
         '<button type="button" id="hub-local-tinybrains-connect" disabled>Connect collector to Halifax learner</button>'+
         '</div>'+
         '<p id="hub-local-tinybrains-message" class="hub-notice" role="status"></p>'+
-        '<h4>Independent evaluation services</h4>'+
+        '</div>';
+    const evaluationPanel='<div class="hub-standalone" id="hub-evaluation-service-controls">'+
+        '<h3>Independent evaluation services</h3>'+
         '<p class="muted">Set up missing frozen Nano/Micro suites and manage their timers here. '+
         'Starting a timer schedules evaluations; Run now requests one immediate evaluation. '+
         'Stopping a timer does not stop training or interrupt a running evaluation.</p>'+
@@ -168,6 +170,8 @@ function renderPage(html,runtime={}) {
         .replace('</header>',versionPanel+'</header>')
         .replace('<h2>Machine inventory and resource admission</h2>',
             '<h2>Machine inventory and resource admission</h2>'+panel)
+        .replace('<div id="hub-evaluations-library"></div>',
+            '<div id="hub-evaluations-library"></div>'+evaluationPanel)
         .replace('<body>','<body>\n<div class="hub-standalone" role="status">'+
             '<strong>NATIVE EXPERIMENT HUB</strong> — Bees/Unity training controls are unavailable. '+
             'Only an enrolled worker with a locally installed trusted adapter may execute a job.'+

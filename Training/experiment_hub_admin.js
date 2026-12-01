@@ -26,6 +26,7 @@ const POST_ACTIONS={
     '/api/hub/leases/release':[200,'releaseLease'],
     '/api/hub/jobs':[201,'queueConfiguration'],
     '/api/hub/jobs/rename':[200,'renameJob'],
+    '/api/hub/jobs/edit':[200,'editQueuedJob'],
     '/api/hub/jobs/delete':[200,'deleteJob'],
     '/api/hub/pipelines':[201,'queuePipeline'],
     '/api/hub/distributed/tinybrains':[201,'queueDistributedTinyBrains'],

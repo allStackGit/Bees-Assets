@@ -6700,6 +6700,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 learningCell.append(details);
             }
             const actions=cell(tr,'');
+            if(['waiting_adapter','waiting_predecessor'].includes(j.status)&&!j.dispatch_id&&
+                j.adapter==='unconfigured'&&!['bees','ants','tinybrains_rollout','courier_lineage'].includes(j.project_id))
+                actions.append(button('Edit',()=>editQueuedJob(j)));
             if(['tinybrains','courier'].includes(j.project_id))
                 actions.append(button('Duplicate job',async()=>{
                     try {await duplicateJobIntoTrain(j,groupWorkers);}
@@ -7215,6 +7218,8 @@ document.addEventListener('DOMContentLoaded', () => {
             const buttons=[...actions.querySelectorAll(':scope > button')];
             const primaryTitles=/^(Start native job|Stop managed job|Start coordinated group|Start recoverable coordinated group|Schedule full group when ready|Schedule recoverable group|Start Courier distributed group|Start recoverable Courier group|Schedule Courier group when ready|Schedule recoverable Courier group|Coordinate capacity|Release completed capacity)$/;
             const important=buttons.filter(b=>primaryTitles.test(b.textContent)).slice(0,2);
+            const edit=buttons.find(b=>b.textContent==='Edit');
+            if(edit)important.unshift(edit);
             const primary=document.createElement('div');
             primary.className='hub-job-action-primary';
             for(const item of important)primary.append(item);
@@ -9145,6 +9150,66 @@ document.addEventListener('DOMContentLoaded', () => {
                         :host.id+' currently has no eligible configured TinyBrains collector GPU.';
                 }).join(' ')
             :'No eligible unreserved TinyBrains collector listener. Check the rollout project, enrolled workers, endpoints and existing group reservations.';
+    }
+    function editQueuedJob(job) {
+        const dialog=document.createElement('dialog');
+        dialog.style.maxWidth='min(720px, 92vw)';
+        dialog.style.width='100%';
+        const heading=document.createElement('h3');
+        heading.textContent='Edit queued job — '+hubJobLabel(job);
+        const note=document.createElement('p');
+        note.className='muted';
+        const grouped=job.distributed_rollout_managed||job.distributed_courier_managed;
+        note.textContent=grouped?
+            'Select a saved Design revision for this unstarted group. Existing collector and learner resource allocations remain unchanged.':
+            'Select a saved Design revision and resource budget. Saving releases any existing standalone claim; coordinate capacity again before starting. The predecessor and queue position are preserved.';
+        const makeField=(title,control)=>{
+            const label=document.createElement('label');
+            label.style.display='block';label.style.marginBottom='12px';
+            label.append(document.createTextNode(title),control);
+            control.style.width='100%';
+            return label;
+        };
+        const configs=state.configurations.filter(c=>c.project_id===job.project_id);
+        const configuration=document.createElement('select');
+        const original=configs.find(c=>c.id===job.configuration_id&&c.revision===job.configuration_revision);
+        configuration.append(new Option('Choose a saved Design revision',''));
+        for(const c of configs)configuration.append(new Option(c.name+' · revision '+c.revision,c.id));
+        configuration.value=original?.id||'';
+        if(!original)note.textContent+=' The original frozen Design revision is no longer available in Design; choose a current saved revision explicitly.';
+        const name=document.createElement('input');
+        name.type='text';name.maxLength=100;name.value=job.run_name||'';
+        const resources=document.createElement('textarea');
+        resources.rows=9;resources.value=JSON.stringify(job.resources,null,2);
+        resources.readOnly=Boolean(grouped);
+        const message=document.createElement('p');message.setAttribute('role','status');
+        const controls=document.createElement('div');controls.className='hub-controls';
+        const cancel=button('Cancel',()=>dialog.close());
+        const save=button('Save changes',async()=>{
+            const selected=configs.find(c=>c.id===configuration.value);
+            if(!selected){message.textContent='Choose a saved Design revision.';return;}
+            save.disabled=true;cancel.disabled=true;
+            try {
+                const result=await action('hub/jobs/edit',{
+                    job_id:job.id,confirm_edit:true,
+                    expected_configuration_sha256:job.configuration_sha256,
+                    expected_lease_id:job.lease_id||null,expected_edited_at:job.edited_at||null,
+                    configuration_id:selected.id,expected_revision:selected.revision,
+                    resources:JSON.parse(resources.value),run_name:name.value.trim(),
+                });
+                dialog.close();
+                feedback('hub-job-message','Queued job updated.'+
+                    (result.claim_released?' Previous claim released; coordinate capacity again.':' No training was started.'));
+                await reload();
+            }catch(error){message.textContent=String(error.message||error);}
+            finally {save.disabled=false;cancel.disabled=false;}
+        });
+        controls.append(save,cancel);
+        dialog.append(heading,note,makeField('Saved configuration',configuration),
+            makeField('Run name (optional)',name),makeField('Requested resources (JSON)',resources),
+            controls,message);
+        dialog.addEventListener('close',()=>dialog.remove(),{once:true});
+        document.body.append(dialog);dialog.showModal();
     }
     async function duplicateJobIntoTrain(job,workers) {
         let saved=state.configurations.find(c=>c.id===job.configuration_id&&

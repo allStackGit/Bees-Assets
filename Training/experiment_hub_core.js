@@ -6646,6 +6646,103 @@ class ExperimentHub {
         this.commit(next);
         return copy(job);
     }
+    // Edit only before dispatch. Reuse the queue validator rather than
+    // accepting arbitrary parameters or changing a live native allocation.
+    editQueuedJob(value) {
+        if(!object(value)||!UUID.test(String(value.job_id||''))||
+            value.confirm_edit!==true||Object.keys(value).some(key=>![
+                'job_id','confirm_edit','expected_configuration_sha256','expected_lease_id',
+                'expected_edited_at','configuration_id','expected_revision','resources','run_name',
+            ].includes(key)))
+            throw Error('Confirm the queued job and saved configuration to edit.');
+        const next=copy(this.state);
+        const index=next.jobs.findIndex(job=>job.id===value.job_id);
+        const original=next.jobs[index];
+        if(!original||original.adapter!=='unconfigured'||
+            !['waiting_adapter','waiting_predecessor'].includes(original.status)||
+            original.dispatch_id||original.start_first_offered_at||
+            ['ants','bees','tinybrains_rollout','courier_lineage'].includes(original.project_id))
+            throw Error('Only a never-dispatched learner job can be edited.');
+        if(original.configuration_sha256!==value.expected_configuration_sha256||
+            (original.lease_id||null)!==value.expected_lease_id||
+            (original.edited_at||null)!==value.expected_edited_at)
+            throw Error('Job changed since editing began. Reopen Edit.');
+        if(original.resource_bundle||original.trial_batch||
+            next.jobs.some(job=>job.status!=='cancelled'&&
+                (job.after_job_id===original.id||job.continuation_of_job_id===original.id))||
+            (next.candidate_selections||[]).some(plan=>
+                ['waiting','needs_review'].includes(plan.status)&&
+                plan.candidate_job_ids.includes(original.id))||
+            (next.distributed_group_plans||[]).some(plan=>
+                ['pending','needs_review'].includes(plan.status)&&plan.learner_job_id===original.id))
+            throw Error('This job belongs to a linked sequence, trial, bundle or pending plan. Edit its design and requeue the linked workload instead.');
+        const selected=next.configurations.find(config=>config.id===value.configuration_id&&
+            config.project_id===original.project_id);
+        if(!selected)throw Error('Choose a saved configuration from the same project.');
+        const grouped=original.distributed_rollout_managed===true;
+        if(original.distributed_courier_managed)
+            throw Error('Courier distributed topology requires requeueing the complete group.');
+        const resources=resourceRequest(value.resources);
+        let placement;
+        if(grouped) {
+            const workers=next.jobs.filter(job=>job.project_id==='tinybrains_rollout'&&
+                job.frozen_parameters?.learner_job_id===original.id&&job.status!=='cancelled');
+            if(JSON.stringify(resources)!==JSON.stringify(original.resources)||
+                !original.lease_id||!workers.length||
+                workers.some(job=>job.status!=='waiting_adapter'||job.dispatch_id||
+                    job.start_first_offered_at||gpuProbeHoldsClaim(job)))
+                throw Error('Only the Design and run name may change for a wholly unstarted TinyBrains group. Resource/topology changes require requeueing the group.');
+            if(selected.parameters.profile_sha256!==original.frozen_parameters.profile_sha256||
+                selected.parameters.profile!==original.frozen_parameters.profile)
+                throw Error('A queued distributed group must retain its approved learner profile.');
+            placement={remote_rollouts:true};
+            for(const key of ['rollout_endpoints','rollout_action_weights'])
+                if(Object.hasOwn(original.frozen_parameters,key))
+                    placement[key]=copy(original.frozen_parameters[key]);
+        }else if(selected.parameters.remote_rollouts===true||selected.parameters.remote_lineages===true||
+            original.frozen_parameters?.remote_rollouts===true||original.frozen_parameters?.remote_lineages===true)
+            throw Error('A distributed topology must be edited and reserved as a group.');
+        if(gpuProbeHoldsClaim(original))
+            throw Error('Wait for the GPU access probe and verified cleanup before editing.');
+        next.jobs.splice(index,1);
+        const draft=this.queueIn(next,{
+            configuration_id:selected.id,expected_revision:value.expected_revision,
+            resources,run_name:value.run_name,metric_selection:original.metric_selection||[],
+            ...(original.continuation_of_job_id?{
+                continuation_of_job_id:original.continuation_of_job_id,
+                continuation_mode:original.continuation_mode||'exact',
+            }:{}),
+            ...(original.after_job_id?{after_job_id:original.after_job_id}:{}),
+        },placement);
+        next.jobs.pop();
+        next.jobs.splice(index,0,original);
+        if(draft.status!==original.status)
+            throw Error('Predecessor readiness changed. Refresh the job before editing.');
+        if(grouped) {
+            const host=this.snapshot().machines.find(machine=>machine.id===original.assigned_machine_id);
+            if(!host||!supportsTinyBrainsProfile(host,draft)||
+                !supportsEvaluation(host.evaluation_suites,draft))
+                throw Error('The reserved learner does not currently approve the selected Design or evaluation suites.');
+        }
+        const released=Boolean(original.lease_id&&!grouped);
+        if(released) {
+            const lease=next.reservations.find(row=>row.id===original.lease_id&&row.job_id===original.id);
+            this.releaseIn(next,lease);
+        }
+        const fields=['configuration_id','configuration_revision','configuration_name',
+            'configuration_sha256','frozen_parameters','resources','run_name','metric_selection',
+            'evaluation_monitor','evaluation_stop'];
+        for(const key of fields) {
+            if(Object.hasOwn(draft,key))original[key]=copy(draft[key]);
+            else delete original[key];
+        }
+        if(!grouped)delete original.gpu_qualification;
+        original.edited_at=now();
+        original.status_reason=grouped?'Queued group Design updated; existing resource claims retained.':
+            'Queued job edited; coordinate capacity before native start.';
+        this.commit(next);
+        return {job:copy(original),claim_released:released};
+    }
     // Human-readable comparison labels are job metadata, not trainer inputs.
     // Renaming cannot mutate a frozen configuration, checkpoint or lease.
     renameJob(value) {
