@@ -3985,11 +3985,17 @@ pub(super) fn prepare_generated_freeplay(
     Ok(variant)
 }
 
+pub(super) struct FreeplayImportReport {
+    pub(super) created: usize,
+    pub(super) unchanged: usize,
+    pub(super) failed: usize,
+}
+
 pub(super) fn import(
     source: &Path, level_id: Option<i64>, template: Option<&Path>, save_root: &Path,
     keep_template_obstacles: bool, external: Option<FleetFiles<'_>>, player: Option<PlayerDeployment<'_>>,
     hull_sources: &[PathBuf], campaign_catalogs: &[PathBuf], originals: OriginalSourceFiles<'_>,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<FreeplayImportReport, Box<dyn Error>> {
     let library: SourceLibrary = super::unity_library_progress::read_json(source, 16 * 1024 * 1024)?;
     let mut counts = HashMap::new();
     for record in &library.levels {
@@ -4014,7 +4020,7 @@ pub(super) fn import(
         report["kind"] = json!("native_unity_freeplay_imported");
         report["manifest"] = json!(publish_portable_freeplay(save_root, &name, variant)?);
         println!("{report}");
-        return Ok(());
+        return Ok(FreeplayImportReport { created: 1, unchanged: 0, failed: 0 });
     }
 
     // Hold the same writer across a bulk retry, so two importers cannot
@@ -4047,10 +4053,7 @@ pub(super) fn import(
         "kind": "native_unity_freeplay_library_import", "created": created,
         "unchanged": unchanged, "failed": failed, "wall_seconds": started.elapsed().as_secs_f64(),
     }));
-    if failed != 0 {
-        return Err(invalid(format!("{failed} Unity FreePlay levels could not be imported")).into());
-    }
-    Ok(())
+    Ok(FreeplayImportReport { created, unchanged, failed })
 }
 
 fn prepare_freeplay(

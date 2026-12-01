@@ -57,6 +57,9 @@ mod career_saves;
 mod terminal_recording;
 #[path = "unity_library_progress.rs"]
 mod unity_library_progress;
+#[cfg(feature = "client")]
+#[path = "unity_import_menu.rs"]
+mod unity_import_menu;
 use unity_library_progress::UnityLibraryProgress;
 #[path = "unity_fleet_progress.rs"]
 mod unity_fleet_progress;
@@ -2903,12 +2906,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         let output = output.ok_or_else(|| invalid(USAGE))?;
         let starting_settings = starting_settings.as_deref().map(unity_freeplay::StockStartingSettings::load)
             .transpose()?;
-        unity_freeplay::import(&source, level, template.as_deref(), &output, keep_obstacles,
+        let report = unity_freeplay::import(&source, level, template.as_deref(), &output, keep_obstacles,
             external, player, &hull_sources, &campaign_catalogs,
             unity_freeplay::OriginalSourceFiles {
                 configuration: configuration.as_deref(), collision_matrix: collision_matrix.as_deref(),
                 starting_settings: starting_settings.as_ref(),
             })?;
+        if report.failed != 0 {
+            return Err(invalid(format!("{} Unity FreePlay levels could not be imported", report.failed)).into());
+        }
         return Ok(());
     }
     if first == "import-unity-fleet-history" {
@@ -9588,6 +9594,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
         "battles": library.games.iter().filter(|entry| entry.kind == "battle").count(),
     }));
     let mut selected = 0_usize;
+    let mut unity_import_folder = None;
     let mut menu_audio = bees_host::game_audio::NativeGameAudio::new();
     let audio_preferences = save_root.join("audio-settings.json");
     let mut launch_failed = false;
@@ -10074,6 +10081,8 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
         rows.push(BattleMenuRow {
             title: "Restart Campaign or Challenge", status: "", unlocked: !restartable.is_empty(),
         });
+        let unity_import_index = rows.len();
+        rows.push(BattleMenuRow { title: "Import Unity Saves", status: "", unlocked: true });
         let audio_settings_index = rows.len();
         rows.push(BattleMenuRow { title: "Audio Settings", status: "", unlocked: true });
         let control_settings_index = rows.len();
@@ -10096,6 +10105,20 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
             launch_failed = result.is_err();
             if let Err(error) = result {
                 eprintln!("Could not restart native career: {error}");
+            }
+            continue;
+        }
+        if index == unity_import_index {
+            let result = unity_import_menu::run(
+                save_root, &library.games, &games, stock_paths.as_ref(), stock_starting.as_ref(),
+                &mut unity_import_folder,
+            );
+            launch_failed = result.is_err();
+            if let Err(error) = result {
+                eprintln!("Could not open Unity save import: {error}");
+                bees_host::presentation::show_library_notice(
+                    "Could not open Unity save import", &[error.to_string()],
+                )?;
             }
             continue;
         }

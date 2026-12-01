@@ -860,7 +860,15 @@ pub fn edit_freeplay_formation(
 pub fn show_freeplay_record(
     title: &str, details: &[String], can_name: bool,
 ) -> Result<bool, minifb::Error> {
-    let mut window = Window::new("Bees | FreePlay Record", WIDTH, HEIGHT, WindowOptions {
+    show_details(title, details, can_name)
+}
+
+pub fn show_library_notice(title: &str, details: &[String]) -> Result<(), minifb::Error> {
+    show_details(title, details, false).map(|_| ())
+}
+
+fn show_details(title: &str, details: &[String], can_name: bool) -> Result<bool, minifb::Error> {
+    let mut window = Window::new(&format!("Bees | {title}"), WIDTH, HEIGHT, WindowOptions {
         resize: true, scale_mode: ScaleMode::AspectRatioStretch, ..WindowOptions::default()
     })?;
     window.set_target_fps(30);

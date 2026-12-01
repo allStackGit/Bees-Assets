@@ -38,6 +38,10 @@ mod multiplayer_menu;
 #[cfg(feature = "client")]
 pub use multiplayer_menu::{choose_multiplayer_host, choose_multiplayer_join, MultiplayerJoin};
 #[cfg(feature = "client")]
+mod import_menu;
+#[cfg(feature = "client")]
+pub use import_menu::choose_unity_save_folder;
+#[cfg(feature = "client")]
 mod remote_window;
 #[cfg(feature = "client")]
 pub use remote_window::{connect_remote, connect_remote_with_trust};
@@ -48,7 +52,7 @@ pub use battle_menu::{
     NativeTransferMenuRow, NativeCreateSquadMenuRow, NativeDeleteSquadMenuRow,
     NativeTacticsMenuRow, NativeNameMenuRow, NativeNameTarget,
     NativeCampaignMenuStats, NativeCampaignDebrief, select_battle, select_library,
-    show_audio_settings, show_campaign_intermission, show_campaign_debrief,
+    show_audio_settings, show_campaign_intermission, show_campaign_debrief, show_library_notice,
     choose_freeplay_squads, choose_freeplay_reserve, enter_saved_squad_name, enter_saved_squad_color,
     select_library_list, FreeplaySquadRow, edit_freeplay_formation, FreeplayFormationSlot,
     show_freeplay_record, enter_fleet_hull_name, enter_freeplay_supply, enter_freeplay_level_name,

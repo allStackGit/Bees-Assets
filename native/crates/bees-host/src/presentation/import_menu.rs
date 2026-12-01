@@ -1,0 +1,97 @@
+//! Local save-folder selection using the same input and list UI as the game.
+
+use std::cell::RefCell;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use minifb::{Key, KeyRepeat, ScaleMode, Window, WindowOptions};
+
+use super::multiplayer_menu::TypedText;
+use super::{BattleMenuRow, select_library_list, text};
+
+pub fn choose_unity_save_folder(initial: &Path) -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
+    let mut folder = initial.canonicalize()?;
+    let mut selected = 0;
+    loop {
+        let mut children = fs::read_dir(&folder)?.filter_map(|entry| {
+            let entry = entry.ok()?;
+            entry.file_type().ok()?.is_dir().then(|| (entry.file_name(), entry.path()))
+        }).collect::<Vec<_>>();
+        children.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let title = format!("Unity save folder | {}", folder.display());
+        let child_names = children.iter().map(|(name, _)| name.to_string_lossy())
+            .collect::<Vec<_>>();
+        let mut rows = vec![
+            BattleMenuRow { title: "Use this folder", status: "", unlocked: true },
+            BattleMenuRow {
+                title: "Parent folder", status: "", unlocked: folder.parent().is_some(),
+            },
+            BattleMenuRow { title: "Enter a folder path", status: "", unlocked: true },
+        ];
+        rows.extend(child_names.iter().map(|name| BattleMenuRow {
+            title: name, status: "  [Folder]", unlocked: true,
+        }));
+        let next = match select_library_list(&title, &rows, &mut selected, false)? {
+            None => return Ok(None),
+            Some(0) => return Ok(Some(folder)),
+            Some(1) => folder.parent().map(Path::to_owned),
+            Some(2) => enter_folder(&folder)?,
+            Some(index) => Some(children[index - 3].1.clone()),
+        };
+        if let Some(next) = next {
+            folder = next;
+            selected = 0;
+        }
+    }
+}
+
+fn enter_folder(current: &Path) -> Result<Option<PathBuf>, minifb::Error> {
+    const WIDTH: usize = 800;
+    const HEIGHT: usize = 480;
+    const TEXT: [u8; 3] = [232, 240, 250];
+    const MUTED: [u8; 3] = [155, 178, 206];
+    let mut window = Window::new("Bees | Unity save folder", WIDTH, HEIGHT, WindowOptions {
+        resize: true, scale_mode: ScaleMode::AspectRatioStretch, ..WindowOptions::default()
+    })?;
+    window.set_target_fps(30);
+    let mut pixels = vec![0; WIDTH * HEIGHT];
+    let typed = Rc::new(RefCell::new(String::new()));
+    window.set_input_callback(Box::new(TypedText(Rc::clone(&typed))));
+    let mut value = String::new();
+    let mut invalid_folder = false;
+    while window.is_open() {
+        if window.is_key_pressed(Key::Escape, KeyRepeat::No) { return Ok(None); }
+        for character in typed.borrow_mut().drain(..) {
+            if value.len() + character.len_utf8() <= 4096 { value.push(character); }
+            invalid_folder = false;
+        }
+        for key in window.get_keys_pressed(KeyRepeat::Yes) {
+            match key {
+                Key::Backspace => { value.pop(); invalid_folder = false; }
+                Key::Enter if !value.trim().is_empty() => {
+                    let path = current.join(value.trim());
+                    match path.canonicalize().and_then(|path| {
+                        if fs::metadata(&path)?.is_dir() { Ok(path) } else { Err(io::ErrorKind::NotADirectory.into()) }
+                    }) {
+                        Ok(path) => return Ok(Some(path)),
+                        Err(_) => invalid_folder = true,
+                    }
+                }
+                _ => {}
+            }
+        }
+        pixels.fill(0x080e19);
+        text::draw_centered(&mut pixels, WIDTH, 76, "Open a folder", 2, TEXT);
+        let current_path = current.to_string_lossy();
+        text::draw_centered(&mut pixels, WIDTH, 130, text::fit_tail(&current_path, WIDTH - 100), 1, MUTED);
+        text::draw_centered(&mut pixels, WIDTH, 230, text::fit_tail(&value, WIDTH - 100), 1, TEXT);
+        if invalid_folder {
+            text::draw_centered(&mut pixels, WIDTH, 288, "Choose an existing folder", 1, TEXT);
+        }
+        text::draw_centered(&mut pixels, WIDTH, 390, "Enter: open   Esc: cancel", 1, MUTED);
+        window.update_with_buffer(&pixels, WIDTH, HEIGHT)?;
+    }
+    Ok(None)
+}

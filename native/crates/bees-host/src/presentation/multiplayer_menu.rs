@@ -12,7 +12,7 @@ const ROLES: [&str; 4] = ["Side 1", "Side 2", "Spectator for side 1", "Spectator
 const TEXT: [u8; 3] = [232, 240, 250];
 const MUTED: [u8; 3] = [155, 178, 206];
 
-struct TypedText(Rc<RefCell<String>>);
+pub(super) struct TypedText(pub(super) Rc<RefCell<String>>);
 
 impl InputCallback for TypedText {
     fn add_char(&mut self, codepoint: u32) {
