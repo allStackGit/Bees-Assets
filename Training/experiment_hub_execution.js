@@ -13,7 +13,8 @@ const {WindowsSupervisor}=require('./experiment_hub_windows_supervisor');
 const {inspectHost}=require('./experiment_hub_host');
 const {matchingLeaseBudget}=require('./experiment_hub_resources');
 const {validateProgress}=require('./experiment_hub_progress');
-const {activeEvaluation,evaluationEvidence,evaluationFailure,evaluationRules,suiteIds,supportsEvaluation}=
+const {activeEvaluation,evaluationEvidence,evaluationFailure,evaluationRules,suiteIds,supportsEvaluation,
+    retiredTinyBrainsSchedulers,tinyBrainsSuiteRetired}=
     require('./experiment_hub_evaluation');
 const ID=/^[a-z][a-z0-9_-]{0,47}$/;
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -49,7 +50,19 @@ class LocalExecution {
             if(adapter?.evaluation_suites==null)return [];
             if(typeof adapter.readEvaluation!=='function')
                 throw Error('Advertised evaluation suites require a local reader.');
-            return [[project,suiteIds(adapter.evaluation_suites)]];
+            let suites=suiteIds(adapter.evaluation_suites);
+            if(project==='tinybrains') {
+                try {
+                    const retired=retiredTinyBrainsSchedulers(path.join(os.homedir(),
+                        'evaluation-audits/tinybrains/suites'));
+                    suites=suites.filter(suite=>!tinyBrainsSuiteRetired(suite,retired));
+                }catch(error) {
+                    console.warn('[hub-evaluations] TinyBrains scheduler retirement: '+
+                        String(error.message||error).slice(0,180));
+                    suites=[];
+                }
+            }
+            return [[project,suites]];
         }));
         this.evaluationSuites=next;
         return structuredClone(next);
