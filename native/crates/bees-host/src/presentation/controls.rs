@@ -332,12 +332,41 @@ impl BattleViewPreferences {
     }
 }
 
+#[derive(Default, Deserialize)]
+struct ImportedViewPreferences {
+    schema_version: u8,
+    campaign_tooltips: Option<bool>,
+    mouse_edge_scrolling: Option<bool>,
+}
+
+impl ImportedViewPreferences {
+    fn load(profile_root: &Path) -> Self {
+        let path = profile_root.join("unity-library-progress.json");
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file() && meta.len() <= 4096) {
+            let loaded = fs::File::open(&path).ok().and_then(|file| {
+                let mut bytes = Vec::new();
+                file.take(4097).read_to_end(&mut bytes).ok()?;
+                if bytes.len() > 4096 { return None; }
+                serde_json::from_slice::<Self>(&bytes).ok()
+            });
+            if let Some(preferences) = loaded.filter(|value| value.schema_version == 1) {
+                return preferences;
+            }
+        }
+        Self::default()
+    }
+}
+
 const BINDINGS_PER_PAGE: usize = 13;
 
 pub fn show_control_settings() -> Result<(), Box<dyn std::error::Error>> {
+    show_control_settings_for_profile(None)
+}
+
+pub fn show_control_settings_for_profile(profile_root: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
     const WIDTH: usize = 800;
     const HEIGHT: usize = 496;
-    let mut controls = NativeControls::load()?;
+    let mut controls = NativeControls::load_for_profile(profile_root)?;
     let mut window = Window::new("Bees | Controls", WIDTH, HEIGHT, WindowOptions {
         resize: true,
         scale_mode: ScaleMode::AspectRatioStretch,
@@ -369,6 +398,7 @@ enum EditMode {
 pub(crate) struct NativeControls {
     path: PathBuf,
     camera: BattleViewPreferences,
+    imported_view: ImportedViewPreferences,
     keys: Vec<Key>,
     unity: UnityHotkeys,
     selected: usize,
@@ -380,6 +410,10 @@ pub(crate) struct NativeControls {
 
 impl NativeControls {
     pub(crate) fn load() -> io::Result<Self> {
+        Self::load_for_profile(None)
+    }
+
+    pub(crate) fn load_for_profile(profile_root: Option<&Path>) -> io::Result<Self> {
         let path = if let Some(path) = std::env::var_os("BEES_NATIVE_CONTROLS") {
             PathBuf::from(path)
         } else {
@@ -412,6 +446,7 @@ impl NativeControls {
         }
         Ok(Self {
             path, camera, keys, unity, selected: 0, mode: EditMode::Navigate,
+            imported_view: profile_root.map(ImportedViewPreferences::load).unwrap_or_default(),
             chord_capture: Vec::new(), notice, settings_unreadable,
         })
     }
@@ -520,7 +555,8 @@ impl NativeControls {
     }
 
     pub(crate) fn edge_scrolling(&self, level_default: bool) -> bool {
-        self.camera.edge_scrolling.unwrap_or(level_default)
+        self.camera.edge_scrolling.unwrap_or_else(||
+            level_default || self.imported_view.mouse_edge_scrolling.unwrap_or(false))
     }
 
     fn save_edge_scrolling(&mut self, enabled: Option<bool>) -> io::Result<()> {
@@ -564,7 +600,7 @@ impl NativeControls {
     }
 
     pub(crate) fn show_campaign_tooltips(&self) -> bool {
-        self.camera.campaign_tooltips.unwrap_or(true)
+        self.camera.campaign_tooltips.or(self.imported_view.campaign_tooltips).unwrap_or(true)
     }
 
     /// The frame cap affects only the client's window event/render loop.
@@ -1007,6 +1043,7 @@ impl NativeControls {
             "Up/Down: choose   Enter: rebind   Delete: defaults   F5: close".to_owned(),
             "Space: set key combination   Backspace: use native shortcut".to_owned(),
             format!("Insert: mouse-edge scrolling [{}]", match self.camera.edge_scrolling {
+                None if self.imported_view.mouse_edge_scrolling == Some(true) => "On (Unity profile)",
                 None => "Level default",
                 Some(true) => "On",
                 Some(false) => "Off",

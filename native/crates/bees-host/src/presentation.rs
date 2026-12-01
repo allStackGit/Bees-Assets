@@ -28,7 +28,7 @@ mod controls;
 #[cfg(feature = "client")]
 pub(crate) use controls::{NativeControls, WorldMoveDrag};
 #[cfg(feature = "client")]
-pub use controls::{import_unity_controls, show_control_settings};
+pub use controls::{import_unity_controls, show_control_settings, show_control_settings_for_profile};
 #[cfg(feature = "client")]
 mod codex;
 #[cfg(feature = "client")]
@@ -52,6 +52,7 @@ pub use battle_menu::{
     choose_freeplay_squads, choose_freeplay_reserve, enter_saved_squad_name, enter_saved_squad_color,
     select_library_list, FreeplaySquadRow, edit_freeplay_formation, FreeplayFormationSlot,
     show_freeplay_record, enter_fleet_hull_name, enter_freeplay_supply, enter_freeplay_level_name,
+    enter_commander_name,
 };
 pub use software::{NativeCamera, NativeSoftwareRenderer, NativeRenderCounts};
 pub(crate) use software::projectile_splash;

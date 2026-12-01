@@ -3694,7 +3694,8 @@ pub fn connect_remote_with_trust(
         })?;
     let mut pixels=vec![0;WIDTH*HEIGHT];
     // Shared local and remote preferences, no alternate game inputs.
-    let mut controls=NativeControls::load()?;
+    let profile_root = audio_preferences.and_then(Path::parent);
+    let mut controls = NativeControls::load_for_profile(profile_root)?;
     window.set_target_fps(controls.render_fps(30));
     let mut controls_open=false;
     let mut artwork=RemoteArtwork::new()?;

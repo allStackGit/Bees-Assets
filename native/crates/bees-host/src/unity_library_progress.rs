@@ -11,8 +11,10 @@ use serde::{Deserialize, Serialize};
 const FILENAME: &str = "unity-library-progress.json";
 const MAX_SOURCE_BYTES: u64 = 128 * 1024;
 const MAX_BASELINE_BYTES: u64 = 4 * 1024;
+#[cfg(feature = "client")]
+const COMMANDER_NAME_FILE: &str = "commander-name.json";
 
-#[derive(Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct UnityLibraryProgress {
     schema_version: u8,
@@ -30,6 +32,12 @@ pub(super) struct UnityLibraryProgress {
     pub codex_known: Vec<u8>,
     #[serde(default)]
     pub freeplay_visible_ships: [Option<Vec<u8>>; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commander_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub campaign_tooltips: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mouse_edge_scrolling: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -63,6 +71,18 @@ struct SourceProfile {
     visible_codex_bee_ship_types: Vec<String>,
     #[serde(default)]
     visible_codex_human_ship_types: Vec<String>,
+    #[serde(default)]
+    player_name: Option<String>,
+    #[serde(default, rename = "ShowToolTips")]
+    show_tooltips: Option<bool>,
+    #[serde(default)]
+    use_mouse_scrolling: Option<bool>,
+}
+
+pub(super) fn valid_commander_name(name: &str) -> bool {
+    (1..=64).contains(&name.chars().count()) && name.trim() == name &&
+        name.chars().all(|character| !character.is_control() && character != '\u{2028}' &&
+            character != '\u{2029}')
 }
 
 pub(super) fn read_json<T: serde::de::DeserializeOwned>(path: &Path, limit: u64) -> io::Result<T> {
@@ -83,6 +103,7 @@ impl UnityLibraryProgress {
     fn read(save_root: &Path) -> io::Result<Self> {
         let profile: Self = read_json(&save_root.join(FILENAME), MAX_BASELINE_BYTES)?;
         if profile.schema_version != 1 ||
+            profile.commander_name.as_deref().is_some_and(|name| !valid_commander_name(name)) ||
             profile.codex_known.iter().any(|&kind|
                 usize::from(kind) >= bees_sim::ship_assets::SHIP_TYPE_COUNT) ||
             profile.codex_known.windows(2).any(|types| types[0] >= types[1]) ||
@@ -104,6 +125,27 @@ impl UnityLibraryProgress {
                 Self::default()
             }
         }
+    }
+
+    #[cfg(feature = "client")]
+    pub(super) fn commander_display_name(&self, save_root: &Path) -> Option<String> {
+        match read_json::<String>(&save_root.join(COMMANDER_NAME_FILE), 1024) {
+            Ok(name) if valid_commander_name(&name) => return Some(name),
+            Ok(_) => eprintln!("Could not read the native commander name"),
+            Err(error) if error.kind() == ErrorKind::NotFound => {},
+            Err(error) => eprintln!("Could not read the native commander name: {error}"),
+        }
+        self.commander_name.clone()
+    }
+
+    #[cfg(feature = "client")]
+    pub(super) fn save_commander_name(save_root: &Path, name: &str) -> io::Result<()> {
+        if !valid_commander_name(name) {
+            return Err(super::invalid("commander name must contain 1–64 supported characters"));
+        }
+        let path = save_root.join(COMMANDER_NAME_FILE);
+        let _writer = super::battle_catalog::CampaignWriterLease::acquire(save_root)?;
+        persist_atomic_json(&path, &name).map_err(|error| super::contextual("save native commander name", error))
     }
 
     fn codex_types<'a>(names: impl Iterator<Item = &'a String>) -> io::Result<Vec<u8>> {
@@ -168,6 +210,10 @@ impl UnityLibraryProgress {
             freeplay_visible_ships,
             fish_tank_unlocked: input.is_fish_tank_unlocked,
             human_challenge_unlocked: input.is_human_challenge_unlocked,
+            commander_name: input.player_name.as_deref().map(str::trim)
+                .filter(|name| valid_commander_name(name)).map(str::to_owned),
+            campaign_tooltips: input.show_tooltips,
+            mouse_edge_scrolling: input.use_mouse_scrolling,
             queen_unlocked: input.visible_bee_ship_types.as_ref()
                 .is_some_and(|types| types.iter().any(|kind| kind == "Queen")) &&
                 input.visible_codex_bee_ship_types.iter().any(|kind| kind == "Queen"),
@@ -178,27 +224,43 @@ impl UnityLibraryProgress {
             Ok(()) => {}
             Err(CheckpointFileError::Io(error)) if error.kind() == ErrorKind::AlreadyExists => {
                 let mut existing = Self::read(save_root)?;
-                let previous = existing.freeplay_visible_ships.clone();
+                let previous = existing.clone();
                 for (old, supplied) in existing.freeplay_visible_ships.iter_mut()
                     .zip(&profile.freeplay_visible_ships)
                 {
                     if old.is_none() { old.clone_from(supplied); }
                 }
-                if existing != profile {
+                // Presentation preferences belong to the imported profile.
+                // A reimport may refresh them without re-seeding the career.
+                if let Some(name) = &profile.commander_name {
+                    existing.commander_name = Some(name.clone());
+                }
+                existing.campaign_tooltips = profile.campaign_tooltips.or(existing.campaign_tooltips);
+                existing.mouse_edge_scrolling = profile.mouse_edge_scrolling.or(existing.mouse_edge_scrolling);
+                let mut expected = profile.clone();
+                expected.commander_name.clone_from(&existing.commander_name);
+                expected.campaign_tooltips = existing.campaign_tooltips;
+                expected.mouse_edge_scrolling = existing.mouse_edge_scrolling;
+                if existing != expected {
                     return Err(io::Error::new(ErrorKind::AlreadyExists,
                         "this native library already has a different Unity progress baseline"));
                 }
-                if previous != profile.freeplay_visible_ships {
-                    persist_atomic_json(&path, &profile)
-                        .map_err(|error| super::contextual("Unity FreePlay progress upgrade", error))?;
+                if previous != existing {
+                    persist_atomic_json(&path, &existing)
+                        .map_err(|error| super::contextual("Unity progress upgrade", error))?;
                 }
             }
             Err(error) => return Err(super::contextual("imported Unity progress", error)),
         }
+        let mut imported_progress = profile.clone();
+        imported_progress.commander_name = None;
         println!("{}", serde_json::json!({
             "kind": "native_unity_library_progress_imported",
             "file": path,
-            "progress": profile,
+            "progress": imported_progress,
+            "commander_name_imported": profile.commander_name.is_some(),
+            "view_preferences_imported": profile.campaign_tooltips.is_some() ||
+                profile.mouse_edge_scrolling.is_some(),
         }));
         Ok(())
     }

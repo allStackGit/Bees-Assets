@@ -9563,6 +9563,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
         let battles = save_root.join("battles");
         let (mut freeplay_totals, game_histories) = scan_library_match_history(&battles, &fish_tank_games)?;
         let imported = UnityLibraryProgress::load(save_root);
+        let commander_name = imported.commander_display_name(save_root);
         let mut freeplay_visible_ships = imported.freeplay_visible_ships.clone();
         let mut freeplay_unlocks = [Vec::new(), Vec::new()];
         freeplay_totals.merge(NativeFreeplayTotals {
@@ -10012,6 +10013,12 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
             },
             unlocked: original_assets_ready,
         });
+        let commander_status = commander_name.as_ref()
+            .map(|name| format!("  [{name}]")).unwrap_or_default();
+        let commander_name_index = rows.len();
+        rows.push(BattleMenuRow {
+            title: "Commander name", status: &commander_status, unlocked: true,
+        });
         let restartable = library.games.iter().enumerate().filter(|(index, game)|
             unlocked_games[*index] && matches!(game.kind.as_str(), "campaign" | "challenge")
         ).map(|(_, game)| game).collect::<Vec<_>>();
@@ -10026,6 +10033,16 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
         menu_audio.load_preferences(audio_preferences.clone());
         menu_audio.play_menu_music();
         let Some(index) = select_library(&rows, &mut selected, launch_failed)? else { break };
+        if index == commander_name_index {
+            if let Some(name) = bees_host::presentation::enter_commander_name(
+                commander_name.as_deref().unwrap_or_default(),
+            )? {
+                let result = UnityLibraryProgress::save_commander_name(save_root, &name);
+                launch_failed = result.is_err();
+                if let Err(error) = result { eprintln!("Could not save commander name: {error}"); }
+            }
+            continue;
+        }
         if index == restart_career_index {
             let result = restart_library_career(save_root, &restartable);
             launch_failed = result.is_err();
@@ -10039,7 +10056,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
             continue;
         }
         if index == control_settings_index {
-            let result = bees_host::presentation::show_control_settings();
+            let result = bees_host::presentation::show_control_settings_for_profile(Some(save_root));
             launch_failed = result.is_err();
             if let Err(error) = result {
                 eprintln!("Could not open native control settings: {error}");
@@ -10755,7 +10772,7 @@ fn show_original_challenge_completion(
     catalog: &battle_catalog::BattleCatalog,
     previously_completed: bool,
     progress: &battle_catalog::CampaignProgress<'_>,
-    source_root: &Path,
+    audio_preferences: &Path,
 ) -> Result<bool, Box<dyn Error>> {
     if catalog.campaign_id.as_deref() != Some("original-human-challenge") ||
         previously_completed || !progress.completed("challenge-09")
@@ -10767,7 +10784,7 @@ fn show_original_challenge_completion(
     // window, not a second ending/simulation or mutable completion flag.
     bees_host::presentation::show_campaign_intermission(
         &[bees_host::presentation::NativeCampaignIntermission::ChallengeCompleted],
-        &default_native_user_save_root(source_root).join("audio-settings.json"),
+        audio_preferences,
     )?;
     Ok(true)
 }
@@ -10817,7 +10834,9 @@ fn run_campaign_game_menu(
     let mut launch_failed = false;
     let mut menu_audio = bees_host::game_audio::NativeGameAudio::new();
     let mut feedback = None;
-    let audio_preferences = default_native_user_save_root(root).join("audio-settings.json");
+    let audio_preferences = career_saves::profile_root(output_root)
+        .map(Path::to_owned).unwrap_or_else(|| default_native_user_save_root(root))
+        .join("audio-settings.json");
     // Scenario cap values are immutable authored Level options. Cache the
     // parsed cap once per route/config; progress can redirect a mission to
     // a different physical Level after the preceding result.
@@ -10865,7 +10884,7 @@ fn run_campaign_game_menu(
                     entry.title.trim(), &pending, prior_matches, &progress,
                 )?;
                 if show_original_challenge_completion(
-                    &catalog, prior_challenge_complete, &progress, root,
+                    &catalog, prior_challenge_complete, &progress, &audio_preferences,
                 )? {
                     return Ok(None);
                 }
@@ -11575,7 +11594,7 @@ fn run_campaign_game_menu(
                 if !transmission.is_empty() {
                     if show_campaign_intermission(
                         &transmission,
-                        &default_native_user_save_root(root).join("audio-settings.json"),
+                        &audio_preferences,
                     )? {
                         seen_intermission.insert(mission.id.clone());
                     }
@@ -11603,7 +11622,7 @@ fn run_campaign_game_menu(
                     entry.title.trim(), &mission.id, prior_matches, &progress,
                 )?;
                 if show_original_challenge_completion(
-                    &catalog, prior_challenge_complete, &progress, root,
+                    &catalog, prior_challenge_complete, &progress, &audio_preferences,
                 )? {
                     return Ok(None);
                 }
@@ -13184,11 +13203,13 @@ fn run_battle(
     // run outputs. A window setup failure leaves no live episode to abandon.
     #[cfg(feature = "client")]
     let mut client = if view {
-        let mut client = bees_host::client::NativeClient::new(client_bounds[0])?;
+        let profile_root = output.and_then(career_saves::battle_profile_root)
+            .map(Path::to_owned).unwrap_or_else(|| default_native_user_save_root(root));
+        let mut client = bees_host::client::NativeClient::new_for_profile(
+            client_bounds[0], Some(&profile_root),
+        )?;
         client.set_fish_tank_history(fish_tank_history);
-        client.set_audio_preferences(
-            default_native_user_save_root(root).join("audio-settings.json"),
-        );
+        client.set_audio_preferences(profile_root.join("audio-settings.json"));
         // Hot-seat is restricted to a single offline source Level whose
         // BOTH factions actually own selectable, input-enabled squads.
         // This is never enabled for a policy opponent, campaign replay or

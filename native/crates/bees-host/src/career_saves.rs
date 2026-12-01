@@ -99,6 +99,29 @@ pub(super) fn base_for_output(root: &Path) -> &Path {
     library_career(root).map_or(root, |(base, _)| base)
 }
 
+#[cfg(feature = "client")]
+pub(super) fn profile_root(career: &Path) -> Option<&Path> {
+    let (base, _) = library_career(career)?;
+    base.parent()?.parent()
+}
+
+#[cfg(feature = "client")]
+pub(super) fn battle_profile_root(output: &Path) -> Option<&Path> {
+    for folder in output.ancestors() {
+        let Some(number) = folder.file_name().and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("battle-")) else { continue; };
+        if number.len() < 4 || number.parse::<u64>().is_err() { continue; }
+        let game = folder.parent()?;
+        if let Some(profile) = profile_root(game) {
+            return Some(profile);
+        }
+        if game.parent().and_then(Path::file_name).is_some_and(|group| group == "battles") {
+            return game.parent()?.parent();
+        }
+    }
+    None
+}
+
 pub(super) fn related_history(root: &Path) -> io::Result<Vec<(u32, PathBuf)>> {
     match library_career(root) {
         Some((base, _)) => history(base),

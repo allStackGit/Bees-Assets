@@ -426,8 +426,14 @@ impl NativeClient {
     }
 
     pub fn new(bounds: Aabb) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::new_for_profile(bounds, None)
+    }
+
+    pub fn new_for_profile(
+        bounds: Aabb, profile_root: Option<&std::path::Path>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let renderer = NativeSoftwareRenderer::new(1100, 760, bounds)?;
-        let controls = NativeControls::load()?;
+        let controls = NativeControls::load_for_profile(profile_root)?;
         let mut window = Window::new("Bees native", 1100, 760,
             WindowOptions { resize: true, ..WindowOptions::default() })?;
         window.set_target_fps(controls.render_fps(60));

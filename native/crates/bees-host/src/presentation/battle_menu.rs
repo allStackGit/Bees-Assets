@@ -912,6 +912,13 @@ pub fn show_freeplay_record(
     Ok(false)
 }
 
+pub fn enter_commander_name(initial: &str) -> Result<Option<String>, minifb::Error> {
+    enter_squad_text("Commander name", initial, 64, squad_name_key, |value| {
+        let name = value.trim();
+        (!name.is_empty()).then(|| name.to_owned())
+    })
+}
+
 pub fn enter_fleet_hull_name(initial: &str) -> Result<Option<String>, minifb::Error> {
     enter_ship_or_squad_name("Fleet hull name", initial)
 }
