@@ -612,8 +612,18 @@ fn freeplay_queue_references_omission(
 fn apply_freeplay_deployments<'a>(
     level: &LevelConfig, source: &mut NativePhysicalScene, assets: &NativeSceneAssets,
     plans: [Option<&FreeplayDeployment>; 2],
+    load_donor: impl FnMut(FreeplayFleetSlot, i32, &FreeplayDonor)
+        -> io::Result<std::borrow::Cow<'a, NativePhysicalScene>>,
+) -> io::Result<HashSet<i64>> {
+    apply_freeplay_deployments_with_hulls(level, source, assets, plans, load_donor, |_, _, _| {})
+}
+
+fn apply_freeplay_deployments_with_hulls<'a>(
+    level: &LevelConfig, source: &mut NativePhysicalScene, assets: &NativeSceneAssets,
+    plans: [Option<&FreeplayDeployment>; 2],
     mut load_donor: impl FnMut(FreeplayFleetSlot, i32, &FreeplayDonor)
         -> io::Result<std::borrow::Cow<'a, NativePhysicalScene>>,
+    mut record_hull: impl FnMut(FreeplayFleetSlot, i64, i64),
 ) -> io::Result<HashSet<i64>> {
     let [player, opponent] = plans;
     if !allows_freeplay_deployment(level, source) {
@@ -668,8 +678,10 @@ fn apply_freeplay_deployments<'a>(
         let Some(plan) = plan else { continue };
         if let Some(donor) = &plan.donor {
             let fleet = load_donor(slot, plan.side, donor)?;
-            source.install_saved_freeplay_fleet(fleet.as_ref(), plan.side, &donor.squads, assets, reserved)
-                .map_err(|error| contextual("replacement fleet placement", error))?;
+            source.install_saved_freeplay_fleet(
+                fleet.as_ref(), plan.side, &donor.squads, assets, reserved,
+                |template, deployed| record_hull(slot, template, deployed),
+            ).map_err(|error| contextual("replacement fleet placement", error))?;
         }
         if starting_fleet_supply(source, plan.side)? == 0 {
             return Err(invalid("a saved deployment needs living ships"));

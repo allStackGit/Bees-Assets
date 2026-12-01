@@ -2638,6 +2638,7 @@ impl NativePhysicalScene {
     pub fn install_saved_freeplay_fleet(
         &mut self, donor: &Self, side: i32, squad_ids: &[i64], assets: &NativeSceneAssets,
         (reserved_squad, reserved_hull): (i64, i64),
+        mut record_hull: impl FnMut(i64, i64),
     ) -> Result<(), NativeSnapshotError> {
         let invalid = NativeSnapshotError::InvalidNativeLayout;
         if self.gameplay_sides() != donor.gameplay_sides() || !donor.allows_campaign_fleet_edit(side) ||
@@ -2711,13 +2712,15 @@ impl NativePhysicalScene {
                     .ok_or(invalid("replacement hull lacks its original formation"))?.offset;
                 let parent = self.install_campaign_hull(donor, ship, &mut next_entity, owner,
                     ship.motion.position + delta, offset, next_fleet, None)?;
+                record_hull(ship.entity_id, parent);
                 for (template, children) in deck {
                     let child_owner = self.add_freeplay_squad(&template, &mut next_squad, true)?;
                     for child in children {
                         let offset = donor.source_formation.get(&child.entity_id)
                             .ok_or(invalid("replacement deck lacks its original formation"))?.offset;
-                        self.install_campaign_hull(donor, &child, &mut next_entity, child_owner,
-                            child.motion.position + delta, offset, next_fleet, Some(parent))?;
+                        let deployed = self.install_campaign_hull(donor, &child, &mut next_entity,
+                            child_owner, child.motion.position + delta, offset, next_fleet, Some(parent))?;
+                        record_hull(child.entity_id, deployed);
                     }
                 }
             }

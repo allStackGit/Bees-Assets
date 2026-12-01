@@ -14,7 +14,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use bees_host::presentation::{select_library, BattleMenuRow};
-use bees_host::scene_builder::NativeAuthoredEntity;
+use bees_host::scene_builder::{NativeAuthoredEntity, NativeAuthoredShip};
+use bees_host::ship_specials::NativeAuthoredShipSpecial;
+use bees_host::unity_scene_snapshot::{NativePhysicalScene, NativeSourceSquad};
+use bees_hivemind::dispatch::LocalCommandKind;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -55,9 +58,7 @@ fn bounded_file(path: &Path, max_bytes: u64) -> bool {
 fn freeplay_training_run(run: &super::RunConfig) -> bool {
     super::can_archive_named_freeplay_level(run) &&
         !super::uses_fish_tank_score(run) &&
-        (1..=64).contains(&run.episodes_per_world) &&
-        [run.levels[0].freeplay_deployment.as_ref(), run.levels[0].freeplay_opponent_deployment.as_ref()]
-            .into_iter().flatten().all(|plan| plan.donor.is_none())
+        (1..=64).contains(&run.episodes_per_world)
 }
 
 fn freeplay_candidate(path: &Path) -> bool {
@@ -119,6 +120,86 @@ fn archived_freeplay(save_root: &Path) -> Result<Vec<TrainingBattle>, Box<dyn Er
     Ok(candidates)
 }
 
+fn freeplay_donor_templates(
+    bytes: &[u8], plan: &super::FreeplayDonor,
+) -> io::Result<HashMap<i64, Value>> {
+    let source: Value = serde_json::from_slice(bytes)?;
+    if source["native_game_schema"] != 1 {
+        return Err(invalid("FreePlay training donor must be a native authored scene"));
+    }
+    let mut templates = source["ships"].as_array().into_iter().flatten()
+        .filter_map(|ship| Some((ship["entity_id"].as_i64()?, ship.clone())))
+        .collect::<HashMap<_, _>>();
+    // A Fleet Builder archive can use layout clones rather than repeating
+    // its ordinary hull blueprints. Match each native clone's source
+    // member; the deployed position and IDs are always taken from Rust.
+    for clone in plan.layout.iter().flat_map(|layout| &layout.clone_squads) {
+        let squad = source["squads"].as_array().into_iter().flatten()
+            .find(|squad| squad["item_id"].as_i64() == Some(clone.source_squad_item_id))
+            .ok_or_else(|| invalid("FreePlay donor clone has no authored squad"))?;
+        let members = squad["members"].as_array()
+            .filter(|members| members.len() == clone.ship_ids.len())
+            .ok_or_else(|| invalid("FreePlay donor clone has invalid members"))?;
+        for (member, &id) in members.iter().zip(&clone.ship_ids) {
+            let template = member.as_i64().and_then(|id| templates.get(&id)).cloned()
+                .ok_or_else(|| invalid("FreePlay donor clone has no authored hull"))?;
+            templates.insert(id, template);
+        }
+    }
+    Ok(templates)
+}
+
+fn project_deployed_hull(
+    mut template: Value, ship: &NativeAuthoredShip, scene: &NativePhysicalScene,
+) -> io::Result<Value> {
+    let id = ship.entity_id;
+    let position = ship.motion.position;
+    let formation = scene.authored_formation_offset(id)
+        .ok_or_else(|| invalid("replacement FreePlay hull has no deployed formation"))?;
+    template["entity_id"] = json!(id);
+    template["position"] = json!([position.x, position.y]);
+    template["formation_offset"] = json!([formation.x, formation.y]);
+    template["fleet_ship_id"] = json!(ship.fleet_ship_id);
+    template["persistent_fleet"] = json!(scene.fleet.get(id)
+        .is_some_and(|record| record.has_persistent_fleet_value));
+    template["user_controlled"] = json!(ship.motion.user_controlled);
+    template["cease_fire"] = json!(ship.cease_fire);
+    if let Some(weapon) = &ship.special_weapon {
+        template["special_weapon"]["weapon_id"] = json!(weapon.weapon_id);
+    }
+    if let Some(parent) = ship.drone_carrier_id {
+        template["drone_carrier_id"] = json!(parent);
+    }
+    if let Some(NativeAuthoredShipSpecial::Striker { carrier, .. }) = &ship.special {
+        template["special"]["carrier_id"] = json!(carrier.carrier_id);
+    }
+    Ok(template)
+}
+
+fn project_deployed_squad(squad: &NativeSourceSquad) -> io::Result<Value> {
+    let command_bans = squad.command_bans.iter().flatten().map(|kind|
+        (1..=15).find(|&id| LocalCommandKind::from_server_strategy_id(id) == Some(*kind))
+            .ok_or_else(|| invalid("replacement FreePlay squad has an unauthored command ban"))
+    ).collect::<io::Result<Vec<_>>>()?;
+    Ok(json!({
+        "item_id": squad.item_id,
+        "side": squad.side,
+        "members": squad.members,
+        "shooting_strategy_id": squad.shooting.id,
+        "custom_color_rgb": squad.custom_color_rgb,
+        "user_controlled": squad.player_permissions.user_controlled,
+        "can_accept_input": squad.player_permissions.can_accept_input,
+        "locked_on": squad.player_permissions.locked_on,
+        "should_chase": squad.should_chase,
+        "cease_fire": squad.cease_fire.unwrap_or_default(),
+        "hotkey_number": squad.hotkey_number,
+        "original_squad_count": squad.original_squad_count,
+        "matching_speed": squad.matching_speed,
+        "command_bans": command_bans,
+        "is_carrier_squad": squad.is_carrier_squad.unwrap_or_default(),
+    }))
+}
+
 fn freeze_freeplay_roster(
     draft: &mut super::SavedFreeplayVariant, run: &super::RunConfig,
 ) -> Result<(), Box<dyn Error>> {
@@ -146,14 +227,27 @@ fn freeze_freeplay_roster(
     {
         return Err(invalid("edited FreePlay training requires authored starting squad IDs").into());
     }
+    let mut imported = Vec::new();
+    let mut donor_templates = HashMap::new();
     if plans.iter().any(|plan| plan.is_some()) {
-        let retired = super::apply_freeplay_deployments(&level, &mut scene, &assets, plans,
-            |_, _, _| Err(invalid("replacement fleet source cannot be projected onto the authored roster")))?;
+        let retired = super::apply_freeplay_deployments_with_hulls(&level, &mut scene, &assets, plans,
+            |slot, side, plan| {
+                let (key, path) = slot.asset();
+                let bytes = draft.asset(Path::new(path))?;
+                let donor = super::parse_freeplay_donor(bytes, plan, side, &assets)?;
+                donor_templates.insert(key, freeplay_donor_templates(bytes, plan)?);
+                Ok(std::borrow::Cow::Owned(donor))
+            },
+            |slot, template, deployed| imported.push((slot.asset().0, template, deployed)),
+        )?;
         level.scripted_queues.retain(|queue| !retired.contains(&queue.squad_item_id));
     }
+    let player_donor_side = level.freeplay_deployment.as_ref()
+        .filter(|plan| plan.donor.is_some()).map(|plan| plan.side);
     let validate_before_switch = level.supply_capacity.filter(|capacity|
         commander.is_some_and(|side| side != capacity.player_side) &&
-        matches!(capacity.basis, super::SupplyCapacityBasis::SavedSquads));
+        matches!(capacity.basis, super::SupplyCapacityBasis::SavedSquads) &&
+        player_donor_side.is_none());
     if let Some(capacity) = validate_before_switch {
         super::validate_source_supply_capacity(&scene, capacity)?;
     }
@@ -161,7 +255,11 @@ fn freeze_freeplay_roster(
         super::apply_freeplay_commander(&mut level, &mut scene, side)?;
         authored["local_player_side"] = json!(side);
     }
-    if let Some(capacity) = level.supply_capacity {
+    if let Some(mut capacity) = level.supply_capacity {
+        if player_donor_side == Some(capacity.player_side) {
+            capacity.basis = super::SupplyCapacityBasis::StartingFleet;
+            level.supply_capacity = Some(capacity);
+        }
         if validate_before_switch.is_none() {
             super::validate_source_supply_capacity(&scene, capacity)?;
         }
@@ -178,18 +276,25 @@ fn freeze_freeplay_roster(
         layout.translate_squads.retain(|edit| retained.contains(&edit.squad_item_id));
     }
     let ships = scene.entities.iter().filter_map(|entity| match entity {
-        NativeAuthoredEntity::Ship(ship) => Some((ship.entity_id, ship.motion.user_controlled)),
+        NativeAuthoredEntity::Ship(ship) => Some((ship.entity_id, ship)),
         _ => None,
     }).collect::<HashMap<_, _>>();
     let authored_ships = authored["ships"].as_array_mut()
         .ok_or_else(|| invalid("edited FreePlay Level has no authored hulls"))?;
     authored_ships.retain_mut(|ship| {
-        let Some(controlled) = ship["entity_id"].as_i64().and_then(|id| ships.get(&id)) else {
+        let Some(live) = ship["entity_id"].as_i64().and_then(|id| ships.get(&id)) else {
             return false;
         };
-        ship["user_controlled"] = json!(controlled);
+        // Native deployment can change permissions on retained hulls.
+        ship["user_controlled"] = json!(live.motion.user_controlled);
         true
     });
+    for (key, template, id) in imported {
+        let hull = donor_templates.get(key).and_then(|rows| rows.get(&template)).cloned()
+            .ok_or_else(|| invalid("deployed FreePlay hull has no original blueprint"))?;
+        let ship = ships.get(&id).ok_or_else(|| invalid("replacement FreePlay hull is missing"))?;
+        authored_ships.push(project_deployed_hull(hull, ship, &scene)?);
+    }
     if authored_ships.len() != ships.len() {
         return Err(invalid("edited FreePlay hulls cannot be represented by the authored scene").into());
     }
@@ -208,12 +313,46 @@ fn freeze_freeplay_roster(
         row["original_squad_count"] = json!(squad.original_squad_count);
         true
     });
-    if authored_squads.len() != squads.len() {
-        return Err(invalid("edited FreePlay roster cannot be represented by the authored scene").into());
+    let retained = authored_squads.iter().filter_map(|row| row["item_id"].as_i64())
+        .collect::<HashSet<_>>();
+    for squad in &scene.source_squads {
+        if !retained.contains(&squad.item_id) {
+            authored_squads.push(project_deployed_squad(squad)?);
+        }
     }
     draft.replace_asset(&level.scene, serde_json::to_vec(&authored)?)?;
-    // Verify the projected source before handing it to the policy author.
-    super::parse_frozen_freeplay_scene(draft, &level, &assets)?;
+    // Reload through the ordinary source parser and check the properties
+    // that changed during deployment, including command ownership and IDs.
+    let prepared = super::parse_frozen_freeplay_scene(draft, &level, &assets)?;
+    let prepared_ships = prepared.entities.iter().filter_map(|entity| match entity {
+        NativeAuthoredEntity::Ship(ship) => Some(ship),
+        _ => None,
+    }).collect::<Vec<_>>();
+    if prepared_ships.len() != ships.len() || prepared_ships.iter().any(|ship|
+        ships.get(&ship.entity_id).is_none_or(|live|
+            ship.motion.position != live.motion.position ||
+            ship.motion.user_controlled != live.motion.user_controlled ||
+            ship.fleet_ship_id != live.fleet_ship_id ||
+            ship.special_weapon.map(|weapon| weapon.weapon_id) !=
+                live.special_weapon.map(|weapon| weapon.weapon_id) ||
+            prepared.authored_formation_offset(ship.entity_id) !=
+                scene.authored_formation_offset(ship.entity_id)
+        )) || prepared.source_squads.len() != squads.len() ||
+        prepared.source_squads.iter().any(|squad| squads.get(&squad.item_id).is_none_or(|live|
+            squad.members != live.members ||
+            squad.player_permissions.user_controlled != live.player_permissions.user_controlled ||
+            squad.player_permissions.can_accept_input != live.player_permissions.can_accept_input
+        ))
+    {
+        return Err(invalid("frozen FreePlay roster differs from the native deployment").into());
+    }
+    let next_squad = scene.source_squads.iter().map(|squad| squad.item_id)
+        .max().unwrap_or(0).checked_add(1).filter(|&id| id < i64::MAX)
+        .ok_or_else(|| invalid("deployed FreePlay squad IDs exhausted"))?;
+    draft.run["next_squad_item_id"] = json!(next_squad.max(run.next_squad_item_id));
+    for slot in super::FreeplayFleetSlot::ALL {
+        draft.set_donor(slot, None);
+    }
     let output = draft.run["levels"][0].as_object_mut()
         .ok_or_else(|| invalid("edited FreePlay Level has no run document"))?;
     for key in ["freeplay_deployment", "freeplay_opponent_deployment", "freeplay_commander_side"] {
@@ -222,6 +361,9 @@ fn freeze_freeplay_roster(
     output.insert("scripted_queues".to_owned(), serde_json::to_value(&level.scripted_queues)?);
     if let Some(layout) = &level.native_layout {
         output.insert("native_layout".to_owned(), serde_json::to_value(layout)?);
+    }
+    if let Some(capacity) = level.supply_capacity {
+        output.insert("supply_capacity".to_owned(), serde_json::to_value(capacity)?);
     }
     Ok(())
 }
