@@ -99,6 +99,7 @@ BEACON_ENEMY_IMAGES = ("Beacon Enemy.png",)
 SHIP_EFFECT_IMAGES = (
     "Sprites/Ships/Parts/healing.png",
     "Prefabs/Entities/Ships/Ship Parts/Circle.png",
+    "Sprites/UI/cursor1.png",
 )
 
 # The Queen Explosion prefab has four independently sorted SpriteRenderers

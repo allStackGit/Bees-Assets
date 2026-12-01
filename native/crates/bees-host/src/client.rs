@@ -320,6 +320,7 @@ pub struct NativeClient {
     pluto_finale_camera: crate::presentation::campaign_dialogue::PlutoFinaleCamera,
     pluto_scout_tutorial: crate::presentation::campaign_dialogue::PlutoScoutTutorial,
     held_fire_target: Option<Vec2>,
+    manual_fire_cursor_drawn: bool,
     /// User-pinned range display; the source combined gesture adds only a
     /// transient overlay and cannot alter this independent preference.
     range_overlay_pinned: bool,
@@ -362,6 +363,7 @@ pub struct NativeClient {
     pub weapon_charge_sprite_draws: u64,
     pub weapon_mount_sprite_draws: u64,
     pub weapon_targeting_marker_draws: u64,
+    pub manual_fire_cursor_frames: u64,
     pub queen_part_sprite_draws: u64,
     pub queen_explosion_layer_draws: u64,
     pub combat_impacts_observed: u64,
@@ -486,6 +488,7 @@ impl NativeClient {
             pluto_finale_camera: Default::default(),
             pluto_scout_tutorial: Default::default(),
             held_fire_target: None,
+            manual_fire_cursor_drawn: false,
             range_overlay_pinned: false,
             selection_drag: None, minimap_dragging: false,
             hud_press: None, squad_tab_press: None, shooting_press: None,
@@ -504,6 +507,7 @@ impl NativeClient {
             weapon_charge_sprite_draws: 0,
             weapon_mount_sprite_draws: 0,
             weapon_targeting_marker_draws: 0,
+            manual_fire_cursor_frames: 0,
             queen_part_sprite_draws: 0,
             queen_explosion_layer_draws: 0,
             combat_impacts_observed: 0, combat_impact_visual_draws: 0,
@@ -832,6 +836,19 @@ impl NativeClient {
 
     pub fn poll(
         &mut self, view: NativeRenderWorldView<'_>, bounds: Aabb, world_count: usize, fixed_dt: Duration,
+    ) -> Result<NativeClientAction, Box<dyn std::error::Error>> {
+        let mut cursor_drawn = false;
+        let result = self.poll_frame(view, bounds, world_count, fixed_dt, &mut cursor_drawn);
+        if self.manual_fire_cursor_drawn != cursor_drawn {
+            self.window.set_cursor_visibility(!cursor_drawn);
+            self.manual_fire_cursor_drawn = cursor_drawn;
+        }
+        result
+    }
+
+    fn poll_frame(
+        &mut self, view: NativeRenderWorldView<'_>, bounds: Aabb, world_count: usize,
+        fixed_dt: Duration, cursor_drawn: &mut bool,
     ) -> Result<NativeClientAction, Box<dyn std::error::Error>> {
         self.pending_steps = 0;
         if !self.window.is_open() {
@@ -2773,6 +2790,9 @@ impl NativeClient {
         self.weapon_geometry_queries = self.weapon_geometry_queries.saturating_add(counts.range_queries as u64);
         self.weapon_range_candidates_culled = self.weapon_range_candidates_culled
             .saturating_add(counts.range_candidates_culled as u64);
+        *cursor_drawn = accepts_orders && pointer_active && self.held_fire_target.is_some() &&
+            mouse.is_some_and(|(x, y)| self.renderer.draw_manual_fire_cursor(x, y));
+        self.manual_fire_cursor_frames += u64::from(*cursor_drawn);
         let window_update_started = Instant::now();
         self.window.update_with_buffer(self.renderer.pixels(), width, height)?;
         self.window_update_wall_seconds += window_update_started.elapsed().as_secs_f64();

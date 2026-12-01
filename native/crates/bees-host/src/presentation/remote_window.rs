@@ -25,7 +25,7 @@ use serde_json::{json, Value};
 use super::{NativeCamera, NativeSoftwareRenderer, NativeControls, WorldMoveDrag, text};
 use super::codex::{native_codex, codex_lines};
 use super::minimap::MiniMapLayout;
-use super::software::RemoteShipArt;
+use super::software::{draw_manual_fire_cursor, RemoteShipArt};
 use super::tactical_hud::{HudAction, HudRect, ACTIONS, CONTEXT_ATTACK_RADIUS_SQUARED,
     DESTINATION_MARKER_RADIUS_PIXELS, battle_marker_color, shooting_hit, shooting_rect};
 use bees_hivemind::protocol::SHOOTING_STRATEGIES;
@@ -172,6 +172,7 @@ struct WireCounts {
     weapon_charge_sprite_draws: u64,
     weapon_mount_sprite_draws: u64,
     weapon_targeting_marker_draws: u64,
+    manual_fire_cursor_frames: u64,
     striker_carried_bomb_draws: u64,
     queen_part_sprite_draws: u64,
     projectile_sprite_draws: u64,
@@ -3781,6 +3782,7 @@ pub fn connect_remote_with_trust(
     let mut dialogue_reveal_started=Instant::now();
     let mut dialogue_reveal_forced=false;
     let mut held_fire_active=false;
+    let mut manual_fire_cursor_drawn = false;
     let mut held_fire_target:Option<Vec2>=None;
     let mut show_art=true;
     let mut show_weapon_ranges=false;
@@ -5973,6 +5975,15 @@ pub fn connect_remote_with_trust(
         let hud_seconds=hud_started.elapsed().as_secs_f64();
         peer.metrics.hud_seconds+=hud_seconds;
         peer.metrics.hud_max_seconds=peer.metrics.hud_max_seconds.max(hud_seconds);
+        let cursor_drawn = held_fire_active && window.is_active() && !peer.input_suppressed &&
+            super::virtual_window_mouse(&window, WIDTH, HEIGHT).is_some_and(|(x, y)| {
+                x < FIELD as f32 && draw_manual_fire_cursor(&mut pixels, WIDTH, HEIGHT, x, y)
+            });
+        if manual_fire_cursor_drawn != cursor_drawn {
+            window.set_cursor_visibility(!cursor_drawn);
+            manual_fire_cursor_drawn = cursor_drawn;
+        }
+        peer.metrics.manual_fire_cursor_frames += u64::from(cursor_drawn);
         let present_started=Instant::now();
         window.update_with_buffer(&pixels,WIDTH,HEIGHT)?;
         let present_seconds=present_started.elapsed().as_secs_f64();
@@ -6016,6 +6027,7 @@ pub fn connect_remote_with_trust(
         "weapon_charge_sprite_draws":peer.metrics.weapon_charge_sprite_draws,
         "weapon_mount_sprite_draws":peer.metrics.weapon_mount_sprite_draws,
         "weapon_targeting_marker_draws":peer.metrics.weapon_targeting_marker_draws,
+        "manual_fire_cursor_frames":peer.metrics.manual_fire_cursor_frames,
         "striker_carried_bomb_draws":peer.metrics.striker_carried_bomb_draws,
         "queen_part_sprite_draws":peer.metrics.queen_part_sprite_draws,
         "ship_deaths_received":peer.metrics.ship_deaths_received,

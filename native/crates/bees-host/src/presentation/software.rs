@@ -1247,6 +1247,33 @@ fn source_ship_effects() -> Option<&'static SourceShipAtlas> {
     )).as_ref()
 }
 
+/// The Space and Survival stages both use cursor1.png with a (0, 0) hotspot.
+#[cfg(feature = "client")]
+pub(super) fn draw_manual_fire_cursor(
+    pixels: &mut [u32], width: usize, height: usize, x: f32, y: f32,
+) -> bool {
+    if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 ||
+        x >= width as f32 || y >= height as f32 || pixels.len() < width.saturating_mul(height)
+    {
+        return false;
+    }
+    let Some(art) = source_ship_effects().and_then(|atlas| atlas.sprites[2].as_ref())
+    else { return false; };
+    let (left, top) = (x as usize, y as usize);
+    let sprite = &art.sprite;
+    for row in 0..sprite.height.min(height - top) {
+        for col in 0..sprite.width.min(width - left) {
+            let src = 4 * (row * sprite.width + col);
+            let dst = (top + row) * width + left + col;
+            let rgba = &sprite.pixels[src..src + 4];
+            if rgba[3] != 0 {
+                pixels[dst] = text::blend(pixels[dst], [rgba[0], rgba[1], rgba[2]], u32::from(rgba[3]));
+            }
+        }
+    }
+    true
+}
+
 fn source_queen_parts() -> Option<&'static SourceShipAtlas> {
     // BSS1 is the same immutable source sprite envelope without color
     // masks. This is loaded only if the player actually sees a Queen.
@@ -1912,6 +1939,11 @@ impl NativeSoftwareRenderer {
 
     pub fn size(&self) -> (usize, usize) { (self.width, self.height) }
     pub fn pixels(&self) -> &[u32] { &self.pixels }
+
+    #[cfg(feature = "client")]
+    pub(crate) fn draw_manual_fire_cursor(&mut self, x: f32, y: f32) -> bool {
+        draw_manual_fire_cursor(&mut self.pixels, self.width, self.height, x, y)
+    }
 
     /// Source FreePlay toggles the existing local fog renderer, not an
     /// independent visibility model. The caller authorizes the game mode.
