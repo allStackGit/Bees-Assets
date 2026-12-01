@@ -2524,6 +2524,23 @@ struct ImportedFreeplayTracking {
     ships: Vec<ImportedFreeplayShip>,
     #[serde(default)]
     tracks_saved_squads: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    created_squads: Vec<OwnedFreeplaySquadDraft>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwnedFreeplaySquadDraft {
+    id: i64,
+    name: String,
+    slots: Vec<OwnedFreeplayReserveSlot>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwnedFreeplayReserveSlot {
+    source_id: i64,
+    offset: [f32; 2],
 }
 
 #[derive(Serialize, Deserialize)]

@@ -1248,6 +1248,8 @@ pub(super) struct OwnedFreeplayFleet {
     unity_history: Option<UnityFreeplayHistory>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     native_supply: Option<[i32; 2]>,
+    #[serde(skip)]
+    highest_saved_squad_id: i64,
 }
 
 #[derive(Default, Deserialize, Serialize, PartialEq)]
@@ -1346,6 +1348,7 @@ pub(super) struct ImportedFreeplayProgress {
     settled_battles: usize,
     battles_without_squad_attribution: usize,
     replaced_hulls: usize,
+    saved_reserve_squads: usize,
     fleet_ships: BTreeMap<i64, OwnedFreeplayShipStats>,
     squads: BTreeMap<i64, OwnedFreeplaySquadStats>,
 }
@@ -1444,6 +1447,8 @@ struct SettledOwnedFreeplay {
     ships: Vec<super::CampaignFleetShipOutcome>,
     saved_squads: HashMap<i64, i64>,
     tracks_saved_squads: bool,
+    side: i32,
+    created_squads: Vec<super::OwnedFreeplaySquadDraft>,
 }
 
 impl OwnedFreeplayFleet {
@@ -1457,7 +1462,7 @@ impl OwnedFreeplayFleet {
             super::unity_library_progress::read_json(files.squads, 16 * 1024 * 1024)?;
         let mut imported = Self {
             schema_version: 1, squads: Vec::new(), reserve: Vec::new(),
-            unity_history: None, native_supply: None,
+            unity_history: None, native_supply: None, highest_saved_squad_id: 0,
         };
         let mut ids = HashSet::new();
         for UnitySquadWithHistory { squad, stats } in original {
@@ -1649,12 +1654,15 @@ impl OwnedFreeplayFleet {
     ) -> Result<(Self, String), Box<dyn Error>> {
         let baseline = self.baseline()?;
         let progress = self.project_battles(save_root, &baseline, catalog)?;
+        self.highest_saved_squad_id = self.squads.iter().filter_map(|squad| squad.id)
+            .chain(progress.squads.keys().copied()).max().unwrap_or(0).max(0);
         if progress.settled_battles != 0 {
             println!("{}", json!({
                 "kind": "native_owned_freeplay_progress_loaded",
                 "settled_battles": progress.settled_battles,
                 "fleet_losses": progress.fleet_ships.values().filter(|ship| ship.lost).count(),
                 "replaced_hulls": progress.replaced_hulls,
+                "saved_reserve_squads": progress.saved_reserve_squads,
                 "remaining_reserve": self.reserve.len(),
             }));
         }
@@ -1708,6 +1716,10 @@ impl OwnedFreeplayFleet {
         for (_, path) in battles {
             let Some(outcome) = owned_freeplay_result(&path, baseline)? else { continue; };
             if seen.insert(outcome.seed) {
+                if !outcome.created_squads.is_empty() {
+                    self.install_reserve_squads(outcome.side, &outcome.created_squads, catalog)?;
+                    progress.saved_reserve_squads += outcome.created_squads.len();
+                }
                 let dead = progress.record_battle(outcome)?;
                 if !dead.is_empty() {
                     progress.replaced_hulls += self.apply_losses(&dead, catalog);
@@ -1715,6 +1727,39 @@ impl OwnedFreeplayFleet {
             }
         }
         Ok(progress)
+    }
+
+    fn install_reserve_squads(
+        &mut self, side: i32, drafts: &[super::OwnedFreeplaySquadDraft],
+        catalog: &bees_sim::ship_assets::ShipAssetCatalog,
+    ) -> io::Result<()> {
+        if !self.is_native() {
+            return Err(invalid("reserve squad creation belongs to a native FreePlay fleet"));
+        }
+        let mut squad_ids = self.squads.iter().filter_map(|squad| squad.id).collect::<HashSet<_>>();
+        let mut reserve = self.reserve.iter().map(|ship| (ship.id, ship.kind)).collect::<HashMap<_, _>>();
+        for draft in drafts {
+            if !squad_ids.insert(draft.id) {
+                return Err(invalid("FreePlay reserve squad reused a saved identity"));
+            }
+            let mut ships = Vec::with_capacity(draft.slots.len());
+            for slot in &draft.slots {
+                let kind = reserve.remove(&slot.source_id)
+                    .filter(|&kind| super::unity_fleet_progress::unity_faction(kind) == side)
+                    .and_then(|kind| catalog.by_type(kind))
+                    .ok_or_else(|| invalid("saved FreePlay squad no longer owns its reserve hull"))?;
+                ships.push(SourceShip {
+                    fleet_id: Some(slot.source_id), ship_type: kind.name.clone(),
+                    offset: Some(Point { x: slot.offset[0], y: slot.offset[1] }),
+                });
+            }
+            self.squads.push(SourceSquad {
+                id: Some(draft.id), name: Some(draft.name.clone()), side, ships,
+                chosen_shooting_strategy: None, cease_fire: None, is_matching_speed: None, color: None,
+            });
+        }
+        self.reserve.retain(|ship| reserve.contains_key(&ship.id));
+        Ok(())
     }
 
     fn apply_losses(&mut self, dead: &HashSet<i64>, catalog: &bees_sim::ship_assets::ShipAssetCatalog)
@@ -1757,7 +1802,10 @@ impl OwnedFreeplayFleet {
         sources: &super::OriginalGameSources, queen: Option<&Value>,
         catalog: &bees_sim::ship_assets::ShipAssetCatalog,
     ) -> Result<Option<StartingFleet>, Box<dyn Error>> {
-        let title = if self.is_native() { "Owned FreePlay fleet" } else { "Imported Unity FreePlay fleet" };
+        let native = self.is_native();
+        let mut next_draft = self.highest_saved_squad_id;
+        let first_draft = next_draft;
+        let title = if native { "Owned FreePlay fleet" } else { "Imported Unity FreePlay fleet" };
         let mut candidates = Vec::new();
         for squad in self.squads.into_iter().filter(|squad| squad.side == side as i32 + 1) {
             if let Some(cost) = imported_squad_supply(&squad, side, sources, queen, catalog) {
@@ -1777,6 +1825,9 @@ impl OwnedFreeplayFleet {
             if count == 0 { continue; }
             for ids in ids.chunks(count) {
                 let mut squad = source_formation_squad(side as i32 + 1, kind, ids.len(), catalog)?;
+                if native {
+                    squad.id = Some(next_identity(&mut next_draft)?);
+                }
                 for (ship, &id) in squad.ships.iter_mut().zip(ids) {
                     ship.fleet_id = Some(id);
                 }
@@ -1785,7 +1836,14 @@ impl OwnedFreeplayFleet {
             }
         }
         Ok(pick_starting_fleet(title, candidates, cap)?
-            .map(|mut fleet| { fleet.tracking_baseline = Some(baseline); fleet }))
+            .map(|mut fleet| {
+                fleet.tracking_baseline = Some(baseline);
+                if native {
+                    fleet.created_squad_ids.extend(fleet.squads.iter().filter_map(|squad|
+                        squad.id.filter(|&id| id > first_draft)));
+                }
+                fleet
+            }))
     }
 }
 
@@ -1842,11 +1900,27 @@ fn owned_freeplay_result(path: &Path, baseline: &str)
     let saved_squads = owner.ships.iter().filter_map(|ship|
         ship.saved_squad_id.map(|saved| (ship.source_id, saved))
     ).collect::<HashMap<_, _>>();
+    let mut drafts = HashSet::new();
+    let mut created_squads = Vec::new();
+    for draft in owner.created_squads {
+        if !draft.slots.iter().any(|slot| seen.contains(&slot.source_id)) {
+            continue;
+        }
+        if draft.id <= 0 || !drafts.insert(draft.id) || draft.name.is_empty() ||
+            !(1..=1024).contains(&draft.slots.len()) ||
+            draft.slots.iter().any(|slot| !seen.contains(&slot.source_id) ||
+                saved_squads.get(&slot.source_id) != Some(&draft.id) ||
+                slot.offset.iter().any(|value| !value.is_finite()))
+        {
+            return Err(invalid("archived FreePlay reserve squad does not match the deployed roster").into());
+        }
+        created_squads.push(draft);
+    }
     let seed = config.levels.first().and_then(|level| level.seed)
         .ok_or_else(|| invalid("archived FreePlay result has no original seed"))?;
     Ok(Some(SettledOwnedFreeplay {
         seed, winner, ships: outcome.ships, saved_squads,
-        tracks_saved_squads: owner.tracks_saved_squads,
+        tracks_saved_squads: owner.tracks_saved_squads, side: owner.side, created_squads,
     }))
 }
 
@@ -1885,6 +1959,7 @@ pub(super) struct StartingFleet {
     supply_capacity: i32,
     squads: Vec<SourceSquad>,
     tracking_baseline: Option<String>,
+    created_squad_ids: Vec<i64>,
 }
 
 impl StockStartingSettings {
@@ -1928,7 +2003,7 @@ impl StockStartingSettings {
         }
         Ok(OwnedFreeplayFleet {
             schema_version: 1, squads: Vec::new(), reserve,
-            unity_history: None, native_supply: Some(self.supply_capacity),
+            unity_history: None, native_supply: Some(self.supply_capacity), highest_saved_squad_id: 0,
         })
     }
 
@@ -2016,7 +2091,9 @@ fn pick_starting_fleet(
         }
     }
     let supply_capacity = cap.map_or_else(|| i32::try_from(supply), Ok)?;
-    Ok(Some(StartingFleet { supply_capacity, squads, tracking_baseline: None }))
+    Ok(Some(StartingFleet {
+        supply_capacity, squads, tracking_baseline: None, created_squad_ids: Vec::new(),
+    }))
 }
 
 struct RandomOpposition {
@@ -2377,6 +2454,7 @@ fn prepare_freeplay(
         document["levels"][0]["collision_asteroid_timer"] = Value::Null;
     }
     let mut tracking_baseline = None;
+    let mut created_squad_ids = Vec::new();
     if let Some(mut options) = generated {
         let catalog = stage.ship_catalog();
         level.enemy_squads = generate_opposition(&options, level.side, asteroids || has_static_terrain,
@@ -2384,6 +2462,7 @@ fn prepare_freeplay(
         if let Some(starting) = options.starting_fleet.take() {
             level.supply_capacity = starting.supply_capacity;
             tracking_baseline = starting.tracking_baseline;
+            created_squad_ids = starting.created_squad_ids;
             player_squads = Some(starting.squads);
         } else {
             let mut player_random = RandomStream::new(options.seed ^ 0x6758_50ae_66ae_bdc3);
@@ -2452,8 +2531,19 @@ fn prepare_freeplay(
                 saved_squad_id: squad.saved.id,
             }))
         }).collect::<io::Result<Vec<_>>>()?;
+        let created_squads = plan.matches.iter().filter_map(|entry| {
+            let id = entry.saved.id.filter(|id| created_squad_ids.contains(id))?;
+            Some((id, entry.saved))
+        }).map(|(id, saved)| {
+            let name = saved.name.clone().ok_or_else(|| invalid("reserve squad has no name"))?;
+            let slots = saved.ships.iter().map(|ship| Ok(super::OwnedFreeplayReserveSlot {
+                source_id: ship.fleet_id.ok_or_else(|| invalid("reserve hull is missing its owned identity"))?,
+                offset: ship.offset.ok_or_else(|| invalid("reserve hull has no formation slot"))?.coordinates(),
+            })).collect::<io::Result<Vec<_>>>()?;
+            Ok(super::OwnedFreeplaySquadDraft { id, name, slots })
+        }).collect::<io::Result<Vec<_>>>()?;
         document["imported_freeplay_fleet"] = serde_json::to_value(super::ImportedFreeplayTracking {
-            baseline, side: player_side, ships, tracks_saved_squads: true,
+            baseline, side: player_side, ships, tracks_saved_squads: true, created_squads,
         })?;
     }
 
