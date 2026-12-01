@@ -397,6 +397,7 @@ enum EditMode {
 
 pub(crate) struct NativeControls {
     path: PathBuf,
+    view_preferences_path: PathBuf,
     camera: BattleViewPreferences,
     imported_view: ImportedViewPreferences,
     keys: Vec<Key>,
@@ -414,7 +415,8 @@ impl NativeControls {
     }
 
     pub(crate) fn load_for_profile(profile_root: Option<&Path>) -> io::Result<Self> {
-        let path = if let Some(path) = std::env::var_os("BEES_NATIVE_CONTROLS") {
+        let controls_override = std::env::var_os("BEES_NATIVE_CONTROLS");
+        let path = if let Some(path) = &controls_override {
             PathBuf::from(path)
         } else {
             let root = std::env::var_os("XDG_CONFIG_HOME")
@@ -439,13 +441,23 @@ impl NativeControls {
                     "Saved controls could not be read. Delete restores defaults.".into(), true)
             }
         };
-        let mut camera = BattleViewPreferences::load(&path.with_extension("camera.json"));
+        let legacy_view_path = path.with_extension("camera.json");
+        let view_preferences_path = profile_root.filter(|_| controls_override.is_none())
+            .map(|root| root.join("battle-view-settings.json"))
+            .unwrap_or_else(|| legacy_view_path.clone());
+        // Before the profile gets its first native edit, inherit existing
+        // standalone controls. Once saved, that profile owns its choices.
+        let load_view_path = match fs::symlink_metadata(&view_preferences_path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => &legacy_view_path,
+            _ => &view_preferences_path,
+        };
+        let mut camera = BattleViewPreferences::load(load_view_path);
         if camera.render_fps.is_some_and(|fps| !matches!(fps, 30 | 60 | 120)) {
             eprintln!("Invalid native render cap; using the original game default");
             camera.render_fps = None;
         }
         Ok(Self {
-            path, camera, keys, unity, selected: 0, mode: EditMode::Navigate,
+            path, view_preferences_path, camera, keys, unity, selected: 0, mode: EditMode::Navigate,
             imported_view: profile_root.map(ImportedViewPreferences::load).unwrap_or_default(),
             chord_capture: Vec::new(), notice, settings_unreadable,
         })
@@ -567,9 +579,8 @@ impl NativeControls {
     }
 
     fn save_view_preferences(&self) -> io::Result<()> {
-        // Keep the existing preferences path so older settings load in place.
-        let path = self.path.with_extension("camera.json");
-        match fs::symlink_metadata(&path) {
+        let path = &self.view_preferences_path;
+        match fs::symlink_metadata(path) {
             Ok(metadata) if !metadata.file_type().is_file() =>
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid native camera settings path")),
             Ok(_) => {},
@@ -579,7 +590,7 @@ impl NativeControls {
         let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| std::path::Path::new("."));
         fs::create_dir_all(parent)?;
-        crate::checkpoint_file::persist_atomic_json(&path, &self.camera)
+        crate::checkpoint_file::persist_atomic_json(path, &self.camera)
             .map_err(|error| io::Error::other(format!("{error:?}")))
     }
 
