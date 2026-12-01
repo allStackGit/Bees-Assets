@@ -9098,7 +9098,9 @@ fn choose_random_freeplay(
     } else { false };
     let starting = if use_owned {
         let (fleet, baseline) = owned.take().ok_or_else(|| invalid("owned FreePlay roster is missing"))?;
-        let Some(fleet) = fleet.choose_fleet(baseline, side, supply, stock, queen, &catalog)?
+        let squad_limit = starting.map_or(unity_freeplay::LEGACY_FREEPLAY_SQUAD_SIZE,
+            unity_freeplay::StockStartingSettings::squad_limit);
+        let Some(fleet) = fleet.choose_fleet(baseline, side, supply, squad_limit, stock, queen, &catalog)?
             else { return Ok(None); };
         Some(fleet)
     } else if let Some(starting) = starting {

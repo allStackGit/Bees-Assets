@@ -305,6 +305,11 @@ def stock_starting_settings(data: dict) -> dict:
             any(type(value) is not int or not 1 <= value < 2**31 for value in supply)):
         raise ValueError("stock FreePlay needs a positive supply capacity per faction")
     result = {"SupplyCapacity": supply}
+    if "MaxSquadSize" in data:
+        limit = data["MaxSquadSize"]
+        if type(limit) is not int or not 1 <= limit <= 1024:
+            raise ValueError("stock FreePlay needs a valid Unity squad size limit")
+        result["MaxSquadSize"] = limit
     for field in ("BeeStartingShips", "HumanStartingShips"):
         entries = data.get(field)
         if not isinstance(entries, list):

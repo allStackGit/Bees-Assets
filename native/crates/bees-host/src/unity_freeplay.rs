@@ -1238,7 +1238,8 @@ const IMPORTED_FREEPLAY_FLEET: &str = "unity-freeplay-fleet.json";
 const NATIVE_FREEPLAY_FLEET: &str = "native-freeplay-fleet.json";
 const FREEPLAY_SQUAD_EDIT: &str = "freeplay-squad-edit.json";
 const FREEPLAY_SQUAD_EDIT_BYTES: u64 = 256 * 1024;
-const FREEPLAY_SQUAD_SIZE: usize = 10;
+pub(super) const LEGACY_FREEPLAY_SQUAD_SIZE: usize = 10;
+const FREEPLAY_SQUAD_SIZE_LIMIT: usize = 1024;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -2024,6 +2025,7 @@ impl OwnedFreeplayFleet {
             .ok_or_else(|| invalid("this library has no owned FreePlay fleet"))?;
         let (mut fleet, baseline) = fleet.with_battle_progress(save_root, &catalog)?;
         let faction = factions[side];
+        let squad_limit = settings.map_or(LEGACY_FREEPLAY_SQUAD_SIZE, StockStartingSettings::squad_limit);
         let mut selected = 0;
         loop {
             let mut reserves = fleet.reserve.iter()
@@ -2059,7 +2061,7 @@ impl OwnedFreeplayFleet {
                 else { return Ok(()); };
             let edit = if choice == 0 {
                 let Some(ids) = bees_host::presentation::choose_freeplay_reserve(
-                    faction, &mut reserves, FREEPLAY_SQUAD_SIZE,
+                    faction, &mut reserves, squad_limit,
                 )? else { continue; };
                 let mut last_id = fleet.highest_saved_squad_id;
                 let id = next_identity(&mut last_id)?;
@@ -2084,7 +2086,7 @@ impl OwnedFreeplayFleet {
                         vacancies.entry(ship.ship_type.as_str()).or_insert(id);
                     }
                 }
-                let can_add_slot = squad.ships.len() < FREEPLAY_SQUAD_SIZE;
+                let can_add_slot = squad.ships.len() < squad_limit;
                 let reserve_by_id = fleet.reserve.iter().map(|ship| (ship.id, ship))
                     .collect::<HashMap<_, _>>();
                 let additions = reserves.iter().filter_map(|row| {
@@ -2096,7 +2098,8 @@ impl OwnedFreeplayFleet {
                 let living = squad.ships.iter().filter(|ship| !is_freeplay_casualty(ship, &fleet.lost_hulls))
                     .collect::<Vec<_>>();
                 let mut duplicate = duplicate_freeplay_squad(squad,
-                    reserves.iter().filter_map(|row| reserve_by_id.get(&row.item_id).copied()), &catalog);
+                    reserves.iter().filter_map(|row| reserve_by_id.get(&row.item_id).copied()),
+                    squad_limit, &catalog);
                 let actions = [
                     BattleMenuRow { title: "Rename squad", status: "", unlocked: true },
                     BattleMenuRow { title: "Set squad tactics and color", status: "", unlocked: true },
@@ -2219,7 +2222,7 @@ impl OwnedFreeplayFleet {
                 let id = squad.id.filter(|id| (1..i64::MAX).contains(id) &&
                     !self.retired_squads.contains(id) && !self.squads.iter().any(|squad| squad.id == Some(*id)))
                     .ok_or_else(|| invalid("new FreePlay squad reused a saved identity"))?;
-                if self.squads.len() >= 4096 || !(1..=FREEPLAY_SQUAD_SIZE).contains(&squad.ships.len()) ||
+                if self.squads.len() >= 4096 || !(1..=FREEPLAY_SQUAD_SIZE_LIMIT).contains(&squad.ships.len()) ||
                     !matches!(squad.side, 1 | 2) ||
                     !squad.name.as_deref().is_some_and(valid_freeplay_squad_name)
                 {
@@ -2308,7 +2311,7 @@ impl OwnedFreeplayFleet {
                         1
                     }
                     FreeplayReservePlacement::AddSlot { offset } => {
-                        if squad.ships.len() >= FREEPLAY_SQUAD_SIZE ||
+                        if squad.ships.len() >= FREEPLAY_SQUAD_SIZE_LIMIT ||
                             offset.coordinates().iter().any(|value| !(-4096.0..=4096.0).contains(value))
                         {
                             return Err(invalid("invalid new FreePlay squad slot"));
@@ -2399,7 +2402,7 @@ impl OwnedFreeplayFleet {
     }
 
     pub(super) fn choose_fleet(
-        self, baseline: String, side: usize, cap: Option<i32>,
+        self, baseline: String, side: usize, cap: Option<i32>, squad_limit: usize,
         sources: &super::OriginalGameSources, queen: Option<&Value>,
         catalog: &bees_sim::ship_assets::ShipAssetCatalog,
     ) -> Result<Option<StartingFleet>, Box<dyn Error>> {
@@ -2423,6 +2426,7 @@ impl OwnedFreeplayFleet {
             let unit = original_hull_supply(hull)
                 .ok_or_else(|| invalid("original FreePlay reserve hull has invalid supply value"))?;
             let (_, maximum) = generated_squad_size(kind)?;
+            let maximum = maximum.min(squad_limit);
             let count = cap.map_or(maximum, |cap| (cap as u64 / unit).min(maximum as u64) as usize);
             if count == 0 { continue; }
             for ids in ids.chunks(count) {
@@ -2659,9 +2663,9 @@ fn freeplay_new_slot(
 
 fn duplicate_freeplay_squad<'a>(
     template: &SourceSquad, reserves: impl Iterator<Item = &'a ExternalFleetShip>,
-    catalog: &bees_sim::ship_assets::ShipAssetCatalog,
+    squad_limit: usize, catalog: &bees_sim::ship_assets::ShipAssetCatalog,
 ) -> Option<SourceSquad> {
-    if !(1..=FREEPLAY_SQUAD_SIZE).contains(&template.ships.len()) { return None; }
+    if !(1..=squad_limit).contains(&template.ships.len()) { return None; }
     let mut available = HashMap::<&str, VecDeque<i64>>::new();
     for ship in reserves {
         let kind = catalog.by_type(ship.kind)?;
@@ -2737,6 +2741,7 @@ fn stock_deployable_hull<'a>(
 #[serde(rename_all = "PascalCase")]
 pub(super) struct StockStartingSettings {
     supply_capacity: [i32; 2],
+    max_squad_size: Option<usize>,
     bee_starting_ships: Vec<BTreeMap<String, usize>>,
     human_starting_ships: Vec<BTreeMap<String, usize>>,
 }
@@ -2767,7 +2772,14 @@ impl StockStartingSettings {
         if settings.supply_capacity.iter().any(|&cap| cap <= 0) {
             return Err(invalid("original FreePlay supply capacity must be positive"));
         }
+        if !(1..=FREEPLAY_SQUAD_SIZE_LIMIT).contains(&settings.squad_limit()) {
+            return Err(invalid("invalid original FreePlay squad size limit"));
+        }
         Ok(settings)
+    }
+
+    pub(super) fn squad_limit(&self) -> usize {
+        self.max_squad_size.unwrap_or(LEGACY_FREEPLAY_SQUAD_SIZE)
     }
 
     fn seed_owned_fleet(
@@ -2813,6 +2825,7 @@ impl StockStartingSettings {
             let unit = original_hull_supply(hull)
                 .ok_or_else(|| invalid(format!("starting ship {name:?} has invalid supply value")))?;
             let (_, max_count) = generated_squad_size(kind)?;
+            let max_count = max_count.min(self.squad_limit());
             let squad_limit = (cap as u64 / unit).min(max_count as u64) as usize;
             if squad_limit == 0 { continue; }
             let mut available = inventory;
