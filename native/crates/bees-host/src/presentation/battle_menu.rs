@@ -857,8 +857,71 @@ pub fn edit_freeplay_formation(
     Ok(false)
 }
 
+pub fn show_freeplay_record(
+    title: &str, details: &[String], can_name: bool,
+) -> Result<bool, minifb::Error> {
+    let mut window = Window::new("Bees | FreePlay Record", WIDTH, HEIGHT, WindowOptions {
+        resize: true, scale_mode: ScaleMode::AspectRatioStretch, ..WindowOptions::default()
+    })?;
+    window.set_target_fps(30);
+    let mut pixels = vec![0; WIDTH * HEIGHT];
+    let mut pressed = None;
+    let mut old_down = false;
+    while window.is_open() {
+        if window.is_key_pressed(Key::Escape, KeyRepeat::No) ||
+            window.is_key_pressed(Key::Enter, KeyRepeat::No)
+        {
+            return Ok(false);
+        }
+        if can_name && window.is_key_pressed(Key::R, KeyRepeat::No) { return Ok(true); }
+        let hover = super::virtual_window_mouse(&window, WIDTH, HEIGHT)
+            .and_then(|(x, y)| {
+                if !(427.0..465.0).contains(&y) { return None; }
+                if (140.0..380.0).contains(&x) { return Some(false); }
+                if can_name && (420.0..660.0).contains(&x) { return Some(true); }
+                None
+            });
+        let down = window.get_mouse_down(MouseButton::Left);
+        if down && !old_down { pressed = hover; }
+        if !down && old_down {
+            if let Some(action) = pressed.take().filter(|&action| hover == Some(action)) {
+                return Ok(action);
+            }
+        }
+        old_down = down;
+        pixels.fill(0x080e19);
+        text::draw_centered(&mut pixels, WIDTH, 29, text::fit(title, (WIDTH - 120) / 2), 2, TEXT);
+        for y in 88..404 {
+            pixels[y * WIDTH + 80..y * WIDTH + WIDTH - 80].fill(0x142235);
+        }
+        let step = (272 / details.len().max(1)).min(34);
+        for (index, detail) in details.iter().enumerate() {
+            text::draw_at(&mut pixels, WIDTH, 110, 110 + index * step,
+                text::fit(detail, WIDTH - 220), 1, TEXT);
+        }
+        for (x, rename, label) in [(140, false, "Back"), (420, true, "R: Name hull")] {
+            if rename && !can_name { continue; }
+            for y in 427..465 {
+                pixels[y * WIDTH + x..y * WIDTH + x + 240].fill(
+                    if hover == Some(rename) { 0x255052 } else { 0x1a3b40 });
+            }
+            text::draw_at(&mut pixels, WIDTH, x + (240 - text::width(label, 1)) / 2, 434, label, 1, TEXT);
+        }
+        window.update_with_buffer(&pixels, WIDTH, HEIGHT)?;
+    }
+    Ok(false)
+}
+
+pub fn enter_fleet_hull_name(initial: &str) -> Result<Option<String>, minifb::Error> {
+    enter_ship_or_squad_name("Fleet hull name", initial)
+}
+
 pub fn enter_saved_squad_name(initial: &str) -> Result<Option<String>, minifb::Error> {
-    enter_squad_text("Saved squad name", initial, 32, squad_name_key, |value| {
+    enter_ship_or_squad_name("Saved squad name", initial)
+}
+
+fn enter_ship_or_squad_name(heading: &str, initial: &str) -> Result<Option<String>, minifb::Error> {
+    enter_squad_text(heading, initial, 32, squad_name_key, |value| {
         let value = value.trim();
         (!value.is_empty() && value.chars().count() <= 32 &&
             value.chars().all(|ch| !ch.is_control())).then(|| value.to_owned())
@@ -1952,7 +2015,9 @@ fn select_battle_inner(
         if titles.len() > PAGE_SIZE {
             let page = format!("{}-{} of {} {}", first + 1,
                 (first + PAGE_SIZE).min(titles.len()), titles.len(),
-                if library_mode { "games" } else { "battles" });
+                match library_title {
+                    Some("Bees Native") => "games", Some(_) => "items", None => "battles",
+                });
             text::draw_centered(&mut pixels, WIDTH, 417, &page, 1, MUTED);
         }
         text::draw_centered(&mut pixels, WIDTH, 441,
