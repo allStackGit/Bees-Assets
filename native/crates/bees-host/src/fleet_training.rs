@@ -4,7 +4,7 @@
 //! bootstrap, optimizer, holdout and publication remain solely owned by the
 //! Python trainer. A job gets one private output tree and one process.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::error::Error;
 use std::fs::{self, File, OpenOptions};
@@ -416,17 +416,21 @@ impl FrozenTrainingBattle {
         Ok(Self { run: document, assets })
     }
 
-    fn persist(self, job: &Path) -> Result<PathBuf, Box<dyn Error>> {
+    fn persist(self, job: &Path) -> Result<(PathBuf, BTreeMap<PathBuf, String>), Box<dyn Error>> {
         let folder = job.join("source");
         fs::create_dir(&folder)?;
+        let mut digests = BTreeMap::new();
         for (name, bytes) in self.assets {
-            bees_host::checkpoint_file::persist_new_bytes(&folder.join(name), &bytes)
+            bees_host::checkpoint_file::persist_new_bytes(&folder.join(&name), &bytes)
                 .map_err(|error| super::contextual("training FreePlay asset", error))?;
+            digests.insert(name, format!("{:x}", Sha256::digest(&bytes)));
         }
-        let source = folder.join("run.json");
+        let name = PathBuf::from("run.json");
+        let source = folder.join(&name);
         super::persist_new_json(&source, &self.run)
             .map_err(|error| super::contextual("training FreePlay source", error))?;
-        Ok(source)
+        digests.insert(name, sha256_file(&source)?);
+        Ok((source, digests))
     }
 }
 
@@ -1348,12 +1352,15 @@ pub(super) fn choose_and_train(save_root: &Path) -> Result<(), Box<dyn Error>> {
         ));
     let saves = save_root.canonicalize()?;
     let (job, game_id) = new_training_job(&saves)?;
-    let (source, title) = match frozen {
-        Some(frozen) => (frozen.persist(&job)?, battle.title.clone()),
+    let (source, title, source_snapshot_sha256) = match frozen {
+        Some(frozen) => {
+            let (source, digests) = frozen.persist(&job)?;
+            (source, battle.title.clone(), Some(digests))
+        }
         None => {
             let source = battle.path.canonicalize()?;
             let run: Value = serde_json::from_slice(&fs::read(&source)?)?;
-            (source, run["run_id"].as_str().unwrap_or("Native Fleet").to_owned())
+            (source, run["run_id"].as_str().unwrap_or("Native Fleet").to_owned(), None)
         }
     };
     let (trainer_config, trainer_config_sha256) =
@@ -1368,6 +1375,7 @@ pub(super) fn choose_and_train(save_root: &Path) -> Result<(), Box<dyn Error>> {
         "kind": "native_game_fleet_training_invocation",
         "source": source,
         "source_kind": source_kind,
+        "source_snapshot_sha256": source_snapshot_sha256,
         "freeplay_archive": battle.freeplay.as_ref().map(|level| json!({
             "run_sha256": level.source_sha256,
             "assets_sha256": level.assets_sha256,
@@ -2341,6 +2349,29 @@ fn resume_training_job(job: &Path) -> Result<(), Box<dyn Error>> {
         }
     } else if !source.is_file() {
         return Err(invalid("native original fleet battle is missing and no prepared training source exists").into());
+    }
+    if let Some(digests) = recipe["source_snapshot_sha256"].as_object()
+        .filter(|_| !prepared.is_dir())
+    {
+        let snapshot = job.join("source");
+        if source != snapshot.join("run.json") || !digests.contains_key("run.json") ||
+            !digests.contains_key("scene.json") || !matches!(digests.len(), 2 | 4)
+        {
+            return Err(invalid("FreePlay training snapshot identity is incomplete").into());
+        }
+        for (file, expected) in digests {
+            if !matches!(file.as_str(), "run.json" | "scene.json" |
+                super::SAVED_LEVEL_MATRIX | super::SAVED_LEVEL_PALETTE)
+            {
+                return Err(invalid("FreePlay training snapshot contains an unknown asset").into());
+            }
+            let asset = snapshot.join(file);
+            if !fs::symlink_metadata(&asset)?.file_type().is_file() ||
+                expected.as_str() != Some(sha256_file(&asset)?.as_str())
+            {
+                return Err(invalid("FreePlay training snapshot changed before preparation").into());
+            }
+        }
     }
     let progress = model.join("session").join("session-progress.json");
     if progress.is_file() {
