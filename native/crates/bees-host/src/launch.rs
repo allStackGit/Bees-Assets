@@ -9542,6 +9542,16 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
             });
             index
         });
+        let freeplay_fleet_index = stock_freeplay.as_ref().map(|_| {
+            let index = rows.len();
+            rows.push(BattleMenuRow {
+                title: "Manage FreePlay Fleet",
+                status: if random_freeplay_factions.contains(&true) { "" }
+                    else { "  [Finish Uranus III or Pluto IV to unlock]" },
+                unlocked: random_freeplay_factions.contains(&true),
+            });
+            index
+        });
         let mut reusable_fleets = HashSet::new();
         let saved_fleet_sources = recordings.iter().filter(|recording|
             recording.game_id == fleet_builder::GAME_ID &&
@@ -9635,6 +9645,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
         menu_audio.set_paused(true);
         let creating_fleet = index == fleet_builder_index;
         let random_freeplay = random_freeplay_index == Some(index);
+        let managing_freeplay_fleet = freeplay_fleet_index == Some(index);
         let reusing_fleet = index == saved_fleet_index;
         let reusing_level = index == saved_level_index;
         let training_fleet = index == fleet_train_index;
@@ -9650,6 +9661,8 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
             (fleet_builder::GAME_ID, "custom_fleet", "Build Fleet Skirmish")
         } else if random_freeplay {
             (SAVED_FREEPLAY_ROSTER_GAME_ID, "random_freeplay", "Random FreePlay")
+        } else if managing_freeplay_fleet {
+            (SAVED_FREEPLAY_ROSTER_GAME_ID, "manage_fleet", "Manage FreePlay Fleet")
         } else if reusing_fleet {
             (fleet_builder::GAME_ID, "saved_fleet", "Play Saved Fleet Again")
         } else if reusing_level {
@@ -9717,6 +9730,25 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                     &source, true, true, Some(output), None, None, None,
                     original_queen.as_ref(), original_factory.as_ref(),
                     &original_fighters, NativeRoundArchive::GeneratedBattle,
+                )
+            })()
+        } else if managing_freeplay_fleet {
+            (|| {
+                let _writer = battle_catalog::CampaignWriterLease::acquire(
+                    &save_root.join("battles").join(SAVED_FREEPLAY_ROSTER_GAME_ID),
+                )?;
+                if recover_generated_library_battle(save_root, SAVED_FREEPLAY_ROSTER_GAME_ID, false)?.is_some() {
+                    let rows = [BattleMenuRow {
+                        title: "Resume the pending battle through Random FreePlay first",
+                        status: "", unlocked: true,
+                    }];
+                    select_library(&rows, &mut 0, false)?;
+                    return Ok(());
+                }
+                let (stock, _) = stock_freeplay.as_ref()
+                    .ok_or_else(|| invalid("fleet management needs original stock hulls"))?;
+                unity_freeplay::OwnedFreeplayFleet::manage_squads(
+                    save_root, stock_starting.as_ref(), stock, original_queen.as_ref(), random_freeplay_factions,
                 )
             })()
         } else if random_freeplay {

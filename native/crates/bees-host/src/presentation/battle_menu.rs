@@ -579,7 +579,7 @@ pub fn select_battle(
     select_battle_inner(rows, selected, launch_failed, fleet_rows, squad_rows,
         ranking_rows, squad_ranking_rows, shop_rows, banked_tsv,
         transfer_rows, create_rows, tactics_rows,
-        delete_rows, name_rows, codex_types, Some(career_stats), false)
+        delete_rows, name_rows, codex_types, Some(career_stats), None)
 }
 
 /// The packaged-game launcher uses the same list renderer without exposing
@@ -587,8 +587,14 @@ pub fn select_battle(
 pub fn select_library(
     rows: &[BattleMenuRow<'_>], selected: &mut usize, launch_failed: bool,
 ) -> Result<Option<usize>, minifb::Error> {
+    select_library_list("Bees Native", rows, selected, launch_failed)
+}
+
+pub fn select_library_list(
+    title: &str, rows: &[BattleMenuRow<'_>], selected: &mut usize, launch_failed: bool,
+) -> Result<Option<usize>, minifb::Error> {
     match select_battle_inner(rows, selected, launch_failed,
-        &[], &[], None, None, &[], 0, &[], &[], &[], &[], &[], None, None, true)? {
+        &[], &[], None, None, &[], 0, &[], &[], &[], &[], &[], None, None, Some(title))? {
         Some(NativeBattleMenuAction::Play(index)) => Ok(Some(index)),
         _ => Ok(None),
     }
@@ -605,10 +611,28 @@ pub struct FreeplaySquadRow {
 /// preflight and writes the chosen deployment only after it passes.
 pub fn choose_freeplay_squads(
     level_name: &str, squads: &mut [FreeplaySquadRow], fixed_supply: u64, cap: Option<u64>,
-    mut preflight: impl FnMut(&[i64]) -> Result<(), String>,
+    preflight: impl FnMut(&[i64]) -> Result<(), String>,
+) -> Result<Option<Vec<i64>>, minifb::Error> {
+    choose_freeplay_items(level_name, squads, fixed_supply, cap, false, preflight)
+}
+
+pub fn choose_freeplay_reserve(
+    faction: &str, ships: &mut [FreeplaySquadRow], max: usize,
+) -> Result<Option<Vec<i64>>, minifb::Error> {
+    choose_freeplay_items(faction, ships, 0, Some(max as u64), true, |_| Ok(()))
+}
+
+fn choose_freeplay_items(
+    subtitle: &str, squads: &mut [FreeplaySquadRow], fixed_supply: u64, cap: Option<u64>,
+    reserve_picker: bool, mut preflight: impl FnMut(&[i64]) -> Result<(), String>,
 ) -> Result<Option<Vec<i64>>, minifb::Error> {
     if squads.is_empty() { return Ok(None); }
-    let mut window = Window::new("Bees | Saved Level Squads", WIDTH, HEIGHT, WindowOptions {
+    let (window_title, heading, units, action, selected_label) = if reserve_picker {
+        ("Bees | Reserve Hulls", "CHOOSE RESERVE HULLS", "hulls", "F: use selected hulls", "SELECTED")
+    } else {
+        ("Bees | Saved Level Squads", "CHOOSE DEPLOYED SQUADS", "TSV", "F: apply squads", "DEPLOY")
+    };
+    let mut window = Window::new(window_title, WIDTH, HEIGHT, WindowOptions {
         resize: true, scale_mode: ScaleMode::AspectRatioStretch, ..WindowOptions::default()
     })?;
     window.set_target_fps(30);
@@ -659,10 +683,10 @@ pub fn choose_freeplay_squads(
             }
         }
         pixels.fill(0x080e19);
-        text::draw_centered(&mut pixels, WIDTH, 20, "CHOOSE DEPLOYED SQUADS", 1, TEXT);
-        text::draw_centered(&mut pixels, WIDTH, 52, text::fit(level_name, WIDTH - 120), 1, MUTED);
-        let supply = cap.map_or_else(|| format!("{used} TSV selected"),
-            |cap| format!("{used}/{cap} TSV selected"));
+        text::draw_centered(&mut pixels, WIDTH, 20, heading, 1, TEXT);
+        text::draw_centered(&mut pixels, WIDTH, 52, text::fit(subtitle, WIDTH - 120), 1, MUTED);
+        let supply = cap.map_or_else(|| format!("{used} {units} selected"),
+            |cap| format!("{used}/{cap} {units} selected"));
         text::draw_centered(&mut pixels, WIDTH, 83, &supply, 1,
             if can_start { [117, 219, 171] } else { [255, 172, 146] });
         for (offset, squad) in squads.iter().skip(first).take(PAGE_SIZE).enumerate() {
@@ -674,7 +698,7 @@ pub fn choose_freeplay_squads(
                 }
             }
             text::draw_at(&mut pixels, WIDTH, 65, top + 6, text::fit(&squad.label, WIDTH - 250), 1, TEXT);
-            let state = if squad.deployed { "DEPLOY" } else { "RESERVE" };
+            let state = if squad.deployed { selected_label } else { "RESERVE" };
             text::draw_at(&mut pixels, WIDTH, WIDTH - 160, top + 6, state, 1,
                 if squad.deployed { [117, 219, 171] } else { MUTED });
         }
@@ -683,10 +707,42 @@ pub fn choose_freeplay_squads(
                 if can_start { 0x1a3b40 } else { 0x17212f });
         }
         text::draw_centered(&mut pixels, WIDTH, START_TOP + 3,
-            "F: apply squads", 1, if can_start { TEXT } else { MUTED });
+            action, 1, if can_start { TEXT } else { MUTED });
         let hint = feedback.as_deref().unwrap_or("Click or press Space to toggle   Esc: cancel");
         text::draw_centered(&mut pixels, WIDTH, HEIGHT - 32,
             text::fit(hint, WIDTH - 104), 1, MUTED);
+        window.update_with_buffer(&pixels, WIDTH, HEIGHT)?;
+    }
+    Ok(None)
+}
+
+pub fn enter_saved_squad_name(initial: &str) -> Result<Option<String>, minifb::Error> {
+    let mut window = Window::new("Bees | Squad Name", WIDTH, HEIGHT, WindowOptions {
+        resize: true, scale_mode: ScaleMode::AspectRatioStretch, ..WindowOptions::default()
+    })?;
+    window.set_target_fps(30);
+    let mut pixels = vec![0; WIDTH * HEIGHT];
+    let mut name = initial.to_owned();
+    while window.is_open() {
+        if window.is_key_pressed(Key::Escape, KeyRepeat::No) { return Ok(None); }
+        let shift = window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift);
+        for key in window.get_keys_pressed(KeyRepeat::Yes) {
+            match key {
+                Key::Enter if !name.trim().is_empty() && name.trim().chars().count() <= 32 &&
+                    name.chars().all(|ch| !ch.is_control()) =>
+                    return Ok(Some(name.trim().to_owned())),
+                Key::Backspace => { name.pop(); }
+                key => {
+                    if let Some(ch) = squad_name_key(key, shift) {
+                        if name.chars().count() < 32 { name.push(ch); }
+                    }
+                }
+            }
+        }
+        pixels.fill(0x080e19);
+        text::draw_centered(&mut pixels, WIDTH, 100, "Saved squad name", 2, TEXT);
+        text::draw_centered(&mut pixels, WIDTH, 220, text::fit(&name, WIDTH - 120), 2, TEXT);
+        text::draw_centered(&mut pixels, WIDTH, 390, "Enter: save name   Esc: cancel", 1, MUTED);
         window.update_with_buffer(&pixels, WIDTH, HEIGHT)?;
     }
     Ok(None)
@@ -705,11 +761,13 @@ fn select_battle_inner(
     name_rows: &[NativeNameMenuRow],
     codex_types: Option<&[u8]>,
     career_stats: Option<NativeCampaignMenuStats>,
-    library_mode: bool,
+    library_title: Option<&str>,
 ) -> Result<Option<NativeBattleMenuAction>, minifb::Error> {
+    let library_mode = library_title.is_some();
     if rows.is_empty() { return Ok(None); }
     *selected = (*selected).min(rows.len() - 1);
-    let mut window = Window::new(if library_mode { "Bees | Game Library" } else { "Bees | Battles" },
+    let window_title = format!("Bees | {}", library_title.unwrap_or("Battles"));
+    let mut window = Window::new(&window_title,
         WIDTH, HEIGHT, WindowOptions {
             resize: true, scale_mode: ScaleMode::AspectRatioStretch,
             ..WindowOptions::default()
@@ -1702,10 +1760,13 @@ fn select_battle_inner(
 
         pixels.fill(0x080e19);
         text::draw_centered(&mut pixels, WIDTH, 24,
-            if library_mode { "Bees Native" } else { "Battles" }, 2, TEXT);
-        text::draw_centered(&mut pixels, WIDTH, 78,
-            if library_mode { "Campaigns and quick battles" }
-            else { "Choose a battle to play" }, 1, MUTED);
+            library_title.unwrap_or("Battles"), 2, TEXT);
+        let subtitle = match library_title {
+            Some("Bees Native") => "Campaigns and quick battles",
+            Some(_) => "",
+            None => "Choose a battle to play",
+        };
+        text::draw_centered(&mut pixels, WIDTH, 78, subtitle, 1, MUTED);
         if let Some(career) = &career_stats {
             let known_mining = career.total_mined_tsv.map_or(
                 "unknown".to_owned(), |value| value.to_string(),

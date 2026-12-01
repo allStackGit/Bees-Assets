@@ -71,7 +71,7 @@ impl Point {
     }
 }
 
-#[derive(Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "PascalCase")]
 struct SourceSquad {
     id: Option<i64>,
@@ -84,7 +84,7 @@ struct SourceSquad {
     color: Option<SourceColor>,
 }
 
-#[derive(Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "PascalCase")]
 struct SourceShip { fleet_id: Option<i64>, ship_type: String, offset: Option<Point> }
 
@@ -103,7 +103,7 @@ pub(super) struct FleetFiles<'a> {
     pub fleet: &'a Path,
 }
 
-#[derive(Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 struct SourceColor { r: f32, g: f32, b: f32, a: f32 }
 
 impl SourceColor {
@@ -1236,6 +1236,29 @@ pub(super) enum OpponentClasses {
 
 const IMPORTED_FREEPLAY_FLEET: &str = "unity-freeplay-fleet.json";
 const NATIVE_FREEPLAY_FLEET: &str = "native-freeplay-fleet.json";
+const FREEPLAY_SQUAD_EDIT: &str = "freeplay-squad-edit.json";
+const FREEPLAY_SQUAD_SIZE: usize = 10;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct FreeplaySquadEditRecord {
+    schema_version: u8,
+    baseline: String,
+    edit: FreeplaySquadEdit,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum FreeplaySquadEdit {
+    Create { squad: SourceSquad },
+    Rename { id: i64, name: String },
+    Disband { id: i64 },
+}
+
+fn valid_freeplay_squad_name(name: &str) -> bool {
+    (1..=32).contains(&name.chars().count()) &&
+        name.trim() == name && name.chars().all(|ch| !ch.is_control())
+}
 
 #[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -1250,6 +1273,8 @@ pub(super) struct OwnedFreeplayFleet {
     native_supply: Option<[i32; 2]>,
     #[serde(skip)]
     highest_saved_squad_id: i64,
+    #[serde(skip)]
+    lost_hulls: HashSet<i64>,
 }
 
 #[derive(Default, Deserialize, Serialize, PartialEq)]
@@ -1349,6 +1374,7 @@ pub(super) struct ImportedFreeplayProgress {
     battles_without_squad_attribution: usize,
     replaced_hulls: usize,
     saved_reserve_squads: usize,
+    squad_edits: usize,
     fleet_ships: BTreeMap<i64, OwnedFreeplayShipStats>,
     squads: BTreeMap<i64, OwnedFreeplaySquadStats>,
 }
@@ -1463,6 +1489,7 @@ impl OwnedFreeplayFleet {
         let mut imported = Self {
             schema_version: 1, squads: Vec::new(), reserve: Vec::new(),
             unity_history: None, native_supply: None, highest_saved_squad_id: 0,
+            lost_hulls: HashSet::new(),
         };
         let mut ids = HashSet::new();
         for UnitySquadWithHistory { squad, stats } in original {
@@ -1654,15 +1681,14 @@ impl OwnedFreeplayFleet {
     ) -> Result<(Self, String), Box<dyn Error>> {
         let baseline = self.baseline()?;
         let progress = self.project_battles(save_root, &baseline, catalog)?;
-        self.highest_saved_squad_id = self.squads.iter().filter_map(|squad| squad.id)
-            .chain(progress.squads.keys().copied()).max().unwrap_or(0).max(0);
-        if progress.settled_battles != 0 {
+        if progress.settled_battles != 0 || progress.squad_edits != 0 {
             println!("{}", json!({
                 "kind": "native_owned_freeplay_progress_loaded",
                 "settled_battles": progress.settled_battles,
                 "fleet_losses": progress.fleet_ships.values().filter(|ship| ship.lost).count(),
                 "replaced_hulls": progress.replaced_hulls,
                 "saved_reserve_squads": progress.saved_reserve_squads,
+                "squad_edits": progress.squad_edits,
                 "remaining_reserve": self.reserve.len(),
             }));
         }
@@ -1677,6 +1703,14 @@ impl OwnedFreeplayFleet {
         let baseline = fleet.baseline()?;
         let progress = fleet.project_battles(save_root, &baseline, &catalog)?;
         let lifetime = fleet.unity_history.as_ref().map(|history| history.lifetime_totals(&progress));
+        let vacancies = fleet.squads.iter().filter_map(|squad| {
+            let count = squad.ships.iter().filter(|ship| is_freeplay_casualty(ship, &fleet.lost_hulls)).count();
+            squad.id.filter(|_| count != 0).map(|id| (id, count))
+        }).collect::<BTreeMap<_, _>>();
+        for squad in &mut fleet.squads {
+            squad.ships.retain(|ship| !is_freeplay_casualty(ship, &fleet.lost_hulls));
+        }
+        fleet.squads.retain(|squad| !squad.ships.is_empty());
         println!("{}", serde_json::to_string_pretty(&json!({
             "kind": "native_freeplay_fleet_status",
             "fleet_source": if fleet.is_native() { "native" } else { "unity" },
@@ -1685,6 +1719,7 @@ impl OwnedFreeplayFleet {
             "unity_history": fleet.unity_history,
             "lifetime_totals": lifetime,
             "living_squads": fleet.squads,
+            "squad_vacancies": vacancies,
             "living_reserves": fleet.reserve.iter().map(|ship| json!({
                 "fleet_ship_id": ship.id, "ship_type": ship.kind,
             })).collect::<Vec<_>>(),
@@ -1711,14 +1746,37 @@ impl OwnedFreeplayFleet {
             Err(error) => return Err(error.into()),
         }
         battles.sort_unstable_by_key(|(number, _)| *number);
+        self.highest_saved_squad_id = self.squads.iter().filter_map(|squad| squad.id)
+            .chain(self.unity_history.iter().flat_map(|history| history.squads.keys().copied()))
+            .max().unwrap_or(0).max(0);
         let mut seen = HashSet::new();
         let mut progress = ImportedFreeplayProgress::default();
         for (_, path) in battles {
+            let edit = super::unity_library_progress::read_json::<FreeplaySquadEditRecord>(
+                &path.join(FREEPLAY_SQUAD_EDIT), 64 * 1024,
+            );
+            match edit {
+                Ok(record) => {
+                    if record.schema_version != 1 || record.baseline != baseline ||
+                        path.join("native-quick-battle-start.json").exists()
+                    {
+                        return Err(invalid("FreePlay squad edit has an invalid archive identity").into());
+                    }
+                    progress.replaced_hulls += self.apply_squad_edit(&record.edit, catalog)?;
+                    progress.squad_edits += 1;
+                    continue;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(contextual("archived FreePlay squad edit", error).into()),
+            }
             let Some(outcome) = owned_freeplay_result(&path, baseline)? else { continue; };
             if seen.insert(outcome.seed) {
                 if !outcome.created_squads.is_empty() {
                     self.install_reserve_squads(outcome.side, &outcome.created_squads, catalog)?;
                     progress.saved_reserve_squads += outcome.created_squads.len();
+                }
+                if let Some(highest) = outcome.saved_squads.values().max() {
+                    self.highest_saved_squad_id = self.highest_saved_squad_id.max(*highest);
                 }
                 let dead = progress.record_battle(outcome)?;
                 if !dead.is_empty() {
@@ -1753,6 +1811,7 @@ impl OwnedFreeplayFleet {
                     offset: Some(Point { x: slot.offset[0], y: slot.offset[1] }),
                 });
             }
+            self.highest_saved_squad_id = self.highest_saved_squad_id.max(draft.id);
             self.squads.push(SourceSquad {
                 id: Some(draft.id), name: Some(draft.name.clone()), side, ships,
                 chosen_shooting_strategy: None, cease_fire: None, is_matching_speed: None, color: None,
@@ -1762,26 +1821,210 @@ impl OwnedFreeplayFleet {
         Ok(())
     }
 
+    pub(super) fn manage_squads(
+        save_root: &Path, settings: Option<&StockStartingSettings>, sources: &super::OriginalGameSources,
+        queen: Option<&Value>, unlocked: [bool; 2],
+    ) -> Result<(), Box<dyn Error>> {
+        use bees_host::presentation::{select_library_list, BattleMenuRow};
+
+        let factions = ["Bee FreePlay Fleet", "Human FreePlay Fleet"];
+        let milestones = ["  [Finish Uranus III to unlock]", "  [Finish Pluto IV to unlock]"];
+        let faction_rows = std::array::from_fn::<_, 2, _>(|side| BattleMenuRow {
+            title: factions[side],
+            status: if unlocked[side] { "" } else { milestones[side] },
+            unlocked: unlocked[side],
+        });
+        let mut selected = usize::from(!unlocked[0]);
+        let Some(side) = select_library_list("Manage FreePlay Fleet", &faction_rows, &mut selected, false)?
+            else { return Ok(()); };
+        let catalog = bees_sim::ship_assets::ShipAssetCatalog::embedded()
+            .map_err(|error| contextual("original FreePlay ship catalog", error))?;
+        let fleet = Self::open_or_seed(save_root, settings, &catalog)?
+            .ok_or_else(|| invalid("this library has no owned FreePlay fleet"))?;
+        let (mut fleet, baseline) = fleet.with_battle_progress(save_root, &catalog)?;
+        let faction = factions[side];
+        let mut selected = 0;
+        loop {
+            let mut reserves = fleet.reserve.iter().filter_map(|ship| {
+                let hull = stock_deployable_hull(side, ship.kind, sources, queen)?;
+                let kind = catalog.by_type(ship.kind)?;
+                let cost = original_hull_supply(hull)?;
+                Some(bees_host::presentation::FreeplaySquadRow {
+                    item_id: ship.id, label: format!("{}  #{}  |  {cost} TSV", kind.name, ship.id),
+                    supply: 1, deployed: false,
+                })
+            }).collect::<Vec<_>>();
+            let available = format!("  [{} deployable reserve hulls]", reserves.len());
+            let can_create = !reserves.is_empty() && fleet.squads.len() < 4096;
+            let squads = fleet.squads.iter().filter(|squad| squad.side == side as i32 + 1)
+                .map(|squad| {
+                    let id = squad.id.expect("owned FreePlay squad has an identity");
+                    let name = squad.name.as_deref().filter(|name| !name.trim().is_empty())
+                        .map_or_else(|| format!("Squad #{id}"), str::to_owned);
+                    let vacancies = squad.ships.iter()
+                        .filter(|ship| is_freeplay_casualty(ship, &fleet.lost_hulls)).count();
+                    let living = squad.ships.len() - vacancies;
+                    (id, name, format!("  [{living} hulls, {vacancies} vacant]"))
+                }).collect::<Vec<_>>();
+            let mut rows = vec![BattleMenuRow {
+                title: "Create saved squad", status: &available, unlocked: can_create,
+            }];
+            rows.extend(squads.iter().map(|(_, name, status)| BattleMenuRow {
+                title: name, status, unlocked: true,
+            }));
+            let Some(choice) = select_library_list(faction, &rows, &mut selected, false)?
+                else { return Ok(()); };
+            let edit = if choice == 0 {
+                let Some(ids) = bees_host::presentation::choose_freeplay_reserve(
+                    faction, &mut reserves, FREEPLAY_SQUAD_SIZE,
+                )? else { continue; };
+                let mut last_id = fleet.highest_saved_squad_id;
+                let id = next_identity(&mut last_id)?;
+                let proposed = format!("Squad #{id}");
+                let Some(name) = bees_host::presentation::enter_saved_squad_name(&proposed)?
+                    else { continue; };
+                let mut ships = Vec::with_capacity(ids.len());
+                for id in ids {
+                    let ship = fleet.reserve.iter().find(|ship| ship.id == id)
+                        .ok_or_else(|| invalid("selected FreePlay hull is no longer in reserve"))?;
+                    ships.push(ship);
+                }
+                let squad = reserve_squad_formation(side, id, name, &ships, &catalog)?;
+                FreeplaySquadEdit::Create { squad }
+            } else {
+                let (id, name, _) = &squads[choice - 1];
+                let actions = [
+                    BattleMenuRow { title: "Rename squad", status: "", unlocked: true },
+                    BattleMenuRow { title: "Disband squad", status: "", unlocked: true },
+                ];
+                match select_library_list(name, &actions, &mut 0, false)? {
+                    Some(0) => {
+                        let Some(new_name) = bees_host::presentation::enter_saved_squad_name(name)?
+                            else { continue; };
+                        if new_name == *name { continue; }
+                        FreeplaySquadEdit::Rename { id: *id, name: new_name }
+                    }
+                    Some(1) => {
+                        let confirmation = [
+                            BattleMenuRow { title: "Keep squad", status: "", unlocked: true },
+                            BattleMenuRow { title: "Disband and release its surviving hulls", status: "", unlocked: true },
+                        ];
+                        if select_library_list(name, &confirmation, &mut 0, false)? != Some(1) {
+                            continue;
+                        }
+                        FreeplaySquadEdit::Disband { id: *id }
+                    }
+                    _ => continue,
+                }
+            };
+            fleet.commit_squad_edit(save_root, &baseline, edit, &catalog)?;
+        }
+    }
+
+    fn commit_squad_edit(
+        &mut self, save_root: &Path, baseline: &str, edit: FreeplaySquadEdit,
+        catalog: &bees_sim::ship_assets::ShipAssetCatalog,
+    ) -> Result<(), Box<dyn Error>> {
+        let action = match &edit {
+            FreeplaySquadEdit::Create { .. } => "create",
+            FreeplaySquadEdit::Rename { .. } => "rename",
+            FreeplaySquadEdit::Disband { .. } => "disband",
+        };
+        let replaced = self.apply_squad_edit(&edit, catalog)?;
+        let output = super::new_library_battle_output(save_root, super::SAVED_FREEPLAY_ROSTER_GAME_ID)?;
+        let directory = output.parent().ok_or_else(|| invalid("FreePlay edit has no archive directory"))?;
+        let record = FreeplaySquadEditRecord { schema_version: 1, baseline: baseline.to_owned(), edit };
+        bees_host::checkpoint_file::persist_new_json(&directory.join(FREEPLAY_SQUAD_EDIT), &record)
+            .map_err(|error| contextual("commit FreePlay squad edit", error))?;
+        println!("{}", json!({
+            "kind": "native_freeplay_squad_edit_committed", "action": action,
+            "remaining_reserve": self.reserve.len(), "replaced_hulls": replaced,
+        }));
+        Ok(())
+    }
+
+    fn apply_squad_edit(
+        &mut self, edit: &FreeplaySquadEdit, catalog: &bees_sim::ship_assets::ShipAssetCatalog,
+    ) -> io::Result<usize> {
+        match edit {
+            FreeplaySquadEdit::Create { squad } => {
+                let id = squad.id.filter(|&id| id > self.highest_saved_squad_id && id < i64::MAX)
+                    .ok_or_else(|| invalid("new FreePlay squad reused a saved identity"))?;
+                if self.squads.len() >= 4096 || !(1..=FREEPLAY_SQUAD_SIZE).contains(&squad.ships.len()) ||
+                    !matches!(squad.side, 1 | 2) ||
+                    !squad.name.as_deref().is_some_and(valid_freeplay_squad_name)
+                {
+                    return Err(invalid("invalid new FreePlay squad"));
+                }
+                apply_squad_settings(&mut json!({}), squad, None)?;
+                let reserve = self.reserve.iter().map(|ship| (ship.id, ship.kind)).collect::<HashMap<_, _>>();
+                let mut assigned = HashSet::new();
+                for ship in &squad.ships {
+                    let kind = ship.fleet_id.filter(|&id| assigned.insert(id))
+                        .and_then(|id| reserve.get(&id).copied())
+                        .filter(|&kind| super::unity_fleet_progress::unity_faction(kind) == squad.side)
+                        .and_then(|kind| catalog.by_type(kind));
+                    if kind.is_none_or(|kind| kind.name != ship.ship_type) ||
+                        ship.offset.is_none_or(|offset| !offset.coordinates().iter().all(|x| x.is_finite()))
+                    {
+                        return Err(invalid("new FreePlay squad needs unique, owned allied reserve hulls"));
+                    }
+                }
+                self.reserve.retain(|ship| !assigned.contains(&ship.id));
+                self.squads.push(squad.clone());
+                self.highest_saved_squad_id = id;
+            }
+            FreeplaySquadEdit::Rename { id, name } => {
+                if !valid_freeplay_squad_name(name) { return Err(invalid("invalid FreePlay squad name")); }
+                let squad = self.squads.iter_mut().find(|squad| squad.id == Some(*id))
+                    .ok_or_else(|| invalid("FreePlay squad to rename no longer exists"))?;
+                squad.name = Some(name.clone());
+            }
+            FreeplaySquadEdit::Disband { id } => {
+                let index = self.squads.iter().position(|squad| squad.id == Some(*id))
+                    .ok_or_else(|| invalid("FreePlay squad to disband no longer exists"))?;
+                let squad = self.squads.remove(index);
+                let still_assigned = self.squads.iter().flat_map(|squad| &squad.ships)
+                    .filter_map(|ship| ship.fleet_id).collect::<HashSet<_>>();
+                let mut replaced = 0;
+                for ship in squad.ships {
+                    let Some(id) = ship.fleet_id.filter(|id|
+                        !self.lost_hulls.contains(id) && !still_assigned.contains(id))
+                        else { continue; };
+                    let kind = catalog.ships().iter().find(|kind| kind.name == ship.ship_type)
+                        .ok_or_else(|| invalid("disbanded FreePlay squad contains an unknown hull"))?;
+                    let vacancy = self.squads.iter_mut().filter(|other| other.side == squad.side)
+                        .flat_map(|other| &mut other.ships).find(|slot|
+                            slot.ship_type == ship.ship_type && is_freeplay_casualty(slot, &self.lost_hulls));
+                    if let Some(slot) = vacancy {
+                        slot.fleet_id = Some(id);
+                        replaced += 1;
+                    } else {
+                        self.reserve.push(ExternalFleetShip { id, kind: kind.ship_type, dead: 0 });
+                    }
+                }
+                return Ok(replaced);
+            }
+        }
+        Ok(0)
+    }
+
     fn apply_losses(&mut self, dead: &HashSet<i64>, catalog: &bees_sim::ship_assets::ShipAssetCatalog)
         -> usize
     {
-        let mut replaced = 0;
+        self.lost_hulls.extend(dead.iter().copied());
         self.reserve.retain(|ship| !dead.contains(&ship.id));
+        let mut replaced = 0;
         for squad in &mut self.squads {
-            squad.ships.retain_mut(|ship| {
-                if !ship.fleet_id.is_some_and(|id| dead.contains(&id)) {
-                    return true;
-                }
+            for ship in squad.ships.iter_mut().filter(|ship| is_freeplay_casualty(ship, &self.lost_hulls)) {
                 let Some(kind) = catalog.ships().iter().find(|kind| kind.name == ship.ship_type)
-                    else { return false; };
+                    else { continue; };
                 if let Some(index) = self.reserve.iter().position(|spare| spare.kind == kind.ship_type) {
                     ship.fleet_id = Some(self.reserve.remove(index).id);
                     replaced += 1;
-                    true
-                } else { false }
-            });
+                }
+            }
         }
-        self.squads.retain(|squad| !squad.ships.is_empty());
         replaced
     }
 
@@ -1791,7 +2034,9 @@ impl OwnedFreeplayFleet {
     ) -> bool {
         let fits = |cost: u64| cap.is_none_or(|cap| cost <= cap as u64);
         self.squads.iter().filter(|squad| squad.side == side as i32 + 1)
-            .any(|squad| imported_squad_supply(squad, side, sources, queen, catalog).is_some_and(fits))
+            .any(|squad| imported_squad_supply(squad.ships.iter()
+                .filter(|ship| !is_freeplay_casualty(ship, &self.lost_hulls)),
+                side, sources, queen, catalog).is_some_and(fits))
             || self.reserve.iter().any(|ship|
                 stock_deployable_hull(side, ship.kind, sources, queen)
                     .and_then(original_hull_supply).is_some_and(fits))
@@ -1807,8 +2052,9 @@ impl OwnedFreeplayFleet {
         let first_draft = next_draft;
         let title = if native { "Owned FreePlay fleet" } else { "Imported Unity FreePlay fleet" };
         let mut candidates = Vec::new();
-        for squad in self.squads.into_iter().filter(|squad| squad.side == side as i32 + 1) {
-            if let Some(cost) = imported_squad_supply(&squad, side, sources, queen, catalog) {
+        for mut squad in self.squads.into_iter().filter(|squad| squad.side == side as i32 + 1) {
+            squad.ships.retain(|ship| !is_freeplay_casualty(ship, &self.lost_hulls));
+            if let Some(cost) = imported_squad_supply(squad.ships.iter(), side, sources, queen, catalog) {
                 candidates.push((squad, cost));
             }
         }
@@ -1928,15 +2174,55 @@ fn original_hull_supply(hull: &Value) -> Option<u64> {
     hull["max_tsv"].as_u64().filter(|&tsv| tsv > 0)
 }
 
-fn imported_squad_supply(
-    squad: &SourceSquad, side: usize, sources: &super::OriginalGameSources, queen: Option<&Value>,
+fn reserve_squad_formation(
+    side: usize, id: i64, name: String, reserves: &[&ExternalFleetShip],
+    catalog: &bees_sim::ship_assets::ShipAssetCatalog,
+) -> io::Result<SourceSquad> {
+    let hulls = reserves.iter().map(|ship| {
+        let kind = catalog.by_type(ship.kind).ok_or_else(|| invalid("unknown reserve hull class"))?;
+        let size = catalog.sprite_size(ship.kind).ok_or_else(|| invalid("reserve hull has no sprite size"))?;
+        Ok((*ship, &kind.name, size))
+    }).collect::<io::Result<Vec<_>>>()?;
+    let mut ships = Vec::with_capacity(hulls.len());
+    let clearance = 2.0;
+    let mut y = 0.0;
+    for row in hulls.chunks(3) {
+        let width = row.iter().map(|(_, _, size)| size.x + clearance).sum::<f32>() - clearance;
+        let height = row.iter().map(|(_, _, size)| size.y).fold(0.0_f32, f32::max);
+        let mut x = -width / 2.0;
+        for (ship, class, size) in row {
+            ships.push(SourceShip {
+                fleet_id: Some(ship.id), ship_type: (*class).clone(),
+                offset: Some(Point { x: x + size.x / 2.0, y: y - height / 2.0 }),
+            });
+            x += size.x + clearance;
+        }
+        y -= height + clearance;
+    }
+    let center_y = (y + clearance) / 2.0;
+    for ship in &mut ships {
+        if let Some(offset) = &mut ship.offset { offset.y -= center_y; }
+    }
+    Ok(SourceSquad {
+        id: Some(id), name: Some(name), side: side as i32 + 1, ships,
+        chosen_shooting_strategy: None, cease_fire: None, is_matching_speed: None, color: None,
+    })
+}
+
+fn is_freeplay_casualty(ship: &SourceShip, lost: &HashSet<i64>) -> bool {
+    ship.fleet_id.is_some_and(|id| lost.contains(&id))
+}
+
+fn imported_squad_supply<'a>(
+    mut ships: impl Iterator<Item = &'a SourceShip>, side: usize,
+    sources: &super::OriginalGameSources, queen: Option<&Value>,
     catalog: &bees_sim::ship_assets::ShipAssetCatalog,
 ) -> Option<u64> {
-    squad.ships.iter().try_fold(0_u64, |total, ship| {
+    ships.try_fold(0_u64, |total, ship| {
         let kind = catalog.ships().iter().find(|kind| kind.name == ship.ship_type)?.ship_type;
         let unit = original_hull_supply(stock_deployable_hull(side, kind, sources, queen)?)?;
         total.checked_add(unit)
-    })
+    }).filter(|&total| total != 0)
 }
 
 fn stock_deployable_hull<'a>(
@@ -2004,6 +2290,7 @@ impl StockStartingSettings {
         Ok(OwnedFreeplayFleet {
             schema_version: 1, squads: Vec::new(), reserve,
             unity_history: None, native_supply: Some(self.supply_capacity), highest_saved_squad_id: 0,
+            lost_hulls: HashSet::new(),
         })
     }
 
