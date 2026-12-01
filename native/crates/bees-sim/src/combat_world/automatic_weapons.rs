@@ -27,6 +27,8 @@ pub struct AutomaticWeaponMeasurements {
     pub queue_builds: u64,
     pub distance_queries: u64,
     pub shots: u64,
+    #[serde(default)]
+    pub beam_target_restores: u64,
 }
 
 pub struct NativeAutomaticTurretStatus<'a> {
@@ -70,6 +72,8 @@ impl AutomaticTurret {
 }
 
 fn set_target(mount: &mut MountedTurret, target: i64, cease_fire: bool) {
+    // BeamCannon.SetTargetShip ignores fresh selections while its beam lives.
+    if mount.active_beam_projectile_id.is_some() { return; }
     mount.automatic_state_mut().target = Some(target);
     mount.eye_acquired_target(!cease_fire);
     // LaserBuilder.SetTargetShip activates the same clip for both subclasses.
@@ -108,6 +112,18 @@ impl CombatWorld {
     ) -> Result<bool, CombatWorldError> {
         self.automatic_weapon_measurements.target_queries += 1;
         self.is_ship_target_valid_in_range(ship_id, range, contacts.contains(target), target)
+    }
+
+    /// BeamCannon.Aim restores its fired-on ship after a targeting pass or
+    /// command clears TargetShip. The beam's existing damage reservation is
+    /// the source of that identity and expires with the same projectile.
+    pub(super) fn restore_automatic_beam_target(&mut self, mount: &mut MountedTurret) {
+        let Some(beam_id) = mount.active_beam_projectile_id else { return; };
+        if mount.automatic_state().target.is_some() { return; }
+        if let Some(lease) = self.reservations.held_by(beam_id) {
+            mount.automatic_state_mut().target = Some(lease.target_id);
+            self.automatic_weapon_measurements.beam_target_restores += 1;
+        }
     }
 
     pub(super) fn automatic_aim_point(&mut self, ship_id: i64, mount: &MountedTurret,
@@ -184,7 +200,8 @@ impl CombatWorld {
             if !self.choose_automatic_target(ship_id, mount, contacts, range, cease_fire)? { return Ok(false); }
         }
         if cease_fire { return Ok(false); }
-        let target = mount.automatic_state().target.expect("chosen source target");
+        // A live BeamCannon may have refused FireNext's candidate.
+        let Some(target) = mount.automatic_state().target else { return Ok(false); };
         if !self.automatic_target_valid(ship_id, contacts, range, target)? { return Ok(false); }
         if mount.state.is_aligned_with_target {
             mount.state.ready_to_fire = false;

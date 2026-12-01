@@ -71,6 +71,7 @@ pub struct StepCounts {
     pub special_weapon_body_hull_tests: u64,
     pub special_weapon_body_entries: u64,
     pub automatic_weapon_shots: u64,
+    pub beam_target_restores: u64,
     /// Authored RangeCollider work; separate from projectile collision pairs.
     pub weapon_range_grid_rebuilds: u64,
     /// Physical ship-range spatial queries skipped once a faction has no
@@ -153,6 +154,8 @@ pub struct Measurements {
     pub special_weapon_body_hull_tests: u64,
     pub special_weapon_body_entries: u64,
     pub automatic_weapon_shots: u64,
+    #[serde(default)]
+    pub beam_target_restores: u64,
     /// Authored RangeCollider work; separate from projectile collision pairs.
     pub weapon_range_grid_rebuilds: u64,
     /// Physical ship-range spatial queries skipped once a faction has no
@@ -236,6 +239,7 @@ impl Default for Measurements {
             special_weapon_body_hull_tests: 0,
             special_weapon_body_entries: 0,
             automatic_weapon_shots: 0,
+            beam_target_restores: 0,
             weapon_range_grid_rebuilds: 0,
             weapon_range_queries_skipped_no_enemies: 0,
             weapon_range_candidates: 0,
@@ -326,6 +330,7 @@ impl Measurements {
         self.special_weapon_body_hull_tests += counts.special_weapon_body_hull_tests;
         self.special_weapon_body_entries += counts.special_weapon_body_entries;
         self.automatic_weapon_shots += counts.automatic_weapon_shots;
+        self.beam_target_restores += counts.beam_target_restores;
         self.weapon_range_grid_rebuilds += counts.weapon_range_grid_rebuilds;
         self.weapon_range_queries_skipped_no_enemies += counts.weapon_range_queries_skipped_no_enemies;
         self.weapon_range_candidates += counts.weapon_range_candidates;
@@ -411,6 +416,7 @@ impl Measurements {
         self.special_weapon_body_hull_tests += other.special_weapon_body_hull_tests;
         self.special_weapon_body_entries += other.special_weapon_body_entries;
         self.automatic_weapon_shots += other.automatic_weapon_shots;
+        self.beam_target_restores += other.beam_target_restores;
         self.weapon_range_grid_rebuilds += other.weapon_range_grid_rebuilds;
         self.weapon_range_queries_skipped_no_enemies += other.weapon_range_queries_skipped_no_enemies;
         self.weapon_range_candidates += other.weapon_range_candidates;

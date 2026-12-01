@@ -866,11 +866,16 @@ impl CombatWorld {
                     let Some(mount) = mount else { continue };
                     mount.automatic.get_or_insert_with(|| Box::new(Default::default())).command_changed(inputs.command_key);
                     if runtime.cease_fire || mount.manual_target.is_some() { continue; }
+                    self.restore_automatic_beam_target(mount);
                     let range = mount.world_range(pose, initial_heading, runtime.last_hull_rotation)?;
                     automatic_points[slot] = self.automatic_aim_point(ship_id, mount, &runtime.range_contacts[slot], range)?;
                     aiming_at_asteroid[slot] = automatic_points[slot].is_some() &&
                         mount.automatic_state().target.is_none();
-                    if automatic_points[slot].is_none() {
+                    if automatic_points[slot].is_none() &&
+                        !matches!(mount.spec.fire_pattern, NativeFirePattern::BeamCannon)
+                    {
+                        // Unlike ordinary turrets, an idle BeamCannon returns
+                        // to its hull heading without scanning for alternatives.
                         for &target in runtime.range_contacts[slot].ids() {
                             if self.automatic_target_valid(ship_id, &runtime.range_contacts[slot], range, target)? {
                                 has_valid_targets[slot] = true;
@@ -941,12 +946,14 @@ impl CombatWorld {
                             if let Some(target) = mount.manual_target.or(automatic_points[slot]) {
                                 mount.state.target_world = target;
                                 mount.state.aim_at_point(position, dt);
-                            } else if !automatic || !has_valid_targets[slot] {
-                                let (rotation, _) = crate::geometry::timed_turret_rotation(
-                                    mount.state.rotation_degrees, heading, mount.spec.rotation_rate, dt);
-                                mount.state.rotation_degrees = rotation;
+                            } else if mount.active_beam_projectile_id.is_none() {
+                                if !automatic || !has_valid_targets[slot] {
+                                    let (rotation, _) = crate::geometry::timed_turret_rotation(
+                                        mount.state.rotation_degrees, heading, mount.spec.rotation_rate, dt);
+                                    mount.state.rotation_degrees = rotation;
+                                }
                                 mount.state.is_aligned_with_target = false;
-                            } else { mount.state.is_aligned_with_target = false; }
+                            }
                         },
                     }
                 }

@@ -6106,6 +6106,7 @@ impl CombatWorld {
             special_weapon_body_hull_tests: self.special_weapon_measurements.body_hull_tests - special_before.body_hull_tests,
             special_weapon_body_entries: self.special_weapon_measurements.body_entries - special_before.body_entries,
             automatic_weapon_shots: self.automatic_weapon_measurements.shots - automatic_before.shots,
+            beam_target_restores: self.automatic_weapon_measurements.beam_target_restores - automatic_before.beam_target_restores,
             integrated_bodies: physics_counts.integrated_bodies,
             navigation_lookups_skipped,
             steering_lookups_skipped,
