@@ -115,8 +115,12 @@ pub(super) fn run(
                     vec!["Commander profile and unlocks imported.".into()]
                 }
                 2 => {
-                    bees_host::presentation::import_unity_controls(&controls)?;
-                    vec!["Keyboard shortcuts imported.".into()]
+                    let skipped = bees_host::presentation::import_unity_controls_for_profile(
+                        &controls, Some(save_root),
+                    )?;
+                    let mut details = vec!["Keyboard shortcuts imported.".into()];
+                    if skipped != 0 { details.push(format!("Used defaults for {skipped} unsupported shortcuts.")); }
+                    details
                 }
                 3 => {
                     unity_freeplay::OwnedFreeplayFleet::import(FleetFiles { fleet: &fleet, squads: &squads }, save_root)?;

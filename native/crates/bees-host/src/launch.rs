@@ -2189,7 +2189,7 @@ const USAGE: &str = "Usage: bees [play|run|serve] <run.json> [--output-dir <new-
        bees campaign <catalog.json> --output-dir <battle-runs> --all
        bees campaign <catalog.json> --output-dir <battle-runs> --mission <mission-id> --serve
        bees replay-campaign <campaign-replay-setup.json> --output-dir <new-dir> --replay-inputs <player-inputs.jsonl>
-       bees import-unity-controls <user-settings.json>
+       bees import-unity-controls <user-settings.json> [--output-dir <library-saves>]
        bees import-unity-progress <user-progress.json> --output-dir <library-saves>
        bees import-unity-freeplay <levels.json> (--level <id> | --all) --output-dir <library-saves> [--template <run.json>] [--campaign-catalog <catalog.json>] [--keep-template-obstacles] [--starting-settings <starting-settings.json>] [--enemy-squads <squads.json> --enemy-fleet <fleet.json>]
            [--unity-configuration <configuration.json>] [--collision-matrix <collision-matrix.json>]
@@ -2790,8 +2790,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     #[cfg(feature = "client")]
     if first == "import-unity-controls" {
         let file = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
+        let profile = match args.next() {
+            None => None,
+            Some(flag) if flag == "--output-dir" => Some(PathBuf::from(
+                args.next().ok_or_else(|| invalid(USAGE))?,
+            )),
+            _ => return Err(invalid(USAGE).into()),
+        };
         if args.next().is_some() { return Err(invalid(USAGE).into()); }
-        bees_host::presentation::import_unity_controls(&file)?;
+        bees_host::presentation::import_unity_controls_for_profile(&file, profile.as_deref())?;
         return Ok(());
     }
     if first == "import-unity-progress" {

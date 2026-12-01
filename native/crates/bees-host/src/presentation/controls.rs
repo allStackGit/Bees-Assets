@@ -255,6 +255,10 @@ impl UnityHotkeys {
 }
 
 pub fn import_unity_controls(path: &Path) -> io::Result<()> {
+    import_unity_controls_for_profile(path, None).map(|_| ())
+}
+
+pub fn import_unity_controls_for_profile(path: &Path, profile_root: Option<&Path>) -> io::Result<usize> {
     #[derive(Deserialize)]
     struct Source {
         #[serde(rename = "HotKeys")]
@@ -282,7 +286,7 @@ pub fn import_unity_controls(path: &Path) -> io::Result<()> {
         }
         codes.insert(action, keys);
     }
-    let mut controls = NativeControls::load()?;
+    let mut controls = NativeControls::load_for_profile(profile_root)?;
     if controls.settings_unreadable {
         return Err(io::Error::new(io::ErrorKind::InvalidData,
             "existing native controls must be readable before importing"));
@@ -290,10 +294,10 @@ pub fn import_unity_controls(path: &Path) -> io::Result<()> {
     controls.unity = UnityHotkeys::parse(codes)?;
     controls.save()?;
     println!("Imported Unity controls into {}", controls.path.display());
-    for action in skipped {
+    for action in &skipped {
         eprintln!("Kept default for unsupported Unity binding: {action}");
     }
-    Ok(())
+    Ok(skipped.len())
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -409,26 +413,31 @@ pub(crate) struct NativeControls {
     notice: String,
 }
 
-impl NativeControls {
-    pub(crate) fn load() -> io::Result<Self> {
-        Self::load_for_profile(None)
+fn inherited_settings_path<'a>(profile: &'a Path, legacy: Option<&'a Path>) -> &'a Path {
+    if let Some(legacy) = legacy {
+        if fs::symlink_metadata(profile).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
+            return legacy;
+        }
     }
+    profile
+}
 
+impl NativeControls {
     pub(crate) fn load_for_profile(profile_root: Option<&Path>) -> io::Result<Self> {
         let controls_override = std::env::var_os("BEES_NATIVE_CONTROLS");
-        let path = if let Some(path) = &controls_override {
-            PathBuf::from(path)
-        } else {
-            let root = std::env::var_os("XDG_CONFIG_HOME")
-                .map(PathBuf::from)
+        let legacy_path = controls_override.as_ref().map(PathBuf::from).or_else(||
+            std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from)
                 .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))
                 .or_else(|| std::env::var_os("HOME")
                     .map(|home| PathBuf::from(home).join(".config")))
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound,
-                    "no XDG_CONFIG_HOME, APPDATA or HOME for native controls"))?;
-            root.join("bees-native").join("controls.json")
-        };
-        let (keys, unity, notice, settings_unreadable) = match Self::load_keys(&path) {
+                .map(|root| root.join("bees-native").join("controls.json"))
+        );
+        let scope = profile_root.filter(|_| controls_override.is_none());
+        let path = scope.map(|root| root.join("controls.json")).or_else(|| legacy_path.clone())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound,
+                "no profile folder, XDG_CONFIG_HOME, APPDATA or HOME for native controls"))?;
+        let load_keys_path = inherited_settings_path(&path, legacy_path.as_deref());
+        let (keys, unity, notice, settings_unreadable) = match Self::load_keys(load_keys_path) {
             Ok((keys, unity)) => {
                 let notice = if unity.chords.is_empty() {
                     "Select an action, press Enter, then press a letter"
@@ -437,20 +446,19 @@ impl NativeControls {
             }
             Err(error) => {
                 eprintln!("Using default native controls: {error}");
-                (Self::default_keys(), UnityHotkeys::default(),
-                    "Saved controls could not be read. Delete restores defaults.".into(), true)
+                let owned_file_unreadable = load_keys_path == path.as_path();
+                let notice = if owned_file_unreadable {
+                    "Saved controls could not be read. Delete restores defaults."
+                } else {
+                    "Previous controls could not be read. Using defaults."
+                };
+                (Self::default_keys(), UnityHotkeys::default(), notice.into(), owned_file_unreadable)
             }
         };
-        let legacy_view_path = path.with_extension("camera.json");
-        let view_preferences_path = profile_root.filter(|_| controls_override.is_none())
-            .map(|root| root.join("battle-view-settings.json"))
-            .unwrap_or_else(|| legacy_view_path.clone());
-        // Before the profile gets its first native edit, inherit existing
-        // standalone controls. Once saved, that profile owns its choices.
-        let load_view_path = match fs::symlink_metadata(&view_preferences_path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => &legacy_view_path,
-            _ => &view_preferences_path,
-        };
+        let legacy_view_path = legacy_path.as_ref().map(|path| path.with_extension("camera.json"));
+        let view_preferences_path = scope.map(|root| root.join("battle-view-settings.json"))
+            .unwrap_or_else(|| path.with_extension("camera.json"));
+        let load_view_path = inherited_settings_path(&view_preferences_path, legacy_view_path.as_deref());
         let mut camera = BattleViewPreferences::load(load_view_path);
         if camera.render_fps.is_some_and(|fps| !matches!(fps, 30 | 60 | 120)) {
             eprintln!("Invalid native render cap; using the original game default");
