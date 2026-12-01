@@ -177,6 +177,34 @@ namespace Assets.Scripts.Scenes
         {
             DeselectButton();
         }
+
+        public void ExportNativeSave()
+        {
+            DeselectButton();
+            if (!IsFinalized || ConfigData.IsLoadingUserData || !ConfigData.IsAllUserDataLoaded)
+            {
+                new Dialogue(DialoguePrefab, "Save still loading",
+                    "Wait for your player save to finish loading, then try again.",
+                    new List<string> { "Back" }, new List<UnityAction>()).Show();
+                return;
+            }
+
+            try
+            {
+                string folder = NativeSaveExport.Export();
+                new Dialogue(DialoguePrefab, "Save exported",
+                    "In Bees Native, choose Import Unity Saves and open this folder:\n" + folder,
+                    new List<string> { "Copy folder path", "Done" },
+                    new List<UnityAction> { () => GUIUtility.systemCopyBuffer = folder }).Show();
+            }
+            catch (Exception error)
+            {
+                Debug.LogError($"Could not export the Unity save: {error}");
+                new Dialogue(DialoguePrefab, "Save export failed",
+                    "Check that your Documents folder is writable, then try again.",
+                    new List<string> { "Back" }, new List<UnityAction>(), playErrorSoundOnShow: true).Show();
+            }
+        }
         public void GoToTrainingRoom(string side)
         {
             DeselectButton();
