@@ -411,6 +411,17 @@ impl NativeEpisodeRewardCoordinator {
         Ok(())
     }
 
+    pub fn add_initial_terrain_discovery(
+        &mut self, mining: i32, statics: i32,
+    ) -> Result<(), NativeEpisodeRewardError> {
+        if let EpisodeMode::Training(training) = &mut self.mode {
+            let discovery = training.discovery.as_mut()
+                .ok_or(NativeEpisodeRewardError::DiscoveryNotConfigured)?;
+            discovery.add_initial_terrain(mining, statics)?;
+        }
+        Ok(())
+    }
+
     /// Call only from source-verified learned sightings, never ordinary
     /// nearby geometry. Native encounters, misses and weapon hits all
     /// consume the SAME bounded positive/negative shaping budget.

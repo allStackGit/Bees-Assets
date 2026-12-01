@@ -4127,8 +4127,10 @@ impl CombatWorld {
     pub fn spawn_next_authored_box_obstacle(
         &mut self, catalog: &BoxObstacleCatalog, prefab_name: &str,
         pose: Pose, corners: [Vec2; 4],
-    ) -> Result<(), CombatWorldError> {
-        self.spawn_authored_box_obstacle(catalog, prefab_name, self.next_entity_id, pose, corners)
+    ) -> Result<i64, CombatWorldError> {
+        let id = self.next_entity_id;
+        self.spawn_authored_box_obstacle(catalog, prefab_name, id, pose, corners)?;
+        Ok(id)
     }
 
     /// Spawn the standalone authored concave Polygon Obstacle without

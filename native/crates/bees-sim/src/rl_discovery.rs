@@ -105,6 +105,24 @@ impl EpisodeDiscoveryLedger {
         self.sightings.measurements()
     }
 
+    /// The same World generator that installs initial terrain supplies its
+    /// authored amounts before the first visibility pass of this episode.
+    pub fn add_initial_terrain(&mut self, mining: i32, statics: i32) -> Result<(), DiscoveryError> {
+        if mining < 0 || statics < 0 || self.measurements().first != 0 {
+            return Err(DiscoveryError::InvalidValue);
+        }
+        let mut baselines = self.baselines;
+        for side in &mut baselines {
+            for (kind, value) in [(DiscoveryKind::MiningAsteroid, mining),
+                                  (DiscoveryKind::StaticObstacle, statics)] {
+                let baseline = &mut side[kind.index()];
+                *baseline = baseline.checked_add(value).ok_or(DiscoveryError::InvalidValue)?;
+            }
+        }
+        self.baselines = baselines;
+        Ok(())
+    }
+
     /// The Level supplies verified sighting ID and source TSV/SizeClass.
     /// A duplicate remains a duplicate even when the object moves away
     /// and re-enters detection range. Collision asteroids use a convergent

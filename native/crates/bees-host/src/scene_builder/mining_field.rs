@@ -49,11 +49,12 @@ fn load_palette() -> Option<Vec<MiningPrototype>> {
 
 pub(super) fn spawn(
     world: &mut CombatWorld, random: &mut RandomStream, bounds: Aabb, half: Vec2,
-) -> Result<(), CombatWorldError> {
+) -> Result<i32, CombatWorldError> {
     let palette = PALETTE.get_or_init(load_palette).as_ref()
         .ok_or(CombatWorldError::InvalidObstacle)?;
     let inset = Vec2::new(half.x - 64.0, half.y - 64.0);
     let count = 1 + random.next_below(5);
+    let mut discovery: i32 = 0;
     for _ in 0..count {
         let prototype = &palette[random.next_below(palette.len() as u64) as usize];
         let position = random_coordinate(random, bounds, inset);
@@ -61,6 +62,7 @@ pub(super) fn spawn(
             Pose { position, rotation_degrees: prototype.rotation_degrees },
             prototype.layer, prototype.health, Arc::clone(&prototype.outline),
         )?;
+        discovery = discovery.checked_add(prototype.health).ok_or(CombatWorldError::InvalidObstacle)?;
     }
-    Ok(())
+    Ok(discovery)
 }

@@ -28,13 +28,14 @@ pub(super) fn random_coordinate(random: &mut RandomStream, bounds: Aabb, extent:
 
 pub(super) fn spawn(
     world: &mut CombatWorld, random: &mut RandomStream, bounds: Aabb, catalog: &BoxObstacleCatalog,
-) -> Result<(), CombatWorldError> {
+) -> Result<Vec<(i64, i32)>, CombatWorldError> {
     const PREFAB: &str = "_Obstacle Prefab";
     let asset = catalog.by_name(PREFAB).ok_or(CombatWorldError::InvalidObstacle)?;
     let ShipShape::Box { offset, half_extents } = &asset.shape else {
         return Err(CombatWorldError::InvalidObstacle);
     };
     let half_map = (bounds.max - bounds.min) * 0.5;
+    let mut values = Vec::new();
     let mut index = 0;
     // The original for loop samples its stop condition again on every iteration.
     while index < 1 + random.next_below(10) {
@@ -47,13 +48,14 @@ pub(super) fn spawn(
         let y = offset.y * height;
         let w = half_extents.x * width;
         let h = half_extents.y * height;
-        world.spawn_next_authored_box_obstacle(catalog, PREFAB, Pose {
+        let id = world.spawn_next_authored_box_obstacle(catalog, PREFAB, Pose {
             position, rotation_degrees: asset.default_pose.rotation_degrees,
         }, [
             Vec2::new(x-w, y-h), Vec2::new(x+w, y-h),
             Vec2::new(x+w, y+h), Vec2::new(x-w, y+h),
         ])?;
+        values.push((id, asset.authored_health.max(1)));
         index += 1;
     }
-    Ok(())
+    Ok(values)
 }

@@ -56,6 +56,9 @@ pub trait NativeLevelRewardMetadata {
     fn damage_metadata(&self, ship_id: i64) -> Option<DamageRewardMetadata>;
     fn current_mined_tsv(&self, ship_id: i64) -> Option<i32>;
 
+    /// Install source values for the actual fixed obstacles generated at setup.
+    fn register_generated_static_discovery(&mut self, _values: &[(i64, i32)]) {}
+
     /// Add the exact native mining yield to the saved
     /// FleetShip.MineralsMinedThisLevel and return its new absolute value.
     /// This must equal CombatWorld's already-applied provisional total:

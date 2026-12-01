@@ -4,7 +4,7 @@
 //! owning Level. No training-only combat state or guesswork is introduced.
 
 use std::num::NonZeroU32;
-use bees_gameplay::episode::NativeEpisodeRewardCoordinator;
+use bees_gameplay::episode::{NativeEpisodeRewardCoordinator, NativeEpisodeRewardError};
 use bees_gameplay::level_events::{NativeLevelEventProcessor, NativeLevelEventError};
 use bees_gameplay::group_rewards::{NativeGroupRewardDelivery, GroupRewardError};
 use bees_gameplay::level_rules::{
@@ -263,6 +263,7 @@ pub enum NativeSceneBuildError {
     Group(GroupRewardError),
     GroupConfiguration(NativeLevelEventError),
     InitialMining(NativeLevelEventError),
+    InitialDiscovery(NativeEpisodeRewardError),
     CampaignDialogue(NativeLevelEventError),
     CollisionAsteroidTimer(&'static str),
 }
@@ -502,10 +503,16 @@ impl NativeSceneAssets {
             state.configure_campaign_dialogue(dialogue).map_err(NativeSceneBuildError::CampaignDialogue)?;
         }
         let mut world = World::new(authored.world_id, authored.seed, state);
+        let mut static_discovery = 0_i32;
         if authored.randomize_static_obstacles {
-            freeplay_terrain::spawn(&mut world.state.combat, &mut world.random,
+            let values = freeplay_terrain::spawn(&mut world.state.combat, &mut world.random,
                 authored.broadphase_bounds, self.box_catalog(),
             ).map_err(NativeSceneBuildError::Combat)?;
+            static_discovery = values.iter().try_fold(0_i32, |total, (_, value)|
+                total.checked_add(*value)).ok_or(
+                    NativeSceneBuildError::Combat(CombatWorldError::InvalidObstacle),
+                )?;
+            world.state.metadata.register_generated_static_discovery(&values);
         }
         if let Some(timer) = authored.collision_asteroid_timer {
             world.state.configure_collision_asteroid_timer(timer, &mut world.random)
@@ -516,12 +523,18 @@ impl NativeSceneAssets {
                 &mut world.random,
             ).map_err(NativeSceneBuildError::Combat)?;
         }
-        if authored.randomize_mining_asteroids {
+        let mining_discovery = if authored.randomize_mining_asteroids {
             let (bounds, half) = authored.spawn_map_geometry.unwrap_or_else(|| (
                 authored.broadphase_bounds,
                 (authored.broadphase_bounds.max - authored.broadphase_bounds.min) * 0.5,
             ));
-            mining_field::spawn(&mut world.state.combat, &mut world.random, bounds, half).map_err(NativeSceneBuildError::Combat)?;
+            mining_field::spawn(&mut world.state.combat, &mut world.random, bounds, half)
+                .map_err(NativeSceneBuildError::Combat)?
+        } else { 0 };
+        if static_discovery != 0 || mining_discovery != 0 {
+            world.state.events.episode_mut().add_initial_terrain_discovery(
+                mining_discovery, static_discovery,
+            ).map_err(NativeSceneBuildError::InitialDiscovery)?;
         }
         // Build the Level's pathfinding clearance from the same authored
         // physical objects that gameplay and rendering use. Once at world

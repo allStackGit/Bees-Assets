@@ -1086,6 +1086,10 @@ impl NativePolicyOnlyMetadata {
 }
 
 impl NativeLevelRewardMetadata for NativePolicyOnlyMetadata {
+    fn register_generated_static_discovery(&mut self, values: &[(i64, i32)]) {
+        self.source_static_discovery_values.extend(values.iter().copied());
+    }
+
     fn register_scout_beacons(
         &mut self, world: &CombatWorld, events: &[CombatEvent],
     ) -> Result<(), CombatPerceptionError> {

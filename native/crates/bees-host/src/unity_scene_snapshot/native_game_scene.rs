@@ -1353,13 +1353,8 @@ impl NativePhysicalScene {
             }
         }
 
-        if raw.randomize_mining_asteroids && (!raw.activate_mining ||
-            !raw.mining_asteroids.is_empty() || raw.policy_episode.is_some())
-        {
-            return Err(invalid("random mining requires enabled mining and an unfrozen, unplaced field"));
-        }
-        if raw.randomize_static_obstacles && raw.policy_episode.is_some() {
-            return Err(invalid("random terrain requires an unfrozen discovery baseline"));
+        if raw.randomize_mining_asteroids && (!raw.activate_mining || !raw.mining_asteroids.is_empty()) {
+            return Err(invalid("random mining requires enabled mining and an unplaced field"));
         }
         let mut world_ids = ship_sides.keys().copied().collect::<HashSet<_>>();
         world_ids.extend(special_weapon_ids.iter().copied());
