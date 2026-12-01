@@ -17,13 +17,17 @@ import sys
 import tempfile
 
 from author_original_unity_level import author
+from native_release_stock import (
+    CARRIER_STOCK_KEYS, stock_collision_matrix, stock_configuration, stock_starting_settings,
+)
 from native_training_artifacts import atomic_json, file_sha256, sync_directory
 
 
 def load_manifest(path: Path) -> dict:
     manifest = json.loads(path.read_text(encoding="utf-8"))
     if (not isinstance(manifest, dict) or
-            set(manifest) != {"schema_version", "physics_matrix", "missions"} or
+            not {"schema_version", "physics_matrix", "missions"} <= manifest.keys() or
+            set(manifest) - {"schema_version", "physics_matrix", "missions", "stock_freeplay"} or
             manifest["schema_version"] != 1 or
             not isinstance(manifest["physics_matrix"], str) or
             not manifest["physics_matrix"] or
@@ -46,7 +50,72 @@ def load_manifest(path: Path) -> dict:
                 ("deferred_hivemind" in mission and
                  type(mission["deferred_hivemind"]) is not bool)):
             raise ValueError(f"Original mission {index} lacks a required physical source or has unknown fields")
+    if "stock_freeplay" in manifest:
+        stock = manifest["stock_freeplay"]
+        if (not isinstance(stock, dict) or
+                set(stock) != {"configuration", "starting_settings"} or
+                any(not isinstance(value, str) or not value.strip() for value in stock.values())):
+            raise ValueError("original stock FreePlay needs Unity configuration and starting-settings paths")
     return manifest
+
+
+def frozen_stock_freeplay(
+    base: Path, stock: dict, collision_matrix: Path,
+) -> tuple[dict, dict[Path, str]]:
+    paths = {role: (base / path).resolve(strict=True) for role, path in stock.items()}
+    paths["collision_matrix"] = collision_matrix
+    frozen = {}
+    captured = {}
+    for role, path in paths.items():
+        if not path.is_file():
+            raise ValueError(f"original stock FreePlay {role} must be a source file")
+        raw = path.read_bytes()
+        captured[path] = hashlib.sha256(raw).hexdigest()
+        frozen[role] = json.loads(raw.decode("utf-8-sig"))
+    configuration = stock_configuration(frozen["configuration"])
+    if any(key not in configuration for key in CARRIER_STOCK_KEYS):
+        raise ValueError("original stock FreePlay configuration is missing Carrier deck capacity")
+    if not isinstance(frozen["starting_settings"], dict):
+        raise ValueError("original FreePlay starting settings must be a JSON object")
+    starting = dict(frozen["starting_settings"])
+    limit = frozen["configuration"].get("MaxSquadSize")
+    if limit is not None:
+        if "MaxSquadSize" in starting and starting["MaxSquadSize"] != limit:
+            raise ValueError("original FreePlay sources disagree on MaxSquadSize")
+        starting["MaxSquadSize"] = limit
+    starting = stock_starting_settings(starting)
+    native_assets = Path(__file__).resolve().parents[1] / "assets"
+    types = {
+        ship["name"]: ship["ship_type"]
+        for ship in json.loads((native_assets / "ship-colliders.json").read_text(encoding="utf-8"))["ships"]
+    }
+    sides = {
+        ship["ship_type"]: ship["side"]
+        for ship in json.loads((native_assets / "unity-freeplay-hulls.json").read_text(encoding="utf-8"))["ships"]
+    }
+    for side, role in enumerate(("BeeStartingShips", "HumanStartingShips"), start=1):
+        for entry in starting[role]:
+            for name in entry:
+                if name not in types or sides.get(types[name], side) != side:
+                    raise ValueError(f"original FreePlay has an invalid {role} hull: {name}")
+    return {
+        "configuration": configuration,
+        "collision_matrix": stock_collision_matrix(frozen["collision_matrix"]),
+        "starting_settings": starting,
+    }, captured
+
+
+def write_stock_freeplay(root: Path, stock: dict) -> tuple[dict, dict]:
+    references = {}
+    digests = {}
+    assets = root / "stock-freeplay"
+    assets.mkdir()
+    for role, data in stock.items():
+        path = assets / f"{role.replace('_', '-')}.json"
+        atomic_json(path, data)
+        references[role] = path.relative_to(root).as_posix()
+        digests[role] = file_sha256(path)
+    return references, digests
 
 
 def author_collection(source_manifest: Path, destination: Path,
@@ -73,6 +142,11 @@ def author_collection(source_manifest: Path, destination: Path,
     absolute = lambda name: (base / name).resolve(strict=True)
     collision_matrix = absolute(configuration["physics_matrix"])
     collision_matrix_sha = file_sha256(collision_matrix)
+    stock_assets, stock_sources = frozen_stock_freeplay(
+        base, configuration["stock_freeplay"], collision_matrix,
+    ) if "stock_freeplay" in configuration else ({}, {})
+    if stock_sources.get(collision_matrix, collision_matrix_sha) != collision_matrix_sha:
+        raise ValueError("stock FreePlay and the original missions captured different collision matrices")
     destination = destination.resolve()
     if (not destination.parent.is_dir() or
             destination.exists() or destination.is_symlink()):
@@ -84,6 +158,7 @@ def author_collection(source_manifest: Path, destination: Path,
     ) as directory:
         stage = Path(directory) / "complete"
         stage.mkdir()
+        stock_references, stock_digests = write_stock_freeplay(stage, stock_assets) if stock_assets else ({}, {})
         for index, mission in enumerate(configuration["missions"], start=1):
             script = mission.get("ai_tactics")
             if script is not None and script not in (
@@ -158,6 +233,7 @@ def author_collection(source_manifest: Path, destination: Path,
                         else f"native-library-{first // 100 + 1:03d}.json")
             atomic_json(stage / filename, {
                 "library_schema": 1, "games": entries,
+                **({"stock_freeplay": stock_references} if stock_references else {}),
             })
             library_files.append({
                 "path": filename,
@@ -173,6 +249,10 @@ def author_collection(source_manifest: Path, destination: Path,
             "physics_matrix_sha256": collision_matrix_sha,
             "missions": authored,
             "native_game_libraries": library_files,
+            **({"stock_freeplay": {
+                role: {"path": path, "sha256": stock_digests[role]}
+                for role, path in stock_references.items()
+            }} if stock_references else {}),
         }
         # A requested original Campaign is part of the SAME publish
         # transaction as its immutable source missions and standalone
@@ -183,11 +263,12 @@ def author_collection(source_manifest: Path, destination: Path,
         atomic_json(stage / "collection-receipt.json", suite)
         if original_campaign_options is not None:
             published = publish_original_campaign(
-                stage, original_campaign_options,
+                stage, original_campaign_options, stock_assets,
             )
             suite["native_game_libraries"][0]["sha256"] = (
                 published["native_library_sha256"]
             )
+            suite["native_game_libraries"][0]["game_count"] = published["native_library_games"]
             suite["original_campaign"] = published
             if original_challenge_options is not None:
                 challenge = publish_original_challenge(
@@ -196,6 +277,7 @@ def author_collection(source_manifest: Path, destination: Path,
                 suite["native_game_libraries"][0]["sha256"] = (
                     challenge["native_library_sha256"]
                 )
+                suite["native_game_libraries"][0]["game_count"] = challenge["native_library_games"]
                 suite["original_challenge"] = challenge
                 # The Challenge installer updates the one native root
                 # menu atomically. Its new receipt is the final collection
@@ -209,6 +291,10 @@ def author_collection(source_manifest: Path, destination: Path,
                 suite["original_campaign"]["native_library_games"] = (
                     challenge["native_library_games"]
                 )
+        if (file_sha256(source_manifest) != manifest_sha or
+                file_sha256(collision_matrix) != collision_matrix_sha or
+                any(file_sha256(path) != digest for path, digest in stock_sources.items())):
+            raise ValueError("original campaign or stock FreePlay source changed before publication")
         sync_directory(stage)
         if destination.exists() or destination.is_symlink():
             raise FileExistsError("Original campaign collection destination was claimed")
@@ -235,7 +321,7 @@ CAMPAIGN_VALUE_FLAGS = frozenset({
 CAMPAIGN_BOOL_FLAGS = frozenset({"--persist-enemy-losses"})
 
 
-def publish_original_campaign(collection: Path, options_file: Path) -> dict:
+def publish_original_campaign(collection: Path, options_file: Path, stock_assets: dict) -> dict:
     """Package real captured missions under the canonical native career."""
     collection = collection.resolve(strict=True)
     options_file = options_file.resolve(strict=True)
@@ -362,17 +448,21 @@ def publish_original_campaign(collection: Path, options_file: Path) -> dict:
             **item,
             "config": (Path("original-campaign") / reference).as_posix(),
         })
+    if stock_assets:
+        campaign_menu["stock_freeplay"], _ = write_stock_freeplay(published, stock_assets)
+        atomic_json(library_path, campaign_menu)
     all_games = [*mounted, *menu["games"]]
     if (len(all_games) > 100 or
             len({item.get("id") for item in all_games}) != len(all_games)):
         raise ValueError("native root game menu has duplicate IDs or exceeds 100 entries")
-    atomic_json(menu_path, {"library_schema": 1, "games": all_games})
+    atomic_json(menu_path, {**menu, "games": all_games})
     collection_receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
     collections = collection_receipt.get("native_game_libraries")
     if (not isinstance(collections, list) or not collections or
             collections[0].get("path") != "native-library.json"):
         raise ValueError("original campaign collection lost its pinned root game library")
     collections[0]["sha256"] = file_sha256(menu_path)
+    collections[0]["game_count"] = len(all_games)
     atomic_json(receipt_path, collection_receipt)
     result = {
         "schema_version": 1,
@@ -509,6 +599,7 @@ def publish_original_challenge(collection: Path, options_file: Path) -> dict:
                 for entry in installed["games"]) != 1):
         raise ValueError("original native Challenge is absent from the unified game menu")
     source_receipt["native_game_libraries"][0]["sha256"] = file_sha256(library_path)
+    source_receipt["native_game_libraries"][0]["game_count"] = len(installed["games"])
     atomic_json(receipt_path, source_receipt)
     link_path = collection / "campaign-link-receipt.json"
     campaign_link = json.loads(link_path.read_text(encoding="utf-8"))
