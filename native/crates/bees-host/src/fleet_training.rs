@@ -4,9 +4,10 @@
 //! bootstrap, optimizer, holdout and publication remain solely owned by the
 //! Python trainer. A job gets one private output tree and one process.
 
+use std::collections::HashSet;
 use std::env;
 use std::error::Error;
-use std::fs::{self, OpenOptions, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -32,7 +33,147 @@ fn choose_count(label: &str, choices: &[u32]) -> Result<Option<u32>, Box<dyn Err
         .map(|index| choices[index]))
 }
 
-fn archived_battles(save_root: &Path) -> Result<Vec<(PathBuf, String)>, Box<dyn Error>> {
+struct TrainingBattle {
+    path: PathBuf,
+    title: String,
+    freeplay: Option<super::SavedFreeplayLevel>,
+}
+
+impl TrainingBattle {
+    fn source_kind(&self) -> &'static str {
+        if self.freeplay.is_some() { "freeplay" } else { "fleet_skirmish" }
+    }
+}
+
+fn bounded_file(path: &Path, max_bytes: u64) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta|
+        meta.file_type().is_file() && meta.len() <= max_bytes
+    )
+}
+
+fn freeplay_training_run(run: &super::RunConfig) -> bool {
+    super::can_archive_named_freeplay_level(run) &&
+        !super::uses_fish_tank_score(run) &&
+        (1..=64).contains(&run.episodes_per_world) &&
+        run.levels[0].freeplay_deployment.is_none() &&
+        run.levels[0].freeplay_opponent_deployment.is_none() &&
+        run.levels[0].freeplay_commander_side.is_none()
+}
+
+fn freeplay_candidate(path: &Path) -> bool {
+    bounded_file(path, 1024 * 1024) && fs::read(path).ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .is_some_and(|run| freeplay_training_run(&run))
+}
+
+fn archived_freeplay(save_root: &Path) -> Result<Vec<TrainingBattle>, Box<dyn Error>> {
+    let mut candidates = Vec::new();
+    let mut seen = HashSet::new();
+    for level in super::list_saved_freeplay_levels(save_root)? {
+        let path = if level.schema_version == 3 {
+            save_root.join("saved-levels").join(&level.source_config)
+        } else {
+            level.source_config.clone()
+        };
+        if freeplay_candidate(&path) && seen.insert(path.clone()) {
+            candidates.push(TrainingBattle { path, title: level.name.clone(), freeplay: Some(level) });
+        }
+    }
+    let root = save_root.join("battles").join(super::SAVED_FREEPLAY_ROSTER_GAME_ID);
+    let entries = match fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(candidates),
+        Err(error) => return Err(error.into()),
+    };
+    let mut recorded = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() { continue; }
+        let folder = entry.path();
+        let marker = folder.join("native-quick-battle-start.json");
+        if !bounded_file(&marker, 65536) { continue; }
+        let Ok(start) = super::QuickBattleStart::load(&marker) else { continue; };
+        let Ok(path) = super::generated_round_source(&root, &start) else { continue; };
+        // Rematches pin the same start as their original numbered archive.
+        let Ok(folder) = folder.canonicalize() else { continue; };
+        if path.parent() != Some(folder.as_path()) || start.remote_host ||
+            start.assets_sha256.is_none() || !freeplay_candidate(&path) || !seen.insert(path.clone())
+        {
+            continue;
+        }
+        let Some(assets_sha256) = start.assets_sha256 else { continue; };
+        let title = format!("FreePlay  |  {}", entry.file_name().to_string_lossy());
+        let level = super::SavedFreeplayLevel {
+            schema_version: 1,
+            name: title.clone(),
+            source_config: path.clone(),
+            source_sha256: start.source_sha256,
+            assets_sha256,
+            commander_side: None,
+            unity_import_sha256: None,
+        };
+        recorded.push(TrainingBattle { path, title, freeplay: Some(level) });
+    }
+    recorded.sort_unstable_by(|a, b| b.path.cmp(&a.path));
+    candidates.extend(recorded);
+    Ok(candidates)
+}
+
+struct FrozenTrainingBattle {
+    run: Value,
+    assets: Vec<(PathBuf, Vec<u8>)>,
+}
+
+impl FrozenTrainingBattle {
+    fn load(save_root: &Path, level: &super::SavedFreeplayLevel) -> Result<Self, Box<dyn Error>> {
+        let source = super::verify_saved_freeplay_level(save_root, level)?;
+        let bytes = fs::read(&source)?;
+        if format!("{:x}", Sha256::digest(&bytes)) != level.source_sha256 {
+            return Err(invalid("saved FreePlay Level changed during training selection").into());
+        }
+        let run: super::RunConfig = serde_json::from_slice(&bytes)?;
+        if !freeplay_training_run(&run) {
+            return Err(invalid("saved FreePlay Level is not an authored training battle").into());
+        }
+        let root = source.parent().ok_or_else(|| invalid("missing FreePlay source folder"))?;
+        let mut assets = super::capture_saved_freeplay_assets(root, &run, level)?;
+        let mut document: Value = serde_json::from_slice(&bytes)?;
+        // Archive the selected bytes within the job. Preparation and retry
+        // can then use the same Stage even if the user deletes the Level.
+        let names = if run.native_stage.is_some() {
+            &["scene.json"][..]
+        } else {
+            &["scene.json", super::SAVED_LEVEL_MATRIX, super::SAVED_LEVEL_PALETTE][..]
+        };
+        if assets.len() != names.len() {
+            return Err(invalid("unexpected saved FreePlay training assets").into());
+        }
+        for ((path, _), name) in assets.iter_mut().zip(names) {
+            *path = PathBuf::from(*name);
+        }
+        document["levels"][0]["scene"] = json!(names[0]);
+        if names.len() == 3 {
+            document["collision_matrix"] = json!(names[1]);
+            document["stage_palette"] = json!(names[2]);
+        }
+        Ok(Self { run: document, assets })
+    }
+
+    fn persist(self, job: &Path) -> Result<PathBuf, Box<dyn Error>> {
+        let folder = job.join("source");
+        fs::create_dir(&folder)?;
+        for (name, bytes) in self.assets {
+            bees_host::checkpoint_file::persist_new_bytes(&folder.join(name), &bytes)
+                .map_err(|error| super::contextual("training FreePlay asset", error))?;
+        }
+        let source = folder.join("run.json");
+        super::persist_new_json(&source, &self.run)
+            .map_err(|error| super::contextual("training FreePlay source", error))?;
+        Ok(source)
+    }
+}
+
+fn archived_battles(save_root: &Path) -> Result<Vec<TrainingBattle>, Box<dyn Error>> {
     let root = save_root.join("battles").join("fleet-skirmish");
     if !root.is_dir() {
         return Ok(Vec::new());
@@ -88,9 +229,9 @@ fn archived_battles(save_root: &Path) -> Result<Vec<(PathBuf, String)>, Box<dyn 
             entry.file_name().to_string_lossy(),
             run["run_id"].as_str().unwrap_or("Fleet Skirmish"),
         );
-        battles.push((run_path, title));
+        battles.push(TrainingBattle { path: run_path, title, freeplay: None });
     }
-    battles.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    battles.sort_unstable_by(|a, b| b.path.cmp(&a.path));
     Ok(battles)
 }
 
@@ -583,13 +724,16 @@ fn new_training_job(save_root: &Path) -> io::Result<(PathBuf, String)> {
 /// Training is a child worker with its own separate stdout/stderr; closing
 /// the native window does not make the game a checkpoint writer or owner.
 pub(super) fn choose_and_train(save_root: &Path) -> Result<(), Box<dyn Error>> {
-    let battles = archived_battles(save_root)?;
+    let mut battles = archived_battles(save_root)?;
+    battles.extend(archived_freeplay(save_root)?);
     if battles.is_empty() {
-        println!("No saved native fleet elimination, extraction, or survival battles available for training.");
+        println!("No saved Fleet Builder or FreePlay battles available for training.");
         return Ok(());
     }
-    let rows = battles.iter().map(|(_, title)| BattleMenuRow {
-        title, status: "  [Saved physical fleet]", unlocked: true,
+    let rows = battles.iter().map(|battle| BattleMenuRow {
+        title: &battle.title,
+        status: if battle.freeplay.is_some() { "  [FreePlay]" } else { "  [Fleet Builder]" },
+        unlocked: true,
     }).collect::<Vec<_>>();
     let mut selected = 0;
     let Some(index) = select_library(&rows, &mut selected, false)? else {
@@ -598,7 +742,14 @@ pub(super) fn choose_and_train(save_root: &Path) -> Result<(), Box<dyn Error>> {
     // A saved fleet uses identical physical reinforcements in gameplay
     // and training. Only authenticated model-capable ships may switch from
     // their scripted AI to policy inference when a wave actually arrives.
-    let selected_run: Value = serde_json::from_slice(&fs::read(&battles[index].0)?)?;
+    let battle = &battles[index];
+    let source_kind = battle.source_kind();
+    let frozen = battle.freeplay.as_ref().map(|level| FrozenTrainingBattle::load(save_root, level))
+        .transpose()?;
+    let selected_run: Value = match &frozen {
+        Some(frozen) => frozen.run.clone(),
+        None => serde_json::from_slice(&fs::read(&battle.path)?)?,
+    };
     let policy_reinforcements = if selected_run["levels"][0]["reinforcements"]
         .as_array().is_some_and(|waves| !waves.is_empty())
     {
@@ -939,10 +1090,15 @@ pub(super) fn choose_and_train(save_root: &Path) -> Result<(), Box<dyn Error>> {
             if cfg!(windows) { "python" } else { "python3" }
         ));
     let saves = save_root.canonicalize()?;
-    let source = battles[index].0.canonicalize()?;
-    let run: Value = serde_json::from_slice(&fs::read(&source)?)?;
-    let title = run["run_id"].as_str().unwrap_or("Native Fleet").to_string();
     let (job, game_id) = new_training_job(&saves)?;
+    let (source, title) = match frozen {
+        Some(frozen) => (frozen.persist(&job)?, battle.title.clone()),
+        None => {
+            let source = battle.path.canonicalize()?;
+            let run: Value = serde_json::from_slice(&fs::read(&source)?)?;
+            (source, run["run_id"].as_str().unwrap_or("Native Fleet").to_owned())
+        }
+    };
     let (trainer_config, trainer_config_sha256) =
         pin_trainer_config(&job, trainer_source.as_deref())?;
     let prepared = job.join("prepared");
@@ -954,6 +1110,7 @@ pub(super) fn choose_and_train(save_root: &Path) -> Result<(), Box<dyn Error>> {
         "schema_version": 1,
         "kind": "native_game_fleet_training_invocation",
         "source": source,
+        "source_kind": source_kind,
         "rounds": rounds,
         "episodes_per_world": episodes_per_world,
         "policy_reinforcements": policy_reinforcements,
@@ -1001,7 +1158,8 @@ pub(super) fn choose_and_train(save_root: &Path) -> Result<(), Box<dyn Error>> {
     let stdout = OpenOptions::new().write(true).create_new(true).open(&stdout_path)?;
     let stderr = OpenOptions::new().write(true).create_new(true).open(&stderr_path)?;
     let mut command = Command::new(python);
-    command.arg(&converter).arg(&source).arg(&prepared);
+    command.arg(&converter).arg(&source).arg(&prepared)
+        .arg("--source-kind").arg(source_kind);
     if policy_reinforcements {
         command.arg("--policy-reinforcements");
     }
@@ -1017,6 +1175,7 @@ pub(super) fn choose_and_train(save_root: &Path) -> Result<(), Box<dyn Error>> {
         "kind": "native_fleet_training_started",
         "job": job,
         "source": source,
+        "source_kind": source_kind,
         "pid": process.id(),
         "worlds": worlds,
         "physics_workers": workers,
@@ -1959,7 +2118,8 @@ fn resume_training_job(job: &Path) -> Result<(), Box<dyn Error>> {
             .arg("--source-scene").arg(prepared.join("battle.policy.scene.json"))
             .arg("--source-run").arg(prepared.join("battle.policy.run.json"));
     } else {
-        command.arg(&converter).arg(&source).arg(&prepared);
+        command.arg(&converter).arg(&source).arg(&prepared)
+            .arg("--source-kind").arg(recipe["source_kind"].as_str().unwrap_or("fleet_skirmish"));
         if recipe["policy_reinforcements"].as_bool() == Some(true) {
             command.arg("--policy-reinforcements");
         }
