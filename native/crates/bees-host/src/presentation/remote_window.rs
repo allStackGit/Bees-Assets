@@ -170,6 +170,7 @@ struct WireCounts {
     rocket_flare_draws: u64,
     weapon_charge_sprite_draws: u64,
     weapon_mount_sprite_draws: u64,
+    striker_carried_bomb_draws: u64,
     queen_part_sprite_draws: u64,
     projectile_sprite_draws: u64,
     asteroid_sprite_draws: u64,
@@ -436,22 +437,23 @@ impl RemoteArtwork {
             let rocket_flares = ship["rocket_flare_bank"].as_u64()
                 .filter(|&bank| bank <= 2).map(|bank| (bank as u8, tick as f32 * dt));
             let weapon_charge = ship["weapon_charge_seconds"].as_f64().map(|seconds| seconds as f32);
-            let mounts = ship["weapon_mount_poses"].as_array().filter(|values| values.len() == 2)
+            let mounts = ship["weapon_mount_poses"].as_array().filter(|values| values.len() <= 5)
                 .map(|values| std::array::from_fn(|slot| {
-                    let pose = values[slot].as_array().filter(|pose| pose.len() == 3)?;
+                    let pose = values.get(slot)?.as_array().filter(|pose| pose.len() == 3)?;
                     Some([pose[0].as_f64()? as f32, pose[1].as_f64()? as f32, pose[2].as_f64()? as f32])
                 }));
             if let Some(draws) = self.raster.remote_ship_art(
                 kind, point, visual.heading(ship, fraction), color_rgb,
                 animation, barge_charge,
                 ship["beacon_alert"].as_bool().unwrap_or(false), rocket_flares, weapon_charge,
-                mounts, tick as f32 * dt,
+                mounts, tick as f32 * dt, ship["striker_bomb_ready"].as_bool().unwrap_or(false),
             ) {
                 if draws.hull { self.ships.insert(id); }
                 stats.ship_sprite_draws += u64::from(draws.hull);
                 stats.carrier_deck_overlay_draws += u64::from(draws.carrier_deck);
                 stats.barge_charge_effect_draws += draws.barge_charge as u64;
                 stats.rocket_flare_draws += draws.rocket_flares as u64;
+                stats.striker_carried_bomb_draws += u64::from(draws.striker_carried_bomb);
                 stats.weapon_mount_sprite_draws += draws.weapon_mounts as u64;
                 stats.weapon_charge_sprite_draws += u64::from(draws.weapon_charge);
                 stats.queen_part_sprite_draws += draws.queen_parts as u64;
@@ -5988,6 +5990,7 @@ pub fn connect_remote_with_trust(
         "rocket_flare_draws":peer.metrics.rocket_flare_draws,
         "weapon_charge_sprite_draws":peer.metrics.weapon_charge_sprite_draws,
         "weapon_mount_sprite_draws":peer.metrics.weapon_mount_sprite_draws,
+        "striker_carried_bomb_draws":peer.metrics.striker_carried_bomb_draws,
         "queen_part_sprite_draws":peer.metrics.queen_part_sprite_draws,
         "ship_deaths_received":peer.metrics.ship_deaths_received,
         "combat_impacts_received":peer.metrics.combat_impacts_received,

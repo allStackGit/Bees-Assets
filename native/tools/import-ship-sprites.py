@@ -88,7 +88,7 @@ WEAPON_MOUNTS = (
 # Queen.prefab draws its original Crown (0) and Queen Eye (1) child
 # sprites above the massive source Queen hull. Their authored transforms
 # are reconstructed in the common native local/LAN presentation path.
-QUEEN_PART_IMAGES = ("queen_crown.png", "queen_eye.png")
+QUEEN_PART_IMAGES = ("queen_crown.png", "queen_eye.png", "eye.gif")
 
 # Beacon.SetBeaconStatus switches to this original alternate sprite
 # whenever its authored sight collider overlaps a living enemy ship.

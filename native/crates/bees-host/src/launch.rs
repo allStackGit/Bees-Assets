@@ -16222,6 +16222,7 @@ fn run_battle(
             "minimap_briefing_mining_markers": client.minimap_briefing_mining_markers,
             "numbered_squad_rows_drawn": client.numbered_squad_rows_drawn,
             "striker_bomb_indicators_drawn": client.striker_bomb_indicators_drawn,
+            "striker_carried_bomb_draws": client.striker_carried_bomb_draws,
             "scout_beacon_charge_bar_draws": client.scout_beacon_charge_bar_draws,
             "campaign_mining_progress_draws": client.campaign_mining_progress_draws,
             "ambient_dialogue_presentations": client.ambient_dialogue_presentations,

@@ -193,6 +193,7 @@ pub struct NativeRenderCounts {
     pub special_ready_ships: usize,
     /// Real game/policy Striker loaded indicators drawn for visible hulls.
     pub striker_bomb_indicators: usize,
+    pub striker_carried_bomb_draws: usize,
     pub scout_beacon_charge_bars: usize,
     pub campaign_mining_progress_bars: usize,
     pub tactical_buttons_drawn: usize,
@@ -480,6 +481,7 @@ pub(super) struct RemoteShipArtDraws {
     pub rocket_flares: usize,
     pub weapon_charge: bool,
     pub weapon_mounts: usize,
+    pub striker_carried_bomb: bool,
 }
 
 const SOURCE_SHIP_TYPES: usize = 24;
@@ -758,7 +760,7 @@ pub(crate) fn has_rocket_flare_art(ship_type: u8) -> bool {
     !(center.is_empty() && sides.is_empty())
 }
 
-pub(crate) type WeaponMountPoses = [Option<[f32; 3]>; 2];
+pub(crate) type WeaponMountPoses = [Option<[f32; 3]>; 5];
 
 struct WeaponMountLayout {
     weapon_type: u8,
@@ -792,12 +794,17 @@ fn weapon_mount_layout(ship_type: u8) -> Option<WeaponMountLayout> {
 
 /// Only the visible mount pose is projected to multiplayer clients.
 pub(crate) fn weapon_mount_poses(world: &CombatWorld, ship_id: i64, ship_type: u8) -> Option<WeaponMountPoses> {
-    let layout = weapon_mount_layout(ship_type)?;
-    let mut poses = [None; 2];
-    for (slot, output) in poses.iter_mut().take(layout.slots).enumerate() {
-        *output = world.weapon_mount_pose(ship_id, slot, layout.weapon_type)
-            .map(|pose| [pose.position.x, pose.position.y, pose.rotation_degrees]);
-    }
+    let (slots, weapon_types) = if ship_type == 17 {
+        (5, [7, 8, 8, 8, 8])
+    } else {
+        let layout = weapon_mount_layout(ship_type)?;
+        (layout.slots, [layout.weapon_type; 5])
+    };
+    let poses: WeaponMountPoses = std::array::from_fn(|slot| {
+        if slot >= slots { return None; }
+        world.weapon_mount_pose(ship_id, slot, weapon_types[slot])
+            .map(|pose| [pose.position.x, pose.position.y, pose.rotation_degrees])
+    });
     poses.iter().any(Option::is_some).then_some(poses)
 }
 
@@ -1944,34 +1951,58 @@ impl NativeSoftwareRenderer {
         )
     }
 
-    /// Queen.prefab contains an independent Crown and four Queen Eye
-    /// SpriteRenderers. Offsets, color-independent source art and the 1.1x
-    /// eye scale come directly from its serialized child transforms.
-    /// These are presentation-only, on the same parent hull pose that local
-    /// gameplay and authenticated remote snapshots already use.
-    fn draw_queen_parts(&mut self, origin: Vec2, radians: f32) -> usize {
+    /// The Crown and four Queen Eyes rotate around independent weapon mounts.
+    /// The authored poses also keep older LAN snapshots visually intact.
+    fn draw_queen_parts(&mut self, hull: Pose, mounts: Option<WeaponMountPoses>) -> usize {
         let Some(parts) = source_queen_parts() else { return 0; };
-        const ATTACHMENTS: [(usize, f32, f32, f32); 5] = [
-            (0, 0.0, 54.0, 1.0),
-            (1, 65.6, 46.8, 1.1),
-            (1, -65.29, 47.06, 1.1),
-            (1, -59.2, 12.4, 1.1),
-            (1, 59.2, 12.4, 1.1),
+        const SOURCE_MOUNTS: [[f32; 3]; 5] = [
+            [0.0, 54.0, 0.0],
+            [-65.29, 47.06, 0.0],
+            [-59.2, 12.4, 0.0],
+            [65.6, 46.8, 0.0],
+            [59.2, 12.4, 0.0],
         ];
-        let (sin, cos) = radians.sin_cos();
+        let mounts = mounts.unwrap_or([None; 5]);
         let mut drawn = 0;
-        for (index, x, y, scale) in ATTACHMENTS {
-            let Some(art) = parts.sprites[index].as_ref() else { continue; };
-            let point = origin + Vec2::new(
-                x * cos - y * sin, x * sin + y * cos,
-            );
-            drawn += usize::from(self.draw_sprite(
-                &art.sprite, point, radians,
-                self.camera.pixels_per_unit / art.pixels_per_unit * scale,
-                1.0,
-            ));
+        for (slot, (pose, fallback)) in mounts.into_iter().zip(SOURCE_MOUNTS).enumerate() {
+            let [x, y, angle] = pose.filter(|pose| pose.iter().all(|value| value.is_finite()))
+                .unwrap_or(fallback);
+            let mount = Pose {
+                position: hull.transform_point(Vec2::new(x, y)),
+                rotation_degrees: hull.rotation_degrees + angle,
+            };
+            let radians = mount.rotation_degrees.to_radians();
+            let is_eye = slot != 0;
+            let scale = if is_eye { 1.1 } else { 1.0 };
+            if let Some(art) = parts.sprites[usize::from(is_eye)].as_ref() {
+                drawn += usize::from(self.draw_sprite(
+                    &art.sprite, mount.position, radians,
+                    self.camera.pixels_per_unit * scale / art.pixels_per_unit, 1.0,
+                ));
+            }
+            if is_eye {
+                if let Some(art) = parts.sprites[2].as_ref() {
+                    let point = mount.transform_point(Vec2::new(0.0, 3.0 * scale));
+                    drawn += usize::from(self.draw_sprite(
+                        &art.sprite, point, radians,
+                        self.camera.pixels_per_unit * 2.0 * scale / art.pixels_per_unit, 1.0,
+                    ));
+                }
+            }
         }
         drawn
+    }
+
+    fn draw_striker_carried_bomb(&mut self, hull: Pose) -> bool {
+        // Carried Striker Bomb uses the second sprite in the projectile clip
+        // as a static attachment, underneath the hull at local y = -1.35.
+        let Some(art) = source_projectile_art().and_then(|atlas| atlas.sprites[12].as_ref())
+        else { return false; };
+        let Some(sprite) = art.frames.get(1) else { return false; };
+        self.draw_sprite(
+            sprite, hull.transform_point(Vec2::new(0.0, -1.35)), hull.rotation_degrees.to_radians(),
+            self.camera.pixels_per_unit / art.pixels_per_unit, 1.0,
+        )
     }
 
     /// The source Barge prefab owns three independent presentation clips:
@@ -2161,7 +2192,7 @@ impl NativeSoftwareRenderer {
         &mut self, ship_type: u8, point: Vec2, rotation_degrees: f32,
         color_rgb: Option<[u8; 3]>, animation: Option<(u8, f32)>,
         barge_charge: Option<(u8, f32)>, beacon_alert: bool, mut rocket_flares: Option<(u8, f32)>,
-        weapon_charge: Option<f32>, mounts: Option<WeaponMountPoses>, seconds: f32,
+        weapon_charge: Option<f32>, mounts: Option<WeaponMountPoses>, seconds: f32, striker_loaded: bool,
     ) -> Option<RemoteShipArtDraws> {
         // Authenticated host packets select a presentation clip only for
         // already visible ships. Both local and remote use the *same*
@@ -2225,6 +2256,7 @@ impl NativeSoftwareRenderer {
         let charge_behind = self.draw_weapon_charge_art(ship_type, weapon_charge, point, radians, false);
         let pose = Pose { position: point, rotation_degrees };
         let mounts_behind = self.draw_weapon_mount_art(ship_type, mounts, pose, color_rgb, seconds, false);
+        let striker_carried_bomb = ship_type == 19 && striker_loaded && self.draw_striker_carried_bomb(pose);
         let hull = self.draw_sprite(
             sprite, point, radians,
             self.camera.pixels_per_unit / art.pixels_per_unit, 1.0,
@@ -2235,12 +2267,13 @@ impl NativeSoftwareRenderer {
             barge_charge: if hull && ship_type == 0 {
                 self.draw_barge_charge_effect(barge_charge, color_rgb, point, radians)
             } else { 0 },
-            queen_parts: if hull && ship_type == 17 { self.draw_queen_parts(point, radians) }
+            queen_parts: if ship_type == 17 { self.draw_queen_parts(pose, mounts) }
             else { 0 },
             rocket_flares: behind + self.draw_rocket_flares(ship_type, rocket_flares, point, radians, true),
             weapon_mounts: mounts_behind + self.draw_weapon_mount_art(
                 ship_type, mounts, pose, color_rgb, seconds, true,
             ),
+            striker_carried_bomb,
             weapon_charge: charge_behind ||
                 self.draw_weapon_charge_art(ship_type, weapon_charge, point, radians, true),
         })
@@ -3248,6 +3281,13 @@ impl NativeSoftwareRenderer {
             counts.weapon_mount_sprite_draws += self.draw_weapon_mount_art(
                 ship.ship_type, mounts, pose, custom_rgb, seconds, false,
             );
+            let striker_loaded = (ship.ship_type == 19).then(|| {
+                view.combat.game_striker_bomb_ready(ship.entity_id)
+                    .or_else(|| view.combat.policy_striker_bomb_ready(ship.entity_id))
+            }).flatten();
+            if striker_loaded == Some(true) {
+                counts.striker_carried_bomb_draws += usize::from(self.draw_striker_carried_bomb(pose));
+            }
             let drew_art = art.is_some_and(|art| {
                 let sprite = tinted.as_deref().unwrap_or(&art.sprite);
                 self.draw_sprite(sprite, pose.position, radians,
@@ -3278,13 +3318,11 @@ impl NativeSoftwareRenderer {
                         custom_rgb, pose.position, pose.rotation_degrees.to_radians(),
                     );
                 }
-                if ship.ship_type == 17 {
-                    counts.queen_part_sprite_draws += self.draw_queen_parts(
-                        pose.position, pose.rotation_degrees.to_radians(),
-                    );
-                }
             } else {
                 counts.ship_fallback_hulls += 1;
+            }
+            if ship.ship_type == 17 {
+                counts.queen_part_sprite_draws += self.draw_queen_parts(pose, mounts);
             }
             // Keep geometry visible for selected ships and when artwork
             // is absent; do not redraw outlines over every rendered sprite.
@@ -3317,13 +3355,10 @@ impl NativeSoftwareRenderer {
             // ship-owned Bomb readiness, not the current command or
             // selection. The same post-pass fog mask hides enemy markers
             // outside the local player's authentic vision.
-            if ship.ship_type == 19 {
-                if let Some(loaded) = view.combat.game_striker_bomb_ready(ship.entity_id)
-                    .or_else(|| view.combat.policy_striker_bomb_ready(ship.entity_id)) {
-                    self.line(x + 12.0, y - 9.0, x + 17.0, y - 9.0,
-                        if loaded { 0x87dfad } else { 0x987d7d });
-                    counts.striker_bomb_indicators += 1;
-                }
+            if let Some(loaded) = striker_loaded {
+                self.line(x + 12.0, y - 9.0, x + 17.0, y - 9.0,
+                    if loaded { 0x87dfad } else { 0x987d7d });
+                counts.striker_bomb_indicators += 1;
             }
             if ship.ship_type == bees_sim::combat_world::SCOUT_TYPE &&
                 owner.is_some_and(|squad| view.is_local_player_squad(squad))
