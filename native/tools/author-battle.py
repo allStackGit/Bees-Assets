@@ -2403,15 +2403,17 @@ def author_policy_scene(scene: dict, run: dict, args) -> tuple[dict, dict]:
     if len(polygons) != 1:
         raise ValueError("ambiguous authored native polygon obstacle value")
     layout = scene.get("layout", {})
+    objects += sum(max(1, tank["max_health"]) for tank in layout.get("add_fire_tanks", []))
     statics = 0
     for placement in layout.get("add_static_boxes", []):
         name = placement["prefab_name"]
         if name not in boxes:
             raise ValueError(f"unknown static box archetype {name!r}")
-        statics += max(1, boxes[name])
-    statics += len(layout.get("add_static_polygons", [])) * max(
-        1, polygons[0]["authored_health"]
-    )
+        health = placement.get("authored_health")
+        statics += max(1, boxes[name] if health is None else health)
+    for placement in layout.get("add_static_polygons", []):
+        health = placement.get("authored_health")
+        statics += max(1, polygons[0]["authored_health"] if health is None else health)
     scene["policy_episode"] = {
         "episode_number": 1,
         "bee_starting_tsv": fleet[1],

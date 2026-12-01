@@ -40,19 +40,26 @@ def read_json(path: Path) -> dict:
     return value
 
 
-def source_battle(run_path: Path) -> tuple[dict, dict]:
+def source_battle(run_path: Path, source_kind: str = "fleet_skirmish") -> tuple[dict, dict]:
     run = read_json(run_path)
     levels = run.get("levels")
+    if source_kind not in ("fleet_skirmish", "freeplay"):
+        raise ValueError("unknown native fleet training source kind")
     if (not isinstance(run.get("run_id"), str) or
-            not run["run_id"].startswith("native-fleet-") or
+            (source_kind == "fleet_skirmish" and not run["run_id"].startswith("native-fleet-")) or
             not isinstance(levels, list) or len(levels) != 1 or
             type(run.get("episodes_per_world")) is not int or
             not 1 <= run["episodes_per_world"] <= 64):
 
-        raise ValueError("requires one archived native fleet-builder skirmish, not a benchmark")
+        raise ValueError("requires one authored native fleet battle with a valid episode count")
     level = levels[0]
     if not isinstance(level, dict):
         raise ValueError("native fleet training requires one physical Level")
+    if any(level.get(key) is not None for key in (
+            "freeplay_deployment", "freeplay_opponent_deployment", "freeplay_commander_side")):
+        raise ValueError("freeze the live FreePlay deployment before creating policy participants")
+    # Ownership settles only from the original local gameplay archive.
+    run.pop("imported_freeplay_fleet", None)
     waves = level.get("reinforcements", [])
     if not isinstance(waves, list) or any(
         not isinstance(wave, dict) or
@@ -149,7 +156,8 @@ def materialize(scene: dict, run: dict) -> tuple[dict, dict, int]:
         raise ValueError("native layout must be an object")
     supported = {"clone_squads", "merge_squads", "number_squads",
                  "remove_static_ids", "add_static_boxes", "add_static_polygons",
-                 "add_map_borders", "translate_squads", "remove_squads"}
+                 "add_map_borders", "translate_squads", "remove_squads",
+                 "remove_map_object_ids", "add_fire_tanks"}
     if any(key not in supported and value not in ([], None)
            for key, value in layout.items()):
         raise ValueError("unsupported fleet layout operation; refusing a changed physical battle")
@@ -169,11 +177,13 @@ def materialize(scene: dict, run: dict) -> tuple[dict, dict, int]:
         raise ValueError("native scene layout must be an object")
     if any(scene_layout.get(key) for key in
            ("clone_squads", "merge_squads", "number_squads",
-            "translate_squads", "remove_squads", "remove_static_ids")):
+            "translate_squads", "remove_squads", "remove_static_ids", "remove_map_object_ids")):
         raise ValueError("source scene already changes its native squad roster or removes terrain")
     source_entities = [
         *ships, *scene.get("mining_asteroids", []),
         *scene.get("map_objects", []),
+        *scene.get("full_collision_asteroids", []),
+        *scene_layout.get("add_fire_tanks", []),
         *scene_layout.get("add_static_boxes", []),
         *scene_layout.get("add_map_borders", []),
         *scene_layout.get("add_static_polygons", []),
@@ -433,20 +443,48 @@ def materialize(scene: dict, run: dict) -> tuple[dict, dict, int]:
     removable = {item["entity_id"] for key in terrain_keys[:2] for item in current[key]}
     if len(removed_ids) != len(removed) or not removed_ids.issubset(removable):
         raise ValueError("native fleet removal refers to a missing or duplicate static collider")
-    reserved = set(ship_by_id)
+    tanks = scene_layout.get("add_fire_tanks", [])
+    new_tanks = layout.get("add_fire_tanks", [])
+    objects = scene.get("map_objects", [])
+    remove_objects = layout.get("remove_map_object_ids", [])
+    if any(not isinstance(rows, list) for rows in (tanks, new_tanks, objects, remove_objects)):
+        raise ValueError("native map objects and placements must be lists")
+    object_ids = {item["entity_id"] for item in [*tanks, *objects]}
+    if (any(type(item) is not int or item <= 0 for item in remove_objects) or
+            len(set(remove_objects)) != len(remove_objects) or
+            not set(remove_objects).issubset(object_ids) or
+            removed_ids.intersection(remove_objects)):
+        raise ValueError("native Level removes an unknown or duplicate map object")
+    removed_objects = set(remove_objects)
+    retained_objects = [item for item in objects if item["entity_id"] not in removed_objects]
+    retained_tanks = [item for item in tanks if item["entity_id"] not in removed_objects]
+    reserved = {entity["entity_id"] for entity in source_entities} | set(ship_by_id)
+    for ship in [*ships, *scene.get("fleet_templates", [])]:
+        reserved.add(ship["entity_id"])
+        if isinstance(ship.get("special_weapon"), dict):
+            reserved.add(ship["special_weapon"]["weapon_id"])
+    for item in [*new_tanks, *(item for rows in additions.values() for item in rows)]:
+        entity_id = item.get("entity_id") if isinstance(item, dict) else None
+        if (type(entity_id) is not int or not 0 < entity_id < (1 << 63) - 1 or
+                entity_id in reserved):
+            raise ValueError("new native terrain and map objects need unused physical IDs")
+        reserved.add(entity_id)
     for key in terrain_keys:
-        for item in additions[key]:
-            entity_id = item.get("entity_id") if isinstance(item, dict) else None
-            if (type(entity_id) is not int or
-                    not max_source_entity < entity_id < (1 << 63) - 1 or
-                    entity_id in reserved):
-                raise ValueError("new native terrain must have a distinct ID above the source world")
-            reserved.add(entity_id)
         retained = [item for item in current[key] if item["entity_id"] not in removed_ids]
         # Preserve source prefab identity, transforms, explicit vertices,
         # and lethal-contact flags. Both outputs use the same Rust loaders.
         if retained or additions[key] or key in scene_layout or key != "add_static_polygons":
             scene_layout[key] = [*retained, *additions[key]]
+    targets = {item["entity_id"] for key in terrain_keys[:2] for item in scene_layout.get(key, [])}
+    linked = [item["linked_obstacle_id"] for item in [*retained_tanks, *new_tanks]]
+    linked.extend(item["linked_obstacle_id"] for item in retained_objects
+                  if item.get("linked_obstacle_id", 0) > 0)
+    if any(target not in targets for target in linked):
+        raise ValueError("native Fire Tank must retain its authored static target")
+    if "map_objects" in scene or retained_objects:
+        scene["map_objects"] = retained_objects
+    if retained_tanks or new_tanks or "add_fire_tanks" in scene_layout:
+        scene_layout["add_fire_tanks"] = [*retained_tanks, *new_tanks]
     return scene, run, len(clones)
 
 
@@ -655,14 +693,14 @@ def verify_same_battle(scene: dict, run: dict,
 
 
 def convert(source: Path, destination: Path, archetypes: Path,
-            policy_reinforcements: bool = False) -> dict:
+            policy_reinforcements: bool = False, source_kind: str = "fleet_skirmish") -> dict:
     source = source.resolve(strict=True)
     archetypes = archetypes.resolve(strict=True)
     scene_path = (source.parent / read_json(source)["levels"][0]["scene"]).resolve(strict=True)
     source_sha = file_sha256(source)
     scene_sha = file_sha256(scene_path)
     archetypes_sha = file_sha256(archetypes)
-    scene, run = source_battle(source)
+    scene, run = source_battle(source, source_kind)
     stage_assets = snapshot_native_stage_assets(run, source)
     scene, run, clone_count = materialize(scene, run)
     if not isinstance(run.get("max_rounds"), int) or run["max_rounds"] <= 10:
@@ -689,8 +727,8 @@ def convert(source: Path, destination: Path, archetypes: Path,
         policy_timeout = round(seconds - 10 * scene["fixed_dt_seconds"], 4)
         if deadline_ticks * scene["fixed_dt_seconds"] > policy_timeout:
             raise ValueError("native demolition deadline exceeds the policy episode budget")
-        if not any(obj.get("entity_id") == demolition["target_map_object_id"]
-                   for obj in scene.get("map_objects", [])):
+        objects = [*scene.get("map_objects", []), *scene.get("layout", {}).get("add_fire_tanks", [])]
+        if not any(obj.get("entity_id") == demolition["target_map_object_id"] for obj in objects):
             raise ValueError("native demolition target is missing from the shared physical scene")
     target_ship = run["levels"][0].get("target_ship")
     if target_ship is not None:
@@ -784,6 +822,7 @@ def convert(source: Path, destination: Path, archetypes: Path,
         "schema_version": 1,
         "kind": "native_fleet_skirmish_training_source",
         "source_run": str(source),
+        "source_kind": source_kind,
         "source_run_sha256": source_sha,
         "source_scene": str(scene_path),
         "source_scene_sha256": scene_sha,
@@ -843,7 +882,8 @@ def convert(source: Path, destination: Path, archetypes: Path,
             str(side): sum(squad["side"] == side for squad in scene["squads"])
             for side in (1, 2)
         },
-        "physical_map_objects": len(scene.get("map_objects", [])),
+        "physical_map_objects": (len(scene.get("map_objects", [])) +
+                                 len(scene.get("layout", {}).get("add_fire_tanks", []))),
         "physical_mining_asteroids": len(scene.get("mining_asteroids", [])),
         "episode_fleet_value_by_side": {
             str(side): {
@@ -954,6 +994,8 @@ def main() -> None:
     parser.add_argument("output_dir", type=Path,
                         help="new directory for paired game and training configurations")
     parser.add_argument("--policy-archetypes", type=Path, default=POLICY_ARCHETYPES)
+    parser.add_argument("--source-kind", choices=("fleet_skirmish", "freeplay"), default="fleet_skirmish",
+                        help="use a source-verified native FreePlay level instead of a Fleet Builder skirmish")
     parser.add_argument("--policy-reinforcements", action="store_true",
                         help="enroll supported deferred ships into MA-POCA only after their "
                              "actual native reinforcement deployment (otherwise scripted AI)")
@@ -970,7 +1012,8 @@ def main() -> None:
                for value in args.bootstrap_args):
             parser.error("fleet source/scenario are immutable; resume via bootstrap_policy.py")
     receipt = convert(args.fleet_run, args.output_dir, args.policy_archetypes,
-                      policy_reinforcements=args.policy_reinforcements)
+                      policy_reinforcements=args.policy_reinforcements,
+                      source_kind=args.source_kind)
     print(json.dumps(receipt, sort_keys=True), flush=True)
     if args.bootstrap_output is not None:
         bootstrap_training(args.output_dir.resolve(), args.bootstrap_output,
