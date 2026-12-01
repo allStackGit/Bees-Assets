@@ -6779,6 +6779,9 @@ class ExperimentHub {
         this.commit(next);
         return copy(job);
     }
+    // The resource bundle UI is currently hidden because its practical
+    // usefulness is uncertain. This feature may be removed in the future;
+    // retain the API and existing bundle lifecycle until that decision.
     // Atomically reserve fixed resources for independently executable jobs
     // across projects and machines. This is the common *control-plane*
     // foundation for distributed workloads, not a data-plane protocol or a
@@ -7826,6 +7829,9 @@ class ExperimentHub {
             starts_authorized:workers.length,learner_start_pending:true};
     }
 
+    // The bulk independent-trial and sequence creation UI is currently
+    // hidden because its usefulness is uncertain. These bulk features may
+    // be removed in the future; retain existing job and dependency handling.
     // Independent jobs may be chained across non-Bees projects. These
     // dependencies do not imply checkpoint inheritance, machine affinity,
     // shared experiments, or evaluation success.
@@ -8053,6 +8059,9 @@ class ExperimentHub {
         this.commit(next);
         return copy(plan);
     }
+    // The bulk pipeline UI is currently hidden because its usefulness is
+    // uncertain and may be removed in the future. Ordinary single-job
+    // checkpoint continuation remains supported independently.
     // One durable write for the full linear checkpoint-continuation
     // pipeline: either all stages have validated lineage, or none do.
     queuePipeline(value) {
@@ -8334,6 +8343,9 @@ class ExperimentHub {
         next.jobs.push(job);
         return job;
     }
+    // The queued sequence overview and bulk cancellation UI are currently
+    // hidden because their usefulness is uncertain. They may be removed
+    // in the future; retain the existing API and sequence records for now.
     // Cancel only future, never-dispatched jobs in one durable update.
     // The selected predecessor is untouched; its native supervisor remains
     // the sole execution owner.

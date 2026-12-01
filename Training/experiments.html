@@ -364,6 +364,13 @@ pre { max-width: 850px; white-space: pre-wrap; overflow-wrap: anywhere; font: 12
 }
 
 [hidden] { display: none !important; }
+/* Temporarily hide these low-use Train features while retaining their
+   markup and backend contracts. The UI may be removed after review.
+   Keep hidden even when the existing project renderers update visibility. */
+#hub-resource-bundle-panel,
+#hub-pipeline-panel,
+#hub-sequence-overview-panel,
+#hub-sequence-message { display: none !important; }
 .hub-checkpoint-digest { font-family: monospace; overflow-wrap: anywhere; }
 .hub-tabs { display: flex; flex-wrap: wrap; gap: 7px; padding: 8px 0 14px; border-bottom: 4px solid var(--ink); align-items: flex-end; }
 .hub-tabs button[aria-selected="true"] { background: var(--ink); color: var(--paper); }
