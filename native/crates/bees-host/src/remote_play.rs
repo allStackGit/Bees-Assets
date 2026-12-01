@@ -3739,6 +3739,11 @@ fn current_state(
         if let Some(age) = shot.artwork_elapsed_seconds(body, view.fixed_step_seconds) {
             snapshot["artwork_age_seconds"] = json!(age);
         }
+        if shot.projectile_type == 8 {
+            if let Some(rgb) = view.beam_color(shot.owner.shooter_id) {
+                snapshot["beam_color_rgb"] = json!(rgb);
+            }
+        }
         Some(snapshot)
     }).collect();
     // Preserve the authoritative source registration order for LAN tab,

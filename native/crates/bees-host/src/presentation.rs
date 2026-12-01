@@ -352,6 +352,11 @@ pub struct NativeRenderWorldView<'a> {
 }
 
 impl<'a> NativeRenderWorldView<'a> {
+    pub(crate) fn beam_color(&self, shooter_id: i64) -> Option<[u8; 3]> {
+        let owner = self.roster.owning_squad(shooter_id)?;
+        self.player_authority.player_squad_color_rgb(owner)
+    }
+
     pub(crate) fn attack_marker_age(&self, side: i32, ship_id: i64) -> Option<f32> {
         if self.terminal_result.is_some() { return None; }
         let tick = *self.player_attack_markers.get(&(side, ship_id))?;

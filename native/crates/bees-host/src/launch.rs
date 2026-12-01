@@ -16278,6 +16278,7 @@ fn run_battle(
             "asteroid_fallback_hulls": client.asteroid_fallback_hulls,
             "asteroid_art_types_loaded": client.asteroid_art_types_loaded,
             "projectile_sprite_draws": client.projectile_sprite_draws,
+            "tinted_beam_draws": client.tinted_beam_draws,
             "projectile_explosion_sprite_draws": client.projectile_explosion_sprite_draws,
             "projectile_fallback_hulls": client.projectile_fallback_hulls,
             "projectile_art_types_loaded": client.projectile_art_types_loaded,

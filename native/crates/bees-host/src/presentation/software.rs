@@ -163,6 +163,7 @@ pub struct NativeRenderCounts {
     pub asteroid_fallback_hulls: usize,
     pub asteroid_art_types_loaded: usize,
     pub projectile_sprite_draws: usize,
+    pub tinted_beam_draws: usize,
     /// Real Rocket / Fire Barge explosion sprite draws (a subset of projectiles).
     pub projectile_explosion_sprite_draws: usize,
     pub projectile_fallback_hulls: usize,
@@ -310,6 +311,7 @@ pub struct NativeSoftwareRenderer {
     /// episode. No world model state or RNG changes when sprites animate.
     projectile_art_owner: Option<(WorldId, u64)>,
     projectile_art_ticks: HashMap<i64, (u64, u64)>,
+    tinted_beam_frames: HashMap<(usize, [u8; 3]), Arc<NativeSprite>>,
 }
 
 #[derive(Clone, Copy)]
@@ -945,11 +947,14 @@ struct SourceProjectileArt {
 }
 
 impl SourceProjectileArt {
-    fn frame(&self, age_seconds: f32) -> &NativeSprite {
+    fn frame_index(&self, age_seconds: f32) -> usize {
         let elapsed = (age_seconds.max(0.0) * self.frames_per_second).floor() as usize;
         let count = self.frames.len();
-        let index = if self.looped { elapsed % count } else { elapsed.min(count - 1) };
-        &self.frames[index]
+        if self.looped { elapsed % count } else { elapsed.min(count - 1) }
+    }
+
+    fn frame(&self, age_seconds: f32) -> &NativeSprite {
+        &self.frames[self.frame_index(age_seconds)]
     }
 }
 
@@ -1454,7 +1459,9 @@ impl NativeSoftwareRenderer {
             last_visual_event_batch: None,
             death_effects: Vec::new(),
             impact_effects: Vec::new(), healing_crosses: Vec::new(),
-            projectile_art_owner: None, projectile_art_ticks: HashMap::new() })
+            projectile_art_owner: None, projectile_art_ticks: HashMap::new(),
+            tinted_beam_frames: HashMap::new(),
+        })
     }
 
     /// Capture authored visual cues on each completed physical tick. A
@@ -2442,32 +2449,41 @@ impl NativeSoftwareRenderer {
     #[cfg(feature = "client")]
     pub(super) fn remote_projectile_art(
         &mut self, shot_type: u8, point: Vec2, rotation_degrees: f32,
-        elapsed_seconds: f32, beam_half_extents: Option<Vec2>,
+        elapsed_seconds: f32, beam_half_extents: Option<Vec2>, beam_color: Option<[u8; 3]>,
     ) -> bool {
         let Some(art) = source_projectile_art()
             .and_then(|atlas| atlas.sprites.get(usize::from(shot_type)))
             .and_then(Option::as_ref)
         else { return false };
         self.draw_projectile_sprite(art, shot_type, point, rotation_degrees,
-            elapsed_seconds, beam_half_extents)
+            elapsed_seconds, beam_half_extents, beam_color)
     }
 
     fn draw_projectile_sprite(
         &mut self, art: &SourceProjectileArt, kind: u8, position: Vec2,
-        rotation_degrees: f32, age: f32, beam_half_extents: Option<Vec2>,
+        rotation_degrees: f32, age: f32, beam_half_extents: Option<Vec2>, beam_color: Option<[u8; 3]>,
     ) -> bool {
-        let frame = art.frame(age);
+        let frame = art.frame_index(age);
+        let sprite = &art.frames[frame];
         let screen_scale = self.camera.pixels_per_unit;
         if kind == 8 {
             let Some(extents) = beam_half_extents.filter(|value|
                 value.is_finite() && value.x > 0.0 && value.y > 0.0)
                 else { return false };
-            let scale_x = 2.0 * extents.x * screen_scale / frame.width as f32;
-            let scale_y = 2.0 * extents.y * screen_scale / frame.height as f32;
-            return self.draw_scaled_sprite(frame, position, rotation_degrees.to_radians(),
-                scale_x, scale_y, 1.0);
+            let scale_x = 2.0 * extents.x * screen_scale / sprite.width as f32;
+            let scale_y = 2.0 * extents.y * screen_scale / sprite.height as f32;
+            let tinted = beam_color.filter(|&rgb| rgb != [255, 255, 255]).map(|rgb| {
+                let key = (frame, rgb);
+                if self.tinted_beam_frames.len() >= 256 && !self.tinted_beam_frames.contains_key(&key) {
+                    self.tinted_beam_frames.clear();
+                }
+                Arc::clone(self.tinted_beam_frames.entry(key)
+                    .or_insert_with(|| Arc::new(sprite.with_tint(rgb))))
+            });
+            return self.draw_scaled_sprite(tinted.as_deref().unwrap_or(sprite),
+                position, rotation_degrees.to_radians(), scale_x, scale_y, 1.0);
         }
-        self.draw_sprite(frame, position, rotation_degrees.to_radians(),
+        self.draw_sprite(sprite, position, rotation_degrees.to_radians(),
             screen_scale / art.pixels_per_unit, 1.0)
     }
 
@@ -3622,6 +3638,8 @@ impl NativeSoftwareRenderer {
             let art = projectile_art
                 .and_then(|atlas| atlas.sprites.get(usize::from(projectile.projectile_type)))
                 .and_then(Option::as_ref);
+            let beam_color = (projectile.projectile_type == 8)
+                .then(|| view.beam_color(projectile.owner.shooter_id)).flatten();
             let drew_art = if let Some(art) = art {
                 let age = projectile.artwork_elapsed_seconds(body, view.fixed_step_seconds)
                     .unwrap_or_else(|| {
@@ -3636,10 +3654,11 @@ impl NativeSoftwareRenderer {
                     _ => None,
                 };
                 self.draw_projectile_sprite(art, projectile.projectile_type, position,
-                    body.rotation_degrees, age, beam_half_extents)
+                    body.rotation_degrees, age, beam_half_extents, beam_color)
             } else { false };
             if drew_art {
                 counts.projectile_sprite_draws += 1;
+                counts.tinted_beam_draws += usize::from(beam_color.is_some_and(|rgb| rgb != [255, 255, 255]));
                 if matches!(projectile.projectile_type, 13..=15) {
                     counts.projectile_explosion_sprite_draws += 1;
                 }

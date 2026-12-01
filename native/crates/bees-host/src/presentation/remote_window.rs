@@ -177,6 +177,7 @@ struct WireCounts {
     striker_carried_bomb_draws: u64,
     queen_part_sprite_draws: u64,
     projectile_sprite_draws: u64,
+    tinted_beam_draws: u64,
     asteroid_sprite_draws: u64,
     asteroid_piece_sprite_draws: u64,
     asteroid_piece_fallback_draws: u64,
@@ -424,9 +425,11 @@ impl RemoteArtwork {
             let angle = visual.heading_for(shot, 1, fraction);
             let beam_half_extents = (kind == 8 && shot["collider"]["kind"] == "box")
                 .then(|| point_from_wire(&shot["collider"]["half_extents"])).flatten();
-            if self.raster.remote_projectile_art(kind, point, angle, age, beam_half_extents) {
+            let beam_color = (kind == 8).then(|| rgb_from_wire(&shot["beam_color_rgb"])).flatten();
+            if self.raster.remote_projectile_art(kind, point, angle, age, beam_half_extents, beam_color) {
                 self.projectiles.insert(id);
                 stats.projectile_sprite_draws += 1;
+                stats.tinted_beam_draws += u64::from(beam_color.is_some_and(|rgb| rgb != [255, 255, 255]));
             }
         }
         self.shot_first_seen.retain(|_, &mut (_, last)| last == tick);
@@ -6062,6 +6065,7 @@ pub fn connect_remote_with_trust(
         "beehive_shrinking_frame_draws":peer.metrics.beehive_shrinking_frame_draws,
         "beehive_final_blast_draws":peer.metrics.beehive_final_blast_draws,
         "projectile_sprite_draws":peer.metrics.projectile_sprite_draws,
+        "tinted_beam_draws":peer.metrics.tinted_beam_draws,
         "asteroid_sprite_draws":peer.metrics.asteroid_sprite_draws,
         "asteroid_piece_sprite_draws":peer.metrics.asteroid_piece_sprite_draws,
         "asteroid_piece_fallback_draws":peer.metrics.asteroid_piece_fallback_draws,
