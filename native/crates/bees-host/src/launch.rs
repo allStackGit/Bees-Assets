@@ -7249,7 +7249,7 @@ fn choose_saved_freeplay_deployment(
         set_saved_freeplay_commander(&mut draft, &scene, &assets, side)?;
         return Ok(SavedFreeplaySelection::Variant(draft));
     }
-    match choose_freeplay_rosters(&mut draft, &saved.name, fleets, true)? {
+    match choose_freeplay_rosters(&mut draft, &saved.name, fleets, true, None)? {
         None => Ok(SavedFreeplaySelection::Cancelled),
         Some(true) => Ok(SavedFreeplaySelection::Variant(draft)),
         Some(false) => {
@@ -7266,9 +7266,9 @@ fn choose_saved_freeplay_deployment(
 #[cfg(feature = "client")]
 fn choose_freeplay_rosters(
     draft: &mut SavedFreeplayVariant, name: &str, fleets: &[&recorded_library::RecordedBattle],
-    commander_switch: bool,
+    commander_switch: bool, save_draft: Option<&Path>,
 ) -> Result<Option<bool>, Box<dyn Error>> {
-    use bees_host::presentation::{select_library, BattleMenuRow};
+    use bees_host::presentation::{enter_freeplay_level_name, select_library_list, BattleMenuRow};
 
     let run: RunConfig = serde_json::from_value(draft.run.clone())?;
     let level = &run.levels[0];
@@ -7300,6 +7300,7 @@ fn choose_freeplay_rosters(
     let mut selected = 0_usize;
     let mut roster_changed = false;
     let mut launch_failed = false;
+    let mut saved_name = None::<String>;
     loop {
         let changed = roster_changed || commander != original_commander;
         let switch_to = opponent.filter(|_| commander_switch)
@@ -7314,7 +7315,7 @@ fn choose_freeplay_rosters(
                 options.push((slot, side, true, format!("Import {} squads", faction_name(side))));
             }
         }
-        if options.is_empty() && switch_to.is_none() {
+        if options.is_empty() && switch_to.is_none() && save_draft.is_none() {
             return Ok(Some(changed));
         }
         let play = format!("Start battle as {}", faction_name(commander));
@@ -7328,8 +7329,18 @@ fn choose_freeplay_rosters(
         if let Some(title) = &switch_label {
             rows.push(BattleMenuRow { title, status: "", unlocked: true });
         }
+        let save_status = saved_name.as_ref().map(|name| format!("  [Saved: {name}]"));
+        let save_index = save_draft.map(|_| {
+            let index = rows.len();
+            rows.push(BattleMenuRow {
+                title: "Save as named FreePlay level",
+                status: save_status.as_deref().unwrap_or(""),
+                unlocked: true,
+            });
+            index
+        });
         selected = selected.min(rows.len() - 1);
-        let Some(choice) = select_library(&rows, &mut selected, launch_failed)? else {
+        let Some(choice) = select_library_list(name, &rows, &mut selected, launch_failed)? else {
             return Ok(None);
         };
         if choice == 0 {
@@ -7339,6 +7350,7 @@ fn choose_freeplay_rosters(
             match set_saved_freeplay_commander(draft, &scene, &assets, side) {
                 Ok(()) => {
                     commander = side;
+                    saved_name = None;
                     selected = 0;
                     launch_failed = false;
                 }
@@ -7349,13 +7361,36 @@ fn choose_freeplay_rosters(
             }
             continue;
         }
+        if let Some(root) = save_draft.filter(|_| save_index == Some(choice)) {
+            let initial = saved_name.as_deref().unwrap_or(name);
+            if let Some(level_name) = enter_freeplay_level_name(initial)? {
+                match publish_portable_freeplay(root, &level_name, draft.clone()) {
+                    Ok(path) => {
+                        println!("{}", json!({
+                            "kind": "native_authored_freeplay_level_saved",
+                            "name": level_name, "manifest": path,
+                        }));
+                        saved_name = Some(level_name);
+                        launch_failed = false;
+                    }
+                    Err(error) => {
+                        eprintln!("Could not save FreePlay Level: {error}");
+                        launch_failed = true;
+                    }
+                }
+            }
+            continue;
+        }
         let (slot, side, replace, _) = options[choice - 1];
         let title = format!("{name} | {} squads", faction_name(side));
         match edit_saved_freeplay_roster(draft, &scene, &assets, slot, side, replace, &title, fleets) {
             Ok(edited) => {
                 roster_changed |= edited;
                 launch_failed = false;
-                if edited { selected = 0; }
+                if edited {
+                    saved_name = None;
+                    selected = 0;
+                }
             }
             Err(error) => {
                 eprintln!("Could not edit {} squads: {error}", faction_name(side));
@@ -9859,6 +9894,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                     )? else { return Ok(()); };
                     if choose_freeplay_rosters(&mut draft, game_title,
                         &saved_fleet_sources, random_freeplay_factions == [true, true],
+                        custom_freeplay.then_some(save_root),
                     )?.is_none() {
                         return Ok(());
                     }

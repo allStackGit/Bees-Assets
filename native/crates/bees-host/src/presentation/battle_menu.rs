@@ -934,6 +934,14 @@ pub fn enter_saved_squad_color(initial: [u8; 3]) -> Result<Option<[u8; 3]>, mini
         |key, _| hex_rgb_key(key), parse_squad_rgb)
 }
 
+pub fn enter_freeplay_level_name(initial: &str) -> Result<Option<String>, minifb::Error> {
+    enter_squad_text("Save FreePlay level", initial, 80, squad_name_key, |value| {
+        let value = value.trim();
+        ((1..=80).contains(&value.chars().count()) &&
+            value.chars().any(char::is_alphanumeric)).then(|| value.to_owned())
+    })
+}
+
 pub fn enter_freeplay_supply(initial: Option<i32>) -> Result<Option<i32>, minifb::Error> {
     let initial = initial.map_or_else(String::new, |cap| cap.to_string());
     enter_squad_text("FreePlay supply limit (TSV)", &initial, 10,
