@@ -495,22 +495,26 @@ function eligibleTargets(hub,options,id) {
 }
 // Only live service invocations can expose an activity marker. A crash may
 // leave one behind; never display it for a later systemd invocation.
-function activeEvaluationStatus(options,id,service,targets,hub) {
+function activeEvaluationStatus(options,id,service,hub) {
     const started=Date.parse(service?.ExecMainStartTimestamp||'');
     if(!Number.isFinite(started))return null;
-    for(const suite of evaluatorSuiteIds(options,id)) {
+    const suiteIds=evaluatorSuiteIds(options,id);
+    const expected=[...suiteIds].sort().join(',');
+    for(const suite of suiteIds) {
         try {
             const file=path.join(options.scratch,'active-'+options.machine+'.'+suite+'.json');
             const stat=fs.lstatSync(file);
             if(!stat.isFile()||stat.isSymbolicLink()||stat.uid!==process.getuid()||
                 stat.size>2048||stat.mtimeMs<started-1000)continue;
             const record=JSON.parse(fs.readFileSync(file,'utf8'));
-            if(record.suite_id!==suite||!UUID.test(record.job_id||'')||
+            if(record.suite_id!==suite||!Array.isArray(record.scheduler_suites)||
+                record.scheduler_suites.join(',')!==expected||!UUID.test(record.job_id||'')||
                 !UUID.test(record.dispatch_id||'')||
                 !/^[a-f0-9]{64}$/.test(record.checkpoint_sha256||'')||
                 !Number.isSafeInteger(record.completed)||!Number.isSafeInteger(record.total)||
                 record.completed<0||record.completed>record.total||
                 !['CPU referee','GPU strength'].includes(record.backend)||
+                !Number.isFinite(Date.parse(record.started_at))||
                 Date.parse(record.started_at)<started-1000)continue;
             const job=hub.state.jobs.find(row=>row.id===record.job_id&&
                 row.dispatch_id===record.dispatch_id&&row.assigned_machine_id===options.machine);
@@ -586,7 +590,7 @@ async function status(hub) {
         try {
             targets=eligibleTargets(hub,options,id);
             if(running)activity=activeEvaluationStatus(options,id,
-                propertiesByUnit.get(names.service),targets,hub);
+                propertiesByUnit.get(names.service),hub);
         }catch { /* Eligibility unavailable is not evidence of an empty queue. */ }
         entries.push({id,suite_id:id===BATCH_ID?null:suiteNames(options)[id],installed,managed,
             active,running,eligible_jobs:targets?.length??null,evaluation_activity:activity,
@@ -643,14 +647,13 @@ async function setup(hub) {
         else installEvaluatorUnits(definition,o.home,{repairPartial:true});
     }
     await systemctl(['daemon-reload']);
-    for(const id of scheduledIds(o)) {
-        // Installing a suite is not a request to run it. Only attached
-        // job policies authorize automatic schedules; existing timers remain
-        // under their current operator control.
-        if(eligibleTargets(hub,o,id).length)
-            await systemctl(['start',unitFiles(o,id).timer]);
-    }
-    return {message:'TinyBrains evaluator units reconciled. Schedules start for eligible job policies; unused suites are installed without starting their timers.'};
+    // Use the same admission and suite-set rules as automatic scheduling,
+    // rather than bypassing them when a user reconciles installed units.
+    const requested=Object.values(suiteNames(o)).filter(suite=>
+        hub.evaluationTargets('tinybrains',o.machine,suite).length);
+    const issues=await ensureJobSchedules(hub,o.machine,requested);
+    return {message:'TinyBrains evaluator units reconciled. Schedules start for eligible job policies; unused suites are installed without starting their timers.'+
+        (issues.length?' Deferred: '+issues.join('; '):'')};
 }
 async function refreshSuite(hub,id) {
     const o=localOptions(hub);

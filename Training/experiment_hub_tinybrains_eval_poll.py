@@ -135,6 +135,7 @@ def poll(args, suites):
         def evaluate_in(folder, gpu_pci):
             status = {"job_id": job["job_id"], "dispatch_id": job["dispatch_id"],
                       "suite_id": suite["suite_id"], "checkpoint_sha256": digest,
+                      "scheduler_suites": sorted(item["suite_id"] for item in suites),
                       "backend": "GPU strength" if gpu_pci else "CPU referee",
                       "started_at": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
                       "total": suite_trials(suite), "completed": 0}
