@@ -134,7 +134,7 @@ def result_for(job, ended):
             "scores": scores, "turns": ended.turns}
 
 
-def run_gpu(jobs, work, pci, referee):
+def run_gpu(jobs, work, pci, referee, *, on_progress=None):
     """Evaluate all pinned jobs, qualifying representative complete matches.
 
     A failed GPU comparison rejects the entire sweep. The caller never
@@ -240,6 +240,8 @@ def run_gpu(jobs, work, pci, referee):
                                     raise ValueError("GPU evaluation disagrees with the native referee: "
                                                      + job[0])
                             completed[i] = result
+                            if on_progress is not None:
+                                on_progress(len(completed))
                             engine.close()
                             states.pop(i)
                         else:

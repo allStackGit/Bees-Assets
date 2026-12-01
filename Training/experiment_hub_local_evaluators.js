@@ -524,6 +524,94 @@ function activeEvaluationStatus(options,id,service,hub) {
     }
     return null;
 }
+function queueStatus(hub,options,id,targets,activity) {
+    const suites=evaluatorSuiteIds(options,id).sort();
+    const expected=suites.join(',');
+    const live=new Map((targets||[]).map(job=>[job.dispatch_id,job]));
+    let report=null,issue=null;
+    try {
+        const file=path.join(options.scratch,'queue-'+options.machine+'.'+suites.join('+')+'.json');
+        const stat=fs.lstatSync(file);
+        if(!stat.isFile()||stat.isSymbolicLink()||stat.uid!==process.getuid()||
+            stat.size>1024*1024)throw Error('Invalid evaluator queue snapshot file.');
+        const candidate=JSON.parse(fs.readFileSync(file,'utf8'));
+        if(candidate.schema_version!==1||!Array.isArray(candidate.scheduler_suites)||
+            candidate.scheduler_suites.join(',')!==expected||!Array.isArray(candidate.jobs)||
+            candidate.jobs.length>128||!Number.isFinite(Date.parse(candidate.observed_at)))
+            throw Error('Invalid evaluator queue snapshot identity.');
+        report=candidate;
+    }catch(error) {
+        issue=error.code==='ENOENT'?'Awaiting the next evaluator poll.':String(error.message||error).slice(0,180);
+    }
+    const snapshots=new Map((report?.jobs||[]).filter(row=>
+        UUID.test(row.dispatch_id||'')&&live.get(row.dispatch_id)?.job_id===row.job_id)
+        .map(row=>[row.dispatch_id,row]));
+    const rows=[];
+    const finished=[];
+    for(const job of hub.state.jobs) {
+        if(job.project_id!=='tinybrains'||job.assigned_machine_id!==options.machine||
+            !UUID.test(job.dispatch_id||''))continue;
+        const policy=job.evaluation_monitor||job.evaluation_stop;
+        const rules=policy?.all_of||[policy].filter(Boolean);
+        if(!rules.some(rule=>suites.includes(rule.suite_id)))continue;
+        const target=live.get(job.dispatch_id);
+        const current=activity?.dispatch_id===job.dispatch_id?activity:null;
+        let archived=[],archiveIssue=null;
+        try {
+            archived=hub.evaluationHistory.load(job.id,job.project_id).records.filter(row=>
+                row.dispatch_id===job.dispatch_id&&suites.includes(row.suite_id));
+        }catch(error){archiveIssue=String(error.message||error).slice(0,180);}
+        if(!target&&!current&&!archived.length)continue;
+        const saved=snapshots.get(job.dispatch_id);
+        const label=job.run_name||job.configuration_name||job.id.slice(0,8);
+        const latest=archived.at(-1);
+        const base={job_id:job.id,job_name:label,training_status:job.status,
+            completed_count:archiveIssue?null:archived.length,archive_issue:archiveIssue,
+            latest:latest?{steps_completed:latest.steps_completed,
+                suite_id:latest.suite_id,checkpoint_sha256:latest.checkpoint_sha256,
+                evaluated_at:latest.evaluated_at||latest.observed_at,
+                successes:latest.successes,trials:latest.trials,
+                score_rate:latest.metrics?.score_rate?.value??null,
+                final:latest.checkpoint_sha256===job.checkpoint_model_sha256&&
+                    ['finished','stopped'].includes(job.status)}:null};
+        if(!target&&!current) {finished.push(base);continue;}
+        // A poll snapshot is not live training inventory. Remove only a
+        // verified completed coordinate or the actual running checkpoint
+        // from its visible queue; never invent work between saved versions.
+        const completed=new Set(archived.filter(row=>row.suite_id===suites[0])
+            .map(row=>row.steps_completed));
+        let checkpoints=null,pendingCount=null;
+        if(saved&&Array.isArray(saved.checkpoints)&&saved.checkpoints.length<=64&&
+            Number.isSafeInteger(saved.pending_count)&&saved.pending_count>=saved.checkpoints.length) {
+            const candidates=saved.checkpoints.filter(point=>
+                point&&typeof point.final==='boolean'&&
+                (point.steps_completed===null||point.steps_completed===undefined||
+                    Number.isSafeInteger(point.steps_completed)&&point.steps_completed>=0)&&
+                typeof point.checkpoint==='string'&&/^(?:latest|update-[0-9]{6,8})\.pt$/.test(point.checkpoint));
+            checkpoints=candidates.filter(point=>
+                !(point.final?archived.some(row=>row.checkpoint_sha256===target?.final_checkpoint_sha256):
+                    completed.has(point.steps_completed))&&
+                !(current&&Number.isSafeInteger(current.steps_completed)&&
+                    current.steps_completed===point.steps_completed));
+            pendingCount=Math.max(0,saved.pending_count-(candidates.length-checkpoints.length));
+        }
+        rows.push({...base,eligible:Boolean(target),activity:current,
+            pending_count:pendingCount,checkpoints,
+            queue_state:saved?.state||'awaiting_poll',queue_reason:saved?.reason||null});
+    }
+    // Keep the worker's dispatch rotation visible; append newly eligible
+    // jobs whose checkpoint inventory has not yet been observed.
+    const order=new Map([...snapshots.keys()].map((dispatch,index)=>[live.get(dispatch).job_id,index]));
+    rows.sort((a,b)=>Number(Boolean(b.activity))-Number(Boolean(a.activity))||
+        (order.get(a.job_id)??Infinity)-(order.get(b.job_id)??Infinity));
+    finished.sort((a,b)=>String(b.latest?.evaluated_at||'').localeCompare(String(a.latest?.evaluated_at||'')));
+    return {observed_at:report?.observed_at||null,issue,
+        eligible_jobs:targets===null?null:targets.length,
+        pending_count:targets!==null&&rows.every(row=>row.pending_count!==null)
+            ?rows.reduce((sum,row)=>sum+row.pending_count,0):null,
+        jobs:rows.slice(0,128),total_jobs:rows.length,
+        completed_jobs:finished.slice(0,20),total_completed_jobs:finished.length};
+}
 async function status(hub) {
     let options;
     try { options=localOptions(hub,{observationOnly:true}); }
@@ -586,14 +674,17 @@ async function status(hub) {
                 if(!managed)reason='Installed evaluator requires systemd reload.';
             }catch(error){reason=String(error.message||error);}
         }
-        let targets=null,activity=null;
+        let targets=null,activity=null,queue=null;
         try {
             targets=eligibleTargets(hub,options,id);
             if(running)activity=activeEvaluationStatus(options,id,
                 propertiesByUnit.get(names.service),hub);
+            if(targets.length||activity||managed)
+                queue=queueStatus(hub,options,id,targets,activity);
         }catch { /* Eligibility unavailable is not evidence of an empty queue. */ }
         entries.push({id,suite_id:id===BATCH_ID?null:suiteNames(options)[id],installed,managed,
             active,running,eligible_jobs:targets?.length??null,evaluation_activity:activity,
+            evaluation_queue:queue,
             last_result:lastResult,last_error:lastError,reason});
     }
     // Saved-library diagnostics are independent of scheduler health. A

@@ -82,8 +82,81 @@
             evaluatorMaps.textContent='Map results: '+String(error.message||error);
         }
     }
+    function evaluationQueue(item,open) {
+        const queue=item.evaluation_queue;
+        if(!queue||(!queue.total_jobs&&!queue.total_completed_jobs))return null;
+        const details=document.createElement('details');
+        details.dataset.evaluatorQueue=item.id;
+        details.open=open;
+        details.style.width='100%';
+        const summary=document.createElement('summary');
+        summary.textContent='Checkpoint queue · '+(queue.pending_count===null?
+            'pending count not yet available':queue.pending_count+' pending at last poll')+
+            ' · '+queue.total_jobs+' active/eligible experiment(s) · '+
+            queue.total_completed_jobs+' other experiment(s) with archived results';
+        details.append(summary);
+        const note=document.createElement('p');
+        note.className='muted';
+        note.textContent=queue.observed_at?'Queue observed '+new Date(queue.observed_at).toLocaleString()+
+            '. Saved checkpoints only; new checkpoints can arrive while an evaluation runs. '+
+            'An eligible checkpoint may be skipped if its bytes duplicate a previous evaluation.':
+            (queue.issue||'Waiting for the evaluator to inspect retained checkpoints.');
+        details.append(note);
+        const table=document.createElement('table');
+        const header=table.createTHead().insertRow();
+        for(const title of ['Experiment','Training','Evaluation state','Pending checkpoints','Completed receipts','Latest result']) {
+            const th=document.createElement('th');th.textContent=title;header.append(th);
+        }
+        const body=table.createTBody();
+        const states={queued:'Queued',awaiting_archive:'Waiting for archive acknowledgement',
+            publishing_receipt:'Publishing receipt',cadence_wait:'Waiting for configured time interval',
+            waiting_checkpoint:'Waiting for next saved checkpoint',awaiting_poll:'Waiting for next poll',
+            unavailable:'Queue unavailable'};
+        const checkpointLabel=point=>point.final?'Final checkpoint'+
+            (Number.isSafeInteger(point.steps_completed)?' (update '+point.steps_completed+')':''):
+            Number.isSafeInteger(point.steps_completed)?'Update '+point.steps_completed:point.checkpoint;
+        const percent=value=>Number.isFinite(value)?(100*value).toFixed(2)+'%':'—';
+        for(const job of [...queue.jobs,...queue.completed_jobs]) {
+            const row=body.insertRow();
+            const active=job.activity;
+            const state=active?'Evaluating '+(Number.isSafeInteger(active.steps_completed)?
+                'update '+active.steps_completed:'checkpoint '+active.checkpoint_sha256.slice(0,10))+
+                ' · '+active.backend+' · '+active.completed+'/'+active.total+' games':
+                job.eligible?states[job.queue_state]||'Awaiting evaluator':
+                    'No currently eligible work';
+            const checkpointList=job.checkpoints?.map(checkpointLabel)||[];
+            const pending=job.pending_count===null||job.pending_count===undefined?
+                (job.eligible?'Not yet observed':'—'):
+                job.pending_count+(checkpointList.length?': '+checkpointList.join(', '):'')+
+                (job.pending_count>checkpointList.length?' · '+(job.pending_count-checkpointList.length)+' more':'');
+            const latest=job.latest;
+            const outcome=latest?(latest.final?'Final':'Update '+(latest.steps_completed??'unknown'))+
+                ' · '+latest.successes+'/'+latest.trials+' wins ('+
+                percent(latest.trials?latest.successes/latest.trials:null)+')'+
+                (Number.isFinite(latest.score_rate)?' · adjusted '+percent(latest.score_rate):'')+
+                ' · '+new Date(latest.evaluated_at).toLocaleString():'No archived results';
+            for(const value of [job.job_name,job.training_status,
+                state+(job.queue_reason?' · '+job.queue_reason:''),
+                pending,job.archive_issue?'Unavailable':job.completed_count??'—',outcome])
+                row.insertCell().textContent=String(value);
+        }
+        const wrapper=document.createElement('div');
+        wrapper.className='tablewrap hub-table';
+        wrapper.append(table);details.append(wrapper);
+        if(queue.total_jobs>queue.jobs.length||queue.total_completed_jobs>queue.completed_jobs.length) {
+            const more=document.createElement('p');more.className='muted';
+            more.textContent='Showing '+queue.jobs.length+' current and '+queue.completed_jobs.length+
+                ' recent other experiments. Full checkpoint results remain in Compare.';
+            details.append(more);
+        }
+        return details;
+    }
     function renderEvaluators(info) {
         if(!evaluatorRows||!evaluatorSetup)return;
+        const openQueues=new Set([...evaluatorRows.querySelectorAll('details[data-evaluator-queue][open]')]
+            .map(details=>details.dataset.evaluatorQueue));
+        const knownQueues=new Set([...evaluatorRows.querySelectorAll('details[data-evaluator-queue]')]
+            .map(details=>details.dataset.evaluatorQueue));
         evaluatorRows.replaceChildren();
         // Existing unit installations may require launcher or timer
         // reconciliation after a software update, even when all are managed.
@@ -200,6 +273,11 @@
                         busy||item.running,item.project));
             }
             evaluatorRows.append(line);
+            if(item.project==='tinybrains') {
+                const queue=evaluationQueue(item,openQueues.has(item.id)||
+                    !knownQueues.has(item.id)&&Boolean(item.eligible_jobs));
+                if(queue)evaluatorRows.append(queue);
+            }
         }
     }
     function renderRemoteEvaluators(info) {

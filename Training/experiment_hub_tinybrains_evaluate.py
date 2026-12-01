@@ -347,7 +347,7 @@ def _evaluate(checkpoint, digest, suite, work, *, on_result=None, workers=1, gpu
 
     if gpu_pci is not None:
         from experiment_hub_tinybrains_gpu_evaluate import run_gpu
-        for result in run_gpu(jobs, work, gpu_pci, play):
+        for result in run_gpu(jobs, work, gpu_pci, play, on_progress=on_progress):
             record(result)
     elif workers == 1:
         for job in jobs:

@@ -2,6 +2,7 @@
 """Evaluate one running TinyBrains dispatch on a separately scheduled CPU worker."""
 
 import argparse
+import hashlib
 import http.client
 import json
 import os
@@ -13,7 +14,8 @@ from pathlib import Path
 
 from experiment_hub_eval_io import read_bounded, SHA256, suite_digest
 from experiment_hub_eval_poll import (
-    final_checkpoint, poll_checkpoint, poll_batch, run_serialized_evaluator)
+    final_checkpoint, poll_checkpoint, poll_batch, run_serialized_evaluator,
+    targets, awaits_archive_ack, passed_receipt, completed_recently)
 from experiment_hub_tinybrains_evaluate import SUITE_ID, UUID, evaluate_with_metrics, read_suite, suite_trials
 from experiment_hub_tinybrains_runtime import configure_engine
 
@@ -120,6 +122,121 @@ def publish_map_breakdown(root, job, checkpoint_digest, suite, details):
         Path(pending).unlink(missing_ok=True)
 
 
+def publish_queue_snapshot(args, suites, checkpoint_candidates):
+    """Read-only view of the same saved checkpoints the poller can consume.
+
+    The cursor and receipts remain authoritative. A snapshot is not a
+    reservation and can become stale as training saves more checkpoints.
+    Never hash or load every retained checkpoint merely to render the UI.
+    """
+    ids = sorted(suite["suite_id"] for suite in suites)
+    definitions = {suite["suite_id"]: suite_digest(suite) for suite in suites}
+    if len(ids) == 1:
+        identity = definitions[ids[0]]
+        state = args.scratch / f"tinybrains-evaluation-{args.machine}.{ids[0]}.json"
+    else:
+        identity = hashlib.sha256(json.dumps(definitions, sort_keys=True).encode()).hexdigest()
+        state = args.scratch / f"tinybrains-evaluation-{args.machine}.batch-{identity[:20]}.json"
+    try:
+        prior = json.loads(read_bounded(state, 131072))
+        if prior["suite_sha256"] != identity:
+            raise ValueError("Evaluation cursor definition differs from the approved suite.")
+    except FileNotFoundError:
+        prior = {"dispatches": {}}
+    live = {sid: targets(args.port, args.machine, sid, "tinybrains",
+                         args.hub_host) for sid in ids}
+    order = list(dict.fromkeys([*prior["dispatches"], *live[ids[0]]]))
+    rows = []
+    for dispatch in order:
+        if any(dispatch not in live[sid] for sid in ids):
+            continue
+        jobs = [live[sid][dispatch] for sid in ids]
+        if (not UUID.fullmatch(dispatch) or any(
+                set(job.get("required_suite_ids", [sid])) != set(ids)
+                or job["job_id"] != jobs[0]["job_id"]
+                or job.get("suite_sha256", definitions[sid]) != definitions[sid]
+                for sid, job in zip(ids, jobs))):
+            continue
+        job = jobs[0]
+        row = {"job_id": job["job_id"], "dispatch_id": dispatch,
+               "pending_count": None, "checkpoints": [], "state": "waiting"}
+        rows.append(row)
+        try:
+            cadence = job.get("every_n_checkpoints", 1)
+            if type(cadence) is not int or not 1 <= cadence <= 1000000:
+                raise ValueError("Invalid checkpoint evaluation cadence.")
+            if any(item.get("every_n_checkpoints", 1) != cadence for item in jobs):
+                raise ValueError("Inconsistent same-checkpoint evaluation cadence.")
+            if any(suite_trials(suite) < live[suite["suite_id"]][dispatch]["min_trials"]
+                   for suite in suites):
+                raise ValueError("Suite has fewer games than the frozen policy requires.")
+            previous = prior["dispatches"].get(dispatch, 0)
+            if type(previous) is not int or previous < 0:
+                raise ValueError("Invalid evaluator cursor.")
+            awaiting = any(awaits_archive_ack(
+                args.receipt_root / f"{dispatch}.{sid}.json", item, sid, definitions[sid])
+                for sid, item in zip(ids, jobs))
+            pending = prior.get("pending_receipt") or prior.get("pending_receipts") or []
+            if isinstance(pending, dict):
+                pending = [pending]
+            publishing = any(item.get("receipt", {}).get("dispatch_id") == dispatch
+                             for item in pending)
+            complete = all(passed_receipt(
+                args.receipt_root / f"{dispatch}.{suite['suite_id']}.json", dispatch,
+                {**suite, "trials": suite_trials(suite)},
+                live[suite["suite_id"]][dispatch], definitions[suite["suite_id"]])
+                for suite in suites)
+            if complete and (not job.get("monitor_only") or
+                             "final_checkpoint_sha256" in job):
+                candidates = []
+            else:
+                candidates = checkpoint_candidates(job, previous, cadence)
+            planned = []
+            cursor = previous
+            for update, file, *coordinate in candidates:
+                final = update == 10**16 and "final_checkpoint_sha256" in job
+                step = (coordinate[0] if coordinate else
+                        job.get("final_steps_completed") if final else update)
+                if not final:
+                    if update <= cursor or (cursor > 0 and update - cursor < cadence):
+                        continue
+                    if (cursor == 0 and not any(item.get("archived_evaluation") for item in jobs)
+                            and job.get("include_baseline", True) is False):
+                        cursor = update
+                        continue
+                cursor = update
+                planned.append({"steps_completed": step, "final": final,
+                                "checkpoint": file.name,
+                                "absolute_update": None if final else update})
+            row["pending_count"] = len(planned)
+            row["checkpoints"] = planned[:64]
+            if awaiting or publishing:
+                row["state"] = "awaiting_archive" if awaiting else "publishing_receipt"
+            elif planned:
+                interval = job.get("min_minutes_between_evaluations")
+                throttled = (not planned[0]["final"] and interval is not None and
+                    any(completed_recently(args.receipt_root / f"{dispatch}.{sid}.json",
+                                           dispatch, sid, definitions[sid], interval)
+                        for sid in ids))
+                row["state"] = "cadence_wait" if throttled else "queued"
+            else:
+                row["state"] = "waiting_checkpoint"
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            row["state"] = "unavailable"
+            row["reason"] = str(error)[:180]
+    report = {"schema_version": 1, "scheduler_suites": ids,
+              "observed_at": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+              "total_jobs": len(rows), "jobs": rows[:128]}
+    destination = args.scratch / f"queue-{args.machine}.{'+'.join(ids)}.json"
+    fd, pending = tempfile.mkstemp(prefix=".evaluation-queue-", dir=args.scratch)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(report, stream, separators=(",", ":"), allow_nan=False)
+        os.replace(pending, destination)
+    finally:
+        Path(pending).unlink(missing_ok=True)
+
+
 def poll(args, suites):
     def verify_frozen(file, checkpoint):
         # Terminal snapshots already have a final-model SHA-256 pin.
@@ -129,6 +246,20 @@ def poll(args, suites):
             raise ValueError("TinyBrains checkpoint advanced during private copy; retry a stable snapshot.")
 
     def evaluated(job, file, digest, work, suite):
+        # Derive the actual coordinate from the private immutable model,
+        # not the mutable latest.pt or current training progress.
+        relative_update = None
+        try:
+            absolute_update = checkpoint_update(file)
+            start_file = args.artifact_root / job["job_id"] / "hub-start-update.json"
+            if start_file.is_file() and start_file.resolve(strict=True) == start_file:
+                start = json.loads(read_bounded(start_file, 4096))["update"]
+                if type(start) is int and 0 <= start <= absolute_update:
+                    relative_update = absolute_update - start
+            elif not start_file.exists():
+                relative_update = absolute_update
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
         # Observation-only marker, never an evaluation receipt or queue
         # cursor. Its lifetime is scoped to actual checkpoint evaluation.
         marker = args.scratch / f"active-{args.machine}.{suite['suite_id']}.json"
@@ -136,6 +267,7 @@ def poll(args, suites):
             status = {"job_id": job["job_id"], "dispatch_id": job["dispatch_id"],
                       "suite_id": suite["suite_id"], "checkpoint_sha256": digest,
                       "scheduler_suites": sorted(item["suite_id"] for item in suites),
+                      "steps_completed": relative_update,
                       "backend": "GPU strength" if gpu_pci else "CPU referee",
                       "started_at": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
                       "total": suite_trials(suite), "completed": 0}
@@ -189,7 +321,7 @@ def poll(args, suites):
             # The coordinator's final_steps_completed remains available.
             return final
         return latest_numbered_checkpoint(args.artifact_root, job)
-    def select_checkpoint(job, previous, cadence):
+    def checkpoint_candidates(job, previous, cadence):
         # Training can write retained update-N.pt checkpoints faster than
         # independent matches complete. Consume the oldest saved checkpoint
         # satisfying this run's update cadence before following latest.pt.
@@ -197,10 +329,10 @@ def poll(args, suites):
         # and the copied snapshot is verified against its recorded update.
         terminal = "final_checkpoint_sha256" in job
         if terminal and not job.get("drain_checkpoint_backlog"):
-            return find_checkpoint(job)
+            return [find_checkpoint(job)]
         newest = latest_numbered_checkpoint(args.artifact_root, job)
         if newest is None:
-            return find_checkpoint(job) if terminal and job.get("include_final", True) else None
+            return [find_checkpoint(job)] if terminal and job.get("include_final", True) else []
         directory = newest[1].parent
         start = newest[0] - newest[2] if len(newest) == 3 else 0
         archived = job.get("archived_evaluation") or {}
@@ -208,15 +340,14 @@ def poll(args, suites):
         if type(archived_step) is int and 0 <= archived_step <= newest[0] - start:
             previous = max(previous, start + archived_step)
         minimum = previous + cadence if previous else max(1, start)
-        selected = None
+        retained = []
         for file in directory.iterdir():
             match = CHECKPOINT.fullmatch(file.name)
             if not match:
                 continue
             update = int(match[1])
             if (update < minimum or update > newest[0] or
-                terminal and update == newest[0] or
-                selected is not None and update >= selected[0]):
+                terminal and update == newest[0]):
                 continue
             # Reject redirected snapshots; only the trainer-owned regular
             # checkpoint is copied into private evaluator scratch.
@@ -224,12 +355,24 @@ def poll(args, suites):
                 raise ValueError("TinyBrains retained checkpoint is redirected or unavailable.")
             if start is not None and update < start:
                 continue
-            selected = (update, file, update - start) if start is not None else (update, file)
-        if selected is not None:
-            return selected
+            retained.append((update, file, update - start))
+        retained.sort(key=lambda item: (item[0], item[1].name))
         if terminal:
-            return find_checkpoint(job) if job.get("include_final", True) else None
-        return newest
+            if job.get("include_final", True):
+                retained.append(find_checkpoint(job))
+        elif not retained or retained[-1][0] < newest[0]:
+            retained.append(newest)
+        return retained
+
+    def select_checkpoint(job, previous, cadence):
+        candidates = checkpoint_candidates(job, previous, cadence)
+        return candidates[0] if candidates else None
+
+    # Diagnostic failure must not prevent official work or change its cursor.
+    try:
+        publish_queue_snapshot(args, suites, checkpoint_candidates)
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, http.client.HTTPException) as error:
+        print(f"TinyBrains evaluation queue snapshot unavailable: {error}", file=sys.stderr)
 
     pairs = [(suite, {**suite, "trials":
                       suite_trials(suite)}) for suite in suites]
