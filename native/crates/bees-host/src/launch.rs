@@ -3024,7 +3024,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         if args.next().is_none_or(|flag| flag != "--output-dir") {
             return Err(invalid(USAGE).into());
         }
-        let output_root = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
+        let output_root = career_saves::resolve_requested_output(
+            PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?),
+        )?;
         if args.next().is_some() { return Err(invalid(USAGE).into()); }
         let catalog_path = catalog_path.canonicalize()?;
         let catalog: battle_catalog::BattleCatalog =
@@ -3042,6 +3044,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             roster_probe_start.elapsed().as_secs_f64() * 1000.0;
         let observed_source_ship_count = source_ships.len();
         let mut status = catalog.status(&progress);
+        status["career_output"] = json!(output_root);
         let known = status["fleet_roster"].as_array()
             .expect("campaign roster projection must be an array")
             .iter().filter_map(|row| row["fleet_ship_id"].as_i64())
@@ -3094,7 +3097,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         if args.next().is_none_or(|flag| flag != "--output-dir") {
             return Err(invalid(USAGE).into());
         }
-        let output = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
+        let output = career_saves::resolve_requested_output(
+            PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?),
+        )?;
         if args.next().is_none_or(|flag| flag != "--side") {
             return Err(invalid(USAGE).into());
         }
@@ -3113,7 +3118,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         if args.next().is_none_or(|flag| flag != "--output-dir") {
             return Err(invalid(USAGE).into());
         }
-        let output = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
+        let output = career_saves::resolve_requested_output(
+            PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?),
+        )?;
         if args.next().is_none_or(|flag| flag != "--side") {
             return Err(invalid(USAGE).into());
         }
@@ -3132,7 +3139,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         if args.next().is_none_or(|flag| flag != "--output-dir") {
             return Err(invalid(USAGE).into());
         }
-        let output = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
+        let output = career_saves::resolve_requested_output(
+            PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?),
+        )?;
         if args.next().is_none_or(|flag| flag != "--side") {
             return Err(invalid(USAGE).into());
         }
@@ -3151,7 +3160,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         if args.next().is_none_or(|flag| flag != "--output-dir") {
             return Err(invalid(USAGE).into());
         }
-        let output = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
+        let output = career_saves::resolve_requested_output(
+            PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?),
+        )?;
         if args.next().is_none_or(|flag| flag != "--side") {
             return Err(invalid(USAGE).into());
         }
@@ -3175,7 +3186,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         if args.next().is_none_or(|flag| flag != "--output-dir") {
             return Err(invalid(USAGE).into());
         }
-        let output = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
+        let output = career_saves::resolve_requested_output(
+            PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?),
+        )?;
         if args.next().is_none_or(|flag| flag != "--side") { return Err(invalid(USAGE).into()); }
         let side: i32 = args.next().ok_or_else(|| invalid(USAGE))?
             .to_string_lossy().parse()?;
@@ -3242,7 +3255,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         if args.next().is_none_or(|flag| flag != "--output-dir") {
             return Err(invalid(USAGE).into());
         }
-        let output = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
+        let output = career_saves::resolve_requested_output(
+            PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?),
+        )?;
         if args.next().is_none_or(|flag| flag != "--side") {
             return Err(invalid(USAGE).into());
         }
@@ -3278,7 +3293,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         if args.next().is_none_or(|flag| flag != "--output-dir") {
             return Err(invalid(USAGE).into());
         }
-        let output = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
+        let output = career_saves::resolve_requested_output(
+            PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?),
+        )?;
         if args.next().is_none_or(|flag| flag != "--side") {
             return Err(invalid(USAGE).into());
         }
@@ -3308,7 +3325,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         if args.next().is_none_or(|flag| flag != "--output-dir") {
             return Err(invalid(USAGE).into());
         }
-        let output = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
+        let output = career_saves::resolve_requested_output(
+            PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?),
+        )?;
         if args.next().is_none_or(|flag| flag != "--side") {
             return Err(invalid(USAGE).into());
         }
@@ -3340,7 +3359,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         if args.next().is_none_or(|flag| flag != "--output-dir") {
             return Err(invalid(USAGE).into());
         }
-        let output = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
+        let output = career_saves::resolve_requested_output(
+            PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?),
+        )?;
         if args.next().is_none_or(|flag| flag != "--ship") {
             return Err(invalid(USAGE).into());
         }
@@ -3359,7 +3380,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         if args.next().is_none_or(|flag| flag != "--output-dir") {
             return Err(invalid(USAGE).into());
         }
-        let output = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
+        let output = career_saves::resolve_requested_output(
+            PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?),
+        )?;
         if args.next().is_none_or(|flag| flag != "--side") {
             return Err(invalid(USAGE).into());
         }
@@ -3394,7 +3417,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         if args.next().is_none_or(|flag| flag != "--output-dir") {
             return Err(invalid(USAGE).into());
         }
-        let output = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
+        let output = career_saves::resolve_requested_output(
+            PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?),
+        )?;
         if args.next().is_none_or(|flag| flag != "--side") {
             return Err(invalid(USAGE).into());
         }
@@ -3423,7 +3448,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         if args.next().is_none_or(|flag| flag != "--output-dir") {
             return Err(invalid(USAGE).into());
         }
-        let output_root = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
+        let output_root = career_saves::resolve_requested_output(
+            PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?),
+        )?;
         if args.next().is_none_or(|flag| flag != "--side") {
             return Err(invalid(USAGE).into());
         }
@@ -3470,7 +3497,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         if args.next().is_none_or(|flag| flag != "--output-dir") {
             return Err(invalid(USAGE).into());
         }
-        let output = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
+        let output = career_saves::resolve_requested_output(
+            PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?),
+        )?;
         let selector = args.next().ok_or_else(|| invalid(USAGE))?;
         if selector == "--all" {
             if args.next().is_some() { return Err(invalid(USAGE).into()); }
@@ -3488,7 +3517,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             &mission_id.to_string_lossy(), serve);
     }
     if first == "serve-receipts" {
-        let game_root = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
+        let game_root = career_saves::resolve_requested_output(
+            PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?),
+        )?;
         let mut headless = false;
         let mut max_seconds = None;
         while let Some(option) = args.next() {
@@ -3580,7 +3611,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             if args.next().is_none_or(|flag| flag != "--output-dir") {
                 return Err(invalid(USAGE).into());
             }
-            let output = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
+            let output = career_saves::resolve_requested_output(
+                PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?),
+            )?;
             if args.next().is_some() { return Err(invalid(USAGE).into()); }
             return run_menu(&catalog, &output, false, None);
         }
@@ -10819,6 +10852,15 @@ fn run_menu(
     Ok(())
 }
 
+#[cfg(feature = "client")]
+fn campaign_menu_focus(catalog: &battle_catalog::BattleCatalog, progress: &battle_catalog::CampaignProgress<'_>) -> usize {
+    catalog.battles.iter().position(|entry| entry.mission.as_ref().is_some_and(|mission|
+        !progress.completed(&mission.id) && mission.unlocked(progress)
+    )).or_else(|| catalog.battles.iter().rposition(|entry| entry.mission.as_ref().is_some_and(|mission|
+        progress.completed(&mission.id) && mission.unlocked(progress)
+    ))).unwrap_or(0)
+}
+
 /// The local and hosted campaign launchers share the entire original
 /// player fleet editor. A hosted selection returns its authorized mission
 /// and side without ever advancing a World; only the child --serve runtime
@@ -10846,11 +10888,7 @@ fn run_campaign_game_menu(
     fs::create_dir_all(output_root)?;
     let mut progress = catalog.load_progress(output_root)?;
     let mut seen_intermission = HashSet::<String>::new();
-    let mut selected = if progress.resumed_unity_career {
-        catalog.battles.iter().position(|entry| entry.mission.as_ref().is_some_and(|mission|
-            !progress.completed(&mission.id) && mission.unlocked(&progress)))
-            .unwrap_or(catalog.battles.len().saturating_sub(1))
-    } else { 0 };
+    let mut selected = campaign_menu_focus(&catalog, &progress);
     let mut number = 0_u64;
     let mut launch_failed = false;
     let mut menu_audio = bees_host::game_audio::NativeGameAudio::new();
@@ -10895,6 +10933,7 @@ fn run_campaign_game_menu(
             }
             let prior_matches = progress.career_match_results().played;
             let prior_challenge_complete = progress.completed("challenge-09");
+            let was_complete = progress.completed(&pending);
             let result = launch_catalog_battle(
                 &catalog, entry, root, output_root, &mut number, true, fish_tank_target,
             );
@@ -10904,6 +10943,9 @@ fn run_campaign_game_menu(
                 show_new_campaign_debrief(
                     entry.title.trim(), &pending, prior_matches, &progress,
                 )?;
+                if !was_complete && progress.completed(&pending) {
+                    selected = campaign_menu_focus(&catalog, &progress);
+                }
                 if show_original_challenge_completion(
                     &catalog, prior_challenge_complete, &progress, &audio_preferences,
                 )? {
@@ -11632,6 +11674,7 @@ fn run_campaign_game_menu(
         }
         let prior_matches = progress.career_match_results().played;
         let prior_challenge_complete = progress.completed("challenge-09");
+        let was_complete = entry.mission.as_ref().is_some_and(|mission| progress.completed(&mission.id));
         let result = launch_catalog_battle(
             &catalog, entry, root, output_root, &mut number, true, fish_tank_target,
         );
@@ -11642,6 +11685,9 @@ fn run_campaign_game_menu(
                 show_new_campaign_debrief(
                     entry.title.trim(), &mission.id, prior_matches, &progress,
                 )?;
+                if !was_complete && progress.completed(&mission.id) {
+                    selected = campaign_menu_focus(&catalog, &progress);
+                }
                 if show_original_challenge_completion(
                     &catalog, prior_challenge_complete, &progress, &audio_preferences,
                 )? {

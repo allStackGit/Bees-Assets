@@ -564,7 +564,6 @@ pub struct CampaignProgress<'a> {
     score_history_complete: bool,
     match_results: CareerMatchResults,
     imported_match_wins: Option<[u64; 2]>,
-    pub(super) resumed_unity_career: bool,
     player_match_totals: NativePlayerMatchCounts,
     player_match_history_complete: bool,
     loss_type_history_complete: bool,
@@ -2729,7 +2728,6 @@ impl BattleCatalog {
         {
             return Err(invalid("saved Unity route contradicts the mission catalog or supplied outcomes"));
         }
-        progress.resumed_unity_career = true;
         Ok(())
     }
 

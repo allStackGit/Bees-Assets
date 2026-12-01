@@ -57,7 +57,6 @@ fn active_generation(base: &Path) -> io::Result<u32> {
     Ok(record.generation)
 }
 
-#[cfg(feature = "client")]
 pub(super) fn active(base: &Path) -> io::Result<PathBuf> {
     Ok(match active_generation(base)? {
         0 => base.to_owned(),
@@ -97,6 +96,16 @@ fn library_career(root: &Path) -> Option<(&Path, u32)> {
 
 pub(super) fn base_for_output(root: &Path) -> &Path {
     library_career(root).map_or(root, |(base, _)| base)
+}
+
+/// CLI callers keep using the stable library career directory after a reset.
+/// Explicit generations can still be inspected directly and the writer lease
+/// rejects mutations of archived generations.
+pub(super) fn resolve_requested_output(root: PathBuf) -> io::Result<PathBuf> {
+    if let Some((base, 0)) = library_career(&root) {
+        return active(base);
+    }
+    Ok(root)
 }
 
 #[cfg(feature = "client")]
