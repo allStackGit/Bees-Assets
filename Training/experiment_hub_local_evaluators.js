@@ -11,6 +11,8 @@ const {execFile}=require('node:child_process');
 const {promisify}=require('node:util');
 const {evaluatorDefinition,installEvaluatorUnits}=require('./experiment_hub_systemd');
 const custom=require('./experiment_hub_tinybrains_eval_library');
+const {activeEvaluation,evaluationRules,retiredTinyBrainsSchedulers,
+    writeRetiredTinyBrainsSchedulers,tinyBrainsSuiteRetired}=require('./experiment_hub_evaluation');
 
 const run=promisify(execFile);
 const SYSTEMCTL='/usr/bin/systemctl';
@@ -84,7 +86,7 @@ function suiteNames(options) {
         ...historicalSuites(options),...custom.customSuites(options),
     };
 }
-function scheduledIds(options) {
+function allScheduledIds(options) {
     return [...SCHEDULED_IDS,
         ...(fs.existsSync(path.join(options.suites,MINI_SUITE+'.json'))?[MINI_ID]:[]),
         'nano-season','micro-season',
@@ -92,6 +94,10 @@ function scheduledIds(options) {
             ?['mini-season']:[]),
         ...Object.keys(historicalSuites(options)),
         ...Object.keys(custom.customSuites(options))];
+}
+function scheduledIds(options) {
+    const retired=retiredTinyBrainsSchedulers(options.suites);
+    return allScheduledIds(options).filter(id=>!retired.has(id));
 }
 const SAFE_PATH=/^\/[A-Za-z0-9._/@:+-]+$/;
 const MACHINE=/^[a-z][a-z0-9_-]{0,47}$/;
@@ -709,7 +715,15 @@ async function status(hub) {
     const localMachine=hub.snapshot().machines.find(m=>m.id===options.machine);
     const ready=localMachine?.status==='connected'&&
         localMachine?.installed_projects?.includes('tinybrains')===true;
+    const retired=retiredTinyBrainsSchedulers(options.suites);
+    const names=suiteNames(options);
+    const knownSuites=new Set([...Object.values(names),
+        ...hub.snapshot().machines.flatMap(machine=>machine.evaluation_suites?.tinybrains||[])]);
     return {available:ready,machine:options.machine,entries,
+        retired_entries:allScheduledIds(options).filter(id=>retired.has(id)).map(id=>({
+            id,suite_id:id===BATCH_ID?null:names[id]||null,
+        })),
+        retired_suite_ids:[...knownSuites].filter(suite=>tinyBrainsSuiteRetired(suite,retired)),
         ...(!ready?{reason:'Local evaluator definitions are readable, but the native agent is not ready.'}:{}),
         evaluation_capacity:evaluationCapacity(hub,options),
         mini_candidates:miniCandidates(hub,options).map(({id,updates})=>({id,updates})),
@@ -745,7 +759,9 @@ async function setup(hub) {
     await createSeasonSuites(o);
     const defs=definitions(o);
     // Never overwrite an installed service, even one sharing our fixed name.
+    const enabled=new Set(scheduledIds(o));
     for(const [id,definition] of Object.entries(defs)) {
+        if(!enabled.has(id))continue;
         const unit=unitFiles(o,id);
         if(fs.existsSync(unit.serviceFile)&&fs.existsSync(unit.timerFile))
             await reconcileTimer(o,id,definition);
@@ -762,6 +778,8 @@ async function setup(hub) {
 }
 async function refreshSuite(hub,id) {
     const o=localOptions(hub);
+    const retired=retiredTinyBrainsSchedulers(o.suites);
+    if(retired.has(id))throw Error('Restore this evaluator before refreshing it.');
     const approved=definitions(o);
     const unit=approvedUnit(o,id,approved[id]);
     const pairNames=unitFiles(o,BATCH_ID);
@@ -836,7 +854,8 @@ async function refreshSuite(hub,id) {
         },null,2)+'\n',{mode:0o600});
         await systemctl(['daemon-reload']);
         for(const current of units)
-            await systemctl(['start',current.timer]);
+            if(current!==pair||!retired.has(BATCH_ID))
+                await systemctl(['start',current.timer]);
         installed=true;
     }finally {
         if(!installed) {
@@ -854,7 +873,8 @@ async function refreshSuite(hub,id) {
             try {
                 await systemctl(['daemon-reload']);
                 for(const current of units)
-                    await systemctl(['start',current.timer]);
+                    if(current!==pair||!retired.has(BATCH_ID))
+                        await systemctl(['start',current.timer]);
             }catch { /* Leave the initial service failure visible. */ }
         }
     }
@@ -1335,6 +1355,77 @@ async function archiveUnusedEvaluations(hub) {
         ' unused mixed evaluation version(s); frozen recipes and prior receipts remain intact.'+
         (blocked.length?' '+blocked.length+' version(s) need attention; see archive details.':'')};
 }
+// Protect queued and disconnected jobs as well as currently eligible work.
+function requiredSchedulerSets(job) {
+    const policy=activeEvaluation(job);
+    const rules=evaluationRules(policy);
+    if(!rules.length)return [];
+    const cadence=rule=>JSON.stringify([
+        rule.every_n_checkpoints||policy.every_n_checkpoints||1,
+        rule.min_minutes_between_evaluations||policy.min_minutes_between_evaluations||null,
+    ]);
+    const independent=job.evaluation_monitor&&!job.evaluation_stop&&
+        rules.length>1&&new Set(rules.map(cadence)).size>1;
+    return independent?rules.map(rule=>[rule.suite_id]):[rules.map(rule=>rule.suite_id)];
+}
+function requireUnusedScheduler(hub,o,id,retired) {
+    const expected=[...evaluatorSuiteIds(o,id)].sort().join(',');
+    const before=new Set(retired);
+    before.delete(id);
+    const blocked=hub.snapshot().jobs.find(job=>{
+        if(job.project_id!=='tinybrains'||job.status==='cancelled')return false;
+        const required=requiredSchedulerSets(job);
+        if(!required.some(set=>[...set].sort().join(',')===expected||
+            set.some(suite=>tinyBrainsSuiteRetired(suite,retired)&&
+                !tinyBrainsSuiteRetired(suite,before))))return false;
+        if(!['finished','stopped','failed'].includes(job.status))return true;
+        if(job.status==='failed'&&!job.capacity_released_at)return true;
+        return hub.hasPendingFinalEvaluations(job.id);
+    });
+    if(blocked)throw Error('Evaluation is required by '+(blocked.run_name||blocked.configuration_name||
+        'an unfinished experiment')+'. Finish or cancel its pending work before deleting this scheduler.');
+}
+async function retireScheduler(hub,o,id) {
+    if(!allScheduledIds(o).includes(id))
+        throw Error('Unknown approved TinyBrains evaluator.');
+    const retired=retiredTinyBrainsSchedulers(o.suites);
+    if(retired.has(id))throw Error('Evaluator is already retired.');
+    retired.add(id);
+    requireUnusedScheduler(hub,o,id,retired);
+    const unit=unitFiles(o,id);
+    const serviceExists=fs.existsSync(unit.serviceFile),timerExists=fs.existsSync(unit.timerFile);
+    if(serviceExists!==timerExists)
+        throw Error('Repair the incomplete evaluator installation before deleting it.');
+    if(serviceExists) {
+        approvedUnit(o,id,definitions(o)[id]);
+        const running=()=>properties(unit.service).then(service=>
+            ['active','activating','deactivating'].includes(service.ActiveState));
+        if(await running())throw Error('Finish the running evaluation before deleting this scheduler.');
+        await systemctl(['stop',unit.timer]);
+        if(await running())throw Error('An evaluation started while stopping its timer. Finish it before deleting.');
+        await systemctl(['disable',unit.timer]);
+    }
+    requireUnusedScheduler(hub,o,id,retired);
+    fs.mkdirSync(o.suites,{recursive:true,mode:0o700});
+    writeRetiredTinyBrainsSchedulers(o.suites,retired);
+}
+async function restoreScheduler(hub,o,id) {
+    const retired=retiredTinyBrainsSchedulers(o.suites);
+    if(!retired.has(id)||!allScheduledIds(o).includes(id))
+        throw Error('Unknown retired TinyBrains evaluator.');
+    const definition=definitions(o)[id];
+    if(!definition)throw Error('Frozen suite is not installed. Set up its baseline first.');
+    const unit=unitFiles(o,id);
+    if(fs.existsSync(unit.serviceFile)&&fs.existsSync(unit.timerFile))
+        await reconcileTimer(o,id,definition);
+    else {
+        installEvaluatorUnits(definition,o.home,{repairPartial:true});
+        await systemctl(['daemon-reload']);
+    }
+    retired.delete(id);
+    writeRetiredTinyBrainsSchedulers(o.suites,retired);
+    return {message:'Evaluation restored. Its timer remains stopped until requested or required by an eligible job.'};
+}
 async function action(hub,value) {
     if(!value||value.confirm_action!==true)
         throw Error('Explicit evaluator action confirmation is required.');
@@ -1385,24 +1476,25 @@ async function action(hub,value) {
         }
         return saved;
     }
+    if(value.action==='restore-scheduler')
+        return restoreScheduler(hub,localOptions(hub),value.id);
+    if(value.action==='delete-scheduler') {
+        const o=localOptions(hub,{observationOnly:true});
+        const template=value.id?.startsWith('mix-')?custom.read(o).templates.find(row=>
+            'mix-'+row.id+'-v'+row.revision===value.id):null;
+        await retireScheduler(hub,o,value.id);
+        if(template)custom.deleteEvaluation(o,{id:template.id,expected_revision:template.revision});
+        return {message:'Evaluation removed from active scheduler controls. Frozen definitions and historical results retained.'};
+    }
     if(value.action==='delete-custom') {
         const o=localOptions(hub,{observationOnly:true});
         const current=custom.read(o).templates.find(row=>row.id===value.id);
         if(!current||current.revision!==value.expected_revision)
             throw Error('Saved evaluation revision changed; reload before deletion.');
-        const referenced=custom.referencedSuites(hub).has(current.suite_id);
-        // A prequeued/running/terminal job may still require its pinned final
-        // suite. Never disarm its scheduler merely because a saved template
-        // was deleted. Old immutable service files and receipts are retained.
-        if(!referenced) {
-            const unit=unitFiles(o,'mix-'+current.id+'-v'+current.revision);
-            if(fs.existsSync(unit.timerFile))
-                await systemctl(['stop',unit.timer]);
-        }
-        const removed=custom.deleteEvaluation(o,value);
-        return {...removed,message:removed.message+(referenced
-            ?' A job still references its frozen suite; its evaluator schedule was preserved.'
-            :' Its evaluator timer was stopped.')};
+        const id='mix-'+current.id+'-v'+current.revision;
+        if(!retiredTinyBrainsSchedulers(o.suites).has(id))
+            await retireScheduler(hub,o,id);
+        return custom.deleteEvaluation(o,value);
     }
     if(value.action==='freeze-checkpoint-opponent'&&value.id===undefined)
         return freezeCheckpointOpponent(hub,value.source_checkpoint_id,
@@ -1450,13 +1542,13 @@ async function ensureJobSchedules(hub,machine,suiteIds) {
     const o=localOptions(hub);
     if(o.machine!==machine)throw Error('Evaluator machine identity changed.');
     reconcileLauncher(o);
-    const names=suiteNames(o);
     const requested=[...new Set(suiteIds)];
     const issues=[];
     let defs=null,remaining=null;
     const schedulerIds=new Set();
+    const enabled=scheduledIds(o);
     for(const suite of requested) {
-        const candidates=[...Object.keys(names),BATCH_ID].filter(id=>
+        const candidates=enabled.filter(id=>
             evaluatorSuiteIds(o,id).includes(suite)&&eligibleTargets(hub,o,id).length);
         if(!candidates.length) {
             issues.push(suite+': No approved scheduler matches the required same-checkpoint suite set.');
