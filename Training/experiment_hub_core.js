@@ -6480,6 +6480,19 @@ class ExperimentHub {
     saveConfiguration(value) {
         if (!object(value)) throw Error('Missing configuration.');
         const project = this.project(value.project_id);
+        // A browser assigns one creation identity per explicit new draft.
+        // Replaying an uncertain save must not create a second record or
+        // silently overwrite the first saved Design.
+        if(value.draft_id!==undefined) {
+            if(value.id!=null||!UUID.test(String(value.draft_id)))
+                throw Error('Invalid new Design creation identity.');
+            const existing=this.state.configurations.find(c=>c.id===value.draft_id);
+            if(existing) {
+                if(existing.project_id!==project.id)
+                    throw Error('Draft identity belongs to another project.');
+                throw Error('This draft was already saved. Reopen its saved configuration before making further changes.');
+            }
+        }
         if(project.id==='ants')throw Error('Ants-v2 Hub integration is retired.');
         const params = project.id==='tinybrains'
             ?tinyBrainsDesignParameters(value.parameters):config(value.parameters);
@@ -6520,7 +6533,7 @@ class ExperimentHub {
             item.updated_at = time;
         } else {
             item = {
-                id:crypto.randomUUID(), project_id:project.id,
+                id:value.draft_id||crypto.randomUUID(), project_id:project.id,
                 name:name(value.name,'Configuration name'), parameters:params,
                 revision:1, created_at:time, updated_at:time,
             };

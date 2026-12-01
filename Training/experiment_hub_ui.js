@@ -1332,7 +1332,20 @@ document.addEventListener('DOMContentLoaded', () => {
     let project=typeof savedView.project==='string'?
         savedView.project:document.documentElement.dataset.hubDefaultProject||'bees';
     let tab=tabs.includes(savedView.tab)?savedView.tab:'monitor';
-    let state=null,editing=null;
+    let state=null,editing=null,designSaving=false,draftId=null;
+    // Restore a saved editor identity after an explicit Hub reload. Never
+    // infer edit identity from a name or browser-restored form text.
+    let restoreDesign=savedView.designEditor;
+    if(!restoreDesign||restoreDesign.project!==project||
+        !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(restoreDesign.id||''))
+        restoreDesign=null;
+    function newDesignIdentity() {
+        const bytes=crypto.getRandomValues(new Uint8Array(16));
+        bytes[6]=(bytes[6]&15)|64;bytes[8]=(bytes[8]&63)|128;
+        const hex=Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');
+        return [hex.slice(0,8),hex.slice(8,12),hex.slice(12,16),
+            hex.slice(16,20),hex.slice(20)].join('-');
+    }
     const savedCompareRuns=new Map(
         Object.entries(savedView.compareRuns||{}).filter(([key,ids])=>
             /^[a-z][a-z0-9_-]{0,47}$/.test(key)&&Array.isArray(ids)&&
@@ -1357,6 +1370,8 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             sessionStorage.setItem(viewKey,JSON.stringify({
                 project,tab,compareRuns:Object.fromEntries(savedCompareRuns),
+                designEditor:editing||draftId?{project,id:editing?.id||draftId}:
+                    restoreDesign,
                 compareMetrics:Object.fromEntries(comparisonMetricOverrides),
                 compareEvaluationDefaults:Object.fromEntries(comparisonEvaluationDefaults),
             }));
@@ -4701,7 +4716,8 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     $('hub-config-json').addEventListener('change',()=>renderDesignEditor(true));
     function resetEditor() {
-        editing=null;
+        if(designSaving)return false;
+        editing=null;draftId=null;restoreDesign=null;
         $('hub-config-name').value='';
         $('hub-config-json').value=JSON.stringify(projectDefaultParameters(),null,2);
         tinyBrainsUpdates.value='1000';
@@ -4713,6 +4729,8 @@ document.addEventListener('DOMContentLoaded', () => {
         renderDesignEditor(true);
         $('hub-config-save').textContent='Save draft';
         feedback('hub-config-message','');
+        saveView();
+        return true;
     }
     function learningSummary(job) {
         const live=job.live_execution;
@@ -5841,7 +5859,9 @@ document.addEventListener('DOMContentLoaded', () => {
         saveMetricDefaults(null);
     });
     function editSavedConfiguration(c) {
+        if(designSaving)return false;
         editing={id:c.id,revision:c.revision};
+        draftId=null;restoreDesign=null;
         $('hub-config-name').value=c.name;
         $('hub-config-json').value=JSON.stringify(c.parameters,null,2);
         tinyBrainsThreads.value=c.parameters.threads??'';
@@ -5853,6 +5873,8 @@ document.addEventListener('DOMContentLoaded', () => {
         renderDesignEditor(true);
         $('hub-config-save').textContent='Save revision';
         feedback('hub-config-message','Editing revision '+c.revision);
+        saveView();
+        return true;
     }
     function display() {
         if(!state)return;
@@ -5877,7 +5899,7 @@ document.addEventListener('DOMContentLoaded', () => {
             $('hub-config-rows').append(tr);
             actions.append(button('Edit draft',()=>editSavedConfiguration(c)));
             actions.append(button('Duplicate',()=>{
-                resetEditor();
+                if(!resetEditor())return;
                 $('hub-config-name').value=(c.name+' copy').slice(0,100);
                 $('hub-config-json').value=JSON.stringify(c.parameters,null,2);
                 tinyBrainsThreads.value=c.parameters.threads??'';
@@ -7773,7 +7795,8 @@ document.addEventListener('DOMContentLoaded', () => {
             data.software_release_catalog=catalog;
             const apply=()=>{
                 state=data;
-                if(!initialDesignLoaded) {
+                const initial=!initialDesignLoaded;
+                if(initial) {
                     initialDesignLoaded=true;
                     if(!state.projects.some(item=>item.id===project))project='bees';
                 }
@@ -7790,6 +7813,18 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
                 display();
                 if(seeded)syncTinyBrainsEditor(JSON.parse($('hub-config-json').value));
+                if(initial&&restoreDesign&&!editing&&!designSaving) {
+                    const saved=state.configurations.find(c=>c.id===restoreDesign.id&&
+                        c.project_id===project&&restoreDesign.project===project);
+                    restoreDesign=null;
+                    if(saved)editSavedConfiguration(saved);
+                    else {
+                        // The previous creation might not have committed.
+                        // Do not resurrect stale browser form values as a
+                        // new copy of a formerly selected configuration.
+                        resetEditor();
+                    }
+                }
                 selectTab(tab);
             };
             if(tab==='compare')withCompareViewport(apply);
@@ -8038,7 +8073,8 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     });
     $('hub-project').addEventListener('change',()=>{
-        project=$('hub-project').value;saveView();resetEditor();display();selectTab(tab);
+        if(designSaving){$('hub-project').value=project;return;}
+        project=$('hub-project').value;resetEditor();display();selectTab(tab);
     });
     // Evaluation definitions are authored separately, then referenced by a
     // saved Design revision. Never mutate the evaluation or queue a job here.
@@ -8055,7 +8091,7 @@ document.addEventListener('DOMContentLoaded', () => {
             selectTab('design');
             return;
         }
-        editSavedConfiguration(c);
+        if(!editSavedConfiguration(c))return;
         selectTab('design');
         // Avoid silently discarding an existing multi-suite or Stop policy.
         if(c.evaluation_monitor?.all_of||c.evaluation_stop) {
@@ -8082,7 +8118,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if(project!=='bees')return;
         try {
             const payload=trainingFormPayload();
-            resetEditor();
+            if(!resetEditor())return;
             $('hub-config-name').value=payload.name||'Bees draft';
             $('hub-config-json').value=JSON.stringify(payload,null,2);
             renderDesignEditor();
@@ -8091,18 +8127,35 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     $('hub-config-form').addEventListener('submit',async e=>{
         e.preventDefault();
+        if(designSaving)return;
+        designSaving=true;
+        const save=$('hub-config-save'),cancel=$('hub-config-cancel');
+        save.disabled=true;cancel.disabled=true;
         try {
-            const saved=await action('hub/configurations',{
-                ...(editing||{}),
+            const payload={
                 project_id:project,
                 name:$('hub-config-name').value,
                 parameters:readDesignControls(),
                 ...(project!=='bees'?evaluationFromEditor():{}),
+            };
+            if(!editing&&!draftId)draftId=newDesignIdentity();
+            // Persist before POST so a response loss or manual reload cannot
+            // accidentally detach a saved record from its editor.
+            saveView();
+            const saved=await action('hub/configurations',{
+                ...payload,...(editing||{draft_id:draftId}),
             });
             editing={id:saved.id,revision:saved.revision};
+            draftId=null;restoreDesign=null;
+            save.textContent='Save revision';
+            saveView();
             feedback('hub-config-message','Saved revision '+saved.revision+'. No training scheduled.');
             await reload();
-        }catch(err){feedback('hub-config-message',err.message);}
+        }catch(err){
+            feedback('hub-config-message',err.message);
+        }finally{
+            designSaving=false;save.disabled=false;cancel.disabled=false;
+        }
     });
     $('hub-save-bees-draft').addEventListener('click',async()=>{
         if (typeof editingId!=='undefined' && editingId) {
