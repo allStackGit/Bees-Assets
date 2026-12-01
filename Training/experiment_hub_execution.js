@@ -14,7 +14,8 @@ const {inspectHost}=require('./experiment_hub_host');
 const {matchingLeaseBudget}=require('./experiment_hub_resources');
 const {validateProgress}=require('./experiment_hub_progress');
 const {activeEvaluation,evaluationEvidence,evaluationFailure,evaluationRules,suiteIds,supportsEvaluation,
-    retiredTinyBrainsSchedulers,tinyBrainsSuiteRetired}=
+    retiredTinyBrainsSchedulers,tinyBrainsSuiteRetired,requiredEvaluationSuiteSets,
+    tinyBrainsSchedulerForSet}=
     require('./experiment_hub_evaluation');
 const ID=/^[a-z][a-z0-9_-]{0,47}$/;
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -36,6 +37,7 @@ class LocalExecution {
         this.refreshEvaluationSuites();
     }
     refreshEvaluationSuites() {
+        this.retiredTinyBrainsSchedulers=new Set();
         const next=Object.fromEntries(this.projects.flatMap(project=>{
             const adapter=this.supervisor.adapters?.[project];
             if(typeof adapter?.refreshEvaluationSuites==='function') {
@@ -55,6 +57,7 @@ class LocalExecution {
                 try {
                     const retired=retiredTinyBrainsSchedulers(path.join(os.homedir(),
                         'evaluation-audits/tinybrains/suites'));
+                    this.retiredTinyBrainsSchedulers=retired;
                     suites=suites.filter(suite=>!tinyBrainsSuiteRetired(suite,retired));
                 }catch(error) {
                     console.warn('[hub-evaluations] TinyBrains scheduler retirement: '+
@@ -62,7 +65,7 @@ class LocalExecution {
                     suites=[];
                 }
             }
-            return [[project,suites]];
+            return suites.length?[[project,suites]]:[];
         }));
         this.evaluationSuites=next;
         return structuredClone(next);
@@ -152,6 +155,10 @@ class LocalExecution {
             this.refreshEvaluationSuites();
         if(order.action==='start'&&!supportsEvaluation(this.evaluationSuites,job))
             throw Error('Local adapter does not support the requested evaluation suite.');
+        if(order.action==='start'&&job.project_id==='tinybrains'&&
+            requiredEvaluationSuiteSets(job).some(set=>
+                this.retiredTinyBrainsSchedulers.has(tinyBrainsSchedulerForSet(set))))
+            throw Error('The required TinyBrains evaluation scheduler was removed. Restore it before Start.');
         if(order.action==='qualify_gpu') {
             // Report local qualification failures for authenticated orders.
             // A small, bounded HIP probe is permitted, never a trainer Start.
