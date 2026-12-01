@@ -288,7 +288,7 @@ async function ensureJobEvaluationSchedules(hub) {
         // authorize an evaluator service start.
         const suites=[...new Set(snapshot.jobs.filter(job=>
             job.project_id===project&&job.assigned_machine_id===machine&&
-            (job.status==='running'||job.capacity_released_at&&
+            (job.status==='running'||(job.capacity_released_at||project==='tinybrains')&&
                 ['finished','stopped'].includes(job.status)))
             .flatMap(job=>evaluationRules(activeEvaluation(job)).map(rule=>rule.suite_id)))]
             .filter(suite=>hub.evaluationTargets(project,machine,suite).length>0);

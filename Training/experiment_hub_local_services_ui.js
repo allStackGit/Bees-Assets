@@ -85,9 +85,9 @@
     function renderEvaluators(info) {
         if(!evaluatorRows||!evaluatorSetup)return;
         evaluatorRows.replaceChildren();
-        evaluatorSetup.disabled=busy||!info?.tinybrains_available||
-            info.entries?.filter(item=>item.project==='tinybrains')
-                .every(item=>item.managed&&item.installed);
+        // Existing unit installations may require launcher or timer
+        // reconciliation after a software update, even when all are managed.
+        evaluatorSetup.disabled=busy||!info?.tinybrains_available;
         const candidates=info?.mini_candidates||[];
         if(miniSource) {
             const previous=miniSource.value;

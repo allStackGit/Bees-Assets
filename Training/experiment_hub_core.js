@@ -812,6 +812,15 @@ function retainEvaluationCohorts(job,receipts) {
     if(changed)job.evaluation_candidates=cohorts;
     return changed;
 }
+// A verified TinyBrains final checkpoint is immutable irrespective of
+// whether the operator has released the finished learner's reservation.
+function verifiedTinyBrainsTerminal(job) {
+    return job?.project_id==='tinybrains'&&
+        ['finished','stopped'].includes(job.status)&&
+        (job.status==='finished'?job.checkpoint_ready_verified===true:
+            job.checkpoint_stop_verified===true)&&
+        SHA256.test(String(job.checkpoint_model_sha256||''));
+}
 function missingFinalEvaluationRules(job) {
     if(job.evaluation_monitor?.include_final===false&&!job.evaluation_stop)return [];
     // A regression Stop is not a successful training sequence and cannot
@@ -823,7 +832,8 @@ function missingFinalEvaluationRules(job) {
         job.evaluation_regression_stop_evidence?.dispatch_id===job.dispatch_id&&
         SHA256.test(String(job.evaluation_regression_stop_evidence?.checkpoint_sha256||''))&&
         Boolean(job.stop_requested_at);
-    if(!job.capacity_released_at||!checkpointContinuationComplete(job)||
+    if((!job.capacity_released_at&&!verifiedTinyBrainsTerminal(job))||
+        !checkpointContinuationComplete(job)||
         !(independentSequenceComplete(job)||regressionStopped)||
         !SHA256.test(job.checkpoint_model_sha256||''))return [];
     const cohort=job.evaluation_candidates?.find(row=>row.checkpoint_sha256===job.checkpoint_model_sha256);
@@ -844,12 +854,8 @@ function missingFinalEvaluationRules(job) {
 // job forever. A waiting candidate plan extends the grace period until
 // 24 hours after its last contender releases verified native capacity.
 function terminalTinyBrainsBacklog(job) {
-    return job.project_id==='tinybrains'&&Boolean(job.evaluation_monitor)&&
-        !job.evaluation_stop&&Boolean(job.capacity_released_at)&&
-        ['finished','stopped'].includes(job.status)&&
-        (job.status==='finished'?job.checkpoint_ready_verified===true:
-            job.checkpoint_stop_verified===true)&&
-        SHA256.test(String(job.checkpoint_model_sha256||''))&&
+    return verifiedTinyBrainsTerminal(job)&&Boolean(job.evaluation_monitor)&&
+        !job.evaluation_stop&&
         Number.isSafeInteger(job.final_progress?.steps_completed)&&
         job.final_progress.steps_completed>=0;
 }
@@ -888,6 +894,12 @@ function finalEvaluationPending(snapshot,job,observedAt,history) {
         }
     }
     if(!pending)return false;
+    // Do not expire a missing final TinyBrains evaluation merely because
+    // the retained checkpoint queue takes longer than the old grace window.
+    if(verifiedTinyBrainsTerminal(job)&&
+        (job.evaluation_monitor?.include_final!==false||job.evaluation_stop))
+        return true;
+    if(!job.capacity_released_at&&terminalTinyBrainsBacklog(job))return true;
     const releasedAt=Date.parse(job.capacity_released_at);
     if(!Number.isFinite(releasedAt)||observedAt<releasedAt)return false;
     let deadline=releasedAt+FINAL_EVALUATION_GRACE_MS;
@@ -3134,7 +3146,8 @@ class ExperimentHub {
                 UUID.test(job.dispatch_id||'')&&UUID.test(job.artifact_lineage_root_id||job.id)&&
                 (finalEvaluationPending(snapshot,job,observedAt,this.evaluationHistory)&&snapshot.reservations.some(lease=>
                     lease.id===job.lease_id&&lease.job_id===job.id&&lease.machine_id===machineId&&
-                    lease.status==='released'&&lease.released_at)||
+                    (lease.status==='released'&&lease.released_at||
+                     lease.status==='acknowledged'&&verifiedTinyBrainsTerminal(job)))||
                 (job.status==='running'&&observed?.dispatch_id===job.dispatch_id&&
                 observed?.agent_instance_id===report.instance_id&&
                 observed?.state==='running'&&
@@ -3159,12 +3172,14 @@ class ExperimentHub {
             return {job_id:job.id,dispatch_id:job.dispatch_id,
                 artifact_lineage_root_id:job.artifact_lineage_root_id||job.id,
                 ...(frozenSuite?{suite_sha256:frozenSuite}:{}),
-                ...(job.capacity_released_at?{final_checkpoint_sha256:job.checkpoint_model_sha256}:{}),
+                ...(job.capacity_released_at||verifiedTinyBrainsTerminal(job)
+                    ?{final_checkpoint_sha256:job.checkpoint_model_sha256}:{}),
                 ...(terminalTinyBrainsBacklog(job)?{
                     drain_checkpoint_backlog:true,
                     ...(job.evaluation_monitor.include_final===false?{include_final:false}:{}),
                 }:{}),
-                ...(job.capacity_released_at&&Number.isSafeInteger(job.final_progress?.steps_completed)
+                ...((job.capacity_released_at||verifiedTinyBrainsTerminal(job))&&
+                    Number.isSafeInteger(job.final_progress?.steps_completed)
                     ?{final_steps_completed:job.final_progress.steps_completed}:{}),
                 // The poller can advance its receipt cursor only after
                 // the preceding observation has reached the fsynced Hub
@@ -5059,10 +5074,15 @@ class ExperimentHub {
             // and observation-only TinyBrains backlog receipts are separate.
             if(lease.status==='released'&&lease.released_at&&
                 job.capacity_released_at&&
-                ['finished','failed','stopped'].includes(job.status)) {
+                ['finished','failed','stopped'].includes(job.status)||
+                lease.status==='acknowledged'&&verifiedTinyBrainsTerminal(job)) {
                 if(finishCheckpointReinspection(job,report,observedAt))changed=true;
                 if(report.state===job.status&&supportsEvaluation(evaluationSuites,job)) {
-                    if(retainFinalEvaluations(job,report))changed=true;
+                    if((!verifiedTinyBrainsTerminal(job)||
+                        report.checkpoint_model_sha256===job.checkpoint_model_sha256&&
+                        (job.status==='finished'?report.checkpoint_ready_verified===true:
+                            report.checkpoint_stop_verified===true))&&
+                        retainFinalEvaluations(job,report))changed=true;
                     if(terminalTinyBrainsBacklog(job)) {
                         const policy=activeEvaluation(job);
                         const raw=policy.all_of?report.evaluations:
@@ -5560,7 +5580,8 @@ class ExperimentHub {
                         ?{reverify_checkpoint:true}:{}),
                     ...(job.evaluation_stop?{evaluation_stop:copy(job.evaluation_stop)}:{}),
                     ...(job.evaluation_monitor?{evaluation_monitor:copy(job.evaluation_monitor)}:{}),
-                    ...(lease.status==='released'?{final_checkpoint_sha256:job.checkpoint_model_sha256}:{}),
+                    ...(lease.status==='released'||verifiedTinyBrainsTerminal(job)
+                        ?{final_checkpoint_sha256:job.checkpoint_model_sha256}:{}),
                     ...(terminalTinyBrainsBacklog(job)?{drain_checkpoint_backlog:true}:{}),
                     ...(job.expected_parent_model_sha256
                         ?{expected_parent_model_sha256:job.expected_parent_model_sha256}:{}),
@@ -6041,7 +6062,10 @@ class ExperimentHub {
             const terminalFailureReport=!acceptedReports.has(job.id)&&
                 ['finished','stopped'].includes(job.status)&&
                 report.state===job.status&&
-                job.capacity_released_at&&
+                (job.capacity_released_at||verifiedTinyBrainsTerminal(job)&&
+                    this.state.reservations.some(lease=>lease.id===job.lease_id&&
+                        lease.job_id===job.id&&lease.machine_id===machine.id&&
+                        lease.status==='acknowledged'))&&
                 job.assigned_machine_id===machine.id&&
                 report.lease_id===job.lease_id&&
                 SHA256.test(String(job.checkpoint_model_sha256||''))&&

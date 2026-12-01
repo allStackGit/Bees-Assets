@@ -314,7 +314,9 @@ class LocalExecution {
             (owned.artifact_lineage_root_id||owned.job_id)===
                 (job.artifact_lineage_root_id||job.id);
         if(ownsArtifacts&&(state==='running'&&lease.status==='acknowledged'||
-            lease.status==='released'&&['finished','stopped'].includes(state)&&job.final_checkpoint_sha256)&&activeEvaluation(job)&&
+            (lease.status==='released'||lease.status==='acknowledged'&&
+                job.project_id==='tinybrains')&&
+            ['finished','stopped'].includes(state)&&job.final_checkpoint_sha256)&&activeEvaluation(job)&&
             supportsEvaluation(this.evaluationSuites,job)) {
             const results=[],failures=[],issues=[];
             for(const rule of evaluationRules(activeEvaluation(job))) {
