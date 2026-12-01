@@ -4,7 +4,7 @@
 //! bootstrap, optimizer, holdout and publication remain solely owned by the
 //! Python trainer. A job gets one private output tree and one process.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::error::Error;
 use std::fs::{self, File, OpenOptions};
@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use bees_host::presentation::{select_library, BattleMenuRow};
+use bees_host::scene_builder::NativeAuthoredEntity;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -55,9 +56,8 @@ fn freeplay_training_run(run: &super::RunConfig) -> bool {
     super::can_archive_named_freeplay_level(run) &&
         !super::uses_fish_tank_score(run) &&
         (1..=64).contains(&run.episodes_per_world) &&
-        run.levels[0].freeplay_deployment.is_none() &&
-        run.levels[0].freeplay_opponent_deployment.is_none() &&
-        run.levels[0].freeplay_commander_side.is_none()
+        [run.levels[0].freeplay_deployment.as_ref(), run.levels[0].freeplay_opponent_deployment.as_ref()]
+            .into_iter().flatten().all(|plan| plan.donor.is_none())
 }
 
 fn freeplay_candidate(path: &Path) -> bool {
@@ -119,6 +119,113 @@ fn archived_freeplay(save_root: &Path) -> Result<Vec<TrainingBattle>, Box<dyn Er
     Ok(candidates)
 }
 
+fn freeze_freeplay_roster(
+    draft: &mut super::SavedFreeplayVariant, run: &super::RunConfig,
+) -> Result<(), Box<dyn Error>> {
+    let mut level: super::LevelConfig = serde_json::from_value(draft.run["levels"][0].clone())?;
+    let plans = [level.freeplay_deployment.as_ref(), level.freeplay_opponent_deployment.as_ref()];
+    if plans.iter().all(|plan| plan.is_none()) && level.freeplay_commander_side.is_none() {
+        return Ok(());
+    }
+    let assets = super::load_frozen_freeplay_stage(run, &draft.assets)?;
+    let mut scene = super::parse_frozen_freeplay_scene(draft, &level, &assets)?;
+    let commander = super::effective_freeplay_commander(&level, &scene, plans[1]);
+    let mut authored: Value = serde_json::from_slice(draft.asset(&level.scene)?)?;
+    if authored["native_game_schema"] != 1 {
+        return Err(invalid("edited FreePlay training requires a native authored scene").into());
+    }
+    // The live setup has already resolved formations. Project retained
+    // native IDs back onto their authored hull data while leaving terrain
+    // and all unmodified physical fields under their existing loaders.
+    if level.native_layout.as_ref().is_some_and(|layout|
+        !layout.clone_squads.is_empty() || !layout.merge_squads.is_empty() ||
+        !layout.remove_squads.is_empty() || !layout.number_squads.is_empty()) ||
+        ["clone_squads", "merge_squads", "translate_squads", "remove_squads", "number_squads"]
+            .into_iter().any(|name| authored["layout"][name].as_array()
+                .is_some_and(|entries| !entries.is_empty()))
+    {
+        return Err(invalid("edited FreePlay training requires authored starting squad IDs").into());
+    }
+    if plans.iter().any(|plan| plan.is_some()) {
+        let retired = super::apply_freeplay_deployments(&level, &mut scene, &assets, plans,
+            |_, _, _| Err(invalid("replacement fleet source cannot be projected onto the authored roster")))?;
+        level.scripted_queues.retain(|queue| !retired.contains(&queue.squad_item_id));
+    }
+    let validate_before_switch = level.supply_capacity.filter(|capacity|
+        commander.is_some_and(|side| side != capacity.player_side) &&
+        matches!(capacity.basis, super::SupplyCapacityBasis::SavedSquads));
+    if let Some(capacity) = validate_before_switch {
+        super::validate_source_supply_capacity(&scene, capacity)?;
+    }
+    if let Some(side) = commander {
+        super::apply_freeplay_commander(&mut level, &mut scene, side)?;
+        authored["local_player_side"] = json!(side);
+    }
+    if let Some(capacity) = level.supply_capacity {
+        if validate_before_switch.is_none() {
+            super::validate_source_supply_capacity(&scene, capacity)?;
+        }
+        if let Some(plan) = level.freeplay_opponent_deployment.as_ref() {
+            super::validate_source_supply_capacity(&scene, super::SourceSupplyCapacity {
+                player_side: plan.side, basis: super::SupplyCapacityBasis::StartingFleet, ..capacity
+            })?;
+        }
+    }
+    // Coordinates for a translated run-level squad are still applied by
+    // the shared scene loader and the existing fleet training converter.
+    if let Some(layout) = level.native_layout.as_mut() {
+        let retained = scene.source_squads.iter().map(|squad| squad.item_id).collect::<HashSet<_>>();
+        layout.translate_squads.retain(|edit| retained.contains(&edit.squad_item_id));
+    }
+    let ships = scene.entities.iter().filter_map(|entity| match entity {
+        NativeAuthoredEntity::Ship(ship) => Some((ship.entity_id, ship.motion.user_controlled)),
+        _ => None,
+    }).collect::<HashMap<_, _>>();
+    let authored_ships = authored["ships"].as_array_mut()
+        .ok_or_else(|| invalid("edited FreePlay Level has no authored hulls"))?;
+    authored_ships.retain_mut(|ship| {
+        let Some(controlled) = ship["entity_id"].as_i64().and_then(|id| ships.get(&id)) else {
+            return false;
+        };
+        ship["user_controlled"] = json!(controlled);
+        true
+    });
+    if authored_ships.len() != ships.len() {
+        return Err(invalid("edited FreePlay hulls cannot be represented by the authored scene").into());
+    }
+    let squads = scene.source_squads.iter().map(|squad| (squad.item_id, squad))
+        .collect::<HashMap<_, _>>();
+    let authored_squads = authored["squads"].as_array_mut()
+        .ok_or_else(|| invalid("edited FreePlay Level has no authored squads"))?;
+    authored_squads.retain_mut(|row| {
+        let Some(squad) = row["item_id"].as_i64().and_then(|id| squads.get(&id)) else {
+            return false;
+        };
+        row["members"] = json!(squad.members);
+        row["user_controlled"] = json!(squad.player_permissions.user_controlled);
+        row["can_accept_input"] = json!(squad.player_permissions.can_accept_input);
+        row["hotkey_number"] = json!(squad.hotkey_number);
+        row["original_squad_count"] = json!(squad.original_squad_count);
+        true
+    });
+    if authored_squads.len() != squads.len() {
+        return Err(invalid("edited FreePlay roster cannot be represented by the authored scene").into());
+    }
+    draft.replace_asset(&level.scene, serde_json::to_vec(&authored)?)?;
+    // Verify the projected source before handing it to the policy author.
+    super::parse_frozen_freeplay_scene(draft, &level, &assets)?;
+    let output = draft.run["levels"][0].as_object_mut()
+        .ok_or_else(|| invalid("edited FreePlay Level has no run document"))?;
+    for key in ["freeplay_deployment", "freeplay_opponent_deployment", "freeplay_commander_side"] {
+        output.remove(key);
+    }
+    output.insert("scripted_queues".to_owned(), serde_json::to_value(&level.scripted_queues)?);
+    if let Some(layout) = &level.native_layout {
+        output.insert("native_layout".to_owned(), serde_json::to_value(layout)?);
+    }
+    Ok(())
+}
+
 struct FrozenTrainingBattle {
     run: Value,
     assets: Vec<(PathBuf, Vec<u8>)>,
@@ -136,8 +243,13 @@ impl FrozenTrainingBattle {
             return Err(invalid("saved FreePlay Level is not an authored training battle").into());
         }
         let root = source.parent().ok_or_else(|| invalid("missing FreePlay source folder"))?;
-        let mut assets = super::capture_saved_freeplay_assets(root, &run, level)?;
-        let mut document: Value = serde_json::from_slice(&bytes)?;
+        let mut draft = super::SavedFreeplayVariant {
+            assets: super::capture_saved_freeplay_assets(root, &run, level)?,
+            run: serde_json::from_slice(&bytes)?,
+        };
+        freeze_freeplay_roster(&mut draft, &run)?;
+        draft.detach_owned_fleet();
+        let super::SavedFreeplayVariant { run: mut document, mut assets } = draft;
         // Archive the selected bytes within the job. Preparation and retry
         // can then use the same Stage even if the user deletes the Level.
         let names = if run.native_stage.is_some() {
@@ -1111,6 +1223,10 @@ pub(super) fn choose_and_train(save_root: &Path) -> Result<(), Box<dyn Error>> {
         "kind": "native_game_fleet_training_invocation",
         "source": source,
         "source_kind": source_kind,
+        "freeplay_archive": battle.freeplay.as_ref().map(|level| json!({
+            "run_sha256": level.source_sha256,
+            "assets_sha256": level.assets_sha256,
+        })),
         "rounds": rounds,
         "episodes_per_world": episodes_per_world,
         "policy_reinforcements": policy_reinforcements,
