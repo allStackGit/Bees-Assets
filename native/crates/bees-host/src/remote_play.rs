@@ -3471,7 +3471,9 @@ fn current_state(
             (0..5).filter_map(|slot| {
                 let range = view.combat.weapon_range(ship.entity_id, slot).ok().flatten();
                 let charge = view.combat.weapon_charge(ship.entity_id, slot).ok().flatten();
-                if range.is_none() && charge.is_none() { return None; }
+                let marker = view.combat.weapon_targeting_marker(ship.entity_id, slot)
+                    .filter(|&point| !fog || sources.covers(point, measurements));
+                if range.is_none() && charge.is_none() && marker.is_none() { return None; }
                 let aim = view.combat.weapon_automatic_status(ship.entity_id, slot)
                     .ok().flatten().and_then(|status| status.asteroid_aim_point)
                     .filter(|&point| !fog || sources.covers(point, measurements));
@@ -3513,6 +3515,7 @@ fn current_state(
                         json!(charge.elapsed_seconds), json!(charge.event_seconds), json!(charge.paused),
                     ]),
                     "aim": aim.map(|point| [point.x, point.y]),
+                    "marker": marker.map(|point| [point.x, point.y]),
                     "origin": range.filter(|_| !lines.is_empty())
                         .map(|range| [range.origin.x, range.origin.y]),
                     "contacts": lines,

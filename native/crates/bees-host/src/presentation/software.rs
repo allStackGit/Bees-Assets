@@ -112,6 +112,7 @@ pub struct NativeRenderCounts {
     pub rocket_flare_draws: usize,
     pub weapon_charge_sprite_draws: usize,
     pub weapon_mount_sprite_draws: usize,
+    pub weapon_targeting_marker_draws: usize,
     /// Original Queen.prefab crown/eye sprites rendered from the real hull.
     pub queen_part_sprite_draws: usize,
     /// Frames from original Carpenter, Factory and WarpGate clips.
@@ -406,6 +407,16 @@ impl NativeSprite {
         let painted_bounds = (left < right && top < bottom)
             .then_some((left, top, right, bottom));
         Self { width, height, pixels, painted_bounds }
+    }
+
+    fn with_tint(&self, rgb: [u8; 3]) -> Self {
+        let mut pixels = self.pixels.clone();
+        for pixel in pixels.chunks_exact_mut(4) {
+            for (component, tint) in pixel[..3].iter_mut().zip(rgb) {
+                *component = ((u16::from(*component) * u16::from(tint) + 127) / 255) as u8;
+            }
+        }
+        Self { width: self.width, height: self.height, pixels, painted_bounds: self.painted_bounds }
     }
 }
 
@@ -1970,18 +1981,16 @@ impl NativeSoftwareRenderer {
     fn eye_pupil_sprite(sprite: &NativeSprite, aiming: bool) -> &NativeSprite {
         if !aiming { return sprite; }
         static AIMING: OnceLock<NativeSprite> = OnceLock::new();
-        AIMING.get_or_init(|| {
-            // Both pupil renderers use the same eye.gif. Apply the authored
-            // SpriteRenderer.color once so the rasterizer stays unchanged.
-            let mut pixels = sprite.pixels.clone();
-            for pixel in pixels.chunks_exact_mut(4) {
-                for (component, tint) in pixel[..3].iter_mut().zip([242_u16, 63, 67]) {
-                    *component = ((u16::from(*component) * tint + 127) / 255) as u8;
-                }
-            }
-            NativeSprite { width: sprite.width, height: sprite.height,
-                pixels, painted_bounds: sprite.painted_bounds }
-        })
+        AIMING.get_or_init(|| sprite.with_tint([242, 63, 67]))
+    }
+
+    pub(super) fn draw_weapon_targeting_marker(&mut self, point: Vec2) -> bool {
+        let Some(art) = source_ship_effects().and_then(|atlas| atlas.sprites[1].as_ref())
+        else { return false; };
+        // Targeting Marker.prefab uses a unit-scale, red-orange circle.
+        static MARKER: OnceLock<NativeSprite> = OnceLock::new();
+        let sprite = MARKER.get_or_init(|| art.sprite.with_tint([255, 25, 0]));
+        self.draw_sprite(sprite, point, 0.0, self.camera.pixels_per_unit / art.pixels_per_unit, 1.0)
     }
 
     /// The Crown and four Queen Eyes rotate around independent weapon mounts.
@@ -3573,6 +3582,19 @@ impl NativeSoftwareRenderer {
             self.draw_combat_impact_visuals(view.tick, view.fixed_step_seconds);
         counts.healing_crosses_drawn =
             self.draw_healing_cross_visuals(view.tick, view.fixed_step_seconds);
+        // Overlay the selected weapons after all battle sprites and before fog.
+        for index in 0..self.selection.squads().len() {
+            let owner = self.selection.squads()[index];
+            let Some(squad) = view.roster.get(owner) else { continue; };
+            for &ship_id in &squad.members {
+                if view.combat.ship_body(ship_id).is_none_or(|body| !body.active) { continue; }
+                for slot in 0..5 {
+                    if let Some(point) = view.combat.weapon_targeting_marker(ship_id, slot) {
+                        counts.weapon_targeting_marker_draws += usize::from(self.draw_weapon_targeting_marker(point));
+                    }
+                }
+            }
+        }
         counts.sprite_raster_candidate_pixels = self.sprite_raster_candidate_pixels;
         counts.sprite_raster_opaque_pixels = self.sprite_raster_opaque_pixels;
         counts.sprite_raster_blended_pixels = self.sprite_raster_blended_pixels;

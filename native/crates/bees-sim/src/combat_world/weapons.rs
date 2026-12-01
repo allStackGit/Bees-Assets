@@ -432,6 +432,13 @@ impl CombatWorld {
         })
     }
 
+    /// The original selected-ship marker follows the real aligned aim point.
+    pub fn weapon_targeting_marker(&self, ship_id: i64, slot: usize) -> Option<Vec2> {
+        let mount = self.ship_weapons.get(&ship_id)?.turrets.get(slot)?.as_ref()?;
+        (!mount.state.is_rl_controlled && mount.manual_target.is_none() &&
+            mount.state.is_aligned_with_target).then_some(mount.state.target_world)
+    }
+
     /// One bit per mounted pupil currently displaying the source aim color.
     pub fn weapon_eye_aiming_mask(&self, ship_id: i64) -> u8 {
         let Some(runtime) = self.ship_weapons.get(&ship_id) else { return 0; };

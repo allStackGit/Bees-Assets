@@ -96,7 +96,10 @@ BEACON_ENEMY_IMAGES = ("Beacon Enemy.png",)
 
 # Immutable prefab sprites shared by local and authenticated LAN effects.
 # The original Beehive Healing Cross uses a 50x50 sprite at 8 pixels/unit.
-SHIP_EFFECT_IMAGES = ("healing.png",)
+SHIP_EFFECT_IMAGES = (
+    "Sprites/Ships/Parts/healing.png",
+    "Prefabs/Entities/Ships/Ship Parts/Circle.png",
+)
 
 # The Queen Explosion prefab has four independently sorted SpriteRenderers
 # with original 40-frame, 10 FPS clips and one Kill event at 4s.
@@ -664,7 +667,7 @@ def main():
     )
     queen_explosion = pack_queen_explosion()
     effects, effect_count = pack(
-        SHIP_EFFECT_IMAGES, ROOT / "Sprites/Ships/Parts", b"BSS1", False,
+        SHIP_EFFECT_IMAGES, ROOT, b"BSS1", False,
     )
     projectiles, projectile_count = pack_projectiles()
     impacts, _ = pack_projectile_clips([

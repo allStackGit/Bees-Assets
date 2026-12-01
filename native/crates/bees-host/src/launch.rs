@@ -16259,6 +16259,7 @@ fn run_battle(
             "rocket_flare_draws": client.rocket_flare_draws,
             "weapon_charge_sprite_draws": client.weapon_charge_sprite_draws,
             "weapon_mount_sprite_draws": client.weapon_mount_sprite_draws,
+            "weapon_targeting_marker_draws": client.weapon_targeting_marker_draws,
             "queen_part_sprite_draws": client.queen_part_sprite_draws,
             "queen_explosion_layer_draws": client.queen_explosion_layer_draws,
             "combat_impacts_observed": client.combat_impacts_observed,

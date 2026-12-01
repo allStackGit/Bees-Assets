@@ -171,6 +171,7 @@ struct WireCounts {
     rocket_flare_draws: u64,
     weapon_charge_sprite_draws: u64,
     weapon_mount_sprite_draws: u64,
+    weapon_targeting_marker_draws: u64,
     striker_carried_bomb_draws: u64,
     queen_part_sprite_draws: u64,
     projectile_sprite_draws: u64,
@@ -245,6 +246,7 @@ struct WireCounts {
 struct RemoteArtwork {
     raster: NativeSoftwareRenderer,
     ships: HashSet<i64>,
+    selected_ships: HashSet<i64>,
     projectiles: HashSet<i64>,
     asteroids: HashSet<i64>,
     fire_tanks: HashSet<i64>,
@@ -262,7 +264,7 @@ impl RemoteArtwork {
         };
         Ok(Self {
             raster: NativeSoftwareRenderer::new(FIELD, HEIGHT, map)?,
-            ships: HashSet::new(), projectiles: HashSet::new(),
+            ships: HashSet::new(), selected_ships: HashSet::new(), projectiles: HashSet::new(),
             asteroids: HashSet::new(), fire_tanks: HashSet::new(),
             shot_first_seen: HashMap::new(),
             episode: None, fog_enabled: false,
@@ -276,8 +278,14 @@ impl RemoteArtwork {
     /// the same native source artwork already loaded for local play.
     fn paint(&mut self, state: &Value, camera: NativeCamera,
              visual: &RemoteVisual, fraction: f32, stats: &mut WireCounts,
-             show_art: bool, finale_reveal: bool) {
+             show_art: bool, finale_reveal: bool, selected: &[i64]) {
         self.ships.clear();
+        self.selected_ships.clear();
+        self.selected_ships.extend(state["squads"].as_array().into_iter().flatten()
+            .filter(|squad| squad["controllable"] == true &&
+                squad["owner"]["squad_id"].as_i64().is_some_and(|id| selected.contains(&id)))
+            .flat_map(|squad| squad["members"].as_array().into_iter().flatten())
+            .filter_map(Value::as_i64));
         self.projectiles.clear();
         self.asteroids.clear();
         self.fire_tanks.clear();
@@ -541,6 +549,18 @@ impl RemoteArtwork {
             self.raster.draw_combat_impact_visuals(tick, dt) as u64;
         stats.healing_crosses_drawn +=
             self.raster.draw_healing_cross_visuals(tick, dt) as u64;
+        if !self.selected_ships.is_empty() {
+            for ship in state["ships"].as_array().into_iter().flatten().filter(|ship|
+                ship["owned"] == true &&
+                    ship["id"].as_i64().is_some_and(|id| self.selected_ships.contains(&id)))
+            {
+                for point in ship["weapons"].as_array().into_iter().flatten()
+                    .filter_map(|weapon| point_from_wire(&weapon["marker"]))
+                {
+                    stats.weapon_targeting_marker_draws += u64::from(self.raster.draw_weapon_targeting_marker(point));
+                }
+            }
+        }
         let (candidates, opaque, blended) = self.raster.remote_raster_counts();
         stats.sprite_candidate_pixels += candidates;
         stats.sprite_opaque_pixels += opaque;
@@ -2711,13 +2731,7 @@ fn draw(pixels: &mut [u32], state: Option<&Value>, camera: Option<NativeCamera>,
                 }
             }
         }
-        // Build selected ship membership once per rendered snapshot.
-        // Avoid an O(ships * squads * members) roster scan on large battles.
-        let highlighted: HashSet<i64> = state["squads"].as_array().into_iter().flatten()
-            .filter(|s|s["controllable"]==true &&
-                s["owner"]["squad_id"].as_i64().is_some_and(|id|selected.contains(&id)))
-            .flat_map(|s|s["members"].as_array().into_iter().flatten())
-            .filter_map(Value::as_i64).collect();
+        let highlighted = &artwork.selected_ships;
         let command_targets: HashSet<i64> = state["squads"].as_array().into_iter().flatten()
             .filter(|s|s["controllable"]==true &&
                 s["owner"]["squad_id"].as_i64().is_some_and(|id|selected.contains(&id)))
@@ -2948,7 +2962,7 @@ fn draw(pixels: &mut [u32], state: Option<&Value>, camera: Option<NativeCamera>,
             }
         }
         let (ships, terrain, objectives) = if show_minimap {
-            draw_remote_minimap(pixels, state, camera, &highlighted, visual, fraction)
+            draw_remote_minimap(pixels, state, camera, highlighted, visual, fraction)
         } else { (0, 0, 0) };
         *minimap_ship_markers += ships;
         *minimap_terrain_markers += terrain;
@@ -5406,7 +5420,7 @@ pub fn connect_remote_with_trust(
         let artwork_started=Instant::now();
         if let (Some(state),Some(cam))=(peer.state.as_ref(),camera) {
             artwork.paint(state,cam,&peer.visual,visual_fraction,
-                &mut peer.metrics,show_art,finale_reveal);
+                &mut peer.metrics,show_art,finale_reveal,&selected);
         }
         let artwork_seconds=artwork_started.elapsed().as_secs_f64();
         peer.metrics.artwork_seconds+=artwork_seconds;
@@ -6001,6 +6015,7 @@ pub fn connect_remote_with_trust(
         "rocket_flare_draws":peer.metrics.rocket_flare_draws,
         "weapon_charge_sprite_draws":peer.metrics.weapon_charge_sprite_draws,
         "weapon_mount_sprite_draws":peer.metrics.weapon_mount_sprite_draws,
+        "weapon_targeting_marker_draws":peer.metrics.weapon_targeting_marker_draws,
         "striker_carried_bomb_draws":peer.metrics.striker_carried_bomb_draws,
         "queen_part_sprite_draws":peer.metrics.queen_part_sprite_draws,
         "ship_deaths_received":peer.metrics.ship_deaths_received,
