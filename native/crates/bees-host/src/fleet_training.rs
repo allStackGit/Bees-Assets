@@ -16,7 +16,7 @@ use std::process::{Child, Command, Stdio};
 use bees_host::presentation::{select_library, BattleMenuRow};
 use bees_host::scene_builder::{NativeAuthoredEntity, NativeAuthoredShip};
 use bees_host::ship_specials::NativeAuthoredShipSpecial;
-use bees_host::unity_scene_snapshot::{NativePhysicalScene, NativeSourceSquad};
+use bees_host::unity_scene_snapshot::{NativeLevelLayout, NativePhysicalScene, NativeSourceSquad};
 use bees_hivemind::dispatch::LocalCommandKind;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -120,33 +120,66 @@ fn archived_freeplay(save_root: &Path) -> Result<Vec<TrainingBattle>, Box<dyn Er
     Ok(candidates)
 }
 
-fn freeplay_donor_templates(
-    bytes: &[u8], plan: &super::FreeplayDonor,
+fn embedded_layout(source: &Value) -> io::Result<NativeLevelLayout> {
+    if source["layout"].is_null() { return Ok(NativeLevelLayout::default()); }
+    Ok(serde_json::from_value(source["layout"].clone())?)
+}
+
+fn add_clone_templates(
+    templates: &mut HashMap<i64, Value>, layout: &NativeLevelLayout,
+    members: &HashMap<i64, Vec<i64>>,
+) -> io::Result<()> {
+    for clone in &layout.clone_squads {
+        let ships = members.get(&clone.source_squad_item_id)
+            .filter(|ships| ships.len() == clone.ship_ids.len())
+            .ok_or_else(|| invalid("FreePlay clone has no authored squad membership"))?;
+        for (original, &id) in ships.iter().zip(&clone.ship_ids) {
+            let template = templates.get(original).cloned()
+                .ok_or_else(|| invalid("FreePlay clone has no authored hull blueprint"))?;
+            templates.insert(id, template);
+        }
+    }
+    Ok(())
+}
+
+fn freeplay_hull_templates(
+    source: &Value, level_layout: Option<&NativeLevelLayout>,
+    scene_bytes: &[u8], assets: &super::NativeSceneAssets,
 ) -> io::Result<HashMap<i64, Value>> {
-    let source: Value = serde_json::from_slice(bytes)?;
     if source["native_game_schema"] != 1 {
-        return Err(invalid("FreePlay training donor must be a native authored scene"));
+        return Err(invalid("FreePlay training requires native authored hull blueprints"));
     }
     let mut templates = source["ships"].as_array().into_iter().flatten()
         .filter_map(|ship| Some((ship["entity_id"].as_i64()?, ship.clone())))
         .collect::<HashMap<_, _>>();
-    // A Fleet Builder archive can use layout clones rather than repeating
-    // its ordinary hull blueprints. Match each native clone's source
-    // member; the deployed position and IDs are always taken from Rust.
-    for clone in plan.layout.iter().flat_map(|layout| &layout.clone_squads) {
-        let squad = source["squads"].as_array().into_iter().flatten()
-            .find(|squad| squad["item_id"].as_i64() == Some(clone.source_squad_item_id))
-            .ok_or_else(|| invalid("FreePlay donor clone has no authored squad"))?;
-        let members = squad["members"].as_array()
-            .filter(|members| members.len() == clone.ship_ids.len())
-            .ok_or_else(|| invalid("FreePlay donor clone has invalid members"))?;
-        for (member, &id) in members.iter().zip(&clone.ship_ids) {
-            let template = member.as_i64().and_then(|id| templates.get(&id)).cloned()
-                .ok_or_else(|| invalid("FreePlay donor clone has no authored hull"))?;
-            templates.insert(id, template);
-        }
+    let layout = embedded_layout(source)?;
+    if !layout.clone_squads.is_empty() {
+        let original = source["squads"].as_array().into_iter().flatten()
+            .filter_map(|row| Some((row["item_id"].as_i64()?,
+                row["members"].as_array()?.iter().map(Value::as_i64).collect::<Option<Vec<_>>>()?)))
+            .collect::<HashMap<_, _>>();
+        add_clone_templates(&mut templates, &layout, &original)?;
+    }
+    if let Some(layout) = level_layout.filter(|layout| !layout.clone_squads.is_empty()) {
+        // Run-level clones use the already-applied scene layout, including
+        // merged memberships. Only model-independent blueprints are copied.
+        let json = std::str::from_utf8(scene_bytes).map_err(|error|
+            super::contextual("FreePlay training scene UTF-8", error))?;
+        let base = NativePhysicalScene::parse_scene_with_assets(json, assets)
+            .map_err(|error| super::contextual("FreePlay training hull blueprints", error))?;
+        let members = base.source_squads.into_iter().map(|squad| (squad.item_id, squad.members))
+            .collect::<HashMap<_, _>>();
+        add_clone_templates(&mut templates, layout, &members)?;
     }
     Ok(templates)
+}
+
+fn clear_roster_layout(layout: &mut NativeLevelLayout) {
+    layout.clone_squads.clear();
+    layout.merge_squads.clear();
+    layout.remove_squads.clear();
+    layout.number_squads.clear();
+    layout.translate_squads.clear();
 }
 
 fn project_deployed_hull(
@@ -183,6 +216,7 @@ fn project_deployed_squad(squad: &NativeSourceSquad) -> io::Result<Value> {
     ).collect::<io::Result<Vec<_>>>()?;
     Ok(json!({
         "item_id": squad.item_id,
+        "saved_squad_id": squad.saved_squad_id,
         "side": squad.side,
         "members": squad.members,
         "shooting_strategy_id": squad.shooting.id,
@@ -195,6 +229,7 @@ fn project_deployed_squad(squad: &NativeSourceSquad) -> io::Result<Value> {
         "hotkey_number": squad.hotkey_number,
         "original_squad_count": squad.original_squad_count,
         "matching_speed": squad.matching_speed,
+        "hivemind": squad.hivemind,
         "command_bans": command_bans,
         "is_carrier_squad": squad.is_carrier_squad.unwrap_or_default(),
     }))
@@ -211,22 +246,9 @@ fn freeze_freeplay_roster(
     let assets = super::load_frozen_freeplay_stage(run, &draft.assets)?;
     let mut scene = super::parse_frozen_freeplay_scene(draft, &level, &assets)?;
     let commander = super::effective_freeplay_commander(&level, &scene, plans[1]);
-    let mut authored: Value = serde_json::from_slice(draft.asset(&level.scene)?)?;
-    if authored["native_game_schema"] != 1 {
-        return Err(invalid("edited FreePlay training requires a native authored scene").into());
-    }
-    // The live setup has already resolved formations. Project retained
-    // native IDs back onto their authored hull data while leaving terrain
-    // and all unmodified physical fields under their existing loaders.
-    if level.native_layout.as_ref().is_some_and(|layout|
-        !layout.clone_squads.is_empty() || !layout.merge_squads.is_empty() ||
-        !layout.remove_squads.is_empty() || !layout.number_squads.is_empty()) ||
-        ["clone_squads", "merge_squads", "translate_squads", "remove_squads", "number_squads"]
-            .into_iter().any(|name| authored["layout"][name].as_array()
-                .is_some_and(|entries| !entries.is_empty()))
-    {
-        return Err(invalid("edited FreePlay training requires authored starting squad IDs").into());
-    }
+    let bytes = draft.asset(&level.scene)?;
+    let mut authored: Value = serde_json::from_slice(bytes)?;
+    let mut templates = freeplay_hull_templates(&authored, level.native_layout.as_ref(), bytes, &assets)?;
     let mut imported = Vec::new();
     let mut donor_templates = HashMap::new();
     if plans.iter().any(|plan| plan.is_some()) {
@@ -235,7 +257,9 @@ fn freeze_freeplay_roster(
                 let (key, path) = slot.asset();
                 let bytes = draft.asset(Path::new(path))?;
                 let donor = super::parse_freeplay_donor(bytes, plan, side, &assets)?;
-                donor_templates.insert(key, freeplay_donor_templates(bytes, plan)?);
+                let authored = serde_json::from_slice(bytes)?;
+                donor_templates.insert(key,
+                    freeplay_hull_templates(&authored, plan.layout.as_ref(), bytes, &assets)?);
                 Ok(std::borrow::Cow::Owned(donor))
             },
             |slot, template, deployed| imported.push((slot.asset().0, template, deployed)),
@@ -269,57 +293,36 @@ fn freeze_freeplay_roster(
             })?;
         }
     }
-    // Coordinates for a translated run-level squad are still applied by
-    // the shared scene loader and the existing fleet training converter.
+    // The shared setup resolved cloning, merges and translations before
+    // fleet selection. Persist that final roster and keep terrain edits
+    // with their original native loaders.
     if let Some(layout) = level.native_layout.as_mut() {
-        let retained = scene.source_squads.iter().map(|squad| squad.item_id).collect::<HashSet<_>>();
-        layout.translate_squads.retain(|edit| retained.contains(&edit.squad_item_id));
+        clear_roster_layout(layout);
     }
-    let ships = scene.entities.iter().filter_map(|entity| match entity {
-        NativeAuthoredEntity::Ship(ship) => Some((ship.entity_id, ship)),
-        _ => None,
-    }).collect::<HashMap<_, _>>();
-    let authored_ships = authored["ships"].as_array_mut()
-        .ok_or_else(|| invalid("edited FreePlay Level has no authored hulls"))?;
-    authored_ships.retain_mut(|ship| {
-        let Some(live) = ship["entity_id"].as_i64().and_then(|id| ships.get(&id)) else {
-            return false;
-        };
-        // Native deployment can change permissions on retained hulls.
-        ship["user_controlled"] = json!(live.motion.user_controlled);
-        true
-    });
+    if !authored["layout"].is_null() {
+        let mut layout = embedded_layout(&authored)?;
+        clear_roster_layout(&mut layout);
+        authored["layout"] = serde_json::to_value(layout)?;
+    }
     for (key, template, id) in imported {
         let hull = donor_templates.get(key).and_then(|rows| rows.get(&template)).cloned()
             .ok_or_else(|| invalid("deployed FreePlay hull has no original blueprint"))?;
-        let ship = ships.get(&id).ok_or_else(|| invalid("replacement FreePlay hull is missing"))?;
-        authored_ships.push(project_deployed_hull(hull, ship, &scene)?);
+        templates.insert(id, hull);
     }
-    if authored_ships.len() != ships.len() {
-        return Err(invalid("edited FreePlay hulls cannot be represented by the authored scene").into());
-    }
+    let ships = scene.entities.iter().filter_map(|entity| match entity {
+        NativeAuthoredEntity::Ship(ship) => Some(ship),
+        _ => None,
+    }).collect::<Vec<_>>();
+    authored["ships"] = Value::Array(ships.iter().map(|ship| {
+        let template = templates.remove(&ship.entity_id)
+            .ok_or_else(|| invalid("edited FreePlay hull has no authored blueprint"))?;
+        project_deployed_hull(template, ship, &scene)
+    }).collect::<io::Result<_>>()?);
+    authored["squads"] = Value::Array(scene.source_squads.iter()
+        .map(project_deployed_squad).collect::<io::Result<_>>()?);
+    let ships = ships.into_iter().map(|ship| (ship.entity_id, ship)).collect::<HashMap<_, _>>();
     let squads = scene.source_squads.iter().map(|squad| (squad.item_id, squad))
         .collect::<HashMap<_, _>>();
-    let authored_squads = authored["squads"].as_array_mut()
-        .ok_or_else(|| invalid("edited FreePlay Level has no authored squads"))?;
-    authored_squads.retain_mut(|row| {
-        let Some(squad) = row["item_id"].as_i64().and_then(|id| squads.get(&id)) else {
-            return false;
-        };
-        row["members"] = json!(squad.members);
-        row["user_controlled"] = json!(squad.player_permissions.user_controlled);
-        row["can_accept_input"] = json!(squad.player_permissions.can_accept_input);
-        row["hotkey_number"] = json!(squad.hotkey_number);
-        row["original_squad_count"] = json!(squad.original_squad_count);
-        true
-    });
-    let retained = authored_squads.iter().filter_map(|row| row["item_id"].as_i64())
-        .collect::<HashSet<_>>();
-    for squad in &scene.source_squads {
-        if !retained.contains(&squad.item_id) {
-            authored_squads.push(project_deployed_squad(squad)?);
-        }
-    }
     draft.replace_asset(&level.scene, serde_json::to_vec(&authored)?)?;
     // Reload through the ordinary source parser and check the properties
     // that changed during deployment, including command ownership and IDs.
