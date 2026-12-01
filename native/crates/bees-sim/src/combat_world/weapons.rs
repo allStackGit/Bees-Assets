@@ -196,6 +196,14 @@ impl NativeTurretSpec {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+enum EyePupil {
+    #[default]
+    Idle,
+    Acquired,
+    Aiming,
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(super) struct MountedTurret {
     pub(super) spec: NativeTurretSpec,
@@ -213,6 +221,8 @@ pub(super) struct MountedTurret {
     /// Cleared by the canonical CombatWorld::end_projectile on any kill path.
     pub(super) active_beam_projectile_id: Option<i64>,
     pub(super) manual_target: Option<Vec2>,
+    #[serde(default)]
+    eye_pupil: EyePupil,
     pub(super) automatic: Option<Box<super::automatic_weapons::AutomaticTurret>>,
 }
 
@@ -257,6 +267,25 @@ impl MountedTurret {
         self.automatic.as_deref_mut().expect("initialized authored automatic weapon")
     }
 
+    pub(super) fn eye_acquired_target(&mut self, can_aim: bool) {
+        if !matches!(self.spec.weapon_type, 7 | 8) { return; }
+        if self.eye_pupil == EyePupil::Idle {
+            self.eye_pupil = EyePupil::Acquired;
+        } else if can_aim && self.state.is_aligned_with_target {
+            self.eye_pupil = EyePupil::Aiming;
+        }
+    }
+
+    fn update_eye_pupil(&mut self, has_target: bool) {
+        if self.eye_pupil == EyePupil::Aiming &&
+            (!has_target || !self.state.is_aligned_with_target)
+        {
+            self.eye_pupil = EyePupil::Acquired;
+        } else if self.manual_target.is_some() {
+            self.eye_acquired_target(true);
+        }
+    }
+
     fn new(spec: NativeTurretSpec) -> Self {
         Self {
             state: TurretState::new(
@@ -266,7 +295,7 @@ impl MountedTurret {
             charge_elapsed_seconds: None,
             game_charge_paused: false,
             active_beam_projectile_id: None,
-            manual_target: None, automatic: None,
+            manual_target: None, eye_pupil: EyePupil::Idle, automatic: None,
             range_collider: None, aim_at_front_of_ship: None,
             spec,
         }
@@ -400,6 +429,18 @@ impl CombatWorld {
         (mount.spec.weapon_type == weapon_type).then(|| Pose {
             position: mount.spec.mount_offset,
             rotation_degrees: delta_angle(runtime.last_hull_rotation, mount.state.rotation_degrees),
+        })
+    }
+
+    /// One bit per mounted pupil currently displaying the source aim color.
+    pub fn weapon_eye_aiming_mask(&self, ship_id: i64) -> u8 {
+        let Some(runtime) = self.ship_weapons.get(&ship_id) else { return 0; };
+        runtime.turrets.iter().enumerate().fold(0, |mask, (slot, mount)| {
+            if mount.as_ref().is_some_and(|mount| mount.eye_pupil == EyePupil::Aiming) {
+                mask | (1 << slot)
+            } else {
+                mask
+            }
         })
     }
 
@@ -759,6 +800,13 @@ impl CombatWorld {
                         .expect("prevalidated beam cannon mount");
                     mount.active_beam_projectile_id = Some(projectile_id);
                 }
+                if matches!(shot.spec.weapon_type, 7 | 8) {
+                    if let Some(mount) = self.ship_weapons.get_mut(&shot.ship_id)
+                        .and_then(|runtime| runtime.turrets[usize::from(shot.slot)].as_mut())
+                    {
+                        mount.eye_pupil = EyePupil::Idle;
+                    }
+                }
                 if shot.policy_controlled { self.track_policy_projectile_root(projectile_id)?; }
                 self.events.push(if shot.policy_controlled { CombatEvent::PolicyWeaponFired {
                     ship_id: shot.ship_id,
@@ -921,6 +969,11 @@ impl CombatWorld {
                             position, dt, runtime.cease_fire,
                         );
                     }
+                }
+                if !policy_controlled && !runtime.cease_fire && matches!(mount.spec.weapon_type, 7 | 8) {
+                    let has_target = mount.manual_target.is_some() ||
+                        mount.automatic.as_ref().is_some_and(|automatic| automatic.target.is_some());
+                    mount.update_eye_pupil(has_target);
                 }
                 let mut launch_now = false;
                 let mut target_ship_at_launch = None;

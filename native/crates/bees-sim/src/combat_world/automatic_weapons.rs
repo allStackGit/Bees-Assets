@@ -69,8 +69,9 @@ impl AutomaticTurret {
     }
 }
 
-fn set_target(mount: &mut MountedTurret, target: i64) {
+fn set_target(mount: &mut MountedTurret, target: i64, cease_fire: bool) {
     mount.automatic_state_mut().target = Some(target);
+    mount.eye_acquired_target(!cease_fire);
     // LaserBuilder.SetTargetShip activates the same clip for both subclasses.
     if matches!(mount.spec.fire_pattern, NativeFirePattern::LaserBuilder | NativeFirePattern::FullShipTurret) {
         mount.charge_elapsed_seconds.get_or_insert(0.0);
@@ -146,7 +147,7 @@ impl CombatWorld {
     }
 
     fn choose_automatic_target(&mut self, ship_id: i64, mount: &mut MountedTurret,
-        contacts: &WeaponRangeContacts, range: NativeWeaponRange,
+        contacts: &WeaponRangeContacts, range: NativeWeaponRange, cease_fire: bool,
     ) -> Result<bool, CombatWorldError> {
         let side = self.ship(ship_id).ok_or(CombatWorldError::UnknownShip)?.side;
         // Source selects the first damage-reservable valid target, then
@@ -164,12 +165,12 @@ impl CombatWorld {
                 first_valid = Some(target);
             }
             if self.target_damage_status(side, target)?.can_select_target() {
-                set_target(mount, target);
+                set_target(mount, target, cease_fire);
                 return Ok(true);
             }
         }
         if let Some(target) = first_valid {
-            set_target(mount, target);
+            set_target(mount, target, cease_fire);
             return Ok(true);
         }
         Ok(false)
@@ -180,7 +181,7 @@ impl CombatWorld {
     ) -> Result<bool, CombatWorldError> {
         if mount.automatic_state().target.is_none() {
             // Source FireNext uses the existing cached queue, without a sort.
-            if !self.choose_automatic_target(ship_id, mount, contacts, range)? { return Ok(false); }
+            if !self.choose_automatic_target(ship_id, mount, contacts, range, cease_fire)? { return Ok(false); }
         }
         if cease_fire { return Ok(false); }
         let target = mount.automatic_state().target.expect("chosen source target");
@@ -198,7 +199,7 @@ impl CombatWorld {
                 .ok_or(CombatWorldError::MissingWeaponTargetingGeometry)?, candidate)?;
             let desired = crate::geometry::heading_towards(point - range.origin);
             if crate::geometry::delta_angle(mount.state.rotation_degrees, desired).abs() <= 3.0 {
-                set_target(mount, candidate);
+                set_target(mount, candidate, cease_fire);
                 mount.state.ready_to_fire = false;
                 return Ok(true);
             }
@@ -263,7 +264,7 @@ impl CombatWorld {
             self.automatic_rank_candidates = candidates;
             self.automatic_distance_keys = distances;
         }
-        self.choose_automatic_target(ship_id, mount, contacts, range)?;
+        self.choose_automatic_target(ship_id, mount, contacts, range, cease_fire)?;
         Ok(false)
     }
 }

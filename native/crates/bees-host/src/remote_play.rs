@@ -3540,6 +3540,8 @@ fn current_state(
                 view.combat.game_striker_bomb_ready(ship.entity_id)
                     .or_else(|| view.combat.policy_striker_bomb_ready(ship.entity_id))
             } else { None },
+            "weapon_eye_aiming_mask": matches!(ship.ship_type, 15 | 17 | 21)
+                .then(|| view.combat.weapon_eye_aiming_mask(ship.entity_id)),
             "weapon_mount_poses": crate::presentation::weapon_mount_poses(view.combat, ship.entity_id, ship.ship_type),
             "weapon_charge_seconds": view.combat.ship_weapon_charge_seconds(ship.entity_id, ship.ship_type),
             "rocket_flare_bank": if crate::presentation::has_rocket_flare_art(ship.ship_type) {

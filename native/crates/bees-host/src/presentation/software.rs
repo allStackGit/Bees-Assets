@@ -473,6 +473,22 @@ fn source_art_sprite(
 }
 
 #[cfg(feature = "client")]
+pub(super) struct RemoteShipArt {
+    pub ship_type: u8,
+    pub pose: Pose,
+    pub color_rgb: Option<[u8; 3]>,
+    pub animation: Option<(u8, f32)>,
+    pub barge_charge: Option<(u8, f32)>,
+    pub beacon_alert: bool,
+    pub rocket_flares: Option<(u8, f32)>,
+    pub weapon_charge: Option<f32>,
+    pub mounts: Option<WeaponMountPoses>,
+    pub seconds: f32,
+    pub striker_loaded: bool,
+    pub aiming_eyes: u8,
+}
+
+#[cfg(feature = "client")]
 pub(super) struct RemoteShipArtDraws {
     pub hull: bool,
     pub carrier_deck: bool,
@@ -1951,9 +1967,26 @@ impl NativeSoftwareRenderer {
         )
     }
 
+    fn eye_pupil_sprite(sprite: &NativeSprite, aiming: bool) -> &NativeSprite {
+        if !aiming { return sprite; }
+        static AIMING: OnceLock<NativeSprite> = OnceLock::new();
+        AIMING.get_or_init(|| {
+            // Both pupil renderers use the same eye.gif. Apply the authored
+            // SpriteRenderer.color once so the rasterizer stays unchanged.
+            let mut pixels = sprite.pixels.clone();
+            for pixel in pixels.chunks_exact_mut(4) {
+                for (component, tint) in pixel[..3].iter_mut().zip([242_u16, 63, 67]) {
+                    *component = ((u16::from(*component) * tint + 127) / 255) as u8;
+                }
+            }
+            NativeSprite { width: sprite.width, height: sprite.height,
+                pixels, painted_bounds: sprite.painted_bounds }
+        })
+    }
+
     /// The Crown and four Queen Eyes rotate around independent weapon mounts.
     /// The authored poses also keep older LAN snapshots visually intact.
-    fn draw_queen_parts(&mut self, hull: Pose, mounts: Option<WeaponMountPoses>) -> usize {
+    fn draw_queen_parts(&mut self, hull: Pose, mounts: Option<WeaponMountPoses>, aiming_eyes: u8) -> usize {
         let Some(parts) = source_queen_parts() else { return 0; };
         const SOURCE_MOUNTS: [[f32; 3]; 5] = [
             [0.0, 54.0, 0.0],
@@ -1984,8 +2017,8 @@ impl NativeSoftwareRenderer {
                 if let Some(art) = parts.sprites[2].as_ref() {
                     let point = mount.transform_point(Vec2::new(0.0, 3.0 * scale));
                     drawn += usize::from(self.draw_sprite(
-                        &art.sprite, point, radians,
-                        self.camera.pixels_per_unit * 2.0 * scale / art.pixels_per_unit, 1.0,
+                        Self::eye_pupil_sprite(&art.sprite, aiming_eyes & (1 << slot) != 0),
+                        point, radians, self.camera.pixels_per_unit * 2.0 * scale / art.pixels_per_unit, 1.0,
                     ));
                 }
             }
@@ -2124,7 +2157,7 @@ impl NativeSoftwareRenderer {
 
     fn draw_weapon_mount_art(
         &mut self, ship_type: u8, mounts: Option<WeaponMountPoses>, hull: Pose,
-        color_rgb: Option<[u8; 3]>, seconds: f32, foreground: bool,
+        color_rgb: Option<[u8; 3]>, seconds: f32, foreground: bool, aiming_eyes: u8,
     ) -> usize {
         let (Some(mounts), Some(layout)) = (mounts, weapon_mount_layout(ship_type))
         else { return 0; };
@@ -2144,7 +2177,11 @@ impl NativeSoftwareRenderer {
             }
             Arc::clone(&self.animated_ship_art[&key])
         });
-        let sprite = tinted.as_deref().unwrap_or(&art.sprite);
+        let sprite = if matches!(ship_type, 15 | 21) {
+            Self::eye_pupil_sprite(&art.sprite, aiming_eyes & 1 != 0)
+        } else {
+            tinted.as_deref().unwrap_or(&art.sprite)
+        };
         let scale = self.camera.pixels_per_unit * layout.scale / art.pixels_per_unit;
         let barrels = layout.barrel_offset.map_or([0.0, 0.0], |x| [-x, x]);
         let barrel_count = 1 + usize::from(layout.barrel_offset.is_some());
@@ -2188,12 +2225,12 @@ impl NativeSoftwareRenderer {
     }
 
     #[cfg(feature = "client")]
-    pub(super) fn remote_ship_art(
-        &mut self, ship_type: u8, point: Vec2, rotation_degrees: f32,
-        color_rgb: Option<[u8; 3]>, animation: Option<(u8, f32)>,
-        barge_charge: Option<(u8, f32)>, beacon_alert: bool, mut rocket_flares: Option<(u8, f32)>,
-        weapon_charge: Option<f32>, mounts: Option<WeaponMountPoses>, seconds: f32, striker_loaded: bool,
-    ) -> Option<RemoteShipArtDraws> {
+    pub(super) fn remote_ship_art(&mut self, draw: RemoteShipArt) -> Option<RemoteShipArtDraws> {
+        let RemoteShipArt {
+            ship_type, pose, color_rgb, animation, barge_charge, beacon_alert,
+            mut rocket_flares, weapon_charge, mounts, seconds, striker_loaded, aiming_eyes,
+        } = draw;
+        let point = pose.position;
         // Authenticated host packets select a presentation clip only for
         // already visible ships. Both local and remote use the *same*
         // native original-art decoder and exact source squad recolor mask.
@@ -2248,14 +2285,13 @@ impl NativeSoftwareRenderer {
                 }
             });
         let sprite = recolored.as_deref().unwrap_or(&art.sprite);
-        let radians = rotation_degrees.to_radians();
+        let radians = pose.rotation_degrees.to_radians();
         if ship_type == 0 && barge_charge.is_some_and(|(phase, _)| phase == 2) {
             rocket_flares = None;
         }
         let behind = self.draw_rocket_flares(ship_type, rocket_flares, point, radians, false);
         let charge_behind = self.draw_weapon_charge_art(ship_type, weapon_charge, point, radians, false);
-        let pose = Pose { position: point, rotation_degrees };
-        let mounts_behind = self.draw_weapon_mount_art(ship_type, mounts, pose, color_rgb, seconds, false);
+        let mounts_behind = self.draw_weapon_mount_art(ship_type, mounts, pose, color_rgb, seconds, false, aiming_eyes);
         let striker_carried_bomb = ship_type == 19 && striker_loaded && self.draw_striker_carried_bomb(pose);
         let hull = self.draw_sprite(
             sprite, point, radians,
@@ -2267,11 +2303,11 @@ impl NativeSoftwareRenderer {
             barge_charge: if hull && ship_type == 0 {
                 self.draw_barge_charge_effect(barge_charge, color_rgb, point, radians)
             } else { 0 },
-            queen_parts: if ship_type == 17 { self.draw_queen_parts(pose, mounts) }
+            queen_parts: if ship_type == 17 { self.draw_queen_parts(pose, mounts, aiming_eyes) }
             else { 0 },
             rocket_flares: behind + self.draw_rocket_flares(ship_type, rocket_flares, point, radians, true),
             weapon_mounts: mounts_behind + self.draw_weapon_mount_art(
-                ship_type, mounts, pose, color_rgb, seconds, true,
+                ship_type, mounts, pose, color_rgb, seconds, true, aiming_eyes,
             ),
             striker_carried_bomb,
             weapon_charge: charge_behind ||
@@ -3277,9 +3313,12 @@ impl NativeSoftwareRenderer {
                 ship.ship_type, weapon_charge, pose.position, radians, false,
             ));
             let mounts = weapon_mount_poses(view.combat, ship.entity_id, ship.ship_type);
+            let aiming_eyes = if matches!(ship.ship_type, 15 | 17 | 21) {
+                view.combat.weapon_eye_aiming_mask(ship.entity_id)
+            } else { 0 };
             let seconds = view.tick as f32 * view.fixed_step_seconds;
             counts.weapon_mount_sprite_draws += self.draw_weapon_mount_art(
-                ship.ship_type, mounts, pose, custom_rgb, seconds, false,
+                ship.ship_type, mounts, pose, custom_rgb, seconds, false, aiming_eyes,
             );
             let striker_loaded = (ship.ship_type == 19).then(|| {
                 view.combat.game_striker_bomb_ready(ship.entity_id)
@@ -3300,7 +3339,7 @@ impl NativeSoftwareRenderer {
                 ship.ship_type, weapon_charge, pose.position, radians, true,
             ));
             counts.weapon_mount_sprite_draws += self.draw_weapon_mount_art(
-                ship.ship_type, mounts, pose, custom_rgb, seconds, true,
+                ship.ship_type, mounts, pose, custom_rgb, seconds, true, aiming_eyes,
             );
             if drew_art {
                 counts.ship_sprite_draws += 1;
@@ -3322,7 +3361,7 @@ impl NativeSoftwareRenderer {
                 counts.ship_fallback_hulls += 1;
             }
             if ship.ship_type == 17 {
-                counts.queen_part_sprite_draws += self.draw_queen_parts(pose, mounts);
+                counts.queen_part_sprite_draws += self.draw_queen_parts(pose, mounts, aiming_eyes);
             }
             // Keep geometry visible for selected ships and when artwork
             // is absent; do not redraw outlines over every rendered sprite.

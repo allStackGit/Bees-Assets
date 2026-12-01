@@ -25,6 +25,7 @@ use serde_json::{json, Value};
 use super::{NativeCamera, NativeSoftwareRenderer, NativeControls, WorldMoveDrag, text};
 use super::codex::{native_codex, codex_lines};
 use super::minimap::MiniMapLayout;
+use super::software::RemoteShipArt;
 use super::tactical_hud::{HudAction, HudRect, ACTIONS, CONTEXT_ATTACK_RADIUS_SQUARED,
     DESTINATION_MARKER_RADIUS_PIXELS, battle_marker_color, shooting_hit, shooting_rect};
 use bees_hivemind::protocol::SHOOTING_STRATEGIES;
@@ -442,12 +443,22 @@ impl RemoteArtwork {
                     let pose = values.get(slot)?.as_array().filter(|pose| pose.len() == 3)?;
                     Some([pose[0].as_f64()? as f32, pose[1].as_f64()? as f32, pose[2].as_f64()? as f32])
                 }));
-            if let Some(draws) = self.raster.remote_ship_art(
-                kind, point, visual.heading(ship, fraction), color_rgb,
-                animation, barge_charge,
-                ship["beacon_alert"].as_bool().unwrap_or(false), rocket_flares, weapon_charge,
-                mounts, tick as f32 * dt, ship["striker_bomb_ready"].as_bool().unwrap_or(false),
-            ) {
+            let aiming_eyes = ship["weapon_eye_aiming_mask"].as_u64()
+                .and_then(|mask| u8::try_from(mask).ok()).unwrap_or(0);
+            if let Some(draws) = self.raster.remote_ship_art(RemoteShipArt {
+                ship_type: kind,
+                pose: Pose { position: point, rotation_degrees: visual.heading(ship, fraction) },
+                color_rgb,
+                animation,
+                barge_charge,
+                beacon_alert: ship["beacon_alert"].as_bool().unwrap_or(false),
+                rocket_flares,
+                weapon_charge,
+                mounts,
+                seconds: tick as f32 * dt,
+                striker_loaded: ship["striker_bomb_ready"].as_bool().unwrap_or(false),
+                aiming_eyes,
+            }) {
                 if draws.hull { self.ships.insert(id); }
                 stats.ship_sprite_draws += u64::from(draws.hull);
                 stats.carrier_deck_overlay_draws += u64::from(draws.carrier_deck);
