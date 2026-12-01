@@ -449,20 +449,45 @@ function writeRetiredTinyBrainsSchedulers(directory,ids) {
         fs.renameSync(tmp,file);
     }finally {if(fs.existsSync(tmp))fs.unlinkSync(tmp);}
 }
-function tinyBrainsSuiteRetired(suite,ids) {
+// Shared with the coordinator worklist and deletion admission.
+function requiredEvaluationSuiteSets(job) {
+    const policy=activeEvaluation(job);
+    const rules=evaluationRules(policy);
+    if(!rules.length)return [];
+    const cadence=rule=>JSON.stringify([
+        rule.every_n_checkpoints||policy.every_n_checkpoints||1,
+        rule.min_minutes_between_evaluations||policy.min_minutes_between_evaluations||null,
+    ]);
+    const independent=job.evaluation_monitor&&!job.evaluation_stop&&
+        rules.length>1&&new Set(rules.map(cadence)).size>1;
+    return independent?rules.map(rule=>[rule.suite_id]):[rules.map(rule=>rule.suite_id)];
+}
+function tinyBrainsSingleScheduler(suite) {
     const baseline=/^tinybrains_(nano|micro)_tiny_v[0-9]+$/.exec(suite);
-    if(baseline)return ids.has(baseline[1])&&ids.has('nano-micro');
+    if(baseline)return baseline[1];
     const season=/^tinybrains_(nano|micro)_season_v[0-9]+$/.exec(suite);
-    if(season)return ids.has(season[1]+'-season');
-    if(/^tinybrains_mini_batch128_v[0-9]+$/.test(suite))return ids.has('mini');
-    if(/^tinybrains_mini_batch128_season_v[0-9]+$/.test(suite))return ids.has('mini-season');
+    if(season)return season[1]+'-season';
+    if(/^tinybrains_mini_batch128_v[0-9]+$/.test(suite))return 'mini';
+    if(/^tinybrains_mini_batch128_season_v[0-9]+$/.test(suite))return 'mini-season';
     const history=/^tinybrains_mini_([a-f0-9]{20})$/.exec(suite);
-    if(history)return ids.has('history-'+history[1]);
+    if(history)return 'history-'+history[1];
     const mixed=/^tinybrains_mix_([a-f0-9]{20})_v([1-9][0-9]*)$/.exec(suite);
-    return Boolean(mixed&&ids.has('mix-'+mixed[1]+'-v'+mixed[2]));
+    return mixed?'mix-'+mixed[1]+'-v'+mixed[2]:null;
+}
+function tinyBrainsSchedulerForSet(suites) {
+    const ids=suites.map(tinyBrainsSingleScheduler);
+    if(ids.length===1)return ids[0];
+    if(ids.length===2&&ids.includes('nano')&&ids.includes('micro'))return 'nano-micro';
+    return null;
+}
+function tinyBrainsSuiteRetired(suite,ids) {
+    const id=tinyBrainsSingleScheduler(suite);
+    return (id==='nano'||id==='micro')?ids.has(id)&&ids.has('nano-micro'):
+        Boolean(id&&ids.has(id));
 }
 
 module.exports={retiredTinyBrainsSchedulers,writeRetiredTinyBrainsSchedulers,tinyBrainsSuiteRetired,
+    requiredEvaluationSuiteSets,tinyBrainsSchedulerForSet,
     evaluationPolicy,monitoringPolicy,compatibleMonitoringStop,activeEvaluation,
     evaluationEvidence,evaluationFailure,evaluationRules,evaluationComplete,
     suiteIds,supportsEvaluation,evaluationReader,modelFileSha256};
