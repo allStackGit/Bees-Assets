@@ -1883,8 +1883,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const compareSlots=[];
     const rolloutRecommendations=document.createElement('div');
     rolloutRecommendations.id='hub-compare-rollout-recommendations';
-    $('hub-compare-scaling-note').insertAdjacentElement('afterend',
-        rolloutRecommendations);
+    $('hub-compare-performance-diagnostics').append(rolloutRecommendations);
     const collectorStageProfiles=document.createElement('details');
     collectorStageProfiles.id='hub-compare-collector-stages';
     rolloutRecommendations.insertAdjacentElement('afterend',collectorStageProfiles);
@@ -2628,16 +2627,18 @@ document.addEventListener('DOMContentLoaded', () => {
             else {
                 const services=(machine.evaluator_services||[])
                     .filter(item=>item.project===job.project_id);
+                // Inactive unused schedules are not failures. Agent service
+                // health is project-wide, not proof of a particular suite.
                 const failed=services.filter(item=>
-                    item.last_result==='failed'||item.service_state==='failed'||
-                    item.scheduler_state==='inactive');
-                if(failed.length)
-                    warnings.push('Run '+run.slot+' evaluator service requires attention: '+
-                        failed.map(item=>item.unit+
-                            (item.diagnostic?' ('+item.diagnostic+')':'')).join('; ')+'.');
-                else if(!services.some(item=>item.scheduler_state==='active'||
-                    item.service_state==='running'))
-                    warnings.push('Run '+run.slot+' has no confirmed active evaluator scheduler'+
+                    item.last_result==='failed'||item.service_state==='failed');
+                for(const item of failed)
+                    warnings.push('Evaluator service failure on '+(machine.name||machine.id)+
+                        ': '+item.unit+(item.diagnostic?' ('+item.diagnostic+')':'')+
+                        '. See Evaluations for service health; relevance to this run is unverified.');
+                if(['running','stop_requested'].includes(job.status)&&
+                    !services.some(item=>item.scheduler_state==='active'||
+                        item.service_state==='running'))
+                    warnings.push('Run '+run.slot+' has no confirmed active project evaluator scheduler'+
                         (machine.evaluator_service_issue
                             ?': '+machine.evaluator_service_issue:'')+
                         '; independent evaluation availability is unverified.');
@@ -2731,22 +2732,46 @@ document.addEventListener('DOMContentLoaded', () => {
         const clockWithoutSamples=selectedAxis==='steps_completed'?[]:
             runs.filter(run=>!hubComparisonPoints(run).some(point=>
                 hubComparisonAxisValue(point,selectedAxis)!==null));
+        if(clockWithoutSamples.length)
+            warnings.push('No recorded '+comparisonAxisLabel(selectedAxis)+
+                ' for '+clockWithoutSamples.map(run=>
+                    'Run '+run.slot+' ('+hubJobLabel(run.job)+')').join(', ')+
+                '. These runs remain visible when using project updates.');
+        const grouped=new Map();
+        for(const warning of warnings) {
+            const match=/^Run (\d+) (.+)$/.exec(warning);
+            const message=match?match[2]:warning;
+            if(!grouped.has(message))grouped.set(message,new Set());
+            if(match)grouped.get(message).add(Number(match[1]));
+        }
+        const list=$('hub-compare-diagnostics-list');
+        list.replaceChildren(...[...grouped].map(([message,slots])=>{
+            const item=document.createElement('li');
+            const numbers=[...slots].sort((a,b)=>a-b);
+            let readable=message;
+            for(const [id,suite] of savedLocalEvaluationSuites)
+                readable=readable.replaceAll(id,suite.name);
+            item.textContent=(numbers.length?
+                (numbers.length===1?'Run ':'Runs ')+numbers.join(', ')+': ':'')+readable;
+            return item;
+        }));
+        $('hub-compare-diagnostics').hidden=!grouped.size;
+        $('hub-compare-diagnostics-heading').textContent='Comparison diagnostics ('+
+            grouped.size+' distinct notice'+(grouped.size===1?'':'s')+')';
         feedback('hub-compare-chart-note',
-            warnings.join(' ')+(warnings.length?' ':'')+
-            (clockWithoutSamples.length
-                ?'No recorded '+comparisonAxisLabel(selectedAxis)+
-                    ' for '+clockWithoutSamples.map(run=>
-                        'Run '+run.slot+' ('+hubJobLabel(run.job)+')').join(', ')+
-                    '. These runs remain visible when using project updates. '
-                :'')+
-            'Horizontal axis: '+(comparisonAxisLabel($('hub-compare-x-axis').value)||
-                chartAxes.steps_completed.label)+'. '+
-            ($('hub-compare-x-axis').value==='elapsed_training_seconds'
-                ?'Elapsed time comes from recorded trainer seconds, not the Hub heartbeat clock. Runs without this measurement are omitted from the time plots. '
-                :$('hub-compare-x-axis').value==='active_training_time'
-                    ?'Active training time comes from recorded trainer seconds, which may exclude pauses; it is not the Hub heartbeat clock. Runs without this measurement are omitted from these plots. '
-                    :'Project step counts are not wall-clock time. ')+
-            'Source timestamps show when a trusted adapter published a summary. No training decisions use chart data.');
+            'Horizontal axis: '+(comparisonAxisLabel(selectedAxis)||chartAxes.steps_completed.label)+
+            '. '+(selectedAxis==='elapsed_training_seconds'
+                ?'Recorded trainer elapsed time; not the Hub heartbeat clock.'
+                :selectedAxis==='active_training_time'
+                    ?'Recorded active training time; pauses may be excluded.'
+                    :'Project step counts, not wall-clock time.')+
+            (clockWithoutSamples.length?' '+clockWithoutSamples.length+
+                ' run(s) lack measurements for this axis.':''));
+        if(grouped.size) {
+            const explanation=document.createElement('li');
+            explanation.textContent='Source timestamps indicate when a trusted adapter published a summary. Charts are observational; no training decisions use chart data.';
+            list.append(explanation);
+        }
         const table=$('hub-compare-rows');
         table.replaceChildren();
         const headings=[...table.closest('table').querySelectorAll('thead th')];
@@ -2841,6 +2866,9 @@ document.addEventListener('DOMContentLoaded', () => {
         const key=keys.find(value=>available.includes(value))||null;
         const rows=hubScalingEvidence(runs,key,state?.jobs||[],
             state?.reservations||[]);
+        feedback('hub-compare-scaling-summary',key
+            ?'Median '+key.slice(7).replaceAll('_',' ')+' from recent recorded samples. CPU and GPU columns show allocations, not actual usage.'
+            :'Select a recorded throughput metric to compare resource scaling.');
         feedback('hub-compare-scaling-note',key
             ?'Showing '+key.slice(7)+'. Medians use bounded chart samples from each run’s latest segment, not complete histories. '+
               'CPU/GPU values are allocations, not measured utilization. Distributed TinyBrains and Courier groups sum only their explicitly reserved learner and collector resources; the remote threads/CPU column shows frozen TinyBrains thread limits or Courier collector CPU leases, not actual CPU occupancy. Same-host Courier collectors are counted only with distinct, verified exclusive GPU leases. Marginal comparisons require five samples per job, completed jobs, verified matching resource leases, identical per-host RAM and shared GPU budgets, fixed machine group/configuration, physical GPU identity, and one increased CPU or GPU dimension. '+
@@ -2978,20 +3006,14 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     function renderRolloutRecommendations(runs) {
         rolloutRecommendations.replaceChildren();
-        rolloutRecommendations.hidden=project!=='tinybrains';
-        if(project!=='tinybrains')return;
-        const heading=document.createElement('strong');
-        heading.textContent='Next-run distributed rollout action weights';
-        rolloutRecommendations.append(heading);
-        const suggestions=runs.map(run=>({
+        const suggestions=project==='tinybrains'?runs.map(run=>({
             run,recommendation:hubRolloutWeightRecommendation(run),
-        })).filter(item=>item.recommendation);
-        if(!suggestions.length) {
-            const note=document.createElement('p');
-            note.textContent='Select a finished or stopped distributed TinyBrains learner with at least five complete paired collector throughput and action-target observations in its latest segment. No weights are inferred from utilization or missing samples.';
-            rolloutRecommendations.append(note);
-            return;
-        }
+        })).filter(item=>item.recommendation):[];
+        rolloutRecommendations.hidden=!suggestions.length;
+        if(!suggestions.length)return;
+        const heading=document.createElement('strong');
+        heading.textContent='Suggested rollout work distribution for next run';
+        rolloutRecommendations.append(heading);
         for(const {run,recommendation:r} of suggestions) {
             const entry=document.createElement('p');
             const format=value=>value.toLocaleString(undefined,{maximumFractionDigits:1});

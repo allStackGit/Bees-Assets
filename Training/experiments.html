@@ -140,6 +140,22 @@ details.hub-metric-selection-summary > summary {
 }
 details.hub-metric-selection-summary[open] > summary { margin-bottom: 6px; }
 .hub-compare-metric-details > summary { cursor: pointer; }
+.hub-compare-diagnostic-details,
+#hub-compare-performance-diagnostics > details {
+    margin: 10px 0;
+    border: 1px solid var(--ink);
+    padding: 9px 12px;
+}
+.hub-compare-diagnostic-details > summary,
+#hub-compare-performance-diagnostics > details > summary {
+    cursor: pointer;
+    font-weight: 700;
+}
+#hub-compare-diagnostics-list {
+    padding-left: 24px;
+    overflow-wrap: anywhere;
+}
+#hub-compare-diagnostics-list > li { margin: 8px 0; }
 .hub-compare-metric-details > p {
     margin: 6px 0 0;
     max-height: 220px;
@@ -1298,13 +1314,22 @@ label.hub-toggle-row > input[type="checkbox"] {
     <label class="hub-plot-rolling-size-label" title="Set the rolling window on every chart. Use 2–256 recorded samples.">Samples <input id="hub-compare-all-samples" type="number" min="2" max="256" step="1" value="50" aria-label="Rolling mean sample count for all charts"></label>
   </div>
   <div id="hub-compare-plots" aria-label="Selected training metric charts"></div>
-  <p id="hub-compare-chart-note" class="muted">Bounded comparison curves are saved separately from training records. Comparisons are observational, not independent evaluations.</p>
-  <h3>Observed resource scaling</h3>
-  <p id="hub-compare-scaling-note" class="muted">Select a throughput metric and two or more runs. These comparisons are observational, not automatic resource tuning.</p>
+  <p id="hub-compare-chart-note" class="muted"></p>
+  <details id="hub-compare-diagnostics" class="hub-compare-diagnostic-details" hidden>
+    <summary id="hub-compare-diagnostics-heading">Comparison diagnostics</summary>
+    <ul id="hub-compare-diagnostics-list"></ul>
+  </details>
+  <h3>Training throughput and resource scaling</h3>
+  <p id="hub-compare-scaling-summary" class="muted">Select a recorded throughput metric to compare runs.</p>
   <div class="tablewrap hub-table"><table>
-    <thead><tr><th>Run</th><th>Allocated CPU cores</th><th>Allocated GPUs</th><th>Host</th><th>Remote threads / leased CPUs</th><th>Samples</th><th>Median throughput</th><th>Throughput / allocated core</th><th>Marginal throughput</th></tr></thead>
+    <thead><tr><th>Run</th><th>CPU allocation</th><th>GPU allocation</th><th>Machines</th><th>Remote threads / CPUs</th><th>Samples</th><th>Median throughput</th><th>Throughput per allocated CPU</th><th>Scaling gain</th></tr></thead>
     <tbody id="hub-compare-scaling-rows"></tbody>
   </table></div>
+  <details class="hub-compare-diagnostic-details">
+    <summary>How to interpret resource scaling</summary>
+    <p id="hub-compare-scaling-note" class="muted"></p>
+  </details>
+  <div id="hub-compare-performance-diagnostics"></div>
   <div class="hub-standalone" id="hub-compare-selection-panel">
     <h3>Promote the best evaluated model</h3>
     <p class="muted">Choose 2–16 independent candidate jobs and an approved next-stage configuration. Monitoring-only runs are eligible when final-checkpoint evaluation is enabled and receipts identify the evaluator runtime. Only matching frozen suites, verified final-checkpoint bytes, trial counts and runtime identities can select a resumable winner. Training curves and imported historical audits cannot authorize promotion. Active candidates can be scheduled for selection after completion.</p>
