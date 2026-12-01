@@ -39,7 +39,7 @@ const FLEET_SIZES: [usize; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
 
 pub(super) fn original_stock_sources(
     configuration: &Path, collision_matrix: &Path,
-) -> Result<(OriginalGameSources, Value), Box<dyn Error>> {
+) -> Result<(OriginalGameSources, Value, Value), Box<dyn Error>> {
     let stock = super::unity_freeplay::stock_hulls(configuration)?;
     let collision_rows = super::unity_freeplay::original_collision_matrix(collision_matrix)?;
     let asteroid_max_speed_exclusive = stock_collision_asteroids()?.max_speed_exclusive;
@@ -97,7 +97,7 @@ pub(super) fn original_stock_sources(
             result.ships[side as usize].push(hull);
         }
     }
-    Ok((result, queen.ok_or_else(|| invalid("stock FreePlay has no original Queen"))?))
+    Ok((result, queen.ok_or_else(|| invalid("stock FreePlay has no original Queen"))?, stock))
 }
 
 fn original_battle_scene(root: &Path, run_name: &str) -> Result<Value, Box<dyn Error>> {

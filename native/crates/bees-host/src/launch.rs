@@ -2520,6 +2520,8 @@ struct CampaignFleetShipOutcome {
 #[serde(deny_unknown_fields)]
 struct ImportedFreeplayTracking {
     baseline: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    battle_nonce: Option<u64>,
     side: i32,
     ships: Vec<ImportedFreeplayShip>,
     #[serde(default)]
@@ -3695,10 +3697,26 @@ impl Drop for NativeUnsavedRounds {
 /// session, including when the player reopens Squad Maker after a rematch.
 fn run_session_with_queen_access(
     config_path: &Path, play: bool, view: bool, output: Option<PathBuf>,
+    capture: Option<PathBuf>, replay_inputs: Option<PathBuf>,
+    mission: Option<CampaignMission<'_>>, original_queen: Option<&Value>,
+    original_factory: Option<&Value>, sources: &OriginalGameSources,
+    round_archive: NativeRoundArchive,
+) -> Result<(), Box<dyn Error>> {
+    run_session_with_freeplay_access(
+        config_path, play, view, output, capture, replay_inputs, mission,
+        original_queen, original_factory, sources, round_archive,
+        #[cfg(feature = "client")]
+        None,
+    )
+}
+
+fn run_session_with_freeplay_access(
+    config_path: &Path, play: bool, view: bool, output: Option<PathBuf>,
     capture: Option<PathBuf>, mut replay_inputs: Option<PathBuf>,
     mission: Option<CampaignMission<'_>>, original_queen: Option<&Value>,
     original_factory: Option<&Value>, sources: &OriginalGameSources,
     round_archive: NativeRoundArchive,
+    #[cfg(feature = "client")] freeplay: Option<&FreeplayRosterAccess<'_>>,
 ) -> Result<(), Box<dyn Error>> {
     let mut config_path = config_path.canonicalize()?;
     let mut replay_number = 0_u64;
@@ -3748,15 +3766,11 @@ fn run_session_with_queen_access(
             let prior_output = battle_output.as_deref()
                 .ok_or_else(|| invalid("saved-level squad selection needs its original run"))?;
             let level = saved_freeplay_edit_source(&config_path, prior_output)?;
-            let selection = if let Some(side) = restart.preferred_player_side {
-                SavedFreeplaySelection::Variant(
-                    switch_saved_freeplay_faction(&config_path, &level, side)?,
-                )
-            } else {
-                let available = recorded_library::list_fleet_builds(save_root, false)?;
-                let fleets = available.iter().collect::<Vec<_>>();
-                choose_saved_freeplay_deployment(&config_path, &level, &fleets)?
-            };
+            let available = recorded_library::list_fleet_builds(save_root, false)?;
+            let fleets = available.iter().collect::<Vec<_>>();
+            let selection = choose_saved_freeplay_deployment(
+                &config_path, &level, &fleets, freeplay, restart.preferred_player_side,
+            )?;
             let (source, output) = match selection {
                 SavedFreeplaySelection::Cancelled => break,
                 SavedFreeplaySelection::Original => {
@@ -7108,6 +7122,17 @@ const SAVED_FREEPLAY_GAME_ID: &str = "saved-freeplay-level";
 const SAVED_FREEPLAY_ROSTER_GAME_ID: &str = "saved-freeplay-roster";
 
 #[cfg(feature = "client")]
+struct FreeplayRosterAccess<'a> {
+    save_root: &'a Path,
+    stock: &'a OriginalGameSources,
+    stock_hulls: &'a Value,
+    starting: Option<&'a unity_freeplay::StockStartingSettings>,
+    queen: Option<&'a Value>,
+    unlocked: [bool; 2],
+}
+
+#[cfg(feature = "client")]
+#[derive(Clone)]
 struct SavedFreeplayVariant {
     run: Value,
     assets: Vec<(PathBuf, Vec<u8>)>,
@@ -7132,6 +7157,13 @@ impl SavedFreeplayVariant {
         self.assets.iter().find(|(candidate, _)| candidate.as_path() == path)
             .map(|(_, bytes)| bytes.as_slice())
             .ok_or_else(|| invalid("missing saved FreePlay asset"))
+    }
+
+    fn replace_asset(&mut self, path: &Path, bytes: Vec<u8>) -> io::Result<()> {
+        let (_, target) = self.assets.iter_mut().find(|(candidate, _)| candidate.as_path() == path)
+            .ok_or_else(|| invalid("missing saved FreePlay asset to replace"))?;
+        *target = bytes;
+        Ok(())
     }
 
     fn set_donor(&mut self, slot: FreeplayFleetSlot, bytes: Option<Vec<u8>>) {
@@ -7183,6 +7215,7 @@ fn load_frozen_freeplay_stage(run: &RunConfig, inputs: &[(PathBuf, Vec<u8>)])
 #[cfg(feature = "client")]
 fn choose_saved_freeplay_deployment(
     source: &Path, saved: &SavedFreeplayLevel, fleets: &[&recorded_library::RecordedBattle],
+    access: Option<&FreeplayRosterAccess<'_>>, preferred_side: Option<i32>,
 ) -> Result<SavedFreeplaySelection, Box<dyn Error>> {
     let bytes = fs::read(source)?;
     let run: RunConfig = serde_json::from_slice(&bytes)?;
@@ -7200,9 +7233,22 @@ fn choose_saved_freeplay_deployment(
         run: serde_json::from_slice(&bytes)?,
         assets: capture_saved_freeplay_assets(root, &run, saved)?,
     };
-    // Reopening a named or completed setup plays its frozen ships. An
-    // edited copy does not acquire the original career's owned hull IDs.
+    if let Some(access) = access {
+        if let Some(owned) = unity_freeplay::choose_owned_saved_deployment(&draft, &saved.name, access, preferred_side)? {
+            return Ok(owned);
+        }
+    }
+    // A frozen or edited copy never reuses the archived owned hull IDs.
     draft.detach_owned_fleet();
+    if let Some(side) = preferred_side {
+        if run.episodes_per_world != 1 {
+            return Err(invalid("saved faction switching requires the original standalone battle").into());
+        }
+        let assets = load_frozen_freeplay_stage(&run, &draft.assets)?;
+        let scene = parse_frozen_freeplay_scene(&draft, level, &assets)?;
+        set_saved_freeplay_commander(&mut draft, &scene, &assets, side)?;
+        return Ok(SavedFreeplaySelection::Variant(draft));
+    }
     match choose_freeplay_rosters(&mut draft, &saved.name, fleets, true)? {
         None => Ok(SavedFreeplaySelection::Cancelled),
         Some(true) => Ok(SavedFreeplaySelection::Variant(draft)),
@@ -7504,30 +7550,6 @@ fn edit_saved_freeplay_roster(
     }
     draft.set_donor(slot, borrowed.filter(|_| deployed.donor.is_some()).map(|(bytes, _, _)| bytes));
     Ok(true)
-}
-
-#[cfg(feature = "client")]
-fn switch_saved_freeplay_faction(source: &Path, saved: &SavedFreeplayLevel, side: i32)
-    -> Result<SavedFreeplayVariant, Box<dyn Error>>
-{
-    let bytes = fs::read(source)?;
-    let run: RunConfig = serde_json::from_slice(&bytes)?;
-    if saved.source_sha256 != format!("{:x}", Sha256::digest(&bytes)) ||
-        !can_archive_named_freeplay_level(&run) || run.episodes_per_world != 1 ||
-        uses_fish_tank_score(&run)
-    {
-        return Err(invalid("saved faction switching requires the original standalone battle").into());
-    }
-    let root = source.parent().ok_or_else(|| invalid("saved level has no asset directory"))?;
-    let mut draft = SavedFreeplayVariant {
-        run: serde_json::from_slice(&bytes)?,
-        assets: capture_saved_freeplay_assets(root, &run, saved)?,
-    };
-    let assets = load_frozen_freeplay_stage(&run, &draft.assets)?;
-    let scene = parse_frozen_freeplay_scene(&draft, &run.levels[0], &assets)?;
-    set_saved_freeplay_commander(&mut draft, &scene, &assets, side)?;
-    draft.detach_owned_fleet();
-    Ok(draft)
 }
 
 #[cfg(feature = "client")]
@@ -8083,6 +8105,18 @@ fn run_library_quick_battle(
     original_queen: Option<&Value>, original_factory: Option<&Value>,
     sources: &OriginalGameSources, round_archive: NativeRoundArchive,
 ) -> Result<(), Box<dyn Error>> {
+    run_library_quick_battle_with_freeplay(
+        save_root, game_id, config, original_queen, original_factory, sources, round_archive, None,
+    )
+}
+
+#[cfg(feature = "client")]
+fn run_library_quick_battle_with_freeplay(
+    save_root: &Path, game_id: &str, config: &Path,
+    original_queen: Option<&Value>, original_factory: Option<&Value>,
+    sources: &OriginalGameSources, round_archive: NativeRoundArchive,
+    freeplay: Option<&FreeplayRosterAccess<'_>>,
+) -> Result<(), Box<dyn Error>> {
     let root = save_root.join("battles").join(game_id);
     // Non-checkpointed quick battles remain independent: they can launch
     // in parallel and keep their original replay-recording behavior.
@@ -8090,9 +8124,9 @@ fn run_library_quick_battle(
         Some(battle_catalog::CampaignWriterLease::acquire(&root)?)
     } else { None };
     let output = select_library_quick_battle_output(save_root, game_id, config, false)?;
-    run_session_with_queen_access(
+    run_session_with_freeplay_access(
         config, true, true, Some(output), None, None, None,
-        original_queen, original_factory, sources, round_archive,
+        original_queen, original_factory, sources, round_archive, freeplay,
     )
 }
 
@@ -9392,7 +9426,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                     }
                 }
             })
-            .or_else(|| stock_freeplay.as_ref().map(|(_, queen)| queen.clone()))
+            .or_else(|| stock_freeplay.as_ref().map(|(_, queen, _)| queen.clone()))
         } else { None };
         let completed_finale = |finales: &[(String, String)]| finales.iter().any(|(campaign, mission)|
             completed_by_campaign.get(campaign).is_some_and(|completed| completed.contains(mission)));
@@ -9403,6 +9437,11 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
             standalone || bee_career_unlocked,
             standalone || imported.human_freeplay_unlocked || completed_finale(&original_training_room_finales),
         ];
+        let freeplay_access = stock_freeplay.as_ref()
+            .map(|(stock, _, stock_hulls)| FreeplayRosterAccess {
+                save_root, stock, stock_hulls, starting: stock_starting.as_ref(),
+                queen: original_queen.as_ref(), unlocked: random_freeplay_factions,
+            });
         // The original Factory is a real persistent Human fleet asset,
         // never the zero-movement, 100-HP policy demonstration hull.
         // Discover its canonical source only from original campaign
@@ -9439,7 +9478,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
             ).unwrap_or_default()
         } else { OriginalGameSources::default() };
         if freeplay_unlocked {
-            if let Some((stock, _)) = &stock_freeplay {
+            if let Some((stock, _, _)) = &stock_freeplay {
                 original_fighters.supply_missing_from(stock);
             }
         }
@@ -9774,7 +9813,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                     select_library(&rows, &mut 0, false)?;
                     return Ok(());
                 }
-                let (stock, _) = stock_freeplay.as_ref()
+                let (stock, _, _) = stock_freeplay.as_ref()
                     .ok_or_else(|| invalid("fleet management needs original stock hulls"))?;
                 unity_freeplay::OwnedFreeplayFleet::manage_squads(
                     save_root, stock_starting.as_ref(), stock, original_queen.as_ref(), random_freeplay_factions,
@@ -9792,7 +9831,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                 } else {
                     let paths = stock_paths.as_ref()
                         .ok_or_else(|| invalid("random FreePlay needs its original source files"))?;
-                    let (stock, _) = stock_freeplay.as_ref()
+                    let (stock, _, _) = stock_freeplay.as_ref()
                         .ok_or_else(|| invalid("random FreePlay needs original stock hulls"))?;
                     let Some(mut draft) = choose_random_freeplay(
                         save_root, paths, stock, original_queen.as_ref(), stock_starting.as_ref(),
@@ -9810,10 +9849,10 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                     }
                     stage_saved_freeplay_deployment(save_root, draft)?
                 };
-                run_session_with_queen_access(
+                run_session_with_freeplay_access(
                     &source, true, true, Some(output), None, None, None,
                     original_queen.as_ref(), original_factory.as_ref(), &original_fighters,
-                    NativeRoundArchive::SavedFreeplay,
+                    NativeRoundArchive::SavedFreeplay, freeplay_access.as_ref(),
                 )
             })()
         } else if reusing_fleet {
@@ -9869,10 +9908,10 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                 if let Some((source, output)) = recover_generated_library_battle(
                     save_root, SAVED_FREEPLAY_ROSTER_GAME_ID, false,
                 )? {
-                    return run_session_with_queen_access(
+                    return run_session_with_freeplay_access(
                         &source, true, true, Some(output), None, None, None,
                         original_queen.as_ref(), original_factory.as_ref(), &original_fighters,
-                        NativeRoundArchive::SavedFreeplay,
+                        NativeRoundArchive::SavedFreeplay, freeplay_access.as_ref(),
                     );
                 }
                 let choices=named_freeplay_levels.iter().map(|level|
@@ -9898,20 +9937,23 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                 if index<named_freeplay_levels.len() {
                     let level=&named_freeplay_levels[index];
                     let source = verify_saved_freeplay_level(save_root, level)?;
-                    return match choose_saved_freeplay_deployment(&source, level, &saved_fleet_sources)? {
+                    return match choose_saved_freeplay_deployment(
+                        &source, level, &saved_fleet_sources, freeplay_access.as_ref(), None,
+                    )? {
                         SavedFreeplaySelection::Cancelled => Ok(()),
-                        SavedFreeplaySelection::Original => run_library_quick_battle(
+                        SavedFreeplaySelection::Original => run_library_quick_battle_with_freeplay(
                             save_root, SAVED_FREEPLAY_GAME_ID, &source,
                             original_queen.as_ref(), original_factory.as_ref(), &original_fighters,
                             if level.schema_version == 3 { NativeRoundArchive::SavedFreeplay }
                             else { NativeRoundArchive::QuickBattle },
+                            freeplay_access.as_ref(),
                         ),
                         SavedFreeplaySelection::Variant(variant) => {
                             let (source, output) = stage_saved_freeplay_deployment(save_root, variant)?;
-                            run_session_with_queen_access(
+                            run_session_with_freeplay_access(
                                 &source, true, true, Some(output), None, None, None,
                                 original_queen.as_ref(), original_factory.as_ref(), &original_fighters,
-                                NativeRoundArchive::SavedFreeplay,
+                                NativeRoundArchive::SavedFreeplay, freeplay_access.as_ref(),
                             )
                         }
                     };
@@ -9939,15 +9981,28 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                     ).into());
                 }
                 if recording.game_id == SAVED_FREEPLAY_ROSTER_GAME_ID {
-                    // The saved-level launcher already owns the generated
-                    // battle writer. Stage a fresh World behind that lease.
-                    let output = stage_generated_library_round(
-                        save_root, SAVED_FREEPLAY_ROSTER_GAME_ID, &current,
-                    )?;
-                    return run_session_with_queen_access(
-                        source, true, true, Some(output), None, None, None,
+                    let saved = SavedFreeplayLevel {
+                        schema_version: 3,
+                        name: recording.title.clone(),
+                        source_config: current.source_config.clone(),
+                        source_sha256: current.source_sha256.clone(),
+                        assets_sha256: current.assets_sha256.clone()
+                            .ok_or_else(|| invalid("saved FreePlay source has no asset hashes"))?,
+                    };
+                    let (source, output) = match choose_saved_freeplay_deployment(
+                        source, &saved, &saved_fleet_sources, freeplay_access.as_ref(), None,
+                    )? {
+                        SavedFreeplaySelection::Cancelled => return Ok(()),
+                        SavedFreeplaySelection::Original => (source.clone(), stage_generated_library_round(
+                            save_root, SAVED_FREEPLAY_ROSTER_GAME_ID, &current,
+                        )?),
+                        SavedFreeplaySelection::Variant(variant) =>
+                            stage_saved_freeplay_deployment(save_root, variant)?,
+                    };
+                    return run_session_with_freeplay_access(
+                        &source, true, true, Some(output), None, None, None,
                         original_queen.as_ref(), original_factory.as_ref(), &original_fighters,
-                        NativeRoundArchive::SavedFreeplay,
+                        NativeRoundArchive::SavedFreeplay, freeplay_access.as_ref(),
                     );
                 }
                 let archive = if recording.game_id == SAVED_FREEPLAY_GAME_ID {
@@ -9955,9 +10010,10 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                 } else {
                     NativeRoundArchive::QuickBattle
                 };
-                run_library_quick_battle(
+                run_library_quick_battle_with_freeplay(
                     save_root, &recording.game_id, source,
                     original_queen.as_ref(), original_factory.as_ref(), &original_fighters, archive,
+                    freeplay_access.as_ref(),
                 )
             })()
         } else if training_fleet {

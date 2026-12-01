@@ -1576,8 +1576,14 @@ impl ImportedFreeplayProgress {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum OwnedFreeplayBattleKey {
+    LegacySeed(u64),
+    Nonce(u64),
+}
+
 struct SettledOwnedFreeplay {
-    seed: u64,
+    key: OwnedFreeplayBattleKey,
     winner: Option<i32>,
     ships: Vec<super::CampaignFleetShipOutcome>,
     saved_squads: HashMap<i64, i64>,
@@ -1920,7 +1926,7 @@ impl OwnedFreeplayFleet {
                 Err(error) => return Err(contextual("archived FreePlay squad edit", error).into()),
             }
             let Some(outcome) = owned_freeplay_result(&path, baseline)? else { continue; };
-            if seen.insert(outcome.seed) {
+            if seen.insert(outcome.key) {
                 if !outcome.created_squads.is_empty() {
                     self.install_reserve_squads(outcome.side, &outcome.created_squads, catalog)?;
                     progress.saved_reserve_squads += outcome.created_squads.len();
@@ -2522,10 +2528,13 @@ fn owned_freeplay_result(path: &Path, baseline: &str)
         }
         created_squads.push(draft);
     }
-    let seed = config.levels.first().and_then(|level| level.seed)
-        .ok_or_else(|| invalid("archived FreePlay result has no original seed"))?;
+    let key = match owner.battle_nonce {
+        Some(nonce) => OwnedFreeplayBattleKey::Nonce(nonce),
+        None => OwnedFreeplayBattleKey::LegacySeed(config.levels.first().and_then(|level| level.seed)
+            .ok_or_else(|| invalid("archived FreePlay result has no original seed"))?),
+    };
     Ok(Some(SettledOwnedFreeplay {
-        seed, winner, ships: outcome.ships, saved_squads,
+        key, winner, ships: outcome.ships, saved_squads,
         tracks_saved_squads: owner.tracks_saved_squads, side: owner.side, created_squads,
     }))
 }
@@ -3012,6 +3021,184 @@ fn generate_opposition(
     Ok(squads)
 }
 
+fn owned_fleet_tracking(
+    baseline: String, side: i32, plan: &RebuiltFleet<'_>, draft_ids: &[i64],
+    catalog: &bees_sim::ship_assets::ShipAssetCatalog,
+) -> io::Result<super::ImportedFreeplayTracking> {
+    let ships = plan.matches.iter().flat_map(|squad| {
+        squad.ships.iter().map(move |(battle_id, source)| Ok(super::ImportedFreeplayShip {
+            source_id: source.fleet_id.ok_or_else(|| invalid("tracked FreePlay hull lacks its original ID"))?,
+            battle_id: *battle_id,
+            ship_type: catalog.ships().iter().find(|kind| kind.name == source.ship_type)
+                .ok_or_else(|| invalid("tracked FreePlay hull lacks its original ship class"))?.ship_type,
+            saved_squad_id: squad.saved.id,
+        }))
+    }).collect::<io::Result<Vec<_>>>()?;
+    let created_squads = plan.matches.iter().filter_map(|entry| {
+        let id = entry.saved.id.filter(|id| draft_ids.contains(id))?;
+        Some((id, entry.saved))
+    }).map(|(id, saved)| {
+        let name = saved.name.clone().ok_or_else(|| invalid("reserve squad has no name"))?;
+        let slots = saved.ships.iter().map(|ship| Ok(super::OwnedFreeplayReserveSlot {
+            source_id: ship.fleet_id.ok_or_else(|| invalid("reserve hull is missing its owned identity"))?,
+            offset: ship.offset.ok_or_else(|| invalid("reserve hull has no formation slot"))?.coordinates(),
+        })).collect::<io::Result<Vec<_>>>()?;
+        Ok(super::OwnedFreeplaySquadDraft { id, name, slots })
+    }).collect::<io::Result<Vec<_>>>()?;
+    Ok(super::ImportedFreeplayTracking {
+        baseline, battle_nonce: None, side, ships, tracks_saved_squads: true, created_squads,
+    })
+}
+
+pub(super) fn choose_owned_saved_deployment(
+    draft: &SavedFreeplayVariant, name: &str, access: &super::FreeplayRosterAccess<'_>,
+    preferred_side: Option<i32>,
+) -> Result<Option<super::SavedFreeplaySelection>, Box<dyn Error>> {
+    use bees_host::presentation::{select_library_list, BattleMenuRow};
+    use super::SavedFreeplaySelection;
+
+    let run: RunConfig = serde_json::from_value(draft.run.clone())?;
+    if run.episodes_per_world != 1 { return Ok(None); }
+    let level = &run.levels[0];
+    let stage = load_frozen_freeplay_stage(&run, &draft.assets)?;
+    let scene = parse_frozen_freeplay_scene(draft, level, &stage)?;
+    if !super::allows_freeplay_faction_switch(level, &scene) { return Ok(None); }
+    let authored = authored_freeplay_side(&scene)
+        .ok_or_else(|| invalid("saved FreePlay level has no authored commander"))?;
+    let side = preferred_side.or(level.freeplay_commander_side).unwrap_or(authored);
+    let side_index = usize::try_from(side - 1).ok().filter(|&index| index < 2)
+        .ok_or_else(|| invalid("saved FreePlay faction is invalid"))?;
+    if !access.unlocked[side_index] { return Ok(None); }
+    let catalog = stage.ship_catalog();
+    let Some(fleet) = OwnedFreeplayFleet::open_or_seed(access.save_root, access.starting, catalog)?
+        else { return Ok(None); };
+    let (fleet, baseline) = fleet.with_battle_progress(access.save_root, catalog)?;
+
+    let map_cap = level.supply_capacity.filter(|cap| cap.player_side == side).map(|cap| cap.max_tsv);
+    let account_cap = access.starting.map(|settings| settings.supply_capacity(side_index))
+        .or_else(|| fleet.owned_supply(side_index)).map(|cap| cap as u64);
+    let capacity = map_cap.or(account_cap);
+    let replaceable = scene.freeplay_squad_pool(side, side != authored).into_iter()
+        .flat_map(|squad| squad.members.iter().copied()).collect::<HashSet<_>>();
+    let replaceable_supply = scene.entities.iter().filter_map(|entity| match entity {
+        NativeAuthoredEntity::Ship(ship) if replaceable.contains(&ship.entity_id) &&
+            !ship.vitals.is_dead() => u64::try_from(ship.vitals.max_tsv()).ok(),
+        _ => None,
+    }).fold(0_u64, u64::saturating_add);
+    let fixed = starting_fleet_supply(&scene, side)?.saturating_sub(replaceable_supply);
+    let available = capacity.map(|cap| i32::try_from(cap.saturating_sub(fixed)).unwrap_or(i32::MAX));
+    if !fleet.has_deployable_fleet(side_index, available, access.stock, access.queen, catalog) {
+        return Ok(None);
+    }
+    let rows = [
+        BattleMenuRow { title: "Deploy current owned fleet", status: "  [Battle counts toward fleet records]", unlocked: true },
+        BattleMenuRow { title: "Use frozen battle setup", status: "", unlocked: true },
+    ];
+    match select_library_list(name, &rows, &mut 0, false)? {
+        Some(0) => {}
+        Some(_) => return Ok(None),
+        None => return Ok(Some(SavedFreeplaySelection::Cancelled)),
+    }
+    let squad_limit = access.starting.map_or(LEGACY_FREEPLAY_SQUAD_SIZE, StockStartingSettings::squad_limit);
+    let Some(fleet) = fleet.choose_fleet(baseline, side_index, available, squad_limit,
+        access.stock, access.queen, catalog)?
+        else { return Ok(Some(SavedFreeplaySelection::Cancelled)); };
+
+    let started = std::time::Instant::now();
+    let rebuilt = install_owned_saved_deployment(draft.clone(), run, &stage, &scene, side, authored,
+        fleet, capacity, access.stock_hulls)?;
+    println!("{}", json!({
+        "kind": "native_owned_saved_freeplay_prepared", "side": side,
+        "setup_wall_seconds": started.elapsed().as_secs_f64(),
+    }));
+    Ok(Some(SavedFreeplaySelection::Variant(rebuilt)))
+}
+
+fn install_owned_saved_deployment(
+    mut draft: SavedFreeplayVariant, run: RunConfig, stage: &bees_host::scene_assets::NativeSceneAssets,
+    scene: &NativePhysicalScene, side: i32, authored: i32,
+    fleet: StartingFleet, capacity: Option<u64>, stock: &Value,
+) -> Result<SavedFreeplayVariant, Box<dyn Error>> {
+    use super::FreeplayFleetSlot;
+
+    let mut level = run.levels.into_iter().next()
+        .ok_or_else(|| invalid("owned FreePlay deployment has no Level"))?;
+    let mut document: Value = serde_json::from_slice(draft.asset(&level.scene)?)?;
+    let layout = level.native_layout.clone().unwrap_or_default();
+    let plan = rebuild_fleet(&fleet.squads, side, &mut document, scene, stage, run.next_squad_item_id,
+        &layout, std::slice::from_ref(stock), false)?;
+    apply_saved_squad_settings(&mut document, &plan.matches)?;
+    let baseline = fleet.tracking_baseline.ok_or_else(|| invalid("deployed FreePlay fleet has no owner"))?;
+    let mut tracking = owned_fleet_tracking(baseline, side, &plan, &fleet.created_squad_ids, stage.ship_catalog())?;
+    let mut nonce = [0; 8];
+    getrandom::getrandom(&mut nonce).map_err(|_| invalid("owned FreePlay deployment needs OS entropy"))?;
+    tracking.battle_nonce = Some(u64::from_le_bytes(nonce));
+    draft.replace_asset(&level.scene, serde_json::to_vec(&document)?)?;
+    let mut new_scene = parse_frozen_freeplay_scene(&draft, &level, stage)?;
+    let replaced = if side == authored { FreeplayFleetSlot::Player } else { FreeplayFleetSlot::Opponent };
+    match replaced {
+        FreeplayFleetSlot::Player => level.freeplay_deployment = None,
+        FreeplayFleetSlot::Opponent => level.freeplay_opponent_deployment = None,
+    }
+    draft.set_donor(replaced, None);
+    let ai_owners = new_scene.source_squads.iter().filter(|squad| squad.side != side)
+        .map(|squad| squad.item_id).collect::<HashSet<_>>();
+    let mut repair = HashSet::new();
+    level.scripted_queues.retain(|queue| {
+        if plan.retired_squads.contains(&queue.squad_item_id) { return false; }
+        let affected = super::freeplay_queue_references_omission(queue, &plan.retired_squads, &plan.retired_ships);
+        if affected && ai_owners.contains(&queue.squad_item_id) {
+            repair.insert(queue.squad_item_id);
+            return false;
+        }
+        true
+    });
+    if level.scripted_queues.iter().any(|queue|
+        super::freeplay_queue_references_omission(queue, &plan.retired_squads, &plan.retired_ships))
+    {
+        return Err(invalid("an authored order requires the saved fleet being replaced").into());
+    }
+    super::add_freeplay_ai_orders(&mut level.scripted_queues, &new_scene, &repair);
+    level.freeplay_commander_side = (side != authored).then_some(side);
+    let authored_orders = serde_json::to_value(&level.scripted_queues)?;
+    let plans = [level.freeplay_deployment.as_ref(), level.freeplay_opponent_deployment.as_ref()];
+    if plans.iter().any(|plan| plan.is_some()) {
+        let removed = super::apply_freeplay_deployments(&level, &mut new_scene, stage, plans, |slot, side, plan|
+            super::parse_freeplay_donor(draft.asset(Path::new(slot.asset().1))?, plan, side, stage)
+                .map(std::borrow::Cow::Owned))?;
+        level.scripted_queues.retain(|queue| !removed.contains(&queue.squad_item_id));
+    }
+    if let Some(commander) = super::effective_freeplay_commander(&level, &new_scene, plans[1]) {
+        super::apply_freeplay_commander(&mut level, &mut new_scene, commander)?;
+    }
+    let expected = tracking.ships.iter().map(|ship| ship.battle_id).collect::<HashSet<_>>();
+    let deployed = new_scene.freeplay_deployable_squads(side).into_iter()
+        .flat_map(|squad| squad.members.iter().copied()).collect::<HashSet<_>>();
+    if !expected.is_subset(&deployed) {
+        return Err(invalid("saved Level did not deploy the complete owned fleet").into());
+    }
+    let max_tsv = capacity.unwrap_or(starting_fleet_supply(&new_scene, side)?);
+    let supply = SourceSupplyCapacity { player_side: side, max_tsv, basis: SupplyCapacityBasis::StartingFleet };
+    validate_source_supply_capacity(&new_scene, supply)?;
+
+    let output = draft.run["levels"][0].as_object_mut()
+        .ok_or_else(|| invalid("saved FreePlay Level has no run document"))?;
+    output.remove(replaced.field());
+    output.remove("freeplay_commander_side");
+    if side != authored {
+        output.insert("freeplay_commander_side".to_owned(), json!(side));
+    }
+    output.insert("scripted_queues".to_owned(), authored_orders);
+    output.insert("supply_capacity".to_owned(), serde_json::to_value(supply)?);
+    let allocator = new_scene.source_squads.iter().map(|squad| squad.item_id)
+        .max().unwrap_or(0).checked_add(1).filter(|&id| id < i64::MAX)
+        .ok_or_else(|| invalid("replacement FreePlay squad IDs exhausted"))?;
+    draft.run["next_squad_item_id"] = json!(plan.next_squad.max(allocator));
+    draft.run["host_recovery_checkpoint"] = json!("native-host-checkpoint.json");
+    draft.run["imported_freeplay_fleet"] = serde_json::to_value(tracking)?;
+    Ok(draft)
+}
+
 pub(super) fn prepare_random_freeplay(
     player_side: i32, seed: u64, squad_count: usize, classes: OpponentClasses,
     available_classes: Vec<u8>, originals: OriginalSourceFiles<'_>, starting_fleet: Option<StartingFleet>,
@@ -3321,30 +3508,9 @@ fn prepare_freeplay(
     }
 
     if let (Some(baseline), Some(plan)) = (tracking_baseline, &player_plan) {
-        let catalog = stage.ship_catalog();
-        let ships = plan.matches.iter().flat_map(|squad| {
-            squad.ships.iter().map(move |(battle_id, source)| Ok(super::ImportedFreeplayShip {
-                source_id: source.fleet_id.ok_or_else(|| invalid("tracked FreePlay hull lacks its original ID"))?,
-                battle_id: *battle_id,
-                ship_type: catalog.ships().iter().find(|kind| kind.name == source.ship_type)
-                    .ok_or_else(|| invalid("tracked FreePlay hull lacks its original ship class"))?.ship_type,
-                saved_squad_id: squad.saved.id,
-            }))
-        }).collect::<io::Result<Vec<_>>>()?;
-        let created_squads = plan.matches.iter().filter_map(|entry| {
-            let id = entry.saved.id.filter(|id| created_squad_ids.contains(id))?;
-            Some((id, entry.saved))
-        }).map(|(id, saved)| {
-            let name = saved.name.clone().ok_or_else(|| invalid("reserve squad has no name"))?;
-            let slots = saved.ships.iter().map(|ship| Ok(super::OwnedFreeplayReserveSlot {
-                source_id: ship.fleet_id.ok_or_else(|| invalid("reserve hull is missing its owned identity"))?,
-                offset: ship.offset.ok_or_else(|| invalid("reserve hull has no formation slot"))?.coordinates(),
-            })).collect::<io::Result<Vec<_>>>()?;
-            Ok(super::OwnedFreeplaySquadDraft { id, name, slots })
-        }).collect::<io::Result<Vec<_>>>()?;
-        document["imported_freeplay_fleet"] = serde_json::to_value(super::ImportedFreeplayTracking {
-            baseline, side: player_side, ships, tracks_saved_squads: true, created_squads,
-        })?;
+        document["imported_freeplay_fleet"] = serde_json::to_value(owned_fleet_tracking(
+            baseline, player_side, plan, &created_squad_ids, stage.ship_catalog(),
+        )?)?;
     }
 
     // The run layout is applied after the complete rebuilt fleet is parsed.
