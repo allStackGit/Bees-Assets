@@ -102,6 +102,53 @@ function hubEvaluationMetricPrefix(row) {
 }
 // Metric keys intentionally carry compact fingerprints for safe matching, not
 // for display. Resolve the full frozen suite from the original receipt.
+function hubEvaluationSuiteName(run,suiteId) {
+    const named=/^tinybrains_(nano|micro)_tiny_v([0-9]+)$/.exec(suiteId||'');
+    const season=/^tinybrains_(nano|micro)_season_v([0-9]+)$/.exec(suiteId||'');
+    const mini=/^tinybrains_mini_batch128_(season_)?v([0-9]+)$/.exec(suiteId||'');
+    const history=/^tinybrains_mini_([a-f0-9]{20})$/.exec(suiteId||'');
+    const mixed=/^tinybrains_mix_([a-f0-9]{20})_v([0-9]+)$/.exec(suiteId||'');
+    const saved=run.evaluation_suite_names?.get(suiteId);
+    return saved?saved.name+(mixed?' (v'+mixed[2]+')':''):
+        mixed?'Mixed evaluation (v'+mixed[2]+')':
+        named
+        ?'TinyBrains vs '+(named[1]==='nano'?'Nano':'Micro')+' (v'+named[2]+')'
+        :season?'TinyBrains vs '+(season[1]==='nano'?'Nano':'Micro')+
+            ' · all season maps (v'+season[2]+')'
+        :mini?'TinyBrains vs Frozen Batch 128'+
+            (mini[1]?' · all season maps':'')+' (v'+mini[2]+')'
+        :history?'TinyBrains vs Historical model'+
+            ' · all season maps'
+        :String(suiteId||'Unknown suite').replaceAll('_',' ');
+}
+function hubEvaluationRuntimeLabel(shas,sha) {
+    if(!/^[a-f0-9]{64}$/.test(sha||''))return 'Unverified evaluator';
+    const index=shas.indexOf(sha);
+    return index<0?'Verified evaluator':'Evaluator '+(index+1);
+}
+// Check full identities, not display labels or model checkpoint digests.
+// Applies to recorded samples only, not missing runs or intermediate updates.
+function hubEvaluationComparisonStatus(samples) {
+    if(!samples.length)return 'No evaluation samples';
+    const known=key=>samples.filter(sample=>
+        /^[a-f0-9]{64}$/.test(sample[key]||''));
+    const suites=new Set(samples.map(sample=>sample.suite_id));
+    const definitions=known('suite_sha256');
+    const runtimes=known('runtime_sha256');
+    const differences=[];
+    if(suites.size>1||new Set(definitions.map(s=>s.suite_sha256)).size>1)
+        differences.push('different evaluation suites or frozen definitions');
+    if(new Set(runtimes.map(s=>s.runtime_sha256)).size>1)
+        differences.push('different evaluator runtimes');
+    if(differences.length)return 'Not comparable — '+differences.join('; ');
+    if(definitions.length!==samples.length||runtimes.length!==samples.length||
+        samples.some(sample=>!sample.suite_id))
+        return 'Unverified — evaluation identity is incomplete';
+    if(samples.length===1)return 'Verified identities — no second sample to compare';
+    const trialCounts=new Set(samples.map(sample=>sample.trials));
+    return 'Matching evaluation conditions'+(trialCounts.size>1
+        ?' — different trial counts; compare rates, not raw counts':'');
+}
 function hubEvaluationMetricPresentation(runs,metricKey) {
     for(const run of runs)for(const receipt of run.evaluation_points||[]) {
         const prefix=hubEvaluationMetricPrefix(receipt);
@@ -125,23 +172,7 @@ function hubEvaluationMetricPresentation(runs,metricKey) {
         const metricName=classMetric
             ?classMetric[2]+'-player '+classNames[classMetric[1]]
             :names[measure]||measure.replaceAll('_',' ');
-        const named=/^tinybrains_(nano|micro)_tiny_v([0-9]+)$/.exec(receipt.suite_id||'');
-        const season=/^tinybrains_(nano|micro)_season_v([0-9]+)$/.exec(receipt.suite_id||'');
-        const mini=/^tinybrains_mini_batch128_(season_)?v([0-9]+)$/.exec(receipt.suite_id||'');
-        const history=/^tinybrains_mini_([a-f0-9]{20})$/.exec(receipt.suite_id||'');
-        const mixed=/^tinybrains_mix_([a-f0-9]{20})_v([0-9]+)$/.exec(receipt.suite_id||'');
-        const saved=run.evaluation_suite_names?.get(receipt.suite_id);
-        const suiteName=saved?saved.name+(mixed?' (v'+mixed[2]+')':''):
-            mixed?'Mixed evaluation '+mixed[1].slice(0,8)+' (v'+mixed[2]+')':
-            named
-            ?'TinyBrains vs '+(named[1]==='nano'?'Nano':'Micro')+' (v'+named[2]+')'
-            :season?'TinyBrains vs '+(season[1]==='nano'?'Nano':'Micro')+
-                ' · all season maps (v'+season[2]+')'
-            :mini?'TinyBrains vs Frozen Batch 128'+
-                (mini[1]?' · all season maps':'')+' (v'+mini[2]+')'
-            :history?'TinyBrains vs Historical '+history[1].slice(0,12)+
-                ' · all season maps'
-            :String(receipt.suite_id||'Unknown suite').replaceAll('_',' ');
+        const suiteName=hubEvaluationSuiteName(run,receipt.suite_id);
         let definition=null;
         try {
             if(typeof receipt.suite_definition_canonical==='string')
@@ -165,12 +196,11 @@ function hubEvaluationMetricSummary(runs,metricKey,identity) {
     const samples=recorded.flatMap(({run,points})=>
         points.map(point=>({run,point})));
     const represented=recorded.filter(entry=>entry.points.length).length;
-    const descriptor='Suite '+identity.suiteId+
-        ' · definition '+String(identity.suiteSha||'').slice(0,12)+
-        ' · '+(identity.runtimeShas.length>1
-            ?'Multiple evaluator runtimes: '+identity.runtimeShas.map(sha=>sha?.slice(0,8)||'unverified').join(', ')+
-                '. Displayed together for inspection only; compare like runtimes. Different marker shapes identify runtimes; guides stop when runtime changes. Pooled means are disabled'
-            :'runtime '+(identity.runtimeSha?.slice(0,12)||'unverified'))+'.';
+    const descriptor=identity.suiteName+' · '+(identity.runtimeShas.length>1
+        ?'Different evaluator runtimes. Compare matching evaluator groups only; marker shapes distinguish groups, guides stop when the runtime changes, and pooled means are disabled.'
+        :/^[a-f0-9]{64}$/.test(identity.runtimeSha||'')
+            ?'Matching frozen suite and evaluator identities for recorded points.'
+            :'Evaluator identity unverified; comparability is not established.');
     const definition=identity.definition;
     const conditions=definition&&Array.isArray(definition.maps)&&
         Array.isArray(definition.seeds)
@@ -2696,7 +2726,7 @@ document.addEventListener('DOMContentLoaded', () => {
             }
             if((runtimes.get(suite)?.size||0)>1)
                 warnings.push('Evaluation suite '+suite+
-                    ' used multiple evaluator runtime fingerprints. Inspect the checkpoint tooltips before comparing scores.');
+                    ' used different evaluator runtimes. Only compare samples in the same evaluator group; the chart inspector checks the selected samples automatically.');
             if(runs.length>1&&unidentifiedRuntimes.has(suite))
                 warnings.push('Evaluation suite '+suite+
                     ' has results without a verified evaluator runtime identity; cross-run runtime comparability is unproven.');
@@ -3354,7 +3384,7 @@ document.addEventListener('DOMContentLoaded', () => {
             hubComparisonPoints(run).map(point=>
                 point.metrics?.[genericKey]?.unit).filter(Boolean)))]:[];
         const metric=genericKey?{
-            label:genericKey+' ('+(units.join('/')||'unknown')+')',
+            label:(displayIdentity?.title||genericKey)+' ('+(units.join('/')||'unknown')+')',
             rate:units.length===1&&units[0]==='ratio',
         }:null;
         svg.replaceChildren();
@@ -3391,7 +3421,7 @@ document.addEventListener('DOMContentLoaded', () => {
             checkbox.type='checkbox';
             checkbox.checked=visible(run);
             checkbox.setAttribute('aria-label',
-                'Show '+hubJobLabel(run.job)+' in '+genericKey+' chart');
+                'Show '+hubJobLabel(run.job)+' in '+(displayIdentity?.title||genericKey)+' chart');
             checkbox.title='Show or hide this run in this chart';
             const legendItem=document.createElement('label');
             legendItem.className='hub-plot-legend-entry';
@@ -3411,8 +3441,9 @@ document.addEventListener('DOMContentLoaded', () => {
             legendItem.append(checkbox,swatch,document.createTextNode(
                 run.slot+' · '+hubJobLabel(run.job)+
                 (discreteEvaluation?' · '+samples.length+' evaluations'+
-                    (mixedRuntimes&&samples.length?' · runtime '+[...new Set(run.valid.filter(usable)
-                        .map(point=>String(point.evaluation_identity?.runtime_sha256||'unverified').slice(0,8)))].join(', '):''):'')+
+                    (mixedRuntimes&&samples.length?' · '+[...new Set(run.valid.filter(usable)
+                        .map(point=>hubEvaluationRuntimeLabel(displayIdentity.runtimeShas,
+                            point.evaluation_identity?.runtime_sha256)))].join(', '):''):'')+
                 (showAverage&&mean!==null?' · mean '+formatted(mean):'')+
                 (showRolling?' · rolling up to '+rollingSamples+' samples':'')));
             checkbox.addEventListener('change',()=>{
@@ -3603,7 +3634,8 @@ document.addEventListener('DOMContentLoaded', () => {
                         node('path',{d:'M'+cx+' '+(cy-6)+' L'+(cx+6)+' '+cy+
                             ' L'+cx+' '+(cy+6)+' L'+(cx-6)+' '+cy+' Z',fill:run.color});
                     const title=document.createElementNS(ns,'title');
-                    title.textContent='Runtime '+(point.evaluation_identity.runtime_sha256||'unverified');
+                    title.textContent=hubEvaluationRuntimeLabel(displayIdentity?.runtimeShas||[],
+                        point.evaluation_identity.runtime_sha256);
                     dot.append(title);
                     if(runtime>=3){dot.setAttribute('fill','white');dot.setAttribute('stroke',run.color);}
                 }
@@ -3733,6 +3765,11 @@ document.addEventListener('DOMContentLoaded', () => {
                 close.addEventListener('click',clearPin);
                 heading.append(close);
             }
+            const selectedEvaluations=chosen.flatMap(({closest})=>
+                closest?.point.evaluation_identity?[closest.point.evaluation_identity]:[]);
+            const comparison=document.createElement('div');
+            comparison.className='hub-plot-tooltip-detail';
+            comparison.textContent=hubEvaluationComparisonStatus(selectedEvaluations);
             const rows=chosen.map(({run,closest})=>{
                 const item=document.createElement('div');
                 item.className='hub-plot-tooltip-run';
@@ -3762,49 +3799,52 @@ document.addEventListener('DOMContentLoaded', () => {
                     ?new Date(timestamp).toLocaleString():'unknown'));
                 const evaluated=closest.point.evaluation_identity;
                 if(evaluated) {
-                    line('Independent suite: '+evaluated.suite_id);
-                    line('Frozen suite SHA-256: '+evaluated.suite_sha256);
-                    line('Checkpoint SHA-256: '+evaluated.checkpoint_sha256);
-                    line('Evaluator runtime SHA-256: '+(evaluated.runtime_sha256||'unreported'));
-                    line('Evaluation dispatch: '+(evaluated.dispatch_id||'unreported'));
-                    if(evaluated.source_kind==='historical_checkpoint_audit') {
-                        line('Source: operator-imported historical checkpoint audit (not Hub native proof)');
-                        line('Source report SHA-256: '+evaluated.source_report_sha256);
-                        line('Source checkpoint: '+evaluated.source_checkpoint_name);
-                    }
-                    const historical=run.job.source_suites?.find(suite=>
-                        suite.suite_id===evaluated.suite_id&&
-                        suite.suite_sha256===evaluated.suite_sha256);
-                    const canonical=evaluated.suite_definition_canonical||
-                        historical?.definition;
-                    if(typeof canonical==='string') {
-                        // This native receipt or historical source passed
-                        // exact suite-fingerprint validation on archive load.
+                    line('Evaluation suite: '+hubEvaluationSuiteName(run,evaluated.suite_id));
+                    if(mixedRuntimes||!evaluated.runtime_sha256)
+                        line(hubEvaluationRuntimeLabel(displayIdentity?.runtimeShas||[],
+                            evaluated.runtime_sha256));
+                    if(xKey!=='steps_completed')
+                        line('Checkpoint update: '+format(closest.point.steps_completed));
+                    line('Successes / trials: '+evaluated.successes+' / '+evaluated.trials);
+                    if(evaluated.comparison_status==='superseded')
+                        line('Earlier evaluation'+(Number.isSafeInteger(evaluated.superseded_by_steps_completed)
+                            ?'; newer evaluated checkpoint at update '+format(evaluated.superseded_by_steps_completed):''));
+                    if(evaluated.source_kind==='historical_checkpoint_audit')
+                        line('Source: imported historical audit (not Hub-verified execution)');
+                    if(pinned) {
+                        const historical=run.job.source_suites?.find(suite=>
+                            suite.suite_id===evaluated.suite_id&&
+                            suite.suite_sha256===evaluated.suite_sha256);
+                        const canonical=evaluated.suite_definition_canonical||historical?.definition;
                         const inspector=document.createElement('details');
                         const summary=document.createElement('summary');
-                        summary.textContent='Inspect exact frozen suite definition';
+                        summary.textContent='Technical provenance';
                         const definition=document.createElement('pre');
-                        try {definition.textContent=JSON.stringify(JSON.parse(canonical),null,2);}
-                        catch {definition.textContent=canonical;}
+                        let manifest=canonical||'Full frozen suite definition not archived.';
+                        if(canonical)try {manifest=JSON.stringify(JSON.parse(canonical),null,2);}catch {}
+                        definition.textContent=[
+                            'Suite ID: '+evaluated.suite_id,
+                            'Frozen suite SHA-256: '+evaluated.suite_sha256,
+                            'Checkpoint SHA-256: '+(evaluated.checkpoint_sha256||'unreported'),
+                            'Evaluator runtime SHA-256: '+(evaluated.runtime_sha256||'unreported'),
+                            'Evaluation dispatch: '+(evaluated.dispatch_id||'unreported'),
+                            ...(evaluated.source_kind==='historical_checkpoint_audit'?[
+                                'Source report SHA-256: '+evaluated.source_report_sha256,
+                                'Source checkpoint: '+evaluated.source_checkpoint_name,
+                            ]:[]),
+                            ...(evaluated.superseded_by_checkpoint_sha256?[
+                                'Newer checkpoint SHA-256: '+evaluated.superseded_by_checkpoint_sha256,
+                            ]:[]),
+                            'Evaluated at: '+(evaluated.evaluated_at||'unreported'),
+                            '',manifest,
+                        ].join('\n');
                         definition.style.whiteSpace='pre-wrap';
                         definition.style.wordBreak='break-word';
                         definition.style.maxHeight='240px';
                         definition.style.overflow='auto';
                         inspector.append(summary,definition);
                         item.append(inspector);
-                    }else {
-                        line('Full frozen suite definition not archived in this receipt; check the evaluator manifest against its SHA-256.');
                     }
-                    line('Successes / trials: '+evaluated.successes+' / '+evaluated.trials);
-                    line('Archive status: '+(evaluated.comparison_status==='superseded'
-                        ?'Superseded by a newer checkpoint under the same frozen suite and runtime'
-                        :'Complete measured evaluation'));
-                    if(evaluated.superseded_by_checkpoint_sha256) {
-                        line('Newer checkpoint SHA-256: '+evaluated.superseded_by_checkpoint_sha256);
-                        line('Newer checkpoint update: '+
-                            evaluated.superseded_by_steps_completed);
-                    }
-                    line('Evaluated at: '+(evaluated.evaluated_at||'unreported'));
                 }else line('Segment: '+(closest.point.segment_id||'unknown'));
                 const summary=stats.get(run);
                 if(showAverage&&summary?.mean!==null&&summary?.mean!==undefined)
@@ -3820,7 +3860,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 return item;
             });
             const originalScroll=tooltip.scrollTop;
-            tooltip.replaceChildren(heading,...rows);
+            tooltip.replaceChildren(heading,...(selectedEvaluations.length?[comparison]:[]),...rows);
             tooltip.hidden=false;
             tooltip.classList.toggle('hub-plot-tooltip-pinned',pinned);
             tooltip.tabIndex=0;
