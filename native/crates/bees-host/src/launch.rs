@@ -6936,6 +6936,7 @@ fn publish_portable_freeplay(
     if !valid_freeplay_level_name(name) {
         return Err(invalid("FreePlay level name must contain 1-80 safe characters").into());
     }
+    variant.detach_owned_fleet();
     variant.run["connection_checkpoint"] = json!("connection.json");
     variant.run["host_recovery_checkpoint"] = json!("native-host-checkpoint.json");
     variant.run["notifications"] = json!("notifications.jsonl");
@@ -7121,6 +7122,12 @@ enum SavedFreeplaySelection {
 
 #[cfg(feature = "client")]
 impl SavedFreeplayVariant {
+    fn detach_owned_fleet(&mut self) {
+        if let Some(document) = self.run.as_object_mut() {
+            document.remove("imported_freeplay_fleet");
+        }
+    }
+
     fn asset(&self, path: &Path) -> io::Result<&[u8]> {
         self.assets.iter().find(|(candidate, _)| candidate.as_path() == path)
             .map(|(_, bytes)| bytes.as_slice())
@@ -7193,6 +7200,9 @@ fn choose_saved_freeplay_deployment(
         run: serde_json::from_slice(&bytes)?,
         assets: capture_saved_freeplay_assets(root, &run, saved)?,
     };
+    // Reopening a named or completed setup plays its frozen ships. An
+    // edited copy does not acquire the original career's owned hull IDs.
+    draft.detach_owned_fleet();
     match choose_freeplay_rosters(&mut draft, &saved.name, fleets, true)? {
         None => Ok(SavedFreeplaySelection::Cancelled),
         Some(true) => Ok(SavedFreeplaySelection::Variant(draft)),
@@ -7516,6 +7526,7 @@ fn switch_saved_freeplay_faction(source: &Path, saved: &SavedFreeplayLevel, side
     let assets = load_frozen_freeplay_stage(&run, &draft.assets)?;
     let scene = parse_frozen_freeplay_scene(&draft, &run.levels[0], &assets)?;
     set_saved_freeplay_commander(&mut draft, &scene, &assets, side)?;
+    draft.detach_owned_fleet();
     Ok(draft)
 }
 
@@ -9773,6 +9784,11 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                         &saved_fleet_sources, random_freeplay_factions == [true, true],
                     )?.is_none() {
                         return Ok(());
+                    }
+                    let commander = draft.run["levels"][0]["freeplay_commander_side"].as_i64();
+                    let owner = draft.run["imported_freeplay_fleet"]["side"].as_i64();
+                    if commander.is_some() && commander != owner {
+                        draft.detach_owned_fleet();
                     }
                     stage_saved_freeplay_deployment(save_root, draft)?
                 };
@@ -15305,7 +15321,9 @@ fn run_battle(
             parent.canonicalize().ok().zip(root.canonicalize().ok())
                 .is_some_and(|(actual, source)| actual == source))
     {
-        if let Some(tracking) = &config.imported_freeplay_fleet {
+        if let Some(tracking) = config.imported_freeplay_fleet.as_ref().filter(|tracking|
+            config.levels[0].freeplay_commander_side.is_none_or(|side| side == tracking.side))
+        {
             let world = host.simulation().world(0)
                 .ok_or_else(|| invalid("completed FreePlay World is unavailable"))?;
             let state = &world.state;
