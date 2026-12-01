@@ -1935,6 +1935,8 @@ impl OwnedFreeplayFleet {
                 }).collect::<Vec<_>>();
                 let living = squad.ships.iter().filter(|ship| !is_freeplay_casualty(ship, &fleet.lost_hulls))
                     .collect::<Vec<_>>();
+                let mut duplicate = duplicate_freeplay_squad(squad,
+                    reserves.iter().filter_map(|row| reserve_by_id.get(&row.item_id).copied()), &catalog);
                 let actions = [
                     BattleMenuRow { title: "Rename squad", status: "", unlocked: true },
                     BattleMenuRow { title: "Set squad tactics and color", status: "", unlocked: true },
@@ -1942,6 +1944,11 @@ impl OwnedFreeplayFleet {
                     BattleMenuRow { title: "Add reserve hull", status: "", unlocked: !additions.is_empty() },
                     BattleMenuRow { title: "Remove hull from squad", status: "",
                         unlocked: !living.is_empty() && squad.ships.len() > 1 },
+                    BattleMenuRow {
+                        title: "Duplicate squad",
+                        status: if duplicate.is_some() { "" } else { "  [Needs matching reserve hulls]" },
+                        unlocked: duplicate.is_some() && fleet.squads.len() < 4096,
+                    },
                     BattleMenuRow { title: "Disband squad", status: "", unlocked: true },
                 ];
                 match select_library_list(name, &actions, &mut 0, false)? {
@@ -1989,6 +1996,19 @@ impl OwnedFreeplayFleet {
                         FreeplaySquadEdit::RemoveHull { id: *id, source_id }
                     }
                     Some(5) => {
+                        let Some(mut squad) = duplicate.take() else { continue; };
+                        let mut last_id = fleet.highest_saved_squad_id;
+                        let id = next_identity(&mut last_id)?;
+                        let proposed = format!("Squad #{id}");
+                        let initial = squad.name.as_deref().filter(|name| valid_freeplay_squad_name(name))
+                            .unwrap_or(&proposed);
+                        let Some(name) = bees_host::presentation::enter_saved_squad_name(initial)?
+                            else { continue; };
+                        squad.id = Some(id);
+                        squad.name = Some(name);
+                        FreeplaySquadEdit::Create { squad }
+                    }
+                    Some(6) => {
                         let confirmation = [
                             BattleMenuRow { title: "Keep squad", status: "", unlocked: true },
                             BattleMenuRow { title: "Disband and release its surviving hulls", status: "", unlocked: true },
@@ -2473,6 +2493,23 @@ fn freeplay_new_slot(
     }
     let size = catalog.sprite_size(kind).ok_or_else(|| invalid("reserve hull has no sprite size"))?;
     Ok(Point { x: (right + size.x / 2.0 + 2.0).clamp(-4096.0, 4096.0), y: 0.0 })
+}
+
+fn duplicate_freeplay_squad<'a>(
+    template: &SourceSquad, reserves: impl Iterator<Item = &'a ExternalFleetShip>,
+    catalog: &bees_sim::ship_assets::ShipAssetCatalog,
+) -> Option<SourceSquad> {
+    if !(1..=FREEPLAY_SQUAD_SIZE).contains(&template.ships.len()) { return None; }
+    let mut available = HashMap::<&str, VecDeque<i64>>::new();
+    for ship in reserves {
+        let kind = catalog.by_type(ship.kind)?;
+        available.entry(&kind.name).or_default().push_back(ship.id);
+    }
+    let mut duplicate = template.clone();
+    for ship in &mut duplicate.ships {
+        ship.fleet_id = Some(available.get_mut(ship.ship_type.as_str())?.pop_front()?);
+    }
+    Some(duplicate)
 }
 
 fn reserve_squad_formation(
