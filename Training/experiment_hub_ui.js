@@ -5124,7 +5124,9 @@ document.addEventListener('DOMContentLoaded', () => {
     // advertisement. Preserve the distinction: authoring a monitoring policy
     // is allowed, but native Start still requires fresh agent approval.
     let savedLocalEvaluationSuites=new Map();
+    let retiredLocalEvaluationSuites=new Set();
     document.addEventListener('hub-local-services-status',event=>{
+        retiredLocalEvaluationSuites=new Set(event.detail?.evaluators?.retired_suite_ids||[]);
         const library=event.detail?.evaluators?.custom_library;
         savedLocalEvaluationSuites=new Map(
             !Array.isArray(library?.templates)?[]:
@@ -5146,7 +5148,8 @@ document.addEventListener('DOMContentLoaded', () => {
         for(const machine of state?.machines||[]) {
             if(machine.status!=='connected')continue;
             for(const id of machine.evaluation_suites?.[project]||[]) {
-                if(typeof id!=='string'||!id)continue;
+                if(typeof id!=='string'||!id||
+                    project==='tinybrains'&&retiredLocalEvaluationSuites.has(id))continue;
                 if(!suites.has(id))suites.set(id,new Set());
                 suites.get(id).add(machine.name||machine.id);
             }
@@ -5164,6 +5167,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const options=[new Option('Select an evaluation suite…','')];
         const ids=new Set([...available.keys(),
             ...(project==='tinybrains'?savedLocalEvaluationSuites.keys():[])]);
+        if(project==='tinybrains')for(const id of retiredLocalEvaluationSuites)ids.delete(id);
         for(const id of [...ids].sort()) {
             const saved=project==='tinybrains'
                 ?savedLocalEvaluationSuites.get(id):null;
@@ -5178,7 +5182,9 @@ document.addEventListener('DOMContentLoaded', () => {
         if(chosen&&!ids.has(chosen)) {
             // Existing drafts may refer to an offline/archived suite.
             // Never silently replace their frozen suite identities.
-            options.push(new Option(chosen+' (saved in Design; not available in library or agent)',chosen));
+            options.push(new Option(chosen+(project==='tinybrains'&&retiredLocalEvaluationSuites.has(chosen)
+                ?' (removed; restore the evaluation before use)'
+                :' (saved in Design; not available in library or agent)'),chosen));
         }
         refreshSelectOptions(select,options);
         select.value=chosen||'';
