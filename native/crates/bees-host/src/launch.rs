@@ -6764,6 +6764,8 @@ struct SavedFreeplayLevel {
     source_config:PathBuf,
     source_sha256:String,
     assets_sha256:BTreeMap<String,String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commander_side: Option<i32>,
 }
 
 #[cfg(feature = "client")]
@@ -6927,6 +6929,7 @@ fn save_freeplay_level(
         source_sha256: format!("{:x}", Sha256::digest(&bytes)),
         assets_sha256: reference_digests.expect("reference save has source digests"),
         source_config: source,
+        commander_side: None,
     };
     for number in 1..=u64::MAX {
         let path = directory.join(format!("level-{number:06}.json"));
@@ -6962,6 +6965,7 @@ fn publish_portable_freeplay(
     if !can_archive_named_freeplay_level(&run) {
         return Err(invalid("portable FreePlay requires a standalone authored run").into());
     }
+    let commander_side = playable_saved_freeplay_commander(&run, &variant)?;
     let directory = save_root.join("saved-levels");
     fs::create_dir_all(&directory)?;
     for number in 1..=u64::MAX {
@@ -6992,6 +6996,7 @@ fn publish_portable_freeplay(
             source_sha256: format!("{:x}", Sha256::digest(&new_bytes)),
             assets_sha256: native_start_asset_digests(&new_source, &run)?,
             source_config: PathBuf::from(folder_name).join("run.json"),
+            commander_side,
         };
         match persist_new_json(&path, &record) {
             Ok(()) => return Ok(path),
@@ -7043,7 +7048,8 @@ fn list_saved_freeplay_levels(save_root:&Path)
             level.source_sha256.len()!=64 ||
             !level.source_sha256.bytes().all(|c|
                 c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) ||
-            level.assets_sha256.is_empty()
+            level.assets_sha256.is_empty() ||
+            level.commander_side.is_some_and(|side| !matches!(side, 1 | 2))
         {continue;}
         levels.push(level);
     }
@@ -8131,6 +8137,7 @@ fn saved_freeplay_edit_source(config: &Path, prior_output: &Path)
         source_config: stored.source_config,
         source_sha256: stored.source_sha256,
         assets_sha256: stored.assets_sha256.ok_or_else(|| invalid("saved level lacks asset hashes"))?,
+        commander_side: None,
     })
 }
 
@@ -9227,6 +9234,89 @@ fn choose_freeplay_opposition(
     }))
 }
 
+#[cfg(feature = "client")]
+fn playable_saved_freeplay_commander(
+    run: &RunConfig, draft: &SavedFreeplayVariant,
+) -> Result<Option<i32>, Box<dyn Error>> {
+    if !can_archive_named_freeplay_level(run) || uses_fish_tank_score(run) ||
+        run.episodes_per_world != 1
+    {
+        return Ok(None);
+    }
+    let level = &run.levels[0];
+    let stage = load_frozen_freeplay_stage(run, &draft.assets)?;
+    let scene = parse_frozen_freeplay_scene(draft, level, &stage)?;
+    if !allows_freeplay_faction_switch(level, &scene) { return Ok(None); }
+    Ok(level.freeplay_commander_side.or_else(|| authored_freeplay_side(&scene))
+        .filter(|&side| matches!(side, 1 | 2)))
+}
+
+#[cfg(feature = "client")]
+fn saved_freeplay_commander(
+    source: &Path, level: &SavedFreeplayLevel,
+) -> Result<Option<i32>, Box<dyn Error>> {
+    if level.schema_version != 3 { return Ok(None); }
+    let document: Value = unity_library_progress::read_json(source, 1024 * 1024)?;
+    let run: RunConfig = serde_json::from_value(document.clone())?;
+    if !can_archive_named_freeplay_level(&run) { return Ok(None); }
+    let directory = source.parent().ok_or_else(|| invalid("saved Level has no physical asset folder"))?;
+    let draft = SavedFreeplayVariant {
+        run: document,
+        assets: capture_saved_freeplay_assets(directory, &run, level)?,
+    };
+    playable_saved_freeplay_commander(&run, &draft)
+}
+
+#[cfg(feature = "client")]
+fn choose_random_saved_freeplay<'a>(
+    save_root: &Path, levels: &'a [SavedFreeplayLevel], unlocked: [bool; 2],
+) -> Result<Option<(&'a SavedFreeplayLevel, PathBuf)>, Box<dyn Error>> {
+    use bees_host::presentation::{select_library_list, BattleMenuRow};
+
+    let factions = ["Command the Bees", "Command the Humans"];
+    let rows = std::array::from_fn::<_, 2, _>(|index| BattleMenuRow {
+        title: factions[index], status: if unlocked[index] { "" } else { "  [Locked]" },
+        unlocked: unlocked[index],
+    });
+    let Some(side) = select_library_list("Random Saved FreePlay", &rows, &mut usize::from(!unlocked[0]), false)?
+        else { return Ok(None); };
+    let side = side as i32 + 1;
+    let mut candidates = levels.iter()
+        .filter(|level| level.schema_version == 3 && level.commander_side.is_none_or(|hint| hint == side))
+        .collect::<Vec<_>>();
+    let mut seed = [0; 8];
+    getrandom::getrandom(&mut seed).map_err(|_| invalid("random saved FreePlay needs OS entropy"))?;
+    let mut random = bees_sim::simulation::RandomStream::new(u64::from_le_bytes(seed));
+    let started = Instant::now();
+    let mut examined = 0;
+    while !candidates.is_empty() {
+        let level = candidates.swap_remove(random.next_below(candidates.len() as u64) as usize);
+        examined += 1;
+        let verified = (|| {
+            let source = verify_saved_freeplay_level(save_root, level)?;
+            let commander = saved_freeplay_commander(&source, level)?;
+            Ok::<_, Box<dyn Error>>((source, commander))
+        })();
+        match verified {
+            Ok((source, Some(commander))) if commander == side => {
+                println!("{}", json!({
+                    "kind": "native_random_saved_freeplay_selected", "side": side,
+                    "level": level.name, "examined_saves": examined,
+                    "selection_wall_seconds": started.elapsed().as_secs_f64(),
+                }));
+                return Ok(Some((level, source)));
+            }
+            Ok(_) => {}
+            Err(error) => eprintln!("Could not load saved FreePlay level {:?}: {error}", level.name),
+        }
+    }
+    let message = [BattleMenuRow {
+        title: "No compatible saved FreePlay levels for this faction", status: "", unlocked: true,
+    }];
+    select_library_list("Random Saved FreePlay", &message, &mut 0, false)?;
+    Ok(None)
+}
+
 /// Each selected campaign uses the existing verified career ledger, shop,
 /// mission unlocks and battle picker; quick battles use run_session directly.
 #[cfg(feature = "client")]
@@ -9738,6 +9828,9 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                         root.to_owned()
                     }))
         }).collect::<Vec<_>>();
+        let archived_levels_unlocked = playable_freeplay || standalone;
+        let named_levels_unlocked = archived_levels_unlocked ||
+            (stock_paths.is_some() && random_freeplay_factions.contains(&true));
         let saved_level_index = rows.len();
         rows.push(BattleMenuRow {
             title: "Play Saved Level Again",
@@ -9746,8 +9839,8 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
             } else {
                 "  [New battle from original authored setup]"
             },
-            unlocked: playable_freeplay &&
-                (!named_freeplay_levels.is_empty() || !saved_level_sources.is_empty()),
+            unlocked: (named_levels_unlocked && !named_freeplay_levels.is_empty()) ||
+                (archived_levels_unlocked && !saved_level_sources.is_empty()),
         });
         let fleet_train_index = rows.len();
         let training_available = fleet_training::training_available();
@@ -10002,29 +10095,51 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                         NativeRoundArchive::SavedFreeplay, freeplay_access.as_ref(),
                     );
                 }
-                let choices=named_freeplay_levels.iter().map(|level|
-                    BattleMenuRow {
-                        title:&level.name,
-                        status:"  [Saved by player; physical assets pinned]",
-                        unlocked:true,
+                let random = named_levels_unlocked &&
+                    named_freeplay_levels.iter().any(|level| level.schema_version == 3);
+                let compatible_saved = |level: &SavedFreeplayLevel| {
+                    archived_levels_unlocked || (level.schema_version == 3 &&
+                        level.commander_side.is_none_or(|side| random_freeplay_factions[(side - 1) as usize]))
+                };
+                let choices = random.then_some(BattleMenuRow {
+                    title: "Choose a random saved level", status: "  [Choose your faction]", unlocked: true,
+                }).into_iter().chain(named_freeplay_levels.iter().map(|level| BattleMenuRow {
+                    title: &level.name,
+                    status: if compatible_saved(level) { "  [Saved by player; physical assets pinned]" }
+                        else { "  [Faction locked]" },
+                    unlocked: named_levels_unlocked && compatible_saved(level),
+                })).chain(saved_level_sources.iter().map(|recording| BattleMenuRow {
+                    title: &recording.title,
+                    status: if recording.game_id == SAVED_FREEPLAY_ROSTER_GAME_ID {
+                        "  [Reopen edited squad selection]"
+                    } else {
+                        "  [Reopen source-verified recorded setup]"
+                    },
+                    unlocked: archived_levels_unlocked,
+                })).collect::<Vec<_>>();
+                let mut selected = 0;
+                let Some(choice) = select_library(&choices, &mut selected, false)?
+                    else { return Ok::<(), Box<dyn Error>>(()); };
+                let named_choice = choice.checked_sub(usize::from(random));
+                let named = match named_choice {
+                    None => {
+                        let unlocked = if stock_paths.is_some() { random_freeplay_factions }
+                            else { [archived_levels_unlocked; 2] };
+                        let Some(choice) = choose_random_saved_freeplay(save_root, &named_freeplay_levels, unlocked)?
+                            else { return Ok(()); };
+                        Some(choice)
                     }
-                ).chain(saved_level_sources.iter().map(|recording|
-                    BattleMenuRow {
-                        title:&recording.title,
-                        status: if recording.game_id == SAVED_FREEPLAY_ROSTER_GAME_ID {
-                            "  [Reopen edited squad selection]"
-                        } else {
-                            "  [Reopen source-verified recorded setup]"
-                        },
-                        unlocked: true,
-                    }
-                )).collect::<Vec<_>>();
-                let mut selected = 0_usize;
-                let Some(index) = select_library(&choices,&mut selected,false)?
-                else {return Ok::<(), Box<dyn Error>>(());};
-                if index<named_freeplay_levels.len() {
-                    let level=&named_freeplay_levels[index];
-                    let source = verify_saved_freeplay_level(save_root, level)?;
+                    Some(index) => named_freeplay_levels.get(index).map(|level| {
+                        let source = verify_saved_freeplay_level(save_root, level)?;
+                        if !archived_levels_unlocked && !saved_freeplay_commander(&source, level)?
+                            .is_some_and(|side| random_freeplay_factions[(side - 1) as usize])
+                        {
+                            return Err(invalid("saved FreePlay level needs its original faction unlock").into());
+                        }
+                        Ok::<_, Box<dyn Error>>((level, source))
+                    }).transpose()?,
+                };
+                if let Some((level, source)) = named {
                     return match choose_saved_freeplay_deployment(
                         &source, level, &saved_fleet_sources, freeplay_access.as_ref(), None,
                     )? {
@@ -10046,7 +10161,8 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                         }
                     };
                 }
-                let recording=saved_level_sources[index-named_freeplay_levels.len()];
+                let index = named_choice.expect("recorded Level has a list index");
+                let recording = saved_level_sources[index - named_freeplay_levels.len()];
                 let recorded_library::RecordedSource::QuickBattle(source) =
                     &recording.source else {
                         return Err(invalid("saved FreePlay Level has no authored source").into());
@@ -10076,6 +10192,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                         source_sha256: current.source_sha256.clone(),
                         assets_sha256: current.assets_sha256.clone()
                             .ok_or_else(|| invalid("saved FreePlay source has no asset hashes"))?,
+                        commander_side: None,
                     };
                     let (source, output) = match choose_saved_freeplay_deployment(
                         source, &saved, &saved_fleet_sources, freeplay_access.as_ref(), None,
