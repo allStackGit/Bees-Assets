@@ -29,7 +29,7 @@ use super::{authored_freeplay_side, can_archive_named_freeplay_level, contextual
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
-struct SourceLibrary { levels: Vec<SourceLevel> }
+struct SourceLibrary { levels: Vec<Value> }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -98,6 +98,7 @@ struct ExternalFleetShip {
     dead: u8,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct FleetFiles<'a> {
     pub squads: &'a Path,
     pub fleet: &'a Path,
@@ -191,6 +192,7 @@ fn resolve_saved_squads(
     Ok(squad_list.len() - prior_count)
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct PlayerDeployment<'a> {
     pub files: FleetFiles<'a>,
     pub squad_ids: &'a [i64],
@@ -1191,9 +1193,11 @@ fn rebuild_fleet<'a>(
         next_squad, formation_rows: rows.rows })
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct OriginalSourceFiles<'a> {
     pub(super) configuration: Option<&'a Path>,
     pub(super) collision_matrix: Option<&'a Path>,
+    pub(super) starting_settings: Option<&'a StockStartingSettings>,
 }
 
 pub(super) fn stock_hulls(configuration: &Path) -> Result<Value, Box<dyn Error>> {
@@ -3731,24 +3735,71 @@ pub(super) fn prepare_generated_freeplay(
 }
 
 pub(super) fn import(
-    source: &Path, level_id: i64, template: Option<&Path>, save_root: &Path, keep_template_obstacles: bool,
-    external: Option<FleetFiles<'_>>, player: Option<PlayerDeployment<'_>>, hull_sources: &[PathBuf],
-    campaign_catalogs: &[PathBuf], originals: OriginalSourceFiles<'_>,
-) -> Result<PathBuf, Box<dyn Error>> {
+    source: &Path, level_id: Option<i64>, template: Option<&Path>, save_root: &Path,
+    keep_template_obstacles: bool, external: Option<FleetFiles<'_>>, player: Option<PlayerDeployment<'_>>,
+    hull_sources: &[PathBuf], campaign_catalogs: &[PathBuf], originals: OriginalSourceFiles<'_>,
+) -> Result<(), Box<dyn Error>> {
     let library: SourceLibrary = super::unity_library_progress::read_json(source, 16 * 1024 * 1024)?;
-    let mut matches = library.levels.into_iter().filter(|level| level.id == level_id);
-    let level = matches.next().ok_or_else(|| invalid("Unity saved level ID was not found"))?;
-    if matches.next().is_some() { return Err(invalid("duplicate Unity saved level ID").into()); }
-    let name = level.name.clone();
-    let (variant, mut report) = prepare_freeplay(
-        level, template, keep_template_obstacles, external, player, hull_sources, campaign_catalogs,
-        originals, None,
-    )?;
-    let manifest = publish_portable_freeplay(save_root, &name, variant)?;
-    report["kind"] = json!("native_unity_freeplay_imported");
-    report["manifest"] = json!(manifest);
-    println!("{report}");
-    Ok(manifest)
+    let mut counts = HashMap::new();
+    for record in &library.levels {
+        if let Some(id) = record["Id"].as_i64() { *counts.entry(id).or_insert(0) += 1; }
+    }
+    let import_one = |record: Value| -> Result<(String, SavedFreeplayVariant, Value), Box<dyn Error>> {
+        let level: SourceLevel = serde_json::from_value(record)?;
+        if counts.get(&level.id) != Some(&1) {
+            return Err(invalid("duplicate Unity saved level ID").into());
+        }
+        let name = level.name.clone();
+        let (variant, report) = prepare_freeplay(
+            level, template, keep_template_obstacles, external, player, hull_sources,
+            campaign_catalogs, originals, None,
+        )?;
+        Ok((name, variant, report))
+    };
+    if let Some(id) = level_id {
+        let record = library.levels.into_iter().find(|record| record["Id"].as_i64() == Some(id))
+            .ok_or_else(|| invalid("Unity saved level ID was not found"))?;
+        let (name, variant, mut report) = import_one(record)?;
+        report["kind"] = json!("native_unity_freeplay_imported");
+        report["manifest"] = json!(publish_portable_freeplay(save_root, &name, variant)?);
+        println!("{report}");
+        return Ok(());
+    }
+
+    // Hold the same writer across a bulk retry, so two importers cannot
+    // both publish an identical level before observing its committed save.
+    let _writer = super::battle_catalog::CampaignWriterLease::acquire(&save_root.join("saved-levels"))?;
+    let mut imported = super::find_imported_freeplay_levels(save_root)?;
+    let started = std::time::Instant::now();
+    let (mut created, mut unchanged, mut failed) = (0, 0, 0);
+    for (index, record) in library.levels.into_iter().enumerate() {
+        let id = record["Id"].as_i64();
+        match import_one(record).and_then(|(name, variant, mut report)| {
+            let fingerprint = super::freeplay_import_fingerprint(&name, &variant)?;
+            if imported.contains(&fingerprint) { return Ok(false); }
+            let path = super::publish_imported_portable_freeplay(save_root, &name, variant, &fingerprint)?;
+            imported.insert(fingerprint);
+            report["kind"] = json!("native_unity_freeplay_imported");
+            report["manifest"] = json!(path);
+            println!("{report}");
+            Ok(true)
+        }) {
+            Ok(true) => created += 1,
+            Ok(false) => unchanged += 1,
+            Err(error) => {
+                failed += 1;
+                eprintln!("Could not import Unity FreePlay row {} (ID {id:?}): {error}", index + 1);
+            }
+        }
+    }
+    println!("{}", json!({
+        "kind": "native_unity_freeplay_library_import", "created": created,
+        "unchanged": unchanged, "failed": failed, "wall_seconds": started.elapsed().as_secs_f64(),
+    }));
+    if failed != 0 {
+        return Err(invalid(format!("{failed} Unity FreePlay levels could not be imported")).into());
+    }
+    Ok(())
 }
 
 fn prepare_freeplay(
@@ -3758,7 +3809,7 @@ fn prepare_freeplay(
     generated: Option<GeneratedFreeplay>,
 ) -> Result<(SavedFreeplayVariant, Value), Box<dyn Error>> {
     if !super::valid_freeplay_level_name(&level.name) || !matches!(level.side, 1 | 2) ||
-        level.obstacle_list.len() > 4096 || level.supply_capacity <= 0
+        level.obstacle_list.len() > 4096 || (level.supply_capacity <= 0 && level.supply_capacity != -1)
     {
         return Err(invalid("invalid Unity FreePlay name, faction, obstacle count or supply-capacity value").into());
     }
@@ -3799,6 +3850,15 @@ fn prepare_freeplay(
     }
 
     let physical = &config.levels[0];
+    let used_faction_supply_default = level.supply_capacity == -1;
+    if used_faction_supply_default {
+        level.supply_capacity = originals.starting_settings
+            .map(|settings| settings.supply_capacity((player_side - 1) as usize))
+            .or_else(|| physical.supply_capacity
+                .filter(|capacity| capacity.player_side == player_side)
+                .and_then(|capacity| i32::try_from(capacity.max_tsv).ok().filter(|&cap| cap > 0)))
+            .ok_or_else(|| invalid("Unity Level uses its faction supply default; provide --starting-settings"))?;
+    }
     if scene_json["native_game_schema"] != 1 {
         return Err(invalid("Unity FreePlay import requires a native game scene").into());
     }
@@ -4160,7 +4220,9 @@ fn prepare_freeplay(
         "opponent_formation_rows": rebuilt.as_ref().map(|plan| plan.formation_rows),
         "player_formation_rows": player_plan.as_ref().map(|plan| plan.formation_rows),
         "restored_player_squads": player_plan.as_ref().map_or(0, |plan| plan.matches.len()),
-        "player_tsv": used, "named_layout_obstacles": named_obstacle_count,
+        "player_tsv": used, "supply_capacity": level.supply_capacity,
+        "used_faction_supply_default": used_faction_supply_default,
+        "named_layout_obstacles": named_obstacle_count,
         "named_layout_fire_tanks": fire_tank_count,
         "randomize_static_obstacles": scene_json["randomize_static_obstacles"].as_bool().unwrap_or(false),
         "map_background": backdrop, "source_map_borders": source_map.borders.len(),

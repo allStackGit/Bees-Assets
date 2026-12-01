@@ -2174,7 +2174,7 @@ const USAGE: &str = "Usage: bees [play|run|serve] <run.json> [--output-dir <new-
        bees replay-campaign <campaign-replay-setup.json> --output-dir <new-dir> --replay-inputs <player-inputs.jsonl>
        bees import-unity-controls <user-settings.json>
        bees import-unity-progress <user-progress.json> --output-dir <library-saves>
-       bees import-unity-freeplay <levels.json> --level <id> --output-dir <library-saves> [--template <run.json>] [--campaign-catalog <catalog.json>] [--keep-template-obstacles] [--enemy-squads <squads.json> --enemy-fleet <fleet.json>]
+       bees import-unity-freeplay <levels.json> (--level <id> | --all) --output-dir <library-saves> [--template <run.json>] [--campaign-catalog <catalog.json>] [--keep-template-obstacles] [--starting-settings <starting-settings.json>] [--enemy-squads <squads.json> --enemy-fleet <fleet.json>]
            [--unity-configuration <configuration.json>] [--collision-matrix <collision-matrix.json>]
            [--player-squads <squads.json> --player-fleet <fleet.json> --deploy <id,id,...>] [--hull-source <run.json>]...
        bees freeplay-fleet-status --output-dir <library-saves>
@@ -2815,17 +2815,19 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     #[cfg(feature = "client")]
     if first == "import-unity-freeplay" {
         let source = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
-        let mut field = |name: &str| {
-            if args.next().is_none_or(|flag| flag != name) { return Err(invalid(USAGE)); }
-            args.next().ok_or_else(|| invalid(USAGE))
+        let level = match args.next().as_deref().and_then(|value| value.to_str()) {
+            Some("--all") => None,
+            Some("--level") => Some(args.next().as_deref().and_then(|value|
+                value.to_str().and_then(|value| value.parse::<i64>().ok())
+            ).ok_or_else(|| invalid(USAGE))?),
+            _ => return Err(invalid(USAGE).into()),
         };
-        let level = field("--level")?.to_str().and_then(|value| value.parse::<i64>().ok())
-            .ok_or_else(|| invalid(USAGE))?;
         let mut template = None;
         let mut output = None;
         let mut campaign_catalogs = Vec::new();
         let mut configuration = None;
         let mut collision_matrix = None;
+        let mut starting_settings = None;
         let mut keep_obstacles = false;
         let mut enemy_squads = None;
         let mut enemy_fleet = None;
@@ -2845,6 +2847,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     configuration = Some(PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?)),
                 Some("--collision-matrix") if collision_matrix.is_none() =>
                     collision_matrix = Some(PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?)),
+                Some("--starting-settings") if starting_settings.is_none() =>
+                    starting_settings = Some(PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?)),
                 Some("--keep-template-obstacles") if !keep_obstacles => keep_obstacles = true,
                 Some("--enemy-squads") if enemy_squads.is_none() =>
                     enemy_squads = Some(PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?)),
@@ -2883,10 +2887,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             _ => return Err(invalid("Unity player deployment needs --player-squads, --player-fleet and --deploy").into()),
         };
         let output = output.ok_or_else(|| invalid(USAGE))?;
+        let starting_settings = starting_settings.as_deref().map(unity_freeplay::StockStartingSettings::load)
+            .transpose()?;
         unity_freeplay::import(&source, level, template.as_deref(), &output, keep_obstacles,
             external, player, &hull_sources, &campaign_catalogs,
             unity_freeplay::OriginalSourceFiles {
                 configuration: configuration.as_deref(), collision_matrix: collision_matrix.as_deref(),
+                starting_settings: starting_settings.as_ref(),
             })?;
         return Ok(());
     }
@@ -6766,6 +6773,8 @@ struct SavedFreeplayLevel {
     assets_sha256:BTreeMap<String,String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     commander_side: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unity_import_sha256: Option<String>,
 }
 
 #[cfg(feature = "client")]
@@ -6930,6 +6939,7 @@ fn save_freeplay_level(
         assets_sha256: reference_digests.expect("reference save has source digests"),
         source_config: source,
         commander_side: None,
+        unity_import_sha256: None,
     };
     for number in 1..=u64::MAX {
         let path = directory.join(format!("level-{number:06}.json"));
@@ -6948,7 +6958,21 @@ fn save_freeplay_level(
 
 #[cfg(feature = "client")]
 fn publish_portable_freeplay(
-    save_root: &Path, name: &str, mut variant: SavedFreeplayVariant,
+    save_root: &Path, name: &str, variant: SavedFreeplayVariant,
+) -> Result<PathBuf, Box<dyn Error>> {
+    publish_portable_freeplay_level(save_root, name, variant, None)
+}
+
+#[cfg(feature = "client")]
+fn publish_imported_portable_freeplay(
+    save_root: &Path, name: &str, variant: SavedFreeplayVariant, fingerprint: &str,
+) -> Result<PathBuf, Box<dyn Error>> {
+    publish_portable_freeplay_level(save_root, name, variant, Some(fingerprint))
+}
+
+#[cfg(feature = "client")]
+fn publish_portable_freeplay_level(
+    save_root: &Path, name: &str, mut variant: SavedFreeplayVariant, fingerprint: Option<&str>,
 ) -> Result<PathBuf, Box<dyn Error>> {
     if !valid_freeplay_level_name(name) {
         return Err(invalid("FreePlay level name must contain 1-80 safe characters").into());
@@ -6997,6 +7021,7 @@ fn publish_portable_freeplay(
             assets_sha256: native_start_asset_digests(&new_source, &run)?,
             source_config: PathBuf::from(folder_name).join("run.json"),
             commander_side,
+            unity_import_sha256: fingerprint.map(str::to_owned),
         };
         match persist_new_json(&path, &record) {
             Ok(()) => return Ok(path),
@@ -7006,6 +7031,45 @@ fn publish_portable_freeplay(
         }
     }
     Err(invalid("FreePlay saved-level count exhausted").into())
+}
+
+#[cfg(feature = "client")]
+fn saved_freeplay_manifest_number(name: &std::ffi::OsStr) -> Option<u64> {
+    let number = name.to_str()?.strip_prefix("level-")?.strip_suffix(".json")?;
+    (number.len() >= 6 && number.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| number.parse::<u64>().ok()).flatten()
+}
+
+#[cfg(feature = "client")]
+fn freeplay_import_fingerprint(name: &str, variant: &SavedFreeplayVariant)
+    -> Result<String, serde_json::Error>
+{
+    let assets = variant.assets.iter().map(|(path, bytes)|
+        (path, format!("{:x}", Sha256::digest(bytes)))
+    ).collect::<BTreeMap<_, _>>();
+    let bytes = serde_json::to_vec(&(name, &variant.run, assets))?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+#[cfg(feature = "client")]
+fn find_imported_freeplay_levels(save_root: &Path) -> Result<HashSet<String>, Box<dyn Error>> {
+    let mut fingerprints = HashSet::new();
+    for entry in fs::read_dir(save_root.join("saved-levels"))? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() || saved_freeplay_manifest_number(&entry.file_name()).is_none() {
+            continue;
+        }
+        let Ok(level) = unity_library_progress::read_json::<SavedFreeplayLevel>(&entry.path(), 65536)
+            else { continue; };
+        if let Some(fingerprint) = level.unity_import_sha256.as_ref().filter(|fingerprint|
+            fingerprint.len() == 64 && fingerprint.bytes().all(|value| value.is_ascii_hexdigit()))
+        {
+            if verify_saved_freeplay_level(save_root, &level).is_ok() {
+                fingerprints.insert(fingerprint.clone());
+            }
+        }
+    }
+    Ok(fingerprints)
 }
 
 #[cfg(feature = "client")]
@@ -7021,14 +7085,7 @@ fn list_saved_freeplay_levels(save_root:&Path)
     let mut files=Vec::new();
     for entry in entries {
         let entry=entry?;
-        let name=entry.file_name();
-        let Some(name)=name.to_str() else {continue};
-        let Some(number)=name.strip_prefix("level-")
-            .and_then(|name|name.strip_suffix(".json"))
-            .filter(|digits|digits.len()>=6 &&
-                digits.bytes().all(|byte|byte.is_ascii_digit()))
-            .and_then(|digits|digits.parse::<u64>().ok())
-        else {continue};
+        let Some(number) = saved_freeplay_manifest_number(&entry.file_name()) else { continue; };
         let metadata=entry.metadata()?;
         if !entry.file_type()?.is_file() || metadata.len()>65536 {continue;}
         files.push((number,entry.path()));
@@ -8138,6 +8195,7 @@ fn saved_freeplay_edit_source(config: &Path, prior_output: &Path)
         source_sha256: stored.source_sha256,
         assets_sha256: stored.assets_sha256.ok_or_else(|| invalid("saved level lacks asset hashes"))?,
         commander_side: None,
+        unity_import_sha256: None,
     })
 }
 
@@ -9162,6 +9220,7 @@ fn choose_generated_freeplay(
         side as i32 + 1, u64::from_le_bytes(seed), opposition,
         unity_freeplay::OriginalSourceFiles {
             configuration: Some(&paths.configuration), collision_matrix: Some(&paths.collision_matrix),
+            starting_settings: None,
         },
         starting, setup,
     )?))
@@ -10193,6 +10252,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                         assets_sha256: current.assets_sha256.clone()
                             .ok_or_else(|| invalid("saved FreePlay source has no asset hashes"))?,
                         commander_side: None,
+                        unity_import_sha256: None,
                     };
                     let (source, output) = match choose_saved_freeplay_deployment(
                         source, &saved, &saved_fleet_sources, freeplay_access.as_ref(), None,
