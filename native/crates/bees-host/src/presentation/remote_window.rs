@@ -25,7 +25,7 @@ use serde_json::{json, Value};
 use super::{NativeCamera, NativeSoftwareRenderer, NativeControls, WorldMoveDrag, text};
 use super::codex::{native_codex, codex_lines};
 use super::minimap::MiniMapLayout;
-use super::software::{draw_manual_fire_cursor, RemoteShipArt};
+use super::software::{draw_manual_fire_cursor, draw_movement_marker, RemoteShipArt};
 use super::tactical_hud::{HudAction, HudRect, ACTIONS, CONTEXT_ATTACK_RADIUS_SQUARED,
     DESTINATION_MARKER_RADIUS_PIXELS, battle_marker_color, shooting_hit, shooting_rect};
 use bees_hivemind::protocol::SHOOTING_STRATEGIES;
@@ -2929,11 +2929,19 @@ fn draw(pixels: &mut [u32], state: Option<&Value>, camera: Option<NativeCamera>,
                 if ship["owned"] != true ||
                     !ship["id"].as_i64().is_some_and(|id| highlighted.contains(&id))
                 { continue; }
+                let color = wire_battle_marker_color(ship, human_side, 0xddeaff);
+                if show_art {
+                    if let Some(rendered) = draw_movement_marker(
+                        pixels, WIDTH, (FIELD, HEIGHT), camera, destination, color,
+                    ) {
+                        combat_hud_draws[7] += u64::from(rendered);
+                        continue;
+                    }
+                }
                 let (x, y) = screen(camera, destination);
                 if !(0..FIELD as i32).contains(&x) || !(0..HEIGHT as i32).contains(&y) {
                     continue;
                 }
-                let color = wire_battle_marker_color(ship, human_side, 0xddeaff);
                 let radius = DESTINATION_MARKER_RADIUS_PIXELS;
                 line(pixels, (x - radius, y), (x + radius, y), color);
                 line(pixels, (x, y - radius), (x, y + radius), color);

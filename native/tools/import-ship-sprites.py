@@ -455,6 +455,14 @@ def pack_ship_effects():
         data.extend(struct.pack("<BHHH", kind, ppu, frame.width, frame.height))
         packed_pixels(data, frame)
     count += len(frames)
+    ppu, (marker,) = source_frames(
+        ROOT / "Prefabs/Entities/Ships/Ship Parts/Triangle.png", False,
+    )
+    if any(pixel[3] and pixel[:3] != (255, 255, 255) for pixel in marker.getdata()):
+        raise ValueError("The source movement marker must have a white tint mask")
+    data.extend(struct.pack("<BHHH", count, ppu, marker.width, marker.height))
+    packed_pixels(data, marker)
+    count += 1
     struct.pack_into("<H", data, 4, count)
     return data, count
 

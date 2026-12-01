@@ -1278,6 +1278,48 @@ fn source_ship_effects() -> Option<&'static SourceShipAtlas> {
     )).as_ref()
 }
 
+/// Draw the source Movement Marker over the composed viewport, including fog.
+pub(super) fn draw_movement_marker(
+    pixels: &mut [u32], pitch: usize, viewport: (usize, usize),
+    camera: NativeCamera, destination: Vec2, color: u32,
+) -> Option<bool> {
+    let art = source_ship_effects()?.sprites[5].as_ref()?;
+    let sprite = &art.sprite;
+    let (width, height) = viewport;
+    let scale = camera.pixels_per_unit / art.pixels_per_unit;
+    if !destination.is_finite() || !scale.is_finite() || scale <= 0.0 ||
+        pitch < width || pixels.len() < pitch.saturating_mul(height)
+    {
+        return Some(false);
+    }
+    let center_x = (destination.x - camera.center.x) * camera.pixels_per_unit + width as f32 * 0.5;
+    let center_y = (camera.center.y - destination.y) * camera.pixels_per_unit + height as f32 * 0.5;
+    // Triangle.png's custom (0.5, 0.28866667) pivot is measured from bottom left.
+    let origin_x = center_x - (sprite.width as f32 * 0.5) * scale;
+    let origin_y = center_y - (sprite.height as f32 * (1.0 - 0.28866667)) * scale;
+    let left = origin_x.floor().clamp(0.0, width as f32) as usize;
+    let top = origin_y.floor().clamp(0.0, height as f32) as usize;
+    let right = (origin_x + sprite.width as f32 * scale).ceil().clamp(0.0, width as f32) as usize;
+    let bottom = (origin_y + sprite.height as f32 * scale).ceil().clamp(0.0, height as f32) as usize;
+    let [_, r, g, b] = color.to_be_bytes();
+    let mut drawn = false;
+    let inverse_scale = scale.recip();
+    for y in top..bottom {
+        let row = ((y as f32 + 0.5 - origin_y) * inverse_scale).floor() as isize;
+        if row < 0 || row >= sprite.height as isize { continue; }
+        for x in left..right {
+            let col = ((x as f32 + 0.5 - origin_x) * inverse_scale).floor() as isize;
+            if col < 0 || col >= sprite.width as isize { continue; }
+            let alpha = u32::from(sprite.pixels[(row as usize * sprite.width + col as usize) * 4 + 3]);
+            if alpha == 0 { continue; }
+            let pixel = &mut pixels[y * pitch + x];
+            *pixel = if alpha == 255 { color } else { text::blend(*pixel, [r, g, b], alpha) };
+            drawn = true;
+        }
+    }
+    Some(drawn)
+}
+
 /// The Space and Survival stages both use cursor1.png with a (0, 0) hotspot.
 #[cfg(feature = "client")]
 pub(super) fn draw_manual_fire_cursor(
@@ -4124,10 +4166,19 @@ impl NativeSoftwareRenderer {
             let rgb = view.player_authority.player_squad_color_rgb(owner);
             let color = tactical_hud::battle_marker_color(rgb, squad.side, human_side, 0xddeaff);
             for &id in &squad.members {
-                if !view.combat.ship_body(id).is_some_and(|body| body.active && body.motion.mobile) {
+                if !view.combat.ship_body(id).is_some_and(|body|
+                    body.active && body.motion.mobile && body.motion.has_target_coordinates)
+                {
                     continue;
                 }
                 let Some(destination) = view.combat.ship_game_destination(id) else { continue };
+                if let Some(rendered) = draw_movement_marker(
+                    &mut self.pixels, self.width, (self.width, self.height), self.camera,
+                    destination, color,
+                ) {
+                    drawn += usize::from(rendered);
+                    continue;
+                }
                 let (x, y) = self.project(destination);
                 if !(0.0..self.width as f32).contains(&x) ||
                     !(0.0..self.height as f32).contains(&y)
