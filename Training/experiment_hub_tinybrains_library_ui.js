@@ -262,7 +262,7 @@
     }
     async function remove(record) {
         if(!confirm('Delete saved evaluation "'+record.name+
-            '"? Its active timer will stop, but immutable suites, jobs and receipts remain intact.'))return;
+            '"? Unfinished experiments that require it block deletion. Its timer stops; frozen definitions and historical results remain intact.'))return;
         const result=await send({action:'delete-custom',id:record.id,
             expected_revision:record.revision});
         if(result&&editing?.id===record.id)clear();
