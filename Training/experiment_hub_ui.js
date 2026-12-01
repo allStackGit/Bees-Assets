@@ -5371,6 +5371,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 throw Error('Configure the first evaluation suite before adding others.');
             if(first)policy=extras.length?{all_of:[first,...extras]}:first;
         }
+        if(project==='tinybrains'&&policy&&
+            (policy.all_of||[policy]).some(rule=>retiredLocalEvaluationSuites.has(rule.suite_id)))
+            throw Error('An evaluation suite was removed. Select a different suite or restore it from Evaluations.');
         if(!monitor)return {evaluation_monitor:null,evaluation_stop:policy};
         if(!policy)return {evaluation_monitor:null,evaluation_stop:null};
         const withoutThreshold=rule=>{
