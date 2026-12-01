@@ -3399,6 +3399,9 @@ fn generated_squad_size(kind: u8) -> io::Result<(usize, usize)> {
         12 | 13 | 21 => (2, 7),
         6 | 7 | 16 => (1, 5),
         15 | 22 => (4, 9),
+        // The two ordinary Carrier-capable hulls use the original default
+        // ten-ship formation. Free deck children still belong to their Carrier.
+        8 | 19 => (10, 10),
         _ => return Err(invalid("unknown original random squad class")),
     })
 }
@@ -3431,7 +3434,7 @@ fn source_formation_squad(
             [if slot % 2 == 0 { -0.25 } else { 0.25 },
              if slot < 2 { 0.3 } else { -0.6 }]
         } else {
-            [(slot % 3) as f32 * 0.5 - 0.5, [0.0, -0.6, 0.6][slot / 3]]
+            [(slot % 3) as f32 * 0.5 - 0.5, [0.0, -0.6, 0.6, -1.2][slot / 3]]
         };
         SourceShip {
             fleet_id: None, ship_type: name.clone(), offset: Some(Point { x: x * 15.0, y: y * 15.0 }),

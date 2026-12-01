@@ -9237,7 +9237,7 @@ fn choose_freeplay_opposition(
 
     let mut classes = stock.ships[side].iter().filter_map(|hull| {
         let kind = u8::try_from(hull["ship_type"].as_u64()?).ok()?;
-        if matches!(kind, 1 | 8 | 17 | 19 | 23) ||
+        if matches!(kind, 1 | 17 | 23) ||
             kind == 5 && stock.stock_carrier_squads.is_none() ||
             visible.is_some_and(|types| !types.contains(&kind))
         {
