@@ -87,10 +87,15 @@ struct UnityCareerProfile {
     bee_challenge_wins: u32,
     #[serde(default)]
     human_challenge_wins: u32,
+    titania_one_won: Option<bool>,
+    titania_two_won: Option<bool>,
 }
 
 impl CareerOpening {
-    pub fn read_profile(path: &Path, catalog: &BattleCatalog, side: i32) -> io::Result<Self> {
+    pub fn read_profile(
+        path: &Path, catalog: &BattleCatalog, side: i32,
+        mut resume_outcomes: Option<BTreeMap<usize, HistoricalOutcome>>,
+    ) -> io::Result<Self> {
         let profile: UnityCareerProfile = read_json(path, 128 * 1024)?;
         let value = match catalog.unity_career_mode(side) {
             Some(super::battle_catalog::UnityCareerMode::Challenge) => Self {
@@ -99,15 +104,39 @@ impl CareerOpening {
                 score: i64::from(profile.challenge_score),
                 bee_wins: u64::from(profile.bee_challenge_wins),
                 human_wins: u64::from(profile.human_challenge_wins),
-                resume_outcomes: None,
+                resume_outcomes,
             },
-            Some(super::battle_catalog::UnityCareerMode::Campaign) => Self {
-                next_level: profile.current_human_campaign_level,
-                balance: u64::from(profile.mined_tsv),
-                score: i64::from(profile.campaign_score),
-                bee_wins: u64::from(profile.bee_campaign_wins),
-                human_wins: u64::from(profile.human_campaign_wins),
-                resume_outcomes: None,
+            Some(super::battle_catalog::UnityCareerMode::Campaign) => {
+                if let Some(outcomes) = &mut resume_outcomes {
+                    use bees_host::presentation::NativeCampaignPreparation::{TitaniaMinesweeper, TitaniaBeenoculars};
+                    let recorded = [
+                        (TitaniaMinesweeper, profile.titania_one_won),
+                        (TitaniaBeenoculars, profile.titania_two_won),
+                    ];
+                    for (mission, won) in recorded {
+                        let Some(won) = won else { continue; };
+                        let level = catalog.battles.iter().position(|entry| entry.mission.as_ref()
+                            .is_some_and(|entry| entry.preparation == Some(mission)));
+                        let Some(level) = level.filter(|&level| level < profile.current_human_campaign_level)
+                            else { continue; };
+                        // Unity initializes the flags before the missions
+                        // have taken place. Only read completed levels.
+                        let recorded = if won { HistoricalOutcome::Victory } else { HistoricalOutcome::Defeat };
+                        if outcomes.insert(level, recorded).is_some_and(|value| value != recorded) {
+                            return Err(invalid(format!(
+                                "supplied outcome contradicts the Unity save for Titania level {level}",
+                            )));
+                        }
+                    }
+                }
+                Self {
+                    next_level: profile.current_human_campaign_level,
+                    balance: u64::from(profile.mined_tsv),
+                    score: i64::from(profile.campaign_score),
+                    bee_wins: u64::from(profile.bee_campaign_wins),
+                    human_wins: u64::from(profile.human_campaign_wins),
+                    resume_outcomes,
+                }
             },
             None => return Err(invalid("Unity career profile needs the original human campaign or Challenge catalog")),
         };

@@ -16,8 +16,29 @@ use super::{NativeLibraryGame, NativeLibraryStockFreeplay, UnityLibraryProgress,
 use unity_freeplay::{FleetFiles, OriginalSourceFiles, StockStartingSettings};
 
 fn default_folder() -> std::io::Result<PathBuf> {
-    Ok(env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-        .map(PathBuf::from).filter(|path| path.is_dir()).unwrap_or(env::current_dir()?))
+    let current = env::current_dir()?;
+    let editor_save = current.join("SaveData");
+    if editor_save.is_dir() { return Ok(editor_save); }
+    let home = env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .map(PathBuf::from).filter(|path| path.is_dir()).unwrap_or(current);
+    let installed = if cfg!(windows) {
+        home.join("AppData").join("LocalLow")
+    } else {
+        env::var_os("XDG_CONFIG_HOME").map(PathBuf::from)
+            .filter(|path| path.is_absolute()).unwrap_or_else(|| home.join(".config")).join("unity3d")
+    };
+    Ok(if installed.is_dir() { installed } else { home })
+}
+
+fn normalize_save_folder(folder: PathBuf) -> PathBuf {
+    let child = folder.join("SaveData");
+    if !regular_file(&folder.join("user_progress.json")) &&
+        regular_file(&child.join("user_progress.json"))
+    {
+        child
+    } else {
+        folder
+    }
 }
 
 fn regular_file(path: &Path) -> bool {
@@ -45,7 +66,7 @@ pub(super) fn run(
     let mut selected = 0;
     loop {
         if last_folder.as_ref().is_none_or(|path| !path.is_dir()) {
-            *last_folder = choose_unity_save_folder(&default_folder()?)?;
+            *last_folder = choose_unity_save_folder(&default_folder()?)?.map(normalize_save_folder);
         }
         let Some(folder) = last_folder.as_ref() else { return Ok(()); };
         let profile = folder.join("user_progress.json");
@@ -83,7 +104,7 @@ pub(super) fn run(
             else { return Ok(()); };
         if choice == 0 {
             if let Some(chosen) = choose_unity_save_folder(folder)? {
-                *last_folder = Some(chosen);
+                *last_folder = Some(normalize_save_folder(chosen));
             }
             continue;
         }
@@ -159,8 +180,8 @@ impl CareerImport<'_> {
 
     fn import(&self, folder: &Path, profile: &Path) -> Result<Option<Vec<String>>, Box<dyn Error>> {
         let started = std::time::Instant::now();
-        let mut opening = CareerOpening::read_profile(profile, &self.catalog, 2)?;
-        opening.resume_outcomes = Some(BTreeMap::new());
+        let mut opening = CareerOpening::read_profile(profile, &self.catalog, 2, Some(BTreeMap::new()))?;
+        let recorded_outcomes = opening.resume_outcomes.as_ref().map_or(0, BTreeMap::len);
         loop {
             let mut progress = CampaignProgress::default();
             match self.catalog.seed_unity_resume(&mut progress, 2, Some(&opening)) {
@@ -187,12 +208,13 @@ impl CareerImport<'_> {
         let [fleet, squads] = self.source_files(folder);
         let next_level = opening.next_level;
         let outcomes = opening.resume_outcomes.take();
-        let supplied_outcomes = outcomes.as_ref().map_or(0, BTreeMap::len);
+        let supplied_outcomes = outcomes.as_ref().map_or(0, BTreeMap::len) - recorded_outcomes;
         super::run_import_unity_fleet_history(self.config, &self.base, 2, &fleet, &squads,
             Some(profile), outcomes, true)?;
         println!("{}", serde_json::json!({
             "kind": "native_library_unity_career_imported", "game_id": self.entry.id,
             "next_level": next_level, "supplied_outcomes": supplied_outcomes,
+            "recorded_outcomes": recorded_outcomes,
             "elapsed_seconds": started.elapsed().as_secs_f64(),
         }));
         let status = self.catalog.battles.get(next_level)

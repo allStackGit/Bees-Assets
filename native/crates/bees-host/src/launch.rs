@@ -5148,11 +5148,9 @@ fn run_import_unity_fleet_history(
     catalog.validate()?;
     let root = catalog_path.parent().ok_or_else(|| invalid("missing campaign catalog directory"))?;
     let _writer = battle_catalog::CampaignWriterLease::acquire(output)?;
-    let opening = profile.map(|file| {
-        let mut opening = unity_fleet_progress::CareerOpening::read_profile(file, &catalog, side)?;
-        opening.resume_outcomes = outcomes;
-        Ok::<_, io::Error>(opening)
-    }).transpose()?;
+    let opening = profile.map(|file|
+        unity_fleet_progress::CareerOpening::read_profile(file, &catalog, side, outcomes)
+    ).transpose()?;
     let mut resume = battle_catalog::CampaignProgress::default();
     catalog.seed_unity_resume(&mut resume, side, opening.as_ref())?;
     let claimed_squads = catalog.battles.iter().filter_map(|entry| entry.mission.as_ref())
