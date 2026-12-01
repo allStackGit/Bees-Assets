@@ -1237,6 +1237,7 @@ pub(super) enum OpponentClasses {
 const IMPORTED_FREEPLAY_FLEET: &str = "unity-freeplay-fleet.json";
 const NATIVE_FREEPLAY_FLEET: &str = "native-freeplay-fleet.json";
 const FREEPLAY_SQUAD_EDIT: &str = "freeplay-squad-edit.json";
+const FREEPLAY_SQUAD_EDIT_BYTES: u64 = 256 * 1024;
 const FREEPLAY_SQUAD_SIZE: usize = 10;
 
 #[derive(Deserialize, Serialize)]
@@ -1253,6 +1254,7 @@ enum FreeplaySquadEdit {
     Create { squad: SourceSquad },
     Rename { id: i64, name: String },
     Tactics { id: i64, setting: FreeplaySquadSetting },
+    Formation { id: i64, slots: Vec<super::OwnedFreeplayReserveSlot> },
     Disband { id: i64 },
 }
 
@@ -1763,7 +1765,7 @@ impl OwnedFreeplayFleet {
         let mut progress = ImportedFreeplayProgress::default();
         for (_, path) in battles {
             let edit = super::unity_library_progress::read_json::<FreeplaySquadEditRecord>(
-                &path.join(FREEPLAY_SQUAD_EDIT), 64 * 1024,
+                &path.join(FREEPLAY_SQUAD_EDIT), FREEPLAY_SQUAD_EDIT_BYTES,
             );
             match edit {
                 Ok(record) => {
@@ -1908,6 +1910,7 @@ impl OwnedFreeplayFleet {
                 let actions = [
                     BattleMenuRow { title: "Rename squad", status: "", unlocked: true },
                     BattleMenuRow { title: "Set squad tactics and color", status: "", unlocked: true },
+                    BattleMenuRow { title: "Edit formation", status: "", unlocked: true },
                     BattleMenuRow { title: "Disband squad", status: "", unlocked: true },
                 ];
                 match select_library_list(name, &actions, &mut 0, false)? {
@@ -1925,6 +1928,13 @@ impl OwnedFreeplayFleet {
                         FreeplaySquadEdit::Tactics { id: *id, setting }
                     }
                     Some(2) => {
+                        let squad = fleet.squads.iter().find(|squad| squad.id == Some(*id))
+                            .ok_or_else(|| invalid("FreePlay squad to edit no longer exists"))?;
+                        let Some(slots) = choose_freeplay_formation(name, squad, &fleet.lost_hulls, &catalog)?
+                            else { continue; };
+                        FreeplaySquadEdit::Formation { id: *id, slots }
+                    }
+                    Some(3) => {
                         let confirmation = [
                             BattleMenuRow { title: "Keep squad", status: "", unlocked: true },
                             BattleMenuRow { title: "Disband and release its surviving hulls", status: "", unlocked: true },
@@ -1949,6 +1959,7 @@ impl OwnedFreeplayFleet {
             FreeplaySquadEdit::Create { .. } => "create",
             FreeplaySquadEdit::Rename { .. } => "rename",
             FreeplaySquadEdit::Tactics { .. } => "tactics",
+            FreeplaySquadEdit::Formation { .. } => "formation",
             FreeplaySquadEdit::Disband { .. } => "disband",
         };
         let replaced = self.apply_squad_edit(&edit, catalog)?;
@@ -2019,6 +2030,27 @@ impl OwnedFreeplayFleet {
                         if let Some(color) = color { color.rgb()?; }
                         squad.color = color.clone();
                     }
+                }
+            }
+            FreeplaySquadEdit::Formation { id, slots } => {
+                let squad = self.squads.iter_mut().find(|squad| squad.id == Some(*id))
+                    .ok_or_else(|| invalid("FreePlay squad formation no longer exists"))?;
+                let mut offsets = HashMap::new();
+                for slot in slots {
+                    let [x, y] = slot.offset;
+                    if [x, y].iter().any(|value| !(-4096.0..=4096.0).contains(value)) ||
+                        offsets.insert(slot.source_id, Point { x, y }).is_some()
+                    {
+                        return Err(invalid("invalid or duplicate FreePlay formation slot"));
+                    }
+                }
+                for ship in &mut squad.ships {
+                    if let Some(offset) = ship.fleet_id.and_then(|id| offsets.remove(&id)) {
+                        ship.offset = Some(offset);
+                    }
+                }
+                if !offsets.is_empty() {
+                    return Err(invalid("FreePlay formation references a hull outside its squad"));
                 }
             }
             FreeplaySquadEdit::Disband { id } => {
@@ -2289,6 +2321,34 @@ fn choose_freeplay_squad_setting(
         _ => None,
     };
     Ok(setting)
+}
+
+fn choose_freeplay_formation(
+    name: &str, squad: &SourceSquad, lost: &HashSet<i64>,
+    catalog: &bees_sim::ship_assets::ShipAssetCatalog,
+) -> Result<Option<Vec<super::OwnedFreeplayReserveSlot>>, Box<dyn Error>> {
+    use bees_host::presentation::{edit_freeplay_formation, FreeplayFormationSlot};
+
+    let mut slots = squad.ships.iter().map(|ship| {
+        let kind = catalog.ships().iter().find(|kind| kind.name == ship.ship_type)
+            .ok_or_else(|| invalid("FreePlay formation has an unknown hull class"))?;
+        let footprint = catalog.sprite_size(kind.ship_type)
+            .ok_or_else(|| invalid("FreePlay formation hull has no sprite size"))?;
+        let id = ship.fleet_id.ok_or_else(|| invalid("FreePlay formation slot has no hull ID"))?;
+        Ok(FreeplayFormationSlot {
+            hull: format!("{}  #{id}", ship.ship_type),
+            offset: ship.offset.unwrap_or_default().coordinates(),
+            footprint: [footprint.x, footprint.y],
+            vacant: is_freeplay_casualty(ship, lost),
+        })
+    }).collect::<io::Result<Vec<_>>>()?;
+    if !edit_freeplay_formation(name, &mut slots)? { return Ok(None); }
+    let changed = squad.ships.iter().zip(slots).filter_map(|(ship, slot)| {
+        let source_id = ship.fleet_id?;
+        (ship.offset.unwrap_or_default().coordinates() != slot.offset)
+            .then_some(super::OwnedFreeplayReserveSlot { source_id, offset: slot.offset })
+    }).collect::<Vec<_>>();
+    Ok((!changed.is_empty()).then_some(changed))
 }
 
 fn reserve_squad_formation(

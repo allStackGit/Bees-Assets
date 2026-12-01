@@ -716,6 +716,147 @@ fn choose_freeplay_items(
     Ok(None)
 }
 
+pub struct FreeplayFormationSlot {
+    pub hull: String,
+    pub offset: [f32; 2],
+    pub footprint: [f32; 2],
+    pub vacant: bool,
+}
+
+pub fn edit_freeplay_formation(
+    name: &str, slots: &mut [FreeplayFormationSlot],
+) -> Result<bool, minifb::Error> {
+    if slots.is_empty() { return Ok(false); }
+    let mut window = Window::new("Bees | FreePlay Formation", WIDTH, HEIGHT, WindowOptions {
+        resize: true, scale_mode: ScaleMode::AspectRatioStretch, ..WindowOptions::default()
+    })?;
+    window.set_target_fps(30);
+    let mut pixels = vec![0; WIDTH * HEIGHT];
+    const FIELD_X: usize = 44;
+    const FIELD_Y: usize = 84;
+    const FIELD_WIDTH: usize = WIDTH - 2 * FIELD_X;
+    const FIELD_HEIGHT: usize = 298;
+    const CENTER: [f32; 2] = [(WIDTH / 2) as f32, (FIELD_Y + FIELD_HEIGHT / 2) as f32];
+    let scene_extent = slots.iter().fold([1.0_f32; 2], |extent, slot| [
+        extent[0].max(slot.offset[0].abs() + slot.footprint[0] / 2.0),
+        extent[1].max(slot.offset[1].abs() + slot.footprint[1] / 2.0),
+    ]);
+    let scale = 6.0_f32.min((FIELD_WIDTH as f32 / 2.0 - 20.0) / scene_extent[0])
+        .min((FIELD_HEIGHT as f32 / 2.0 - 20.0) / scene_extent[1]);
+    let center = |[x, y]: [f32; 2]| [CENTER[0] + x * scale, CENTER[1] - y * scale];
+    let mut selected = 0;
+    let mut dragging = None::<[f32; 2]>;
+    let mut was_down = false;
+    let mut apply_pressed = false;
+
+    while window.is_open() {
+        if window.is_key_pressed(Key::Escape, KeyRepeat::No) { return Ok(false); }
+        if window.is_key_pressed(Key::Enter, KeyRepeat::No) { return Ok(true); }
+        let mouse = super::virtual_window_mouse(&window, WIDTH, HEIGHT);
+        let down = window.get_mouse_down(MouseButton::Left);
+        let over_apply = mouse.is_some_and(|(x, y)| (310.0..490.0).contains(&x) &&
+            (419.0..450.0).contains(&y));
+        if down && !was_down {
+            apply_pressed = over_apply;
+            if let Some((x, y)) = mouse.filter(|&(x, y)|
+                (FIELD_X as f32..(FIELD_X + FIELD_WIDTH) as f32).contains(&x) &&
+                (FIELD_Y as f32..(FIELD_Y + FIELD_HEIGHT) as f32).contains(&y))
+            {
+                if let Some(index) = slots.iter().enumerate().rev().find_map(|(index, slot)| {
+                    let [cx, cy] = center(slot.offset);
+                    ((x - cx).abs() <= (slot.footprint[0] * scale / 2.0).max(4.0) &&
+                        (y - cy).abs() <= (slot.footprint[1] * scale / 2.0).max(4.0)).then_some(index)
+                }) {
+                    selected = index;
+                    let [cx, cy] = center(slots[selected].offset);
+                    dragging = Some([x - cx, y - cy]);
+                }
+            }
+        }
+        if !down && was_down {
+            if apply_pressed && over_apply { return Ok(true); }
+            apply_pressed = false;
+            dragging = None;
+        }
+        was_down = down;
+        if window.is_key_pressed(Key::Tab, KeyRepeat::No) {
+            selected = (selected + 1) % slots.len();
+            dragging = None;
+        }
+
+        let slot = &mut slots[selected];
+        let step = if window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift)
+            { 0.25 } else { 1.0 };
+        let moves = [
+            (Key::Left, 0, -step), (Key::Right, 0, step),
+            (Key::Down, 1, -step), (Key::Up, 1, step),
+        ];
+        let mut offset = slot.offset;
+        let mut moved = false;
+        if let (Some([dx, dy]), Some((x, y))) = (dragging, mouse) {
+            offset = [(x - dx - CENTER[0]) / scale, (CENTER[1] - y + dy) / scale];
+            moved = center(slot.offset).iter().zip([x - dx, y - dy])
+                .any(|(current, wanted)| (*current - wanted).abs() > 0.01);
+        }
+        for (key, axis, distance) in moves {
+            if window.is_key_pressed(key, KeyRepeat::Yes) {
+                offset[axis] += distance;
+                moved = true;
+            }
+        }
+        if moved {
+            let extents = [FIELD_WIDTH as f32, FIELD_HEIGHT as f32];
+            for axis in 0..2 {
+                let limit = ((extents[axis] / 2.0 - 4.0) / scale - slot.footprint[axis] / 2.0)
+                    .clamp(0.0, 4096.0);
+                slot.offset[axis] = offset[axis].clamp(-limit, limit);
+            }
+        }
+
+        pixels.fill(0x080e19);
+        text::draw_centered(&mut pixels, WIDTH, 15, "Squad formation", 2, TEXT);
+        text::draw_centered(&mut pixels, WIDTH, 53, text::fit(name, WIDTH - 100), 1, MUTED);
+        for y in FIELD_Y..FIELD_Y + FIELD_HEIGHT {
+            let row = &mut pixels[y * WIDTH + FIELD_X..y * WIDTH + FIELD_X + FIELD_WIDTH];
+            row.fill(if y == CENTER[1] as usize { 0x20354e } else { 0x101c2d });
+            row[FIELD_WIDTH / 2] = 0x20354e;
+        }
+        for (index, slot) in slots.iter().enumerate() {
+            let [cx, cy] = center(slot.offset);
+            let [half_width, half_height] = slot.footprint.map(|extent| (extent * scale / 2.0).max(4.0));
+            let x0 = ((cx - half_width) as usize).clamp(FIELD_X, FIELD_X + FIELD_WIDTH);
+            let x1 = ((cx + half_width) as usize).clamp(FIELD_X, FIELD_X + FIELD_WIDTH);
+            let y0 = ((cy - half_height) as usize).clamp(FIELD_Y, FIELD_Y + FIELD_HEIGHT);
+            let y1 = ((cy + half_height) as usize).clamp(FIELD_Y, FIELD_Y + FIELD_HEIGHT);
+            let color = if index == selected { 0x75dbab } else if slot.vacant { 0x52637b }
+                else { 0x4889ae };
+            for y in y0..y1 {
+                let row = &mut pixels[y * WIDTH + x0..y * WIDTH + x1];
+                if y == y0 || y + 1 == y1 { row.fill(color); }
+                else if let Some((first, rest)) = row.split_first_mut() {
+                    *first = color;
+                    if let Some(last) = rest.last_mut() { *last = color; }
+                }
+            }
+        }
+        let slot = &slots[selected];
+        let [x, y] = slot.offset;
+        let state = if slot.vacant { "  [Vacant slot]" } else { "" };
+        let selected_label = format!("{}{}   X {x:.2}   Y {y:.2}", slot.hull, state);
+        text::draw_centered(&mut pixels, WIDTH, 391, text::fit(&selected_label, WIDTH - 96), 1, TEXT);
+        for y in 419..450 {
+            pixels[y * WIDTH + 310..y * WIDTH + 490].fill(
+                if over_apply { 0x255052 } else { 0x1a3b40 });
+        }
+        text::draw_centered(&mut pixels, WIDTH, 423, "Apply formation", 1, TEXT);
+        text::draw_centered(&mut pixels, WIDTH, 463,
+            "Drag or use arrows   Tab: next hull   Shift: fine movement   Esc: cancel",
+            1, MUTED);
+        window.update_with_buffer(&pixels, WIDTH, HEIGHT)?;
+    }
+    Ok(false)
+}
+
 pub fn enter_saved_squad_name(initial: &str) -> Result<Option<String>, minifb::Error> {
     enter_squad_text("Saved squad name", initial, 32, squad_name_key, |value| {
         let value = value.trim();
