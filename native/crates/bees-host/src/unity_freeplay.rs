@@ -88,7 +88,7 @@ struct SourceSquad {
 #[serde(rename_all = "PascalCase")]
 struct SourceShip { fleet_id: Option<i64>, ship_type: String, offset: Option<Point> }
 
-#[derive(Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
 struct ExternalFleetShip {
     #[serde(rename = "i")]
     id: i64,
@@ -1507,6 +1507,10 @@ pub(super) struct OwnedFreeplayFleet {
     unity_history: Option<UnityFreeplayHistory>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     unity_vacancies: Option<UnityFreeplayVacancies>,
+    /// Legacy FleetShip exports may omit counters entirely. Keep the dead
+    /// hull identities even when they have no squad slot or statistics.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unity_unrecorded_losses: Vec<ExternalFleetShip>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     native_supply: Option<[i32; 2]>,
     #[serde(skip)]
@@ -1829,7 +1833,8 @@ impl OwnedFreeplayFleet {
             super::unity_library_progress::read_json(files.squads, 16 * 1024 * 1024)?;
         let mut imported = Self {
             schema_version: 1, squads: Vec::new(), reserve: Vec::new(),
-            unity_history: None, unity_vacancies: None, native_supply: None, highest_saved_squad_id: 0,
+            unity_history: None, unity_vacancies: None, unity_unrecorded_losses: Vec::new(),
+            native_supply: None, highest_saved_squad_id: 0,
             lost_hulls: HashSet::new(), retired_squads: BTreeMap::new(),
             reset_hulls: BTreeMap::new(), hull_names: BTreeMap::new(),
         };
@@ -1858,6 +1863,10 @@ impl OwnedFreeplayFleet {
         if !casualties.is_empty() {
             imported.unity_vacancies = Some(UnityFreeplayVacancies { after_battle: 0, squads: casualties });
         }
+        imported.unity_unrecorded_losses = fleet.values().filter(|ship|
+            ship.dead == 1 && !history.fleet_ships.contains_key(&ship.id))
+            .copied().collect();
+        imported.unity_unrecorded_losses.sort_unstable_by_key(|ship| ship.id);
         imported.unity_history = history.has_records().then_some(history);
         let assigned = imported.squads.iter().flat_map(|squad| &squad.ships)
             .filter_map(|ship| ship.fleet_id).collect::<HashSet<_>>();
@@ -1882,6 +1891,22 @@ impl OwnedFreeplayFleet {
                     "this library already has a different imported FreePlay fleet").into());
             }
             let mut upgraded = false;
+            // A later export may include counters for these same ships.
+            // A typed identity remains valid with or without those records.
+            let mut old_losses = existing.unity_unrecorded_losses.iter()
+                .map(|ship| (ship.id, ship.kind)).collect::<BTreeMap<_, _>>();
+            for &ship in &imported.unity_unrecorded_losses {
+                match old_losses.insert(ship.id, ship.kind) {
+                    Some(kind) if kind != ship.kind =>
+                        return Err(invalid("imported FreePlay casualty changed ship class").into()),
+                    Some(_) => {},
+                    None => {
+                        existing.unity_unrecorded_losses.push(ship);
+                        upgraded = true;
+                    }
+                }
+            }
+            existing.unity_unrecorded_losses.sort_unstable_by_key(|ship| ship.id);
             if existing.unity_history.is_none() && imported.unity_history.is_some() {
                 existing.unity_history = imported.unity_history.take();
                 upgraded = true;
@@ -1989,7 +2014,7 @@ impl OwnedFreeplayFleet {
             return Err(invalid("invalid native FreePlay fleet schema or size"));
         }
         if self.native_supply.is_some_and(|caps| self.unity_history.is_some() || self.unity_vacancies.is_some() ||
-            caps.into_iter().any(|cap| cap <= 0))
+            !self.unity_unrecorded_losses.is_empty() || caps.into_iter().any(|cap| cap <= 0))
         {
             return Err(invalid("native FreePlay fleet has invalid starting supply"));
         }
@@ -2028,6 +2053,16 @@ impl OwnedFreeplayFleet {
         }
         if let Some(vacancies) = &self.unity_vacancies {
             vacancies.validate(self, &assigned, catalog)?;
+        }
+        if self.unity_unrecorded_losses.len() > 32768 ||
+            self.unity_unrecorded_losses.windows(2).any(|pair| pair[0].id >= pair[1].id) ||
+            self.unity_unrecorded_losses.iter().any(|ship|
+                ship.id <= 0 || ship.id == i64::MAX || ship.dead != 1 || assigned.contains(&ship.id) ||
+                catalog.by_type(ship.kind).is_none() ||
+                self.unity_history.as_ref().and_then(|history| history.fleet_ships.get(&ship.id))
+                    .is_some_and(|record| record.dead != 1 || record.ship_type != ship.kind))
+        {
+            return Err(invalid("invalid original FreePlay casualty identities"));
         }
         Ok(())
     }
@@ -2141,10 +2176,12 @@ impl OwnedFreeplayFleet {
         let mut seen = HashSet::new();
         let mut progress = ImportedFreeplayProgress::default();
         let mut vacancies = self.unity_vacancies.take();
+        let mut reset_factions = [false; 2];
         for (number, path) in battles {
             if vacancies.as_ref().is_some_and(|data| number > data.after_battle) {
                 progress.imported_vacancies += self.restore_unity_vacancies(
                     &vacancies.take().expect("historical FreePlay casualties are pending"),
+                    reset_factions,
                 );
             }
             if let Some(reset) = read_faction_reset(&path)? {
@@ -2154,6 +2191,7 @@ impl OwnedFreeplayFleet {
                 let reissued = self.apply_faction_reset(&reset, &progress, catalog)?;
                 progress.reissued_hulls += reissued;
                 progress.faction_resets += 1;
+                reset_factions[(reset.side - 1) as usize] = true;
                 continue;
             }
             let edit = super::unity_library_progress::read_json::<FreeplaySquadEditRecord>(
@@ -2189,14 +2227,20 @@ impl OwnedFreeplayFleet {
             }
         }
         if let Some(data) = vacancies {
-            progress.imported_vacancies += self.restore_unity_vacancies(&data);
+            progress.imported_vacancies += self.restore_unity_vacancies(&data, reset_factions);
         }
         Ok(progress)
     }
 
-    fn restore_unity_vacancies(&mut self, data: &UnityFreeplayVacancies) -> usize {
+    fn restore_unity_vacancies(
+        &mut self, data: &UnityFreeplayVacancies, reset_factions: [bool; 2],
+    ) -> usize {
         let mut restored = 0;
         for saved in &data.squads {
+            // Reimport may find previously unknown casualty slots after an
+            // archived faction reset. Their identities remain in history,
+            // and their old formations must stay out of the live fleet.
+            if reset_factions[(saved.template.side - 1) as usize] { continue; }
             let mut template = saved.template.clone();
             let id = template.id.expect("imported casualties have a saved squad ID");
             let all_vacant = template.ships.len() == saved.dead_ids.len();
@@ -2478,7 +2522,9 @@ impl OwnedFreeplayFleet {
     }
 
     fn knows_hull(&self, id: i64) -> bool {
-        self.reset_hulls.contains_key(&id) || self.lost_hulls.contains(&id) || self.reserve.iter().any(|ship| ship.id == id) ||
+        self.reset_hulls.contains_key(&id) || self.lost_hulls.contains(&id) ||
+            self.unity_unrecorded_losses.binary_search_by_key(&id, |ship| ship.id).is_ok() ||
+            self.reserve.iter().any(|ship| ship.id == id) ||
             self.squads.iter().flat_map(|squad| &squad.ships).any(|ship| ship.fleet_id == Some(id)) ||
             self.unity_history.as_ref().is_some_and(|history| history.fleet_ships.contains_key(&id))
     }
@@ -2515,6 +2561,8 @@ impl OwnedFreeplayFleet {
             known.extend(history.fleet_ships.iter().filter(|(_, ship)| known_kind(ship.ship_type))
                 .map(|(&id, ship)| (id, (ship.ship_type, if ship.dead == 1 { "Lost" } else { "Owned" }))));
         }
+        known.extend(self.unity_unrecorded_losses.iter().filter(|ship| known_kind(ship.kind))
+            .map(|ship| (ship.id, (ship.kind, "Lost"))));
         known.extend(progress.fleet_ships.iter().filter(|(_, ship)| ship.side == side)
             .map(|(&id, ship)| (id, (ship.ship_type, if ship.lost { "Lost" } else { "Owned" }))));
         known.extend(self.reserve.iter().filter(|ship| known_kind(ship.kind))
@@ -2666,6 +2714,7 @@ impl OwnedFreeplayFleet {
     ) -> impl Iterator<Item = (i64, u8)> + 'a {
         self.unity_history.iter().flat_map(|history| history.fleet_ships.iter())
             .map(|(&id, ship)| (id, ship.ship_type))
+            .chain(self.unity_unrecorded_losses.iter().map(|ship| (ship.id, ship.kind)))
             .chain(progress.fleet_ships.iter().map(|(&id, ship)| (id, ship.ship_type)))
             .chain(self.reset_hulls.iter().map(|(&id, &kind)| (id, kind)))
     }
@@ -3483,7 +3532,8 @@ impl StockStartingSettings {
         }
         Ok(OwnedFreeplayFleet {
             schema_version: 1, squads: Vec::new(), reserve,
-            unity_history: None, unity_vacancies: None, native_supply: Some(self.supply_capacity), highest_saved_squad_id: 0,
+            unity_history: None, unity_vacancies: None, unity_unrecorded_losses: Vec::new(),
+            native_supply: Some(self.supply_capacity), highest_saved_squad_id: 0,
             lost_hulls: HashSet::new(), retired_squads: BTreeMap::new(),
             reset_hulls: BTreeMap::new(), hull_names: BTreeMap::new(),
         })
