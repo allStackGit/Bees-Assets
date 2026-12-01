@@ -13,7 +13,7 @@ const {tinyBrainsProfiles,tinyBrainsImports,supportsTinyBrainsProfile,
     tinyBrainsDeviceForLease}=require('./experiment_hub_tinybrains_adapter');
 const {approvedCourierLineages}=require('./experiment_hub_courier_adapter');
 const {evaluationPolicy,monitoringPolicy,compatibleMonitoringStop,activeEvaluation,
-       evaluationEvidence,evaluationFailure,evaluationRules,evaluationComplete,suiteIds,supportsEvaluation}=
+       evaluationEvidence,evaluationFailure,evaluationRules,evaluationComplete,suiteIds,supportsEvaluation,requiredEvaluationSuiteSets}=
     require('./experiment_hub_evaluation');
 const {ProgressHistory}=require('./experiment_hub_history');
 const {EvaluationHistory}=require('./experiment_hub_evaluation_history');
@@ -3158,17 +3158,8 @@ class ExperimentHub {
                 .find(candidate=>candidate.suite_id===suiteId);
             const frozenSuite=rule.suite_sha256||
                 job.evaluation_suite_definitions?.[rule.suite_id];
-            const rules=evaluationRules(policy);
-            // Monitoring-only suites with different update or clock
-            // intervals can be polled independently. Shared schedules and
-            // every success-gated policy retain same-checkpoint batching.
-            const schedule=entry=>JSON.stringify([
-                entry.every_n_checkpoints||policy.every_n_checkpoints||1,
-                entry.min_minutes_between_evaluations||
-                    policy.min_minutes_between_evaluations||null,
-            ]);
-            const independentCadences=job.evaluation_monitor&&!job.evaluation_stop&&
-                rules.length>1&&new Set(rules.map(schedule)).size>1;
+            const requiredSet=requiredEvaluationSuiteSets(job)
+                .find(set=>set.includes(suiteId));
             return {job_id:job.id,dispatch_id:job.dispatch_id,
                 artifact_lineage_root_id:job.artifact_lineage_root_id||job.id,
                 ...(frozenSuite?{suite_sha256:frozenSuite}:{}),
@@ -3203,8 +3194,7 @@ class ExperimentHub {
                     ...(job.evaluation_monitor.include_baseline===false
                         ?{include_baseline:false}:{}),
                 }:{}),
-                required_suite_ids:independentCadences?[suiteId]:
-                    rules.map(candidate=>candidate.suite_id)};
+                required_suite_ids:requiredSet};
         });
     }
     hasPendingFinalEvaluations(jobId=null) {
