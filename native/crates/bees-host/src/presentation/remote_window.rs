@@ -249,6 +249,7 @@ struct RemoteArtwork {
     raster: NativeSoftwareRenderer,
     ships: HashSet<i64>,
     selected_ships: HashSet<i64>,
+    attack_markers: Vec<(Pose, f32)>,
     projectiles: HashSet<i64>,
     asteroids: HashSet<i64>,
     fire_tanks: HashSet<i64>,
@@ -266,7 +267,8 @@ impl RemoteArtwork {
         };
         Ok(Self {
             raster: NativeSoftwareRenderer::new(FIELD, HEIGHT, map)?,
-            ships: HashSet::new(), selected_ships: HashSet::new(), projectiles: HashSet::new(),
+            ships: HashSet::new(), selected_ships: HashSet::new(), attack_markers: Vec::new(),
+            projectiles: HashSet::new(),
             asteroids: HashSet::new(), fire_tanks: HashSet::new(),
             shot_first_seen: HashMap::new(),
             episode: None, fog_enabled: false,
@@ -283,6 +285,7 @@ impl RemoteArtwork {
              show_art: bool, finale_reveal: bool, selected: &[i64]) {
         self.ships.clear();
         self.selected_ships.clear();
+        self.attack_markers.clear();
         self.selected_ships.extend(state["squads"].as_array().into_iter().flatten()
             .filter(|squad| squad["controllable"] == true &&
                 squad["owner"]["squad_id"].as_i64().is_some_and(|id| selected.contains(&id)))
@@ -456,6 +459,9 @@ impl RemoteArtwork {
             let aiming_eyes = ship["weapon_eye_aiming_mask"].as_u64()
                 .and_then(|mask| u8::try_from(mask).ok()).unwrap_or(0);
             let pose = Pose { position: point, rotation_degrees: visual.heading(ship, fraction) };
+            if let Some(age) = ship["attack_marker_age_seconds"].as_f64() {
+                self.attack_markers.push((pose, age as f32));
+            }
             if let Some(draws) = self.raster.remote_ship_art(RemoteShipArt {
                 ship_type: kind,
                 pose,
@@ -568,6 +574,9 @@ impl RemoteArtwork {
                     stats.weapon_targeting_marker_draws += u64::from(self.raster.draw_weapon_targeting_marker(point));
                 }
             }
+        }
+        for &(pose, age) in &self.attack_markers {
+            stats.command_target_draws += u64::from(self.raster.draw_attack_target_marker(pose, age));
         }
         let (candidates, opaque, blended) = self.raster.remote_raster_counts();
         stats.sprite_candidate_pixels += candidates;
@@ -2740,11 +2749,6 @@ fn draw(pixels: &mut [u32], state: Option<&Value>, camera: Option<NativeCamera>,
             }
         }
         let highlighted = &artwork.selected_ships;
-        let command_targets: HashSet<i64> = state["squads"].as_array().into_iter().flatten()
-            .filter(|s|s["controllable"]==true &&
-                s["owner"]["squad_id"].as_i64().is_some_and(|id|selected.contains(&id)))
-            .flat_map(|s|s["command_targets"].as_array().into_iter().flatten())
-            .filter_map(Value::as_i64).collect();
         for ship in state["ships"].as_array().into_iter().flatten() {
             let Some(point)=visual.position(ship, 0, fraction) else { continue };
             let center=screen(camera,point);
@@ -2794,14 +2798,19 @@ fn draw(pixels: &mut [u32], state: Option<&Value>, camera: Option<NativeCamera>,
                      (center.0-10+(20.0*(health/maximum).clamp(0.0,1.0)) as i32,center.1+14),
                      color);
             }
-            if command_targets.contains(&ship["id"].as_i64().unwrap_or(-1)) {
-                let (x,y)=center;
-                let marker=0xffba6d;
-                line(pixels,(x-11,y),(x,y-11),marker);
-                line(pixels,(x,y-11),(x+11,y),marker);
-                line(pixels,(x+11,y),(x,y+11),marker);
-                line(pixels,(x,y+11),(x-11,y),marker);
-                combat_hud_draws[3]+=1;
+            if !show_art {
+                if let Some(age) = ship["attack_marker_age_seconds"].as_f64()
+                    .filter(|age| (0.0..f64::from(bees_gameplay::level_events::PLAYER_ATTACK_MARKER_SECONDS)).contains(age))
+                {
+                    let (x, y) = center;
+                    let radius = if (age * 2.0).floor() as usize % 2 == 0 { 11 } else { 9 };
+                    let color = 0xffba6d;
+                    line(pixels, (x-radius,y), (x,y-radius), color);
+                    line(pixels, (x,y-radius), (x+radius,y), color);
+                    line(pixels, (x+radius,y), (x,y+radius), color);
+                    line(pixels, (x,y+radius), (x-radius,y), color);
+                    combat_hud_draws[3] += 1;
+                }
             }
             if let Some(loaded)=ship["striker_bomb_ready"].as_bool() {
                 line(pixels,(center.0+12,center.1-9),(center.0+17,center.1-9),

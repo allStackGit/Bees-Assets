@@ -348,9 +348,17 @@ pub struct NativeRenderWorldView<'a> {
     pub commands: &'a NativeSquadCommandDirector,
     pub player_authority: &'a dyn NativePlayerAuthority,
     pub pending_notifications: &'a [NativeLevelNotification],
+    pub player_attack_markers: &'a std::collections::BTreeMap<(i32, i64), u64>,
 }
 
 impl<'a> NativeRenderWorldView<'a> {
+    pub(crate) fn attack_marker_age(&self, side: i32, ship_id: i64) -> Option<f32> {
+        if self.terminal_result.is_some() { return None; }
+        let tick = *self.player_attack_markers.get(&(side, ship_id))?;
+        let age = self.tick.checked_sub(tick)? as f32 * self.fixed_step_seconds;
+        (age < bees_gameplay::level_events::PLAYER_ATTACK_MARKER_SECONDS).then_some(age)
+    }
+
     pub fn active_campaign_briefing(&self) -> Option<(i32, u32)> {
         if self.terminal_result.is_some() { return None; }
         let (sequence, cue) = self.campaign_dialogue?;

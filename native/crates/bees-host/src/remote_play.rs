@@ -3525,8 +3525,14 @@ fn current_state(
         let render_position = finale_focus
             .and_then(|_| view.player_authority.pluto_finale_ship_position(ship.entity_id))
             .unwrap_or(body.motion.position);
+        let attack_marker_age = if spectator || view.player_attack_markers.is_empty() {
+            None
+        } else {
+            view.attack_marker_age(side, ship.entity_id)
+        };
+        measurements.command_target_markers_projected += u64::from(attack_marker_age.is_some());
         let render_offset = render_position - body.motion.position;
-        Some(json!({
+        let mut snapshot = json!({
             "id": ship.entity_id,
             "side": ship.side, "ship_type": ship.ship_type,
             "weapons": weapons,
@@ -3606,7 +3612,11 @@ fn current_state(
             // remain friendly in the remote view but never become selectable.
             "friendly": ship.side == side,
             "owned": owned, "discovered": discovered,
-        }))
+        });
+        if let Some(age) = attack_marker_age {
+            snapshot["attack_marker_age_seconds"] = json!(age);
+        }
+        Some(snapshot)
     }).collect();
     // The local native Codex records genuinely encountered ship classes
     // in non-campaign matches. A remote client can retain only these
@@ -3745,8 +3755,8 @@ fn current_state(
         let command = if owned { view.commands.current_kind(owner)
             .map(|kind| format!("{kind:?}")) } else { None };
         let permissions = view.player_authority.player_permissions(owner);
-        // Same MarkTargets rule as the local renderer, restricted to
-        // already disclosed live hulls. Never serialize hidden enemy IDs.
+        // The optional Python client links selected squads to their live
+        // orders using only already-disclosed hulls.
         let command_targets: Vec<_> = if owned &&
             view.commands.current_selection(owner).is_some_and(|selection|
                 matches!(selection.origin(),
@@ -3760,7 +3770,6 @@ fn current_state(
                 .into_iter().flat_map(|target| target.members.iter().copied())
                 .filter(|id| visible_ids.as_ref().map_or(true, |ids| ids.contains(id))).collect()
         } else { Vec::new() };
-        measurements.command_target_markers_projected += command_targets.len() as u64;
         Some(json!({
             "owner": owner, "side": squad.side, "owned": owned,
             "command_targets": command_targets,

@@ -445,6 +445,20 @@ def pack_projectile_clips(entries, *, one_shot=False):
     return data, len(entries)
 
 
+def pack_ship_effects():
+    data, count = pack(SHIP_EFFECT_IMAGES, ROOT, b"BSS1", False)
+    ppu, fps, loop, frames = source_sprite_clip("UI/commands.png", "UI/Targeting Squad.anim")
+    # The shared renderer uses this authored two-frame 2 FPS loop.
+    if fps != 2 or loop != 1 or len(frames) != 2:
+        raise ValueError("Unexpected source attack marker clip")
+    for kind, frame in enumerate(frames, start=count):
+        data.extend(struct.pack("<BHHH", kind, ppu, frame.width, frame.height))
+        packed_pixels(data, frame)
+    count += len(frames)
+    struct.pack_into("<H", data, 4, count)
+    return data, count
+
+
 def pack_carrier_decks():
     """Exact original thirteen carrier-deck overlays, from a 7x2 PNG.
 
@@ -667,9 +681,7 @@ def main():
         QUEEN_PART_IMAGES, ROOT / "Sprites/Ships/Parts", b"BSS1", False,
     )
     queen_explosion = pack_queen_explosion()
-    effects, effect_count = pack(
-        SHIP_EFFECT_IMAGES, ROOT, b"BSS1", False,
-    )
+    effects, effect_count = pack_ship_effects()
     projectiles, projectile_count = pack_projectiles()
     impacts, _ = pack_projectile_clips([
         (kind, f"Projectiles/{image}", f"Projectiles/Animations/{clip}")

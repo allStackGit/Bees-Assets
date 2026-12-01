@@ -255,10 +255,6 @@ pub struct NativeSoftwareRenderer {
     squad_tab_offset: usize,
     // Reused only for large selections; small squads need no hash allocation.
     selected_squad_lookup: HashSet<bees_hivemind::session::SquadLifetime>,
-    /// Reused UI dedup for actual player Aggressive/BombingRun targets.
-    /// Filled from the live command director before the existing ship
-    /// render pass, avoiding any additional ship loop or copied roster.
-    command_target_ship_ids: HashSet<i64>,
     /// Cache exact source-mask recolors by (ship class, SavedSquad RGB).
     /// Shared physical templates and PPO workers never allocate here.
     custom_ship_art: HashMap<(u8, [u8; 3]), Arc<NativeSprite>>,
@@ -1434,7 +1430,6 @@ impl NativeSoftwareRenderer {
             selection: NativeSquadSelection::default(),
             squad_tab_offset: 0,
             selected_squad_lookup: HashSet::new(),
-            command_target_ship_ids: HashSet::new(),
             custom_ship_art: HashMap::new(), animated_ship_art: HashMap::new(),
             carrier_deck_match_cache: HashMap::new(),
             colored_ship_remains: HashMap::new(),
@@ -2077,6 +2072,31 @@ impl NativeSoftwareRenderer {
         if !aiming { return sprite; }
         static AIMING: OnceLock<NativeSprite> = OnceLock::new();
         AIMING.get_or_init(|| sprite.with_tint([242, 63, 67]))
+    }
+
+    pub(super) fn draw_attack_target_marker(&mut self, hull: Pose, age: f32) -> bool {
+        if !age.is_finite() || !(0.0..bees_gameplay::level_events::PLAYER_ATTACK_MARKER_SECONDS).contains(&age) {
+            return false;
+        }
+        let frame = (age * 2.0).floor() as usize % 2;
+        if let Some(art) = source_ship_effects().and_then(|atlas| atlas.sprites[3 + frame].as_ref()) {
+            return self.draw_sprite(
+                &art.sprite, hull.position, hull.rotation_degrees.to_radians(),
+                self.camera.pixels_per_unit * 0.5 / art.pixels_per_unit, 1.0,
+            );
+        }
+        let (x, y) = self.project(hull.position);
+        let radius = if frame == 0 { 11.0 } else { 9.0 };
+        if x + radius < 0.0 || y + radius < 0.0 ||
+            x - radius >= self.width as f32 || y - radius >= self.height as f32
+        {
+            return false;
+        }
+        self.line(x - radius, y, x, y - radius, 0xffba6d);
+        self.line(x, y - radius, x + radius, y, 0xffba6d);
+        self.line(x + radius, y, x, y + radius, 0xffba6d);
+        self.line(x, y + radius, x - radius, y, 0xffba6d);
+        true
     }
 
     pub(super) fn draw_weapon_targeting_marker(&mut self, point: Vec2) -> bool {
@@ -3275,22 +3295,8 @@ impl NativeSoftwareRenderer {
         counts.ship_art_types_loaded = ship_art.map_or(0, |atlas| atlas.loaded);
         counts.ship_animation_clips_loaded =
             ship_animations.map_or(0, |atlas| atlas.loaded);
-        self.command_target_ship_ids.clear();
-        for &owner in self.selection.squads() {
-            let Some(selection) = view.commands.current_selection(owner) else { continue };
-            if !matches!(selection.origin(),
-                bees_gameplay::commands::NativeCommandOrigin::Local(local)
-                if local.source == bees_gameplay::commands::NativeLocalCommandSource::Player
-            ) || !matches!(selection.kind(),
-                bees_hivemind::dispatch::LocalCommandKind::Aggressive |
-                bees_hivemind::dispatch::LocalCommandKind::BombingRun)
-            {
-                continue;
-            }
-            let Some(enemy) = view.commands.selected_enemy(owner)
-                .and_then(|owner| view.roster.get(owner)) else { continue };
-            self.command_target_ship_ids.extend(enemy.members.iter().copied());
-        }
+        let attack_marker_side = view.player_authority.player_viewer_side()
+            .filter(|_| !view.player_attack_markers.is_empty());
         let finale_staging = view.player_authority.player_viewer_side()
             .is_some_and(|side| view.pluto_finale_focus_for(side).is_some());
         for (ship, body) in view.combat.render_ships() {
@@ -3481,18 +3487,8 @@ impl NativeSoftwareRenderer {
                 self.line(x + 5.0, y - 21.0, x, y - 26.0, marker);
                 self.line(x, y - 26.0, x - 5.0, y - 21.0, marker);
             }
-            if self.command_target_ship_ids.contains(&ship.entity_id) {
-                // Source Squad.MarkTargets shows each surviving enemy
-                // ship targeted by a player Aggressive/BombingRun order.
-                // Draw in the existing culled ship pass and use actual
-                // physical positions; do not maintain a target overlay
-                // whose contents can outlive a command or squad.
-                let marker = 0xffba6d;
-                self.line(x - 11.0, y, x, y - 11.0, marker);
-                self.line(x, y - 11.0, x + 11.0, y, marker);
-                self.line(x + 11.0, y, x, y + 11.0, marker);
-                self.line(x, y + 11.0, x - 11.0, y, marker);
-                counts.command_target_markers += 1;
+            if let Some(age) = attack_marker_side.and_then(|side| view.attack_marker_age(side, ship.entity_id)) {
+                counts.command_target_markers += usize::from(self.draw_attack_target_marker(pose, age));
             }
             // Source Striker.LoadedIndicator follows its persistent
             // ship-owned Bomb readiness, not the current command or

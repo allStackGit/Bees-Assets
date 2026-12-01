@@ -2079,6 +2079,7 @@ where
             player_authority: &world.state.metadata,
             pending_notifications:
                 world.state.events.pending_notifications(),
+            player_attack_markers: world.state.events.player_attack_markers(),
         })
     }
 

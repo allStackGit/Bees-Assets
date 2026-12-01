@@ -5,6 +5,8 @@
 //! scheduler, reward model or a substitute for the Unity/MA-POCA adapter.
 //! All mutable scratch is reused per Level, never process-global.
 
+use std::collections::BTreeMap;
+
 use bees_hivemind::session::{HiveMindSession, SquadLifetime, StrategyReceipt};
 use bees_hivemind::outcomes::OutcomeBatch;
 use bees_sim::combat_world::{CombatEvent, CombatWorld, CombatRecoveryView};
@@ -396,6 +398,9 @@ pub(crate) struct NativeLevelEventRecoveryPrepared {
     delivery: NativeLevelDeliveryCheckpoint,
 }
 
+/// Eight source checks retain the animation, and the ninth releases it.
+pub const PLAYER_ATTACK_MARKER_SECONDS: f32 = 9.0 * 0.25;
+
 pub struct NativeLevelEventProcessor {
     roster: NativeSquadRoster,
     commands: NativeSquadCommandDirector,
@@ -415,6 +420,8 @@ pub struct NativeLevelEventProcessor {
     /// The native UI can show transient feedback without storing gameplay
     /// state or replaying the durable outbox.
     last_reinforcement_tick: Option<u64>,
+    /// Transient attack confirmation, indexed by viewer side and live hull ID.
+    player_attack_markers: BTreeMap<(i32, i64), u64>,
     episode: NativeEpisodeRewardCoordinator,
     group_delivery: Option<NativeGroupRewardDelivery>,
     next_tick: u64,
@@ -537,6 +544,7 @@ impl NativeLevelEventProcessor {
         self.peak_pending_notifications = staged.delivery.peak_pending_notifications;
         self.reinforcement_arrivals = staged.delivery.reinforcement_arrivals;
         self.last_reinforcement_tick = staged.delivery.last_reinforcement_tick;
+        self.player_attack_markers.clear();
         self.next_local_command_sequence = staged.delivery.next_local_command_sequence;
         self.last_advanced_command_tick = staged.delivery.last_advanced_command_tick;
         self.last_published_timed_tick = staged.delivery.last_published_timed_tick;
@@ -572,6 +580,7 @@ impl NativeLevelEventProcessor {
             peak_pending_notifications: 0,
             reinforcement_arrivals: NativeReinforcementArrivals::default(),
             last_reinforcement_tick: None,
+            player_attack_markers: BTreeMap::new(),
             episode,
             group_delivery: None,
             next_tick: 1,
@@ -874,12 +883,31 @@ impl NativeLevelEventProcessor {
             is_carrier_squad: input.is_carrier_squad,
             weapons: input.weapons, enemies: input.enemies,
         });
-        self.commands.activate_local_selection(
+        let attacker = squad.owner;
+        let enemy = squad.enemy.as_ref().map(|enemy| enemy.owner);
+        let result = self.commands.activate_local_selection(
             world, navigation, random, squad, friendlies, settings, selection, action, bombing_input,
         ).map_err(|error| {
             self.failed = true;
             NativeLevelEventError::Commands(error)
-        })
+        })?;
+        use bees_hivemind::dispatch::LocalCommandKind;
+        if source == NativeLocalCommandSource::Player &&
+            matches!(&result, Activation::Applied {
+                command: LocalCommandKind::Aggressive | LocalCommandKind::BombingRun | LocalCommandKind::Charge, ..
+            })
+        {
+            if let Some((attacker, target)) = self.roster.get(attacker)
+                .zip(enemy.and_then(|target| self.roster.get(target)))
+            {
+                for &ship_id in &target.members {
+                    if world.ship_body(ship_id).is_some_and(|body| body.active) {
+                        self.player_attack_markers.insert((attacker.side, ship_id), tick);
+                    }
+                }
+            }
+        }
+        Ok(result)
     }
 
     /// Preserve an old command's finalization inside the Level outbox
@@ -1202,6 +1230,10 @@ impl NativeLevelEventProcessor {
 
     pub fn reinforcement_arrivals(&self) -> NativeReinforcementArrivals {
         self.reinforcement_arrivals
+    }
+
+    pub fn player_attack_markers(&self) -> &BTreeMap<(i32, i64), u64> {
+        &self.player_attack_markers
     }
 
     pub fn last_reinforcement_tick(&self) -> Option<u64> {
@@ -2217,6 +2249,10 @@ impl NativeLevelEventProcessor {
         )?;
         self.next_tick = self.next_tick.checked_add(1)
             .expect("monotonic native Level tick exhausted");
+        self.player_attack_markers.retain(|&(_, ship_id), tick| {
+            completed_tick.saturating_sub(*tick) as f32 * dt_seconds < PLAYER_ATTACK_MARKER_SECONDS &&
+                world.ship_body(ship_id).is_some_and(|body| body.active)
+        });
         self.last_finalized = reward.finalized;
         Ok(NativeLevelTick {
             squad_changes: &self.changes,

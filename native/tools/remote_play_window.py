@@ -1918,11 +1918,9 @@ class RemoteBattleWindow:
             sid for squad in state["squads"] if squad["owner"] in selected
             for sid in squad["members"]
         }
-        # The host discloses only actual visible enemy hull IDs currently
-        # marked by the shared aggressive/bombing command director. Render
-        # the same live targets without running a second target selector.
+        # Draw direction lines for selected squads' already visible targets.
+        # The separate attack pulse is timed by the host for all viewers.
         visible_ships = {ship["id"]: ship for ship in state["ships"]}
-        marked_targets = set()
         for squad in state["squads"]:
             if squad["owner"] not in selected:
                 continue
@@ -1930,7 +1928,6 @@ class RemoteBattleWindow:
                        if ship_id in visible_ships]
             if not targets:
                 continue
-            marked_targets.update(ship["id"] for ship in targets)
             members = [visible_ships[ship_id] for ship_id in squad["members"]
                        if ship_id in visible_ships]
             if members:
@@ -2026,10 +2023,12 @@ class RemoteBattleWindow:
                     left-8, top-8, right+8, bottom+8,
                     outline="#ffffff", dash=(4, 3), width=2,
                 )
-            if ship["id"] in marked_targets:
-                self.canvas.create_rectangle(
-                    left-4, top-4, right+4, bottom+4,
-                    outline=ENEMY, dash=(3, 2), width=2)
+            attack_age = ship.get("attack_marker_age_seconds")
+            if isinstance(attack_age, (int, float)) and 0.0 <= attack_age < 2.25:
+                radius = 11 if int(attack_age * 2) % 2 == 0 else 9
+                self.canvas.create_polygon(
+                    x-radius, y, x, y-radius, x+radius, y, x, y+radius,
+                    fill="", outline=ENEMY, width=2)
             if ship["id"] == protected_id or ship["id"] in rescue_ship_ids:
                 self.canvas.create_rectangle(left-5, top-5, right+5, bottom+5,
                                              outline=MINERAL, dash=(4, 3), width=2)
