@@ -32,6 +32,7 @@ pub struct StepCounts {
     /// Exact lookup operations omitted during this physical tick.
     pub navigation_lookups_skipped: u64,
     pub steering_lookups_skipped: u64,
+    pub game_velocity_preserved_steps: u64,
     /// Count of existing empty weapon holders omitted from the two
     /// physical mounted-weapon ownership sweeps this fixed tick.
     pub unarmed_weapon_holders_skipped: u64,
@@ -112,6 +113,8 @@ pub struct Measurements {
     pub navigation_lookups_skipped: u64,
     #[serde(default)]
     pub steering_lookups_skipped: u64,
+    #[serde(default)]
+    pub game_velocity_preserved_steps: u64,
     /// Existing zero-mount weapon holders omitted from every fixed step's
     /// mounted weapon and range passes, not inferred CPU utilization.
     #[serde(default)]
@@ -210,6 +213,7 @@ impl Default for Measurements {
             integrated_bodies: 0,
             navigation_lookups_skipped: 0,
             steering_lookups_skipped: 0,
+            game_velocity_preserved_steps: 0,
             unarmed_weapon_holders_skipped: 0,
             capability_cooldown_owners_advanced: 0,
             capability_cooldown_owners_skipped: 0,
@@ -301,6 +305,7 @@ impl Measurements {
         self.integrated_bodies += counts.integrated_bodies;
         self.navigation_lookups_skipped += counts.navigation_lookups_skipped;
         self.steering_lookups_skipped += counts.steering_lookups_skipped;
+        self.game_velocity_preserved_steps += counts.game_velocity_preserved_steps;
         self.unarmed_weapon_holders_skipped += counts.unarmed_weapon_holders_skipped;
         self.capability_cooldown_owners_advanced += counts.capability_cooldown_owners_advanced;
         self.capability_cooldown_owners_skipped += counts.capability_cooldown_owners_skipped;
@@ -387,6 +392,7 @@ impl Measurements {
         self.integrated_bodies += other.integrated_bodies;
         self.navigation_lookups_skipped += other.navigation_lookups_skipped;
         self.steering_lookups_skipped += other.steering_lookups_skipped;
+        self.game_velocity_preserved_steps += other.game_velocity_preserved_steps;
         self.unarmed_weapon_holders_skipped += other.unarmed_weapon_holders_skipped;
         self.capability_cooldown_owners_advanced += other.capability_cooldown_owners_advanced;
         self.capability_cooldown_owners_skipped += other.capability_cooldown_owners_skipped;

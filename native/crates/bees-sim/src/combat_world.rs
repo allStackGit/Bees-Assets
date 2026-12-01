@@ -50,7 +50,7 @@ use crate::movement::ShipMotion;
 use crate::navigation_clearance::NavigationClearance;
 use crate::navigation_runtime::NavigationRuntime;
 use crate::navigation::NavigationRasterCounts;
-use crate::navigation_movement::{GameMovementProfile, GameShipSteering};
+use crate::navigation_movement::{rocket_flare_bank_for_turn, GameMovementProfile, GameShipSteering};
 use crate::movement::MotionUpdate;
 use crate::navigation_search::NavigationSearch;
 use crate::navigation_requests::{
@@ -886,6 +886,8 @@ struct SupportZoneCheckpoint {
 #[serde(deny_unknown_fields)]
 struct CombatWorldMovementCheckpoint {
     steering: HashMap<i64, GameShipSteering>,
+    #[serde(default)]
+    movement_refresh_phase: u8,
     point_orders_pending: HashMap<i64, GamePointOrder>,
     point_orders_latest: HashMap<i64, GamePointOrder>,
     ship_bounds_overrides: HashSet<i64>,
@@ -1110,6 +1112,7 @@ pub struct CombatWorld {
     pending_player_scout_beacons: Vec<i64>,
     navigation_requests: NavigationRequests,
     game_ship_steering: HashMap<i64, GameShipSteering>,
+    movement_refresh_phase: u8,
     ship_bounds_overrides: HashSet<i64>,
     lethal_static_obstacle_ids: HashSet<i64>,
     static_stay_counts: HashMap<i64, u8>,
@@ -1362,6 +1365,7 @@ impl CombatWorld {
             pending_player_scout_beacons: Vec::new(),
             navigation_requests: NavigationRequests::new(),
             game_ship_steering: HashMap::new(),
+            movement_refresh_phase: 0,
             ship_bounds_overrides: HashSet::new(),
             lethal_static_obstacle_ids: HashSet::new(),
             static_stay_counts: HashMap::new(),
@@ -1852,6 +1856,7 @@ impl CombatWorld {
             automatic_weapon_measurements: self.automatic_weapon_measurements,
             movement: CombatWorldMovementCheckpoint {
                 steering: self.game_ship_steering.clone(),
+                movement_refresh_phase: self.movement_refresh_phase,
                 point_orders_pending: self.pending_game_point_orders.clone(),
                 point_orders_latest: self.latest_game_point_orders.clone(),
                 ship_bounds_overrides: self.ship_bounds_overrides.clone(),
@@ -2317,7 +2322,7 @@ impl CombatWorld {
         let registered_ship = |id: i64| {
             id > 0 && ship_by_id.contains_key(&id)
         };
-        if movement.steering.iter().any(|(&id, steer)|
+        if movement.movement_refresh_phase >= 10 || movement.steering.iter().any(|(&id, steer)|
             !registered_ship(id) || !steer.valid_recovery()
         ) ||
             movement.point_orders_pending.iter().any(|(&id, order)|
@@ -2606,6 +2611,7 @@ impl CombatWorld {
         self.expired_asteroid_ids = pools.expired_asteroid_ids;
         let movement = snapshot.movement;
         self.game_ship_steering = movement.steering;
+        self.movement_refresh_phase = movement.movement_refresh_phase;
         self.pending_game_point_orders = movement.point_orders_pending;
         self.latest_game_point_orders = movement.point_orders_latest;
         self.ship_bounds_overrides = movement.ship_bounds_overrides;
@@ -3693,13 +3699,13 @@ impl CombatWorld {
     /// Only the selected banks should be visible instead of a target heading.
     pub fn ship_rocket_flare_bank(&self, ship_id: i64, motion: &ShipMotion) -> Option<u8> {
         if !motion.is_moving { return None; }
-        let heading = if motion.is_policy_controlled && !motion.user_controlled {
-            (motion.movement_direction < 360).then_some(f32::from(motion.movement_direction))
-        } else {
-            self.game_ship_steering.get(&ship_id).and_then(|steering| steering.movement_heading(motion))
-        };
-        let angle = heading.map_or(0.0, |heading| crate::geometry::delta_angle(motion.rotation_degrees, heading));
-        Some(if angle < -5.0 { 1 } else if angle > 5.0 { 2 } else { 0 })
+        if motion.is_policy_controlled && !motion.user_controlled {
+            let angle = if motion.movement_direction < 360 {
+                crate::geometry::delta_angle(motion.rotation_degrees, f32::from(motion.movement_direction))
+            } else { 0.0 };
+            return Some(rocket_flare_bank_for_turn(angle));
+        }
+        Some(self.game_ship_steering.get(&ship_id).map_or(0, |steering| steering.rocket_flare_bank(motion)))
     }
 
     pub fn ship_is_pathfinding(&self, ship_id: i64) -> bool {
@@ -5963,6 +5969,9 @@ impl CombatWorld {
         // the active-ship pass runs: it can retire a request, but never
         // create a new steering controller or enqueue a path.
         let has_game_steering = !self.game_ship_steering.is_empty();
+        let next_movement_phase = (self.movement_refresh_phase + 1) % 10;
+        let refresh_game_velocity = next_movement_phase == 0;
+        let mut game_velocity_preserved_steps = 0;
         let has_navigation_paths = self.navigation_requests.has_active_paths();
         let mut navigation_lookups_skipped = 0_u64;
         let mut steering_lookups_skipped = 0_u64;
@@ -6024,7 +6033,10 @@ impl CombatWorld {
                                 .length_squared() < steering.profile.turning_radius.powi(2) {
                             self.game_bomb_measurements.bomber_contact_approach_steps += 1;
                         }
-                        steering.fixed_step_with_bomber_contact(&mut ship.motion, dt, bomber_contact);
+                        let (_, preserved) = steering.fixed_step_at(
+                            &mut ship.motion, dt, bomber_contact, refresh_game_velocity,
+                        );
+                        game_velocity_preserved_steps += u64::from(preserved);
                     }
                 } else {
                     steering_lookups_skipped += 1;
@@ -6091,6 +6103,7 @@ impl CombatWorld {
         // Ship insertion and retirement already maintain this exact active
         // population. Avoid an additional O(historical hulls) scan on every
         // fixed tick, including long battles with many retired ships.
+        self.movement_refresh_phase = next_movement_phase;
         Ok(StepCounts {
             active_ships: self.live_ship_total as u32,
             active_projectiles: self.total_active_projectiles() as u32,
@@ -6110,6 +6123,7 @@ impl CombatWorld {
             integrated_bodies: physics_counts.integrated_bodies,
             navigation_lookups_skipped,
             steering_lookups_skipped,
+            game_velocity_preserved_steps,
             // Exact current empty holders, not a guessed CPU or GPU gain.
             // Both weapon advancement and range refresh bypass these IDs.
             unarmed_weapon_holders_skipped: (self.ship_weapons.len() -

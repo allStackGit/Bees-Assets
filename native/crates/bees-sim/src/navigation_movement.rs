@@ -9,7 +9,7 @@
 use std::collections::VecDeque;
 
 use crate::geometry::{
-    heading_towards, ship_velocity, timed_ship_rotation, Vec2,
+    delta_angle, heading_towards, ship_velocity, Vec2,
 };
 use crate::movement::{MotionUpdate, ShipMotion};
 use crate::navigation_search::NavigationPath;
@@ -53,6 +53,12 @@ pub struct GameShipSteering {
     failed_path_retry_timer: Option<ScaledTimer>,
     /// One-second tracked A* repath gate, using the same scaled fixed step.
     tracked_replan_wait_seconds: f32,
+    /// Source Ship._maxSpeed, sampled only when steering writes velocity.
+    #[serde(default)]
+    velocity_speed: Option<f32>,
+    /// Flares use the error before applying the turn, even on a waypoint change.
+    #[serde(default)]
+    movement_flare_bank: Option<u8>,
 }
 
 impl GameShipSteering {
@@ -66,7 +72,9 @@ impl GameShipSteering {
         self.deferred_direct_destination.is_none_or(|point| point.is_finite()) &&
         self.failed_path_retry_timer.is_none_or(|timer| timer.valid_recovery()) &&
         self.tracked_replan_wait_seconds.is_finite() &&
-        self.tracked_replan_wait_seconds >= 0.0
+        self.tracked_replan_wait_seconds >= 0.0 &&
+        self.velocity_speed.is_none_or(|speed| speed.is_finite() && speed >= 0.0) &&
+        self.movement_flare_bank.is_none_or(|bank| bank <= 2)
     }
 
     pub fn new(profile: GameMovementProfile) -> Option<Self> {
@@ -78,6 +86,7 @@ impl GameShipSteering {
             deferred_direct_destination: None,
             path_failures: 0, failed_path_retry_timer: None,
             tracked_replan_wait_seconds: 0.0,
+            velocity_speed: None, movement_flare_bank: None,
         })
     }
 
@@ -95,7 +104,14 @@ impl GameShipSteering {
         self.tracked_replan_wait_seconds = 0.0;
     }
 
-    pub(crate) fn movement_heading(&self, motion: &ShipMotion) -> Option<f32> {
+    pub(crate) fn rocket_flare_bank(&self, motion: &ShipMotion) -> u8 {
+        self.movement_flare_bank.unwrap_or_else(|| {
+            self.movement_heading(motion).map_or(0, |heading|
+                rocket_flare_bank_for_turn(delta_angle(motion.rotation_degrees, heading)))
+        })
+    }
+
+    fn movement_heading(&self, motion: &ShipMotion) -> Option<f32> {
         if motion.has_target_coordinates {
             Some(heading_towards(motion.target_coordinates - motion.position))
         } else {
@@ -159,6 +175,7 @@ impl GameShipSteering {
         motion.has_target_coordinates = false;
         motion.target_coordinates = Vec2::ZERO;
         motion.stop_moving();
+        self.movement_flare_bank = None;
     }
 
     /// Unity MapBorder.OnTriggerEnter2D checks HasTargetDirection, not
@@ -299,6 +316,15 @@ impl GameShipSteering {
         dt: f32,
         selected_bomber_target_nearby: bool,
     ) -> MotionUpdate {
+        self.fixed_step_at(motion, dt, selected_bomber_target_nearby, true).0
+    }
+
+    /// A complete Level supplies its shared tenth-tick velocity refresh.
+    /// Return whether the ship retained its existing physical velocity.
+    pub(crate) fn fixed_step_at(
+        &mut self, motion: &mut ShipMotion, dt: f32,
+        selected_bomber_target_nearby: bool, refresh_velocity: bool,
+    ) -> (MotionUpdate, bool) {
         // Most game ships never follow a moving A* target. Keep their
         // fixed-step hot path free of needless cooldown arithmetic.
         if self.tracked_replan_wait_seconds > 0.0 {
@@ -307,7 +333,7 @@ impl GameShipSteering {
         }
         if !motion.mobile ||
             (motion.is_policy_controlled && !motion.user_controlled) {
-            return MotionUpdate::NotPolicyControlled;
+            return (MotionUpdate::NotPolicyControlled, false);
         }
         if !motion.cannot_change_movement_orders {
             if let Some(destination) = self.deferred_direct_destination.take() {
@@ -315,14 +341,22 @@ impl GameShipSteering {
             }
         }
         let Some(desired_heading) = self.movement_heading(motion) else {
-            return MotionUpdate::NotPolicyControlled;
+            return (MotionUpdate::NotPolicyControlled, false);
         };
         let old_rotation = motion.rotation_degrees;
-        motion.rotation_degrees = timed_ship_rotation(
-            motion.rotation_degrees, desired_heading,
-            motion.rotation_speed_degrees_per_second, dt,
-        );
-        motion.body_velocity = ship_velocity(motion.current_speed, motion.rotation_degrees);
+        let turn_error = delta_angle(old_rotation, desired_heading);
+        let turning = turn_error.abs() > 3.0;
+        self.movement_flare_bank = Some(rocket_flare_bank_for_turn(turn_error));
+        if turning {
+            motion.rotation_degrees += (dt * motion.rotation_speed_degrees_per_second).copysign(turn_error);
+        }
+        let preserve_velocity = !turning && !refresh_velocity &&
+            self.velocity_speed == Some(motion.current_speed) &&
+            motion.body_velocity.length_squared() > 0.0;
+        if !preserve_velocity {
+            self.velocity_speed = Some(motion.current_speed);
+            motion.body_velocity = ship_velocity(motion.current_speed, motion.rotation_degrees);
+        }
         motion.is_moving = true;
         if motion.has_target_coordinates &&
             (motion.target_coordinates - motion.position).length_squared() <
@@ -331,8 +365,12 @@ impl GameShipSteering {
             self.skip_close_waypoints(motion.position);
             self.advance_waypoint(motion);
         }
-        MotionUpdate::Applied {
+        (MotionUpdate::Applied {
             rotation_delta_degrees: motion.rotation_degrees - old_rotation,
-        }
+        }, preserve_velocity && motion.is_moving)
     }
+}
+
+pub(crate) fn rocket_flare_bank_for_turn(angle: f32) -> u8 {
+    if angle < -5.0 { 1 } else if angle > 5.0 { 2 } else { 0 }
 }
