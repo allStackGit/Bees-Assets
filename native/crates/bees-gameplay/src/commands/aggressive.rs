@@ -116,7 +116,7 @@ pub(super) struct AggressiveRun {
     target: NativeAttackTarget,
     pub(super) members: Vec<SquadFormationMember>,
     formation: SquadFormationOptions,
-    approach: NativeTargetApproach,
+    pub(super) approach: NativeTargetApproach,
     comfortably_in_range: bool,
     consecutive_range_polls: u8,
     has_taken_position: bool,

@@ -433,6 +433,9 @@ pub trait NativeLevelCommandContext {
         &self, _world: &mut CombatWorld, _roster: &NativeSquadRoster,
     ) -> Result<(), GameCommandError> { Ok(()) }
 
+    /// Authored Ship.MaxRange before the source's integer division by two.
+    fn pursuit_weapon_range(&self, _ship_id: i64) -> Option<f32> { None }
+
     /// While a mission queue owns a SquadLifetime, its saved scripted
     /// commands have priority over requests made before it was armed.
     /// Returning false is the generic Level default; only an authored
@@ -1177,6 +1180,7 @@ pub struct NativeLevelState<M, A> {
     /// Reused source Level.State.Squads snapshot; no per-frame allocation.
     command_friendlies: Vec<NativeFriendlySquad>,
     command_bomber_contacts: Vec<NativeBomberContact>,
+    pursuit_targets: Vec<(i64, i64, f32)>,
     /// One source-validated observer roster and its exact new sightings
     /// per tick. Neither is a second learned cache or a model-side view.
     hivemind_observers: Vec<HiveMindObserver>,
@@ -1362,6 +1366,7 @@ impl<M, A> NativeLevelState<M, A> {
             held_fire_ships: HashMap::new(),
             command_friendlies: Vec::new(),
             command_bomber_contacts: Vec::new(),
+            pursuit_targets: Vec::new(),
             hivemind_observers: Vec::new(),
             first_sightings: Vec::new(),
             formation_changed_squads: Vec::new(),
@@ -1588,6 +1593,18 @@ where
             state.metadata.advance_navigation_for_tick(
                 &mut state.combat, completed_tick,
             )?;
+        state.pursuit_targets.clear();
+        let targets = &mut state.pursuit_targets;
+        let metadata = &state.metadata;
+        state.events.commands().collect_pursuit_targets(
+            &state.combat, state.events.roster(), |ship, target| {
+                if let Some(range) = metadata.pursuit_weapon_range(ship) {
+                    targets.push((ship, target, range));
+                }
+            },
+        );
+        targets.sort_unstable_by_key(|&(ship, _, _)| ship);
+        state.combat.prepare_game_pursuits(targets)?;
         state.metadata.reconcile_player_match_speed(
             &mut state.combat, state.events.roster(),
         ).map_err(|error| NativeLevelStepError::Events(

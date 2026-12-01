@@ -1542,6 +1542,10 @@ impl NativeLevelRewardMetadata for NativePolicyOnlyMetadata {
 }
 
 impl NativeLevelCommandContext for NativePolicyOnlyMetadata {
+    fn pursuit_weapon_range(&self, ship_id: i64) -> Option<f32> {
+        self.authored_ships.get(&ship_id).map(|ship| ship.max_weapon_range)
+    }
+
     fn reconcile_player_match_speed(
         &self, world: &mut CombatWorld, roster: &NativeSquadRoster,
     ) -> Result<(), GameCommandError> {
@@ -1559,6 +1563,7 @@ impl NativeLevelCommandContext for NativePolicyOnlyMetadata {
             if speed <= 0.0 { continue; }
             let Some(squad) = roster.get(owner) else { continue };
             for &ship_id in &squad.members {
+                if world.has_game_pursuit(ship_id) { continue; }
                 let Some(body) = world.ship_body(ship_id) else { continue };
                 let motion = &body.motion;
                 if !body.active || !motion.has_target_coordinates ||

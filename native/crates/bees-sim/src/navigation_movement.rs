@@ -37,6 +37,13 @@ impl GameMovementProfile {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct GamePursuit {
+    pub target_id: i64,
+    pub speed: f32,
+    pub advance_destination: bool,
+}
+
 /// Route and direct orders are per-ship. The underlying ShipMotion remains
 /// the source of truth for pose, velocity, turning rate and speed.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -59,6 +66,9 @@ pub struct GameShipSteering {
     /// Flares use the error before applying the turn, even on a waypoint change.
     #[serde(default)]
     movement_flare_bank: Option<u8>,
+    /// Speed before matching the enemy and the exact last speed applied.
+    #[serde(default)]
+    pursuit_speeds: Option<(f32, f32)>,
 }
 
 impl GameShipSteering {
@@ -74,7 +84,9 @@ impl GameShipSteering {
         self.tracked_replan_wait_seconds.is_finite() &&
         self.tracked_replan_wait_seconds >= 0.0 &&
         self.velocity_speed.is_none_or(|speed| speed.is_finite() && speed >= 0.0) &&
-        self.movement_flare_bank.is_none_or(|bank| bank <= 2)
+        self.movement_flare_bank.is_none_or(|bank| bank <= 2) &&
+        self.pursuit_speeds.is_none_or(|(before, applied)|
+            before.is_finite() && before >= 0.0 && applied.is_finite() && applied >= 0.0)
     }
 
     pub fn new(profile: GameMovementProfile) -> Option<Self> {
@@ -86,7 +98,7 @@ impl GameShipSteering {
             deferred_direct_destination: None,
             path_failures: 0, failed_path_retry_timer: None,
             tracked_replan_wait_seconds: 0.0,
-            velocity_speed: None, movement_flare_bank: None,
+            velocity_speed: None, movement_flare_bank: None, pursuit_speeds: None,
         })
     }
 
@@ -102,6 +114,10 @@ impl GameShipSteering {
 
     pub fn clear_tracked_replan(&mut self) {
         self.tracked_replan_wait_seconds = 0.0;
+    }
+
+    pub(crate) fn clear_pursuit_speed(&mut self) {
+        self.pursuit_speeds = None;
     }
 
     pub(crate) fn rocket_flare_bank(&self, motion: &ShipMotion) -> u8 {
@@ -316,14 +332,14 @@ impl GameShipSteering {
         dt: f32,
         selected_bomber_target_nearby: bool,
     ) -> MotionUpdate {
-        self.fixed_step_at(motion, dt, selected_bomber_target_nearby, true).0
+        self.fixed_step_at(motion, dt, selected_bomber_target_nearby, true, None).0
     }
 
     /// A complete Level supplies its shared tenth-tick velocity refresh.
     /// Return whether the ship retained its existing physical velocity.
     pub(crate) fn fixed_step_at(
         &mut self, motion: &mut ShipMotion, dt: f32,
-        selected_bomber_target_nearby: bool, refresh_velocity: bool,
+        selected_bomber_target_nearby: bool, refresh_velocity: bool, pursuit: Option<GamePursuit>,
     ) -> (MotionUpdate, bool) {
         // Most game ships never follow a moving A* target. Keep their
         // fixed-step hot path free of needless cooldown arithmetic.
@@ -338,6 +354,16 @@ impl GameShipSteering {
         if !motion.cannot_change_movement_orders {
             if let Some(destination) = self.deferred_direct_destination.take() {
                 self.set_direct_destination(motion, destination);
+            }
+        }
+        // A missing pursuit releases only the speed this controller owns.
+        // A charge, manual speed change or other ability may have superseded it.
+        let pursuit = pursuit.filter(|_| motion.has_target_coordinates && !motion.cannot_change_movement_orders);
+        if pursuit.is_none() && !motion.cannot_change_movement_orders {
+            if let Some((prior, applied)) = self.pursuit_speeds.take() {
+                if motion.current_speed == applied {
+                    motion.current_speed = prior;
+                }
             }
         }
         let Some(desired_heading) = self.movement_heading(motion) else {
@@ -364,6 +390,16 @@ impl GameShipSteering {
             !(selected_bomber_target_nearby && !self.is_following_path) {
             self.skip_close_waypoints(motion.position);
             self.advance_waypoint(motion);
+        } else if let Some(pursuit) = pursuit {
+            let prior = self.pursuit_speeds.filter(|&(_, applied)| motion.current_speed == applied)
+                .map_or(motion.current_speed, |(prior, _)| prior);
+            let applied = pursuit.speed.min(motion.base_speed);
+            motion.current_speed = applied;
+            self.pursuit_speeds = Some((prior, applied));
+            if pursuit.advance_destination {
+                self.skip_close_waypoints(motion.position);
+                self.advance_waypoint(motion);
+            }
         }
         (MotionUpdate::Applied {
             rotation_delta_degrees: motion.rotation_degrees - old_rotation,

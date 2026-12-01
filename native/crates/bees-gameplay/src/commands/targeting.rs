@@ -258,6 +258,11 @@ pub(super) struct NativeTargetApproach {
 }
 
 impl NativeTargetApproach {
+    pub(super) fn retained_targets(&self) -> impl Iterator<Item = (i64, i64)> + '_ {
+        self.target_queue.iter().flat_map(|queue|
+            queue.retained_by_ship.iter().map(|(&ship, &target)| (ship, target)))
+    }
+
     /// Apply each member's current tracked target from the canonical world.
     /// False means Unity's "no more enemy ships to target" completion.
     pub(super) fn issue_tracked_approach(

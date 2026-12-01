@@ -808,6 +808,34 @@ impl NativeSquadCommandDirector {
         Ok(())
     }
 
+    // Circle, Swipe, InAndOut and BombingRun deliberately retain their
+    // own movement speeds. Unity's close pursuit check excludes them.
+    pub(crate) fn collect_pursuit_targets(
+        &self, world: &CombatWorld, roster: &NativeSquadRoster,
+        mut visit: impl FnMut(i64, i64),
+    ) {
+        for (&owner, command) in &self.active {
+            if let Some(aggressive) = &command.aggressive {
+                for (ship, target) in aggressive.approach.retained_targets() {
+                    if roster.owning_squad(ship) == Some(owner) {
+                        visit(ship, target);
+                    }
+                }
+            }
+            if let Some(charge) = &command.charge {
+                for member in &charge.members {
+                    if roster.owning_squad(member.ship_id) == Some(owner) &&
+                        world.game_barge_charge_completed(member.ship_id).is_none()
+                    {
+                        if let Some(target) = world.game_bomb_current_target(member.ship_id) {
+                            visit(member.ship_id, target);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub fn current_kind(&self, owner: SquadLifetime) -> Option<LocalCommandKind> {
         self.active.get(&owner).map(|active| active.selection.kind())
     }

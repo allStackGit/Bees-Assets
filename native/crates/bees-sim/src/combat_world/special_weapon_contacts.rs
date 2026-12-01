@@ -136,7 +136,13 @@ impl CombatWorld {
     pub fn is_special_weapon_ship_target_valid(
         &mut self, ship_id: i64, target_id: i64,
     ) -> Result<bool, CombatWorldError> {
-        self.special_weapon_measurements.matchup_validity_queries += 1;
+        self.special_weapon_target_valid(ship_id, target_id, true)
+    }
+
+    pub(super) fn special_weapon_target_valid(
+        &mut self, ship_id: i64, target_id: i64, measure_matchup: bool,
+    ) -> Result<bool, CombatWorldError> {
+        self.special_weapon_measurements.matchup_validity_queries += u64::from(measure_matchup);
         let special = self.special_weapons.get(&ship_id)
             .ok_or(CombatWorldError::MissingAutomaticTargetingInputs)?;
         let shooter = self.ship(ship_id).ok_or(CombatWorldError::UnknownShip)?;
@@ -149,7 +155,7 @@ impl CombatWorld {
             // owner/target side and delivery range are not part of this
             // method, even though physical detonation enforces enemy side.
             10 | 19 | 22 => {
-                self.special_weapon_measurements.matchup_bomb_candidates += 1;
+                self.special_weapon_measurements.matchup_bomb_candidates += u64::from(measure_matchup);
                 Ok(true)
             },
             0 => {
@@ -158,7 +164,7 @@ impl CombatWorld {
                 if !charge.enabled || !special.charge.contains(target_id) {
                     return Ok(false);
                 }
-                self.special_weapon_measurements.matchup_charge_contact_candidates += 1;
+                self.special_weapon_measurements.matchup_charge_contact_candidates += u64::from(measure_matchup);
                 let level = self.level_geometry
                     .ok_or(CombatWorldError::MissingLevelGeometry)?;
                 if !level.has_obstacles { return Ok(true); }

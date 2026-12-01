@@ -50,7 +50,7 @@ use crate::movement::ShipMotion;
 use crate::navigation_clearance::NavigationClearance;
 use crate::navigation_runtime::NavigationRuntime;
 use crate::navigation::NavigationRasterCounts;
-use crate::navigation_movement::{rocket_flare_bank_for_turn, GameMovementProfile, GameShipSteering};
+use crate::navigation_movement::{rocket_flare_bank_for_turn, GameMovementProfile, GamePursuit, GameShipSteering};
 use crate::movement::MotionUpdate;
 use crate::navigation_search::NavigationSearch;
 use crate::navigation_requests::{
@@ -1113,6 +1113,8 @@ pub struct CombatWorld {
     navigation_requests: NavigationRequests,
     game_ship_steering: HashMap<i64, GameShipSteering>,
     movement_refresh_phase: u8,
+    /// Rebuilt by the owning Level from the live command and weapon contacts.
+    game_pursuits: HashMap<i64, GamePursuit>,
     ship_bounds_overrides: HashSet<i64>,
     lethal_static_obstacle_ids: HashSet<i64>,
     static_stay_counts: HashMap<i64, u8>,
@@ -1366,6 +1368,7 @@ impl CombatWorld {
             navigation_requests: NavigationRequests::new(),
             game_ship_steering: HashMap::new(),
             movement_refresh_phase: 0,
+            game_pursuits: HashMap::new(),
             ship_bounds_overrides: HashSet::new(),
             lethal_static_obstacle_ids: HashSet::new(),
             static_stay_counts: HashMap::new(),
@@ -1592,6 +1595,8 @@ impl CombatWorld {
             self.spawn_fire_barge_explosion(index, false, 0)?;
         }
         let victim_id = self.ships[index].entity_id;
+        self.game_pursuits.retain(|&ship_id, pursuit|
+            ship_id != victim_id && pursuit.target_id != victim_id);
         // Unity Carrier.Kill reassigns all surviving CarrierShip children
         // BEFORE the dying Carrier is retired from Level.State.Ships.
         // Striker and policy Drone parent links share this death boundary.
@@ -2612,6 +2617,7 @@ impl CombatWorld {
         let movement = snapshot.movement;
         self.game_ship_steering = movement.steering;
         self.movement_refresh_phase = movement.movement_refresh_phase;
+        self.game_pursuits.clear();
         self.pending_game_point_orders = movement.point_orders_pending;
         self.latest_game_point_orders = movement.point_orders_latest;
         self.ship_bounds_overrides = movement.ship_bounds_overrides;
@@ -3243,6 +3249,55 @@ impl CombatWorld {
         Ok(())
     }
 
+    /// Resolve the Level's retained pursuit targets against live source
+    /// weapon contacts. This is built once before steering and match-speed
+    /// reconciliation, with no extra work on worlds without pursuit orders.
+    pub fn prepare_game_pursuits(
+        &mut self, targets: &[(i64, i64, f32)],
+    ) -> Result<(), CombatWorldError> {
+        self.game_pursuits.clear();
+        let range_stop_tick = self.movement_refresh_phase == 9;
+        for &(ship_id, target_id, max_range) in targets {
+            if !max_range.is_finite() || max_range < 0.0 { continue; }
+            let (Some(ship), Some(target), Some(ship_body), Some(target_body)) = (
+                self.ship(ship_id), self.ship(target_id),
+                self.ship_body(ship_id), self.ship_body(target_id),
+            ) else { continue; };
+            let motion = &ship_body.motion;
+            if ship.vitals.is_dead() || target.vitals.is_dead() || ship.side == target.side ||
+                !ship_body.active || !target_body.active || !motion.mobile ||
+                !motion.has_target_coordinates || motion.cannot_change_movement_orders ||
+                (motion.is_policy_controlled && !motion.user_controlled)
+            {
+                continue;
+            }
+            let speed = target_body.motion.current_speed;
+            if !speed.is_finite() || speed < 0.0 { continue; }
+            let advance_destination = range_stop_tick &&
+                (target_body.motion.position - motion.position).length_squared() <
+                    ((max_range as i32 / 2) as f32).powi(2);
+            let mut in_range = false;
+            for slot in 0..5 {
+                let has_contact = self.ship_weapons.get(&ship_id).is_some_and(|weapons|
+                    weapons.range_contacts[slot].contains(target_id));
+                if has_contact && self.is_weapon_ship_target_valid(ship_id, slot, target_id)? {
+                    in_range = true;
+                    break;
+                }
+            }
+            if in_range || (self.special_weapons.contains_key(&ship_id) &&
+                self.special_weapon_target_valid(ship_id, target_id, false)?)
+            {
+                self.game_pursuits.insert(ship_id, GamePursuit { target_id, speed, advance_destination });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn has_game_pursuit(&self, ship_id: i64) -> bool {
+        self.game_pursuits.contains_key(&ship_id)
+    }
+
     /// Unity Ship.SetCurrentSpeed(speed) applies the squad's requested speed
     /// but caps it at the ship's immutable authored Speed. Only the live
     /// game-controlled world may change ship movement speed; the RL policy
@@ -3259,6 +3314,9 @@ impl CombatWorld {
         let index = self.ship_by_id[&ship_id];
         let motion = &mut self.physics.ships_mut()[index].motion;
         motion.current_speed = requested_speed.min(motion.base_speed);
+        if let Some(steering) = self.game_ship_steering.get_mut(&ship_id) {
+            steering.clear_pursuit_speed();
+        }
         Ok(())
     }
 
@@ -6035,6 +6093,7 @@ impl CombatWorld {
                         }
                         let (_, preserved) = steering.fixed_step_at(
                             &mut ship.motion, dt, bomber_contact, refresh_game_velocity,
+                            self.game_pursuits.get(&ship.id).copied(),
                         );
                         game_velocity_preserved_steps += u64::from(preserved);
                     }
@@ -6043,6 +6102,8 @@ impl CombatWorld {
                 }
             }
         }
+        let game_pursuits_in_range = self.game_pursuits.len() as u64;
+        self.game_pursuits.clear();
         // The source RL arena guard runs on the movement velocity BEFORE
         // Physics2D integrates it. Running after physics discarded the
         // projected-velocity clamp when the next fixed_step overwrote it,
@@ -6124,6 +6185,7 @@ impl CombatWorld {
             navigation_lookups_skipped,
             steering_lookups_skipped,
             game_velocity_preserved_steps,
+            game_pursuits_in_range,
             // Exact current empty holders, not a guessed CPU or GPU gain.
             // Both weapon advancement and range refresh bypass these IDs.
             unarmed_weapon_holders_skipped: (self.ship_weapons.len() -
