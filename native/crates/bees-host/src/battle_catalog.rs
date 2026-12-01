@@ -342,6 +342,21 @@ pub(super) enum UnityCareerMode {
     Challenge,
 }
 
+#[derive(Debug)]
+pub(super) struct MissingUnityOutcome {
+    pub(super) level: usize,
+    branching: bool,
+}
+
+impl std::fmt::Display for MissingUnityOutcome {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let level = if self.branching { "branching level" } else { "level" };
+        write!(formatter, "Unity resume needs the saved victory or defeat for {level} {}", self.level)
+    }
+}
+
+impl std::error::Error for MissingUnityOutcome {}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BattleCatalog {
@@ -2676,10 +2691,8 @@ impl BattleCatalog {
                 }));
             for previous in history_dependencies {
                 if progress.missions.get(previous).is_some_and(|state| state.imported_outcome_unknown) {
-                    return Err(invalid(format!(
-                        "Unity resume needs the saved victory or defeat for level {}",
-                        index_by_id[previous],
-                    )));
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                        MissingUnityOutcome { level: index_by_id[previous], branching: false }));
                 }
             }
             if !mission.unlocked(progress) {
@@ -2698,9 +2711,8 @@ impl BattleCatalog {
                 }
                 Some(Victory)
             } else if branches && supplied.is_none() {
-                return Err(invalid(format!(
-                    "Unity resume needs the saved victory or defeat for branching level {level}",
-                )));
+                return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                    MissingUnityOutcome { level, branching: true }));
             } else { supplied };
 
             let victory = outcome == Some(Victory);
