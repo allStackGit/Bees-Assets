@@ -372,48 +372,55 @@ def pack_projectiles():
     ])
 
 
+def source_sprite_clip(image, clip):
+    texture = ROOT / "Sprites" / image
+    metadata = texture.with_suffix(".png.meta").read_text(encoding="utf-8")
+    authored = (ROOT / "Sprites" / clip).read_text(encoding="utf-8")
+    sprite_guid = re.search(r"^guid: ([0-9a-f]{32})$", metadata, re.MULTILINE)
+    ids = re.findall(r"^      internalID: (-?\d+)$", metadata, re.MULTILINE)
+    rate = re.search(r"^  m_SampleRate: (\d+)$", authored, re.MULTILINE)
+    loop = re.search(r"^    m_LoopTime: ([01])$", authored, re.MULTILINE)
+    duration = re.search(r"^    m_StopTime: ([\d.]+)$", authored, re.MULTILINE)
+    keys = re.findall(
+        r"^    - time: ([\d.]+)\n      value: \{fileID: (-?\d+), guid: ([0-9a-f]{32}), type: 3\}$",
+        authored, re.MULTILINE,
+    )
+    ppu, frames = source_frames(texture, True)
+    if (not all((sprite_guid, rate, loop, duration)) or
+            len(ids) != len(frames) or len(set(ids)) != len(ids) or
+            not 1 <= len(keys) <= 64 or not 1 <= int(rate[1]) <= 120):
+        raise ValueError(f"Invalid source sprite animation: {clip}")
+    fps = int(rate[1])
+    frame_count = round(float(duration[1]) * fps)
+    if (not 1 <= frame_count <= 64 or
+            abs(float(duration[1]) * fps - frame_count) > 0.001):
+        raise ValueError(f"Invalid source sprite duration: {clip}")
+    slices = dict(zip(ids, frames, strict=True))
+    keyframes = {}
+    for seconds, sprite_id, guid in keys:
+        index = round(float(seconds) * fps)
+        if (abs(float(seconds) * fps - index) > 0.001 or
+                not 0 <= index < frame_count or index in keyframes or
+                guid != sprite_guid[1] or sprite_id not in slices):
+            raise ValueError(f"Invalid source sprite frame {index}: {clip}")
+        keyframes[index] = sprite_id
+    sprite_id = keyframes.get(0)
+    if sprite_id is None:
+        raise ValueError(f"Source projectile clip has no opening frame: {clip}")
+    ordered = []
+    for index in range(frame_count):
+        sprite_id = keyframes.get(index, sprite_id)
+        ordered.append(slices[sprite_id])
+    return ppu, fps, int(loop[1]), ordered
+
+
 def pack_projectile_clips(entries, *, one_shot=False):
     data = bytearray(struct.pack("<4sH", b"BPS2", len(entries)))
     for kind, image, clip in entries:
-        texture = ROOT / "Sprites" / image
-        metadata = texture.with_suffix(".png.meta").read_text(encoding="utf-8")
-        authored = (ROOT / "Sprites" / clip).read_text(encoding="utf-8")
-        sprite_guid = re.search(r"^guid: ([0-9a-f]{32})$", metadata, re.MULTILINE)
-        ids = re.findall(r"^      internalID: (-?\d+)$", metadata, re.MULTILINE)
-        rate = re.search(r"^  m_SampleRate: (\d+)$", authored, re.MULTILINE)
-        loop = re.search(r"^    m_LoopTime: ([01])$", authored, re.MULTILINE)
-        duration = re.search(r"^    m_StopTime: ([\d.]+)$", authored, re.MULTILINE)
-        keys = re.findall(
-            r"^    - time: ([\d.]+)\n      value: \{fileID: (-?\d+), guid: ([0-9a-f]{32}), type: 3\}$",
-            authored, re.MULTILINE,
-        )
-        ppu, frames = source_frames(texture, True)
-        if (not all((sprite_guid, rate, loop, duration)) or
-                len(ids) != len(frames) or len(set(ids)) != len(ids) or
-                not 1 <= len(keys) <= 64 or not 1 <= int(rate[1]) <= 120):
-            raise ValueError(f"Invalid source projectile animation: {clip}")
-        fps = int(rate[1])
-        frame_count = round(float(duration[1]) * fps)
-        if (not 1 <= frame_count <= 64 or
-                abs(float(duration[1]) * fps - frame_count) > 0.001):
-            raise ValueError(f"Invalid source projectile duration: {clip}")
-        slices = dict(zip(ids, frames, strict=True))
-        keyframes = {}
-        for seconds, sprite_id, guid in keys:
-            index = round(float(seconds) * fps)
-            if (abs(float(seconds) * fps - index) > 0.001 or
-                    not 0 <= index < frame_count or index in keyframes or
-                    guid != sprite_guid[1] or sprite_id not in slices):
-                raise ValueError(f"Invalid source projectile frame {index}: {clip}")
-            keyframes[index] = sprite_id
-        sprite_id = keyframes.get(0)
-        if sprite_id is None:
-            raise ValueError(f"Source projectile clip has no opening frame: {clip}")
-        data.extend(struct.pack("<BHHHB", kind, ppu, frame_count, fps,
-                                0 if one_shot else int(loop[1])))
-        for index in range(frame_count):
-            sprite_id = keyframes.get(index, sprite_id)
-            frame = slices[sprite_id]
+        ppu, fps, loop, frames = source_sprite_clip(image, clip)
+        data.extend(struct.pack("<BHHHB", kind, ppu, len(frames), fps,
+                                0 if one_shot else loop))
+        for frame in frames:
             data.extend(struct.pack("<HH", frame.width, frame.height))
             packed_pixels(data, frame)
     return data, len(entries)
@@ -461,32 +468,18 @@ def pack_ship_animations(palettes):
     ) + WEAPON_CHARGE_ANIMATIONS
     data = bytearray(struct.pack("<4sH", b"BSA1", len(clips)))
     for ship_type, variant, name, clip in clips:
-        sheet = ROOT / "Sprites" / name
-        ppu, frames = source_frames(sheet, True)
-        text = (ROOT / "Sprites" / clip).read_text(encoding="utf-8")
-        match = re.search(r"^  m_SampleRate: (\d+)(?:\.0+)?$", text, re.MULTILINE)
-        if match is None or not 1 <= int(match[1]) <= 120:
-            raise ValueError(f"Missing native ship animation frame rate: {clip}")
         if variant >= 4:
-            metadata = sheet.with_suffix(".png.meta").read_text(encoding="utf-8")
-            ids = re.findall(r"^      internalID: (-?\d+)$", metadata, re.MULTILINE)
-            guid = re.search(r"^guid: (\w+)$", metadata, re.MULTILINE)
-            keys = re.findall(
-                r"^    - time: (\S+)\n      value: \{fileID: (-?\d+), guid: (\w+),",
-                text, re.MULTILINE,
-            )
-            frames_by_id = dict(zip(ids, frames))
-            if len(frames_by_id) != len(frames) or guid is None or any(
-                sprite not in frames_by_id or source_guid != guid[1] or
-                abs(float(time) * int(match[1]) - index) > 1e-4
-                for index, (time, sprite, source_guid) in enumerate(keys)
-            ):
-                raise ValueError(f"Invalid or unevenly spaced native ship animation keys: {clip}")
-            frames = [frames_by_id[sprite] for _, sprite, _ in keys]
+            ppu, fps, _, frames = source_sprite_clip(name, clip)
+        else:
+            ppu, frames = source_frames(ROOT / "Sprites" / name, True)
+            text = (ROOT / "Sprites" / clip).read_text(encoding="utf-8")
+            match = re.search(r"^  m_SampleRate: (\d+)(?:\.0+)?$", text, re.MULTILINE)
+            if match is None or not 1 <= int(match[1]) <= 120:
+                raise ValueError(f"Missing native ship animation frame rate: {clip}")
+            fps = int(match[1])
         if not 1 <= len(frames) <= 64:
             raise ValueError(f"Invalid native ship animation frame count: {name}")
-        data.extend(struct.pack("<BBHHH", ship_type, variant, ppu,
-                                int(match[1]), len(frames)))
+        data.extend(struct.pack("<BBHHH", ship_type, variant, ppu, fps, len(frames)))
         for frame in frames:
             data.extend(struct.pack("<HH", frame.width, frame.height))
             packed_pixels(data, frame)
