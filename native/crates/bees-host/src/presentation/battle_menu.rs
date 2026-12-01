@@ -864,7 +864,20 @@ pub fn show_freeplay_record(
 }
 
 pub fn show_library_notice(title: &str, details: &[String]) -> Result<(), minifb::Error> {
-    show_details(title, details, false).map(|_| ())
+    let mut lines = Vec::new();
+    for detail in details {
+        let mut remaining = detail.trim();
+        while !remaining.is_empty() && lines.len() < 10 {
+            let fitted = text::fit(remaining, WIDTH - 220);
+            let end = if fitted.len() == remaining.len() { fitted.len() }
+                else { fitted.rfind(char::is_whitespace).filter(|&index| index > 0).unwrap_or(fitted.len()) };
+            if end == 0 { break; }
+            lines.push(remaining[..end].to_owned());
+            remaining = remaining[end..].trim_start();
+        }
+        if lines.len() == 10 { break; }
+    }
+    show_details(title, &lines, false).map(|_| ())
 }
 
 fn show_details(title: &str, details: &[String], can_name: bool) -> Result<bool, minifb::Error> {

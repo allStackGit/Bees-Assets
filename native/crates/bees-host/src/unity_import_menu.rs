@@ -137,11 +137,13 @@ pub(super) fn run(
                             starting_settings: starting,
                         },
                     )?;
-                    vec![
+                    let mut details = vec![
                         format!("Levels imported  {}", report.created),
                         format!("Already in the library  {}", report.unchanged),
                         format!("Could not import  {}", report.failed),
-                    ]
+                    ];
+                    details.extend(report.first_failure);
+                    details
                 }
                 index => return careers[index - career_start].import(folder, &profile),
             }))

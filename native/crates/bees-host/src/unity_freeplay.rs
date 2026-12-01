@@ -3972,8 +3972,9 @@ pub(super) fn prepare_generated_freeplay(
     let copied_opposition = matches!(&opposition, FreeplayOpposition::Saved(_));
     let options = GeneratedFreeplay { seed, opposition, starting_fleet, setup };
     let started = std::time::Instant::now();
+    let sources = FreeplaySources::load(None, &[], &[], originals)?;
     let (mut variant, mut report) = prepare_freeplay(
-        level, None, false, None, None, &[], &[], originals, Some(options),
+        level, None, false, None, None, &sources, originals.starting_settings, Some(options),
     )?;
     report["kind"] = json!(if setup.is_some() { "native_custom_freeplay_prepared" } else { "native_random_freeplay_prepared" });
     report["seed"] = json!(seed);
@@ -3985,10 +3986,68 @@ pub(super) fn prepare_generated_freeplay(
     Ok(variant)
 }
 
+/// Physical inputs common to every level in an import. The donor order
+/// still determines which authentic hull template is used for a class.
+#[derive(Default)]
+struct FreeplaySources {
+    donors: Vec<Value>,
+    explicit_donor_sides: Vec<[i32; 2]>,
+    collision_rows: Option<[u32; 32]>,
+    campaign_donor_count: usize,
+    stock_hull_count: usize,
+}
+
+impl FreeplaySources {
+    fn load(
+        template: Option<&Path>, hull_sources: &[PathBuf],
+        campaign_catalogs: &[PathBuf], originals: OriginalSourceFiles<'_>,
+    ) -> Result<Self, Box<dyn Error>> {
+        if template.is_some() && originals.collision_matrix.is_some() {
+            return Err(invalid("choose either the template's collision rules or --collision-matrix").into());
+        }
+        let campaign = CampaignSources::load(campaign_catalogs,
+            template.is_none() && originals.collision_matrix.is_none())?;
+        let collision_rows = originals.collision_matrix.map(original_collision_matrix).transpose()?
+            .or(campaign.collision_rows);
+        let mut donors = Vec::new();
+        let mut explicit_donor_sides = Vec::new();
+        for path in hull_sources {
+            let root = path.parent().ok_or_else(|| invalid("native hull source has no asset directory"))?;
+            let run: RunConfig = super::unity_library_progress::read_json(path, 1024 * 1024)?;
+            if !can_archive_named_freeplay_level(&run) {
+                return Err(invalid("FreePlay hull sources need a standalone authored native run").into());
+            }
+            let donor: Value = super::unity_library_progress::read_json(
+                &resolve(root, &run.levels[0].scene), 4 * 1024 * 1024,
+            )?;
+            if donor["native_game_schema"] != 1 || !donor["policy_episode"].is_null() ||
+                donor["activate_hivemind"] == true
+            {
+                return Err(invalid("FreePlay hull sources must be ordinary native game scenes").into());
+            }
+            let source_json = serde_json::to_string(&donor)?;
+            let stage = super::load_run_stage_assets(&run, root)?;
+            let verified = NativePhysicalScene::parse_scene_with_assets(&source_json, &stage)
+                .map_err(|error| contextual("authored FreePlay hull source", error))?;
+            explicit_donor_sides.push(verified.gameplay_sides());
+            donors.push(donor);
+        }
+        let campaign_donor_count = campaign.donors.len();
+        donors.extend(campaign.donors);
+        let stock = originals.configuration.map(stock_hulls).transpose()?;
+        let stock_hull_count = stock.as_ref().and_then(|stock| stock["ships"].as_array())
+            .map_or(0, |ships| ships.iter().filter_map(|ship| ship["ship_type"].as_u64())
+                .collect::<HashSet<_>>().len());
+        donors.extend(stock);
+        Ok(Self { donors, explicit_donor_sides, collision_rows, campaign_donor_count, stock_hull_count })
+    }
+}
+
 pub(super) struct FreeplayImportReport {
     pub(super) created: usize,
     pub(super) unchanged: usize,
     pub(super) failed: usize,
+    pub(super) first_failure: Option<String>,
 }
 
 pub(super) fn import(
@@ -4001,6 +4060,13 @@ pub(super) fn import(
     for record in &library.levels {
         if let Some(id) = record["Id"].as_i64() { *counts.entry(id).or_insert(0) += 1; }
     }
+    if level_id.is_some_and(|id| !counts.contains_key(&id)) {
+        return Err(invalid("Unity saved level ID was not found").into());
+    }
+    let started = std::time::Instant::now();
+    let sources = if library.levels.is_empty() { FreeplaySources::default() }
+        else { FreeplaySources::load(template, hull_sources, campaign_catalogs, originals)? };
+    let source_prepare_wall_seconds = started.elapsed().as_secs_f64();
     let import_one = |record: Value| -> Result<(String, SavedFreeplayVariant, Value), Box<dyn Error>> {
         let level: SourceLevel = serde_json::from_value(record)?;
         if counts.get(&level.id) != Some(&1) {
@@ -4008,8 +4074,8 @@ pub(super) fn import(
         }
         let name = level.name.clone();
         let (variant, report) = prepare_freeplay(
-            level, template, keep_template_obstacles, external, player, hull_sources,
-            campaign_catalogs, originals, None,
+            level, template, keep_template_obstacles, external, player, &sources,
+            originals.starting_settings, None,
         )?;
         Ok((name, variant, report))
     };
@@ -4018,17 +4084,18 @@ pub(super) fn import(
             .ok_or_else(|| invalid("Unity saved level ID was not found"))?;
         let (name, variant, mut report) = import_one(record)?;
         report["kind"] = json!("native_unity_freeplay_imported");
+        report["source_prepare_wall_seconds"] = json!(source_prepare_wall_seconds);
         report["manifest"] = json!(publish_portable_freeplay(save_root, &name, variant)?);
         println!("{report}");
-        return Ok(FreeplayImportReport { created: 1, unchanged: 0, failed: 0 });
+        return Ok(FreeplayImportReport { created: 1, unchanged: 0, failed: 0, first_failure: None });
     }
 
     // Hold the same writer across a bulk retry, so two importers cannot
     // both publish an identical level before observing its committed save.
     let _writer = super::battle_catalog::CampaignWriterLease::acquire(&save_root.join("saved-levels"))?;
     let mut imported = super::find_imported_freeplay_levels(save_root)?;
-    let started = std::time::Instant::now();
     let (mut created, mut unchanged, mut failed) = (0, 0, 0);
+    let mut first_failure = None;
     for (index, record) in library.levels.into_iter().enumerate() {
         let id = record["Id"].as_i64();
         match import_one(record).and_then(|(name, variant, mut report)| {
@@ -4046,20 +4113,22 @@ pub(super) fn import(
             Err(error) => {
                 failed += 1;
                 eprintln!("Could not import Unity FreePlay row {} (ID {id:?}): {error}", index + 1);
+                first_failure.get_or_insert_with(|| format!("Level {}: {error}", index + 1));
             }
         }
     }
     println!("{}", json!({
         "kind": "native_unity_freeplay_library_import", "created": created,
         "unchanged": unchanged, "failed": failed, "wall_seconds": started.elapsed().as_secs_f64(),
+        "source_prepare_wall_seconds": source_prepare_wall_seconds,
     }));
-    Ok(FreeplayImportReport { created, unchanged, failed })
+    Ok(FreeplayImportReport { created, unchanged, failed, first_failure })
 }
 
 fn prepare_freeplay(
     mut level: SourceLevel, template: Option<&Path>, keep_template_obstacles: bool,
-    external: Option<FleetFiles<'_>>, player: Option<PlayerDeployment<'_>>, hull_sources: &[PathBuf],
-    campaign_catalogs: &[PathBuf], originals: OriginalSourceFiles<'_>,
+    external: Option<FleetFiles<'_>>, player: Option<PlayerDeployment<'_>>,
+    sources: &FreeplaySources, starting_settings: Option<&StockStartingSettings>,
     generated: Option<GeneratedFreeplay>,
 ) -> Result<(SavedFreeplayVariant, Value), Box<dyn Error>> {
     if !super::valid_freeplay_level_name(&level.name) || !matches!(level.side, 1 | 2) ||
@@ -4070,10 +4139,6 @@ fn prepare_freeplay(
 
     let builtin = template.is_none();
     let player_side = 3 - level.side;
-    if template.is_some() && originals.collision_matrix.is_some() {
-        return Err(invalid("choose either the template's collision rules or --collision-matrix").into());
-    }
-    let mut campaign = CampaignSources::load(campaign_catalogs, builtin && originals.collision_matrix.is_none())?;
     let (mut document, mut scene_json, source_root) = if let Some(template) = template {
         let template = template.canonicalize()?;
         let root = template.parent().ok_or_else(|| invalid("native template has no asset directory"))?;
@@ -4088,9 +4153,7 @@ fn prepare_freeplay(
         if keep_template_obstacles {
             return Err(invalid("retaining template obstacles requires --template").into());
         }
-        let rows = originals.collision_matrix.map(original_collision_matrix).transpose()?
-            .or(campaign.collision_rows)
-            .ok_or_else(|| invalid("FreePlay import requires --template, --campaign-catalog or --collision-matrix"))?;
+        let rows = sources.collision_rows.ok_or_else(|| invalid("FreePlay import requires --template, --campaign-catalog or --collision-matrix"))?;
         let (run, scene) = built_in_stage(player_side, rows, level.id)?;
         (run, scene, None)
     };
@@ -4106,7 +4169,7 @@ fn prepare_freeplay(
     let physical = &config.levels[0];
     let used_faction_supply_default = level.supply_capacity == -1;
     if used_faction_supply_default {
-        level.supply_capacity = originals.starting_settings
+        level.supply_capacity = starting_settings
             .map(|settings| settings.supply_capacity((player_side - 1) as usize))
             .or_else(|| physical.supply_capacity
                 .filter(|capacity| capacity.player_side == player_side)
@@ -4136,37 +4199,10 @@ fn prepare_freeplay(
     let mut environment_random = environment_random(seed);
     let source_map = level.map(&mut environment_random)?;
     let backdrop = source_map.backdrop;
-    let mut donors = Vec::new();
-    for path in hull_sources {
-        let root = path.parent().ok_or_else(|| invalid("native hull source has no asset directory"))?;
-        let run: RunConfig = super::unity_library_progress::read_json(path, 1024 * 1024)?;
-        if !can_archive_named_freeplay_level(&run) {
-            return Err(invalid("FreePlay hull sources need a standalone authored native run").into());
-        }
-        let donor: Value = super::unity_library_progress::read_json(
-            &resolve(root, &run.levels[0].scene), 4 * 1024 * 1024,
-        )?;
-        if donor["native_game_schema"] != 1 || !donor["policy_episode"].is_null() ||
-            donor["activate_hivemind"] == true
-        {
-            return Err(invalid("FreePlay hull sources must be ordinary native game scenes").into());
-        }
-        let source_json = serde_json::to_string(&donor)?;
-        let donor_stage = super::load_run_stage_assets(&run, root)?;
-        let verified = NativePhysicalScene::parse_scene_with_assets(&source_json, &donor_stage)
-            .map_err(|error| contextual("authored FreePlay hull source", error))?;
-        if verified.gameplay_sides() != scene.gameplay_sides() {
-            return Err(invalid("FreePlay hull source uses different faction IDs").into());
-        }
-        donors.push(donor);
+    if sources.explicit_donor_sides.iter().any(|&sides| sides != scene.gameplay_sides()) {
+        return Err(invalid("FreePlay hull source uses different faction IDs").into());
     }
-    let campaign_donor_count = campaign.donors.len();
-    donors.append(&mut campaign.donors);
-    let stock = originals.configuration.map(stock_hulls).transpose()?;
-    let stock_hull_count = stock.as_ref().and_then(|stock| stock["ships"].as_array())
-        .map_or(0, |ships| ships.iter().filter_map(|ship| ship["ship_type"].as_u64())
-            .collect::<HashSet<_>>().len());
-    donors.extend(stock);
+    let donors = sources.donors.as_slice();
     let external_squads = if level.enemy_existing_squads.is_empty() {
         0
     } else {
@@ -4268,7 +4304,7 @@ fn prepare_freeplay(
             FreeplayOpposition::Saved(SavedOpposition(squads)) => squads,
             FreeplayOpposition::Generated { count, classes, available } => generate_opposition(
                 options.seed, count, classes, &available, level.side, asteroids || has_static_terrain,
-                &donors, catalog,
+                donors, catalog,
             )?,
         };
         if let Some(starting) = options.starting_fleet.take() {
@@ -4278,7 +4314,7 @@ fn prepare_freeplay(
             player_squads = Some(starting.squads);
         } else if let Some(cap) = options.setup.and_then(|setup| setup.supply) {
             level.supply_capacity = cap;
-            player_squads = Some(vec![default_player_squad(&donors, catalog, player_side, cap)?]);
+            player_squads = Some(vec![default_player_squad(donors, catalog, player_side, cap)?]);
         } else {
             let mut player_random = RandomStream::new(options.seed ^ 0x6758_50ae_66ae_bdc3);
             let starter = if player_side == 1 { 21 } else { 13 };
@@ -4288,7 +4324,7 @@ fn prepare_freeplay(
                 player_side, starter, catalog, &mut player_random,
             )).collect::<io::Result<Vec<_>>>()?;
             let mut prototypes = HashMap::new();
-            for donor in &donors {
+            for donor in donors {
                 collect_hull_templates(donor, player_side, &mut prototypes)?;
             }
             let value = prototypes.get(&starter).and_then(|hull| hull.ship["max_tsv"].as_i64())
@@ -4300,7 +4336,7 @@ fn prepare_freeplay(
         }
     } else if builtin && player_squads.is_none() {
         player_squads = Some(vec![default_player_squad(
-            &donors, stage.ship_catalog(), player_side, level.supply_capacity,
+            donors, stage.ship_catalog(), player_side, level.supply_capacity,
         )?]);
     }
     if level.enemy_squads.is_empty() {
@@ -4315,7 +4351,7 @@ fn prepare_freeplay(
         level.ai_starting_position.nonzero_coordinates().unwrap_or(source_map.ai_home))?;
     let rebuilt = if builtin || level.match_opposition(&scene, &stage).is_err() {
         Some(rebuild_fleet(&level.enemy_squads, level.side, &mut scene_json, &scene,
-            &stage, config.next_squad_item_id, &layout, &donors, !builtin)?)
+            &stage, config.next_squad_item_id, &layout, donors, !builtin)?)
     } else { None };
     let direct;
     let opposition = if let Some(plan) = &rebuilt {
@@ -4328,7 +4364,7 @@ fn prepare_freeplay(
     let restored_slots = apply_saved_squad_settings(&mut scene_json, opposition)?;
     let player_plan = player_squads.as_ref().map(|squads| {
         let next = rebuilt.as_ref().map_or(config.next_squad_item_id, |plan| plan.next_squad);
-        rebuild_fleet(squads, player_side, &mut scene_json, &scene, &stage, next, &layout, &donors, !builtin)
+        rebuild_fleet(squads, player_side, &mut scene_json, &scene, &stage, next, &layout, donors, !builtin)
     }).transpose()?;
     if let Some(plan) = &player_plan {
         document["next_squad_item_id"] = json!(plan.next_squad);
@@ -4468,7 +4504,7 @@ fn prepare_freeplay(
         "rebuilt_opposition": rebuilt.is_some(),
         "resolved_external_opponent_squads": external_squads,
         "validated_hull_sources": donors.len(),
-        "campaign_hull_sources": campaign_donor_count, "stock_hull_classes": stock_hull_count,
+        "campaign_hull_sources": sources.campaign_donor_count, "stock_hull_classes": sources.stock_hull_count,
         "built_in_stage": builtin,
         "restored_opponent_slots": restored_slots,
         "opponent_formation_rows": rebuilt.as_ref().map(|plan| plan.formation_rows),
