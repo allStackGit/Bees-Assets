@@ -192,9 +192,14 @@ function hubEvaluationMetricPresentation(runs,metricKey) {
         const runtimeShas=[...new Set(runs.flatMap(item=>item.evaluation_points||[])
             .filter(row=>hubEvaluationMetricPrefix(row)===prefix)
             .map(row=>row.runtime_sha256||null))].sort();
+        const runtimeGroups=[...new Set(runs.flatMap(item=>item.evaluation_points||[])
+            .filter(row=>row.suite_id===receipt.suite_id&&row.suite_sha256===receipt.suite_sha256)
+            .map(row=>row.runtime_sha256||null))].sort();
+        const runtimeName=runtimeShas.length>1?'Multiple evaluators':
+            hubEvaluationRuntimeLabel(runtimeGroups,receipt.runtime_sha256);
         return {title:suiteName+' — '+metricName,suiteName,metricName,
             suiteId:receipt.suite_id,suiteSha:receipt.suite_sha256,
-            runtimeSha:receipt.runtime_sha256||null,runtimeShas,definition};
+            runtimeSha:receipt.runtime_sha256||null,runtimeShas,runtimeName,definition};
     }
     return null;
 }
@@ -2441,9 +2446,7 @@ document.addEventListener('DOMContentLoaded', () => {
             return {key:'metric:'+metric.key,identity,
                 label:details?(identity?.title||
                     'Evaluation '+details.suite_id+' · '+measurement)+
-                    ' (suite '+details.suite_sha256.slice(0,12)+
-                    ' · '+(identity?.runtimeShas.length>1?'multiple runtimes':
-                        'runtime '+(details.runtime_sha256?.slice(0,12)||'unverified'))+')':
+                    ' ('+(identity?.runtimeName||'Unverified evaluator')+')':
                     metric.key+' ('+metric.units.join('/')+')',
                 units:metric.units};
         });
@@ -2456,10 +2459,8 @@ document.addEventListener('DOMContentLoaded', () => {
             option.title=option.dataset.description;
             if(m.identity) {
                 const identity=m.identity;
-                const runtime=identity.runtimeShas.length>1?'multiple runtimes':
-                    'runtime '+(identity.runtimeSha?.slice(0,8)||'unverified');
-                option.dataset.category='Independent evaluation · '+identity.suiteName+
-                    ' · suite '+String(identity.suiteSha||'').slice(0,8);
+                const runtime=identity.runtimeName;
+                option.dataset.category='Independent evaluation · '+identity.suiteName;
                 option.dataset.displayName=identity.metricName;
                 option.dataset.displayNote=m.units.includes('ratio')?'Percent':
                     m.units.includes('count')?'Count':m.units.join(' / ');
@@ -2469,9 +2470,10 @@ document.addEventListener('DOMContentLoaded', () => {
                     'Mean finishing placement','Top-half finish rate','Wins','Draws','Losses'];
                 const rank=order.indexOf(identity.metricName);
                 option.dataset.metricOrder=String(rank<0?100:rank);
-                option.dataset.description=identity.title+' · suite '+identity.suiteId+
-                    ' · definition '+identity.suiteSha+' · runtimes '+
-                    identity.runtimeShas.map(sha=>sha||'unverified').join(', ');
+                option.dataset.description=identity.title+' · '+runtime+
+                    (identity.runtimeShas.length>1
+                        ?' · compare matching evaluator groups only.':''); 
+                option.title=option.dataset.description;
             }else option.dataset.category=knownLearningMetrics.includes(key)
                 ?'Learning outcomes':knownPerformanceMetrics.includes(key)
                     ?'Performance and resources':'Other recorded metrics';
