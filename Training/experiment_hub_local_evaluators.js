@@ -12,7 +12,8 @@ const {promisify}=require('node:util');
 const {evaluatorDefinition,installEvaluatorUnits}=require('./experiment_hub_systemd');
 const custom=require('./experiment_hub_tinybrains_eval_library');
 const {activeEvaluation,evaluationRules,retiredTinyBrainsSchedulers,
-    writeRetiredTinyBrainsSchedulers,tinyBrainsSuiteRetired}=require('./experiment_hub_evaluation');
+    writeRetiredTinyBrainsSchedulers,tinyBrainsSuiteRetired,
+    requiredEvaluationSuiteSets,tinyBrainsSchedulerForSet}=require('./experiment_hub_evaluation');
 
 const run=promisify(execFile);
 const SYSTEMCTL='/usr/bin/systemctl';
@@ -1356,26 +1357,13 @@ async function archiveUnusedEvaluations(hub) {
         (blocked.length?' '+blocked.length+' version(s) need attention; see archive details.':'')};
 }
 // Protect queued and disconnected jobs as well as currently eligible work.
-function requiredSchedulerSets(job) {
-    const policy=activeEvaluation(job);
-    const rules=evaluationRules(policy);
-    if(!rules.length)return [];
-    const cadence=rule=>JSON.stringify([
-        rule.every_n_checkpoints||policy.every_n_checkpoints||1,
-        rule.min_minutes_between_evaluations||policy.min_minutes_between_evaluations||null,
-    ]);
-    const independent=job.evaluation_monitor&&!job.evaluation_stop&&
-        rules.length>1&&new Set(rules.map(cadence)).size>1;
-    return independent?rules.map(rule=>[rule.suite_id]):[rules.map(rule=>rule.suite_id)];
-}
 function requireUnusedScheduler(hub,o,id,retired) {
-    const expected=[...evaluatorSuiteIds(o,id)].sort().join(',');
     const before=new Set(retired);
     before.delete(id);
     const blocked=hub.snapshot().jobs.find(job=>{
         if(job.project_id!=='tinybrains'||job.status==='cancelled')return false;
-        const required=requiredSchedulerSets(job);
-        if(!required.some(set=>[...set].sort().join(',')===expected||
+        const required=requiredEvaluationSuiteSets(job);
+        if(!required.some(set=>tinyBrainsSchedulerForSet(set)===id||
             set.some(suite=>tinyBrainsSuiteRetired(suite,retired)&&
                 !tinyBrainsSuiteRetired(suite,before))))return false;
         if(!['finished','stopped','failed'].includes(job.status))return true;
