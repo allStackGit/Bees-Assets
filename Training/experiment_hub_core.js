@@ -3207,9 +3207,9 @@ class ExperimentHub {
                     rules.map(candidate=>candidate.suite_id)};
         });
     }
-    hasPendingFinalEvaluations() {
+    hasPendingFinalEvaluations(jobId=null) {
         const snapshot=this.snapshot(),observedAt=Date.now();
-        return snapshot.jobs.some(job=>
+        return snapshot.jobs.some(job=>(jobId===null||job.id===jobId)&&
             finalEvaluationPending(snapshot,job,observedAt,this.evaluationHistory));
     }
     // Historical audits are read-only comparison sources, not native jobs.
