@@ -51,6 +51,8 @@ use sha2::{Digest, Sha256};
 
 #[path = "battle_catalog.rs"]
 mod battle_catalog;
+#[path = "career_saves.rs"]
+mod career_saves;
 #[path = "terminal_recording.rs"]
 mod terminal_recording;
 #[path = "unity_library_progress.rs"]
@@ -4152,9 +4154,20 @@ fn archived_native_remote_receipts_from_root(
 ) -> Result<Vec<bees_host::remote_play::NativeArchivedBattleReceipt>, Box<dyn Error>> {
     let mut receipts = Vec::new();
     let mut seen = HashSet::new();
+    for (_, path) in career_saves::related_history(root)? {
+        collect_native_remote_receipts(&path, active_battle, &mut receipts, &mut seen)?;
+    }
+    Ok(receipts)
+}
+
+fn collect_native_remote_receipts(
+    root: &Path, active_battle: Option<&Path>,
+    receipts: &mut Vec<bees_host::remote_play::NativeArchivedBattleReceipt>,
+    seen: &mut HashSet<String>,
+) -> Result<(), Box<dyn Error>> {
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(receipts),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
     for entry in entries {
@@ -4322,7 +4335,7 @@ fn archived_native_remote_receipts_from_root(
             opposing_minerals_mined: summary["opposing_player_match_counts"]["player_minerals_mined"].as_u64(),
         });
     }
-    Ok(receipts)
+    Ok(())
 }
 
 fn save_native_quick_battle_start(
@@ -8735,12 +8748,17 @@ fn run_library_host(settings: &NativeSavedHost, save_root: &Path,
             .ok_or_else(|| invalid("multiplayer game unlock campaign is unavailable"))?;
         let catalog: battle_catalog::BattleCatalog =
             serde_json::from_slice(&fs::read(&games[campaign])?)?;
-        let progress = catalog.load_progress(
-            &save_root.join("campaigns").join(&gate.campaign_id),
-        )?;
+        let base = career_saves::library_base(save_root, "campaign", &gate.campaign_id);
+        let mut completed = false;
+        for (_, path) in career_saves::history(&base)? {
+            if catalog.load_progress(&path)?.completed(&gate.mission_id) {
+                completed = true;
+                break;
+            }
+        }
         let imported_milestone = catalog.battles.iter().filter_map(|entry| entry.mission.as_ref())
             .any(|mission| mission.id == gate.mission_id && imported_mode_milestone(mission, &imported));
-        if !progress.completed(&gate.mission_id) && !imported_milestone {
+        if !completed && !imported_milestone {
             return Err(invalid(
                 "multiplayer game mode is locked until its campaign mission is completed",
             ).into());
@@ -8749,17 +8767,23 @@ fn run_library_host(settings: &NativeSavedHost, save_root: &Path,
     if let Some(gate) = static_battle.and_then(|index|
         library.games[index].unlock_after_playtime.as_ref())
     {
-        let career_root = save_root.join("campaigns").join(&gate.campaign_id);
-        if !imported.fish_tank_unlocked && !fish_tank_unlocked_for_career(&career_root, || {
+        let base = career_saves::library_base(save_root, "campaign", &gate.campaign_id);
+        if !imported.fish_tank_unlocked && !fish_tank_unlocked_for_career(&base, || {
             let campaign = library.games.iter().position(|entry|
                 entry.kind == "campaign" && entry.id == gate.campaign_id)
                 .ok_or_else(|| invalid("Fish Tank unlock campaign is unavailable"))?;
             let catalog: battle_catalog::BattleCatalog =
                 serde_json::from_slice(&fs::read(&games[campaign])?)?;
-            let progress = catalog.load_progress(&career_root)?;
-            Ok(catalog.battles.iter().filter_map(|entry| entry.mission.as_ref())
-                .filter(|mission| original_uranus_finale(mission.preparation))
-                .any(|mission| progress.completed(&mission.id)))
+            for (_, path) in career_saves::history(&base)? {
+                let progress = catalog.load_progress(&path)?;
+                if catalog.battles.iter().filter_map(|entry| entry.mission.as_ref())
+                    .any(|mission| original_uranus_finale(mission.preparation) &&
+                        progress.completed(&mission.id))
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         })? {
             return Err(invalid(
                 "multiplayer Fish Tank is locked until the Uranus finale or 30 minutes of Pluto gameplay",
@@ -8825,16 +8849,11 @@ fn run_library_host(settings: &NativeSavedHost, save_root: &Path,
     // Recovery of a terminal result is a different lifecycle from
     // launching a new battle. Offer the same saved multiplayer host and
     // side-token configuration without allocating a new physical World.
-    let receipt_root = if let Some(index) = campaign_index {
-        // A Challenge has its own original player fleet, match scoreboard
-        // and victory-gated career history. A hosted battle must not write
-        // into the main campaign's bank or resume its prior World.
-        save_root.join(if library.games[index].kind == "challenge" {
-            "challenges"
-        } else { "campaigns" })
-    } else {
-        save_root.join("battles")
-    }.join(&settings.game_id);
+    let hosted_career = campaign_index.map(|index| career_saves::active(
+        &career_saves::library_base(save_root, &library.games[index].kind, &settings.game_id),
+    )).transpose()?;
+    let receipt_root = hosted_career.clone()
+        .unwrap_or_else(|| save_root.join("battles").join(&settings.game_id));
     if !archived_native_remote_receipts_from_root(&receipt_root, None)?.is_empty() {
         use bees_host::presentation::{select_library, BattleMenuRow};
         let rows = [
@@ -8876,9 +8895,7 @@ fn run_library_host(settings: &NativeSavedHost, save_root: &Path,
     // applies unlocks, persistent fleet edits and durable battle receipts.
     // Do not turn a campaign into a stateless quick battle.
     let campaign = if let Some(index) = campaign_index {
-        let career_root = save_root.join(if library.games[index].kind == "challenge" {
-            "challenges"
-        } else { "campaigns" }).join(&settings.game_id);
+        let career_root = hosted_career.ok_or_else(|| invalid("missing native hosted career"))?;
         // Hosting uses the SAME native campaign menu as local play, including
         // persistent ship purchases, transfers, saved squad editing, mission
         // unlocks and interrupted-World recovery. It returns a mission ID,
@@ -9391,6 +9408,37 @@ fn choose_random_saved_freeplay<'a>(
 /// Each selected campaign uses the existing verified career ledger, shop,
 /// mission unlocks and battle picker; quick battles use run_session directly.
 #[cfg(feature = "client")]
+fn restart_library_career(save_root: &Path, games: &[&NativeLibraryGame]) -> Result<(), Box<dyn Error>> {
+    use bees_host::presentation::{BattleMenuRow, select_library_list};
+
+    let rows = games.iter().map(|game| BattleMenuRow {
+        title: &game.title, status: "", unlocked: true,
+    }).collect::<Vec<_>>();
+    let Some(index) = select_library_list("Choose a career to restart", &rows, &mut 0, false)?
+        else { return Ok(()); };
+    let game = games[index];
+    let confirmation = [
+        BattleMenuRow { title: "Keep playing the current career", status: "", unlocked: true },
+        BattleMenuRow {
+            title: "Start over",
+            status: "  [Start with the original fleet and archive this career]",
+            unlocked: true,
+        },
+    ];
+    if select_library_list(&game.title, &confirmation, &mut 0, false)? != Some(1) {
+        return Ok(());
+    }
+    let base = career_saves::library_base(save_root, &game.kind, &game.id);
+    let started = Instant::now();
+    let generation = career_saves::restart(&base)?;
+    println!("{}", json!({
+        "kind": "native_library_career_restarted", "game_id": game.id, "game_kind": game.kind,
+        "generation": generation, "commit_wall_seconds": started.elapsed().as_secs_f64(),
+    }));
+    Ok(())
+}
+
+#[cfg(feature = "client")]
 fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Error>> {
     use bees_host::presentation::{BattleMenuRow, select_library};
     use std::path::Component;
@@ -9505,6 +9553,8 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
     // only the durable player campaign ledger changes after a mission.
     let mut original_source_cache = HashMap::<PathBuf, OriginalGameSources>::new();
     let mut original_queen_cache = HashMap::<PathBuf, Value>::new();
+    let mut archived_career_unlocks =
+        HashMap::<PathBuf, (HashSet<String>, [Vec<u8>; 2])>::new();
     loop {
         // The session controller can publish a new verified checkpoint or
         // register a second independent learner while this game is open.
@@ -9573,9 +9623,8 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
             // OWN permanent fleet, score and progression in the original.
             // Use the existing campaign ledger under an isolated save root;
             // no second persistence system or simulation is introduced.
-            let career_root = save_root.join(
-                if item.kind == "challenge" { "challenges" } else { "campaigns" }
-            ).join(&item.id);
+            let base = career_saves::library_base(save_root, &item.kind, &item.id);
+            let career_root = career_saves::active(&base)?;
             let progress = catalog.load_progress(&career_root)?;
             if item.kind == "campaign" {
                 if let Some(initial) = &catalog.freeplay_initial {
@@ -9589,10 +9638,34 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                         .filter(|mission| imported_mode_milestone(mission, &imported))
                         .map(|mission| mission.id.clone()).collect());
             }
-            completed_by_campaign.insert(item.id.clone(),
-                catalog.battles.iter().filter_map(|entry| entry.mission.as_ref())
-                    .filter(|mission| progress.completed(&mission.id))
-                    .map(|mission| mission.id.clone()).collect());
+            let mut completed = catalog.battles.iter().filter_map(|entry| entry.mission.as_ref())
+                .filter(|mission| progress.completed(&mission.id))
+                .map(|mission| mission.id.clone()).collect::<HashSet<_>>();
+            if career_root != base {
+                for (_, path) in career_saves::history(&base)?.into_iter().filter(|(_, path)|
+                    path != &career_root)
+                {
+                    let unlocked = match archived_career_unlocks.entry(path) {
+                        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            let previous = catalog.load_progress(entry.key())?;
+                            let missions = catalog.battles.iter().filter_map(|battle| battle.mission.as_ref())
+                                .filter(|mission| previous.completed(&mission.id))
+                                .map(|mission| mission.id.clone()).collect();
+                            let mut ships = [Vec::new(), Vec::new()];
+                            if item.kind == "campaign" {
+                                catalog.collect_freeplay_unlocks(&previous, &mut ships);
+                            }
+                            entry.insert((missions, ships))
+                        }
+                    };
+                    completed.extend(unlocked.0.iter().cloned());
+                    for (visible, ships) in freeplay_unlocks.iter_mut().zip(&unlocked.1) {
+                        visible.extend(ships.iter().copied());
+                    }
+                }
+            }
+            completed_by_campaign.insert(item.id.clone(), completed);
             // Surface the original interrupted World at the game-library level.
             // The campaign menu will offer only its recovery until it finishes.
             if let Some(mission_id) = pending_saved_campaign_mission(&catalog, &career_root)? {
@@ -9939,6 +10012,13 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
             },
             unlocked: original_assets_ready,
         });
+        let restartable = library.games.iter().enumerate().filter(|(index, game)|
+            unlocked_games[*index] && matches!(game.kind.as_str(), "campaign" | "challenge")
+        ).map(|(_, game)| game).collect::<Vec<_>>();
+        let restart_career_index = rows.len();
+        rows.push(BattleMenuRow {
+            title: "Restart Campaign or Challenge", status: "", unlocked: !restartable.is_empty(),
+        });
         let audio_settings_index = rows.len();
         rows.push(BattleMenuRow { title: "Audio Settings", status: "", unlocked: true });
         let control_settings_index = rows.len();
@@ -9946,6 +10026,14 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
         menu_audio.load_preferences(audio_preferences.clone());
         menu_audio.play_menu_music();
         let Some(index) = select_library(&rows, &mut selected, launch_failed)? else { break };
+        if index == restart_career_index {
+            let result = restart_library_career(save_root, &restartable);
+            launch_failed = result.is_err();
+            if let Err(error) = result {
+                eprintln!("Could not restart native career: {error}");
+            }
+            continue;
+        }
         if index == audio_settings_index {
             bees_host::presentation::show_audio_settings(&mut menu_audio)?;
             continue;
@@ -10613,9 +10701,9 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                         .map(|_| FishTankLibraryTarget { save_root, game_id: &game.id, config })
                 })
             } else { None };
-            run_menu(&games[index], &save_root.join(
-                if game_kind == "challenge" { "challenges" } else { "campaigns" }
-            ).join(game_id), bee_queen_unlocked, fish_tank_target)
+            let base = career_saves::library_base(save_root, game_kind, game_id);
+            career_saves::active(&base).map_err(Box::<dyn Error>::from).and_then(|career|
+                run_menu(&games[index], &career, bee_queen_unlocked, fish_tank_target))
         } else {
             run_library_quick_battle(
                 save_root, game_id, &games[index],
@@ -11589,8 +11677,10 @@ fn imported_challenge_unlocked(game: &NativeLibraryGame, profile: &UnityLibraryP
 fn fish_tank_unlocked_for_career(
     career_root: &Path, completed_finale: impl FnOnce() -> io::Result<bool>,
 ) -> io::Result<bool> {
-    if read_fish_tank_unlocked(&fish_tank_unlock_file(career_root))? {
-        return Ok(true);
+    for (_, path) in career_saves::history(career_root)? {
+        if read_fish_tank_unlocked(&fish_tank_unlock_file(&path))? {
+            return Ok(true);
+        }
     }
     completed_finale()
 }
@@ -11624,7 +11714,7 @@ fn fish_tank_unlock_for_campaign_run(
     let career = battle.parent()?;
     if output.file_name()?.to_str()? != "run" ||
         !battle.file_name()?.to_str()?.starts_with("battle-") ||
-        career.file_name()?.to_str()? != mission.campaign_id {
+        career_saves::base_for_output(career).file_name()?.to_str()? != mission.campaign_id {
         return None;
     }
     Some(fish_tank_unlock_file(career))
@@ -11739,12 +11829,16 @@ fn run_battle(
             fish_tank_unlock_for_campaign_run(mission, path)))
     } else { None };
     let imported_fish_tank = fish_tank_unlock_path.as_deref()
-        .and_then(Path::parent).and_then(Path::parent)
+        .and_then(Path::parent).map(career_saves::base_for_output).and_then(Path::parent)
         .filter(|root| root.file_name().is_some_and(|name| name == "campaigns"))
         .and_then(Path::parent)
         .is_some_and(|root| UnityLibraryProgress::load(root).fish_tank_unlocked);
-    let mut fish_tank_unlocked = imported_fish_tank || fish_tank_unlock_path.as_deref()
-        .map(read_fish_tank_unlocked).transpose()?.unwrap_or(false);
+    let mut fish_tank_unlocked = imported_fish_tank;
+    if let Some(career) = fish_tank_unlock_path.as_deref().and_then(Path::parent) {
+        for (_, path) in career_saves::related_history(career)? {
+            fish_tank_unlocked |= read_fish_tank_unlocked(&fish_tank_unlock_file(&path))?;
+        }
+    }
     let config_bytes = fs::read(config_path)?;
     let mut config: RunConfig = serde_json::from_slice(&config_bytes)?;
     if let Some(tracking) = &config.imported_freeplay_fleet {

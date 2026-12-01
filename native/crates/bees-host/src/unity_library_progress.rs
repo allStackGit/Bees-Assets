@@ -138,6 +138,7 @@ impl UnityLibraryProgress {
     }
 
     pub fn for_career(output: &Path, identity: &str) -> Self {
+        let output = super::career_saves::base_for_output(output);
         let Some(group) = output.parent().filter(|_|
             output.file_name().is_some_and(|name| name == identity))
         else { return Self::default() };

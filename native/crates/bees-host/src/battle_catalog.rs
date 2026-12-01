@@ -45,6 +45,7 @@ impl CampaignWriterLease {
                 ))),
             Err(TryLockError::Error(error)) => return Err(error),
         }
+        super::career_saves::ensure_writable(root)?;
         let marker_path = root.join("campaign-writer.lock");
         const OWNER: &str = "native-os-campaign-writer-v1\n";
         match fs::symlink_metadata(&marker_path) {

@@ -26,6 +26,7 @@ pub(super) struct RecordedBattle {
     pub trace: PathBuf,
     number: u64,
     rematch: u64,
+    career_generation: u32,
 }
 
 impl RecordedBattle {
@@ -232,6 +233,7 @@ pub(super) fn list(
                 trace,
                 number,
                 rematch,
+                career_generation: 0,
             });
         }
     }
@@ -271,6 +273,7 @@ pub(super) fn list_frozen_battles(
             trace,
             number,
             rematch,
+            career_generation: 0,
         });
     }
     sort_recent(&mut clips);
@@ -309,6 +312,7 @@ pub(super) fn list_trained(
                 trace,
                 number,
                 rematch,
+                career_generation: 0,
             });
         }
     }
@@ -340,64 +344,71 @@ fn list_career_replays(
 ) -> io::Result<Vec<RecordedBattle>> {
     let mut clips = Vec::new();
     for (game_id, title) in careers {
-        let directory = save_root.join(save_folder).join(&game_id);
-        match fs::symlink_metadata(&directory) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-            Ok(meta) if !meta.file_type().is_dir() => continue,
-            Ok(_) => {},
-        }
-        let mut candidates = Vec::new();
-        for entry in fs::read_dir(&directory)? {
-            let entry = entry?;
-            let Some(name) = entry.file_name().to_str().map(str::to_owned)
-            else { continue };
-            let Some(number) = battle_number(&name, 4) else { continue };
-            if entry.file_type()?.is_dir() {
-                candidates.push((number, entry.path()));
-            }
-        }
-        candidates.sort_unstable_by(|left,right| right.0.cmp(&left.0));
+        let base = save_root.join(save_folder).join(&game_id);
         let mut included = 0_usize;
-        for (number, battle_path) in candidates {
-            let run = battle_path.join("run");
-            if !fs::symlink_metadata(&run)
-                .is_ok_and(|meta| meta.file_type().is_dir()) { continue; }
-            let trace = run.join("player-inputs.jsonl");
-            if !complete_or_recover_trace(&run) { continue; }
-
-            let setup = battle_path.join("campaign-replay-setup.json");
-            let Ok(metadata) = fs::symlink_metadata(&setup) else { continue };
-            if !metadata.file_type().is_file() || metadata.len() > 256 * 1024 {
-                continue;
+        'generations: for (generation, directory) in super::career_saves::history(&base)?.into_iter().rev() {
+            match fs::symlink_metadata(&directory) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+                Ok(meta) if !meta.file_type().is_dir() => continue,
+                Ok(_) => {},
             }
-            let Ok(bytes) = fs::read(&setup) else { continue };
-            let Ok(stored): Result<Value, _> = serde_json::from_slice(&bytes) else {
-                continue;
-            };
-            // Newer saved careers use the same immutable replay setup
-            // with additional pinned physical World and source identities.
-            // CampaignReplaySetup validates those when opening the replay.
-            if !matches!(stored["schema_version"].as_u64(), Some(1..=5)) ||
-                stored["kind"] != "native_campaign_replay_setup" { continue; }
-            let Some(mission_id) = stored["mission_id"].as_str()
-                .filter(|name| !name.is_empty() && name.len() <= 80)
-            else { continue };
-            clips.push(RecordedBattle {
-                title: format!("{title}: {mission_id}  |  Battle {number:04}"),
-                status: if save_folder == "challenges" {
-                    "  [Challenge replay]".to_owned()
-                } else { "  [Career replay]".to_owned() },
-                // Replays are ordinary game outputs, not campaign receipts.
-                game_id: format!("{}-replay-{game_id}",
-                    if save_folder == "challenges" { "challenge" } else { "campaign" }),
-                source: RecordedSource::CampaignSetup(setup),
-                trace,
-                number,
-                rematch: 0,
-            });
-            included += 1;
-            if included == 256 { break; }
+            let mut candidates = Vec::new();
+            for entry in fs::read_dir(&directory)? {
+                let entry = entry?;
+                let Some(name) = entry.file_name().to_str().map(str::to_owned)
+                else { continue };
+                let Some(number) = battle_number(&name, 4) else { continue };
+                if entry.file_type()?.is_dir() {
+                    candidates.push((number, entry.path()));
+                }
+            }
+            candidates.sort_unstable_by(|left,right| right.0.cmp(&left.0));
+            for (number, battle_path) in candidates {
+                let run = battle_path.join("run");
+                if !fs::symlink_metadata(&run)
+                    .is_ok_and(|meta| meta.file_type().is_dir()) { continue; }
+                let trace = run.join("player-inputs.jsonl");
+                if !complete_or_recover_trace(&run) { continue; }
+
+                let setup = battle_path.join("campaign-replay-setup.json");
+                let Ok(metadata) = fs::symlink_metadata(&setup) else { continue };
+                if !metadata.file_type().is_file() || metadata.len() > 256 * 1024 {
+                    continue;
+                }
+                let Ok(bytes) = fs::read(&setup) else { continue };
+                let Ok(stored): Result<Value, _> = serde_json::from_slice(&bytes) else {
+                    continue;
+                };
+                // Newer saved careers use the same immutable replay setup
+                // with additional pinned physical World and source identities.
+                // CampaignReplaySetup validates those when opening the replay.
+                if !matches!(stored["schema_version"].as_u64(), Some(1..=5)) ||
+                    stored["kind"] != "native_campaign_replay_setup" { continue; }
+                let Some(mission_id) = stored["mission_id"].as_str()
+                    .filter(|name| !name.is_empty() && name.len() <= 80)
+                else { continue };
+                clips.push(RecordedBattle {
+                    title: if generation == 0 {
+                        format!("{title}: {mission_id}  |  Battle {number:04}")
+                    } else {
+                        format!("{title}: {mission_id}  |  Restart {generation}  |  Battle {number:04}")
+                    },
+                    status: if save_folder == "challenges" {
+                        "  [Challenge replay]".to_owned()
+                    } else { "  [Career replay]".to_owned() },
+                    // Replays are ordinary game outputs, not campaign receipts.
+                    game_id: format!("{}-replay-{game_id}",
+                        if save_folder == "challenges" { "challenge" } else { "campaign" }),
+                    source: RecordedSource::CampaignSetup(setup),
+                    trace,
+                    number,
+                    rematch: 0,
+                    career_generation: generation,
+                });
+                included += 1;
+                if included == 256 { break 'generations; }
+            }
         }
     }
     sort_recent(&mut clips);
@@ -407,7 +418,8 @@ fn list_career_replays(
 pub(super) fn sort_recent(clips: &mut Vec<RecordedBattle>) {
     // Recent launches first, deterministic within one game and across OSes.
     clips.sort_by(|left,right|
-        right.number.cmp(&left.number)
+        right.career_generation.cmp(&left.career_generation)
+            .then_with(|| right.number.cmp(&left.number))
             .then_with(|| left.game_id.cmp(&right.game_id))
             .then_with(|| right.rematch.cmp(&left.rematch)));
     clips.truncate(256);
