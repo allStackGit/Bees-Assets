@@ -958,7 +958,9 @@ struct CombatWorldGameSpecialsCheckpoint {
 #[serde(deny_unknown_fields)]
 pub struct CombatWorldRecoveryOwnersCheckpoint {
     schema_version: u32,
-    physics: KinematicPhysicsCheckpoint,
+    // The preparation step takes these sub-checkpoints by value while
+    // retaining the remaining state for atomic installation.
+    physics: Option<KinematicPhysicsCheckpoint>,
     next_entity_id: i64,
     ships: Vec<CombatShip>,
     projectiles: Vec<CombatProjectile>,
@@ -1000,10 +1002,10 @@ pub struct CombatWorldRecoveryOwnersCheckpoint {
     automatic_weapon_measurements: AutomaticWeaponMeasurements,
     movement: CombatWorldMovementCheckpoint,
     game_specials: CombatWorldGameSpecialsCheckpoint,
-    discovery: LevelDiscovery,
-    navigation: NavigationRequestsCheckpoint,
-    damage: DamageReservationsCheckpoint,
-    shot_outcomes: ProjectileOutcomeCheckpoint,
+    discovery: Option<LevelDiscovery>,
+    navigation: Option<NavigationRequestsCheckpoint>,
+    damage: Option<DamageReservationsCheckpoint>,
+    shot_outcomes: Option<ProjectileOutcomeCheckpoint>,
 }
 
 /// Fully staged CombatWorld recovery; all source gameplay owners have
@@ -1802,7 +1804,7 @@ impl CombatWorld {
     pub fn recovery_owners_checkpoint(&self) -> CombatWorldRecoveryOwnersCheckpoint {
         CombatWorldRecoveryOwnersCheckpoint {
             schema_version: 18,
-            physics: self.physics.checkpoint(),
+            physics: Some(self.physics.checkpoint()),
             next_entity_id: self.next_entity_id,
             ships: self.ships.clone(),
             projectiles: self.projectiles.clone(),
@@ -1919,10 +1921,10 @@ impl CombatWorld {
                 tracked_order_measurements: self.tracked_order_measurements,
                 map_border_measurements: self.map_border_measurements,
             },
-            discovery: self.discovery.clone(),
-            navigation: self.navigation_requests.checkpoint(),
-            damage: self.reservations.checkpoint(),
-            shot_outcomes: self.shot_outcomes.checkpoint(),
+            discovery: Some(self.discovery.clone()),
+            navigation: Some(self.navigation_requests.checkpoint()),
+            damage: Some(self.reservations.checkpoint()),
+            shot_outcomes: Some(self.shot_outcomes.checkpoint()),
         }
     }
 
@@ -1931,7 +1933,7 @@ impl CombatWorld {
     /// mismatched immutable scene slots reject the entire recovery.
     /// No live field changes until every component has been prepared.
     pub fn prepare_recovery_owners(
-        &self, snapshot: CombatWorldRecoveryOwnersCheckpoint,
+        &self, mut snapshot: CombatWorldRecoveryOwnersCheckpoint,
     ) -> Result<CombatWorldRecoveryPrepared, CombatWorldError> {
         if snapshot.schema_version != 18 {
             return Err(CombatWorldError::InvalidRecoveryCheckpoint);
@@ -1955,7 +1957,8 @@ impl CombatWorld {
             ) {
             return Err(CombatWorldError::InvalidRecoveryCheckpoint);
         }
-        let physics = self.physics.restored_for_same_geometry(snapshot.physics)?;
+        let physics = self.physics.restored_for_same_geometry(snapshot.physics.take()
+            .ok_or(CombatWorldError::InvalidRecoveryCheckpoint)?)?;
         // Scene construction installs the immutable authored starting
         // roster. Reinforcements, Queen/Scout children and projectile or
         // asteroid pools append new slots during play. Their exact saved
@@ -2478,13 +2481,16 @@ impl CombatWorld {
             return Err(CombatWorldError::InvalidRecoveryCheckpoint);
         }
         let mut discovery = LevelDiscovery::new();
-        discovery.restore_checkpoint(snapshot.discovery)
+        discovery.restore_checkpoint(snapshot.discovery.take()
+            .ok_or(CombatWorldError::InvalidRecoveryCheckpoint)?)
             .map_err(|_| CombatWorldError::InvalidRecoveryCheckpoint)?;
         let mut reservations = DamageReservations::new();
-        reservations.restore_checkpoint(snapshot.damage)
+        reservations.restore_checkpoint(snapshot.damage.take()
+            .ok_or(CombatWorldError::InvalidRecoveryCheckpoint)?)
             .map_err(|_| CombatWorldError::InvalidRecoveryCheckpoint)?;
         let mut outcomes = ProjectileOutcomeTracker::default();
-        outcomes.restore_checkpoint(snapshot.shot_outcomes)
+        outcomes.restore_checkpoint(snapshot.shot_outcomes.take()
+            .ok_or(CombatWorldError::InvalidRecoveryCheckpoint)?)
             .map_err(|_| CombatWorldError::InvalidRecoveryCheckpoint)?;
         outcomes.validate_active_projectiles(physics.projectiles())
             .map_err(|_| CombatWorldError::InvalidRecoveryCheckpoint)?;
@@ -2514,7 +2520,8 @@ impl CombatWorld {
             .map(|ship| (ship.id, ship.motion.position))
             .collect::<HashMap<_, _>>();
         let mut navigation = NavigationRequests::new();
-        navigation.restore_checkpoint(snapshot.navigation,
+        navigation.restore_checkpoint(snapshot.navigation.take()
+            .ok_or(CombatWorldError::InvalidRecoveryCheckpoint)?,
             |ship_id| positions.get(&ship_id).copied())?;
 
         Ok(CombatWorldRecoveryPrepared {
