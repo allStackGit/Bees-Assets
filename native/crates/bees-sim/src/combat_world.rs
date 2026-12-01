@@ -1115,6 +1115,7 @@ pub struct CombatWorld {
     movement_refresh_phase: u8,
     /// Rebuilt by the owning Level from the live command and weapon contacts.
     game_pursuits: HashMap<i64, GamePursuit>,
+    game_match_speeds: HashMap<i64, f32>,
     ship_bounds_overrides: HashSet<i64>,
     lethal_static_obstacle_ids: HashSet<i64>,
     static_stay_counts: HashMap<i64, u8>,
@@ -1369,6 +1370,7 @@ impl CombatWorld {
             game_ship_steering: HashMap::new(),
             movement_refresh_phase: 0,
             game_pursuits: HashMap::new(),
+            game_match_speeds: HashMap::new(),
             ship_bounds_overrides: HashSet::new(),
             lethal_static_obstacle_ids: HashSet::new(),
             static_stay_counts: HashMap::new(),
@@ -2618,6 +2620,7 @@ impl CombatWorld {
         self.game_ship_steering = movement.steering;
         self.movement_refresh_phase = movement.movement_refresh_phase;
         self.game_pursuits.clear();
+        self.game_match_speeds.clear();
         self.pending_game_point_orders = movement.point_orders_pending;
         self.latest_game_point_orders = movement.point_orders_latest;
         self.ship_bounds_overrides = movement.ship_bounds_overrides;
@@ -3294,8 +3297,12 @@ impl CombatWorld {
         Ok(())
     }
 
-    pub fn has_game_pursuit(&self, ship_id: i64) -> bool {
-        self.game_pursuits.contains_key(&ship_id)
+    /// Live squad speeds are staged for the next tick. Zero represents a
+    /// squad that inherited MatchSpeed but has no positive CurrentSpeed yet.
+    pub fn prepare_game_match_speeds(&mut self, settings: impl IntoIterator<Item = (i64, f32)>) {
+        self.game_match_speeds.clear();
+        self.game_match_speeds.extend(settings.into_iter()
+            .filter(|&(_, speed)| speed.is_finite() && speed >= 0.0));
     }
 
     /// Unity Ship.SetCurrentSpeed(speed) applies the squad's requested speed
@@ -3314,9 +3321,6 @@ impl CombatWorld {
         let index = self.ship_by_id[&ship_id];
         let motion = &mut self.physics.ships_mut()[index].motion;
         motion.current_speed = requested_speed.min(motion.base_speed);
-        if let Some(steering) = self.game_ship_steering.get_mut(&ship_id) {
-            steering.clear_pursuit_speed();
-        }
         Ok(())
     }
 
@@ -6030,6 +6034,8 @@ impl CombatWorld {
         let next_movement_phase = (self.movement_refresh_phase + 1) % 10;
         let refresh_game_velocity = next_movement_phase == 0;
         let mut game_velocity_preserved_steps = 0;
+        let mut game_point_speed_restores = 0;
+        let has_match_speeds = !self.game_match_speeds.is_empty();
         let has_navigation_paths = self.navigation_requests.has_active_paths();
         let mut navigation_lookups_skipped = 0_u64;
         let mut steering_lookups_skipped = 0_u64;
@@ -6091,11 +6097,22 @@ impl CombatWorld {
                                 .length_squared() < steering.profile.turning_radius.powi(2) {
                             self.game_bomb_measurements.bomber_contact_approach_steps += 1;
                         }
-                        let (_, preserved) = steering.fixed_step_at(
+                        let squad_speed = if has_match_speeds {
+                            self.game_match_speeds.get(&ship.id).copied()
+                        } else {
+                            None
+                        };
+                        let point_speed = match squad_speed {
+                            Some(speed) if speed > 0.0 => Some(speed),
+                            Some(_) => None,
+                            None => Some(ship.motion.base_speed),
+                        };
+                        let (_, preserved, restored_speed) = steering.fixed_step_at(
                             &mut ship.motion, dt, bomber_contact, refresh_game_velocity,
-                            self.game_pursuits.get(&ship.id).copied(),
+                            self.game_pursuits.get(&ship.id).copied(), point_speed,
                         );
                         game_velocity_preserved_steps += u64::from(preserved);
+                        game_point_speed_restores += u64::from(restored_speed);
                     }
                 } else {
                     steering_lookups_skipped += 1;
@@ -6104,6 +6121,7 @@ impl CombatWorld {
         }
         let game_pursuits_in_range = self.game_pursuits.len() as u64;
         self.game_pursuits.clear();
+        self.game_match_speeds.clear();
         // The source RL arena guard runs on the movement velocity BEFORE
         // Physics2D integrates it. Running after physics discarded the
         // projected-velocity clamp when the next fixed_step overwrote it,
@@ -6185,6 +6203,7 @@ impl CombatWorld {
             navigation_lookups_skipped,
             steering_lookups_skipped,
             game_velocity_preserved_steps,
+            game_point_speed_restores,
             game_pursuits_in_range,
             // Exact current empty holders, not a guessed CPU or GPU gain.
             // Both weapon advancement and range refresh bypass these IDs.

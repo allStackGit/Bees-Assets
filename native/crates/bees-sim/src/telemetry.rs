@@ -33,6 +33,8 @@ pub struct StepCounts {
     pub navigation_lookups_skipped: u64,
     pub steering_lookups_skipped: u64,
     pub game_velocity_preserved_steps: u64,
+    /// Point movement changed the current speed after writing velocity.
+    pub game_point_speed_restores: u64,
     pub game_pursuits_in_range: u64,
     /// Count of existing empty weapon holders omitted from the two
     /// physical mounted-weapon ownership sweeps this fixed tick.
@@ -116,6 +118,9 @@ pub struct Measurements {
     pub steering_lookups_skipped: u64,
     #[serde(default)]
     pub game_velocity_preserved_steps: u64,
+    /// Point movement changed the current speed after writing velocity.
+    #[serde(default)]
+    pub game_point_speed_restores: u64,
     #[serde(default)]
     pub game_pursuits_in_range: u64,
     /// Existing zero-mount weapon holders omitted from every fixed step's
@@ -217,6 +222,7 @@ impl Default for Measurements {
             navigation_lookups_skipped: 0,
             steering_lookups_skipped: 0,
             game_velocity_preserved_steps: 0,
+            game_point_speed_restores: 0,
             game_pursuits_in_range: 0,
             unarmed_weapon_holders_skipped: 0,
             capability_cooldown_owners_advanced: 0,
@@ -310,6 +316,7 @@ impl Measurements {
         self.navigation_lookups_skipped += counts.navigation_lookups_skipped;
         self.steering_lookups_skipped += counts.steering_lookups_skipped;
         self.game_velocity_preserved_steps += counts.game_velocity_preserved_steps;
+        self.game_point_speed_restores += counts.game_point_speed_restores;
         self.game_pursuits_in_range += counts.game_pursuits_in_range;
         self.unarmed_weapon_holders_skipped += counts.unarmed_weapon_holders_skipped;
         self.capability_cooldown_owners_advanced += counts.capability_cooldown_owners_advanced;
@@ -398,6 +405,7 @@ impl Measurements {
         self.navigation_lookups_skipped += other.navigation_lookups_skipped;
         self.steering_lookups_skipped += other.steering_lookups_skipped;
         self.game_velocity_preserved_steps += other.game_velocity_preserved_steps;
+        self.game_point_speed_restores += other.game_point_speed_restores;
         self.game_pursuits_in_range += other.game_pursuits_in_range;
         self.unarmed_weapon_holders_skipped += other.unarmed_weapon_holders_skipped;
         self.capability_cooldown_owners_advanced += other.capability_cooldown_owners_advanced;

@@ -424,14 +424,11 @@ impl NativeNavigationWorkerMeasurements {
     /// geometry, preserving Level.State.Squads order. Command activation
     /// and timer callbacks use this same authoritative view.
 pub trait NativeLevelCommandContext {
-    /// Source Ship.MoveToTargetCoordinates reapplies Squad.CurrentSpeed
-    /// during normal point movement. A temporary ability may have changed
-    /// the physical speed since Squad.MatchSpeed was selected. Real game
-    /// adapters reconcile their existing squad setting before physics;
-    /// ordinary policy arenas have no player speed settings and pay nothing.
-    fn reconcile_player_match_speed(
+    /// Stage the live squad settings for Ship.MoveToTargetCoordinates,
+    /// which applies them after writing this tick's physical velocity.
+    fn prepare_player_match_speeds(
         &self, _world: &mut CombatWorld, _roster: &NativeSquadRoster,
-    ) -> Result<(), GameCommandError> { Ok(()) }
+    ) {}
 
     /// Authored Ship.MaxRange before the source's integer division by two.
     fn pursuit_weapon_range(&self, _ship_id: i64) -> Option<f32> { None }
@@ -1605,11 +1602,9 @@ where
         );
         targets.sort_unstable_by_key(|&(ship, _, _)| ship);
         state.combat.prepare_game_pursuits(targets)?;
-        state.metadata.reconcile_player_match_speed(
+        state.metadata.prepare_player_match_speeds(
             &mut state.combat, state.events.roster(),
-        ).map_err(|error| NativeLevelStepError::Events(
-            NativeLevelEventError::Commands(error),
-        ))?;
+        );
         // No independent policy/physics rules in gameplay or training:
         // both adapters invoke CombatWorld's one canonical transaction.
         let events = &state.events;

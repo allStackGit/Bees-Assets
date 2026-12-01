@@ -1546,36 +1546,16 @@ impl NativeLevelCommandContext for NativePolicyOnlyMetadata {
         self.authored_ships.get(&ship_id).map(|ship| ship.max_weapon_range)
     }
 
-    fn reconcile_player_match_speed(
+    fn prepare_player_match_speeds(
         &self, world: &mut CombatWorld, roster: &NativeSquadRoster,
-    ) -> Result<(), GameCommandError> {
-        // MatchSpeed immediately updates all ships when the player
-        // selects it. Afterwards, source Ship.MoveToTargetCoordinates
-        // restores that squad speed every movement tick. A Barge charge
-        // and other temporary motion locks must keep their own speed
-        // until they release control. Read only the existing player
-        // preference: no parallel gameplay speed table is introduced.
-        for (&owner, &speed) in &self.player.matching_speeds {
-            // Ship.MoveToTargetCoordinates checks Squad.CurrentSpeed > 0
-            // before applying an inherited match-speed. Fresh Scout and
-            // Queen minion squads start with zero, which is not a command
-            // to halt their ships.
-            if speed <= 0.0 { continue; }
-            let Some(squad) = roster.get(owner) else { continue };
-            for &ship_id in &squad.members {
-                if world.has_game_pursuit(ship_id) { continue; }
-                let Some(body) = world.ship_body(ship_id) else { continue };
-                let motion = &body.motion;
-                if !body.active || !motion.has_target_coordinates ||
-                    motion.cannot_change_movement_orders ||
-                    (motion.is_policy_controlled && !motion.user_controlled) ||
-                    motion.current_speed == speed.min(motion.base_speed) {
-                    continue;
-                }
-                world.set_ship_game_speed(ship_id, speed)?;
-            }
-        }
-        Ok(())
+    ) {
+        // A child squad can inherit IsMatchingSpeed with CurrentSpeed=0.
+        // Keep that setting so point movement leaves its speed alone.
+        let settings = self.player.matching_speeds.iter().flat_map(|(&owner, &speed)| {
+            roster.get(owner).into_iter().flat_map(move |squad|
+                squad.members.iter().map(move |&ship_id| (ship_id, speed)))
+        });
+        world.prepare_game_match_speeds(settings);
     }
 
     fn pluto_scout_moved_from_start(&self, world: &CombatWorld, scout_id: i64, side: i32) -> bool {
