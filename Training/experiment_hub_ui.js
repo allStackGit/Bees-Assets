@@ -121,6 +121,17 @@ function hubEvaluationSuiteName(run,suiteId) {
             ' · all season maps'
         :String(suiteId||'Unknown suite').replaceAll('_',' ');
 }
+// Number identically named suite variants within this comparison, not by
+// truncated fingerprints. Exact IDs remain the matching keys.
+function hubEvaluationSuiteDisplayName(runs,run,receipt) {
+    const name=hubEvaluationSuiteName(run,receipt.suite_id);
+    const key=row=>JSON.stringify([row.suite_id,row.suite_sha256||null]);
+    const variants=[...new Set(runs.flatMap(other=>
+        (other.evaluation_points||[]).filter(row=>
+            hubEvaluationSuiteName(other,row.suite_id)===name).map(key)))].sort();
+    const index=variants.indexOf(key(receipt));
+    return variants.length>1&&index>=0?name+' · suite variant '+(index+1):name;
+}
 function hubEvaluationRuntimeLabel(shas,sha) {
     if(!/^[a-f0-9]{64}$/.test(sha||''))return 'Unverified evaluator';
     const index=shas.indexOf(sha);
@@ -172,7 +183,7 @@ function hubEvaluationMetricPresentation(runs,metricKey) {
         const metricName=classMetric
             ?classMetric[2]+'-player '+classNames[classMetric[1]]
             :names[measure]||measure.replaceAll('_',' ');
-        const suiteName=hubEvaluationSuiteName(run,receipt.suite_id);
+        const suiteName=hubEvaluationSuiteDisplayName(runs,run,receipt);
         let definition=null;
         try {
             if(typeof receipt.suite_definition_canonical==='string')
@@ -3067,9 +3078,37 @@ document.addEventListener('DOMContentLoaded', () => {
     function renderComparisonEvaluations(runs) {
         const table=$('hub-compare-evaluation-rows');
         table.replaceChildren();
-        const suites=new Set(),digestBySuite=new Map(),trialsBySuite=new Map();
-        let missingDigest=false,differentDigests=false,differentTrialCounts=false;
-        for(const {job,slot,evaluation_points=[]} of runs) {
+        const receipts=[];
+        const suiteRows=[];
+        const addConditions=(row,receipt)=>{
+            const statusCell=cell(row,'Awaiting evaluation');
+            if(receipt) {
+                receipts.push(receipt);
+                suiteRows.push({receipt,statusCell});
+            }
+        };
+        const checkpoint=(row,receipt)=>{
+            const update=receipt?.steps_completed;
+            const target=cell(row,Number.isSafeInteger(update)?'Update '+update.toLocaleString():'—');
+            if(receipt) {
+                const inspector=document.createElement('details');
+                const heading=document.createElement('summary');
+                heading.textContent='Technical provenance';
+                const body=document.createElement('pre');
+                body.style.whiteSpace='pre-wrap';
+                body.style.wordBreak='break-word';
+                body.textContent=[
+                    'Suite ID: '+receipt.suite_id,
+                    'Frozen suite SHA-256: '+(receipt.suite_sha256||'unreported'),
+                    'Checkpoint SHA-256: '+(receipt.checkpoint_sha256||'unreported'),
+                    'Evaluator runtime SHA-256: '+(receipt.runtime_sha256||'unreported'),
+                ].join('\n');
+                inspector.append(heading,body);
+                target.append(inspector);
+            }
+        };
+        for(const run of runs) {
+            const {job,slot,evaluation_points=[]}=run;
             if(job.evaluation_history_only) {
                 const latest=new Map();
                 for(const sample of evaluation_points) {
@@ -3080,12 +3119,12 @@ document.addEventListener('DOMContentLoaded', () => {
                 for(const receipt of latest.values()) {
                     const row=document.createElement('tr');
                     cell(row,slot+' · '+hubJobLabel(job)+' · historical audit');
-                    cell(row,receipt.suite_id);
-                    cell(row,receipt.suite_sha256).classList.add('hub-checkpoint-digest');
+                    cell(row,hubEvaluationSuiteDisplayName(runs,run,receipt));
+                    addConditions(row,receipt);
                     cell(row,receipt.successes.toLocaleString()+' / '+receipt.trials.toLocaleString());
                     cell(row,(receipt.successes/receipt.trials).toLocaleString(
                         undefined,{style:'percent',maximumFractionDigits:2}));
-                    cell(row,receipt.checkpoint_sha256).classList.add('hub-checkpoint-digest');
+                    checkpoint(row,receipt);
                     const detailsCell=cell(row,'');
                     const summary=document.createElement('details');
                     const heading=document.createElement('summary');
@@ -3104,15 +3143,6 @@ document.addEventListener('DOMContentLoaded', () => {
                     summary.append(heading,source,body);
                     detailsCell.append(summary);
                     table.append(row);
-                    suites.add(receipt.suite_id);
-                    if(trialsBySuite.has(receipt.suite_id)&&
-                        trialsBySuite.get(receipt.suite_id)!==receipt.trials)
-                        differentTrialCounts=true;
-                    trialsBySuite.set(receipt.suite_id,receipt.trials);
-                    if(digestBySuite.has(receipt.suite_id)&&
-                        digestBySuite.get(receipt.suite_id)!==receipt.suite_sha256)
-                        differentDigests=true;
-                    digestBySuite.set(receipt.suite_id,receipt.suite_sha256);
                 }
                 continue;
             }
@@ -3143,15 +3173,14 @@ document.addEventListener('DOMContentLoaded', () => {
                     :job.evaluation_stop_evidence||job.last_evaluation;
                 const row=document.createElement('tr');
                 cell(row,slot+' · '+job.configuration_name);
-                cell(row,evidence?.suite_id||rule?.suite_id||'—');
-                cell(row,evidence?.suite_sha256||rule?.suite_sha256||'—')
-                    .classList.add('hub-checkpoint-digest');
+                cell(row,evidence?hubEvaluationSuiteDisplayName(runs,run,evidence):
+                    rule?hubEvaluationSuiteName(run,rule.suite_id):'—');
+                addConditions(row,evidence);
                 cell(row,evidence?evidence.successes.toLocaleString()+' / '+
                     evidence.trials.toLocaleString():'—');
                 cell(row,evidence?(evidence.successes/evidence.trials)
                     .toLocaleString(undefined,{style:'percent',maximumFractionDigits:2}):'—');
-                cell(row,evidence?.checkpoint_sha256||'—')
-                    .classList.add('hub-checkpoint-digest');
+                checkpoint(row,evidence);
                 const meets=Boolean(evidence&&rule&&!job.evaluation_monitor&&
                     evidence.trials>=rule.min_trials&&
                     evidence.successes/evidence.trials>=rule.min_success_rate);
@@ -3166,19 +3195,6 @@ document.addEventListener('DOMContentLoaded', () => {
                         rule?'Awaiting receipt':'No evaluation configured';
                 cell(row,!final&&evidence&&job.checkpoint_model_sha256?'Earlier checkpoint · '+outcome:outcome);
                 table.append(row);
-                if(evidence) {
-                    suites.add(evidence.suite_id);
-                    if(trialsBySuite.has(evidence.suite_id)&&
-                        trialsBySuite.get(evidence.suite_id)!==evidence.trials)
-                        differentTrialCounts=true;
-                    trialsBySuite.set(evidence.suite_id,evidence.trials);
-                    if(evidence.suite_sha256) {
-                        if(digestBySuite.has(evidence.suite_id)&&
-                            digestBySuite.get(evidence.suite_id)!==evidence.suite_sha256)
-                            differentDigests=true;
-                        digestBySuite.set(evidence.suite_id,evidence.suite_sha256);
-                    }else missingDigest=true;
-                }
             }
         }
         if(!runs.length) {
@@ -3186,12 +3202,18 @@ document.addEventListener('DOMContentLoaded', () => {
             cell(row,'Select runs to inspect their evaluation receipts.').colSpan=7;
             table.append(row);
         }
-        feedback('hub-compare-evaluation-note',[
-            suites.size>1?'Selected receipts use different suites. Compare rates within the same suite.':'',
-            differentDigests?'Selected receipts for the same suite use different definitions.':'',
-            differentTrialCounts?'Selected receipts for the same suite have different trial counts.':'',
-            missingDigest?'Some receipts lack a suite fingerprint. A shared suite ID cannot verify matching scenarios.':'',
-        ].filter(Boolean).join(' '));
+        const groups=new Map();
+        for(const receipt of receipts) {
+            if(!groups.has(receipt.suite_id))groups.set(receipt.suite_id,[]);
+            groups.get(receipt.suite_id).push(receipt);
+        }
+        for(const {receipt,statusCell} of suiteRows) {
+            const group=groups.get(receipt.suite_id);
+            statusCell.textContent=hubEvaluationComparisonStatus(group);
+        }
+        feedback('hub-compare-evaluation-note',groups.size>1
+            ?'Selected receipts use different suites. Compare rates only within matching evaluation conditions.'
+            :'Statuses compare the displayed receipts, not every archived evaluation.');
     }
     function drawComparisonCharts(runs,keys,xKey) {
         const container=$('hub-compare-plots');
@@ -3799,7 +3821,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     ?new Date(timestamp).toLocaleString():'unknown'));
                 const evaluated=closest.point.evaluation_identity;
                 if(evaluated) {
-                    line('Evaluation suite: '+hubEvaluationSuiteName(run,evaluated.suite_id));
+                    line('Evaluation suite: '+(displayIdentity?.suiteName||hubEvaluationSuiteDisplayName(runs,run,evaluated)));
                     if(mixedRuntimes||!evaluated.runtime_sha256)
                         line(hubEvaluationRuntimeLabel(displayIdentity?.runtimeShas||[],
                             evaluated.runtime_sha256));
