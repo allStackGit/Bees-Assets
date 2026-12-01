@@ -161,7 +161,7 @@ def executable_target(source: Path) -> tuple[str, str]:
     return platform, architectures[machine]
 
 
-def compiled_sha256(path: Path) -> str:
+def file_sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as source:
         for block in iter(lambda: source.read(1024 * 1024), b""):
@@ -804,7 +804,7 @@ def write_launchers(output: Path, binary_name: str,
 
 def create_manifest(
     output: Path, *, include_training: bool = False, audio_paths: list[Path] | None = None,
-    dedicated_server: bool = False,
+    dedicated_server: bool = False, original_source: dict | None = None,
 ) -> None:
     files = []
     for path in sorted(output.rglob("*")):
@@ -825,6 +825,7 @@ def create_manifest(
         "training_runtime": include_training,
         "content": files,
         **({"dedicated_server": True} if dedicated_server else {}),
+        **({"original_source": original_source} if original_source is not None else {}),
     }
     if audio_paths is not None:
         manifest["presentation_version"] = 2
@@ -914,6 +915,144 @@ def validate_packaged_unlocks(games: list[dict], campaign_missions: dict[str, se
                 raise ValueError(f"unknown packaged campaign mission unlock for {game['id']}")
 
 
+def original_release_collection(root: Path) -> tuple[Path, dict]:
+    """Read a published original collection and verify its linked source proofs."""
+    root = root.resolve(strict=True)
+
+    def owned(name: str) -> Path:
+        if (not isinstance(name, str) or not name or "\\" in name or ":" in name or
+                any(part in ("", ".", "..") for part in name.split("/"))):
+            raise ValueError("invalid original collection file path")
+        path = root.joinpath(*name.split("/"))
+        if (not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(root)):
+            raise ValueError(f"original collection file is missing or outside the collection: {name}")
+        return path
+
+    def document(name: str) -> tuple[dict, str]:
+        path = owned(name)
+        if path.stat().st_size > 16 * 1024 * 1024:
+            raise ValueError(f"original collection metadata exceeds its size limit: {name}")
+        byte_data = path.read_bytes()
+        data = json.loads(byte_data)
+        if not isinstance(data, dict):
+            raise ValueError(f"original collection metadata must be an object: {name}")
+        return data, hashlib.sha256(byte_data).hexdigest()
+
+    receipt, receipt_sha = document("collection-receipt.json")
+    campaign, _ = document("campaign-link-receipt.json")
+    if (receipt.get("schema_version") != 1 or campaign.get("schema_version") != 1 or
+            receipt.get("kind") != "native_original_campaign_source_collection" or
+            campaign.get("kind") != "native_original_campaign_source_collection_published" or
+            campaign.get("collection_receipt_sha256") != receipt_sha):
+        raise ValueError("original campaign collection has mismatched publication receipts")
+    menu_name = "native-library.json"
+    menu, menu_sha = document(menu_name)
+    games = validate_packaged_library(menu)
+    libraries = receipt.get("native_game_libraries")
+    if (not isinstance(libraries, list) or not libraries or not isinstance(libraries[0], dict) or
+            libraries[0].get("path") != menu_name or libraries[0].get("sha256") != menu_sha or
+            campaign.get("native_library") != menu_name or
+            campaign.get("native_library_sha256") != menu_sha or
+            campaign.get("native_library_games") != len(games)):
+        raise ValueError("original campaign collection library changed after publication")
+
+    missions = receipt.get("missions")
+    if not isinstance(missions, list) or len(missions) != 12:
+        raise ValueError("original release requires all twelve captured campaign missions")
+    for index, mission in enumerate(missions, start=1):
+        if not isinstance(mission, dict) or mission.get("mission_index") != index:
+            raise ValueError("original campaign capture identity is missing or out of order")
+        for role in ("run", "scene", "source_receipt"):
+            if file_sha256(owned(mission.get(role))) != mission.get(f"{role}_sha256"):
+                raise ValueError(f"original mission {index} {role} differs from its capture receipt")
+
+    def career(kind: str, name: str, expected_sha: str, prefix: str,
+               start: int, count: int) -> dict:
+        catalog, digest = document(name)
+        if digest != expected_sha:
+            raise ValueError(f"original {kind} catalog differs from its publication receipt")
+        battles = catalog.get("battles")
+        if (not isinstance(battles, list) or len(battles) != count or any(
+                not isinstance(battle, dict) or not isinstance(battle.get("mission"), dict) or
+                battle["mission"].get("id") != prefix.format(index)
+                for index, battle in enumerate(battles, start=start))):
+            raise ValueError(f"original release lacks an ordered {count}-mission {kind}")
+        matches = [game for game in games if game["kind"] == kind and game["config"] == name]
+        if len(matches) != 1 or matches[0]["id"] != catalog.get("campaign_id"):
+            raise ValueError(f"original {kind} is absent from the published game library")
+        return matches[0]
+
+    primary = career("campaign", campaign.get("campaign"), campaign.get("campaign_sha256"),
+                     "mission-{:03d}", 1, 12)
+    child_menu, child_sha = document(campaign.get("library"))
+    if (child_sha != campaign.get("library_sha256") or
+            not any(item["id"] == primary["id"] and item["kind"] == "campaign"
+                    for item in validate_packaged_library(child_menu))):
+        raise ValueError("original standalone campaign library differs from its publication receipt")
+    source = {
+        "collection_sha256": receipt_sha,
+        "source_library_sha256": menu_sha,
+        "campaign_id": primary["id"],
+    }
+    challenge_name = "challenge-link-receipt.json"
+    if (root / challenge_name).exists() or any(item["kind"] == "challenge" for item in games):
+        challenge, _ = document(challenge_name)
+        gate = {"campaign_id": primary["id"], "mission_id": "mission-012"}
+        if (challenge.get("schema_version") != 1 or
+                challenge.get("kind") != "native_original_challenge_collection_published" or
+                challenge.get("collection_receipt_sha256") != receipt_sha or
+                challenge.get("native_library_sha256") != menu_sha or
+                challenge.get("campaign_unlock") != f"{primary['id']}:mission-012"):
+            raise ValueError("original Challenge publication does not match the campaign")
+        entry = career("challenge", challenge.get("challenge_catalog"),
+                       challenge.get("challenge_catalog_sha256"), "challenge-{:02d}", 0, 10)
+        if entry.get("unlock_after") != gate:
+            raise ValueError("original Challenge must unlock after Uranus III")
+        source["challenge_id"] = entry["id"]
+
+    stock = menu.get("stock_freeplay") or {}
+    frozen = receipt.get("stock_freeplay", {})
+    if not isinstance(frozen, dict) or stock.keys() != frozen.keys():
+        raise ValueError("original stock FreePlay inventory differs from its collection receipt")
+    for role, name in stock.items():
+        record = frozen[role]
+        if (not isinstance(record, dict) or record.get("path") != name or
+                record.get("sha256") != file_sha256(owned(name))):
+            raise ValueError(f"original stock FreePlay asset changed: {role}")
+    source["stock_freeplay"] = sorted(stock)
+    return owned(menu_name), source
+
+
+def verify_original_release(manifest: dict, games: list[dict], catalogs: dict,
+                            stock_roles: set[str]) -> dict | None:
+    if "original_source" not in manifest:
+        return None
+    source = manifest["original_source"]
+    if (not isinstance(source, dict) or
+            not {"collection_sha256", "source_library_sha256", "campaign_id", "stock_freeplay"} <= source.keys() or
+            set(source) - {"collection_sha256", "source_library_sha256", "campaign_id",
+                           "challenge_id", "stock_freeplay"} or
+            any(not isinstance(source.get(field), str) or
+                re.fullmatch(r"[0-9a-f]{64}", source[field]) is None
+                for field in ("collection_sha256", "source_library_sha256")) or
+            source["stock_freeplay"] != sorted(stock_roles)):
+        raise ValueError("invalid original source declaration in native release")
+    campaign = source["campaign_id"]
+    if (not isinstance(campaign, str) or catalogs.get(("campaign", campaign)) !=
+            {f"mission-{index:03d}" for index in range(1, 13)}):
+        raise ValueError("native release does not contain the declared twelve original missions")
+    if "challenge_id" in source:
+        challenge = source["challenge_id"]
+        if (not isinstance(challenge, str) or
+                catalogs.get(("challenge", challenge)) !=
+                {f"challenge-{index:02d}" for index in range(10)} or not any(
+                    game["kind"] == "challenge" and game["id"] == challenge and
+                    game.get("unlock_after") == {"campaign_id": campaign, "mission_id": "mission-012"}
+                    for game in games)):
+            raise ValueError("native release does not contain the declared original Challenge")
+    return source
+
+
 def verify_native_package(directory: Path) -> dict:
     """Verify every released byte and that game/model links are self-contained.
 
@@ -999,7 +1138,7 @@ def verify_native_package(directory: Path) -> dict:
                              else "serve-bees-campaign.sh")
         if campaign_launcher not in expected:
             raise ValueError("native release lacks headless campaign hosting entry point")
-        if compiled_sha256(game) == compiled_sha256(headless):
+        if file_sha256(game) == file_sha256(headless):
             raise ValueError("dedicated server must be a separately compiled native binary")
     if manifest.get("training_runtime", False) not in (True, False):
         raise ValueError("invalid native training distribution marker")
@@ -1065,7 +1204,9 @@ def verify_native_package(directory: Path) -> dict:
     count_runs = 0
     games = []
     campaign_paths = {}
+    career_paths = {}
     catalog_missions = {}
+    stock_roles = set()
     while pending:
         file, kind = pending.pop()
         prior = seen.get(file)
@@ -1081,6 +1222,7 @@ def verify_native_package(directory: Path) -> dict:
             games = validate_packaged_library(data)
             if data.get("stock_freeplay") is not None:
                 for key, relative in data["stock_freeplay"].items():
+                    stock_roles.add(key)
                     pending.append((owned_link(file, relative, "stock FreePlay " + key),
                                     STOCK_FREEPLAY_ROLES[key]))
             for item in games:
@@ -1088,6 +1230,8 @@ def verify_native_package(directory: Path) -> dict:
                 source = owned_link(file, item["config"], "game configuration")
                 if game_kind == "campaign":
                     campaign_paths[item["id"]] = source
+                if game_kind in ("campaign", "challenge"):
+                    career_paths[game_kind, item["id"]] = source
                 pending.append((source, game_kind if game_kind != "battle" else "run"))
         elif kind in ("campaign", "challenge"):
             missions = set()
@@ -1144,8 +1288,12 @@ def verify_native_package(directory: Path) -> dict:
     validate_packaged_unlocks(games, {
         game_id: catalog_missions[path] for game_id, path in campaign_paths.items()
     })
+    original = verify_original_release(manifest, games, {
+        career: catalog_missions[path] for career, path in career_paths.items()
+    }, stock_roles)
     return {
         "kind": "bees_native_game_package_verified",
+        **({"original_source": original} if original is not None else {}),
         "files": len(expected), "bytes": total_bytes,
         "battles": count_runs, "portable_models": len(policies),
         "training_runtime": training_runtime,
@@ -1173,9 +1321,11 @@ def main() -> None:
                         help="New distribution folder; will not overwrite")
     parser.add_argument("--verify", type=Path,
                         help="verify the file hashes and all game/model dependencies of a transferred native release")
-    parser.add_argument("--library", type=Path,
-                        default=ROOT / "native/examples/native-library.json",
-                        help="native game library to package (built-in or Unity-free authored campaign)")
+    content = parser.add_mutually_exclusive_group()
+    content.add_argument("--library", type=Path,
+                         help="native game library to package (defaults to the built-in library)")
+    content.add_argument("--original-collection", type=Path,
+                         help="published original campaign collection to verify and package")
     parser.add_argument("--campaign-library", type=Path,
                         help="additional original authored Campaign library to ship beside the normal games")
     parser.add_argument("--challenge-library", type=Path,
@@ -1202,6 +1352,7 @@ def main() -> None:
                 args.include_policies or args.include_training or
                 args.rollout_binary is not None or args.manifest_binary is not None or
                 args.server_binary is not None or args.policy_device is not None or args.python_command is not None or
+                args.library is not None or args.original_collection is not None or
                 args.campaign_library is not None or
                 args.challenge_library is not None or args.challenge_unlock_after is not None):
             parser.error("--verify accepts only the completed distribution directory")
@@ -1209,6 +1360,9 @@ def main() -> None:
         return
     if args.binary is None or args.output is None:
         parser.error("create a native release with --binary and --output")
+    if args.original_collection is not None and (args.campaign_library is not None or
+                                                 args.challenge_library is not None):
+        parser.error("--original-collection already owns the original campaign and Challenge sources")
     if args.challenge_unlock_after and args.challenge_library is None:
         parser.error("--challenge-unlock-after requires --challenge-library")
     if args.policy_device is not None and not args.include_policies:
@@ -1228,7 +1382,7 @@ def main() -> None:
     check_compiled_training_targets(binary, rollout_binary, manifest_binary, server_binary)
     if server_binary is not None and (
             server_binary.name not in ("bees", "bees.exe") or
-            compiled_sha256(binary) == compiled_sha256(server_binary)):
+            file_sha256(binary) == file_sha256(server_binary)):
         parser.error("--server-binary requires a separate headless native bees build")
     if output.exists():
         parser.error("Output already exists; native releases are immutable")
@@ -1239,6 +1393,10 @@ def main() -> None:
         parser.error("--python-command must be a single executable name from PATH")
     output.parent.mkdir(parents=True, exist_ok=True)
 
+    library = args.library or ROOT / "native/examples/native-library.json"
+    original_source = None
+    if args.original_collection is not None:
+        library, original_source = original_release_collection(args.original_collection)
     audio = original_audio_paths()
     staging = Path(tempfile.mkdtemp(prefix=".bees-native-", dir=output.parent))
     try:
@@ -1262,7 +1420,7 @@ def main() -> None:
         examples.mkdir()
         exported_manifests: set[str] = set()
         policy_used = package_game_library(
-            examples, args.library, include_policies=args.include_policies,
+            examples, library, include_policies=args.include_policies,
             python_command=python_command, policy_device=args.policy_device,
             copied_manifests=exported_manifests,
         )
@@ -1305,11 +1463,15 @@ def main() -> None:
                         server_name if server_binary is not None else None)
         create_manifest(staging, include_training=args.include_training,
                         audio_paths=[relative for _, relative in audio],
-                        dedicated_server=server_binary is not None)
+                        dedicated_server=server_binary is not None, original_source=original_source)
         # A release is only discoverable once all playable scenes, model
         # assets and optional learner/source dependencies have passed the
         # same complete inventory verifier used by a receiving computer.
         receipt = verify_native_package(staging)
+        if args.original_collection is not None:
+            _, finished_source = original_release_collection(args.original_collection)
+            if finished_source != original_source:
+                raise ValueError("original collection changed before native release publication")
         # Publish only a complete, freshly validated package and preserve
         # the old release when another process already owns output.
         if output.exists():

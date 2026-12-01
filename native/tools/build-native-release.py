@@ -31,6 +31,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[2]
 WORKSPACE = ROOT / "native"
 PACKAGER = WORKSPACE / "tools" / "package-native-game.py"
+ORIGINAL_AUTHOR = WORKSPACE / "tools" / "author_original_mission_collection.py"
 CARGO = WORKSPACE / "Cargo.toml"
 LOCK = WORKSPACE / "Cargo.lock"
 
@@ -141,6 +142,23 @@ def archive_release(directory: Path, archive: Path) -> None:
             os.unlink(temporary)
 
 
+def original_release_arguments(parser, args, extra: list[str]) -> list[str]:
+    if args.original_source_manifest is None:
+        if args.original_campaign_options is not None or args.original_challenge_options is not None:
+            parser.error("original career options require --original-source-manifest")
+        return []
+    if args.original_campaign_options is None:
+        parser.error("--original-source-manifest requires --original-campaign-options")
+    if any(item.split("=", 1)[0] in ("--library", "--original-collection", "--campaign-library",
+                                      "--challenge-library", "--challenge-unlock-after")
+           for item in extra):
+        parser.error("original source authoring already selects the release library and careers")
+    options = ["--original-campaign-options", str(args.original_campaign_options.resolve(strict=True))]
+    if args.original_challenge_options is not None:
+        options.extend(("--original-challenge-options", str(args.original_challenge_options.resolve(strict=True))))
+    return options
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True,
@@ -151,6 +169,12 @@ def main(argv: list[str] | None = None) -> None:
                         help="compile a Windows/Linux x86_64 or aarch64 release for this Rust target; requires an installed toolchain and cross-linker")
     parser.add_argument("--target-dir", type=Path,
                         help="persistent Cargo cache location, shared across client/server builds")
+    parser.add_argument("--original-source-manifest", type=Path,
+                        help="author the original campaign from local Level and Stage captures before packaging")
+    parser.add_argument("--original-campaign-options", type=Path,
+                        help="source campaign authoring options for the captured original missions")
+    parser.add_argument("--original-challenge-options", type=Path,
+                        help="also author and package the ten original Challenge levels")
     parser.add_argument("--include-training", action="store_true",
                         help="also compile and include the canonical native rollout and model ABI")
     parser.add_argument("--archive", action="store_true",
@@ -166,7 +190,10 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(builder_args)
     try:
         triple, suffix = release_target(args.target)
-    except ValueError as error:
+        original_args = original_release_arguments(parser, args, extra)
+        original_manifest = (args.original_source_manifest.resolve(strict=True)
+                             if args.original_source_manifest is not None else None)
+    except (ValueError, OSError) as error:
         parser.error(str(error))
     if not CARGO.is_file() or not LOCK.is_file() or not PACKAGER.is_file():
         parser.error("the canonical native workspace, lockfile or packager is missing")
@@ -186,6 +213,13 @@ def main(argv: list[str] | None = None) -> None:
         prefix=".bees-native-built-", dir=output.parent,
     ) as staging_name:
         stage = Path(staging_name)
+        collection = None
+        if original_manifest is not None:
+            collection = stage / "original"
+            subprocess.run([
+                sys.executable, str(ORIGINAL_AUTHOR), str(original_manifest),
+                str(collection), *original_args,
+            ], cwd=ROOT, check=True)
         cargo_build(args.cargo, target, triple, "--bin", "bees", "--features", "client")
         graphical = copy_binary(target, stage / "game", "bees" + suffix, triple)
 
@@ -219,6 +253,8 @@ def main(argv: list[str] | None = None) -> None:
                 "--rollout-binary", str(rollout),
                 "--manifest-binary", str(manifest),
             ))
+        if collection is not None:
+            package.extend(("--original-collection", str(collection)))
         package.extend(extra)
         print("Native package:", " ".join(package), flush=True)
         subprocess.run(package, cwd=ROOT, check=True)
