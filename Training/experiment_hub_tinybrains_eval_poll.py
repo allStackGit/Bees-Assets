@@ -9,6 +9,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -131,6 +132,7 @@ def publish_queue_snapshot(args, suites, checkpoint_candidates):
     """
     ids = sorted(suite["suite_id"] for suite in suites)
     definitions = {suite["suite_id"]: suite_digest(suite) for suite in suites}
+    trials = {suite["suite_id"]: suite_trials(suite) for suite in suites}
     if len(ids) == 1:
         identity = definitions[ids[0]]
         state = args.scratch / f"tinybrains-evaluation-{args.machine}.{ids[0]}.json"
@@ -167,8 +169,7 @@ def publish_queue_snapshot(args, suites, checkpoint_candidates):
                 raise ValueError("Invalid checkpoint evaluation cadence.")
             if any(item.get("every_n_checkpoints", 1) != cadence for item in jobs):
                 raise ValueError("Inconsistent same-checkpoint evaluation cadence.")
-            if any(suite_trials(suite) < live[suite["suite_id"]][dispatch]["min_trials"]
-                   for suite in suites):
+            if any(trials[sid] < live[sid][dispatch]["min_trials"] for sid in ids):
                 raise ValueError("Suite has fewer games than the frozen policy requires.")
             previous = prior["dispatches"].get(dispatch, 0)
             if type(previous) is not int or previous < 0:
@@ -183,7 +184,7 @@ def publish_queue_snapshot(args, suites, checkpoint_candidates):
                              for item in pending)
             complete = all(passed_receipt(
                 args.receipt_root / f"{dispatch}.{suite['suite_id']}.json", dispatch,
-                {**suite, "trials": suite_trials(suite)},
+                {**suite, "trials": trials[suite["suite_id"]]},
                 live[suite["suite_id"]][dispatch], definitions[suite["suite_id"]])
                 for suite in suites)
             if complete and (not job.get("monitor_only") or
@@ -238,6 +239,19 @@ def publish_queue_snapshot(args, suites, checkpoint_candidates):
 
 
 def poll(args, suites):
+    last_queue_poll = None
+
+    def refresh_queue():
+        nonlocal last_queue_poll
+        now = time.monotonic()
+        if last_queue_poll is not None and now - last_queue_poll < 60:
+            return
+        last_queue_poll = now
+        try:
+            publish_queue_snapshot(args, suites, checkpoint_candidates)
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError, http.client.HTTPException) as error:
+            print(f"TinyBrains evaluation queue snapshot unavailable: {error}", file=sys.stderr)
+
     def verify_frozen(file, checkpoint):
         # Terminal snapshots already have a final-model SHA-256 pin.
         # Running snapshots also need to prove that their update coordinate
@@ -285,6 +299,10 @@ def poll(args, suites):
                         Path(pending).unlink(missing_ok=True)
                 except OSError:
                     pass
+                # A long evaluation can outlive many new training saves.
+                # Refresh the inventory on the existing game completion path
+                # at most once a minute, with no second scheduler or cursor.
+                refresh_queue()
             progress(0)
             try:
                 return evaluate_with_metrics(
@@ -369,10 +387,7 @@ def poll(args, suites):
         return candidates[0] if candidates else None
 
     # Diagnostic failure must not prevent official work or change its cursor.
-    try:
-        publish_queue_snapshot(args, suites, checkpoint_candidates)
-    except (OSError, RuntimeError, ValueError, TypeError, KeyError, http.client.HTTPException) as error:
-        print(f"TinyBrains evaluation queue snapshot unavailable: {error}", file=sys.stderr)
+    refresh_queue()
 
     pairs = [(suite, {**suite, "trials":
                       suite_trials(suite)}) for suite in suites]

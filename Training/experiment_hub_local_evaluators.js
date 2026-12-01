@@ -567,6 +567,13 @@ function queueStatus(hub,options,id,targets,activity) {
         const latest=archived.at(-1);
         const base={job_id:job.id,job_name:label,training_status:job.status,
             completed_count:archiveIssue?null:archived.length,archive_issue:archiveIssue,
+            recent:archived.slice(-5).reverse().map(row=>({
+                steps_completed:row.steps_completed,suite_id:row.suite_id,
+                successes:row.successes,trials:row.trials,
+                score_rate:row.metrics?.score_rate?.value??null,
+                evaluated_at:row.evaluated_at||row.observed_at,
+                final:row.checkpoint_sha256===job.checkpoint_model_sha256&&
+                    ['finished','stopped'].includes(job.status)})),
             latest:latest?{steps_completed:latest.steps_completed,
                 suite_id:latest.suite_id,checkpoint_sha256:latest.checkpoint_sha256,
                 evaluated_at:latest.evaluated_at||latest.observed_at,
@@ -578,8 +585,14 @@ function queueStatus(hub,options,id,targets,activity) {
         // A poll snapshot is not live training inventory. Remove only a
         // verified completed coordinate or the actual running checkpoint
         // from its visible queue; never invent work between saved versions.
-        const completed=new Set(archived.filter(row=>row.suite_id===suites[0])
-            .map(row=>row.steps_completed));
+        const completedByStep=new Map();
+        for(const receipt of archived) {
+            if(!completedByStep.has(receipt.steps_completed))
+                completedByStep.set(receipt.steps_completed,new Set());
+            completedByStep.get(receipt.steps_completed).add(receipt.suite_id);
+        }
+        const completed=new Set([...completedByStep].filter(([,ids])=>
+            suites.every(suite=>ids.has(suite))).map(([step])=>step));
         let checkpoints=null,pendingCount=null;
         if(saved&&Array.isArray(saved.checkpoints)&&saved.checkpoints.length<=64&&
             Number.isSafeInteger(saved.pending_count)&&saved.pending_count>=saved.checkpoints.length) {
@@ -589,7 +602,8 @@ function queueStatus(hub,options,id,targets,activity) {
                     Number.isSafeInteger(point.steps_completed)&&point.steps_completed>=0)&&
                 typeof point.checkpoint==='string'&&/^(?:latest|update-[0-9]{6,8})\.pt$/.test(point.checkpoint));
             checkpoints=candidates.filter(point=>
-                !(point.final?archived.some(row=>row.checkpoint_sha256===target?.final_checkpoint_sha256):
+                !(point.final?suites.every(suite=>archived.some(row=>
+                    row.suite_id===suite&&row.checkpoint_sha256===target?.final_checkpoint_sha256)):
                     completed.has(point.steps_completed))&&
                 !(current&&Number.isSafeInteger(current.steps_completed)&&
                     current.steps_completed===point.steps_completed));

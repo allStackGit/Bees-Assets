@@ -98,13 +98,13 @@
         const note=document.createElement('p');
         note.className='muted';
         note.textContent=queue.observed_at?'Queue observed '+new Date(queue.observed_at).toLocaleString()+
-            '. Saved checkpoints only; new checkpoints can arrive while an evaluation runs. '+
+            '. Saved checkpoints only; refreshed during match completion, at most once per minute. '+
             'An eligible checkpoint may be skipped if its bytes duplicate a previous evaluation.':
             (queue.issue||'Waiting for the evaluator to inspect retained checkpoints.');
         details.append(note);
         const table=document.createElement('table');
         const header=table.createTHead().insertRow();
-        for(const title of ['Experiment','Training','Evaluation state','Pending checkpoints','Completed receipts','Latest result']) {
+        for(const title of ['Experiment','Training','Evaluation state','Pending checkpoints','Completed receipts','Recent results']) {
             const th=document.createElement('th');th.textContent=title;header.append(th);
         }
         const body=table.createTBody();
@@ -119,9 +119,20 @@
         for(const job of [...queue.jobs,...queue.completed_jobs]) {
             const row=body.insertRow();
             const active=job.activity;
+            let timing='';
+            if(active) {
+                const seconds=Math.max(0,(Date.now()-Date.parse(active.started_at))/1000);
+                if(Number.isFinite(seconds)) {
+                    timing=' · '+Math.floor(seconds/60)+' min elapsed';
+                    if(active.completed>=5&&active.completed<active.total) {
+                        const remaining=seconds*(active.total-active.completed)/active.completed;
+                        timing+=' · ~'+Math.max(1,Math.ceil(remaining/60))+' min remaining at current rate';
+                    }
+                }
+            }
             const state=active?'Evaluating '+(Number.isSafeInteger(active.steps_completed)?
                 'update '+active.steps_completed:'checkpoint '+active.checkpoint_sha256.slice(0,10))+
-                ' · '+active.backend+' · '+active.completed+'/'+active.total+' games':
+                ' · '+active.backend+' · '+active.completed+'/'+active.total+' games'+timing:
                 job.eligible?states[job.queue_state]||'Awaiting evaluator':
                     'No currently eligible work';
             const checkpointList=job.checkpoints?.map(checkpointLabel)||[];
@@ -129,16 +140,24 @@
                 (job.eligible?'Not yet observed':'—'):
                 job.pending_count+(checkpointList.length?': '+checkpointList.join(', '):'')+
                 (job.pending_count>checkpointList.length?' · '+(job.pending_count-checkpointList.length)+' more':'');
-            const latest=job.latest;
-            const outcome=latest?(latest.final?'Final':'Update '+(latest.steps_completed??'unknown'))+
-                ' · '+latest.successes+'/'+latest.trials+' wins ('+
-                percent(latest.trials?latest.successes/latest.trials:null)+')'+
-                (Number.isFinite(latest.score_rate)?' · adjusted '+percent(latest.score_rate):'')+
-                ' · '+new Date(latest.evaluated_at).toLocaleString():'No archived results';
             for(const value of [job.job_name,job.training_status,
                 state+(job.queue_reason?' · '+job.queue_reason:''),
-                pending,job.archive_issue?'Unavailable':job.completed_count??'—',outcome])
+                pending,job.archive_issue?'Unavailable':job.completed_count??'—'])
                 row.insertCell().textContent=String(value);
+            const results=row.insertCell();
+            const recent=job.recent||[];
+            if(!recent.length)results.textContent='No archived results';
+            for(const receipt of recent) {
+                const entry=document.createElement('div');
+                entry.textContent=(receipt.final?'Final':'Update '+(receipt.steps_completed??'unknown'))+
+                    ' · '+receipt.successes+'/'+receipt.trials+' wins ('+
+                    percent(receipt.trials?receipt.successes/receipt.trials:null)+')'+
+                    (Number.isFinite(receipt.score_rate)?' · adjusted '+percent(receipt.score_rate):'')+
+                    ' · '+new Date(receipt.evaluated_at).toLocaleString();
+                if(recent.some(other=>other.suite_id!==receipt.suite_id))
+                    entry.title=receipt.suite_id;
+                results.append(entry);
+            }
         }
         const wrapper=document.createElement('div');
         wrapper.className='tablewrap hub-table';
