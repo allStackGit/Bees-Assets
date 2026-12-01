@@ -2550,6 +2550,88 @@ impl NativePhysicalScene {
         Ok(obstacles)
     }
 
+    /// Relocate newly reconstructed formations as units before archiving
+    /// the Stage. Existing hulls and the complete Carrier deck keep their
+    /// original relationships while changed squads clear authored terrain.
+    pub fn fit_freeplay_formations(
+        &self, groups: &[Vec<i64>], assets: &NativeSceneAssets,
+    ) -> Result<HashMap<i64, Vec2>, NativeSnapshotError> {
+        let invalid = NativeSnapshotError::InvalidNativeLayout;
+        let obstacles = self.deployment_obstacles(assets)?;
+        let ships = self.entities.iter().filter_map(|entity| match entity {
+            NativeAuthoredEntity::Ship(ship) if !ship.vitals.is_dead() => Some((ship.entity_id, ship)),
+            _ => None,
+        }).collect::<HashMap<_, _>>();
+        let mut owners = HashMap::new();
+        let mut formations = Vec::with_capacity(groups.len());
+        for (index, group) in groups.iter().enumerate() {
+            let mut members = Vec::with_capacity(group.len());
+            for &id in group {
+                let ship = ships.get(&id).copied().filter(|ship|
+                    Self::authored_carrier_parent(ship).is_none() && owners.insert(id, index).is_none())
+                    .ok_or(invalid("FreePlay formation must own distinct living root hulls"))?;
+                members.push(ship);
+            }
+            if members.is_empty() { return Err(invalid("FreePlay formation has no root hulls")); }
+            formations.push(members);
+        }
+        let mut occupied = Vec::new();
+        for entity in &self.entities {
+            let NativeAuthoredEntity::Ship(ship) = entity else { continue; };
+            if ship.vitals.is_dead() || owners.contains_key(&ship.entity_id) { continue; }
+            if let Some(index) = Self::authored_carrier_parent(ship).and_then(|id| owners.get(&id)) {
+                formations[*index].push(ship);
+            } else {
+                occupied.push((ship.motion.position, Self::freeplay_hull_radius(ship)));
+            }
+        }
+        let mut shifts = HashMap::new();
+        for formation in formations {
+            let anchor = formation[0].motion.position;
+            let footprint = formation.iter().map(|ship|
+                (ship.motion.position - anchor, Self::freeplay_hull_radius(ship))
+            ).collect::<Vec<_>>();
+            let center = self.clear_freeplay_formation_center(anchor, &footprint, &obstacles, &occupied)
+                .ok_or(invalid("saved map has no clear space for the owned squad formation"))?;
+            let shift = center - anchor;
+            if shift.length_squared() != 0.0 {
+                shifts.extend(formation.iter().map(|ship| (ship.entity_id, shift)));
+            }
+            occupied.extend(footprint.into_iter().map(|(offset, radius)| (center + offset, radius)));
+        }
+        Ok(shifts)
+    }
+
+    fn freeplay_hull_radius(ship: &NativeAuthoredShip) -> f32 {
+        ship.game_movement.half_width.max(ship.game_movement.half_height).max(1.0)
+    }
+
+    fn clear_freeplay_formation_center(
+        &self, preferred: Vec2, footprint: &[(Vec2, f32)], obstacles: &[ObstacleBody],
+        occupied: &[(Vec2, f32)],
+    ) -> Option<Vec2> {
+        let clear = |center: Vec2| footprint.iter().all(|&(offset, half)| {
+            let pos = center + offset;
+            pos.is_finite() && pos.x - half >= self.bounds.min.x &&
+            pos.x + half <= self.bounds.max.x && pos.y - half >= self.bounds.min.y &&
+            pos.y + half <= self.bounds.max.y &&
+            !obstacles.iter().any(|body| body.primary_overlaps_circle(pos, half)) &&
+            !occupied.iter().any(|&(other, extent)|
+                (pos - other).length_squared() < (half + extent).powi(2))
+        });
+        if clear(preferred) { return Some(preferred); }
+        for ring in 1_i32..=48 {
+            for y in -ring..=ring {
+                for x in -ring..=ring {
+                    if x.abs().max(y.abs()) != ring { continue; }
+                    let center = preferred + Vec2::new(x as f32, y as f32) * 12.0;
+                    if clear(center) { return Some(center); }
+                }
+            }
+        }
+        None
+    }
+
     /// Materialize complete source squads on the destination Stage. The
     /// same hull constructor as campaign FleetShips enrolls their weapons,
     /// private vision, formation and Carrier dependencies.
@@ -2572,8 +2654,7 @@ impl NativePhysicalScene {
             NativeAuthoredEntity::Ship(ship) => Some((ship.entity_id, ship)),
             _ => None,
         }).collect::<HashMap<_, _>>();
-        let radius = |ship: &NativeAuthoredShip| ship.game_movement.half_width
-            .max(ship.game_movement.half_height).max(1.0);
+        let radius = Self::freeplay_hull_radius;
         let mut occupied = self.entities.iter().filter_map(|entity| match entity {
             NativeAuthoredEntity::Ship(ship) if !ship.vitals.is_dead() =>
                 Some((ship.motion.position, radius(ship))),
@@ -2619,31 +2700,8 @@ impl NativePhysicalScene {
             let footprint = families.iter().flat_map(|(ship, deck)|
                 std::iter::once(*ship).chain(deck.iter().flat_map(|(_, children)| children.iter()))
             ).map(|ship| (ship.motion.position - anchor, radius(ship))).collect::<Vec<_>>();
-            let clear = |center: Vec2| footprint.iter().all(|&(offset, half)| {
-                let pos = center + offset;
-                pos.is_finite() && pos.x - half >= self.bounds.min.x &&
-                    pos.x + half <= self.bounds.max.x && pos.y - half >= self.bounds.min.y &&
-                    pos.y + half <= self.bounds.max.y &&
-                    !obstacles.iter().any(|body| body.primary_overlaps_circle(pos, half)) &&
-                    !occupied.iter().any(|&(other, extent)|
-                        (pos - other).length_squared() < (half + extent).powi(2))
-            });
-            let mut position = clear(home).then_some(home);
-            if position.is_none() {
-                'ring: for ring in 1_i32..=48 {
-                    for y in -ring..=ring {
-                        for x in -ring..=ring {
-                            if x.abs().max(y.abs()) != ring { continue; }
-                            let center = home + Vec2::new(x as f32, y as f32) * 12.0;
-                            if clear(center) {
-                                position = Some(center);
-                                break 'ring;
-                            }
-                        }
-                    }
-                }
-            }
-            let position = position.ok_or(invalid("saved map has no clear space for the squad formation"))?;
+            let position = self.clear_freeplay_formation_center(home, &footprint, &obstacles, &occupied)
+                .ok_or(invalid("saved map has no clear space for the squad formation"))?;
             let delta = position - anchor;
             let owner = self.add_freeplay_squad(template, &mut next_squad, false)?;
             for (ship, deck) in families {

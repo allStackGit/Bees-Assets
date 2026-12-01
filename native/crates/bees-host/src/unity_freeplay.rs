@@ -3135,6 +3135,24 @@ fn install_owned_saved_deployment(
     tracking.battle_nonce = Some(u64::from_le_bytes(nonce));
     draft.replace_asset(&level.scene, serde_json::to_vec(&document)?)?;
     let mut new_scene = parse_frozen_freeplay_scene(&draft, &level, stage)?;
+    let groups = plan.matches.iter().map(|squad|
+        squad.ships.iter().map(|(id, _)| *id).collect::<Vec<_>>()
+    ).collect::<Vec<_>>();
+    let shifts = new_scene.fit_freeplay_formations(&groups, stage)
+        .map_err(|error| contextual("owned FreePlay formation placement", error))?;
+    if !shifts.is_empty() {
+        let ships = document["ships"].as_array_mut()
+            .ok_or_else(|| invalid("saved FreePlay fleet has no physical hull list"))?;
+        for ship in ships {
+            if let Some(shift) = ship["entity_id"].as_i64().and_then(|id| shifts.get(&id)) {
+                translate_ship(ship, [f64::from(shift.x), f64::from(shift.y)])?;
+            }
+        }
+        draft.replace_asset(&level.scene, serde_json::to_vec(&document)?)?;
+        new_scene = parse_frozen_freeplay_scene(&draft, &level, stage)?;
+        println!("{}", json!({ "kind": "native_owned_freeplay_formation_placement",
+            "relocated_hulls": shifts.len(), "formations": groups.len() }));
+    }
     let replaced = if side == authored { FreeplayFleetSlot::Player } else { FreeplayFleetSlot::Opponent };
     match replaced {
         FreeplayFleetSlot::Player => level.freeplay_deployment = None,
