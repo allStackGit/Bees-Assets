@@ -216,6 +216,11 @@ pub(super) fn run(
                 unlocked: available && !restarted,
             });
         }
+        let batch = rows.len();
+        let available = rows[1..].iter().filter(|row| row.unlocked).count();
+        rows.push(BattleMenuRow {
+            title: "Import all available saves", status: "", unlocked: available != 0,
+        });
         let Some(choice) = select_library_list("Import Unity Saves", &rows, &mut selected, false)?
             else { return Ok(()); };
         if choice == 0 {
@@ -224,8 +229,9 @@ pub(super) fn run(
             }
             continue;
         }
-        let result = (|| -> Result<Option<Vec<String>>, Box<dyn Error>> {
-            Ok(Some(match choice {
+        let import = |choice: usize| -> Result<Option<(Vec<String>, bool)>, Box<dyn Error>> {
+            let mut partial = false;
+            let details = match choice {
                 1 => {
                     verify_export_files(expected_export.as_ref(), &[&profile])?;
                     UnityLibraryProgress::import(&profile, save_root)?;
@@ -259,6 +265,7 @@ pub(super) fn run(
                             starting_settings: starting,
                         },
                     )?;
+                    partial = report.failed != 0;
                     let mut details = vec![
                         format!("Levels imported  {}", report.created),
                         format!("Already in the library  {}", report.unchanged),
@@ -267,11 +274,67 @@ pub(super) fn run(
                     details.extend(report.first_failure);
                     details
                 }
-                index => return careers[index - career_start].import(folder, &profile, expected_export.as_ref()),
-            }))
-        })();
-        match result {
-            Ok(Some(details)) => show_library_notice("Unity Import Result", &details)?,
+                index => return careers[index - career_start].import(folder, &profile, expected_export.as_ref())
+                    .map(|details| details.map(|details| (details, false))),
+            };
+            Ok(Some((details, partial)))
+        };
+        if choice == batch {
+            let count = format!("  [{available} sections]");
+            let confirmation = [
+                BattleMenuRow { title: "Back", status: "", unlocked: true },
+                BattleMenuRow { title: "Import available sections", status: &count, unlocked: true },
+            ];
+            if select_library_list("Import Unity Saves", &confirmation, &mut 0, false)? != Some(1) {
+                continue;
+            }
+            let started = std::time::Instant::now();
+            let mut details = Vec::new();
+            let mut completed = 0;
+            let mut partial = 0;
+            let mut skipped = 0;
+            let mut failures = 0;
+            let mut first_problem = None;
+            for index in 1..batch {
+                let row = &rows[index];
+                if !row.unlocked { continue; }
+                match import(index) {
+                    Ok(Some((lines, incomplete))) => {
+                        if incomplete {
+                            partial += 1;
+                            if let Some(problem) = lines.get(3) {
+                                first_problem.get_or_insert_with(|| problem.clone());
+                            }
+                        } else {
+                            completed += 1;
+                        }
+                        let state = if incomplete { "partially imported" } else { "imported" };
+                        details.push(format!("{}  |  {state}", row.title));
+                    }
+                    Ok(None) => {
+                        skipped += 1;
+                        details.push(format!("{}  |  skipped", row.title));
+                    }
+                    Err(error) => {
+                        failures += 1;
+                        eprintln!("Could not import {}: {error}", row.title);
+                        details.push(format!("{}  |  could not import", row.title));
+                        first_problem.get_or_insert_with(|| error.to_string());
+                    }
+                }
+            }
+            details.extend(first_problem);
+            println!("{}", serde_json::json!({
+                "kind": "native_unity_save_batch_import",
+                "sections": available, "completed": completed, "partial": partial,
+                "skipped": skipped, "failed": failures,
+                "elapsed_seconds": started.elapsed().as_secs_f64(),
+            }));
+            show_library_notice("Unity Import Result", &details)?;
+            continue;
+        }
+        match import(choice) {
+            Ok(Some((details, _))) => show_library_notice("Unity Import Result", &details)?,
             Ok(None) => {},
             Err(error) => {
                 let title = rows[choice].title;
