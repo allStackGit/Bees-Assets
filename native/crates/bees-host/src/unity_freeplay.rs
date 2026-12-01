@@ -2281,36 +2281,38 @@ impl OwnedFreeplayFleet {
         }
         let items = known.into_iter().filter_map(|(id, (kind, placement))| {
             let class = &catalog.by_type(kind)?.name;
-            Some((id, self.hull_title(id, class), format!("  [{placement}]")))
+            Some((id, self.hull_title(id, class), format!("  [{placement}]"), placement != "Lost"))
         }).collect::<Vec<_>>();
         if items.is_empty() {
             show_freeplay_record("Fleet Hull Records", &["No hulls recorded for this faction".to_owned()], false)?;
             return Ok(None);
         }
-        let rows = items.iter().map(|(_, title, status)| BattleMenuRow {
+        let ranks = freeplay_record_ranks(items.iter().filter(|(_, _, _, alive)| *alive)
+            .map(|(id, _, _, _)| (*id, hull_record_scores(
+                history.and_then(|history| history.fleet_ships.get(id)),
+                progress.fleet_ships.get(id),
+            ))));
+        let rows = items.iter().map(|(_, title, status, _)| BattleMenuRow {
             title, status, unlocked: true,
         }).collect::<Vec<_>>();
         let mut selected = 0;
         while let Some(index) = select_library_list("Fleet Hull Records", &rows, &mut selected, false)? {
-            let (id, title, _) = &items[index];
+            let (id, title, _, _) = &items[index];
             let old = history.and_then(|history| history.fleet_ships.get(id));
             let earned = progress.fleet_ships.get(id);
-            let total = |legacy: u64, native: u64| legacy.saturating_add(native);
-            let count = |legacy: u64, native: Option<u64>| native
-                .map_or_else(|| "Unavailable in older records".to_owned(),
-                    |value| total(legacy, value).to_string());
-            let native_combat = earned.is_none_or(|combat| combat.observed_turret_shots.is_some());
+            let scores = hull_record_scores(old, earned);
+            let detail = |label, metric: usize| ranked_freeplay_count(label,
+                scores[metric].map(|(value, _)| value), ranks[metric].get(id).copied());
+            let fought = old.map_or(0, |value| value.fought)
+                .saturating_add(earned.map_or(0, |value| value.battles_fought));
             let details = [
-                format!("Battles fought  {}", total(old.map_or(0, |v| v.fought), earned.map_or(0, |v| v.battles_fought))),
-                format!("Battles won  {}", total(old.map_or(0, |v| v.won), earned.map_or(0, |v| v.battles_won))),
-                format!("Turret shots  {}", count(old.map_or(0, |v| v.shots),
-                    earned.map_or(Some(0), |v| v.observed_turret_shots))),
-                format!("Enemy damage  {}", count(old.map_or(0, |v| v.damage_done),
-                    native_combat.then(|| earned.map_or(0, |v| v.enemy_damage_done_tsv)))),
-                format!("Damage received  {}", count(old.map_or(0, |v| v.damage_received),
-                    native_combat.then(|| earned.map_or(0, |v| v.damage_received_tsv)))),
-                format!("Kills  {}", count(old.map_or(0, |v| v.kills), earned.map_or(Some(0), |v| v.kills))),
-                format!("Minerals mined  {}", total(old.map_or(0, |v| v.minerals), earned.map_or(0, |v| v.minerals_mined))),
+                format!("Battles fought  {fought}"),
+                detail("Battles won", 4),
+                detail("Turret shots", 0),
+                detail("Enemy damage", 1),
+                detail("Damage received", 2),
+                detail("Kills", 3),
+                detail("Minerals mined", 5),
             ];
             if show_freeplay_record(title, &details, self.knows_hull(*id))? {
                 let current = self.hull_name(*id).unwrap_or_default();
@@ -2348,6 +2350,15 @@ impl OwnedFreeplayFleet {
             show_freeplay_record("Saved Squad Records", &["No squads recorded for this faction".to_owned()], false)?;
             return Ok(());
         }
+        let ranks = freeplay_record_ranks(self.squads.iter().filter(|squad| squad.side == side)
+            .filter_map(|squad| squad.id.map(|id| {
+                let mut scores = squad_record_scores(
+                    history.and_then(|history| history.squads.get(&id)).map(|record| &record.stats),
+                    progress.squads.get(&id),
+                );
+                if progress.battles_without_squad_attribution != 0 { scores.fill(None); }
+                (id, scores)
+            })));
         let rows = items.iter().map(|(_, title, status)| BattleMenuRow { title, status, unlocked: true })
             .collect::<Vec<_>>();
         let mut selected = 0;
@@ -2356,11 +2367,11 @@ impl OwnedFreeplayFleet {
             let old = history.and_then(|history| history.squads.get(id));
             let legacy = old.map(|record| &record.stats);
             let earned = progress.squads.get(id);
-            let total = |legacy: u64, native: u64| legacy.saturating_add(native);
-            let count = |legacy: u64, native: Option<u64>| native
-                .map_or_else(|| "Unavailable in older records".to_owned(),
-                    |value| total(legacy, value).to_string());
-            let complete = earned.is_none_or(|combat| combat.combat_complete);
+            let scores = squad_record_scores(legacy, earned);
+            let detail = |label, metric: usize| ranked_freeplay_count(label,
+                scores[metric].map(|(value, _)| value), ranks[metric].get(id).copied());
+            let fought = legacy.map_or(0, |value| value.battles_fought)
+                .saturating_add(earned.map_or(0, |value| value.battles_fought));
             let mut details = Vec::new();
             if let Some(commander) = old.and_then(|record| record.commander.as_deref()).filter(|name| !name.is_empty()) {
                 details.push(format!("Commander  {commander}"));
@@ -2370,14 +2381,12 @@ impl OwnedFreeplayFleet {
                 details.push(format!("Living hulls  {living} / {}", squad.ships.len()));
             }
             details.extend([
-                format!("Battles fought  {}", total(legacy.map_or(0, |v| v.battles_fought), earned.map_or(0, |v| v.battles_fought))),
-                format!("Battles won  {}", total(legacy.map_or(0, |v| v.battles_won), earned.map_or(0, |v| v.battles_won))),
-                format!("Ships lost  {}", total(legacy.map_or(0, |v| v.ships_lost), earned.map_or(0, |v| v.ships_lost))),
-                format!("Enemy damage  {}", count(legacy.map_or(0, |v| v.damage_done),
-                    complete.then(|| earned.map_or(0, |v| v.enemy_damage_done_tsv)))),
-                format!("Damage received  {}", count(legacy.map_or(0, |v| v.damage_received),
-                    complete.then(|| earned.map_or(0, |v| v.damage_received_tsv)))),
-                format!("Kills  {}", count(legacy.map_or(0, |v| v.kills), earned.map_or(Some(0), |v| v.kills))),
+                format!("Battles fought  {fought}"),
+                detail("Battles won", 4),
+                detail("Ships lost", 3),
+                detail("Enemy damage", 0),
+                detail("Damage received", 1),
+                detail("Kills", 2),
             ]);
             if progress.battles_without_squad_attribution != 0 {
                 details.push("Some older battles have no saved-squad attribution".to_owned());
@@ -2656,6 +2665,92 @@ impl OwnedFreeplayFleet {
                 }
                 fleet
             }))
+    }
+}
+
+type FreeplayRankScore = (u64, u64);
+
+fn hull_record_scores(
+    imported: Option<&super::unity_fleet_progress::FleetShip>, native: Option<&OwnedFreeplayShipStats>,
+) -> [Option<FreeplayRankScore>; 6] {
+    let combat = native.is_none_or(|record| record.observed_turret_shots.is_some());
+    let add = |base: u64, delta: Option<u64>| delta.map(|value| (base.saturating_add(value), 1));
+    let battles = imported.map_or(0, |record| record.fought)
+        .saturating_add(native.map_or(0, |record| record.battles_fought));
+    let wins = imported.map_or(0, |record| record.won)
+        .saturating_add(native.map_or(0, |record| record.battles_won));
+    [
+        add(imported.map_or(0, |record| record.shots),
+            native.map_or(Some(0), |record| record.observed_turret_shots)),
+        add(imported.map_or(0, |record| record.damage_done),
+            combat.then(|| native.map_or(0, |record| record.enemy_damage_done_tsv))),
+        add(imported.map_or(0, |record| record.damage_received),
+            combat.then(|| native.map_or(0, |record| record.damage_received_tsv))),
+        add(imported.map_or(0, |record| record.kills), native.map_or(Some(0), |record| record.kills)),
+        Some((wins, battles.max(1))),
+        add(imported.map_or(0, |record| record.minerals),
+            Some(native.map_or(0, |record| record.minerals_mined))),
+    ]
+}
+
+fn squad_record_scores(
+    imported: Option<&super::unity_fleet_progress::SquadStats>, native: Option<&OwnedFreeplaySquadStats>,
+) -> [Option<FreeplayRankScore>; 5] {
+    let combat = native.is_none_or(|record| record.combat_complete);
+    let add = |base: u64, delta: Option<u64>| delta.map(|value| (base.saturating_add(value), 1));
+    let battles = imported.map_or(0, |record| record.battles_fought)
+        .saturating_add(native.map_or(0, |record| record.battles_fought));
+    let wins = imported.map_or(0, |record| record.battles_won)
+        .saturating_add(native.map_or(0, |record| record.battles_won));
+    [
+        add(imported.map_or(0, |record| record.damage_done),
+            combat.then(|| native.map_or(0, |record| record.enemy_damage_done_tsv))),
+        add(imported.map_or(0, |record| record.damage_received),
+            combat.then(|| native.map_or(0, |record| record.damage_received_tsv))),
+        add(imported.map_or(0, |record| record.kills), native.map_or(Some(0), |record| record.kills)),
+        add(imported.map_or(0, |record| record.ships_lost),
+            Some(native.map_or(0, |record| record.ships_lost))),
+        Some((wins, battles.max(1))),
+    ]
+}
+
+fn freeplay_record_ranks<const N: usize>(
+    records: impl Iterator<Item = (i64, [Option<FreeplayRankScore>; N])>,
+) -> [BTreeMap<i64, usize>; N] {
+    let mut candidates = std::array::from_fn::<_, N, _>(|_| Vec::new());
+    let mut complete = [true; N];
+    for (id, scores) in records {
+        for (metric, score) in scores.into_iter().enumerate() {
+            if let Some(score) = score { candidates[metric].push((id, score)); }
+            else { complete[metric] = false; }
+        }
+    }
+    let compare = |(left, left_total): FreeplayRankScore, (right, right_total): FreeplayRankScore| {
+        (u128::from(left) * u128::from(right_total)).cmp(&(u128::from(right) * u128::from(left_total)))
+    };
+    std::array::from_fn(|metric| {
+        if !complete[metric] { return BTreeMap::new(); }
+        let entries = &mut candidates[metric];
+        entries.sort_unstable_by(|a, b| compare(b.1, a.1).then_with(|| a.0.cmp(&b.0)));
+        let mut ranks = BTreeMap::new();
+        let mut previous = None;
+        let mut rank = 0;
+        for (index, &(id, score)) in entries.iter().enumerate() {
+            if previous.is_none_or(|prior| !compare(prior, score).is_eq()) {
+                rank = index + 1;
+            }
+            ranks.insert(id, rank);
+            previous = Some(score);
+        }
+        ranks
+    })
+}
+
+fn ranked_freeplay_count(label: &str, value: Option<u64>, rank: Option<usize>) -> String {
+    let Some(value) = value else { return format!("{label}  Unavailable in older records"); };
+    match rank {
+        Some(rank) => format!("{label}  {value}   (Faction rank #{rank})"),
+        None => format!("{label}  {value}"),
     }
 }
 
