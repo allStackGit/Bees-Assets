@@ -109,7 +109,7 @@ function hubEvaluationMetricPresentation(runs,metricKey) {
             score_rate:'Draw-adjusted score rate',
             mean_placement:'Mean finishing placement',
             top_half_rate:'Top-half finish rate',
-            survival_rate:'Survival rate',
+            survival_rate:'Survival rate',gpu_strength_backend:'GPU strength backend used',
         };
         const classMetric=/^(score_rate|mean_placement|top_half_rate|trials)_(2|4|6)p$/.exec(measure);
         const classNames={
@@ -125,7 +125,11 @@ function hubEvaluationMetricPresentation(runs,metricKey) {
         const season=/^tinybrains_(nano|micro)_season_v([0-9]+)$/.exec(receipt.suite_id||'');
         const mini=/^tinybrains_mini_batch128_(season_)?v([0-9]+)$/.exec(receipt.suite_id||'');
         const history=/^tinybrains_mini_([a-f0-9]{20})$/.exec(receipt.suite_id||'');
-        const suiteName=named
+        const mixed=/^tinybrains_mix_([a-f0-9]{20})_v([0-9]+)$/.exec(receipt.suite_id||'');
+        const saved=run.evaluation_suite_names?.get(receipt.suite_id);
+        const suiteName=saved?saved.name+(mixed?' (v'+mixed[2]+')':''):
+            mixed?'Mixed evaluation '+mixed[1].slice(0,8)+' (v'+mixed[2]+')':
+            named
             ?'TinyBrains vs '+(named[1]==='nano'?'Nano':'Micro')+' (v'+named[2]+')'
             :season?'TinyBrains vs '+(season[1]==='nano'?'Nano':'Micro')+
                 ' · all season maps (v'+season[2]+')'
@@ -139,7 +143,7 @@ function hubEvaluationMetricPresentation(runs,metricKey) {
             if(typeof receipt.suite_definition_canonical==='string')
                 definition=JSON.parse(receipt.suite_definition_canonical);
         }catch { /* The immutable suite ID and hashes remain authoritative. */ }
-        return {title:suiteName+' — '+metricName,metricName,
+        return {title:suiteName+' — '+metricName,suiteName,metricName,
             suiteId:receipt.suite_id,suiteSha:receipt.suite_sha256,
             runtimeSha:receipt.runtime_sha256||null,definition};
     }
@@ -1329,11 +1333,22 @@ document.addEventListener('DOMContentLoaded', () => {
             /^[a-z][a-z0-9_-]{0,47}$/.test(key)&&Array.isArray(metrics)&&
             metrics.length<=512&&metrics.every(metric=>
                 typeof metric==='string'&&/^metric:[a-z0-9_]{1,100}$/.test(metric))));
+    // Track which recommended evaluation metrics have already been offered
+    // for this exact set of selected jobs. A manual deselection remains
+    // effective until the comparison changes or a genuinely new metric arrives.
+    const comparisonEvaluationDefaults=new Map(
+        Object.entries(savedView.compareEvaluationDefaults||{}).filter(([key,value])=>
+            /^[a-z][a-z0-9_-]{0,47}$/.test(key)&&value&&
+            typeof value.runs==='string'&&value.runs.length<=1024&&
+            Array.isArray(value.seen)&&value.seen.length<=512&&
+            value.seen.every(metric=>typeof metric==='string'&&
+                /^metric:eval_[a-z0-9_]{1,95}$/.test(metric))));
     function saveView() {
         try {
             sessionStorage.setItem(viewKey,JSON.stringify({
                 project,tab,compareRuns:Object.fromEntries(savedCompareRuns),
                 compareMetrics:Object.fromEntries(comparisonMetricOverrides),
+                compareEvaluationDefaults:Object.fromEntries(comparisonEvaluationDefaults),
             }));
         }catch {} // Private browsing can disable session storage.
     }
@@ -2020,9 +2035,10 @@ document.addEventListener('DOMContentLoaded', () => {
                 const nodes=[];
                 // Learning outcomes should not be buried below hundreds of
                 // hardware/performance counters in the metric picker.
-                const priority={'Learning outcomes':0,'Performance and resources':1};
+                const priority=group=>group.startsWith('Independent evaluation · ')?0:
+                    group==='Learning outcomes'?1:group==='Performance and resources'?2:3;
                 for(const [group,options] of [...groups].sort(([a],[b])=>
-                    (priority[a]??2)-(priority[b]??2)||a.localeCompare(b))) {
+                    priority(a)-priority(b)||a.localeCompare(b))) {
                     // Operate on the complete category, even while a search
                     // shows only some of its members. Train selection is
                     // capped at 96; Compare has no artificial chart limit.
@@ -2062,7 +2078,9 @@ document.addEventListener('DOMContentLoaded', () => {
                             count.textContent+=' · 96-metric limit: deselect other metrics to add the rest';
                     });
                     nodes.push(heading);
-                    for(const option of options) {
+                    for(const option of [...options].sort((a,b)=>
+                        Number(a.dataset.metricOrder??100)-Number(b.dataset.metricOrder??100)||
+                        a.text.localeCompare(b.text))) {
                         const label=document.createElement('label');
                         label.className='hub-metric-choice';
                         const check=document.createElement('input');
@@ -2075,9 +2093,10 @@ document.addEventListener('DOMContentLoaded', () => {
                         label.title=check.title;
                         const key=option.value.replace(/^metric:/,'');
                         const name=document.createElement('span');
-                        name.textContent=key;
+                        name.textContent=option.dataset.displayName||key;
                         const note=document.createElement('small');
-                        note.textContent=option.textContent.slice(key.length).trim();
+                        note.textContent=option.dataset.displayNote??
+                            option.textContent.slice(key.length).trim();
                         check.addEventListener('change',()=>{
                             if(check.checked&&selectionLimit!==null&&
                                 source.selectedOptions.length>=selectionLimit) {
@@ -2106,7 +2125,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 const chosen=[...source.selectedOptions];
                 selectedHeading.textContent='Selected metrics ('+chosen.length+')';
                 selectedItems.replaceChildren(...(chosen.length?chosen.map(option=>{
-                    const metric=option.value.replace(/^metric:/,'');
+                    const metric=option.dataset.chipName||option.value.replace(/^metric:/,'');
                     const remove=document.createElement('button');
                     remove.type='button';
                     remove.className='hub-metric-selected-chip';
@@ -2332,6 +2351,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const job=jobs.find(j=>j.id===id);
             return job?{job,color:compareColor(i),slot:String(i+1),
                 points:history.get(id)||[],evaluation_points:evalHistory.get(id)||[],
+                evaluation_suite_names:savedLocalEvaluationSuites,
                 evaluation_total_records:evalTotals.get(id)??0,
                 evaluation_diagnostics:evalDiagnostics.get(id)||[],
                 evaluation_open_diagnostics:evalOpen.get(id)?.events||[],
@@ -2350,8 +2370,9 @@ document.addEventListener('DOMContentLoaded', () => {
             const prefix=details?hubEvaluationMetricPrefix(details):null;
             const measurement=details?(metric.key===prefix
                 ?'success rate':metric.key.slice(prefix.length+1).replace(/_/g,' ')):null;
-            return {key:'metric:'+metric.key,
-                label:details?(hubEvaluationMetricPresentation(runs,metric.key)?.title||
+            const identity=details?hubEvaluationMetricPresentation(runs,metric.key):null;
+            return {key:'metric:'+metric.key,identity,
+                label:details?(identity?.title||
                     'Evaluation '+details.suite_id+' · '+measurement)+
                     ' (suite '+details.suite_sha256.slice(0,12)+
                     ' · runtime '+(details.runtime_sha256?.slice(0,12)||'unverified')+')':
@@ -2365,7 +2386,23 @@ document.addEventListener('DOMContentLoaded', () => {
             const key=m.key.slice(7);
             option.dataset.description=hubMetricDescription(key,m.units);
             option.title=option.dataset.description;
-            option.dataset.category=key.startsWith('eval_')||knownLearningMetrics.includes(key)
+            if(m.identity) {
+                const identity=m.identity;
+                const runtime=identity.runtimeSha?.slice(0,8)||'unverified';
+                option.dataset.category='Independent evaluation · '+identity.suiteName+
+                    ' · runtime '+runtime+' · suite '+String(identity.suiteSha||'').slice(0,8);
+                option.dataset.displayName=identity.metricName;
+                option.dataset.displayNote=m.units.includes('ratio')?'Percent':
+                    m.units.includes('count')?'Count':m.units.join(' / ');
+                option.dataset.chipName=identity.title+' · '+runtime;
+                const order=['Draw-adjusted score rate','Win rate','2-player draw-adjusted score rate',
+                    '4-player draw-adjusted score rate','6-player draw-adjusted score rate',
+                    'Mean finishing placement','Top-half finish rate','Wins','Draws','Losses'];
+                const rank=order.indexOf(identity.metricName);
+                option.dataset.metricOrder=String(rank<0?100:rank);
+                option.dataset.description=identity.title+' · suite '+identity.suiteId+
+                    ' · definition '+identity.suiteSha+' · runtime '+(identity.runtimeSha||'unverified');
+            }else option.dataset.category=knownLearningMetrics.includes(key)
                 ?'Learning outcomes':knownPerformanceMetrics.includes(key)
                     ?'Performance and resources':'Other recorded metrics';
             return option;
@@ -2390,19 +2427,27 @@ document.addEventListener('DOMContentLoaded', () => {
             const prefix=hubEvaluationMetricPrefix(receipt);
             if(!evaluationPreferences.has(prefix))
                 evaluationPreferences.set(prefix,new Set());
-            for(const name of run.job.evaluation_monitor?.preferred_metrics||[])
-                evaluationPreferences.get(prefix).add(name);
+            // Only preferences for the suite actually attached to the run
+            // apply. Imported audits without a policy still get score defaults.
+            const policy=run.job.evaluation_monitor||run.job.evaluation_stop;
+            const rules=policy?.all_of||[policy].filter(Boolean);
+            if(rules.some(rule=>rule.suite_id===receipt.suite_id))
+                for(const name of run.job.evaluation_monitor?.preferred_metrics||[])
+                    evaluationPreferences.get(prefix).add(name);
         }
         const evaluationChoices=[...evaluationPreferences].sort(([a],[b])=>
             a.localeCompare(b)).map(([prefix,preferred])=>{
             const requested=[...preferred].map(name=>'metric:'+prefix+'_'+name)
                 .filter(key=>availableKeys.has(key));
-            const fallback=[
+            const summary=[
                 'metric:'+prefix+'_score_rate',
                 'metric:'+prefix+'_survival_rate',
                 'metric:'+prefix,
-            ].filter(key=>availableKeys.has(key)&&!requested.includes(key));
-            return requested.concat(fallback);
+            ].find(key=>availableKeys.has(key));
+            const multiplayerDefaults=prefix.startsWith('eval_tinybrains_')&&!requested.length
+                ?['2p','4p','6p'].map(players=>'metric:'+prefix+'_score_rate_'+players)
+                    .filter(key=>availableKeys.has(key)):[];
+            return [...new Set([...(summary?[summary]:[]),...requested,...multiplayerDefaults])];
         });
         const learningDefaults=[
             'selection_candidate_survival_score',
@@ -2415,27 +2460,34 @@ document.addEventListener('DOMContentLoaded', () => {
             .filter(key=>availableKeys.has(key));
         const override=comparisonMetricOverrides.get(project);
         const matchingOverride=override?.filter(key=>availableKeys.has(key));
-        // New evaluation receipts must never displace already displayed
-        // trainer metrics. Retain the user's current automatic selection,
-        // restore training defaults if an earlier evaluation-only refresh
-        // hid them, then append just one score/success metric per new suite.
-        const initial=keep.length?keep:preferred.length?preferred:
-            learningDefaults.slice(0,5);
+        const initial=keep.length?keep:preferred.length?preferred:learningDefaults.slice(0,5);
         const trainingAvailable=[...new Set([...preferred,...learningDefaults])]
             .filter(key=>!key.startsWith('metric:eval_'));
         const automatic=[...initial];
         if(!automatic.some(key=>!key.startsWith('metric:eval_')))
             automatic.unshift(...trainingAvailable.slice(0,5));
-        for(const choices of evaluationChoices) {
-            if(choices.some(key=>automatic.includes(key)))continue;
-            const summary=choices.find(key=>key.endsWith('_score_rate'))||
-                choices.find(key=>key.endsWith('_survival_rate'))||
-                choices.find(key=>!key.includes('_count'))||choices[0];
-            if(summary)automatic.push(summary);
+        const runIdentity=runs.map(run=>run.job.id).sort().join(',');
+        const rememberedDefaults=comparisonEvaluationDefaults.get(project);
+        const seen=new Set(rememberedDefaults?.runs===runIdentity
+            ?rememberedDefaults.seen:[]);
+        // The picker may defer replacing its native options while focused.
+        // Only mark recommendations as offered once the matching options
+        // actually exist, so a later refresh can add deferred receipts.
+        const visibleKeys=new Set([...metricSelect.options].map(option=>option.value));
+        const recommendations=[...new Set(evaluationChoices.flat())]
+            .filter(key=>visibleKeys.has(key));
+        const newDefaults=recommendations.filter(key=>!seen.has(key));
+        const metricChoices=[...new Set([
+            ...(override!==undefined?matchingOverride:automatic),...newDefaults,
+        ])].filter(key=>availableKeys.has(key));
+        if(comparisonProject===project&&runs.length&&
+            (newDefaults.length||rememberedDefaults?.runs!==runIdentity)) {
+            comparisonEvaluationDefaults.set(project,{runs:runIdentity,
+                seen:[...new Set([...seen,...recommendations])].slice(-512)});
+            if(override!==undefined&&newDefaults.length)
+                comparisonMetricOverrides.set(project,[...new Set([...override,...newDefaults])]);
+            saveView();
         }
-        const metricChoices=override?.length===0?[]:
-            matchingOverride?.length?matchingOverride:
-                [...new Set(automatic)].filter(key=>availableKeys.has(key));
         for(const option of metricSelect.options)
             option.selected=metricChoices.includes(option.value);
         metricSelect.dataset.metricProject=project;
@@ -4935,6 +4987,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     name:item.name,games:item.games
                 }]));
         renderEvaluationSuiteChoices();
+        if(tab==='compare')renderComparison();
     });
     // The browser's datalist autocomplete is inconsistent across browsers.
     // Combine immutable locally saved suites with connected agent reports.

@@ -203,7 +203,10 @@ select[multiple].hub-metric-source.is-enhanced { display: none; }
     padding: 0;
     margin: 0;
 }
-.hub-metric-choice small { margin-left: auto; font-size: 12px; font-weight: 400; }
+.hub-metric-choice > span { flex: 1 1 auto; min-width: 0; white-space: normal; }
+.hub-metric-choice small { flex: 0 0 auto; margin-left: auto; max-width: 38%;
+    font-size: 12px; font-weight: 400; text-align: right; overflow-wrap: anywhere; }
+.hub-metric-selected-chip { text-transform: none; letter-spacing: normal; }
 .hub-metric-empty { padding: 18px 8px; font-size: 14px; }
 input::placeholder, textarea::placeholder { color: var(--ink); opacity: 1; font-style: italic; }
 input:disabled, textarea:disabled, select:disabled { background: var(--paper); color: var(--ink); border-style: dotted; }
@@ -1247,7 +1250,7 @@ label.hub-toggle-row > input[type="checkbox"] {
       <label for="hub-compare-metric">Chart and export metrics</label>
       <select id="hub-compare-metric" class="hub-metric-source" multiple size="12" aria-label="Metrics to chart and export"></select>
       <div id="hub-compare-metric-picker" class="hub-metric-picker" aria-label="Search and select comparison metrics"></div>
-      <small>Only metrics actually recorded by the runs currently selected for comparison are listed. Select different runs to see their available measurements.</small>
+      <small>Only recorded metrics from selected runs are listed. Independent evaluation scores and configured chart priorities are selected automatically when a run or new evaluation becomes available. You can deselect any chart.</small>
     </div>
     <label>Horizontal axis
       <select id="hub-compare-x-axis">
