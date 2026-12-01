@@ -2030,10 +2030,12 @@ document.addEventListener('DOMContentLoaded', () => {
             const count=document.createElement('span');
             count.className='hub-metric-count';
             count.setAttribute('aria-live','polite');
-            const selectedSummary=document.createElement('div');
+            const selectedSummary=document.createElement(
+                selectId==='hub-compare-metric'?'details':'div');
             selectedSummary.className='hub-metric-selection-summary';
             selectedSummary.setAttribute('aria-label','Selected metrics');
-            const selectedHeading=document.createElement('strong');
+            const selectedHeading=document.createElement(
+                selectId==='hub-compare-metric'?'summary':'strong');
             selectedHeading.className='hub-metric-selected-heading';
             const selectedItems=document.createElement('div');
             selectedItems.className='hub-metric-selected-items';
@@ -2781,7 +2783,7 @@ document.addEventListener('DOMContentLoaded', () => {
             cell(tr,j.status+' · '+(j.assigned_machine_id||'unassigned')+
                 (j.execution_diagnostic?' · '+j.execution_diagnostic:''));
             cell(tr,p?.steps_completed?.toLocaleString()||'—');
-            cell(tr,selectedMetrics.map(key=>{
+            const selectedSummary=selectedMetrics.map(key=>{
                 const found=latestMetric(key);
                 if(!found)return null;
                 const {measurement,point}=found;
@@ -2794,8 +2796,19 @@ document.addEventListener('DOMContentLoaded', () => {
                 return key.slice(7)+': '+display+
                     (point.evaluation_identity
                         ?' (evaluated update '+point.steps_completed+')':'');
-            }).filter(Boolean).join(' · ')||'—');
-            cell(tr,Object.keys(p?.metrics||{}).join(', ')||'—');
+            }).filter(Boolean);
+            const reportedMetrics=Object.keys(p?.metrics||{});
+            const metricCell=(kind,items,separator)=>{
+                const td=cell(tr,'');
+                if(!items.length) {td.textContent='—';return;}
+                const details=recordDetail('compare-metrics:'+kind+':'+j.id,
+                    items.length+' '+kind+' metric'+(items.length===1?'':'s'),
+                    items.join(separator));
+                details.className='hub-compare-metric-details';
+                td.append(details);
+            };
+            metricCell('selected',selectedSummary,' · ');
+            metricCell('reported',reportedMetrics,', ');
             cell(tr,p?.segment_id||'—');
             cell(tr,p?.source_modified_at
                 ?new Date(p.source_modified_at).toLocaleString():'—');

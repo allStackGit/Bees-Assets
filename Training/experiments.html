@@ -132,6 +132,20 @@ select[multiple].hub-metric-source.is-enhanced { display: none; }
     border: 1px solid var(--ink);
 }
 .hub-metric-selected-heading { display: block; font-size: 13px; margin-bottom: 6px; }
+details.hub-metric-selection-summary > summary {
+    display: list-item;
+    cursor: pointer;
+    font-weight: 700;
+    margin-bottom: 0;
+}
+details.hub-metric-selection-summary[open] > summary { margin-bottom: 6px; }
+.hub-compare-metric-details > summary { cursor: pointer; }
+.hub-compare-metric-details > p {
+    margin: 6px 0 0;
+    max-height: 220px;
+    overflow-y: auto;
+    overflow-wrap: anywhere;
+}
 .hub-metric-selected-items {
     display: flex;
     flex-wrap: wrap;
