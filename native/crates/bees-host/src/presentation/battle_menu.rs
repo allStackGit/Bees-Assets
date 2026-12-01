@@ -717,32 +717,49 @@ fn choose_freeplay_items(
 }
 
 pub fn enter_saved_squad_name(initial: &str) -> Result<Option<String>, minifb::Error> {
-    let mut window = Window::new("Bees | Squad Name", WIDTH, HEIGHT, WindowOptions {
+    enter_squad_text("Saved squad name", initial, 32, squad_name_key, |value| {
+        let value = value.trim();
+        (!value.is_empty() && value.chars().count() <= 32 &&
+            value.chars().all(|ch| !ch.is_control())).then(|| value.to_owned())
+    })
+}
+
+pub fn enter_saved_squad_color(initial: [u8; 3]) -> Result<Option<[u8; 3]>, minifb::Error> {
+    let [r, g, b] = initial;
+    enter_squad_text("Squad color (RRGGBB)", &format!("{r:02X}{g:02X}{b:02X}"), 6,
+        |key, _| hex_rgb_key(key), parse_squad_rgb)
+}
+
+fn enter_squad_text<T>(
+    heading: &str, initial: &str, max_chars: usize,
+    input_key: impl Fn(Key, bool) -> Option<char>, parse: impl Fn(&str) -> Option<T>,
+) -> Result<Option<T>, minifb::Error> {
+    let mut window = Window::new(heading, WIDTH, HEIGHT, WindowOptions {
         resize: true, scale_mode: ScaleMode::AspectRatioStretch, ..WindowOptions::default()
     })?;
     window.set_target_fps(30);
     let mut pixels = vec![0; WIDTH * HEIGHT];
-    let mut name = initial.to_owned();
+    let mut value = initial.to_owned();
     while window.is_open() {
         if window.is_key_pressed(Key::Escape, KeyRepeat::No) { return Ok(None); }
         let shift = window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift);
         for key in window.get_keys_pressed(KeyRepeat::Yes) {
             match key {
-                Key::Enter if !name.trim().is_empty() && name.trim().chars().count() <= 32 &&
-                    name.chars().all(|ch| !ch.is_control()) =>
-                    return Ok(Some(name.trim().to_owned())),
-                Key::Backspace => { name.pop(); }
+                Key::Enter => {
+                    if let Some(parsed) = parse(&value) { return Ok(Some(parsed)); }
+                }
+                Key::Backspace => { value.pop(); }
                 key => {
-                    if let Some(ch) = squad_name_key(key, shift) {
-                        if name.chars().count() < 32 { name.push(ch); }
+                    if let Some(ch) = input_key(key, shift) {
+                        if value.chars().count() < max_chars { value.push(ch); }
                     }
                 }
             }
         }
         pixels.fill(0x080e19);
-        text::draw_centered(&mut pixels, WIDTH, 100, "Saved squad name", 2, TEXT);
-        text::draw_centered(&mut pixels, WIDTH, 220, text::fit(&name, WIDTH - 120), 2, TEXT);
-        text::draw_centered(&mut pixels, WIDTH, 390, "Enter: save name   Esc: cancel", 1, MUTED);
+        text::draw_centered(&mut pixels, WIDTH, 100, heading, 2, TEXT);
+        text::draw_centered(&mut pixels, WIDTH, 220, text::fit(&value, WIDTH - 120), 2, TEXT);
+        text::draw_centered(&mut pixels, WIDTH, 390, "Enter: save   Esc: cancel", 1, MUTED);
         window.update_with_buffer(&pixels, WIDTH, HEIGHT)?;
     }
     Ok(None)
@@ -1760,7 +1777,7 @@ fn select_battle_inner(
 
         pixels.fill(0x080e19);
         text::draw_centered(&mut pixels, WIDTH, 24,
-            library_title.unwrap_or("Battles"), 2, TEXT);
+            text::fit(library_title.unwrap_or("Battles"), (WIDTH - 60) / 2), 2, TEXT);
         let subtitle = match library_title {
             Some("Bees Native") => "Campaigns and quick battles",
             Some(_) => "",

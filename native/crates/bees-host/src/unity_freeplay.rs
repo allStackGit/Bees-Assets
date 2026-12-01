@@ -1252,7 +1252,17 @@ struct FreeplaySquadEditRecord {
 enum FreeplaySquadEdit {
     Create { squad: SourceSquad },
     Rename { id: i64, name: String },
+    Tactics { id: i64, setting: FreeplaySquadSetting },
     Disband { id: i64 },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum FreeplaySquadSetting {
+    ShootingStrategy(Option<String>),
+    CeaseFire(Option<bool>),
+    MatchSpeed(Option<bool>),
+    Color(Option<SourceColor>),
 }
 
 fn valid_freeplay_squad_name(name: &str) -> bool {
@@ -1845,15 +1855,17 @@ impl OwnedFreeplayFleet {
         let faction = factions[side];
         let mut selected = 0;
         loop {
-            let mut reserves = fleet.reserve.iter().filter_map(|ship| {
-                let hull = stock_deployable_hull(side, ship.kind, sources, queen)?;
-                let kind = catalog.by_type(ship.kind)?;
-                let cost = original_hull_supply(hull)?;
-                Some(bees_host::presentation::FreeplaySquadRow {
-                    item_id: ship.id, label: format!("{}  #{}  |  {cost} TSV", kind.name, ship.id),
-                    supply: 1, deployed: false,
-                })
-            }).collect::<Vec<_>>();
+            let mut reserves = fleet.reserve.iter()
+                .filter(|ship| super::unity_fleet_progress::unity_faction(ship.kind) == side as i32 + 1)
+                .filter_map(|ship| {
+                    let hull = stock_deployable_hull(side, ship.kind, sources, queen)?;
+                    let kind = catalog.by_type(ship.kind)?;
+                    let cost = original_hull_supply(hull)?;
+                    Some(bees_host::presentation::FreeplaySquadRow {
+                        item_id: ship.id, label: format!("{}  #{}  |  {cost} TSV", kind.name, ship.id),
+                        supply: 1, deployed: false,
+                    })
+                }).collect::<Vec<_>>();
             let available = format!("  [{} deployable reserve hulls]", reserves.len());
             let can_create = !reserves.is_empty() && fleet.squads.len() < 4096;
             let squads = fleet.squads.iter().filter(|squad| squad.side == side as i32 + 1)
@@ -1895,6 +1907,7 @@ impl OwnedFreeplayFleet {
                 let (id, name, _) = &squads[choice - 1];
                 let actions = [
                     BattleMenuRow { title: "Rename squad", status: "", unlocked: true },
+                    BattleMenuRow { title: "Set squad tactics and color", status: "", unlocked: true },
                     BattleMenuRow { title: "Disband squad", status: "", unlocked: true },
                 ];
                 match select_library_list(name, &actions, &mut 0, false)? {
@@ -1905,6 +1918,13 @@ impl OwnedFreeplayFleet {
                         FreeplaySquadEdit::Rename { id: *id, name: new_name }
                     }
                     Some(1) => {
+                        let squad = fleet.squads.iter().find(|squad| squad.id == Some(*id))
+                            .ok_or_else(|| invalid("FreePlay squad to edit no longer exists"))?;
+                        let Some(setting) = choose_freeplay_squad_setting(name, squad)?
+                            else { continue; };
+                        FreeplaySquadEdit::Tactics { id: *id, setting }
+                    }
+                    Some(2) => {
                         let confirmation = [
                             BattleMenuRow { title: "Keep squad", status: "", unlocked: true },
                             BattleMenuRow { title: "Disband and release its surviving hulls", status: "", unlocked: true },
@@ -1928,6 +1948,7 @@ impl OwnedFreeplayFleet {
         let action = match &edit {
             FreeplaySquadEdit::Create { .. } => "create",
             FreeplaySquadEdit::Rename { .. } => "rename",
+            FreeplaySquadEdit::Tactics { .. } => "tactics",
             FreeplaySquadEdit::Disband { .. } => "disband",
         };
         let replaced = self.apply_squad_edit(&edit, catalog)?;
@@ -1979,6 +2000,26 @@ impl OwnedFreeplayFleet {
                 let squad = self.squads.iter_mut().find(|squad| squad.id == Some(*id))
                     .ok_or_else(|| invalid("FreePlay squad to rename no longer exists"))?;
                 squad.name = Some(name.clone());
+            }
+            FreeplaySquadEdit::Tactics { id, setting } => {
+                let squad = self.squads.iter_mut().find(|squad| squad.id == Some(*id))
+                    .ok_or_else(|| invalid("FreePlay squad to edit no longer exists"))?;
+                match setting {
+                    FreeplaySquadSetting::ShootingStrategy(strategy) => {
+                        if strategy.as_ref().is_some_and(|strategy|
+                            !bees_hivemind::protocol::SHOOTING_STRATEGIES.contains(&strategy.as_str()))
+                        {
+                            return Err(invalid("unknown FreePlay squad shooting strategy"));
+                        }
+                        squad.chosen_shooting_strategy = strategy.clone();
+                    }
+                    FreeplaySquadSetting::CeaseFire(value) => squad.cease_fire = *value,
+                    FreeplaySquadSetting::MatchSpeed(value) => squad.is_matching_speed = *value,
+                    FreeplaySquadSetting::Color(color) => {
+                        if let Some(color) = color { color.rgb()?; }
+                        squad.color = color.clone();
+                    }
+                }
             }
             FreeplaySquadEdit::Disband { id } => {
                 let index = self.squads.iter().position(|squad| squad.id == Some(*id))
@@ -2172,6 +2213,82 @@ fn owned_freeplay_result(path: &Path, baseline: &str)
 
 fn original_hull_supply(hull: &Value) -> Option<u64> {
     hull["max_tsv"].as_u64().filter(|&tsv| tsv > 0)
+}
+
+fn choose_freeplay_squad_setting(
+    name: &str, squad: &SourceSquad,
+) -> Result<Option<FreeplaySquadSetting>, Box<dyn Error>> {
+    use bees_hivemind::protocol::SHOOTING_STRATEGIES;
+    use bees_host::presentation::{enter_saved_squad_color, select_library_list, BattleMenuRow};
+
+    let strategy = squad.chosen_shooting_strategy.as_deref();
+    let strategy_status = format!("  [{}]", strategy.unwrap_or("Hull defaults"));
+    let color = squad.color.as_ref().map(SourceColor::rgb).transpose()?;
+    let color_status = match color {
+        None => "  [Hull defaults]".to_owned(),
+        Some(None) => "  [No custom color]".to_owned(),
+        Some(Some([r, g, b])) => format!("  [#{r:02X}{g:02X}{b:02X}]"),
+    };
+    let toggle_status = |value| match value {
+        None => "  [Hull defaults]",
+        Some(true) => "  [On]",
+        Some(false) => "  [Off]",
+    };
+    let actions = [
+        BattleMenuRow { title: "Shooting strategy", status: &strategy_status, unlocked: true },
+        BattleMenuRow { title: "Cease fire", status: toggle_status(squad.cease_fire), unlocked: true },
+        BattleMenuRow { title: "Match speed", status: toggle_status(squad.is_matching_speed), unlocked: true },
+        BattleMenuRow { title: "Squad color", status: &color_status, unlocked: true },
+    ];
+    let Some(action) = select_library_list(name, &actions, &mut 0, false)? else { return Ok(None); };
+    let setting = match action {
+        0 => {
+            let entries = std::iter::once(None).chain(SHOOTING_STRATEGIES.iter().copied().map(Some))
+                .collect::<Vec<_>>();
+            let rows = entries.iter().map(|entry| BattleMenuRow {
+                title: entry.unwrap_or("Use hull defaults"), status: "", unlocked: true,
+            }).collect::<Vec<_>>();
+            let mut selected = entries.iter().position(|&entry| entry == strategy).unwrap_or(0);
+            select_library_list("Shooting Strategy", &rows, &mut selected, false)?
+                .filter(|&choice| entries[choice] != strategy)
+                .map(|choice| FreeplaySquadSetting::ShootingStrategy(entries[choice].map(str::to_owned)))
+        }
+        1 | 2 => {
+            let (heading, current) = if action == 1 { ("Cease Fire", squad.cease_fire) }
+                else { ("Match Speed", squad.is_matching_speed) };
+            let values = [None, Some(true), Some(false)];
+            let rows = ["Use hull defaults", "On", "Off"].map(|title| BattleMenuRow {
+                title, status: "", unlocked: true,
+            });
+            let mut selected = values.iter().position(|&value| value == current).unwrap_or(0);
+            select_library_list(heading, &rows, &mut selected, false)?
+                .filter(|&choice| values[choice] != current)
+                .map(|choice| if action == 1 { FreeplaySquadSetting::CeaseFire(values[choice]) }
+                    else { FreeplaySquadSetting::MatchSpeed(values[choice]) })
+        }
+        3 => {
+            let rows = ["Use hull defaults", "Clear custom color", "Enter RGB color"].map(|title| BattleMenuRow {
+                title, status: "", unlocked: true,
+            });
+            let mut selected = color.map_or(0, |value| if value.is_some() { 2 } else { 1 });
+            let next = match select_library_list("Squad Color", &rows, &mut selected, false)? {
+                Some(0) => Some(None),
+                Some(1) => Some(Some(None)),
+                Some(2) => enter_saved_squad_color(color.flatten().unwrap_or([0x75, 0xdb, 0xab]))?
+                    .map(|rgb| Some(Some(rgb))),
+                _ => None,
+            };
+            next.filter(|&next| next != color).map(|next| {
+                let color = next.map(|rgb| {
+                    let [r, g, b] = rgb.unwrap_or([0; 3]).map(|value| f32::from(value) / 255.0);
+                    SourceColor { r, g, b, a: if rgb.is_some() { 1.0 } else { 0.0 } }
+                });
+                FreeplaySquadSetting::Color(color)
+            })
+        }
+        _ => None,
+    };
+    Ok(setting)
 }
 
 fn reserve_squad_formation(
