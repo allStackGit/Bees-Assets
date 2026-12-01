@@ -6041,6 +6041,9 @@ class ExperimentHub {
         // path. Only a separate, explicitly opted-in and immutable receipt
         // regression decision may request native Stop after fsynced archive.
         const regressionStops=new Map();
+        // Machine registration contains enrollment identity, not the
+        // authenticated heartbeat's advertised evaluator capabilities.
+        const reportedEvaluationSuites=report.evaluation_suites;
         for(const report of reports) {
             const job=this.state.jobs.find(j=>j.id===report.job_id);
             const policy=activeEvaluation(job);
@@ -6071,7 +6074,19 @@ class ExperimentHub {
                 SHA256.test(String(job.checkpoint_model_sha256||''))&&
                 (job.status==='finished'&&job.checkpoint_ready_verified===true||
                  job.status==='stopped'&&job.checkpoint_stop_verified===true)&&
-                supportsEvaluation(machine.evaluation_suites||{},job);
+                supportsEvaluation(reportedEvaluationSuites,job);
+            // Terminal reads may fail without a score. Retain those
+            // diagnostics just as for running jobs, so archive waits are
+            // explainable rather than indefinitely silent.
+            if(terminalFailureReport) {
+                const issues=report.evaluation_issues||
+                    (report.evaluation_issue?[report.evaluation_issue]:[]);
+                for(const issue of issues) {
+                    const rule=evaluationRules(policy).find(rule=>
+                        issue.startsWith(rule.suite_id+': '));
+                    this.evaluationHistory.recordIssue(job,issue,rule?.suite_id||null);
+                }
+            }
             if(terminalFailureReport&&Array.isArray(report.evaluation_failures)&&
                 report.evaluation_failures.length<=8)
                 for(const failure of report.evaluation_failures)
