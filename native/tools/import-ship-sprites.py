@@ -70,6 +70,21 @@ WEAPON_CHARGE_ANIMATIONS = (
     (16, 6, "Projectiles/Leafcutter Shot.png", "Projectiles/Animations/Leaf Cutter Shot Form.anim"),
 )
 
+# The weapon mount art shares the ship atlas. Only the Dreadnought's
+# original light cannon has a running idle clip.
+WEAPON_MOUNT_VARIANT = 7
+WEAPON_MOUNTS = (
+    (3, "bumblebee_bow.png", None),
+    (6, "cruiser_cannon.png", None),
+    (7, "cannon_med_light.png", "Larger Light Cannon.anim"),
+    (8, "drone_cannon.png", None),
+    (11, "huge_ship_cannon.png", None),
+    (12, "frigate_cannon.png", None),
+    (13, "small_cannon.png", None),
+    (15, "eye.gif", None),
+    (21, "eye.gif", None),
+)
+
 # Queen.prefab draws its original Crown (0) and Queen Eye (1) child
 # sprites above the massive source Queen hull. Their authored transforms
 # are reconstructed in the common native local/LAN presentation path.
@@ -197,7 +212,7 @@ PROJECTILE_CLIPS = (
 
 
 def source_frames(path: Path, animation: bool, *, large_static: bool = False):
-    metadata = path.with_suffix(".png.meta").read_text(encoding="utf-8")
+    metadata = path.with_suffix(path.suffix + ".meta").read_text(encoding="utf-8")
     source_ppu = re.search(r"^  spritePixelsToUnits: (\d+)$", metadata, re.MULTILINE)
     if source_ppu is None or not (1 <= int(source_ppu[1]) <= 65535):
         raise ValueError(f"Missing valid Unity pixels-per-unit: {path}")
@@ -465,10 +480,17 @@ def pack_ship_animations(palettes):
     ) + tuple(
         (ship_type, variant, f"Ships/Parts/Rocket Flares/{name}", f"Ships/Animations/{clip}")
         for ship_type, variant, name, clip in ROCKET_FLARES
-    ) + WEAPON_CHARGE_ANIMATIONS
+    ) + WEAPON_CHARGE_ANIMATIONS + tuple(
+        (ship_type, WEAPON_MOUNT_VARIANT, f"Ships/Parts/{name}",
+         f"Ships/Animations/{clip}" if clip else None)
+        for ship_type, name, clip in WEAPON_MOUNTS
+    )
     data = bytearray(struct.pack("<4sH", b"BSA1", len(clips)))
     for ship_type, variant, name, clip in clips:
-        if variant >= 4:
+        if clip is None:
+            ppu, frames = source_frames(ROOT / "Sprites" / name, False)
+            fps = 1
+        elif variant >= 4:
             ppu, fps, _, frames = source_sprite_clip(name, clip)
         else:
             ppu, frames = source_frames(ROOT / "Sprites" / name, True)
@@ -483,7 +505,8 @@ def pack_ship_animations(palettes):
         for frame in frames:
             data.extend(struct.pack("<HH", frame.width, frame.height))
             packed_pixels(data, frame)
-            packed_color_mask(data, frame, palettes[ship_type] if variant < 4 else ())
+            recolor = variant < 4 or (variant == WEAPON_MOUNT_VARIANT and ship_type == 6)
+            packed_color_mask(data, frame, palettes[ship_type] if recolor else ())
     return data, len(clips)
 
 

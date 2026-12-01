@@ -111,6 +111,7 @@ pub struct NativeRenderCounts {
     pub barge_charge_effect_draws: usize,
     pub rocket_flare_draws: usize,
     pub weapon_charge_sprite_draws: usize,
+    pub weapon_mount_sprite_draws: usize,
     /// Original Queen.prefab crown/eye sprites rendered from the real hull.
     pub queen_part_sprite_draws: usize,
     /// Frames from original Carpenter, Factory and WarpGate clips.
@@ -478,10 +479,12 @@ pub(super) struct RemoteShipArtDraws {
     pub queen_parts: usize,
     pub rocket_flares: usize,
     pub weapon_charge: bool,
+    pub weapon_mounts: usize,
 }
 
 const SOURCE_SHIP_TYPES: usize = 24;
-const SOURCE_SHIP_ANIMATION_VARIANTS: usize = 7;
+const SOURCE_SHIP_ANIMATION_VARIANTS: usize = 8;
+const WEAPON_MOUNT_ANIMATION_VARIANT: usize = 7;
 const WEAPON_CHARGE_ANIMATION_VARIANT: usize = 6;
 const SOURCE_PROJECTILE_TYPES: usize = 16;
 const SOURCE_ASTEROID_PREFABS: usize = 29; // zero is unused
@@ -753,6 +756,49 @@ fn rocket_flare_layout(ship: u8) -> RocketFlareLayout {
 pub(crate) fn has_rocket_flare_art(ship_type: u8) -> bool {
     let (center, sides, _) = rocket_flare_layout(ship_type);
     !(center.is_empty() && sides.is_empty())
+}
+
+pub(crate) type WeaponMountPoses = [Option<[f32; 3]>; 2];
+
+struct WeaponMountLayout {
+    weapon_type: u8,
+    slots: usize,
+    y: f32,
+    scale: f32,
+    foreground: bool,
+    /// Gunship's single DualCannon mount has two sprite renderers.
+    barrel_offset: Option<f32>,
+}
+
+fn weapon_mount_layout(ship_type: u8) -> Option<WeaponMountLayout> {
+    let (weapon_type, slots, y, scale) = match ship_type {
+        3 => (3, 1, 2.4, 1.0),    // Bumblebee Bowtie Turret
+        6 => (1, 1, 0.48, 1.0),   // Cruiser Beam Cannon
+        7 => (2, 1, 0.8, 1.0),    // Dreadnought Light Cannon
+        8 => (3, 1, 0.4, 1.0),    // Drone Cannon
+        11 => (3, 2, 0.4, 1.0),   // Flagship Huge Ship Cannons
+        12 => (5, 2, 0.5, 1.0),   // Frigate Rocket Launchers
+        13 => (6, 1, 0.5, 1.0),   // Gunship Dual Cannon
+        15 => (7, 1, 0.15, 0.5),  // Hornet Eye
+        21 => (7, 1, 0.45, 1.5),  // Wasp Eye
+        _ => return None,
+    };
+    Some(WeaponMountLayout {
+        weapon_type, slots, y, scale,
+        foreground: ship_type != 13,
+        barrel_offset: (ship_type == 13).then_some(1.1),
+    })
+}
+
+/// Only the visible mount pose is projected to multiplayer clients.
+pub(crate) fn weapon_mount_poses(world: &CombatWorld, ship_id: i64, ship_type: u8) -> Option<WeaponMountPoses> {
+    let layout = weapon_mount_layout(ship_type)?;
+    let mut poses = [None; 2];
+    for (slot, output) in poses.iter_mut().take(layout.slots).enumerate() {
+        *output = world.weapon_mount_pose(ship_id, slot, layout.weapon_type)
+            .map(|pose| [pose.position.x, pose.position.y, pose.rotation_degrees]);
+    }
+    poses.iter().any(Option::is_some).then_some(poses)
 }
 
 struct SourceShipAnimationAtlas {
@@ -2045,6 +2091,49 @@ impl NativeSoftwareRenderer {
         draws
     }
 
+    fn draw_weapon_mount_art(
+        &mut self, ship_type: u8, mounts: Option<WeaponMountPoses>, hull: Pose,
+        color_rgb: Option<[u8; 3]>, seconds: f32, foreground: bool,
+    ) -> usize {
+        let (Some(mounts), Some(layout)) = (mounts, weapon_mount_layout(ship_type))
+        else { return 0; };
+        if layout.foreground != foreground { return 0; }
+        let key = usize::from(ship_type) * SOURCE_SHIP_ANIMATION_VARIANTS + WEAPON_MOUNT_ANIMATION_VARIANT;
+        let Some(clip) = source_ship_animation_art().and_then(|atlas| atlas.clips[key].as_ref())
+        else { return 0; };
+        let frame = (seconds * clip.frames_per_second).floor() as usize % clip.frames.len();
+        let art = &clip.frames[frame];
+        let tinted = color_rgb.filter(|_| art.recolor_mask.is_some()).map(|rgb| {
+            let key = (ship_type, WEAPON_MOUNT_ANIMATION_VARIANT as u8, frame, rgb);
+            if !self.animated_ship_art.contains_key(&key) {
+                if self.animated_ship_art.len() >= 512 {
+                    self.animated_ship_art.clear();
+                }
+                self.animated_ship_art.insert(key, Arc::new(art.recolored(rgb)));
+            }
+            Arc::clone(&self.animated_ship_art[&key])
+        });
+        let sprite = tinted.as_deref().unwrap_or(&art.sprite);
+        let scale = self.camera.pixels_per_unit * layout.scale / art.pixels_per_unit;
+        let barrels = layout.barrel_offset.map_or([0.0, 0.0], |x| [-x, x]);
+        let barrel_count = 1 + usize::from(layout.barrel_offset.is_some());
+        let mut draws = 0;
+        for [x, y, angle] in mounts.into_iter().take(layout.slots).flatten() {
+            if !x.is_finite() || !y.is_finite() || !angle.is_finite() { continue; }
+            let mount = Pose {
+                position: hull.transform_point(Vec2::new(x, y)),
+                rotation_degrees: hull.rotation_degrees + angle,
+            };
+            for &x in &barrels[..barrel_count] {
+                draws += usize::from(self.draw_sprite(
+                    sprite, mount.transform_point(Vec2::new(x, layout.y)),
+                    mount.rotation_degrees.to_radians(), scale, 1.0,
+                ));
+            }
+        }
+        draws
+    }
+
     fn draw_weapon_charge_art(
         &mut self, ship_type: u8, seconds: Option<f32>, position: Vec2, radians: f32,
         foreground: bool,
@@ -2072,7 +2161,7 @@ impl NativeSoftwareRenderer {
         &mut self, ship_type: u8, point: Vec2, rotation_degrees: f32,
         color_rgb: Option<[u8; 3]>, animation: Option<(u8, f32)>,
         barge_charge: Option<(u8, f32)>, beacon_alert: bool, mut rocket_flares: Option<(u8, f32)>,
-        weapon_charge: Option<f32>,
+        weapon_charge: Option<f32>, mounts: Option<WeaponMountPoses>, seconds: f32,
     ) -> Option<RemoteShipArtDraws> {
         // Authenticated host packets select a presentation clip only for
         // already visible ships. Both local and remote use the *same*
@@ -2134,6 +2223,8 @@ impl NativeSoftwareRenderer {
         }
         let behind = self.draw_rocket_flares(ship_type, rocket_flares, point, radians, false);
         let charge_behind = self.draw_weapon_charge_art(ship_type, weapon_charge, point, radians, false);
+        let pose = Pose { position: point, rotation_degrees };
+        let mounts_behind = self.draw_weapon_mount_art(ship_type, mounts, pose, color_rgb, seconds, false);
         let hull = self.draw_sprite(
             sprite, point, radians,
             self.camera.pixels_per_unit / art.pixels_per_unit, 1.0,
@@ -2147,6 +2238,9 @@ impl NativeSoftwareRenderer {
             queen_parts: if hull && ship_type == 17 { self.draw_queen_parts(point, radians) }
             else { 0 },
             rocket_flares: behind + self.draw_rocket_flares(ship_type, rocket_flares, point, radians, true),
+            weapon_mounts: mounts_behind + self.draw_weapon_mount_art(
+                ship_type, mounts, pose, color_rgb, seconds, true,
+            ),
             weapon_charge: charge_behind ||
                 self.draw_weapon_charge_art(ship_type, weapon_charge, point, radians, true),
         })
@@ -3149,6 +3243,11 @@ impl NativeSoftwareRenderer {
             counts.weapon_charge_sprite_draws += usize::from(self.draw_weapon_charge_art(
                 ship.ship_type, weapon_charge, pose.position, radians, false,
             ));
+            let mounts = weapon_mount_poses(view.combat, ship.entity_id, ship.ship_type);
+            let seconds = view.tick as f32 * view.fixed_step_seconds;
+            counts.weapon_mount_sprite_draws += self.draw_weapon_mount_art(
+                ship.ship_type, mounts, pose, custom_rgb, seconds, false,
+            );
             let drew_art = art.is_some_and(|art| {
                 let sprite = tinted.as_deref().unwrap_or(&art.sprite);
                 self.draw_sprite(sprite, pose.position, radians,
@@ -3160,6 +3259,9 @@ impl NativeSoftwareRenderer {
             counts.weapon_charge_sprite_draws += usize::from(self.draw_weapon_charge_art(
                 ship.ship_type, weapon_charge, pose.position, radians, true,
             ));
+            counts.weapon_mount_sprite_draws += self.draw_weapon_mount_art(
+                ship.ship_type, mounts, pose, custom_rgb, seconds, true,
+            );
             if drew_art {
                 counts.ship_sprite_draws += 1;
                 counts.ship_animated_sprite_draws += usize::from(animated.is_some());

@@ -393,6 +393,16 @@ impl CombatWorld {
             .as_ref().map(|mount| mount.spec.projectile_type)
     }
 
+    /// The physical weapon's mount offset and heading in the hull's frame.
+    pub fn weapon_mount_pose(&self, ship_id: i64, slot: usize, weapon_type: u8) -> Option<Pose> {
+        let runtime = self.ship_weapons.get(&ship_id)?;
+        let mount = runtime.turrets.get(slot)?.as_ref()?;
+        (mount.spec.weapon_type == weapon_type).then(|| Pose {
+            position: mount.spec.mount_offset,
+            rotation_degrees: delta_angle(runtime.last_hull_rotation, mount.state.rotation_degrees),
+        })
+    }
+
     /// Read-only source audio family for the actual installed mount.
     /// Some older game scenes have no such capture; callers may retain
     /// their legacy projectile-based approximation only in that case.
