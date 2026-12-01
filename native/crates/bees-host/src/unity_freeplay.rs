@@ -202,6 +202,123 @@ struct SquadMatch<'a> {
     ships: Vec<(i64, &'a SourceShip)>,
 }
 
+pub(super) const NAMED_FREEPLAY_TERRAIN: &[(&str, u32)] = &[
+    ("Maze", 512), ("Three Paths", 512), ("Forest", 512), ("The Wall", 512),
+    ("Bee-noculars", 512), ("Bluer Pastures", 512), ("Minesweeper", 512),
+    ("On the Defensive", 1024), ("On the Offensive", 1024), ("Pressing Forward", 1024),
+    ("Pushback", 512),
+];
+
+#[derive(Clone, Copy)]
+pub(super) struct FreeplaySetup {
+    map_index: i32,
+    terrain: &'static str,
+    minimum_map_size: u32,
+    asteroid_option: i32,
+    fog_of_war: i32,
+    mining: i32,
+    pub(super) supply: Option<i32>,
+}
+
+impl Default for FreeplaySetup {
+    fn default() -> Self {
+        Self { map_index: -1, terrain: "No", minimum_map_size: 0, asteroid_option: -1,
+            fog_of_war: -1, mining: -1, supply: None }
+    }
+}
+
+pub(super) fn choose_custom_freeplay() -> Result<Option<FreeplaySetup>, Box<dyn Error>> {
+    use bees_host::presentation::{enter_freeplay_supply, select_library_list, BattleMenuRow};
+
+    let maps = source_maps()?;
+    let planets = std::iter::once(("Random planet", -1, u32::MAX))
+        .chain(maps.iter().enumerate().map(|(index, map)| {
+            let title = match map.backdrop {
+                NativeMapBackdrop::Pluto => "Pluto",
+                NativeMapBackdrop::Neptune => "Neptune",
+                NativeMapBackdrop::Titania => "Titania",
+                NativeMapBackdrop::Uranus => "Uranus",
+            };
+            (title, index as i32, (map.half_extents[0] * 2.0) as u32)
+        })).collect::<Vec<_>>();
+    let terrain = [("Open field", "No", 0), ("Random obstacle field", "", 0)]
+        .into_iter().chain(NAMED_FREEPLAY_TERRAIN.iter().map(|&(name, size)| (name, name, size)))
+        .collect::<Vec<_>>();
+    let flags = [("Random", -1), ("Off", 0), ("On", 1)];
+    let asteroids = [("Random", -1), ("Off", 0), ("Normal", 1), ("Frequent", 2), ("Very frequent", 3)];
+
+    let mut planet = 0;
+    let mut ground = 0;
+    let mut asteroid = 0;
+    let mut fog = 0;
+    let mut mining = 0;
+    let mut supply = None;
+    let mut selected = 0;
+    loop {
+        let settings = [
+            ("Planet", format!("  [{}]", planets[planet].0)),
+            ("Obstacles", format!("  [{}]", terrain[ground].0)),
+            ("Collision asteroids", format!("  [{}]", asteroids[asteroid].0)),
+            ("Fog of war", format!("  [{}]", flags[fog].0)),
+            ("Mining", format!("  [{}]", flags[mining].0)),
+            ("Supply limit", supply.map_or_else(|| "  [Faction default]".to_owned(),
+                |cap| format!("  [{cap} TSV]"))),
+        ];
+        let rows = std::iter::once(BattleMenuRow {
+            title: "Choose opposing fleet", status: "", unlocked: true,
+        }).chain(settings.iter().map(|(title, status)|
+            BattleMenuRow { title, status, unlocked: true }
+        )).collect::<Vec<_>>();
+        match select_library_list("Custom FreePlay", &rows, &mut selected, false)? {
+            None => return Ok(None),
+            Some(0) => return Ok(Some(FreeplaySetup {
+                map_index: planets[planet].1, terrain: terrain[ground].1, minimum_map_size: terrain[ground].2,
+                asteroid_option: asteroids[asteroid].1, fog_of_war: flags[fog].1,
+                mining: flags[mining].1, supply,
+            })),
+            Some(1) => {
+                let choices = planets.iter().map(|&(title, _, size)| BattleMenuRow {
+                    title, status: "", unlocked: size >= terrain[ground].2,
+                }).collect::<Vec<_>>();
+                let mut choice = planet;
+                if let Some(index) = select_library_list("Planet", &choices, &mut choice, false)? { planet = index; }
+            }
+            Some(2) => {
+                let choices = terrain.iter().map(|&(title, _, size)| BattleMenuRow {
+                    title, status: "", unlocked: size <= planets[planet].2,
+                }).collect::<Vec<_>>();
+                let mut choice = ground;
+                if let Some(index) = select_library_list("Obstacles", &choices, &mut choice, false)? { ground = index; }
+            }
+            Some(option @ 3..=5) => {
+                let (choices, choice) = match option {
+                    3 => (&asteroids[..], &mut asteroid),
+                    4 => (&flags[..], &mut fog),
+                    _ => (&flags[..], &mut mining),
+                };
+                let choices = choices.iter().map(|&(title, _)|
+                    BattleMenuRow { title, status: "", unlocked: true }).collect::<Vec<_>>();
+                let mut cursor = *choice;
+                if let Some(index) = select_library_list(settings[option - 1].0, &choices, &mut cursor, false)? {
+                    *choice = index;
+                }
+            }
+            Some(6) => {
+                let choices = ["Use faction default", "Enter a supply limit"].map(|title|
+                    BattleMenuRow { title, status: "", unlocked: true });
+                match select_library_list("Supply Limit", &choices, &mut usize::from(supply.is_some()), false)? {
+                    Some(0) => supply = None,
+                    Some(1) => {
+                        if let Some(cap) = enter_freeplay_supply(supply)? { supply = Some(cap); }
+                    }
+                    _ => {}
+                }
+            }
+            _ => unreachable!("FreePlay menu choice comes from the visible rows"),
+        }
+    }
+}
+
 enum Terrain<'a> { None, ScaledBoxes, Random, Named(&'a str) }
 
 #[derive(Deserialize)]
@@ -3111,10 +3228,10 @@ impl StockStartingSettings {
     }
 
     pub(super) fn choose_fleet(
-        &self, side: usize, sources: &super::OriginalGameSources, queen: Option<&Value>,
-        catalog: &bees_sim::ship_assets::ShipAssetCatalog,
+        &self, side: usize, supply_override: Option<i32>, sources: &super::OriginalGameSources,
+        queen: Option<&Value>, catalog: &bees_sim::ship_assets::ShipAssetCatalog,
     ) -> Result<Option<StartingFleet>, Box<dyn Error>> {
-        let cap = self.supply_capacity(side);
+        let cap = supply_override.unwrap_or_else(|| self.supply_capacity(side));
         let entries = if side == 0 { &self.bee_starting_ships } else { &self.human_starting_ships };
         let mut candidates = Vec::new();
         for (name, &inventory) in entries.iter().flatten().filter(|(_, count)| **count > 0) {
@@ -3206,6 +3323,7 @@ struct RandomOpposition {
     classes: OpponentClasses,
     available_classes: Vec<u8>,
     starting_fleet: Option<StartingFleet>,
+    setup: Option<FreeplaySetup>,
 }
 
 fn source_armed_class(kind: u8) -> bool {
@@ -3428,26 +3546,11 @@ fn install_owned_saved_deployment(
     let mut nonce = [0; 8];
     getrandom::getrandom(&mut nonce).map_err(|_| invalid("owned FreePlay deployment needs OS entropy"))?;
     tracking.battle_nonce = Some(u64::from_le_bytes(nonce));
-    draft.replace_asset(&level.scene, serde_json::to_vec(&document)?)?;
-    let mut new_scene = parse_frozen_freeplay_scene(&draft, &level, stage)?;
     let groups = plan.matches.iter().map(|squad|
         squad.ships.iter().map(|(id, _)| *id).collect::<Vec<_>>()
     ).collect::<Vec<_>>();
-    let shifts = new_scene.fit_freeplay_formations(&groups, stage)
-        .map_err(|error| contextual("owned FreePlay formation placement", error))?;
-    if !shifts.is_empty() {
-        let ships = document["ships"].as_array_mut()
-            .ok_or_else(|| invalid("saved FreePlay fleet has no physical hull list"))?;
-        for ship in ships {
-            if let Some(shift) = ship["entity_id"].as_i64().and_then(|id| shifts.get(&id)) {
-                translate_ship(ship, [f64::from(shift.x), f64::from(shift.y)])?;
-            }
-        }
-        draft.replace_asset(&level.scene, serde_json::to_vec(&document)?)?;
-        new_scene = parse_frozen_freeplay_scene(&draft, &level, stage)?;
-        println!("{}", json!({ "kind": "native_owned_freeplay_formation_placement",
-            "relocated_hulls": shifts.len(), "formations": groups.len() }));
-    }
+    draft.replace_asset(&level.scene, serde_json::to_vec(&document)?)?;
+    let mut new_scene = place_freeplay_formations(&mut draft, &level, stage, &mut document, &groups)?;
     let replaced = if side == authored { FreeplayFleetSlot::Player } else { FreeplayFleetSlot::Opponent };
     match replaced {
         FreeplayFleetSlot::Player => level.freeplay_deployment = None,
@@ -3512,29 +3615,66 @@ fn install_owned_saved_deployment(
     Ok(draft)
 }
 
-pub(super) fn prepare_random_freeplay(
+fn place_freeplay_formations(
+    draft: &mut SavedFreeplayVariant, level: &super::LevelConfig,
+    stage: &bees_host::scene_assets::NativeSceneAssets, document: &mut Value, groups: &[Vec<i64>],
+) -> Result<NativePhysicalScene, Box<dyn Error>> {
+    let scene = parse_frozen_freeplay_scene(draft, level, stage)?;
+    let shifts = scene.fit_freeplay_formations(groups, stage)
+        .map_err(|error| contextual("FreePlay formation placement", error))?;
+    if shifts.is_empty() { return Ok(scene); }
+    let ships = document["ships"].as_array_mut()
+        .ok_or_else(|| invalid("saved FreePlay fleet has no physical hull list"))?;
+    for ship in ships {
+        if let Some(shift) = ship["entity_id"].as_i64().and_then(|id| shifts.get(&id)) {
+            translate_ship(ship, [f64::from(shift.x), f64::from(shift.y)])?;
+        }
+    }
+    let bytes = serde_json::to_vec(document)?;
+    if bytes.len() > 4 * 1024 * 1024 {
+        return Err(invalid("relocated FreePlay scene exceeds the portable replay size limit").into());
+    }
+    draft.replace_asset(&level.scene, bytes)?;
+    println!("{}", json!({ "kind": "native_freeplay_formation_placement",
+        "relocated_hulls": shifts.len(), "formations": groups.len() }));
+    Ok(parse_frozen_freeplay_scene(draft, level, stage)?)
+}
+
+pub(super) fn prepare_generated_freeplay(
     player_side: i32, seed: u64, squad_count: usize, classes: OpponentClasses,
     available_classes: Vec<u8>, originals: OriginalSourceFiles<'_>, starting_fleet: Option<StartingFleet>,
+    setup: Option<FreeplaySetup>,
 ) -> Result<SavedFreeplayVariant, Box<dyn Error>> {
     let side = 3 - player_side;
+    let settings = setup.unwrap_or_default();
+    let mut map_index = settings.map_index;
+    if map_index == -1 && settings.minimum_map_size != 0 {
+        let candidates = source_maps()?.iter().enumerate()
+            .filter(|(_, map)| map.half_extents[0] * 2.0 >= settings.minimum_map_size as f32)
+            .map(|(index, _)| index as i32).collect::<Vec<_>>();
+        if candidates.is_empty() { return Err(invalid("no original planet fits the selected terrain").into()); }
+        let mut selector = environment_random(seed);
+        map_index = candidates[selector.next_below(candidates.len() as u64) as usize];
+    }
     let level = SourceLevel {
         id: i64::from_le_bytes(seed.to_le_bytes()), side,
-        name: "Random FreePlay".into(), map_index: -1,
-        obstacles: Some("No".into()), obstacle_map_index: None, obstacle_list: Vec::new(),
-        asteroid_option: -1, fog_of_war: -1, mining: -1, supply_capacity: 1,
+        name: if setup.is_some() { "Custom FreePlay" } else { "Random FreePlay" }.into(), map_index,
+        obstacles: Some(settings.terrain.into()), obstacle_map_index: None, obstacle_list: Vec::new(),
+        asteroid_option: settings.asteroid_option, fog_of_war: settings.fog_of_war,
+        mining: settings.mining, supply_capacity: 1,
         enemy_squads: Vec::new(), enemy_existing_squads: Vec::new(),
         user_starting_position: Point::default(), ai_starting_position: Point::default(),
     };
-    let options = RandomOpposition { seed, squad_count, classes, available_classes, starting_fleet };
+    let options = RandomOpposition { seed, squad_count, classes, available_classes, starting_fleet, setup };
     let started = std::time::Instant::now();
     let (mut variant, mut report) = prepare_freeplay(
         level, None, false, None, None, &[], &[], originals, Some(options),
     )?;
-    report["kind"] = json!("native_random_freeplay_prepared");
+    report["kind"] = json!(if setup.is_some() { "native_custom_freeplay_prepared" } else { "native_random_freeplay_prepared" });
     report["seed"] = json!(seed);
     report["prepare_wall_seconds"] = json!(started.elapsed().as_secs_f64());
     println!("{report}");
-    variant.run["run_id"] = json!("native-random-freeplay");
+    variant.run["run_id"] = json!(if setup.is_some() { "native-custom-freeplay" } else { "native-random-freeplay" });
     variant.run["host_recovery_checkpoint"] = json!("native-host-checkpoint.json");
     Ok(variant)
 }
@@ -3753,6 +3893,7 @@ fn prepare_freeplay(
     } else {
         document["levels"][0]["collision_asteroid_timer"] = Value::Null;
     }
+    let fit_generated_formations = generated.as_ref().is_some_and(|options| options.setup.is_some());
     let mut tracking_baseline = None;
     let mut created_squad_ids = Vec::new();
     if let Some(mut options) = generated {
@@ -3764,6 +3905,9 @@ fn prepare_freeplay(
             tracking_baseline = starting.tracking_baseline;
             created_squad_ids = starting.created_squad_ids;
             player_squads = Some(starting.squads);
+        } else if let Some(cap) = options.setup.and_then(|setup| setup.supply) {
+            level.supply_capacity = cap;
+            player_squads = Some(vec![default_player_squad(&donors, catalog, player_side, cap)?]);
         } else {
             let mut player_random = RandomStream::new(options.seed ^ 0x6758_50ae_66ae_bdc3);
             let starter = if player_side == 1 { 21 } else { 13 };
@@ -3879,7 +4023,14 @@ fn prepare_freeplay(
     validate_fire_tank_contacts(&layout, &stage)?;
     let mut final_level = final_config.levels.into_iter().next()
         .ok_or_else(|| invalid("converted FreePlay run has no level"))?;
-    let result = parse_frozen_freeplay_scene(&variant, &final_level, &stage)?;
+    let result = if fit_generated_formations {
+        let groups = rebuilt.iter().chain(&player_plan).flat_map(|plan|
+            plan.matches.iter().map(|squad| squad.ships.iter().map(|(id, _)| *id).collect::<Vec<_>>())
+        ).collect::<Vec<_>>();
+        place_freeplay_formations(&mut variant, &final_level, &stage, &mut scene_json, &groups)?
+    } else {
+        parse_frozen_freeplay_scene(&variant, &final_level, &stage)?
+    };
     level.match_opposition(&result, &stage)?;
     if let Some(plan) = &player_plan {
         if authored_freeplay_side(&result) != Some(player_side) {

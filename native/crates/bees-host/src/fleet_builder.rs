@@ -1992,10 +1992,7 @@ fn choose_terrain(fleet_sizes: [usize; 2], stock: bool)
             (TerrainSetup::RandomCover, "Randomly enable cover",
                 "  [Equal chance of an open field or random obstacles]", true),
         ]);
-        for (name, size) in [("Maze", 512), ("Three Paths", 512), ("Forest", 512),
-            ("The Wall", 512), ("Bee-noculars", 512), ("Bluer Pastures", 512),
-            ("Minesweeper", 512), ("On the Defensive", 1024), ("On the Offensive", 1024),
-            ("Pressing Forward", 1024), ("Pushback", 512)]
+        for &(name, size) in super::unity_freeplay::NAMED_FREEPLAY_TERRAIN
         {
             choices.push((TerrainSetup::Fixed(Terrain::Named(name, size)), name, "  [Original obstacle layout]", true));
         }

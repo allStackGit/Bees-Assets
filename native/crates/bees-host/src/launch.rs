@@ -9056,11 +9056,11 @@ fn run_library_host(settings: &NativeSavedHost, save_root: &Path,
 }
 
 #[cfg(feature = "client")]
-fn choose_random_freeplay(
+fn choose_generated_freeplay(
     save_root: &Path, paths: &NativeLibraryStockFreeplay,
     stock: &OriginalGameSources, queen: Option<&Value>,
     starting: Option<&unity_freeplay::StockStartingSettings>,
-    visible_ships: &[Option<Vec<u8>>; 2], unlocked: [bool; 2],
+    visible_ships: &[Option<Vec<u8>>; 2], unlocked: [bool; 2], custom: bool,
 ) -> Result<Option<SavedFreeplayVariant>, Box<dyn Error>> {
     use bees_host::presentation::{select_library, BattleMenuRow};
     use unity_freeplay::OpponentClasses;
@@ -9074,14 +9074,20 @@ fn choose_random_freeplay(
     });
     let mut selected = usize::from(!unlocked[0]);
     let Some(side) = select_library(&factions, &mut selected, false)? else { return Ok(None); };
-    let counts = [(1, "1 opponent squad"), (4, "4 opponent squads"),
-        (8, "8 opponent squads"), (12, "12 opponent squads")];
-    let rows = counts.iter().map(|(_, title)|
+    let setup = if custom {
+        let Some(setup) = unity_freeplay::choose_custom_freeplay()? else { return Ok(None); };
+        Some(setup)
+    } else { None };
+    let counts = if custom { (1..=12).collect::<Vec<_>>() } else { vec![1, 4, 8, 12] };
+    let count_titles = counts.iter().map(|&count| {
+        if count == 1 { "1 opponent squad".to_owned() } else { format!("{count} opponent squads") }
+    }).collect::<Vec<_>>();
+    let rows = count_titles.iter().map(|title|
         BattleMenuRow { title, status: "", unlocked: true }).collect::<Vec<_>>();
     let mut selected = 0;
     let Some(count) = select_library(&rows, &mut selected, false)? else { return Ok(None); };
     let catalog = bees_sim::ship_assets::ShipAssetCatalog::embedded()
-        .map_err(|error| contextual("random FreePlay ship catalog", error))?;
+        .map_err(|error| contextual("FreePlay ship catalog", error))?;
     let opponent = 1 - side;
     let visible = visible_ships[opponent].as_deref();
     let mut classes = stock.ships[opponent].iter().filter_map(|hull| {
@@ -9113,7 +9119,8 @@ fn choose_random_freeplay(
     let Some(opposition) = select_library(&rows, &mut selected, false)? else { return Ok(None); };
     let mut owned = unity_freeplay::OwnedFreeplayFleet::open_or_seed(save_root, starting, &catalog)?
         .map(|fleet| fleet.with_battle_progress(save_root, &catalog)).transpose()?;
-    let configured_supply = starting.map(|settings| settings.supply_capacity(side));
+    let requested_supply = setup.and_then(|settings| settings.supply);
+    let configured_supply = requested_supply.or_else(|| starting.map(|settings| settings.supply_capacity(side)));
     let supply = configured_supply.or_else(|| owned.as_ref().and_then(|(fleet, _)| fleet.owned_supply(side)));
     let use_owned = if let Some((fleet, _)) = &owned {
         let deployable = fleet.has_deployable_fleet(side, supply, stock, queen, &catalog);
@@ -9138,18 +9145,18 @@ fn choose_random_freeplay(
             else { return Ok(None); };
         Some(fleet)
     } else if let Some(starting) = starting {
-        let Some(fleet) = starting.choose_fleet(side, stock, queen, &catalog)?
+        let Some(fleet) = starting.choose_fleet(side, requested_supply, stock, queen, &catalog)?
             else { return Ok(None); };
         Some(fleet)
     } else { None };
     let mut seed = [0; 8];
-    getrandom::getrandom(&mut seed).map_err(|_| invalid("random FreePlay requires OS entropy"))?;
-    Ok(Some(unity_freeplay::prepare_random_freeplay(
-        side as i32 + 1, u64::from_le_bytes(seed), counts[count].0, choices[opposition].0, classes,
+    getrandom::getrandom(&mut seed).map_err(|_| invalid("FreePlay requires OS entropy"))?;
+    Ok(Some(unity_freeplay::prepare_generated_freeplay(
+        side as i32 + 1, u64::from_le_bytes(seed), counts[count], choices[opposition].0, classes,
         unity_freeplay::OriginalSourceFiles {
             configuration: Some(&paths.configuration), collision_matrix: Some(&paths.collision_matrix),
         },
-        starting,
+        starting, setup,
     )?))
 }
 
@@ -9610,6 +9617,16 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
             });
             index
         });
+        let custom_freeplay_index = stock_paths.as_ref().map(|_| {
+            let index = rows.len();
+            rows.push(BattleMenuRow {
+                title: "Custom FreePlay",
+                status: if random_freeplay_factions.contains(&true) { "" }
+                    else { "  [Finish Uranus III or Pluto IV to unlock]" },
+                unlocked: random_freeplay_factions.contains(&true),
+            });
+            index
+        });
         let freeplay_fleet_index = stock_freeplay.as_ref().map(|_| {
             let index = rows.len();
             rows.push(BattleMenuRow {
@@ -9713,6 +9730,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
         menu_audio.set_paused(true);
         let creating_fleet = index == fleet_builder_index;
         let random_freeplay = random_freeplay_index == Some(index);
+        let custom_freeplay = custom_freeplay_index == Some(index);
         let managing_freeplay_fleet = freeplay_fleet_index == Some(index);
         let reusing_fleet = index == saved_fleet_index;
         let reusing_level = index == saved_level_index;
@@ -9729,6 +9747,8 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
             (fleet_builder::GAME_ID, "custom_fleet", "Build Fleet Skirmish")
         } else if random_freeplay {
             (SAVED_FREEPLAY_ROSTER_GAME_ID, "random_freeplay", "Random FreePlay")
+        } else if custom_freeplay {
+            (SAVED_FREEPLAY_ROSTER_GAME_ID, "custom_freeplay", "Custom FreePlay")
         } else if managing_freeplay_fleet {
             (SAVED_FREEPLAY_ROSTER_GAME_ID, "manage_fleet", "Manage FreePlay Fleet")
         } else if reusing_fleet {
@@ -9807,7 +9827,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                 )?;
                 if recover_generated_library_battle(save_root, SAVED_FREEPLAY_ROSTER_GAME_ID, false)?.is_some() {
                     let rows = [BattleMenuRow {
-                        title: "Resume the pending battle through Random FreePlay first",
+                        title: "Resume the pending FreePlay battle first",
                         status: "", unlocked: true,
                     }];
                     select_library(&rows, &mut 0, false)?;
@@ -9819,7 +9839,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                     save_root, stock_starting.as_ref(), stock, original_queen.as_ref(), random_freeplay_factions,
                 )
             })()
-        } else if random_freeplay {
+        } else if random_freeplay || custom_freeplay {
             (|| {
                 let _writer = battle_catalog::CampaignWriterLease::acquire(
                     &save_root.join("battles").join(SAVED_FREEPLAY_ROSTER_GAME_ID),
@@ -9830,14 +9850,14 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                     pending
                 } else {
                     let paths = stock_paths.as_ref()
-                        .ok_or_else(|| invalid("random FreePlay needs its original source files"))?;
+                        .ok_or_else(|| invalid("FreePlay needs its original source files"))?;
                     let (stock, _, _) = stock_freeplay.as_ref()
-                        .ok_or_else(|| invalid("random FreePlay needs original stock hulls"))?;
-                    let Some(mut draft) = choose_random_freeplay(
+                        .ok_or_else(|| invalid("FreePlay needs original stock hulls"))?;
+                    let Some(mut draft) = choose_generated_freeplay(
                         save_root, paths, stock, original_queen.as_ref(), stock_starting.as_ref(),
-                        &freeplay_visible_ships, random_freeplay_factions,
+                        &freeplay_visible_ships, random_freeplay_factions, custom_freeplay,
                     )? else { return Ok(()); };
-                    if choose_freeplay_rosters(&mut draft, "Random FreePlay",
+                    if choose_freeplay_rosters(&mut draft, game_title,
                         &saved_fleet_sources, random_freeplay_factions == [true, true],
                     )?.is_none() {
                         return Ok(());

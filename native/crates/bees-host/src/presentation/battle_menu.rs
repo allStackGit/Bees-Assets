@@ -934,6 +934,13 @@ pub fn enter_saved_squad_color(initial: [u8; 3]) -> Result<Option<[u8; 3]>, mini
         |key, _| hex_rgb_key(key), parse_squad_rgb)
 }
 
+pub fn enter_freeplay_supply(initial: Option<i32>) -> Result<Option<i32>, minifb::Error> {
+    let initial = initial.map_or_else(String::new, |cap| cap.to_string());
+    enter_squad_text("FreePlay supply limit (TSV)", &initial, 10,
+        |key, _| hex_rgb_key(key).filter(char::is_ascii_digit),
+        |value| value.parse::<i32>().ok().filter(|&cap| cap > 0))
+}
+
 fn enter_squad_text<T>(
     heading: &str, initial: &str, max_chars: usize,
     input_key: impl Fn(Key, bool) -> Option<char>, parse: impl Fn(&str) -> Option<T>,
