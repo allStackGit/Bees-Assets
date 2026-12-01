@@ -113,6 +113,7 @@ pub struct NativeRenderCounts {
     pub weapon_charge_sprite_draws: usize,
     pub weapon_mount_sprite_draws: usize,
     pub weapon_targeting_marker_draws: usize,
+    pub ship_health_bar_draws: usize,
     /// Original Queen.prefab crown/eye sprites rendered from the real hull.
     pub queen_part_sprite_draws: usize,
     /// Frames from original Carpenter, Factory and WarpGate clips.
@@ -512,6 +513,35 @@ pub(super) struct RemoteShipArtDraws {
 }
 
 const SOURCE_SHIP_TYPES: usize = 24;
+// Health Bar.prefab instance overrides in ShipTypes order. Each bar's
+// left pivot is at -width / 2, and the source texture is a solid white unit square.
+const SHIP_HEALTH_BARS: [[f32; 3]; 23] = [
+    // Width, local y, height
+    [18.0, -8.0, 0.5],    // Barge
+    [2.0, -1.5, 0.25],    // Beacon
+    [32.0, -18.0, 0.5],   // Beehive
+    [12.0, -6.5, 0.5],    // Bumblebee
+    [11.0, -9.0, 0.5],    // Carpenter Bee
+    [12.0, -9.0, 0.5],    // Carrier
+    [8.0, -6.5, 0.5],     // Cruiser
+    [8.0, -6.0, 0.5],     // Dreadnought
+    [4.0, -2.75, 0.5],    // Drone
+    [11.0, -11.0, 0.5],   // Factory
+    [18.0, -8.0, 0.5],    // Fire Barge
+    [14.0, -10.0, 0.5],   // Flagship
+    [6.0, -5.0, 0.5],     // Frigate
+    [6.0, -5.5, 0.5],     // Gunship
+    [4.0, -3.0, 0.5],     // Honeybee
+    [4.0, -3.0, 0.5],     // Hornet
+    [8.0, -5.0, 0.5],     // Leafcutter
+    [80.0, -68.0, 1.0],   // Queen
+    [5.0, -3.0, 0.5],     // Scout
+    [4.0, -3.0, 0.5],     // Striker
+    [24.0, -13.0, 0.5],   // Warp Gate
+    [6.0, -4.0, 0.5],     // Wasp
+    [4.0, -2.5, 0.5],     // Yellow Jacket
+];
+
 const SOURCE_SHIP_ANIMATION_VARIANTS: usize = 8;
 const WEAPON_MOUNT_ANIMATION_VARIANT: usize = 7;
 const WEAPON_CHARGE_ANIMATION_VARIANT: usize = 6;
@@ -2010,6 +2040,39 @@ impl NativeSoftwareRenderer {
         )
     }
 
+    pub(super) fn draw_ship_health_bar(
+        &mut self, ship_type: u8, hull: Pose, health: f32, maximum: f32,
+    ) -> bool {
+        let Some(&[width, y, height]) = SHIP_HEALTH_BARS.get(usize::from(ship_type))
+        else { return false; };
+        if !health.is_finite() || !maximum.is_finite() || maximum <= 0.0 { return false; }
+        static BAR_COLORS: OnceLock<[NativeSprite; 4]> = OnceLock::new();
+        let [empty, good, medium, bad] = BAR_COLORS.get_or_init(|| [
+            [255, 255, 255, 255], [35, 165, 90, 255],
+            [248, 236, 13, 255], [242, 63, 67, 255],
+        ].map(|rgba| NativeSprite::new(1, 1, rgba.to_vec())));
+        let fraction = (health / maximum).clamp(0.0, 1.0);
+        let fill = if fraction > 0.5 { good } else if fraction > 0.25 { medium } else { bad };
+        let angle = hull.rotation_degrees.to_radians();
+        let ppu = self.camera.pixels_per_unit;
+        let mut drawn = false;
+        // Draw the two adjoining sections directly instead of overwriting
+        // most of the white background again for every healthy ship.
+        if fraction < 1.0 {
+            drawn |= self.draw_scaled_sprite(
+                empty, hull.transform_point(Vec2::new(width * fraction * 0.5, y)),
+                angle, width * (1.0 - fraction) * ppu, height * ppu, 1.0,
+            );
+        }
+        if fraction > 0.0 {
+            drawn |= self.draw_scaled_sprite(
+                fill, hull.transform_point(Vec2::new(width * (fraction - 1.0) * 0.5, y)),
+                angle, width * fraction * ppu, height * ppu, 1.0,
+            );
+        }
+        drawn
+    }
+
     fn eye_pupil_sprite(sprite: &NativeSprite, aiming: bool) -> &NativeSprite {
         if !aiming { return sprite; }
         static AIMING: OnceLock<NativeSprite> = OnceLock::new();
@@ -3452,9 +3515,9 @@ impl NativeSoftwareRenderer {
                     );
                 }
             }
-            let health = ship.vitals.health() as f32 / ship.vitals.max_health() as f32;
-            self.line(x - 10.0, y - 12.0, x + 10.0, y - 12.0, 0x3c2837);
-            self.line(x - 10.0, y - 12.0, x - 10.0 + 20.0 * health, y - 12.0, color);
+            counts.ship_health_bar_draws += usize::from(self.draw_ship_health_bar(
+                ship.ship_type, pose, ship.vitals.health() as f32, ship.vitals.max_health() as f32,
+            ));
             if selected_ship {
                 self.line(x - 14.0, y - 17.0, x + 14.0, y - 17.0, 0xffffff);
                 self.line(x - 14.0, y + 14.0, x + 14.0, y + 14.0, 0xffffff);

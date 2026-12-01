@@ -172,6 +172,7 @@ struct WireCounts {
     weapon_charge_sprite_draws: u64,
     weapon_mount_sprite_draws: u64,
     weapon_targeting_marker_draws: u64,
+    ship_health_bar_draws: u64,
     manual_fire_cursor_frames: u64,
     striker_carried_bomb_draws: u64,
     queen_part_sprite_draws: u64,
@@ -454,9 +455,10 @@ impl RemoteArtwork {
                 }));
             let aiming_eyes = ship["weapon_eye_aiming_mask"].as_u64()
                 .and_then(|mask| u8::try_from(mask).ok()).unwrap_or(0);
+            let pose = Pose { position: point, rotation_degrees: visual.heading(ship, fraction) };
             if let Some(draws) = self.raster.remote_ship_art(RemoteShipArt {
                 ship_type: kind,
-                pose: Pose { position: point, rotation_degrees: visual.heading(ship, fraction) },
+                pose,
                 color_rgb,
                 animation,
                 barge_charge,
@@ -477,6 +479,11 @@ impl RemoteArtwork {
                 stats.weapon_mount_sprite_draws += draws.weapon_mounts as u64;
                 stats.weapon_charge_sprite_draws += u64::from(draws.weapon_charge);
                 stats.queen_part_sprite_draws += draws.queen_parts as u64;
+            }
+            if let (Some(health), Some(maximum)) = (ship["health"].as_f64(), ship["max_health"].as_f64()) {
+                stats.ship_health_bar_draws += u64::from(self.raster.draw_ship_health_bar(
+                    kind, pose, health as f32, maximum as f32,
+                ));
             }
         }
         self.raster.begin_death_scene(WorldId(episode.0), episode.1);
@@ -2780,7 +2787,8 @@ fn draw(pixels: &mut [u32], state: Option<&Value>, camera: Option<NativeCamera>,
             }
             let health=ship["health"].as_f64().unwrap_or(0.0);
             let maximum=ship["max_health"].as_f64().unwrap_or(1.0).max(1.0);
-            if health.is_finite() && maximum.is_finite() {
+            // F6 deliberately uses the geometry-only view, including its status lines.
+            if !show_art && ship["ship_type"] != 23 && health.is_finite() && maximum.is_finite() {
                 line(pixels,(center.0-10,center.1+14),(center.0+10,center.1+14),0x4f6377);
                 line(pixels,(center.0-10,center.1+14),
                      (center.0-10+(20.0*(health/maximum).clamp(0.0,1.0)) as i32,center.1+14),
@@ -6027,6 +6035,7 @@ pub fn connect_remote_with_trust(
         "weapon_charge_sprite_draws":peer.metrics.weapon_charge_sprite_draws,
         "weapon_mount_sprite_draws":peer.metrics.weapon_mount_sprite_draws,
         "weapon_targeting_marker_draws":peer.metrics.weapon_targeting_marker_draws,
+        "ship_health_bar_draws":peer.metrics.ship_health_bar_draws,
         "manual_fire_cursor_frames":peer.metrics.manual_fire_cursor_frames,
         "striker_carried_bomb_draws":peer.metrics.striker_carried_bomb_draws,
         "queen_part_sprite_draws":peer.metrics.queen_part_sprite_draws,

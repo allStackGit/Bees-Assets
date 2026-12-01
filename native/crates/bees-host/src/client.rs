@@ -363,6 +363,7 @@ pub struct NativeClient {
     pub weapon_charge_sprite_draws: u64,
     pub weapon_mount_sprite_draws: u64,
     pub weapon_targeting_marker_draws: u64,
+    pub ship_health_bar_draws: u64,
     pub manual_fire_cursor_frames: u64,
     pub queen_part_sprite_draws: u64,
     pub queen_explosion_layer_draws: u64,
@@ -507,6 +508,7 @@ impl NativeClient {
             weapon_charge_sprite_draws: 0,
             weapon_mount_sprite_draws: 0,
             weapon_targeting_marker_draws: 0,
+            ship_health_bar_draws: 0,
             manual_fire_cursor_frames: 0,
             queen_part_sprite_draws: 0,
             queen_explosion_layer_draws: 0,
@@ -2720,6 +2722,8 @@ impl NativeClient {
             .saturating_add(counts.carrier_deck_overlay_draws as u64);
         self.barge_charge_effect_draws = self.barge_charge_effect_draws
             .saturating_add(counts.barge_charge_effect_draws as u64);
+        self.ship_health_bar_draws = self.ship_health_bar_draws
+            .saturating_add(counts.ship_health_bar_draws as u64);
         self.weapon_targeting_marker_draws = self.weapon_targeting_marker_draws
             .saturating_add(counts.weapon_targeting_marker_draws as u64);
         self.weapon_mount_sprite_draws = self.weapon_mount_sprite_draws
