@@ -507,6 +507,8 @@ pub struct CommandMeasurements {
     pub minerals_mined: u64,
     /// Actual per-ship healing actions (not elapsed timer callbacks).
     pub healing_actions: u64,
+    #[serde(default)]
+    pub healing_reservations_reused: u64,
     pub healing_tsv: u64,
     pub scouting_beacons_dropped: u64,
     pub scouting_first_sightings: u64,
@@ -1396,7 +1398,9 @@ impl NativeSquadCommandDirector {
                     Some(NativeLocalCommandAction::Heal { beehive_ids }) => Some(beehive_ids),
                     _ => None,
                 };
-                let Some(run) = HealRun::start(world, squad, chosen)?
+                let previous = self.active.get(&squad.owner)
+                    .and_then(|active| active.heal.as_ref());
+                let Some(run) = HealRun::start(world, squad, chosen, previous)?
                 else {
                     self.measurements.unavailable += 1;
                     return Ok(Activation::Unavailable(selection));
@@ -1775,7 +1779,7 @@ impl NativeSquadCommandDirector {
             LocalCommandKind::Scouting => Some(300.0),
             _ => Some(settings.max_command_seconds),
         };
-        let active = ActiveNativeCommand {
+        let mut active = ActiveNativeCommand {
             targeting: squad.targeting.map(|choice| choice.selection),
             selected_enemy: squad.enemy.map(|enemy| enemy.owner),
             preferred_weapon_enemy: if matches!(selection.kind(), LocalCommandKind::Aggressive |
@@ -1864,8 +1868,8 @@ impl NativeSquadCommandDirector {
         // Heal arrival status becomes physical Beehive ownership only at
         // this successful command-commit boundary. An in-flight replacement
         // never makes its predecessor's waiting ship an active casualty.
-        if let Some(heal) = active.heal.as_ref() {
-            heal.commit_active_arrivals(world);
+        if let Some(heal) = active.heal.as_mut() {
+            self.measurements.healing_reservations_reused += heal.commit_active_arrivals(world);
         }
         let new_following = usize::from(active.following.is_some());
         let new_full_retreat = usize::from(active.full_retreat.is_some());

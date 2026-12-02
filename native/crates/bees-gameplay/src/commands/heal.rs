@@ -33,7 +33,7 @@ pub(super) struct HealRun {
 impl HealRun {
     pub(super) fn start(
         world: &mut CombatWorld, squad: NativeSquadOrder<'_>,
-        chosen_hives: Option<&[i64]>,
+        chosen_hives: Option<&[i64]>, previous: Option<&HealRun>,
     ) -> Result<Option<Self>, GameCommandError> {
         let mut side = None;
         let mut seen = HashSet::with_capacity(squad.members.len());
@@ -76,9 +76,9 @@ impl HealRun {
         } else {
             hives.sort_by(|a, b| a.1.total_cmp(&b.1));
         }
+        seen.clear();
+        hives.retain(|&(id, _)| seen.insert(id));
         if hives.is_empty() { return Ok(None); }
-        // A command that cannot find a live heal slot is simply
-        // unavailable; it does not require gameplay-only metadata.
         for (id, deficit) in &mut candidates {
             let original = world.game_ship_original_health(*id)
                 .ok_or(GameCommandError::MissingOriginalShipHealth(*id))?;
@@ -103,6 +103,21 @@ impl HealRun {
             released_scratch: HashSet::new(),
             earned_tsv: 0,
         };
+        if let Some(previous) = previous {
+            // A full hive still has room for the same ship to keep
+            // its existing slot while this replacement is validated.
+            run.pending.retain(|&id| {
+                if let Some(&hive) = previous.assigned.get(&id).filter(|&&hive|
+                    seen.contains(&hive) && world.reserved_healing_beehive(id) == Some(hive)) {
+                    run.assigned.insert(id, hive);
+                    run.borrowed_at_start.insert(id);
+                    run.waiting.push(id);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         if let Err(err) = run.assign_slots(world) {
             run.release_startup_claims(world);
             return Err(err);
@@ -123,31 +138,29 @@ impl HealRun {
     fn assign_slots(&mut self, world: &mut CombatWorld)
         -> Result<(), GameCommandError>
     {
+        self.pending.retain(|&id|
+            !self.assigned.contains_key(&id) &&
+            self.hives.iter().any(|&hive| hive != id) &&
+            world.ship(id).is_some_and(|ship|
+                !ship.vitals.is_dead() && ship.vitals.health() < ship.vitals.max_health()));
         for &hive in &self.hives {
-            while !self.pending.is_empty() &&
-                world.beehive_healing_slots_available(hive) > 0 {
-                let id = self.pending.pop_front().expect("nonempty queue");
-                let Some(ship) = world.ship(id) else { continue; };
-                if ship.vitals.is_dead() ||
-                    ship.vitals.health() >= ship.vitals.max_health() {
+            let mut available = world.beehive_healing_slots_available(hive);
+            let mut index = 0;
+            while available > 0 && index < self.pending.len() {
+                let id = self.pending[index];
+                // A reservation owned by a different command can block
+                // this ship without blocking everyone behind it.
+                if id == hive || world.reserved_healing_beehive(id).is_some() {
+                    index += 1;
                     continue;
                 }
-                let already_reserved =
-                    world.reserved_healing_beehive(id) == Some(hive);
-                if world.try_reserve_beehive_healing_slot(id, hive)? {
-                    self.assigned.insert(id, hive);
-                    if already_reserved {
-                        self.borrowed_at_start.insert(id);
-                    }
-                    self.waiting.push(id);
-                } else {
-                    // The previous command may still hold this ship at
-                    // another hive during activation. Retain its FIFO
-                    // priority for the next poll after supersession
-                    // releases that old reservation; never spin here.
-                    self.pending.push_front(id);
+                if !world.try_reserve_beehive_healing_slot(id, hive)? {
                     break;
                 }
+                let _ = self.pending.remove(index);
+                self.assigned.insert(id, hive);
+                self.waiting.push(id);
+                available -= 1;
             }
         }
         Ok(())
@@ -196,8 +209,9 @@ impl HealRun {
         }
         self.released_scratch.clear();
         for &(id, requeue) in &self.cleanup_scratch {
-            world.release_beehive_healing_slot(id);
-            self.assigned.remove(&id);
+            if let Some(hive) = self.assigned.remove(&id) {
+                release_owned_slot(world, id, hive);
+            }
             self.released_scratch.insert(id);
             if requeue { self.pending.push_back(id); }
         }
@@ -236,9 +250,9 @@ impl HealRun {
     /// Roll back a failed activation without stealing slots from an
     /// existing command. Successful replacement transfers ownership.
     fn release_startup_claims(&mut self, world: &mut CombatWorld) {
-        for &id in self.assigned.keys() {
+        for (&id, &hive) in &self.assigned {
             if !self.borrowed_at_start.contains(&id) {
-                world.release_beehive_healing_slot(id);
+                release_owned_slot(world, id, hive);
             }
         }
         self.assigned.clear();
@@ -258,7 +272,7 @@ impl HealRun {
                 .and_then(|next| next.assigned.get(&id))
                 == Some(&hive);
             if !transferred {
-                world.release_beehive_healing_slot(id);
+                release_owned_slot(world, id, hive);
             }
         }
         self.assigned.clear();
@@ -269,8 +283,8 @@ impl HealRun {
     }
 
     pub(super) fn release_all(&mut self, world: &mut CombatWorld) {
-        for &id in self.assigned.keys() {
-            world.release_beehive_healing_slot(id);
+        for (&id, &hive) in &self.assigned {
+            release_owned_slot(world, id, hive);
         }
         self.assigned.clear();
         self.waiting.clear();
@@ -300,12 +314,15 @@ impl HealRun {
     /// Committing one replacement transfers physical reservations without
     /// inheriting the old command's reached-hive state if the new command
     /// has not entered its authored healing collider.
-    pub(super) fn commit_active_arrivals(&self, world: &mut CombatWorld) {
+    pub(super) fn commit_active_arrivals(&mut self, world: &mut CombatWorld) -> u64 {
         for (&id, &hive) in &self.assigned {
             world.set_command_healing_active(
                 id, hive, self.healing.contains(&id),
             );
         }
+        let reused = self.borrowed_at_start.len() as u64;
+        self.borrowed_at_start.clear();
+        reused
     }
 
     pub(super) fn advance(
@@ -323,8 +340,8 @@ impl HealRun {
             if self.hives.is_empty() {
                 return Ok((Some(CommandFinishCause::HealingBeehivesDestroyed), callbacks));
             }
-            self.assign_slots(world)?;
             self.move_waiting(world)?;
+            self.assign_slots(world)?;
             command_poll.as_mut().expect("poll timer exists").finish_update(due);
         }
         if let Some(due) = self.healing_timer.as_mut()
@@ -359,8 +376,9 @@ impl HealRun {
             }
             self.released_scratch.clear();
             for &(id, _) in &self.cleanup_scratch {
-                world.release_beehive_healing_slot(id);
-                self.assigned.remove(&id);
+                if let Some(hive) = self.assigned.remove(&id) {
+                    release_owned_slot(world, id, hive);
+                }
                 self.released_scratch.insert(id);
             }
             if !self.released_scratch.is_empty() {
@@ -375,5 +393,12 @@ impl HealRun {
             return Ok((Some(CommandFinishCause::HealingCompleted), callbacks));
         }
         Ok((None, callbacks))
+    }
+}
+
+/// A stale controller must not release a reservation now held elsewhere.
+fn release_owned_slot(world: &mut CombatWorld, ship: i64, hive: i64) {
+    if world.reserved_healing_beehive(ship) == Some(hive) {
+        world.release_beehive_healing_slot(ship);
     }
 }
