@@ -69,6 +69,8 @@ internal static class RlOneVsOneCombatTelemetry
         internal readonly long[][] RequestedBearingCounts = { new long[PolicyBearingSectorCount], new long[PolicyBearingSectorCount] };
         internal readonly double[][] TargetSectorErrorDegrees = { new double[PolicyBearingSectorCount], new double[PolicyBearingSectorCount] };
         internal readonly long[][] TargetSectorWithin15 = { new long[PolicyBearingSectorCount], new long[PolicyBearingSectorCount] };
+        internal readonly long[] TurretAlignmentSamples = new long[2];
+        internal readonly long[] TurretAligned = new long[2];
         internal readonly long[] ShotDistanceSamples = new long[2];
         internal readonly double[] ShotDistanceSum = new double[2];
         internal readonly float[] FirstFireDistance = { -1f, -1f };
@@ -264,6 +266,16 @@ internal static class RlOneVsOneCombatTelemetry
                 }
             }
         }
+        Vector2 requestedDirection = (Vector2)turret.RlTargetPoint - origin;
+        Vector2 launchDirection = (Vector2)turret.TargetPoint - origin;
+        if (requestedDirection.sqrMagnitude > 0.000001f && launchDirection.sqrMagnitude > 0.000001f)
+        {
+            state.TurretAlignmentSamples[sideIndex]++;
+            if (Vector2.Angle(requestedDirection, launchDirection) <= AccurateAimThresholdDegrees)
+            {
+                state.TurretAligned[sideIndex]++;
+            }
+        }
         // Measure the enemy distance along the actual firing direction, not
         // the potentially different policy-requested aim point.
         if (TryFindBestAimedEnemy(state, ship.Side, origin, turret.TargetPoint, out float shotDistance, out _))
@@ -416,6 +428,8 @@ internal static class RlOneVsOneCombatTelemetry
             ["samples"] = state.AimSamples[sideIndex],
             ["error_sum_deg"] = state.AimErrorDegrees[sideIndex],
             ["within_5deg"] = state.AccurateAimSamples[sideIndex],
+            ["turret_alignment_samples"] = state.TurretAlignmentSamples[sideIndex],
+            ["turret_aligned"] = state.TurretAligned[sideIndex],
             ["shot_distance_samples"] = state.ShotDistanceSamples[sideIndex],
             ["shot_distance_sum"] = state.ShotDistanceSum[sideIndex],
             ["first_fire_distance"] = state.FirstFireDistance[sideIndex] < 0f
