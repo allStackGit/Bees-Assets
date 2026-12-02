@@ -7,6 +7,7 @@ const path=require('node:path');
 const crypto=require('node:crypto');
 const {spawnSync}=require('node:child_process');
 const {validateProgress}=require('./experiment_hub_progress');
+const {GAMEPLAY_METRICS}=require('./experiment_hub_bees_gameplay_metrics');
 const {prepare: prepareImmutableRuntime,fileHash}=
     require('./experiment_hub_bees_immutable_runtime');
 const {privateKey,brokerPort,identity}=require('./experiment_hub_bees_wan_identity');
@@ -157,6 +158,8 @@ function createBeesRolloutAdapter({
         ...(enableWindowsCuda?{gpu_execution:'cuda'}:{}),
         design_catalog:{bees_rollout:{
             version:1,fields:[],
+            ...(fs.readFileSync(runtime.runner,'utf8').includes('from bees_hub_episode_metrics import EpisodeMetrics')?
+                {metric_catalog:{base:[...GAMEPLAY_METRICS]}}:{}),
             worker_sha256:approved.worker_sha256,
             worker_payload_sha256:approved.worker_payload_sha256,
             wan_release_sha256:approved.wan_release_sha256,
