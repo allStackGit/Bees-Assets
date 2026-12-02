@@ -822,6 +822,15 @@ pub struct ObstacleBody {
     obstacle_vision_radius: f32,
 }
 
+pub(crate) struct ObstacleRecoveryGeometry {
+    layer: u8,
+    primary: ShipShape,
+    proximity_layer: Option<u8>,
+    proximity: Option<ShipShape>,
+    clearance_layer: Option<u8>,
+    clearance: Option<ShipShape>,
+}
+
 impl ObstacleBody {
     pub fn new(
         id: i64,
@@ -858,15 +867,24 @@ impl ObstacleBody {
         &self.collider.shape
     }
 
-    pub(crate) fn matches_source_geometry(&self, source: &Self) -> bool {
+    pub(crate) fn recovery_geometry(&self) -> ObstacleRecoveryGeometry {
+        ObstacleRecoveryGeometry {
+            layer: self.layer,
+            primary: self.collider.shape.clone(),
+            proximity_layer: self.proximity_layer,
+            proximity: self.proximity_collider.as_ref().map(|zone| zone.shape.clone()),
+            clearance_layer: self.clearance_layer,
+            clearance: self.clearance_collider.as_ref().map(|zone| zone.shape.clone()),
+        }
+    }
+
+    pub(crate) fn matches_recovery_geometry(&self, source: &ObstacleRecoveryGeometry) -> bool {
         self.layer == source.layer &&
-        self.collider.shape == source.collider.shape &&
+        self.collider.shape == source.primary &&
         self.proximity_layer == source.proximity_layer &&
-        self.proximity_collider.as_ref().map(|zone| &zone.shape) ==
-            source.proximity_collider.as_ref().map(|zone| &zone.shape) &&
+        self.proximity_collider.as_ref().map(|zone| &zone.shape) == source.proximity.as_ref() &&
         self.clearance_layer == source.clearance_layer &&
-        self.clearance_collider.as_ref().map(|zone| &zone.shape) ==
-            source.clearance_collider.as_ref().map(|zone| &zone.shape)
+        self.clearance_collider.as_ref().map(|zone| &zone.shape) == source.clearance.as_ref()
     }
 
     /// Authored proximity is a distinct child trigger, not an enlarged

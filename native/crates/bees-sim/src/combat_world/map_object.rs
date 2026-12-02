@@ -58,6 +58,8 @@ impl CombatWorld {
             },
             body,
         )?;
+        self.authored_obstacle_recovery.get_mut(&entity_id)
+            .expect("MapObject has an authored obstacle identity").map_object = Some(object);
         self.map_objects.insert(entity_id, object);
         Ok(())
     }

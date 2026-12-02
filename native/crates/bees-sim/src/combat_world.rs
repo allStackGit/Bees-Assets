@@ -38,7 +38,7 @@ use crate::damage_reservations::{
 };
 use crate::physics::{
     CollisionMatrix, KinematicPhysics, KinematicPhysicsCheckpoint, MovementObstacleHit, ObstacleBody,
-    ObstaclePairContact, ObstacleTriggerEnter, PhysicsError, ProjectileBody,
+    ObstaclePairContact, ObstacleRecoveryGeometry, ObstacleTriggerEnter, PhysicsError, ProjectileBody,
     ShipBody, ShipHullOverlap, ShipShape, TriggerEnter,
 };
 use crate::policy::{ActionError, Decision};
@@ -1041,6 +1041,14 @@ impl CombatWorldRecoveryPrepared {
     }
 }
 
+struct AuthoredObstacleRecovery {
+    kind: ObstacleKind,
+    size_class: u8,
+    geometry: ObstacleRecoveryGeometry,
+    map_object: Option<CombatMapObject>,
+    lethal: bool,
+}
+
 pub struct CombatWorld {
     physics: KinematicPhysics,
     projectile_assets: Arc<ProjectileAssetCatalog>,
@@ -1053,6 +1061,8 @@ pub struct CombatWorld {
     /// Actual live MapObjects: paired with ObstacleBody collider slots in
     /// the same KinematicPhysics world, not perception-only replicas.
     map_objects: HashMap<i64, CombatMapObject>,
+    /// Original non-pooled identities survive physical retirement and reuse.
+    authored_obstacle_recovery: HashMap<i64, AuthoredObstacleRecovery>,
     range_visible_map_objects: HashSet<i64>,
     range_visible_map_objects_by_side: HashMap<i32, HashSet<i64>>,
     extraction: Option<extraction::ExtractionState>,
@@ -1352,6 +1362,7 @@ impl CombatWorld {
             reserved_ship_ids: HashMap::new(),
             ships: Vec::new(),
             map_objects: HashMap::new(),
+            authored_obstacle_recovery: HashMap::new(),
             range_visible_map_objects: HashSet::new(),
             range_visible_map_objects_by_side: HashMap::new(),
             extraction: None,
@@ -1786,6 +1797,8 @@ impl CombatWorld {
             !self.physics.obstacles()[index].active {
             return Err(CombatWorldError::InvalidObstacle);
         }
+        self.authored_obstacle_recovery.get_mut(&obstacle_id)
+            .expect("static obstacle has an authored identity").lethal = true;
         self.lethal_static_obstacle_ids.insert(obstacle_id);
         Ok(())
     }
@@ -1982,7 +1995,6 @@ impl CombatWorld {
             snapshot.ships.len() < self.ships.len() ||
             physics.projectiles().len() != snapshot.projectiles.len() ||
             physics.obstacles().len() != snapshot.obstacles.len() ||
-            snapshot.obstacles.len() < self.obstacles.len() ||
             physics.ships().iter().zip(&snapshot.ships)
                 .any(|(body, ship)| body.id != ship.entity_id) ||
             // Only the originally constructed source hulls have a
@@ -1995,45 +2007,36 @@ impl CombatWorld {
             physics.projectiles().iter().zip(&snapshot.projectiles)
                 .any(|(body, shot)| body.id != shot.entity_id) ||
             physics.obstacles().iter().zip(&snapshot.obstacles)
-                .any(|(body, obstacle)| body.id != obstacle.entity_id) ||
-            physics.obstacles().iter().zip(self.physics.obstacles())
-                .zip(&self.obstacles).any(|((restored, source), obstacle)|
-                    // Pool slots legitimately assume newly sampled
-                    // asteroid prefab shapes as their lifecycle advances.
-                    obstacle.kind != ObstacleKind::CollisionAsteroid &&
-                    !restored.matches_source_geometry(source)
-                )
+                .any(|(body, obstacle)| body.id != obstacle.entity_id)
         {
             return Err(CombatWorldError::InvalidRecoveryCheckpoint);
         }
-        // Dense slot identity never changes; only source-owned vitals
-        // and mutable object health are replaced. Preserve immutable
-        // authored type/side and map asset contracts from this Level.
+        // Ship slots are append-only. Terrain slots can be recycled, so
+        // validate their authored shapes and prop configuration by entity ID.
         if snapshot.next_entity_id <= 0 ||
             snapshot.ships.iter().zip(&self.ships).any(|(saved, current)|
                 saved.entity_id != current.entity_id ||
                 saved.side != current.side ||
                 saved.ship_type != current.ship_type
             ) ||
-            snapshot.obstacles.iter().zip(&self.obstacles).any(|(saved, current)|
-                saved.entity_id != current.entity_id ||
-                saved.kind != current.kind ||
-                saved.size_class != current.size_class
-            ) ||
             snapshot.obstacles.iter().enumerate().any(|(index, saved)|
                 saved.entity_id <= 0 ||
-                physics.obstacles()[index].id != saved.entity_id ||
+                self.authored_obstacle_recovery.get(&saved.entity_id).map_or(
+                    !matches!(saved.kind, ObstacleKind::CollisionAsteroid | ObstacleKind::AsteroidPiece),
+                    |source| saved.kind != source.kind || saved.size_class != source.size_class ||
+                        !physics.obstacles()[index].matches_recovery_geometry(&source.geometry),
+                ) ||
                 saved.vitals.is_some_and(|vitals|
                     vitals.effective_max_health <= 0 ||
                     vitals.original_health <= 0
                 )
             ) ||
-            snapshot.map_objects.len() != self.map_objects.len() ||
             snapshot.map_objects.iter().any(|(&id, saved)|
                 id <= 0 || id != saved.entity_id ||
-                saved.health < 0 || saved.max_health <= 0 ||
+                saved.health <= 0 || saved.max_health <= 0 ||
                 saved.health > saved.max_health ||
-                self.map_objects.get(&id).is_none_or(|current|
+                self.authored_obstacle_recovery.get(&id)
+                    .and_then(|source| source.map_object).is_none_or(|current|
                     current.kind != saved.kind ||
                     current.max_health != saved.max_health ||
                     current.fire_tank != saved.fire_tank
@@ -2081,6 +2084,21 @@ impl CombatWorld {
             if body.active && obstacle_by_id.insert(body.id, index).is_some() {
                 return Err(CombatWorldError::InvalidRecoveryCheckpoint);
             }
+        }
+        let removable_walls: HashSet<_> = self.authored_obstacle_recovery.iter()
+            .filter(|(id, _)| !snapshot.map_objects.contains_key(*id))
+            .filter_map(|(_, source)| source.map_object?.fire_tank?.target_obstacle_id)
+            .collect();
+        if snapshot.map_objects.keys().any(|id| !obstacle_by_id.contains_key(id)) ||
+            obstacle_by_id.iter().any(|(id, &index)|
+                snapshot.obstacles[index].kind == ObstacleKind::MapObject &&
+                    !snapshot.map_objects.contains_key(id)) ||
+            self.authored_obstacle_recovery.iter().any(|(id, source)|
+                !obstacle_by_id.contains_key(id) &&
+                    (source.kind == ObstacleKind::MapBorder ||
+                        source.kind == ObstacleKind::StaticObstacle && !removable_walls.contains(id)))
+        {
+            return Err(CombatWorldError::InvalidRecoveryCheckpoint);
         }
         // Projectile slots are reused at their original dense position.
         // Recover the *behavior*, not only a collider: piercing hit sets,
@@ -2360,9 +2378,9 @@ impl CombatWorld {
             // A checkpoint cannot enable or silently disable a source
             // lethal wall. Compare its live physical identity to the
             // original scene, accounting for destroyed Fire Tank barriers.
-            movement.lethal_static_obstacle_ids != self.lethal_static_obstacle_ids
-                .iter().copied()
-                .filter(|id| obstacle_by_id.contains_key(id))
+            movement.lethal_static_obstacle_ids != self.authored_obstacle_recovery
+                .iter().filter_map(|(&id, source)|
+                    (source.lethal && obstacle_by_id.contains_key(&id)).then_some(id))
                 .collect::<HashSet<_>>() ||
             movement.static_stay_counts.iter().any(|(&id, &count)|
                 count >= 25 ||
@@ -4505,6 +4523,12 @@ impl CombatWorld {
         body.tracks_ship_contacts =
             is_asteroid || matches!(obstacle_kind,
                 ObstacleKind::MapBorder | ObstacleKind::StaticObstacle);
+        let authored = (!matches!(obstacle_kind,
+            ObstacleKind::CollisionAsteroid | ObstacleKind::AsteroidPiece)).then(||
+                AuthoredObstacleRecovery {
+                    kind: obstacle_kind, size_class: obstacle.size_class,
+                    geometry: body.recovery_geometry(), map_object: None, lethal: false,
+                });
         if let Some(&index) = self.free_obstacle_slots.last() {
             self.physics.replace_ended_obstacle(index, body)?;
             self.free_obstacle_slots.pop();
@@ -4517,6 +4541,9 @@ impl CombatWorld {
             debug_assert_eq!(index, self.obstacles.len());
             self.obstacle_by_id.insert(obstacle.entity_id, index);
             self.obstacles.push(obstacle);
+        }
+        if let Some(authored) = authored {
+            self.authored_obstacle_recovery.insert(entity_id, authored);
         }
         self.next_entity_id = next_id;
         if is_asteroid || obstacle_kind == ObstacleKind::StaticObstacle {
