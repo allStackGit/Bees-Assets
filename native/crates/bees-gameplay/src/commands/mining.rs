@@ -86,6 +86,7 @@ impl MiningRun {
         // Contact is checked on the actual cached physical hull,
         // not an extra "close enough" radius or guessed collision grid.
         if !self.has_found_all {
+            let previously_mining = self.currently_mining.len();
             for (slot, &id) in self.eligible.iter().enumerate() {
                 if self.registered[slot] {
                     continue;
@@ -95,18 +96,17 @@ impl MiningRun {
                     self.registered[slot] = true;
                     self.currently_mining.push(id);
                     if self.mining_timer.is_none() {
-                        // Source FoundAsteroid starts the five-second
-                        // recurring Mine timer on first actual contact.
+                        // FoundAsteroid starts a recurring timer whose
+                        // first payout is after a full five-second interval.
                         self.mining_timer = Some(ScaledTimer::new(
-                            MINING_RATE_SECONDS, true, true,
+                            MINING_RATE_SECONDS, true, false,
                         ));
                     }
                 }
             }
-            // Dead ships no longer block the source "all miners reached"
-            // transition. It cancels movement polling after five seconds,
-            // not the ongoing mining timer.
-            if self.mining_timer.is_some() &&
+            // Unity tests arrival from FoundAsteroid. A death alone
+            // does not arm the movement-poll cancellation timer.
+            if self.currently_mining.len() != previously_mining &&
                 self.eligible.iter().enumerate().all(|(i, id)|
                 !world.ship(*id).is_some_and(|ship| !ship.vitals.is_dead()) ||
                 self.registered[i]
@@ -140,13 +140,18 @@ impl MiningRun {
         command_poll: &mut Option<ScaledTimer>,
         dt: f32,
     ) -> Result<(Option<CommandFinishCause>, u64), GameCommandError> {
-        if world.mining_asteroid_position(self.target_id).is_none() {
+        let target_position = world.mining_asteroid_position(self.target_id);
+        if target_position.is_some() {
+            self.update_contacts(world);
+        } else if self.enrolled_target().is_some() {
+            // MiningAsteroid.Kill finalizes the squads in SquadsMining.
             return Ok((Some(CommandFinishCause::MiningAsteroidDestroyed), 0));
         }
 
-        self.update_contacts(world);
-
         if let Some(timer) = self.mining_timer.as_mut() {
+            // A checkpoint made just after enrollment on an earlier
+            // native build may still be waiting for an immediate payout.
+            timer.start_immediate = false;
             if let Some(due) = timer.begin_update(dt) {
                 // Source Mine drops dead miners but keeps miners that
                 // drift outside the asteroid after first touch.
@@ -177,6 +182,11 @@ impl MiningRun {
         let mut callbacks = 0;
         if let Some(timer) = command_poll.as_mut() {
             if let Some(due) = timer.begin_update(dt) {
+                let Some(position) = target_position else {
+                    // An approaching squad learns of depletion at its
+                    // normal movement callback, outside SquadsMining.
+                    return Ok((Some(CommandFinishCause::MiningAsteroidDestroyed), 1));
+                };
                 // Live membership only matters on a movement callback,
                 // not every fixed physics tick of a multi-minute command.
                 self.members.retain(|member| world.ship(member.ship_id)
@@ -184,8 +194,6 @@ impl MiningRun {
                 if self.members.is_empty() {
                     return Ok((Some(CommandFinishCause::NoMiningShipsRemain), 0));
                 }
-                let position = world.mining_asteroid_position(self.target_id)
-                    .ok_or(GameCommandError::InvalidMiningTarget)?;
                 issue_squad_move(
                     world, navigation, &self.members,
                     position + self.destination_offset, self.formation,

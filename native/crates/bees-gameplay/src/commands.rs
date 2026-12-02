@@ -2052,6 +2052,7 @@ impl NativeSquadCommandDirector {
         // BTreeMap stores exact lifecycle order. Iteration is linear
         // and stable; completion storage is retained between ticks.
         self.measurements.commands_examined += self.active.len() as u64;
+        let mut asteroid_depleted_by_command = false;
         for (&owner, command) in self.active.iter_mut() {
             if let Some(retreat) = command.full_retreat.as_mut() {
                 let (mut finished, callbacks) = retreat.advance(
@@ -2141,6 +2142,8 @@ impl NativeSquadCommandDirector {
                 if extracted > 0 {
                     self.measurements.mining_extractions += 1;
                     self.measurements.minerals_mined += extracted as u64;
+                    asteroid_depleted_by_command |=
+                        finished == Some(CommandFinishCause::MiningAsteroidDestroyed);
                 }
                 if finished.is_none() {
                     if let Some(timeout) = command.timeout.as_mut() {
@@ -2505,9 +2508,21 @@ impl NativeSquadCommandDirector {
                 }
             }
         }
-        // Iteration above already follows SquadLifetime's derived Ord,
-        // i.e. (level_id, squad_id, lifecycle_id). Each owner is pushed
-        // at most once, so completions remain ordered without a second sort.
+        if asteroid_depleted_by_command {
+            // A later callback can deplete an asteroid after an enrolled
+            // squad has already been advanced. Settle that squad in this
+            // tick's outbox as well, without re-running its timer.
+            let already_finished = self.completed_scratch.len();
+            for (&owner, command) in &self.active {
+                let enrolled = command.mining.as_ref().and_then(MiningRun::enrolled_target);
+                if enrolled.is_some_and(|id| world.mining_asteroid_position(id).is_none()) &&
+                    self.completed_scratch[..already_finished]
+                        .binary_search_by_key(&owner, |&(owner, _)| owner).is_err() {
+                    self.completed_scratch.push((owner, CommandFinishCause::MiningAsteroidDestroyed));
+                }
+            }
+            self.completed_scratch.sort_unstable_by_key(|&(owner, _)| owner);
+        }
         for (owner, cause) in self.completed_scratch.drain(..) {
             // Source Guard.SetFinalize must release its speed override,
             // regardless of whether it ended normally or its target died.
