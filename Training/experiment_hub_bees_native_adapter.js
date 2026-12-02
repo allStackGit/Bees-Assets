@@ -143,62 +143,8 @@ const BEES_FINAL_SUITES=Object.freeze({
     'scripted-maps-v1':'bees_scripted_maps_v1',
     'scripted-coverage-v2':'bees_scripted_coverage_v2',
 });
-const GAMEPLAY_METRICS=Object.freeze([
-  "training_completed_episodes",
-  "training_episode_window",
-  "bee_win_count",
-  "bee_win_rate",
-  "human_win_count",
-  "human_win_rate",
-  "draw_count",
-  "draw_rate",
-  "timeout_count",
-  "timeout_rate",
-  "mean_episode_duration_seconds",
-  "bee_shots",
-  "bee_shots_per_episode",
-  "bee_hits",
-  "bee_hit_sample_shots",
-  "bee_hits_per_shot",
-  "bee_hit_rate",
-  "bee_completed_shots",
-  "bee_missed_shots",
-  "bee_near_misses",
-  "bee_miss_rate",
-  "bee_near_miss_rate",
-  "bee_aim_samples",
-  "bee_mean_aim_error_deg",
-  "bee_aim_within_5_rate",
-  "bee_turret_alignment_rate",
-  "bee_mean_first_fire_distance",
-  "bee_first_fire_distance_samples",
-  "bee_mean_first_hit_distance",
-  "bee_first_hit_distance_samples",
-  "bee_mean_shot_distance",
-  "bee_shot_distance_samples",
-  "human_shots",
-  "human_shots_per_episode",
-  "human_hits",
-  "human_hit_sample_shots",
-  "human_hits_per_shot",
-  "human_hit_rate",
-  "human_completed_shots",
-  "human_missed_shots",
-  "human_near_misses",
-  "human_miss_rate",
-  "human_near_miss_rate",
-  "human_aim_samples",
-  "human_mean_aim_error_deg",
-  "human_aim_within_5_rate",
-  "human_turret_alignment_rate",
-  "human_mean_first_fire_distance",
-  "human_first_fire_distance_samples",
-  "human_mean_first_hit_distance",
-  "human_first_hit_distance_samples",
-  "human_mean_shot_distance",
-  "human_shot_distance_samples"
-]);
-const METRICS=Object.freeze([...GAMEPLAY_METRICS,'training_steps','training_steps_this_job','elapsed_training_seconds',
+const {GAMEPLAY_METRICS,GROUP_METRICS}=require('./experiment_hub_bees_gameplay_metrics');
+const METRICS=Object.freeze(['training_steps','training_steps_this_job','elapsed_training_seconds',
     'learner_progress_age_seconds','mean_group_reward','extrinsic_value_estimate','extrinsic_baseline_estimate',
     'ppo_updates_this_job','ppo_total_seconds','ppo_total_minibatches','ppo_update_seconds',
     'ppo_materialize_seconds','ppo_minibatches','ppo_update_experiences','ppo_minibatches_per_second','ppo_busy_fraction',
@@ -254,6 +200,8 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
     // historical artifacts readable, but never dispatch a newer job schema to it.
     const protocol=Number(/^HUB_NATIVE_JOB_PROTOCOL = (\d+)\r?$/m.exec(
         fs.readFileSync(runner,'utf8'))?.[1]||0);
+    const gameplay=fs.readFileSync(runner,'utf8').includes('from bees_hub_episode_metrics import EpisodeMetrics')&&
+        fs.existsSync(path.join(pinned.root,'bees_hub_episode_metrics.py'));
     const evaluator=trustedFile(pinned.evaluator,'Frozen Bees benchmark evaluator');
     const evaluatorCore=trustedFile(pinned.evaluatorCore,'Frozen Bees evaluation runtime');
     const opponentScript=trustedFile(pinned.opponentScript,'Frozen Bees scripted opponent library');
@@ -411,7 +359,8 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             ...(key?{wan_key_fingerprint:key.fingerprint,
                 wan_release_sha256:approved.wan_release_sha256}:{}),
             fields:[...DESIGN_FIELDS,...hyperFields].map(field=>({...field})),
-            metric_catalog:{base:[...METRICS]}}},
+            metric_catalog:{base:[...METRICS,...(gameplay?GAMEPLAY_METRICS:[])],
+                ...(gameplay&&key?{remote_rollouts:[...GROUP_METRICS]}:{})}}},
         gpu_verify_args(parameters,context) {
             if(parameters?.device!=='cuda'||!PCI.test(String(context.gpu_pci_address||'')))
                 throw Error('Bees GPU qualification requires a pinned ROCm PCI identity.');
