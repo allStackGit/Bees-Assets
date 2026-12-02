@@ -1664,6 +1664,12 @@ namespace Assets.Scripts.Scenes
             Dropper dropper = GetDropper();
             if (HasCurrentSquad && dropper.GetDragIcons().Count > 0)
             {
+                if (formation == "Arrow")
+                {
+                    if (dropper.TryArrowFormation()) CurrentFormation = formation;
+                    return;
+                }
+
                 _currentSquad.GetSquadShips().Clear();
                 CurrentFormation = formation;
                 switch (formation)
@@ -1673,9 +1679,6 @@ namespace Assets.Scripts.Scenes
                         break;
                     case "Box":
                         dropper.BoxFormation();
-                        break;
-                    case "Arrow":
-                        dropper.PyramidFormation(true);
                         break;
                     case "Rectangle":
                         dropper.RectangleFormation();

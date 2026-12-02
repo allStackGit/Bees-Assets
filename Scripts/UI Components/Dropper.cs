@@ -237,6 +237,13 @@ namespace Assets.Scripts.UIComponents
                 return;
             }
 
+            if (_scene.CurrentFormation == "Arrow" &&
+                !TryBuildArrowSlots(_dragIcons.Count + 1, out _))
+            {
+                Utilities.SetUIColor(_scene.SquadShipCount, ConfigData.GetUIColor("warning"));
+                return;
+            }
+
             PullNewDragIcon(shipType);
             if (_currentDragIcon == null)
             {
@@ -485,8 +492,78 @@ namespace Assets.Scripts.UIComponents
             }
         }
 
+        private bool TryBuildArrowSlots(int count, out List<Vector2> slots)
+        {
+            slots = new List<Vector2>(count);
+            if (count < 1 || count > ConfigData.Configuration.MaxSquadSize) return false;
+
+            Vector2 step = ConfigData.ShipOffset * 1.05f;
+            slots.Add(Vector2.zero);
+            // One tip, then two wing positions per rank. The unoccupied
+            // interior of a hollow formation never consumes a ship.
+            for (int rank = 1; slots.Count < count; rank++)
+            {
+                slots.Add(new Vector2(-rank * step.x, -rank * step.y));
+                if (slots.Count < count)
+                    slots.Add(new Vector2(rank * step.x, -rank * step.y));
+            }
+
+            // Center the entire arrow, not its tip, in the logical workspace.
+            Vector2 low = slots[0], high = slots[0];
+            foreach (Vector2 slot in slots)
+            {
+                low = Vector2.Min(low, slot);
+                high = Vector2.Max(high, slot);
+            }
+            Vector2 translation = _workspace.FormationOriginWorldOffset - (low + high) * .5f;
+            for (int i = 0; i < slots.Count; i++)
+            {
+                slots[i] += translation;
+                if (!_workspace.ContainsWorldOffset(slots[i])) return false;
+            }
+            return true;
+        }
+
+        public bool TryArrowFormation()
+        {
+            if (!HasCurrentSquad || _dragIcons.Count == 0) return false;
+            if (!TryBuildArrowSlots(_dragIcons.Count, out List<Vector2> slots))
+            {
+                Utilities.SetUIColor(_scene.SquadShipCount, ConfigData.GetUIColor("warning"));
+                return false;
+            }
+
+            // Resolve every member before making any changes. Repositioning a
+            // formation must never remove members or alter fleet ownership.
+            List<SquadShip> ships = new List<SquadShip>(_dragIcons.Count);
+            foreach (DragIcon icon in _dragIcons)
+            {
+                SquadShip ship = CurrentSquad.GetShip(icon.GetFleetShip().Id);
+                if (ship == null) return false;
+                ships.Add(ship);
+            }
+            if (ships.Count != CurrentSquad.GetSquadShips().Count) return false;
+
+            for (int i = 0; i < ships.Count; i++)
+            {
+                ships[i].SetOffset(slots[i]);
+                _dragIcons[i].SetWorkspaceOffset(slots[i]);
+            }
+            CurrentSquad.StartingPosition = _workspace.FormationOriginWorldOffset;
+            CurrentSquad.SetChanged(true);
+            Utilities.SetUIColor(_scene.SquadShipCount, ConfigData.GetUIColor("squad-ship-counter"));
+            RefreshWorkspacePresentation();
+            _scene.UpdateSquadUI();
+            return true;
+        }
+
         public void PyramidFormation(bool hollow)
         {
+            if (hollow)
+            {
+                TryArrowFormation();
+                return;
+            }
             List<DragIcon> validDragIcons = GetDragIcons().ToList();
             List<DragIcon> dropped = new List<DragIcon>();
             for (int row = 0; row < ConfigData.Configuration.MaxSquadHeight && validDragIcons.Count > 0; row++)
