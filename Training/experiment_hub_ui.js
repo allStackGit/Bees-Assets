@@ -1139,8 +1139,11 @@ function hubComparisonCsv(exported) {
         'evaluation_archive_total_records','evaluation_export_is_sampled',
     ];
     const metrics=new Set(exported.metrics||[]);
-    for(const key of [...metrics].sort())
+    const weighted=new Set(exported.runs.flatMap(run=>run.points.flatMap(point=>Object.keys(point.metric_weights||{}))));
+    for(const key of [...metrics].sort()) {
         fields.push('metric_'+key,'unit_'+key);
+        if(weighted.has(key))fields.push('numerator_'+key,'denominator_'+key);
+    }
     const encode=value=>{
         if(value==null)return '';
         let str=String(value);
@@ -1195,6 +1198,8 @@ function hubComparisonCsv(exported) {
             ([key,metric])=>[
                 ['metric_'+key,metric.value],
                 ['unit_'+key,metric.unit],
+                ...(point.metric_weights?.[key]?[['numerator_'+key,point.metric_weights[key].numerator],
+                    ['denominator_'+key,point.metric_weights[key].denominator]]:[]),
             ])),
     })));
     const crlf=String.fromCharCode(13,10);
@@ -4238,7 +4243,9 @@ document.addEventListener('DOMContentLoaded', () => {
                             point,$('hub-compare-x-axis').value),
                         metrics:Object.fromEntries(
                         Object.entries(point.metrics||{})
-                            .filter(([name])=>chosen.has(name)))})),
+                            .filter(([name])=>chosen.has(name))),
+                        ...(point.metric_weights?{metric_weights:Object.fromEntries(
+                            Object.entries(point.metric_weights).filter(([name])=>chosen.has(name)))}:{})})),
             };
         }).filter(Boolean);
         if(!runs.some(run=>run.points.length||(format==='json'&&
