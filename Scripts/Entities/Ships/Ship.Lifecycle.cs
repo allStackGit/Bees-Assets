@@ -236,6 +236,7 @@ namespace Assets.Scripts.Entities.Ships
 
         public virtual void ClearData()
         {
+            _unadjustedMovementVelocity = _adjustedMovementVelocity = Vector2.zero;
             Rotation = OriginalRotation;
             Tsv = OriginalTsv;
             Transform.eulerAngles = new Vector3(0, 0, OriginalRotation);
@@ -297,7 +298,9 @@ namespace Assets.Scripts.Entities.Ships
                     HandleSupersededPathfindingRequest();
                 }
             }
+            ClearFriendlySeparation();
             Move();
+            ApplyFriendlySeparation();
         }
 
         public override void Deactivate()

@@ -471,7 +471,6 @@ namespace Assets.Scripts.Levels
 
             if (!Level.State.IsPaused)
             {
-                MoveCameraWithHotKeys();
                 CheckClickCollision();
 
                 if (_selectingGuardTarget && _rightMouseButtonUp)
@@ -507,6 +506,7 @@ namespace Assets.Scripts.Levels
                     else ZoomOut();
                 }
 
+                MoveCameraWithHotKeys();
                 if (Stage.UseMouseScrolling || ConfigData.UserProgressData.UseMouseScrolling)
                 {
                     if (_mouseAtLeftEdge) ScrollLeft(_checkActions_mouseScrollSpeed);
@@ -594,8 +594,7 @@ namespace Assets.Scripts.Levels
         private Ship _checkForAttackAISquad_currentShip;
         private Vector2 _moveSquads_localized;
         private List<Squad> _moveSquads_selectedSquads;
-        private int _moveSquads_i;
-        private Vector2 _checkForSelectingPatrolArea_startingPosition;
+         private Vector2 _checkForSelectingPatrolArea_startingPosition;
         private Vector2 _checkForSelectingPatrolArea_endingPosition;
         private RaycastHit2D[] _checkClickCollision_hits;
         private int _checkClickCollision_i;
@@ -663,6 +662,22 @@ namespace Assets.Scripts.Levels
             _moveSquads_selectedSquads = Level.State.GetSelectedSquads().Where(s => !s.IsLockedOn && s.CanAcceptUserInput).ToList();
             if (_moveSquads_selectedSquads.Count == 0) return;
             _moveSquads_localized = targetPosition - Level.GetPosition();
+            // Exit/mission zones intentionally funnel ships into a common area.
+            // Retain their original movement semantics rather than assigning
+            // some squads outside the zone's trigger.
+            bool moveIntoZone = Physics2D.OverlapPointAll(targetPosition).Any(hit =>
+                hit.GetComponentInParent<Zone>() != null);
+            if (_moveSquads_selectedSquads.Count == 1 || moveIntoZone)
+            {
+                Level.RecordSimulationInput("user-move",
+                    $"{string.Join(",", _moveSquads_selectedSquads.Select(squad => squad.ItemId))}|{_moveSquads_localized.x:R}|{_moveSquads_localized.y:R}");
+                foreach (Squad squad in _moveSquads_selectedSquads)
+                {
+                    squad.FinalizeUserCommand();
+                    squad.Move(_moveSquads_localized);
+                }
+                return;
+            }
             Vector2 center = Vector2.zero;
             foreach (Squad squad in _moveSquads_selectedSquads) center += squad.GetPosition();
             center /= _moveSquads_selectedSquads.Count;

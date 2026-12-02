@@ -19,6 +19,90 @@ namespace Assets.Scripts.Entities.Ships
         private float _maxSpeed, _movementRotation;
         protected float _differenceInAngleToPoint;
         private readonly Vector3 _reverse = Vector3.forward * 180;
+        private const float MaxFriendlyShipGap = 2f;
+        // Physics queries already use a spatial broadphase. Reuse the result
+        // buffer on the main thread rather than scanning every friendly ship.
+        private static readonly List<Collider2D> FriendlySeparationHits = new List<Collider2D>(32);
+        private Vector2 _unadjustedMovementVelocity, _adjustedMovementVelocity;
+
+        private void ClearFriendlySeparation()
+        {
+            // A new movement command or physics contact may have replaced our
+            // velocity in the meantime. Only undo the adjustment we still own.
+            if (_unadjustedMovementVelocity != _adjustedMovementVelocity &&
+                (Body.linearVelocity - _adjustedMovementVelocity).sqrMagnitude < 0.000001f)
+                Body.linearVelocity = _unadjustedMovementVelocity;
+            _unadjustedMovementVelocity = _adjustedMovementVelocity = Vector2.zero;
+        }
+
+        private void ApplyFriendlySeparation()
+        {
+            if (IsDead || !IsMobile || CannotChangeMovementOrders || Collider == null ||
+                !Collider.enabled || !Body.simulated || Speed <= 0f ||
+                Level.State.GetShips(Side).Count < 2) return;
+
+            // A ship actively extracting minerals must not be pushed out of its
+            // mining contact. It is still a solid neighbor for other ships.
+            if (IsMiningShip && Squad.HasCommand &&
+                Squad.GetCommand() is Assets.Scripts.Levels.Commands.Mining mining &&
+                mining.ShipsCurrentlyMining.Contains(this)) return;
+
+            Bounds bounds = Collider.bounds;
+            var filter = new ContactFilter2D { useTriggers = true };
+            filter.SetLayerMask(1 << Collider.gameObject.layer);
+            Physics2D.OverlapCircle(bounds.center, bounds.extents.magnitude + MaxFriendlyShipGap,
+                filter, FriendlySeparationHits);
+
+            Vector2 separation = Vector2.zero;
+            Vector2 position = GetPosition();
+            for (int i = 0; i < FriendlySeparationHits.Count; i++)
+            {
+                Collider2D hit = FriendlySeparationHits[i];
+                if (hit == null || hit == Collider || !hit.CompareTag("Ship")) continue;
+                Ship other = hit.GetComponent<Ship>();
+                if (other == null || ReferenceEquals(other, this) || other.IsDead ||
+                    other.Side != Side || !ReferenceEquals(other.Level, Level) ||
+                    hit != other.Collider) continue;
+
+                ColliderDistance2D distance = Collider.Distance(hit);
+                if (!distance.isValid) continue;
+                // Scale the desired hull gap modestly with ship size; identical
+                // pairwise rules apply to human, HiveMind and RL ships.
+                float gap = Mathf.Clamp(Mathf.Min(GetSize().magnitude, other.GetSize().magnitude) * .1f,
+                    .5f, MaxFriendlyShipGap);
+                if (distance.distance >= gap) continue;
+                Vector2 away = position - other.GetPosition();
+                if (away.sqrMagnitude < .000001f)
+                {
+                    // Coincident centers need a reproducible opposite direction,
+                    // not random numbers that would perturb simulation replay.
+                    long low = System.Math.Min(Id, other.Id);
+                    long high = System.Math.Max(Id, other.Id);
+                    float angle = ((low * 31L + high * 17L) % 360L) * Mathf.Deg2Rad;
+                    away = new Vector2(Mathf.Cos(angle), Mathf.Sin(angle)) * (Id < other.Id ? 1f : -1f);
+                }
+                separation += away.normalized * (gap - distance.distance);
+            }
+            FriendlySeparationHits.Clear();
+            if (separation.sqrMagnitude < .000001f) return;
+
+            // Separation is a small velocity correction, never a teleport or
+            // an additional movement order. Do not boost a ship above its
+            // normal commanded speed or override obstacle/boundary routing.
+            float limit = Mathf.Min(8f, Speed * .4f);
+            Vector2 requested = Body.linearVelocity;
+            Vector2 adjusted = Vector2.ClampMagnitude(
+                requested + Vector2.ClampMagnitude(separation * 3f, limit),
+                Mathf.Max(requested.magnitude, limit));
+            Vector2 next = position + adjusted * Time.fixedDeltaTime;
+            if (!CanOverrideBounds && Level.ForceBounds(next) != next) return;
+            if (Level.HasObstacles && Level.Pathfinder != null &&
+                !Level.Pathfinder.CanOccupyDestination(next, GetClearance())) return;
+
+            _unadjustedMovementVelocity = requested;
+            _adjustedMovementVelocity = adjusted;
+            Body.linearVelocity = adjusted;
+        }
 
         public void MoveToPoint(Vector2 destination, bool foundObstacle = false)
         {
@@ -409,6 +493,7 @@ namespace Assets.Scripts.Entities.Ships
             SetTargetCoordinates(Vector2.zero);
             FinalDestination = Vector2.zero;
             Body.linearVelocity = Vector2.zero;
+            _unadjustedMovementVelocity = _adjustedMovementVelocity = Vector2.zero;
             IsMoving = false;
             // RL directional movement does not consume HasTargetCoordinates/HasTargetDirection.
             // Reset its sentinel too so a gameplay StopMoving call actually stops an RL-controlled ship.
