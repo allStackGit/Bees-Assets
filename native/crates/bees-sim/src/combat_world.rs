@@ -2520,9 +2520,28 @@ impl CombatWorld {
             .map(|ship| (ship.id, ship.motion.position))
             .collect::<HashMap<_, _>>();
         let mut navigation = NavigationRequests::new();
-        navigation.restore_checkpoint(snapshot.navigation.take()
-            .ok_or(CombatWorldError::InvalidRecoveryCheckpoint)?,
-            |ship_id| positions.get(&ship_id).copied())?;
+        let movement = &mut snapshot.movement;
+        navigation.restore_checkpoint_with_point_orders(
+            snapshot.navigation.take().ok_or(CombatWorldError::InvalidRecoveryCheckpoint)?,
+            |ship_id| positions.get(&ship_id).copied(),
+            |request| {
+                let Some(mut order) = movement.point_orders_latest.get(&request.ship_id).copied()
+                    else { return false; };
+                let destination = if movement.ship_bounds_overrides.contains(&request.ship_id) {
+                    order.destination
+                } else {
+                    order.bounded_destination()
+                };
+                if !positions.contains_key(&request.ship_id) ||
+                    destination != request.destination || order.ship_clearance != request.ship_clearance {
+                    return false;
+                }
+                // A newer order deferred by a charge still takes priority.
+                order.newly_found_obstacle = false;
+                movement.point_orders_pending.entry(request.ship_id).or_insert(order);
+                true
+            },
+        )?;
 
         Ok(CombatWorldRecoveryPrepared {
             snapshot, physics, discovery, navigation, reservations, outcomes,
@@ -3809,7 +3828,7 @@ impl CombatWorld {
 
     /// A failed native worker is not a gameplay path-not-found result.
     pub(crate) fn abandon_path_job(&mut self, job: NavigationRequest) {
-        self.navigation_requests.abandon_failed_job(job);
+        self.navigation_requests.discard_completed_job(job);
     }
 
     /// A path job's result is delivered only to the same live ship and
@@ -3833,15 +3852,34 @@ impl CombatWorld {
         let policy_owned = motion.is_policy_controlled && !motion.user_controlled;
         let position = motion.position;
         if policy_owned {
-            // A mode switch can arrive between two fixed steps. Do not
-            // report a path as accepted when the RL controller owns motion.
-            self.navigation_requests.invalidate(job.ship_id)?;
+            // The worker has already returned. Release its slot and any
+            // deferred gameplay path so a later ownership switch can
+            // request navigation again without waiting for a finished job.
+            self.navigation_requests.discard_completed_job(job);
             if let Some(steering) = self.game_ship_steering.get_mut(&job.ship_id) {
                 if steering.has_game_order() {
                     steering.await_path(&mut self.physics.ships_mut()[index].motion);
                 }
             }
             return Ok(NavigationCompletion::Discarded);
+        }
+        if let Some(mut order) = self.latest_game_point_orders.get(&job.ship_id).copied() {
+            let destination = self.ship_bounded_destination(job.ship_id, order);
+            if self.navigation_requests.release_for_superseding_point_order(
+                job, destination, order.ship_clearance,
+            ) {
+                // Unity HandleSupersededPathfindingRequest calls MoveToPoint
+                // again, so the old obstacle flag cannot force another A*.
+                order.newly_found_obstacle = false;
+                let order = self.pending_game_point_orders.get(&job.ship_id)
+                    .copied().unwrap_or(order);
+                return Ok(match self.move_ship_to_point(job.ship_id, order)? {
+                    GamePointOrderResult::Searching(_) => NavigationCompletion::Requeued {
+                        ship_id: job.ship_id, lifecycle_id: job.lifecycle_id,
+                    },
+                    _ => NavigationCompletion::Redirected,
+                });
+            }
         }
         let completion = self.navigation_requests.complete(job, path, position)?;
         if let NavigationCompletion::Accepted { path, .. } = &completion {
@@ -3927,7 +3965,7 @@ impl CombatWorld {
         let path = match runtime.search(job) {
             Ok(path) => path,
             Err(error) => {
-                self.navigation_requests.abandon_failed_job(job);
+                self.navigation_requests.discard_completed_job(job);
                 return Err(error.into());
             }
         };

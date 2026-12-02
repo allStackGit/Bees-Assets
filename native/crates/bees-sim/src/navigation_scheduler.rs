@@ -47,6 +47,7 @@ pub struct NavigationSchedulerStep {
     pub completed: usize,
     pub applied: usize,
     pub requeued: usize,
+    pub redirected: usize,
     pub discarded: usize,
     pub busy_workers: usize,
     pub clearance_refreshed: bool,
@@ -193,6 +194,7 @@ impl NavigationScheduler {
                     match world.complete_path_job(reply.request, path)? {
                         NavigationCompletion::Accepted { .. } => step.applied += 1,
                         NavigationCompletion::Requeued { .. } => step.requeued += 1,
+                        NavigationCompletion::Redirected => step.redirected += 1,
                         NavigationCompletion::Discarded => step.discarded += 1,
                     }
                 }

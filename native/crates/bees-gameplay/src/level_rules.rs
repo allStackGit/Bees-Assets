@@ -391,6 +391,8 @@ pub struct NativeNavigationWorkerMeasurements {
     pub launched: u64,
     pub completed: u64,
     pub requeued: u64,
+    #[serde(default)]
+    pub redirected: u64,
     pub discarded: u64,
     pub clearance_refreshes: u64,
     pub waiting_for_static_rebuild_frames: u64,
@@ -409,6 +411,7 @@ impl NativeNavigationWorkerMeasurements {
         self.launched += other.launched;
         self.completed += other.completed;
         self.requeued += other.requeued;
+        self.redirected += other.redirected;
         self.discarded += other.discarded;
         self.clearance_refreshes += other.clearance_refreshes;
         self.waiting_for_static_rebuild_frames += other.waiting_for_static_rebuild_frames;

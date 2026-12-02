@@ -1959,6 +1959,7 @@ impl NativeLevelCommandContext for NativePolicyOnlyMetadata {
         counts.launched += step.launched as u64;
         counts.completed += step.completed as u64;
         counts.requeued += step.requeued as u64;
+        counts.redirected += step.redirected as u64;
         counts.discarded += step.discarded as u64;
         counts.clearance_refreshes += u64::from(step.clearance_refreshed);
         counts.waiting_for_static_rebuild_frames +=
@@ -1970,8 +1971,8 @@ impl NativeLevelCommandContext for NativePolicyOnlyMetadata {
             .max(step.longest_search.as_nanos());
         counts.busy_workers = step.busy_workers;
         // Match the synchronous Level counter: every completed path job
-        // counts, including lifecycle-safe requeues and discarded results.
-        // The accepted/requeued/discarded split remains separately measured.
+        // counts, including results redirected through the live point
+        // controller, lifecycle-safe requeues, and discarded results.
         Ok(step.completed as u64)
     }
 

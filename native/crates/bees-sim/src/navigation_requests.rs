@@ -47,6 +47,9 @@ pub enum NavigationCompletion {
     /// Discarded the obsolete result and queued a route to the newest
     /// destination, using the ship position supplied at completion time.
     Requeued { ship_id: i64, lifecycle_id: u64 },
+    /// A live point-order recheck resolved the superseding destination
+    /// without immediately queuing another search.
+    Redirected,
     Discarded,
 }
 
@@ -132,7 +135,16 @@ impl NavigationRequests {
     pub fn restore_checkpoint(
         &mut self,
         checkpoint: NavigationRequestsCheckpoint,
+        ship_position: impl FnMut(i64) -> Option<Vec2>,
+    ) -> Result<(), NavigationRequestError> {
+        self.restore_checkpoint_with_point_orders(checkpoint, ship_position, |_| false)
+    }
+
+    pub(crate) fn restore_checkpoint_with_point_orders(
+        &mut self,
+        checkpoint: NavigationRequestsCheckpoint,
         mut ship_position: impl FnMut(i64) -> Option<Vec2>,
+        mut restore_point_order: impl FnMut(NavigationRequest) -> bool,
     ) -> Result<(), NavigationRequestError> {
         if checkpoint.schema_version != 1 {
             return Err(NavigationRequestError::InvalidRequest);
@@ -160,7 +172,8 @@ impl NavigationRequests {
                owner.running.as_ref().is_some_and(|job|
                 !valid_job(ship_id, owner, job, false)) ||
                owner.deferred.as_ref().is_some_and(|job|
-                !valid_job(ship_id, owner, job, true)) {
+                !valid_job(ship_id, owner, job, true) ||
+                owner.running.is_some_and(|running| running.request_id >= job.request_id)) {
                 return Err(NavigationRequestError::InvalidRequest);
             }
         }
@@ -183,8 +196,9 @@ impl NavigationRequests {
         let mut recovered = Vec::new();
         for (&ship_id, owner) in &mut owners {
             if let Some(running) = owner.running.take() {
-                let latest = owner.deferred.take().or_else(||
-                    (running.request_id == owner.request_id).then_some(running));
+                let latest = owner.deferred.take()
+                    .filter(|&deferred| !restore_point_order(deferred))
+                    .or_else(|| (running.request_id == owner.request_id).then_some(running));
                 if let Some(mut job) = latest {
                     job.start = ship_position(ship_id)
                         .filter(|position| position.is_finite())
@@ -330,7 +344,8 @@ impl NavigationRequests {
         }
         let owner = self.ships.get(&ship_id)
             .ok_or(NavigationRequestError::UnknownShip)?;
-        let existing_destination = owner.deferred.or(owner.waiting).or(owner.running)
+        let existing_destination = owner.deferred.or(owner.waiting)
+            .or_else(|| owner.running.filter(|job| job.request_id == owner.request_id))
             .map(|job| job.destination);
         if existing_destination == Some(destination) && !newly_found_obstacle {
             return Ok(NavigationRequestDisposition::Unchanged);
@@ -397,6 +412,27 @@ impl NavigationRequests {
         None
     }
 
+    /// Release an obsolete worker when the gameplay controller still owns
+    /// the exact superseding order. That controller can now check the live
+    /// route before deciding whether the ship needs another worker.
+    pub(crate) fn release_for_superseding_point_order(
+        &mut self,
+        job: NavigationRequest,
+        destination: Vec2,
+        clearance: i32,
+    ) -> bool {
+        let Some(owner) = self.ships.get_mut(&job.ship_id) else { return false; };
+        if owner.lifecycle_id != job.lifecycle_id || owner.running != Some(job) ||
+            !owner.deferred.is_some_and(|request|
+                request.destination == destination && request.ship_clearance == clearance) {
+            return false;
+        }
+        owner.running = None;
+        owner.deferred = None;
+        self.active_path_owners -= 1;
+        true
+    }
+
     /// Worker completion is accepted only if it still owns both the ship
     /// lifecycle and the latest request ID. A superseded running request
     /// starts at the ship's *current* position, not its stale start cell.
@@ -439,11 +475,10 @@ impl NavigationRequests {
         Ok(NavigationCompletion::Accepted { request: job, path })
     }
 
-    /// A search failed at the engine boundary (invalid map/geometry), not
-    /// because its destination was unreachable. Release its CPU slot and
-    /// clear any pending continuation. Never report such an engine error as
-    /// an ordinary Unity "path not found" response.
-    pub fn abandon_failed_job(&mut self, job: NavigationRequest) {
+    /// Release a completed worker and any pending continuation when the
+    /// result cannot enter gameplay, including engine failures and changes
+    /// to policy ownership.
+    pub(crate) fn discard_completed_job(&mut self, job: NavigationRequest) {
         let Some(owner) = self.ships.get_mut(&job.ship_id) else { return };
         if owner.lifecycle_id != job.lifecycle_id ||
             owner.running != Some(job) {
