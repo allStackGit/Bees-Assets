@@ -100,6 +100,7 @@ class ObservationArchive {
                 }
                 const observation={
                     schema_version:1,job_id:job.id,project_id:job.project_id,
+                    dispatch_id:job.dispatch_id??null,machine_id:job.assigned_machine_id??null,
                     observed_at:new Date(receivedMs).toISOString(),
                     source_modified_at:hostOnly?null:progress.source_modified_at,
                     experiment_id:hostOnly?null:progress.experiment_id,
