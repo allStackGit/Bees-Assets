@@ -3719,7 +3719,7 @@ fn current_state(
     // The source fog restricts shots just as it restricts enemy hulls.
     let mut audible_beam_ids = Vec::new();
     let projectiles: Vec<_> = view.combat.render_projectiles().filter_map(|(shot, body)| {
-        let position = body.motion.position;
+        let position = view.combat.projectile_display_position(shot, body);
         let shot_visible = !fog || sources.covers(position, measurements);
         // Unity emits the sound at the cannon, even after the growing
         // beam's center leaves view. A hidden shot and hidden shooter do

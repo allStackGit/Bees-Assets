@@ -53,6 +53,10 @@ const SHIP_SPRITE_SIZES: [Vec2; SHIP_TYPE_COUNT] = [
     Vec2::new(32.0, 32.0), // 23: HumanTarget (256x256 pixels)
 ];
 
+pub(crate) fn authored_sprite_size(ship_type: u8) -> Option<Vec2> {
+    SHIP_SPRITE_SIZES.get(usize::from(ship_type)).copied()
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ShipAsset {
     pub name: String,
@@ -155,7 +159,7 @@ impl ShipAssetCatalog {
     #[inline]
     pub fn sprite_size(&self, ship_type: u8) -> Option<Vec2> {
         self.by_type(ship_type)?;
-        SHIP_SPRITE_SIZES.get(usize::from(ship_type)).copied()
+        authored_sprite_size(ship_type)
     }
 
     pub fn ships(&self) -> &[ShipAsset] {

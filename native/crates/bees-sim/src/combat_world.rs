@@ -683,6 +683,8 @@ pub struct GameBombMeasurements {
     pub striker_contact_checks: u64,
     pub striker_contact_misses: u64,
     pub striker_bombs_dropped: u64,
+    #[serde(default)]
+    pub striker_off_center_attachments: u64,
     pub striker_reloads: u64,
     pub yellow_jacket_contact_checks: u64,
     pub yellow_jacket_contact_misses: u64,
@@ -3031,6 +3033,18 @@ impl CombatWorld {
         })
     }
 
+    /// A bomb's fuse advances before physics. Read its attached transform
+    /// from the completed target pose for both local and remote rendering.
+    pub fn projectile_display_position(
+        &self, shot: &CombatProjectile, body: &ProjectileBody,
+    ) -> Vec2 {
+        match &shot.behavior {
+            ImpactBehavior::StrikerBomb(fuse) =>
+                self.live_bomb_attachment(fuse).unwrap_or(body.motion.position),
+            _ => body.motion.position,
+        }
+    }
+
     pub fn render_obstacles(&self)
         -> impl Iterator<Item = (&CombatObstacle, &ObstacleBody)> + '_
     {
@@ -5097,35 +5111,34 @@ impl CombatWorld {
         Ok(())
     }
 
+    fn live_bomb_attachment(&self, fuse: &StrikerBombFuse) -> Option<Vec2> {
+        let index = *self.ship_by_id.get(&fuse.contacted_ship_id())?;
+        let target = &self.physics.ships()[index];
+        if !target.active || self.ships[index].vitals.is_dead() { return None; }
+        Some(Pose {
+            position: target.motion.position,
+            rotation_degrees: target.motion.rotation_degrees,
+        }.transform_point(fuse.local_attachment_offset()))
+    }
+
     /// Advance script-driven bombs. Their physics bodies have no collider
     /// or velocity; the bomb remains allocated through both callback stages.
     fn update_striker_bombs(&mut self, dt: f32) -> Result<(), CombatWorldError> {
         let mut slot = 0;
         while slot < self.physics.active_projectile_indices().len() {
             let index = self.physics.active_projectile_indices()[slot];
-            let (target_id, shooter_fleet_id, attachment_offset) = {
+            let (target_id, shooter_fleet_id, attachment) = {
                 let ImpactBehavior::StrikerBomb(fuse) =
                     &self.projectiles[index].behavior else {
                         slot += 1;
                         continue;
                     };
                 (fuse.contacted_ship_id(), fuse.shooter_fleet_ship_id(),
-                    fuse.local_attachment_offset())
+                    self.live_bomb_attachment(fuse))
             };
-            let target_alive = self.ship_by_id.get(&target_id).copied()
-                .is_some_and(|target_index| {
-                    self.physics.ships()[target_index].active &&
-                    !self.ships[target_index].vitals.is_dead()
-                });
-            if target_alive {
-                let target_index = *self.ship_by_id.get(&target_id)
-                    .ok_or(CombatWorldError::UnknownShip)?;
-                let target_motion = &self.physics.ships()[target_index].motion;
-                self.physics.projectiles_mut()[index].motion.position =
-                    Pose {
-                        position: target_motion.position,
-                        rotation_degrees: target_motion.rotation_degrees,
-                    }.transform_point(attachment_offset);
+            let target_alive = attachment.is_some();
+            if let Some(point) = attachment {
+                self.physics.projectiles_mut()[index].motion.position = point;
             }
             let action = {
                 let ImpactBehavior::StrikerBomb(fuse) =

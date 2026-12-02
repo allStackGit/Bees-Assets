@@ -310,7 +310,7 @@ impl CombatWorld {
         if self.reservations.held_by(shot_id).is_some() {
             return Err(CombatWorldError::InvalidBombTarget);
         }
-        let position = self.physics.ships()[target_index].motion.position;
+        let position = self.game_striker_attachment_point(ship_index, target_index, shot_id);
         self.spawn_striker_bomb(
             shot_id,
             ShotOwner {
@@ -337,7 +337,50 @@ impl CombatWorld {
             projectile_id: shot_id,
         });
         self.game_bomb_measurements.striker_bombs_dropped += 1;
+        let target_center = self.physics.ships()[target_index].motion.position;
+        self.game_bomb_measurements.striker_off_center_attachments +=
+            u64::from(position != target_center);
         Ok(true)
+    }
+
+    /// Ship.GetRandomPointOnShip samples the contacted hull near the
+    /// Striker, with a bounded grid fallback. Seed this visual placement
+    /// from the real projectile ID so it cannot change gameplay draws.
+    fn game_striker_attachment_point(
+        &self, striker_index: usize, target_index: usize, shot_id: i64,
+    ) -> Vec2 {
+        let target = &self.ships[target_index];
+        let body = &self.physics.ships()[target_index];
+        let center = body.motion.position;
+        let Some(profile) = self.ship_collision_profiles.get(&target.entity_id) else {
+            return center;
+        };
+        if profile.size_class == 1.0 { return center; }
+        let Some(size) = crate::ship_assets::authored_sprite_size(target.ship_type) else {
+            return center;
+        };
+        let Some(&front) = self.ship_target_front_offsets.get(&target.entity_id) else {
+            return center;
+        };
+        let half_width = size.x * 0.5;
+        let half_height = size.y * 0.5;
+        let inset = half_height - front;
+        let width = (half_width - inset).clamp(0.0, half_width);
+        let height = (half_height - inset).clamp(0.0, half_height);
+        let origin = self.physics.ships()[striker_index].motion.position;
+        let mut random = RandomStream::new(shot_id as u64);
+        let mut sample = || (random.next_u64() >> 40) as f32 * (2.0 / 16_777_216.0) - 1.0;
+        for _ in 0..21 {
+            let point = origin + Vec2::new(sample() * width.min(10.0), sample() * height.min(10.0));
+            if body.primary_contains_point(point) { return point; }
+        }
+        for x in (-width as i32)..(width.ceil() as i32) {
+            for y in (-height as i32)..(height.ceil() as i32) {
+                let point = origin + Vec2::new(x as f32, y as f32);
+                if body.primary_contains_point(point) { return point; }
+            }
+        }
+        body.primary_closest_point_readonly(origin)
     }
 
     /// Striker.TryToDropBombs is a contact-triggered ship special. Find an

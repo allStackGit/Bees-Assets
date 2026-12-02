@@ -591,6 +591,13 @@ impl ShipBody {
             self.healing_zone.as_ref().is_some_and(|zone| zone.contains_point_at_pose(point, pose))
     }
 
+    pub(crate) fn primary_contains_point(&self, point: Vec2) -> bool {
+        self.collider.contains_point_at_pose(point, Pose {
+            position: self.motion.position,
+            rotation_degrees: self.motion.rotation_degrees,
+        })
+    }
+
     pub(crate) fn matches_source_geometry(&self, source: &Self) -> bool {
         self.layer == source.layer &&
         self.collider.shape == source.collider.shape &&

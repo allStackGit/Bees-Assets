@@ -3661,7 +3661,7 @@ impl NativeSoftwareRenderer {
         }
         for (projectile, body) in view.combat.render_projectiles() {
             counts.projectiles += 1;
-            let position = body.motion.position;
+            let position = view.combat.projectile_display_position(projectile, body);
             let center_visible = position.x >= viewport.min.x &&
                 position.x <= viewport.max.x &&
                 position.y >= viewport.min.y &&
