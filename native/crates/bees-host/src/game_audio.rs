@@ -251,6 +251,7 @@ pub struct NativeAudioMeasurements {
     pub sound_effects_dropped: u64,
     pub beam_voices_stopped: u64,
     pub expired_beam_cues_skipped: u64,
+    pub duplicate_remote_launch_cues_skipped: u64,
     /// Actual important source events admitted after displacing an
     /// ordinary shot in the same bounded rendered-frame sound budget.
     pub high_priority_frame_cues_preserved: u64,
@@ -922,11 +923,17 @@ impl NativeGameAudio {
         // corresponding still-live shot in the same snapshot. No double
         // weapon sound when both forms of evidence are present.
         for event in state["audio_events"].as_array().into_iter().flatten() {
-            if let Some(id) = event["projectile_id"].as_i64() {
-                self.seen_projectiles.insert(id, tick);
+            let mut seen_launch = false;
+            for id in [event["projectile_id"].as_i64(), event["paired_projectile_id"].as_i64()]
+                .into_iter().flatten()
+            {
+                seen_launch |= self.seen_projectiles.insert(id, tick).is_some();
             }
-            if let Some(id) = event["paired_projectile_id"].as_i64() {
-                self.seen_projectiles.insert(id, tick);
+            if seen_launch && event["effect"] == "projectile" {
+                // A late explicit cue can follow an earlier live-shot
+                // projection. Either barrel accounts for the source volley.
+                self.measurements.duplicate_remote_launch_cues_skipped += 1;
+                continue;
             }
             let effect = match event["effect"].as_str() {
                 Some("explosion") => Some(Effect::Explosion),
