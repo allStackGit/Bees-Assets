@@ -28,12 +28,10 @@ pub(super) struct FullRetreatRun {
 }
 
 impl FullRetreatRun {
-    pub(super) fn gate_id(&self) -> i64 { self.gate_id }
-
     pub(super) fn start(
         world: &mut CombatWorld, random: &mut RandomStream,
         squad: NativeSquadOrder<'_>,
-        replacing_gate: Option<i64>,
+        previous: Option<&Self>,
         chosen_gate: Option<i64>,
     ) -> Result<Option<Self>, GameCommandError> {
         let mut side = None;
@@ -52,6 +50,9 @@ impl FullRetreatRun {
             }
             side = Some(ship.side);
             if ship.ship_type == WARP_GATE_TYPE { continue; }
+            if !world.ship_body(member.ship_id).is_some_and(|body| body.active) {
+                return Err(GameCommandError::InvalidSquad);
+            }
             if member.mobile {
                 world.validate_ship_game_order(member.ship_id)?;
             }
@@ -74,47 +75,40 @@ impl FullRetreatRun {
             }
         }
         let Some(gate_id) = closest else { return Ok(None); };
-        // A ship already held by another command/gate is not silently
-        // stolen. Same-owner replacement at this gate transfers its
-        // existing registration without resetting the opening animation.
         for &id in &participants {
             if let Some(held) = world.game_warp_participant_gate(id) {
-                if held != gate_id || replacing_gate != Some(gate_id) {
+                if previous.is_none_or(|prior|
+                    prior.gate_id != held || !prior.participants.contains(&id)) {
                     return Err(GameCommandError::InvalidSquad);
+                }
+                if held != gate_id && world.game_warp_participant_committed(id, held) {
+                    // The current order owns a departure already queued
+                    // for the next physics step.
+                    return Ok(None);
                 }
             }
         }
-        let mut acquired = Vec::new();
-        for &id in &participants {
-            match world.register_game_warp_participant(id, gate_id) {
-                Ok(new) => {
-                    if new { acquired.push(id); }
-                    world.queue_game_warp_contact(id, gate_id);
-                }
-                Err(error) => {
-                    for ship_id in acquired {
-                        world.release_game_warp_participant(ship_id);
-                    }
-                    return Err(error.into());
-                }
-            }
+        let ready = world.game_warp_gate_ready(gate_id);
+        let mut immediate = HashSet::new();
+        if ready {
+            immediate.extend(participants.iter().copied().filter(|&id|
+                world.game_warp_participant_waiting(id, gate_id) ||
+                world.game_ship_touches_warp_gate(id, gate_id)));
         }
         let run = Self {
             gate_id, members, formation: squad.formation, participants,
             warp_poll: ScaledTimer::new(WAIT_FOR_WARP_SECONDS, true, false),
             accounted_warps: HashSet::new(), earned_tsv: 0,
         };
-        if let Err(error) = run.move_to_gate(world, random) {
-            for ship_id in acquired {
-                world.release_game_warp_participant(ship_id);
-            }
-            return Err(error);
-        }
-        // Unity calls WaitToWarp immediately after activating the gate.
-        // An already-open gate shared with another command can therefore
-        // accept registered collider contacts without a two-second wait.
-        if world.game_warp_gate_ready(gate_id) {
-            for &id in &run.participants {
+        // Validate movement before moving reservations away from their old
+        // gate. Unity's immediate WaitToWarp already removed these arrivals
+        // when MoveToWarpGate runs, so no movement or RNG is used for them.
+        run.move_to_gate(world, random, Some(&immediate))?;
+        world.register_game_warp_participants(&run.participants, gate_id,
+            previous.map(|prior| prior.gate_id))?;
+        for &id in &run.participants {
+            world.queue_game_warp_contact(id, gate_id);
+            if ready {
                 world.complete_game_warp(id, gate_id)?;
             }
         }
@@ -123,30 +117,29 @@ impl FullRetreatRun {
 
     fn move_to_gate(
         &self, world: &mut CombatWorld, random: &mut RandomStream,
+        initial_arrivals: Option<&HashSet<i64>>,
     ) -> Result<(), GameCommandError> {
-        // Unity WarpKill removes ships from _shipIdsWarping synchronously.
-        // Native physical retirement is scheduled for the next fixed tick;
-        // do not consume an extra random destination when all the source
-        // participants have already been committed for warp.
-        if self.participants.iter().all(|&id|
-            world.game_warp_participant_committed(id, self.gate_id)
-        ) {
-            return Ok(());
-        }
         let position = world.game_warp_gate_position(self.gate_id)
             .ok_or(GameCommandError::InvalidSquad)?;
-        // Utilities.RandomInt(6) * Vector2.one, not a uniform disk.
-        let offset = (next_unit(random) * 6.0).floor().min(5.0);
-        let destination = position + Vec2::new(offset, offset);
+        let mut destination = None;
         for member in &self.members {
-            if world.game_warp_participant_gate(member.ship_id) != Some(self.gate_id) ||
-                world.game_warp_participant_committed(
-                    member.ship_id, self.gate_id,
-                ) || !member.mobile || !world.ship(member.ship_id)
-                    .is_some_and(|ship| !ship.vitals.is_dead()) {
+            let id = member.ship_id;
+            let belongs = match initial_arrivals {
+                Some(arrivals) => !arrivals.contains(&id),
+                None => world.game_warp_participant_gate(id) == Some(self.gate_id),
+            };
+            if !belongs || world.game_warp_participant_committed(id, self.gate_id) ||
+                !world.ship(id).is_some_and(|ship| !ship.vitals.is_dead()) {
                 continue;
             }
-            world.move_ship_to_tracked_point(member.ship_id, GamePointOrder {
+            // Unity samples one diagonal offset per movement callback,
+            // even when the only remaining participant cannot move.
+            let destination = *destination.get_or_insert_with(|| {
+                let offset = (next_unit(random) * 6.0).floor().min(5.0);
+                position + Vec2::new(offset, offset)
+            });
+            if !member.mobile { continue; }
+            world.move_ship_to_tracked_point(id, GamePointOrder {
                 destination,
                 ship_clearance: member.clearance,
                 map_bounds: self.formation.map_bounds,
@@ -193,7 +186,9 @@ impl FullRetreatRun {
                 next.participants.contains(&id)) {
                 continue;
             }
-            world.release_game_warp_participant(id);
+            if world.game_warp_participant_gate(id) == Some(self.gate_id) {
+                world.release_game_warp_participant(id);
+            }
         }
     }
 
@@ -251,7 +246,7 @@ impl FullRetreatRun {
         if let Some(due) = command_poll.as_mut()
             .and_then(|timer| timer.begin_update(dt)) {
             callbacks += 1;
-            self.move_to_gate(world, random)?;
+            self.move_to_gate(world, random, None)?;
             command_poll.as_mut().expect("active FullRetreat command timer")
                 .finish_update(due);
         }

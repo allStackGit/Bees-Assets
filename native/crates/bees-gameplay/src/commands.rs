@@ -1415,11 +1415,10 @@ impl NativeSquadCommandDirector {
                 true
             }
             LocalCommandKind::FullRetreat => {
-                let previous_gate = self.active.get(&squad.owner)
-                    .and_then(|prior| prior.full_retreat.as_ref())
-                    .map(FullRetreatRun::gate_id);
+                let previous = self.active.get(&squad.owner)
+                    .and_then(|prior| prior.full_retreat.as_ref());
                 let Some(run) = FullRetreatRun::start(
-                    world, random, squad, previous_gate,
+                    world, random, squad, previous,
                     match local {
                         Some(NativeLocalCommandAction::FullRetreat { warp_gate_id }) => Some(warp_gate_id),
                         _ => None,

@@ -118,31 +118,46 @@ impl CombatWorld {
             )
     }
 
-    /// Reserve one live non-WarpGate ship for one gate. All FullRetreat
-    /// commands share this ownership just as they share Unity's per-gate
-    /// ShipsWarpingHere; only the first participant starts the opening.
-    /// Duplicate registration at the same gate is idempotent.
+    /// Reserve one live non-WarpGate ship for one gate.
     pub fn register_game_warp_participant(
         &mut self, ship_id: i64, gate_id: i64,
     ) -> Result<bool, CombatWorldError> {
-        let ship = self.ship(ship_id)
-            .ok_or(CombatWorldError::UnknownShip)?;
-        if ship.vitals.is_dead() || ship.ship_type == WARP_GATE_TYPE ||
-            self.game_warp_gate_position(gate_id).is_none() ||
-            self.ship(gate_id).is_none_or(|gate| gate.side != ship.side) {
-            return Err(CombatWorldError::InvalidPolicyWarp);
-        }
-        if let Some(&already) = self.game_warp_gate_by_ship.get(&ship_id) {
-            if already != gate_id {
+        let added = self.game_warp_participant_gate(ship_id).is_none();
+        self.register_game_warp_participants(&[ship_id], gate_id, None)?;
+        Ok(added)
+    }
+
+    /// Reserve a retreat squad together. An existing command may transfer
+    /// its travelling participants from its previous gate. Committed
+    /// departures keep their original gate and pending retirement.
+    pub fn register_game_warp_participants(
+        &mut self, ships: &[i64], gate_id: i64, previous_gate: Option<i64>,
+    ) -> Result<(), CombatWorldError> {
+        let gate = self.ship(gate_id).filter(|_| self.game_warp_gate_position(gate_id).is_some())
+            .ok_or(CombatWorldError::InvalidPolicyWarp)?;
+        let side = gate.side;
+        for &ship_id in ships {
+            let ship = self.ship(ship_id).ok_or(CombatWorldError::UnknownShip)?;
+            if ship.vitals.is_dead() || ship.ship_type == WARP_GATE_TYPE || ship.side != side ||
+                !self.ship_body(ship_id).is_some_and(|body| body.active) {
                 return Err(CombatWorldError::InvalidPolicyWarp);
             }
-            return Ok(false);
+            if let Some(held) = self.game_warp_participant_gate(ship_id) {
+                if held != gate_id && (previous_gate != Some(held) ||
+                    self.game_warp_participant_committed(ship_id, held)) {
+                    return Err(CombatWorldError::InvalidPolicyWarp);
+                }
+            }
         }
-        self.game_warp_gate_by_ship.insert(ship_id, gate_id);
-        self.game_warp_gate_sessions
-            .entry(gate_id).or_insert_with(GameWarpGateSession::new)
-            .participants.insert(ship_id);
-        Ok(true)
+        for &ship_id in ships {
+            if self.game_warp_participant_gate(ship_id) == Some(gate_id) { continue; }
+            self.release_game_warp_participant(ship_id);
+            self.game_warp_gate_by_ship.insert(ship_id, gate_id);
+            self.game_warp_gate_sessions
+                .entry(gate_id).or_insert_with(GameWarpGateSession::new)
+                .participants.insert(ship_id);
+        }
+        Ok(())
     }
 
     pub fn game_warp_participant_gate(&self, ship_id: i64) -> Option<i64> {
@@ -160,6 +175,11 @@ impl CombatWorld {
                 .is_some_and(|session| session.committed.contains(&ship_id))
     }
 
+    pub fn game_warp_participant_waiting(&self, ship_id: i64, gate_id: i64) -> bool {
+        self.game_warp_gate_sessions.get(&gate_id)
+            .is_some_and(|session| session.waiting.contains(&ship_id))
+    }
+
     /// A collision entry is checked against the *real* WarpCollider once.
     /// The waiting registration survives later drift, as in FullRetreat.
     pub fn queue_game_warp_contact(
@@ -171,8 +191,7 @@ impl CombatWorld {
         // A source QueueShipForWarp contact remains waiting even after
         // drifting out of the WarpCollider. Checking its exact hull again
         // every fixed tick wastes collision work in long FullRetreat runs.
-        if self.game_warp_gate_sessions.get(&gate_id)
-            .is_some_and(|session| session.waiting.contains(&ship_id)) {
+        if self.game_warp_participant_waiting(ship_id, gate_id) {
             return false;
         }
         if !self.game_ship_touches_warp_gate(ship_id, gate_id) {
