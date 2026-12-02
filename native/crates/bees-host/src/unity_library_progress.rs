@@ -38,6 +38,8 @@ pub(super) struct UnityLibraryProgress {
     pub campaign_tooltips: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mouse_edge_scrolling: Option<bool>,
+    #[serde(default)]
+    pub has_seen_carrier_intro: bool,
 }
 
 #[derive(Deserialize)]
@@ -77,6 +79,8 @@ struct SourceProfile {
     show_tooltips: Option<bool>,
     #[serde(default)]
     use_mouse_scrolling: Option<bool>,
+    #[serde(default)]
+    has_seen_carrier_intro: bool,
 }
 
 pub(super) fn valid_commander_name(name: &str) -> bool {
@@ -214,6 +218,7 @@ impl UnityLibraryProgress {
                 .filter(|name| valid_commander_name(name)).map(str::to_owned),
             campaign_tooltips: input.show_tooltips,
             mouse_edge_scrolling: input.use_mouse_scrolling,
+            has_seen_carrier_intro: input.has_seen_carrier_intro,
             queen_unlocked: input.visible_bee_ship_types.as_ref()
                 .is_some_and(|types| types.iter().any(|kind| kind == "Queen")) &&
                 input.visible_codex_bee_ship_types.iter().any(|kind| kind == "Queen"),
@@ -237,10 +242,12 @@ impl UnityLibraryProgress {
                 }
                 existing.campaign_tooltips = profile.campaign_tooltips.or(existing.campaign_tooltips);
                 existing.mouse_edge_scrolling = profile.mouse_edge_scrolling.or(existing.mouse_edge_scrolling);
+                existing.has_seen_carrier_intro |= profile.has_seen_carrier_intro;
                 let mut expected = profile.clone();
                 expected.commander_name.clone_from(&existing.commander_name);
                 expected.campaign_tooltips = existing.campaign_tooltips;
                 expected.mouse_edge_scrolling = existing.mouse_edge_scrolling;
+                expected.has_seen_carrier_intro = existing.has_seen_carrier_intro;
                 if existing != expected {
                     return Err(io::Error::new(ErrorKind::AlreadyExists,
                         "this native library already has a different Unity progress baseline"));

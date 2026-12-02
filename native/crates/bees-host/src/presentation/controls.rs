@@ -306,6 +306,7 @@ struct BattleViewPreferences {
     edge_scrolling: Option<bool>,
     wasd_camera: Option<bool>,
     campaign_tooltips: Option<bool>,
+    has_seen_carrier_intro: bool,
     /// Render pacing only; deterministic physics and PPO step cadence are
     /// independent of the user's presentation frame rate.
     render_fps: Option<u32>,
@@ -341,6 +342,8 @@ struct ImportedViewPreferences {
     schema_version: u8,
     campaign_tooltips: Option<bool>,
     mouse_edge_scrolling: Option<bool>,
+    #[serde(default)]
+    has_seen_carrier_intro: bool,
 }
 
 impl ImportedViewPreferences {
@@ -620,6 +623,18 @@ impl NativeControls {
 
     pub(crate) fn show_campaign_tooltips(&self) -> bool {
         self.camera.campaign_tooltips.or(self.imported_view.campaign_tooltips).unwrap_or(true)
+    }
+
+    pub(crate) fn has_seen_carrier_intro(&self) -> bool {
+        self.camera.has_seen_carrier_intro || self.imported_view.has_seen_carrier_intro
+    }
+
+    pub(crate) fn complete_carrier_intro(&mut self) {
+        if self.has_seen_carrier_intro() { return; }
+        self.camera.has_seen_carrier_intro = true;
+        if let Err(error) = self.save_view_preferences() {
+            eprintln!("Could not save Carrier introduction progress: {error}");
+        }
     }
 
     /// The frame cap affects only the client's window event/render loop.

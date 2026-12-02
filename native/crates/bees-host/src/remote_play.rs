@@ -3789,6 +3789,7 @@ fn current_state(
             "owner": owner, "side": squad.side, "owned": owned,
             "command_targets": command_targets,
             "controllable": owned && permissions.is_some_and(|p| p.can_accept_input),
+            "carrier_squad": owned && view.player_authority.player_carrier_squad(owner) == Some(true),
             "scout_beacon_enabled": owned && view.squad_has_beacon_enabled_scout(owner),
             // Source Ctrl+A selects only top-level player squads. A live
             // Queen/Carrier child may be individually controllable, but
@@ -3896,6 +3897,7 @@ fn current_state(
                 "cue": cue,
                 "line_count": crate::presentation::campaign_dialogue::line_count(cue),
                 "briefing_line_count": crate::presentation::campaign_dialogue::briefing_line_count(cue),
+                "carrier_tutorial": view.offers_carrier_tutorial(side),
                 "camera_ship": view.campaign_camera_subject_for(side).map(|(id, _)| id),
                 "scout_alarm": view.campaign_scout_alarm,
                 "scout_moved_from_start": view.pluto_scout_tutorial_for(side),

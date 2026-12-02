@@ -309,6 +309,7 @@ pub struct NativeClient {
     spectator_follow: Option<i64>,
     spectator_press: Option<Vec2>,
     dialogue_sequence: Option<u32>,
+    dialogue_carrier_tutorial: bool,
     dialogue_line: usize,
     dialogue_pause_started: Option<(u32, usize, Instant)>,
     dialogue_reveal: Option<(u32, usize, Instant)>,
@@ -482,6 +483,7 @@ impl NativeClient {
             fish_tank_offer: false, fish_tank_offer_press: None,
             spectator_follow: None, spectator_press: None,
             dialogue_sequence: None,
+            dialogue_carrier_tutorial: false,
             dialogue_line: 0,
             dialogue_pause_started: None, dialogue_reveal: None,
             dialogue_reveal_forced: false, dialogue_visible: false,
@@ -791,9 +793,13 @@ impl NativeClient {
 
     pub fn campaign_briefing_completed(&self, view: &NativeRenderWorldView<'_>) -> bool {
         let Some((sequence, cue)) = view.campaign_dialogue else { return false; };
+        let pages = crate::presentation::campaign_dialogue::CampaignPages {
+            cue, carrier_tutorial: self.dialogue_carrier_tutorial,
+        };
         self.selection_owner == Some((view.world_id, view.episode_revision)) &&
             self.dialogue_sequence == Some(sequence) &&
             self.dialogue_line >= crate::presentation::campaign_dialogue::briefing_line_count(cue)
+                + pages.carrier_count()
     }
 
     fn result_commands(
@@ -1284,6 +1290,7 @@ impl NativeClient {
             self.show_controls_help = false;
             self.submitted_selection.clear();
             self.dialogue_sequence = None;
+            self.dialogue_carrier_tutorial = false;
             self.dialogue_pause_started = None;
             self.held_fire_target = None;
         }
@@ -1340,16 +1347,21 @@ impl NativeClient {
             let first_presentation = self.dialogue_sequence != Some(sequence);
             if first_presentation {
                 self.dialogue_sequence = Some(sequence);
+                self.dialogue_carrier_tutorial = !self.playback &&
+                    !self.controls.has_seen_carrier_intro() &&
+                    view.campaign_dialogue_side.is_some_and(|side| view.offers_carrier_tutorial(side));
                 self.dialogue_line = 0;
                 self.dialogue_pause_started = None;
                 self.dialogue_intercom_played = false;
                 self.pluto_finale_camera = Default::default();
             }
             use crate::presentation::campaign_dialogue::{
-                campaign_tooltip_end, fleet_practice_cursor, fleet_practice_transition,
+                CampaignPages, fleet_practice_cursor, fleet_practice_transition,
                 skip_disabled_tooltip_lines,
             };
-            let count = crate::presentation::campaign_dialogue::line_count(cue);
+            let pages = CampaignPages { cue, carrier_tutorial: self.dialogue_carrier_tutorial };
+            let count = pages.count();
+            let prior_line = self.dialogue_line;
             let show_tooltips = self.controls.show_campaign_tooltips();
             let practice = view.pluto_fleet_practice;
             self.dialogue_line = fleet_practice_cursor(practice, self.dialogue_line);
@@ -1376,14 +1388,12 @@ impl NativeClient {
                 self.dialogue_reveal = Some((sequence, self.dialogue_line, now));
                 self.dialogue_reveal_forced = false;
             }
-            let tooltip_end = campaign_tooltip_end(cue, self.dialogue_line);
+            let tooltip_end = pages.tooltip_end(self.dialogue_line);
             if fleet_practice_input.is_none() && close {
-                self.dialogue_line = tooltip_end.unwrap_or(count);
+                self.dialogue_line = pages.skip(self.dialogue_line);
             } else if fleet_practice_input.is_none() && self.dialogue_line < count && advance {
                 let incomplete = tooltip_end.is_none() && !self.dialogue_reveal_forced &&
-                    crate::presentation::campaign_dialogue::visible_line(
-                        cue, self.dialogue_line,
-                    ).is_some_and(|(_, message)| {
+                    pages.line(self.dialogue_line).is_some_and(|(_, message)| {
                         let elapsed = self.dialogue_reveal.map_or(0.0,
                             |(_, _, start)| now.saturating_duration_since(start).as_secs_f32());
                         elapsed * 50.0 < message.chars().count() as f32
@@ -1414,17 +1424,31 @@ impl NativeClient {
             } else {
                 self.dialogue_pause_started = None;
             }
+            if pages.carrier_tutorial && prior_line < pages.carrier_start() &&
+                self.dialogue_line == pages.carrier_start()
+            {
+                self.renderer.selection.clear();
+                for &owner in view.roster.source_order() {
+                    if view.player_authority.player_carrier_squad(owner) == Some(true) {
+                        self.renderer.selection.select_squad(&view, owner, true);
+                    }
+                }
+                self.dialogue_intercom_played = false;
+            }
+            if pages.carrier_tutorial && self.dialogue_line == count {
+                self.controls.complete_carrier_intro();
+            }
             // Source DialogueManager plays the intercom once, on the
             // first visible line of each newly presented section. A
             // skipped section makes no sound, and advancing within the
             // same section never repeats the cue.
             if !self.dialogue_intercom_played && self.dialogue_line < count &&
-                campaign_tooltip_end(cue, self.dialogue_line).is_none()
+                pages.tooltip_end(self.dialogue_line).is_none()
             {
                 self.audio.campaign_dialogue_presented();
                 self.dialogue_intercom_played = true;
             }
-            crate::presentation::campaign_dialogue::visible_line(cue,self.dialogue_line)
+            pages.line(self.dialogue_line)
                 .map(|(speaker, line)| (cue, speaker, line))
         });
         if let Some(action) = fleet_practice_input {
@@ -1464,13 +1488,14 @@ impl NativeClient {
             .then_some(self.renderer.camera);
         self.audio.set_level_intro_ambience(
             dialogue.is_some_and(|(cue, _, _)| cue.is_level_intro() &&
-                crate::presentation::campaign_dialogue::campaign_tooltip_end(cue, self.dialogue_line).is_none()),
+                (crate::presentation::campaign_dialogue::CampaignPages {
+                    cue, carrier_tutorial: self.dialogue_carrier_tutorial,
+                }).tooltip_end(self.dialogue_line).is_none()),
         );
         // Hiding the owner's story from the opposite hot-seat must not
         // advance the authoritative mission before the owner has read it.
         let briefing = view.active_campaign_briefing().is_some() &&
-            (!dialogue_for_viewer || dialogue.is_some_and(|(cue, _, _)| self.dialogue_line <
-                crate::presentation::campaign_dialogue::briefing_line_count(cue)));
+            (!dialogue_for_viewer || !self.campaign_briefing_completed(&view));
         if view.terminal_result.is_some() { self.held_fire_target = None; }
         if !self.playback && !self.show_controls_help && !briefing &&
             self.held_fire_target.is_none() && view.terminal_result.is_none() &&
@@ -2555,9 +2580,10 @@ impl NativeClient {
                     .map_or(0.0, |(_, _, began)|
                         now.saturating_duration_since(began).as_secs_f32())
             };
-            if let Some(end) = crate::presentation::campaign_dialogue::campaign_tooltip_end(
-                cue, self.dialogue_line,
-            ) {
+            let pages = crate::presentation::campaign_dialogue::CampaignPages {
+                cue, carrier_tutorial: self.dialogue_carrier_tutorial,
+            };
+            if let Some(end) = pages.tooltip_end(self.dialogue_line) {
                 self.renderer.draw_campaign_tooltip(line, self.dialogue_line, end);
             } else {
                 self.renderer.draw_campaign_dialogue(speaker, line, elapsed);

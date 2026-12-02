@@ -373,6 +373,16 @@ impl<'a> NativeRenderWorldView<'a> {
             .then_some((owner, sequence))
     }
 
+    pub(crate) fn offers_carrier_tutorial(&self, side: i32) -> bool {
+        self.tick == 0 && self.campaign_dialogue_side == Some(side) &&
+            self.terminal_result.is_none() &&
+            self.campaign_dialogue.is_some_and(|(_, cue)|
+                campaign_dialogue::supports_carrier_tutorial(cue)) &&
+            self.combat.ships().iter().any(|ship|
+                ship.side == side && ship.ship_type == 5 && !ship.vitals.is_dead() &&
+                self.combat.ship_body(ship.entity_id).is_some_and(|body| body.active))
+    }
+
     pub(crate) fn campaign_camera_subject_for(&self, viewer_side: i32) -> Option<(i64, Vec2)> {
         if self.campaign_dialogue_side != Some(viewer_side) || self.terminal_result.is_some() {
             return None;

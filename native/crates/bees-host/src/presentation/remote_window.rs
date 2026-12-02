@@ -2578,24 +2578,28 @@ fn wire_fleet_practice(state: &Value) -> Option<PlutoFleetPractice> {
     }
 }
 
-fn wire_briefing_line_count(state: &Value) -> Option<usize> {
+fn wire_briefing_line_count(state: &Value, carrier_tutorial: bool) -> Option<usize> {
     let dialogue = &state["campaign_dialogue"];
-    dialogue["briefing_line_count"].as_u64().or_else(|| dialogue["line_count"].as_u64())
-        .and_then(|count| usize::try_from(count).ok())
+    let count = dialogue["briefing_line_count"].as_u64().or_else(|| dialogue["line_count"].as_u64())?;
+    let count = usize::try_from(count).ok()?;
+    if !carrier_tutorial { return Some(count); }
+    let cue = serde_json::from_value::<CampaignCue>(dialogue["cue"].clone()).ok()?;
+    count.checked_add(super::campaign_dialogue::CampaignPages { cue, carrier_tutorial }.carrier_count())
 }
 
 /// The remote window presents the host's authored dialogue, never a second
 /// mission progression state. Peers choose which line to read locally.
 fn draw_campaign_dialogue(
     pixels: &mut [u32], state: &Value, line_index: usize,
-    elapsed_seconds: f32,
+    elapsed_seconds: f32, carrier_tutorial: bool,
 ) {
     let Ok(cue)=serde_json::from_value::<CampaignCue>(
         state["campaign_dialogue"]["cue"].clone(),
     ) else {return;};
-    let count=super::campaign_dialogue::line_count(cue);
-    let Some((speaker,message))=super::campaign_dialogue::visible_line(cue,line_index) else{return;};
-    if let Some(end) = super::campaign_dialogue::campaign_tooltip_end(cue, line_index) {
+    let pages = super::campaign_dialogue::CampaignPages { cue, carrier_tutorial };
+    let count = pages.count();
+    let Some((speaker,message)) = pages.line(line_index) else { return; };
+    if let Some(end) = pages.tooltip_end(line_index) {
         super::campaign_dialogue::draw_campaign_tooltip(pixels, WIDTH, FIELD, message, line_index, end);
         return;
     }
@@ -2633,7 +2637,7 @@ fn draw(pixels: &mut [u32], state: Option<&Value>, camera: Option<NativeCamera>,
     patrol_start: Option<Vec2>, metrics: &WireCounts, dialogue_line: usize,
     held_fire_active: bool, shooting_menu: bool, shooting_focus: u8,
     visual: &RemoteVisual, fraction: f32,
-    dialogue_elapsed_seconds: f32, show_campaign_tooltips: bool,
+    dialogue_elapsed_seconds: f32, show_campaign_tooltips: bool, carrier_tutorial: bool,
     artwork: &RemoteArtwork, show_art: bool, show_weapon_ranges: bool,
     show_minimap: bool, spectator: bool,
     combat_hud_draws: &mut [u64; 12], obstacle_hull_draws: &mut u64,
@@ -3382,10 +3386,10 @@ fn draw(pixels: &mut [u32], state: Option<&Value>, camera: Option<NativeCamera>,
         text::draw_at(pixels,WIDTH,30,30,"Waiting for authoritative battle state",2,TEXT);
     }
     if let Some(state)=state {
-        draw_campaign_dialogue(pixels,state,dialogue_line,dialogue_elapsed_seconds);
+        draw_campaign_dialogue(pixels,state,dialogue_line,dialogue_elapsed_seconds,carrier_tutorial);
         if state["briefing_paused"]==true {
             let is_owner=state["briefing_requires_ack"]==true;
-            let line_count = wire_briefing_line_count(state).unwrap_or(0);
+            let line_count = wire_briefing_line_count(state, carrier_tutorial).unwrap_or(0);
             let message=if is_owner && dialogue_line < line_count {
                 "CAMPAIGN BRIEFING - complete dialogue to begin"
             }else if is_owner {
@@ -3802,6 +3806,7 @@ pub fn connect_remote_with_trust(
     let mut last_middle:Option<(f32,f32)>=None;
     let mut dialogue_key:Option<(u64,u64,u64)>=None;
     let mut dialogue_line=0usize;
+    let mut carrier_tutorial = false;
     let mut dialogue_intercom_played = false;
     let mut pluto_finale_camera = super::campaign_dialogue::PlutoFinaleCamera::default();
     let mut pluto_scout_tutorial = super::campaign_dialogue::PlutoScoutTutorial::default();
@@ -4395,15 +4400,19 @@ pub fn connect_remote_with_trust(
             ));
             if cue!=dialogue_key {
                 dialogue_key=cue;dialogue_line=0;dialogue_pause_started=None;
+                carrier_tutorial = state["campaign_dialogue"]["carrier_tutorial"] == true &&
+                    !controls.has_seen_carrier_intro();
                 dialogue_intercom_played = false;
                 pluto_finale_camera = Default::default();
             }
-            let count=state["campaign_dialogue"]["line_count"]
-                .as_u64().unwrap_or(0).min(100) as usize;
-            let authored_cue = (count > 0).then(|| serde_json::from_value::<CampaignCue>(
+            let authored_cue = serde_json::from_value::<CampaignCue>(
                 state["campaign_dialogue"]["cue"].clone(),
-            ).ok()).flatten();
-            if count>0 {
+            ).ok();
+            let pages = authored_cue.map(|cue| super::campaign_dialogue::CampaignPages { cue, carrier_tutorial });
+            let count = pages.map_or(0, |pages| pages.count());
+            let mut select_carrier_squads = false;
+            if let Some(pages) = pages.filter(|_| count > 0) {
+                let prior_line = dialogue_line;
                 let practice = wire_fleet_practice(state);
                 let practicing = practice == Some(PlutoFleetPractice::Active);
                 dialogue_line = super::campaign_dialogue::fleet_practice_cursor(practice, dialogue_line);
@@ -4437,14 +4446,12 @@ pub fn connect_remote_with_trust(
                 // Source campaign dialogue uses K to skip and L to advance.
                 // A skip must not activate a Beacon in the same frame.
                 dialogue_skip_key = close;
-                let tooltip_end = authored_cue.and_then(|cue|
-                    super::campaign_dialogue::campaign_tooltip_end(cue, dialogue_line));
+                let tooltip_end = pages.tooltip_end(dialogue_line);
                 if practice_target.is_none() && dialogue_skip_key {
-                    dialogue_line = tooltip_end.unwrap_or(count);
+                    dialogue_line = pages.skip(dialogue_line);
                 } else if practice_target.is_none() && advance {
                     let incomplete = tooltip_end.is_none() && !dialogue_reveal_forced &&
-                        authored_cue.and_then(|cue|
-                            super::campaign_dialogue::visible_line(cue,dialogue_line))
+                        pages.line(dialogue_line)
                             .is_some_and(|(_,message)|
                                 now.saturating_duration_since(dialogue_reveal_started)
                                     .as_secs_f32() * 50.0 <
@@ -4479,20 +4486,25 @@ pub fn connect_remote_with_trust(
                 } else {
                     dialogue_pause_started=None;
                 }
+                select_carrier_squads = carrier_tutorial && prior_line < pages.carrier_start() &&
+                    dialogue_line == pages.carrier_start();
+                if select_carrier_squads { dialogue_intercom_played = false; }
+                if carrier_tutorial && dialogue_line == count {
+                    controls.complete_carrier_intro();
+                }
                 // The remote viewer hears only the first visible line
                 // of a new host-owned dialogue section. No cue leaks to
                 // an opposing viewer or plays when the section is skipped.
                 if !dialogue_intercom_played && dialogue_line < count &&
-                    authored_cue.is_some_and(|cue|
-                        super::campaign_dialogue::campaign_tooltip_end(cue, dialogue_line).is_none())
+                    pages.tooltip_end(dialogue_line).is_none()
                 {
                     audio.campaign_dialogue_presented();
                     dialogue_intercom_played = true;
                 }
             }
             level_intro_visible = dialogue_line < count &&
-                authored_cue.is_some_and(|cue| cue.is_level_intro() &&
-                    super::campaign_dialogue::campaign_tooltip_end(cue, dialogue_line).is_none());
+                pages.is_some_and(|pages| pages.cue.is_level_intro() &&
+                    pages.tooltip_end(dialogue_line).is_none());
             if let Some(key) = dialogue_key.filter(|_| dialogue_line < count) {
                 if dialogue_reveal_scope != Some((key, dialogue_line)) {
                     dialogue_reveal_scope = Some((key, dialogue_line));
@@ -4535,6 +4547,12 @@ pub fn connect_remote_with_trust(
             selected.retain(|id|state["squads"].as_array().into_iter().flatten()
                 .any(|s|s["controllable"]==true &&
                     s["owner"]["squad_id"].as_i64()==Some(*id)));
+            if select_carrier_squads {
+                selected.clear();
+                selected.extend(state["squads"].as_array().into_iter().flatten()
+                    .filter(|squad| squad["controllable"] == true && squad["carrier_squad"] == true)
+                    .filter_map(|squad| squad["owner"]["squad_id"].as_i64()));
+            }
             let key=(episode.0,episode.1,state["tick"].as_u64().unwrap_or(0));
             if last_audio_snapshot != Some(key) {
                 if let Some(cam)=camera {
@@ -4572,7 +4590,7 @@ pub fn connect_remote_with_trust(
                 u32::try_from(state["campaign_dialogue"]["sequence"].as_u64()?).ok()?))
         });
         let briefing = story_briefing.is_some() &&
-            peer.state.as_ref().and_then(wire_briefing_line_count)
+            peer.state.as_ref().and_then(|state| wire_briefing_line_count(state, carrier_tutorial))
                 .is_some_and(|count| dialogue_line < count);
         // Local+LAN hosting already has a local window that paces its
         // authored briefing. Only dedicated hosts request a remote ACK,
@@ -5471,7 +5489,7 @@ pub fn connect_remote_with_trust(
             if dialogue_reveal_forced { 1_000_000.0 } else {
                 now.saturating_duration_since(dialogue_reveal_started).as_secs_f32()
             },
-            controls.show_campaign_tooltips(), &artwork,show_art,range_overlay_active,
+            controls.show_campaign_tooltips(), carrier_tutorial, &artwork,show_art,range_overlay_active,
             minimap_visible && (finale_focus.is_none() || finale_reveal), peer.spectator,
             &mut combat_hud_draws, &mut hulls, &mut map_object_health_bars,
             &mut map_ships, &mut map_terrain, &mut map_objectives,

@@ -744,6 +744,69 @@ pub(crate) fn briefing_line_count(cue: CampaignCue) -> usize {
     }
 }
 
+pub(crate) fn supports_carrier_tutorial(cue: CampaignCue) -> bool {
+    matches!(cue, CampaignCue::UranusOffensiveBriefing |
+        CampaignCue::UranusDefensiveBriefing | CampaignCue::UranusNewThreatBriefing)
+}
+
+#[cfg(feature = "client")]
+const CARRIER_TUTORIAL_LINES: &[(&str, &str)] = &[
+    ("Emilia", "Alright, commander, you need to know how the carrier works!"),
+    ("Alejandra", "Yes, it is a complex vessel. The Carrier itself cannot engage in combat."),
+    ("Emilia", "But the Drone shoots stuff! And the Striker explodes stuff!"),
+    ("Alejandra", "More or less. Drones will operate much like the other fleet types you’re used to. Strikers function a bit differently. If you- Emilia, wake up."),
+    ("Emilia", "Ah! Right, so the strikers have to drop their bombs! Don’t worry about it being space, they’re magnetic. But the magnets only engage once they release the bombs. The mechanism behind that is really neat, because it-"),
+    ("Alejandra", "Emilia, stay on task."),
+    ("Emilia", "Right, right. Anyway, your strikers will have to get to their target to drop off their payload, so keep in mind that they need a target. It’s a very simple program, so they won’t automatically attack anything."),
+    ("Alejandra", "Their effective range is nonexistent."),
+    ("Emilia", "And then after that, they can’t attack anything else until they get a new payload at the Carrier."),
+    ("Alejandra", "The Carrier will always be ready to restock your Strikers, and they will seek a reload after dropping their payload automatically."),
+    ("Emilia", "Now go get ‘em!"),
+    ("", "To use the Strikers, simply right click on a target squad. The Strikers will fly towards their targets, drop their bombs, and return to the Carrier to reload. Right click anywhere else to move them and cancel the bombing run."),
+];
+
+#[cfg(feature = "client")]
+#[derive(Clone, Copy)]
+pub(crate) struct CampaignPages {
+    pub cue: CampaignCue,
+    pub carrier_tutorial: bool,
+}
+
+#[cfg(feature = "client")]
+impl CampaignPages {
+    pub fn count(self) -> usize {
+        line_count(self.cue) + self.carrier_count()
+    }
+
+    pub fn carrier_count(self) -> usize {
+        if self.carrier_tutorial { CARRIER_TUTORIAL_LINES.len() } else { 0 }
+    }
+
+    pub fn carrier_start(self) -> usize { line_count(self.cue) }
+
+    pub fn line(self, index: usize) -> Option<(&'static str, &'static str)> {
+        if self.carrier_tutorial && index >= self.carrier_start() {
+            return CARRIER_TUTORIAL_LINES.get(index - self.carrier_start()).copied();
+        }
+        visible_line(self.cue, index)
+    }
+
+    pub fn tooltip_end(self, index: usize) -> Option<usize> {
+        if self.carrier_tutorial && index == self.count() - 1 {
+            return Some(self.count());
+        }
+        campaign_tooltip_end(self.cue, index)
+    }
+
+    pub fn skip(self, index: usize) -> usize {
+        self.tooltip_end(index).unwrap_or_else(|| {
+            if !self.carrier_tutorial || index >= self.count() - 1 { self.count() }
+            else if index < self.carrier_start() { self.carrier_start() }
+            else { self.count() - 1 }
+        })
+    }
+}
+
 #[cfg(feature = "client")]
 pub(crate) fn fleet_practice_cursor(
     phase: Option<bees_gameplay::campaign_dialogue::PlutoFleetPractice>, cursor: usize,
