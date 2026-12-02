@@ -16,6 +16,24 @@ namespace UIComponents
         public int LevelNumber;
         public int StandardDelay = 1;
 
+        private static bool IsPointerOverControl()
+        {
+            var events = UnityEngine.EventSystems.EventSystem.current;
+            if (events == null) return false;
+            var pointer = new UnityEngine.EventSystems.PointerEventData(events) { position = Input.mousePosition };
+            var hits = new System.Collections.Generic.List<UnityEngine.EventSystems.RaycastResult>();
+            events.RaycastAll(pointer, hits);
+            foreach (var hit in hits)
+            {
+                if (!(hit.module is GraphicRaycaster)) continue;
+                if (hit.gameObject.name == "Modal Input Blocker" ||
+                    hit.gameObject.GetComponentInParent<Selectable>() != null ||
+                    UnityEngine.EventSystems.ExecuteEvents.GetEventHandler<UnityEngine.EventSystems.IPointerClickHandler>(hit.gameObject) != null)
+                    return true;
+            }
+            return false;
+        }
+
         protected override void FinalizeSceneWithUserData()
         {
             base.FinalizeSceneWithUserData();
@@ -182,9 +200,7 @@ namespace UIComponents
             // DialogueManager owns Space while dialogue is on screen. Once the intro has ended and
             // its normal Continue button is visible, a fresh Space press should activate that same
             // button instead of forcing the player to switch back to the mouse.
-            bool backgroundClick = Input.GetMouseButtonUp(0) &&
-                (UnityEngine.EventSystems.EventSystem.current == null ||
-                 !UnityEngine.EventSystems.EventSystem.current.IsPointerOverGameObject());
+            bool backgroundClick = Input.GetMouseButtonUp(0) && !IsPointerOverControl();
             if (ContinueButton != null && ContinueButton.activeInHierarchy &&
                 ContinueButtonAction != null && ContinueButtonAction.interactable &&
                 (CutsceneManager.DialogueManager == null ||

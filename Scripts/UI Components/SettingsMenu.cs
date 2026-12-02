@@ -32,6 +32,14 @@ public class SettingsMenu : MonoBehaviour
 
     public void CheckForKeyInput()
     {
+        if (Input.GetKeyDown(KeyCode.Escape))
+        {
+            _newKeyCombination.Clear();
+            _hasKeyInputEnabled = false;
+            _currentEntry?.DeactivateInputField();
+            UnityEngine.EventSystems.EventSystem.current?.SetSelectedGameObject(null);
+            return;
+        }
         if (Input.anyKey)
         {
             foreach (KeyCode key in Enum.GetValues(typeof(KeyCode)))

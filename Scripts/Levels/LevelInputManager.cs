@@ -419,11 +419,11 @@ namespace Assets.Scripts.Levels
             return Input.GetMouseButtonUp(RightClick);
         }
 
-        private bool HasSelectingGuardShipInput() => _selectingGuardTarget && Input.GetMouseButtonUp(RightClick) && _clickedShip != null && _clickedShip.IsUserControlled;
+        private bool HasSelectingGuardShipInput() => _selectingGuardTarget && _rightMouseButtonUp && _clickedShip != null && _clickedShip.IsUserControlled;
 
         private bool HasAttackingShipInput()
         {
-            if (Input.GetMouseButtonUp(RightClick))
+            if (_rightMouseButtonUp)
             {
                 if (_clickedShip != null)
                 {
@@ -452,8 +452,8 @@ namespace Assets.Scripts.Levels
             return false;
         }
 
-        private bool HasFullRetreatCommandInput() => Input.GetMouseButtonUp(RightClick) && _clickedShip != null && _clickedShip.IsWarpGate && ConfigData.Configuration.UserSide == ConfigData.Configuration.HumanSide;
-        private bool HasHealCommandInput() => Input.GetMouseButtonUp(RightClick) && _clickedShip != null && _clickedShip.IsBeehive && ConfigData.Configuration.UserSide == ConfigData.Configuration.BeeSide;
+        private bool HasFullRetreatCommandInput() => _rightMouseButtonUp && _clickedShip != null && _clickedShip.IsWarpGate && ConfigData.Configuration.UserSide == ConfigData.Configuration.HumanSide;
+        private bool HasHealCommandInput() => _rightMouseButtonUp && _clickedShip != null && _clickedShip.IsBeehive && ConfigData.Configuration.UserSide == ConfigData.Configuration.BeeSide;
         private bool HasEitherControlKey() => Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl);
 
         public bool HasPauseInput()

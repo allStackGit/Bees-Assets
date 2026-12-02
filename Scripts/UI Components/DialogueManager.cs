@@ -194,7 +194,11 @@ public class DialogueManager : MonoBehaviour
             // Let the existing continue-button event own its own click.
             if (ContinueButton != null && target.IsChildOf(ContinueButton.transform))
                 return true;
-            return !target.IsChildOf(DialogueBox.transform);
+            if (target.IsChildOf(DialogueBox.transform)) return false;
+            if (target.name == "Modal Input Blocker" ||
+                ExecuteEvents.GetEventHandler<IPointerClickHandler>(hit.gameObject) != null ||
+                hit.gameObject.GetComponentInParent<Selectable>() != null) return true;
+            // A passive background image should not swallow a dialogue click.
         }
         return false;
     }

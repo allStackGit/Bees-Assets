@@ -48,7 +48,24 @@ namespace Assets.Scripts.UIComponents
             {
                 ActionBox = SquadActionBoxUI.GetComponent<SquadActionBox>();
                 Codex.SetupCodex();
-                //Settings.SetupSettings(Stage);
+                // The authored settings button was disabled in the Space scene.
+                // Re-enable the existing control and bind it to this menu owner.
+                foreach (Button button in MenuContainer.GetComponentsInChildren<Button>(true))
+                {
+                    if (button.gameObject.name != "Settings Button") continue;
+                    button.onClick = new Button.ButtonClickedEvent();
+                    button.onClick.AddListener(GoToSettings);
+                    TMP_Text label = button.GetComponentInChildren<TMP_Text>(true);
+                    if (label != null) label.text = "Options and Controls";
+                    button.gameObject.SetActive(true);
+                    break;
+                }
+                if (ConfigData.IsTestingLevel && ExitToMainMenuButton != null)
+                {
+                    TMP_Text label = ExitToMainMenuButton.GetComponentInChildren<TMP_Text>(true);
+                    if (label != null) label.text = "Back to Menu";
+                    ExitToMainMenuButton.SetActive(true);
+                }
                 
                 if (ConfigData.CurrentGameMode != ConfigData.GameModes.FreePlay && ConfigData.CurrentGameMode != ConfigData.GameModes.FishTank)
                 {
