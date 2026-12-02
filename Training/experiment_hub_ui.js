@@ -5419,6 +5419,8 @@ document.addEventListener('DOMContentLoaded', () => {
     // reports. These project-specific choices only prioritize chart series,
     // not receipt content, stopping, checkpoint selection or training.
     const evaluationChartOptions={
+        bees_native:[['score_rate','Draw-adjusted score'],['timeout_rate','Timeout rate'],
+            ['draw_count','Draws']],
         tinybrains:[
             ['score_rate','Draw-adjusted score'],
             ['win_count','Wins'],['loss_count','Losses'],['draw_count','Draws'],
@@ -5440,7 +5442,7 @@ document.addEventListener('DOMContentLoaded', () => {
     function renderEvaluationChartOptions(preferences) {
         const selected=new Set(preferences===undefined
             ?project==='tinybrains'?['score_rate']
-                :project==='courier'?['survival_rate']:[]
+                :project==='courier'?['survival_rate']:project==='bees_native'?['score_rate','timeout_rate']:[]
             :preferences);
         const supported=evaluationChartOptions[project]||[];
         const names=new Set(supported.map(([name])=>name));
@@ -5542,8 +5544,10 @@ document.addEventListener('DOMContentLoaded', () => {
     function evaluationSuiteLabel(id,machines) {
         const match=project==='tinybrains'
             ?/^tinybrains_(nano|micro)_tiny_v(\d+)$/.exec(id):null;
+        const beesNames={bees_scripted_maps_v1:'Bees scripted benchmark — 4 cases',
+            bees_scripted_coverage_v2:'Bees scripted coverage — 48 cases'};
         const name=match?match[1][0].toUpperCase()+match[1].slice(1)+
-            ' · Tiny v'+match[2]+' — '+id:id;
+            ' · Tiny v'+match[2]+' — '+id:beesNames[id]||id;
         return name+(machines?.size?' ('+[...machines].join(', ')+')':'');
     }
     function fillEvaluationSuiteSelect(select,chosen=select.value,available=advertisedEvaluationSuites()) {
@@ -5820,7 +5824,9 @@ document.addEventListener('DOMContentLoaded', () => {
         $('hub-evaluation-available-suites').textContent=
             available.size+' agent-advertised suite(s)'+
             (localPending?' · '+localPending+' saved locally and awaiting agent advertisement':'')+
-            '. '+(running.length
+            '. '+(project==='bees_native'
+                ?'Bees checkpoint benchmarks run inside the reserved native job using a separate Unity player. Select the matching scripted evaluation profile in Design. '
+                :running.length
                 ?'Observed evaluator services: '+running.slice(0,4).join('; ')+'. '
                 :'No active evaluator scheduler confirmed for this project. ')+
             'You can select saved local suites now; native Start still requires a fresh agent advertisement of every selected suite. '+
@@ -5893,6 +5899,13 @@ document.addEventListener('DOMContentLoaded', () => {
             'colony_window_colony_extinctions','colony_mean_population',
             'active_training_time','job_cpu_cores','host_cpu_busy_pct',
         ],
+        bees_native:[
+            'mean_reward','mean_group_reward','mean_episode_steps',
+            'self_play_elo','self_play_win_rate','policy_loss','value_loss','policy_entropy',
+            'extrinsic_value_estimate','extrinsic_baseline_estimate',
+            'training_steps_this_job','ppo_updates_this_job','environment_steps_per_second',
+            'ppo_update_seconds','ppo_busy_fraction','job_cpu_cores','host_gpu_busy_pct',
+        ],
         tinybrains_rollout:[
             'ant_decisions_per_second','engine_steps_per_second',
             'job_cpu_cores','host_cpu_busy_pct',
@@ -5948,9 +5961,14 @@ document.addEventListener('DOMContentLoaded', () => {
         'benchmark_mean_steps_per_delivery','benchmark_gross_energy_per_step',
         'benchmark_mean_feedings','benchmark_mean_births',
         'terminal_rewards','episodes_ended','loss','policy_loss',
-        'value_loss','baseline_loss','entropy','local_elo','mean_reward'];
+        'value_loss','baseline_loss','entropy','local_elo','mean_reward',
+        'mean_group_reward','mean_episode_steps','self_play_elo','self_play_win_rate',
+        'policy_entropy','extrinsic_value_estimate','extrinsic_baseline_estimate',
+        'evaluation_win_rate','evaluation_score_rate','evaluation_timeout_rate'];
     const knownPerformanceMetrics=[
         'total_ppo_updates','update_wall_time','elapsed_training_seconds',
+        'training_steps_this_job','ppo_updates_this_job','environment_steps_per_second',
+        'ppo_update_seconds','ppo_busy_fraction','ppo_minibatches_per_second',
         'active_training_time',
         'pipeline_collection_work_share','pipeline_optimization_work_share',
         'pipeline_collection_dominant','pipeline_optimization_dominant',
@@ -6377,6 +6395,46 @@ document.addEventListener('DOMContentLoaded', () => {
         saveView();
         return true;
     }
+    function renderBeesEvaluationLibrary(configs) {
+        const mount=$('hub-evaluations-library');
+        if(!mount)return;
+        let panel=$('hub-bees-evaluation-library');
+        if(!panel) {
+            panel=document.createElement('div');
+            panel.id='hub-bees-evaluation-library';
+            panel.className='hub-standalone';
+            mount.append(panel);
+        }
+        panel.hidden=project!=='bees_native';
+        if(panel.hidden)return;
+        panel.replaceChildren();
+        const title=document.createElement('h3');
+        title.textContent='Bees checkpoint evaluations';
+        const note=document.createElement('p');
+        note.textContent='These independently seeded scripted benchmarks evaluate frozen ONNX checkpoints using a separate Unity player within the training job’s resource reservation. No external evaluator timer is needed. Configure the profile, matches, seed and checkpoint monitoring in a saved Design revision. Results appear in Monitor and Compare.';
+        panel.append(title,note);
+        const available=advertisedEvaluationSuites();
+        for(const id of ['bees_scripted_maps_v1','bees_scripted_coverage_v2']) {
+            const line=document.createElement('p');
+            line.textContent=evaluationSuiteLabel(id,available.get(id))+
+                (available.has(id)?' — available':' — no connected adapter advertises this suite');
+            panel.append(line);
+        }
+        for(const config of configs.slice().reverse()) {
+            const line=document.createElement('div');
+            line.className='hub-controls';
+            const params=config.parameters||{};
+            const status=document.createElement('span');
+            status.textContent=config.name+' · revision '+config.revision+' · '+
+                (params.evaluation_profile||'off')+' · '+
+                (config.evaluation_monitor?'checkpoint monitoring configured':'no checkpoint monitoring');
+            line.append(status,button('Configure evaluation in Design',()=>{
+                if(editSavedConfiguration(config))selectTab('design');
+            }));
+            panel.append(line);
+        }
+        if(!configs.length)panel.append(document.createTextNode('Save a Bees Design configuration first.'));
+    }
     function display() {
         if(!state)return;
         const current=primaryProject(project);
@@ -6387,6 +6445,7 @@ document.addEventListener('DOMContentLoaded', () => {
         project=projects.some(p=>p.id===current)?current:
             projects.some(p=>p.id===fallback)?fallback:projects[0]?.id||fallback;
         $('hub-project').value=project;
+        document.documentElement.dataset.hubSelectedProject=project;
         renderJobMetricSelection();
         $('hub-copy-bees-form').hidden=project!=='bees';
         $('hub-config-evaluation').hidden=project==='bees';
@@ -6395,6 +6454,7 @@ document.addEventListener('DOMContentLoaded', () => {
         renderDesignEditor();
         $('hub-config-rows').replaceChildren();
         const configs=state.configurations.filter(c=>c.project_id===project);
+        renderBeesEvaluationLibrary(configs);
         for(const c of configs.slice().reverse()) {
             const tr=document.createElement('tr');
             cell(tr,c.name);cell(tr,projectName(project));cell(tr,c.revision);
