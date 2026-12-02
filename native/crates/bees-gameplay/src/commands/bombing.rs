@@ -49,6 +49,7 @@ pub struct NativeBombingActivation<'a> {
 pub struct NativeBombingTimerSnapshot {
     pub enemy_owner: SquadLifetime,
     pub enemy_alive: bool,
+    pub hivemind_controlled: bool,
     pub nearby_targets: Vec<(i64, i64)>,
     /// Populate only when need_retarget was true. This is the original
     /// enemy GetShips order and the actual live Bomb weapon metadata,
@@ -552,6 +553,7 @@ impl NativeBombingRun {
         owner: SquadLifetime,
         enemy_owner: SquadLifetime,
         enemy_alive: bool,
+        hivemind_controlled: bool,
         selection: &NativeCommandSelection,
         roster: &NativeSquadRoster,
         random: &mut RandomStream,
@@ -664,7 +666,7 @@ impl NativeBombingRun {
                         )?;
                         any_near |= near;
                         all_near &= near;
-                        if ship_type == 10 && near &&
+                        if ship_type == 10 && near && hivemind_controlled &&
                             !world.frozen_after_elimination {
                             world.queue_game_fire_barge_detonation(
                                 member.ship_id, command_outcome_id,

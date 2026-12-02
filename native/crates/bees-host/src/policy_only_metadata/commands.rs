@@ -54,8 +54,14 @@ impl NativePolicyOnlyMetadata {
         if enemy_alive && need_retarget {
             self.collect_bomb_activation(world, roster, owner, enemy, &mut retarget_weapons, &mut retarget_enemies)?;
         }
+        // Scripted queues can take over command selection without changing
+        // the source Squad.IsHiveMindControlled used by Fire Barges.
+        let hivemind_controlled = self.hivemind_squads.get(&owner).map_or_else(
+            || self.player.squads.get(&owner).is_some_and(|source| !source.user_controlled),
+            |source| source.hivemind_controlled,
+        );
         Ok(bees_gameplay::commands::NativeBombingTimerSnapshot { enemy_owner: enemy, enemy_alive,
-            nearby_targets, retarget_weapons, retarget_enemies })
+            hivemind_controlled, nearby_targets, retarget_weapons, retarget_enemies })
     }
 
     pub(super) fn live_charge_snapshot(&self, world: &CombatWorld, roster: &NativeSquadRoster,

@@ -2486,7 +2486,7 @@ impl NativeSquadCommandDirector {
                         snapshot.nearby_targets.dedup();
                         completed = bombing.on_poll(
                             world, timer, owner, snapshot.enemy_owner,
-                            snapshot.enemy_alive,
+                            snapshot.enemy_alive, snapshot.hivemind_controlled,
                             &command.selection, roster.ok_or(
                                 GameCommandError::MissingCombatSnapshot,
                             )?, random,
