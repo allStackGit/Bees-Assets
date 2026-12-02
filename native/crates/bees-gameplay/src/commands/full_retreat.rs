@@ -26,6 +26,9 @@ pub(super) struct FullRetreatRun {
     #[serde(default)]
     waiting_arrivals: Option<Vec<i64>>,
     warp_poll: ScaledTimer,
+    /// An overlap during Execute can register WaitToWarp before Timeout.
+    #[serde(default)]
+    wait_precedes_timeout: bool,
     /// Warp event settlement is idempotent across delivery boundaries.
     accounted_warps: HashSet<i64>,
     pub(super) earned_tsv: i64,
@@ -107,6 +110,7 @@ impl FullRetreatRun {
             gate_id, members, formation: squad.formation, participants,
             waiting_arrivals,
             warp_poll: ScaledTimer::new(WAIT_FOR_WARP_SECONDS, true, false),
+            wait_precedes_timeout: false,
             accounted_warps: HashSet::new(), earned_tsv: 0,
         };
         // Validate movement before moving reservations away from their old
@@ -116,6 +120,8 @@ impl FullRetreatRun {
         world.register_game_warp_participants(&run.participants, gate_id,
             previous.map(|prior| prior.gate_id))?;
         run.collect_arrivals(world);
+        run.wait_precedes_timeout = !ready && run.waiting_arrivals.as_ref()
+            .is_some_and(|waiting| !waiting.is_empty());
         if ready && run.complete_waiting_arrivals(world)? {
             run.warp_poll.cancel();
         }
@@ -243,7 +249,7 @@ impl FullRetreatRun {
     pub(super) fn advance(
         &mut self, world: &mut CombatWorld,
         random: &mut RandomStream,
-        command_poll: &mut Option<ScaledTimer>, dt: f32,
+        command_poll: &mut Option<ScaledTimer>, timeout: &mut Option<ScaledTimer>, dt: f32,
     ) -> Result<(Option<CommandFinishCause>, u64), GameCommandError> {
         if world.game_warp_gate_position(self.gate_id).is_none() {
             return Ok((Some(CommandFinishCause::WarpGateDestroyed), 0));
@@ -273,16 +279,36 @@ impl FullRetreatRun {
         // step so ship/reward/event ownership remains in one place.
         // Earlier waiting ships still use the recurring readiness poll.
         let new_contact = self.collect_arrivals(world);
-        if new_contact && world.game_warp_gate_ready(gate_id) {
-            if self.complete_waiting_arrivals(world)? {
-                self.warp_poll.cancel();
+        let contact_flush = new_contact && world.game_warp_gate_ready(gate_id);
+        if contact_flush && self.complete_waiting_arrivals(world)? {
+            self.warp_poll.cancel();
+            if self.all_departures_committed(world) {
+                return Ok((None, callbacks));
             }
-        } else if let Some(due) = self.warp_poll.begin_update(dt) {
-            callbacks += 1;
-            if world.game_warp_gate_ready(gate_id) && self.complete_waiting_arrivals(world)? {
-                self.warp_poll.cancel();
+        }
+
+        // Collider entries precede the scaled callbacks. If Execute
+        // registered Timeout before WaitToWarp, expiry stops the order
+        // before its readiness poll. Movement is registered after both.
+        if !self.wait_precedes_timeout && timeout_due(timeout, dt) {
+            return Ok((Some(CommandFinishCause::Timeout), callbacks));
+        }
+        if !contact_flush {
+            if let Some(due) = self.warp_poll.begin_update(dt) {
+                callbacks += 1;
+                let flushed = world.game_warp_gate_ready(gate_id) &&
+                    self.complete_waiting_arrivals(world)?;
+                self.warp_poll.finish_update(due);
+                if flushed {
+                    self.warp_poll.cancel();
+                    if self.all_departures_committed(world) {
+                        return Ok((None, callbacks));
+                    }
+                }
             }
-            self.warp_poll.finish_update(due);
+        }
+        if self.wait_precedes_timeout && timeout_due(timeout, dt) {
+            return Ok((Some(CommandFinishCause::Timeout), callbacks));
         }
         if let Some(due) = command_poll.as_mut()
             .and_then(|timer| timer.begin_update(dt)) {
@@ -293,6 +319,18 @@ impl FullRetreatRun {
         }
         Ok((None, callbacks))
     }
+
+    fn all_departures_committed(&self, world: &CombatWorld) -> bool {
+        self.participants.iter().all(|&id|
+            world.game_warp_participant_committed(id, self.gate_id))
+    }
+}
+
+fn timeout_due(timeout: &mut Option<ScaledTimer>, dt: f32) -> bool {
+    let Some(timer) = timeout.as_mut() else { return false; };
+    let Some(due) = timer.begin_update(dt) else { return false; };
+    timer.finish_update(due);
+    true
 }
 
 pub(super) fn retreat_tsv_after_warp(

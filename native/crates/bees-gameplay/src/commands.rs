@@ -2092,19 +2092,11 @@ impl NativeSquadCommandDirector {
         let mut asteroid_depleted_by_command = false;
         for (&owner, command) in self.active.iter_mut() {
             if let Some(retreat) = command.full_retreat.as_mut() {
-                let (mut finished, callbacks) = retreat.advance(
-                    world, random, &mut command.command_poll, dt,
+                let (finished, callbacks) = retreat.advance(
+                    world, random, &mut command.command_poll, &mut command.timeout, dt,
                 )?;
                 self.measurements.command_timer_callbacks += callbacks;
-                if finished.is_none() {
-                    if let Some(timeout) = command.timeout.as_mut() {
-                        if let Some(due) = timeout.begin_update(dt) {
-                            self.measurements.timeout_callbacks += 1;
-                            timeout.finish_update(due);
-                            finished = Some(CommandFinishCause::Timeout);
-                        }
-                    }
-                }
+                self.measurements.timeout_callbacks += u64::from(finished == Some(CommandFinishCause::Timeout));
                 if let Some(cause) = finished {
                     self.completed_scratch.push((owner, cause));
                 }
