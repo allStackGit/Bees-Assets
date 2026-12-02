@@ -113,18 +113,20 @@ class EpisodeMetrics:
             combats = [row for row in side_rows if isinstance(row.get("combat"), dict)]
             aims = [row["aim"] for row in side_rows if isinstance(row.get("aim"), dict)]
 
-            def paired(records, numerator, denominator, name, unit="ratio"):
+            def paired(records, numerator, denominator, name, unit="ratio", sample_name=None):
                 pairs = [(number(row.get(numerator)), count(row.get(denominator)))
                          for row in records]
                 pairs = [(n, d) for n, d in pairs if n is not None and d is not None]
                 if pairs:
-                    ratio(key(name), sum(n for n, _ in pairs),
-                          sum(d for _, d in pairs), unit)
+                    samples = sum(d for _, d in pairs)
+                    ratio(key(name), sum(n for n, _ in pairs), samples, unit)
+                    emit(key(sample_name or name + "_samples"), samples, "count")
 
             shot_rows = [row for row in combats if count(row["combat"].get("shots")) is not None]
             if shot_rows:
                 shots = sum(row["combat"]["shots"] for row in shot_rows)
                 emit(key("shots"), shots, "count")
+                emit(key("shot_episode_samples"), len(shot_rows), "count")
                 ratio(key("shots_per_episode"), shots, len(shot_rows), "scalar")
             hit_rows = []
             for row in shot_rows:
@@ -171,9 +173,5 @@ class EpisodeMetrics:
                     emit(key("mean_" + field), sum(values) / len(values))
                     emit(key(field + "_samples"), len(values), "count")
             paired(aims, "shot_distance_sum", "shot_distance_samples",
-                   "mean_shot_distance", "scalar")
-            distances = [count(row.get("shot_distance_samples")) for row in aims]
-            distances = [v for v in distances if v is not None]
-            if distances:
-                emit(key("shot_distance_samples"), sum(distances), "count")
+                   "mean_shot_distance", "scalar", "shot_distance_samples")
         return result
