@@ -2773,9 +2773,11 @@ class ExperimentHub {
             // Raw sufficient statistics are internal to the history and
             // source archives, not user-facing progress or selectable metrics.
             const {bees_gameplay,...displayLive}=live||{};
+            const latest=this.progressHistory.latestBees(job.id);
+            if(displayLive.progress&&latest?.source_modified_at===displayLive.progress.source_modified_at&&latest.metric_weights)
+                displayLive.progress={...displayLive.progress,metric_weights:latest.metric_weights};
             let final=job.final_progress;
             if(final) {
-                const latest=this.progressHistory.latestBees(job.id);
                 const matched=latest?.source_modified_at===final.source_modified_at;
                 final={...final,metrics:matched?latest.metrics:withoutGameplay(final.metrics),
                     ...(matched&&latest.metric_weights?{metric_weights:latest.metric_weights}:{})};
@@ -6876,8 +6878,7 @@ class ExperimentHub {
                 progress:progressAccepted?(()=>{
                     if(!['bees_native','bees_rollout'].includes(job.project_id))return chartProgress;
                     const latest=this.progressHistory.latestBees(job.id);
-                    return {...chartProgress,metrics:latest?.metrics||withoutGameplay(chartProgress.metrics),
-                        ...(latest?.metric_weights?{metric_weights:latest.metric_weights}:{})};
+                    return {...chartProgress,metrics:latest?.metrics||withoutGameplay(chartProgress.metrics)};
                 })():previousProgress,
                 ...(['bees_native','bees_rollout'].includes(job.project_id)?(()=>{
                     const prior=previousTelemetry?.dispatch_id===item.dispatch_id?
