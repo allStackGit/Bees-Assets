@@ -35,7 +35,8 @@ internal static class RlEpisodeRecordWriter
     private static readonly string[] AimFields =
     {
         "samples", "error_sum_deg", "within_5deg",
-        "first_fire_distance", "first_hit_distance", "shot_distance_samples", "shot_distance_sum"
+        "first_fire_distance", "first_hit_distance", "shot_distance_samples", "shot_distance_sum",
+        "turret_alignment_samples", "turret_aligned"
     };
     private static readonly string[] DecisionAimFields =
     {
