@@ -660,10 +660,6 @@ impl NativePolicyOnlyMetadata {
         } {
             return Err(Error::InvalidScriptedState);
         }
-        if self.navigation_scheduler.as_ref()
-            .is_some_and(|scheduler| scheduler.busy_workers() != 0) {
-            return Err(Error::InvalidTimer);
-        }
         if !saved.chase_elapsed_seconds.is_finite() ||
             saved.chase_elapsed_seconds < 0.0 ||
             (!saved.scripted_queues.is_empty() && saved.scripted_retry_ticks == 0) {
