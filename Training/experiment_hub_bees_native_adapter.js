@@ -35,7 +35,7 @@ function fileHash(source) {
     }finally{fs.closeSync(fd);}
     return digest.digest('hex');
 }
-function trustedFile(raw,description,executable=false) {
+function trustedFile(raw,description,executable=false,preservePath=false) {
     if(typeof raw!=='string'||!path.isAbsolute(raw)||!SAFE_PATH.test(raw))
         throw Error(description+' requires a safe, absolute installed path.');
     const resolved=fs.realpathSync(raw);
@@ -43,7 +43,8 @@ function trustedFile(raw,description,executable=false) {
     const stat=fs.statSync(resolved);
     if(!stat.isFile()||(executable&&(stat.mode&0o111)===0))
         throw Error(description+' is not a usable installed file.');
-    return resolved;
+    // Python virtual environments depend on the invoked executable path.
+    return preservePath?raw:resolved;
 }
 function jobPath(artifacts,context) {
     const id=context?.job_id,root=context?.artifact_lineage_root_id;
@@ -182,7 +183,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
         artifacts===project||artifacts.startsWith(project+path.sep)||
         project.startsWith(artifacts+path.sep))
         throw Error('Bees native artifacts must be outside the Unity checkout.');
-    const python=trustedFile(pythonPath,'Bees native Python',true);
+    const python=trustedFile(pythonPath,'Bees native Python',true,true);
     const worker=trustedFile(workerExecutable,'Bees Linux dedicated worker',true);
     // Native Hub source is captured once at enrollment using the same
     // immutable, content-addressed package used by Bees' legacy control
@@ -216,7 +217,8 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
         trainer,JSON.stringify(paths)],
         {cwd:project,timeout:20000,encoding:'utf8',windowsHide:true,maxBuffer:16384});
     if(probe.error||probe.status!==0)
-        throw Error('Bees native adapter requires an installed Python 3.10 ML-Agents 1.1.0 learner with PyTorch and TensorBoard.');
+        throw Error('Bees native Python/trainer probe failed: '+
+            String(probe.error?.message||probe.stderr||probe.stdout||probe.status).trim().slice(-1600));
     const defaults=JSON.parse(String(probe.stdout||'').trim().split(/\r?\n/).at(-1));
     const hyperFields=trainerSettings.fields(protocol,defaults);
     const key=wanKeyPath?privateKey(wanKeyPath):null;
