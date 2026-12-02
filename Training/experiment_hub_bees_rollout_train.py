@@ -15,7 +15,9 @@ import os
 import signal
 import socket
 import subprocess
+import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 import re
 import sys
@@ -24,6 +26,7 @@ import uuid
 from experiment_hub_bees_native_train import require_file, verify_pinned_runtime
 from bees_unity_port_reservation import reserve_base_port
 from bees_unity_worker_runtime import StagedUnityPlayer
+from bees_hub_episode_metrics import EpisodeMetrics
 
 SHA = re.compile(r"^[0-9a-f]{64}$")
 FIELDS = {
@@ -299,12 +302,42 @@ def main(argv=None) -> int:
     root = Path(job["output_root"])
     base_port, port_lock = reserve_base_port(root, job["job_id"], job["envs"])
     player = None
+    telemetry_stop = threading.Event()
+    telemetry_thread = None
+    episode_root = root / "rollout-logs"
+    episode_root.mkdir(mode=0o700, exist_ok=True)
+    episode_metrics = EpisodeMetrics(episode_root)
+
+    def report_episodes():
+        # Observational only: a telemetry error must not stop simulation.
+        while True:
+            try:
+                metrics = episode_metrics.refresh()
+                if metrics:
+                    report = {
+                        "schema_version": 1, "source": "hub-metrics-v1",
+                        "experiment_id": job["job_id"], "segment_id": "simulation",
+                        "source_modified_at": datetime.now(timezone.utc).isoformat(
+                            timespec="milliseconds").replace("+00:00", "Z"),
+                        # Actor episode count is not the learner's environment step count.
+                        "steps_completed": episode_metrics.total, "metrics": metrics,
+                    }
+                    temp = root / "progress.tmp"
+                    temp.write_text(json.dumps(report, allow_nan=False), encoding="utf-8")
+                    os.replace(temp, root / "progress.json")
+            except (OSError, ValueError, RuntimeError) as error:
+                print("[Bees actor telemetry] " + str(error), file=sys.stderr, flush=True)
+            if telemetry_stop.wait(5):
+                return
+
     try:
         player = StagedUnityPlayer(Path(job["game_binary"]), root)
         live_binary = player.start(job["game_payload_sha256"])
         # The learner's RunOptions travel with the broker; actor logs must
         # use this machine's private Hub artifact directory.
-        os.environ["BEES_TRAINING_LOG_DIR"] = str(root / "rollout-logs")
+        os.environ["BEES_TRAINING_LOG_DIR"] = str(episode_root)
+        telemetry_thread = threading.Thread(target=report_episodes, daemon=True)
+        telemetry_thread.start()
         actor_argv = [
             "--actor-key", "hub-" + job["learner_job_id"] + "-" + str(job["slot"]),
             "--envs", str(job["envs"]),
@@ -335,6 +368,9 @@ def main(argv=None) -> int:
         from bees_elastic_wan_actor_worker import main as run_actor
         return run_actor(actor_argv)
     finally:
+        telemetry_stop.set()
+        if telemetry_thread is not None:
+            telemetry_thread.join(timeout=6)
         try:
             if player is not None:
                 player.close()
