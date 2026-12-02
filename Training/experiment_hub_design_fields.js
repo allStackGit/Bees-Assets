@@ -344,6 +344,7 @@ function validateCatalog(raw,installed=[],approved={}) {
             wan_key_fingerprint:entry.wan_key_fingerprint,
             wan_forward_managed:entry.wan_forward_managed===true,
             cuda_enabled:entry.cuda_enabled===true,
+            metric_catalog:metricCatalog(entry.metric_catalog),
             ...(entry.wan_forward_managed===true
                 ?{wan_target_machine_id:entry.wan_target_machine_id}:{})};
     }
