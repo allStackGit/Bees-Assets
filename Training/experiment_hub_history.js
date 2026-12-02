@@ -127,6 +127,8 @@ class ProgressHistory {
                 Date.parse(previous.source_modified_at))return false;
         point.break_before=Boolean(previous&&(
             point.segment_id!==previous.segment_id||
+            (point.metrics?.bees_raw_epoch&&previous.metrics?.bees_raw_epoch&&
+                point.metrics.bees_raw_epoch.value!==previous.metrics.bees_raw_epoch.value)||
             (Number.isSafeInteger(point.steps_completed)&&
                 Number.isSafeInteger(previous.steps_completed)&&
                 point.steps_completed<previous.steps_completed)||
@@ -196,6 +198,19 @@ class ProgressHistory {
                     String(error.message||error).slice(0,100);
             }
         }
+    }
+    latestBees(jobId) {
+        const entry=this.byJob.get(jobId);
+        if(!entry||!['bees_native','bees_rollout'].includes(entry.project_id))return null;
+        const points=entry.points;
+        const latest=points.at(-1);
+        if(!latest)return null;
+        // Same interval boundaries as Compare, not a second rolling window.
+        let prior=null;
+        for(let i=points.length-2;i>=0;i--) {
+            if(points[i].metrics?.bees_raw_epoch) {prior=points[i];break;}
+        }
+        return chartGameplayPoints(prior?[prior,latest]:[latest]).at(-1);
     }
     snapshot(projectId,knownJobs) {
         const known=new Set(knownJobs.filter(j=>j.project_id===projectId)
