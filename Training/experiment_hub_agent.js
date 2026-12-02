@@ -336,6 +336,10 @@ async function main() {
             evaluatorObservation={at:tick,value:evaluatorHealth(id)};
         Object.assign(advertisement,evaluatorObservation.value);
     };
+    // A pending selection must be acknowledged by the coordinator before
+    // activation. Its subsequent offer list is the admission barrier:
+    // already reserved old-release groups may finish on their exact pins.
+    let beesActivationApproved=false;
     let active=false,executingNative=false,busyHeartbeat=null,
         normalHeartbeat=null,stopping=false,reconnectTimer=null,
         reconnectDelay=2500,last='initial',receipts=[],pendingReports=[],pendingGpuReports=[],
@@ -352,7 +356,8 @@ async function main() {
         artifactSync=work;
     };
     const nativeOwned=()=>Boolean(executor?.supervisor.snapshot().some(entry=>
-        !['finished','failed','stopped'].includes(entry.state)));
+        !['finished','failed','stopped'].includes(entry.state)||entry.quarantined_at)||
+        executor?.supervisor.gpuProbeCleanupPending?.());
     const poll=async(expedite=false)=>{
         if(stopping)return;
         if(executor) {
@@ -383,6 +388,18 @@ async function main() {
         refreshEvaluatorObservation();
         active=true;
         try{
+            // Check locally selected Unity releases only between native
+            // directives. Flush terminal reports before replacing adapters.
+            // No unrelated service or supervisor is restarted.
+            if(executor&&!once) {
+                const changed=executor.refreshBeesRelease({
+                    allowActivation:beesActivationApproved&&
+                        !pendingReports.length&&!pendingGpuReports.length&&
+                        !pendingEvaluatorReports.length&&!pendingRemoteRestart,
+                });
+                Object.assign(advertisement,executor.advertisement());
+                if(changed)console.log('[experiment-hub-agent] Activated selected immutable Bees Unity release.');
+            }
             const restartAwaitingReceipt=pendingRemoteRestart;
             // Track the normal request separately from the native command.
             // SIGTERM must not send a sign-off while this request can still
@@ -399,6 +416,13 @@ async function main() {
             pendingReports=[];
             pendingGpuReports=[];
             pendingEvaluatorReports=[];
+            const releaseStatus=advertisement.design_catalog?.bees_native||
+                advertisement.design_catalog?.bees_rollout;
+            beesActivationApproved=Boolean(releaseStatus&&
+                ['pending','failed'].includes(releaseStatus.activation_status)&&
+                Array.isArray(response.lease_offers)&&response.lease_offers.every(offer=>
+                    typeof offer.project_id==='string'&&
+                    !['bees_native','bees_rollout'].includes(offer.project_id)));
             // A shutdown requested while this HTTP call was pending cannot
             // execute a newly offered native Start or evaluator directive.
             // The replacement owner must reconcile any durable offer.
@@ -449,7 +473,8 @@ async function main() {
                     // promptly. An empty receipt inspection can wait until the
                     // next regular heartbeat, which bounds follow-up traffic.
                     const releasedInspect=orders[0].action==='inspect'&&orders[0].lease.status==='released';
-                    if(expedite&&(releasedInspect?(result?.evaluation||result?.evaluations?.length):
+                    if(expedite&&(releasedInspect?(result?.evaluation||result?.evaluations?.length||
+                        result?.bees_checkpoint_evaluation||result?.evaluation_failures?.length):
                         gpuResult||orders[0].action==='start'||
                         orders[0].refresh_native_observation===true||
                         ['stop_requested','finished','failed','stopped'].includes(result?.state)))
@@ -492,6 +517,7 @@ async function main() {
             if(reconnectTimer)clearTimeout(reconnectTimer);
             reconnectTimer=null;
         }catch(error){
+            beesActivationApproved=false;
             const message=String(error.message||error);
             if(last!==message)console.error('[experiment-hub-agent] '+message);
             last=message;

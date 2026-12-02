@@ -18,8 +18,44 @@ const {evaluationPolicy,monitoringPolicy,compatibleMonitoringStop,activeEvaluati
 const {ProgressHistory}=require('./experiment_hub_history');
 const {EvaluationHistory}=require('./experiment_hub_evaluation_history');
 const {validateCatalog,supportsDesign}=require('./experiment_hub_design_fields');
+const {validateEnvironmentArgs}=require('./experiment_hub_bees_environment');
+const beesTrainerSettings=require('./experiment_hub_bees_hyperparameters');
 const {ObservationArchive}=require('./experiment_hub_observations');
 const {ThroughputHistory}=require('./experiment_hub_throughput');
+function supportsJobRuntime(machine,job) {
+    if(job?.project_id==='bees_rollout') {
+        const approved=machine?.design_catalog?.bees_rollout;
+        const frozen=job.frozen_parameters||{};
+        return ['linux','win32'].includes(machine?.agent_platform)&&
+            (!approved?.activation_status||approved.activation_status==='active'||
+                Boolean(job.lease_id))&&
+            machine?.installed_projects?.includes('bees_rollout')&&
+            approved?.worker_sha256===frozen.worker_sha256&&
+            approved?.worker_payload_sha256===frozen.worker_payload_sha256&&
+            approved?.wan_release_sha256===frozen.wan_release_sha256&&
+            approved?.trainer_sha256===frozen.trainer_sha256&&
+            approved?.runtime_version===frozen.runtime_version&&
+            approved?.wan_key_fingerprint===frozen.wan_key_fingerprint;
+    }
+    if(job?.project_id==='bees_native') {
+        const pinned=machine?.design_catalog?.bees_native;
+        return machine?.agent_platform==='linux'&&
+            (!pinned?.activation_status||pinned.activation_status==='active'||
+                Boolean(job.lease_id))&&
+            machine?.installed_projects?.includes('bees_native')&&
+            beesTrainerSettings.supports(pinned,job.frozen_parameters?.hyperparameters||{})&&
+            pinned?.worker_sha256===job.frozen_parameters?.worker_sha256&&
+            pinned?.trainer_sha256===job.frozen_parameters?.trainer_sha256&&
+            pinned?.runtime_version===job.frozen_parameters?.runtime_version&&
+            SHA256.test(String(job.frozen_parameters?.worker_payload_sha256||''))&&
+            pinned?.worker_payload_sha256===job.frozen_parameters.worker_payload_sha256&&
+            ((job.frozen_parameters?.wan_actors||0)===0||
+                pinned?.wan_release_sha256===job.frozen_parameters.wan_release_sha256)&&
+            ((job.frozen_parameters?.wan_actors||0)===0||
+                pinned?.wan_key_fingerprint===job.frozen_parameters.wan_key_fingerprint);
+    }
+    return supportsTinyBrainsProfile(machine,job);
+}
 const ID = /^[a-z][a-z0-9_-]{0,47}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const SHA256 = /^[0-9a-f]{64}$/;
@@ -520,6 +556,76 @@ function tinyBrainsDesignParameters(parameters) {
 // Validate the persisted capability pin at configuration save and job freeze,
 // not only during placement. A stale Design page must not queue jobs that can
 // never be admitted by a worker supporting the requested PPO overrides.
+function validateBeesNativeDefinition(projectId,parameters,resources=null) {
+    if(projectId!=='bees_native')return;
+    const keys=new Set(['max_steps','envs','seed','device','hyperparameters',
+        'environment_args','worker_sha256','trainer_sha256','runtime_version',
+        'evaluation_profile','evaluation_matches','evaluation_seed','batch_inference','checkpoint_interval',
+        'wan_actors','wan_key_fingerprint','worker_payload_sha256',
+        'wan_release_sha256']);
+    if(!object(parameters)||Object.keys(parameters).some(key=>!keys.has(key))||
+        !SHA256.test(String(parameters.worker_sha256||''))||
+        !SHA256.test(String(parameters.worker_payload_sha256||''))||
+        !SHA256.test(String(parameters.trainer_sha256||''))||
+        !SHA256.test(String(parameters.runtime_version||''))||
+        !Number.isSafeInteger(parameters.max_steps)||
+        parameters.max_steps<1000||parameters.max_steps>100000000000||
+        !Number.isSafeInteger(parameters.envs)||
+        parameters.envs<1||parameters.envs>64||
+        !Number.isSafeInteger(parameters.seed)||
+        parameters.seed<0||parameters.seed>2147483647||
+        !['cpu','cuda'].includes(parameters.device))
+        throw Error('Bees native jobs require the complete Unity worker content and MA-POCA trainer pins, 1,000–100 billion steps, 1–64 environments, a seed and a CPU/ROCm device. Re-save an older Design using its current approved build.');
+    const actors=parameters.wan_actors??0;
+    if(!Number.isSafeInteger(actors)||actors<0||actors>8||
+        actors>0&&(!SHA256.test(String(parameters.wan_key_fingerprint||''))||
+            !SHA256.test(String(parameters.worker_payload_sha256||''))||
+            !SHA256.test(String(parameters.wan_release_sha256||'')))||
+        actors===0&&parameters.wan_key_fingerprint!==undefined&&
+            !SHA256.test(String(parameters.wan_key_fingerprint)))
+        throw Error('Bees WAN actors require a private key fingerprint and a frozen 1–8 machine capacity.');
+    if(parameters.checkpoint_interval!==undefined&&
+        (!Number.isSafeInteger(parameters.checkpoint_interval)||
+         parameters.checkpoint_interval<1000||parameters.checkpoint_interval>100000000000))
+        throw Error('Bees checkpoint interval must be 1,000–100 billion steps.');
+    if(typeof (parameters.batch_inference??true)!=='boolean')
+        throw Error('Bees native batched inference preference must be a boolean.');
+    if(!['off','scripted-maps-v1','scripted-coverage-v2'].includes(parameters.evaluation_profile??'off')||
+        !Number.isSafeInteger(parameters.evaluation_matches??8)||
+        (parameters.evaluation_matches??8)<1||
+        (parameters.evaluation_matches??8)>100||
+        !Number.isSafeInteger(parameters.evaluation_seed??parameters.seed)||
+        (parameters.evaluation_seed??parameters.seed)<0||
+        (parameters.evaluation_seed??parameters.seed)>2147483647)
+        throw Error('Native Bees scripted benchmark requires a supported profile, independent seed and 1–100 matches per scenario.');
+    validateEnvironmentArgs(parameters.environment_args??[]);
+    beesTrainerSettings.validate(parameters.hyperparameters??{});
+    if(resources!==null) {
+        if(parameters.envs>resources.cpus||
+            (parameters.device==='cuda'
+                ?resources.gpu_count!==1||resources.gpu_mode!=='exclusive'
+                :resources.gpu_count!==0))
+            throw Error('Bees native environment count must fit the CPU claim, with exactly one exclusive GPU for ROCm or no GPU for CPU.');
+    }
+}
+// Intermediate and final Bees scripted benchmarks share one frozen suite.
+function validateBeesFinalEvaluation(projectId,parameters,configuration) {
+    if(projectId!=='bees_native')return;
+    const monitor=monitoringPolicy(configuration.evaluation_monitor);
+    const stop=evaluationPolicy(configuration.evaluation_stop);
+    if(!monitor&&!stop)return;
+    const suite=parameters.evaluation_profile==='scripted-maps-v1'
+        ?'bees_scripted_maps_v1':parameters.evaluation_profile==='scripted-coverage-v2'
+            ?'bees_scripted_coverage_v2':null;
+    const cases=parameters.evaluation_profile==='scripted-maps-v1'?4:
+        parameters.evaluation_profile==='scripted-coverage-v2'?48:0;
+    for(const rule of [monitor,stop].filter(Boolean)) {
+        if(!suite||rule.all_of||rule.suite_id!==suite)
+            throw Error('Bees evaluation policy must select the saved scripted profile.');
+        if(rule.min_trials>cases*(parameters.evaluation_matches??8))
+            throw Error('Bees evaluation policy requests more trials than the frozen suite provides.');
+    }
+ }
 // Persisted TinyBrains authoring metadata originates exclusively from a
 // bounded, authenticated agent report. Offline catalogues may define drafts,
 // but may never prove execution readiness or reserve native resources.
@@ -741,7 +847,10 @@ function independentSequenceComplete(job) {
         job.evaluation_stop,job.dispatch_id);
 }
 function checkpointContinuationComplete(job) {
-    if(!['courier','tinybrains'].includes(job?.project_id))return false;
+    if(!['courier','tinybrains','bees_native'].includes(job?.project_id))return false;
+    if(job.project_id==='bees_native')
+        return job.status==='finished'&&job.checkpoint_ready_verified===true||
+            job.status==='stopped'&&job.checkpoint_stop_verified===true;
     return job.status==='finished'
         ?job.checkpoint_ready_verified===true||
             job.checkpoint_proof_required!==true
@@ -821,7 +930,7 @@ function verifiedTinyBrainsTerminal(job) {
             job.checkpoint_stop_verified===true)&&
         SHA256.test(String(job.checkpoint_model_sha256||''));
 }
-function missingFinalEvaluationRules(job) {
+function missingFinalEvaluationRules(job,allowOwnedBeesTerminal=false) {
     if(job.evaluation_monitor?.include_final===false&&!job.evaluation_stop)return [];
     // A regression Stop is not a successful training sequence and cannot
     // authorize promotion/continuation. It can still request an evaluation
@@ -832,7 +941,8 @@ function missingFinalEvaluationRules(job) {
         job.evaluation_regression_stop_evidence?.dispatch_id===job.dispatch_id&&
         SHA256.test(String(job.evaluation_regression_stop_evidence?.checkpoint_sha256||''))&&
         Boolean(job.stop_requested_at);
-    if((!job.capacity_released_at&&!verifiedTinyBrainsTerminal(job))||
+    if((!job.capacity_released_at&&!verifiedTinyBrainsTerminal(job)&&
+        !(allowOwnedBeesTerminal&&job.project_id==='bees_native'))||
         !checkpointContinuationComplete(job)||
         !(independentSequenceComplete(job)||regressionStopped)||
         !SHA256.test(job.checkpoint_model_sha256||''))return [];
@@ -929,8 +1039,15 @@ function finalEvaluationPending(snapshot,job,observedAt,history) {
     }
     return observedAt<deadline;
 }
-function retainFinalEvaluations(job,report) {
-    const rules=missingFinalEvaluationRules(job);
+function beesEvaluationArchivePending(job,observedAt) {
+    if(job.project_id!=='bees_native'||
+        !(job.bees_evaluation_failure_pending===true||job.bees_evaluation_history_pending===true)||
+        !['finished','stopped','failed'].includes(job.status))return false;
+    const at=Date.parse(job.capacity_released_at||job.execution_updated_at);
+    return Number.isFinite(at)&&observedAt<at+FINAL_EVALUATION_GRACE_MS;
+}
+function retainFinalEvaluations(job,report,allowOwnedBeesTerminal=false) {
+    const rules=missingFinalEvaluationRules(job,allowOwnedBeesTerminal);
     if(!rules.length||report.checkpoint_model_sha256!==job.checkpoint_model_sha256)return false;
     const policy=activeEvaluation(job);
     const raw=policy.all_of?report.evaluations:report.evaluation?[report.evaluation]:[];
@@ -980,8 +1097,116 @@ function candidateEvaluationPolicy(job) {
 // Only compare policies that have actually been evaluated and remain the
 // exact bytes used for native checkpoint continuation. Training charts and
 // a checkpoint-ready flag alone cannot select a winning model.
+function validateBeesContinuation(parent,frozen) {
+    if((parent.frozen_parameters?.wan_actors||0)>0||
+        (frozen.wan_actors||0)>0) {
+        if(!(parent.frozen_parameters?.wan_actors>0&&frozen.wan_actors>0)||
+            parent.frozen_parameters.worker_payload_sha256!==frozen.worker_payload_sha256||
+            parent.frozen_parameters.wan_release_sha256!==frozen.wan_release_sha256||
+            parent.frozen_parameters.wan_key_fingerprint!==frozen.wan_key_fingerprint)
+            throw Error('WAN checkpoint continuation must keep identical Unity content and broker key across the original lineage.');
+    }
+    for(const key of ['worker_sha256','worker_payload_sha256','trainer_sha256','runtime_version','seed']) {
+        if(parent.frozen_parameters?.[key]!==frozen[key])
+            throw Error('Bees checkpoint continuation must preserve the approved Unity executable, learner runtime, trainer and seed: '+key);
+    }
+    // An inherited optimizer can retain its previous effective
+    // learning-rate and momentum state. Do not advertise a new
+    // PPO configuration as an exact checkpoint continuation.
+    const previous=parent.frozen_parameters?.hyperparameters||{};
+    const current=frozen.hyperparameters||{};
+    const hyperKeys=new Set([...Object.keys(previous),...Object.keys(current)]);
+    if([...hyperKeys].some(key=>previous[key]!==current[key]))
+        throw Error('Bees checkpoint continuation must preserve PPO hyperparameters. Queue a new independent trial to change optimizer settings.');
+}
+function beesWinnerOptimizer(parent,value) {
+    if(value.inherit_winner_optimizer!==true)return undefined;
+    if(parent?.project_id!=='bees_native')
+        throw Error('Winner optimizer inheritance is only supported for exact Bees Unity continuation.');
+    return {seed:parent.frozen_parameters.seed,
+        hyperparameters:copy(parent.frozen_parameters.hyperparameters||{})};
+}
+function beesWanJob(job) {
+    return job?.project_id==='bees_rollout'||
+        job?.project_id==='bees_native'&&job.frozen_parameters?.wan_actors>0;
+}
+// The winner's original immutable actor layout is the only layout implicitly
+// approved by candidate selection. No model can move to another learner host.
+function beesCandidateWanRequest(snapshot,parent,value) {
+    if(parent?.project_id!=='bees_native'||!parent.frozen_parameters?.wan_actors||
+        value.reuse_wan_group!==true)
+        throw Error('Confirm reuse of the winning Bees WAN learner and its original actor layout.');
+    const bundle=parent.resource_bundle;
+    if(!bundle||!UUID.test(String(bundle.id||'')))
+        throw Error('Winning Bees WAN candidate has no frozen resource bundle.');
+    const members=snapshot.jobs.filter(job=>job.resource_bundle?.id===bundle.id)
+        .sort((a,b)=>a.resource_bundle.index-b.resource_bundle.index);
+    if(!bundle||bundle.index!==1||bundle.size!==parent.frozen_parameters.wan_actors+1||
+        members.length!==bundle.size||members[0]?.id!==parent.id||
+        members.some((job,i)=>job.resource_bundle.index!==i+1||
+            job.resource_bundle.size!==members.length||
+            !ID.test(String(job.assigned_machine_id||''))||
+            (i>0&&(job.project_id!=='bees_rollout'||
+                job.frozen_parameters?.learner_job_id!==parent.id||
+                job.frozen_parameters?.slot!==i-1||
+                job.frozen_parameters?.lineage_root_id!==
+                    (parent.artifact_lineage_root_id||parent.id)||
+                ['wan_release_sha256','trainer_sha256','runtime_version',
+                    'wan_key_fingerprint'].some(key=>
+                        job.frozen_parameters[key]!==parent.frozen_parameters[key]))))||
+        new Set(members.map(job=>job.assigned_machine_id)).size!==members.length)
+        throw Error('Winning Bees WAN candidate lacks its complete original learner/actor membership.');
+    const request={confirm_queue:true,learner:{
+        configuration_id:value.configuration_id,expected_revision:value.expected_revision,
+        resources:resourceRequest(value.resources),machine_id:parent.assigned_machine_id,
+        continuation_of_job_id:parent.id,
+    },actors:members.slice(1).map(job=>({
+        machine_id:job.assigned_machine_id,resources:resourceRequest(job.resources),
+        envs:job.frozen_parameters.envs,device:job.frozen_parameters.device,
+    }))};
+    const released=members.every(job=>
+        ['finished','stopped','failed'].includes(job.status)&&job.capacity_released_at&&
+        snapshot.reservations.some(lease=>lease.id===job.lease_id&&
+            lease.job_id===job.id&&lease.project_id===job.project_id&&
+            lease.machine_id===job.assigned_machine_id&&
+            lease.issued_by==='experiment-hub'&&lease.status==='released'&&lease.released_at));
+    return {request,released};
+}
+function beesCandidateWanCapacityBlock(snapshot,group,session) {
+    if(!group.released)return 'Awaiting verified release of every original Bees WAN actor.';
+    const placements=[group.request.learner,...group.request.actors];
+    for(const placement of placements) {
+        if(!session.machine_ids.includes(placement.machine_id))
+            return 'Arm native automation on every winning Bees WAN machine.';
+        if(placement.resources.gpu_count>0&&!session.claim_exclusive_gpu)
+            return 'Bees WAN winner continuation awaits explicitly opted-in GPU claims.';
+        const machine=snapshot.machines.find(item=>item.id===placement.machine_id);
+        if(!machine||machine.status!=='connected'||machine.software_update_blocked||
+            !machine.native_preflight_passed)
+            return 'Awaiting the connected qualified Bees WAN machine '+placement.machine_id+'.';
+        if(snapshot.jobs.some(job=>beesWanJob(job)&&
+            job.assigned_machine_id===placement.machine_id&&
+            (!job.capacity_released_at||!['finished','stopped','failed','cancelled'].includes(job.status))))
+            return 'Awaiting release of the fixed Bees WAN broker/actor port on '+placement.machine_id+'.';
+        if(!resourcePlacements([machine],snapshot.reservations,
+            placement.resources)[0]?.capacity_fits)
+            return 'Awaiting Bees WAN continuation capacity on '+placement.machine_id+'.';
+    }
+    return null;
+}
+function independentCandidateLineages(snapshot,jobs) {
+    const roots=jobs.map(job=>job.artifact_lineage_root_id||job.id);
+    if(new Set(roots).size===roots.length)return true;
+    const parentId=jobs[0].continuation_of_job_id;
+    const source=snapshot.jobs.find(job=>job.id===parentId);
+    return Boolean(parentId&&source&&source.status==='finished'&&
+        source.capacity_released_at&&source.checkpoint_ready_verified===true&&
+        SHA256.test(String(source.checkpoint_model_sha256||''))&&
+        jobs.every(job=>job.continuation_of_job_id===parentId&&
+            job.expected_parent_model_sha256===source.checkpoint_model_sha256));
+}
 function comparableCandidate(job) {
-    if(!job||!['courier','tinybrains'].includes(job.project_id)||
+    if(!job||!['courier','tinybrains','bees_native'].includes(job.project_id)||
         !['finished','stopped'].includes(job.status)||
         !checkpointContinuationComplete(job)||
         !independentSequenceComplete(job)||
@@ -1134,6 +1359,59 @@ function distributedVersionBlock(snapshot,job) {
     }
     return null;
 }
+function beesWanGroupBlock(snapshot,job) {
+    if(job?.project_id!=='bees_rollout'&&
+        !(job?.project_id==='bees_native'&&
+            job.frozen_parameters?.wan_actors>0))return null;
+    const learner=job.project_id==='bees_native'?job:
+        snapshot.jobs.find(item=>item.id===job.frozen_parameters?.learner_job_id);
+    const bundle=learner?.resource_bundle;
+    const actors=learner?.frozen_parameters?.wan_actors;
+    if(learner?.project_id!=='bees_native'||
+        !Number.isSafeInteger(actors)||actors<1||actors>8||
+        !bundle||bundle.index!==1||bundle.size!==actors+1||
+        job.resource_bundle?.id!==bundle.id)
+        return 'Bees WAN actors require an exact frozen learner-led resource bundle.';
+    const members=snapshot.jobs.filter(item=>
+        item.resource_bundle?.id===bundle.id);
+    const children=members.filter(item=>item.project_id==='bees_rollout');
+    if(members.length!==actors+1||children.length!==actors||
+        children.some(item=>item.status!=='waiting_adapter'||item.dispatch_id)||
+        learner.status!=='waiting_adapter'||learner.dispatch_id)
+        return 'All Bees WAN members must be reserved and unstarted before bundle authorization.';
+    const owners=new Set([learner.assigned_machine_id]);
+    for(let slot=0;slot<actors;slot++) {
+        const actor=children.find(child=>
+            child.frozen_parameters?.slot===slot&&
+            child.resource_bundle?.index===slot+2);
+        if(!actor||owners.has(actor.assigned_machine_id)||
+            actor.frozen_parameters?.learner_job_id!==learner.id||
+            actor.frozen_parameters?.lineage_root_id!==
+                (learner.artifact_lineage_root_id||learner.id)||
+            ['wan_release_sha256','trainer_sha256','runtime_version',
+                'wan_key_fingerprint'].some(key=>
+                    actor.frozen_parameters[key]!==learner.frozen_parameters[key]))
+            return 'Bees WAN slot, machine, worker/runtime or broker key differs from the learner.';
+        owners.add(actor.assigned_machine_id);
+        const host=snapshot.machines.find(m=>m.id===actor.assigned_machine_id);
+        const lease=snapshot.reservations.find(item=>
+            item.id===actor.lease_id&&
+            item.job_id===actor.id&&
+            item.project_id===actor.project_id&&
+            item.machine_id===actor.assigned_machine_id&&
+            item.status==='acknowledged'&&item.receipt_fresh===true&&
+            item.issued_by==='experiment-hub');
+        if(!host||host.status!=='connected'||host.local_executor_enabled!==true||
+            host.native_preflight_passed!==true||
+            (host.design_catalog?.bees_rollout?.wan_forward_managed===true&&
+                host.design_catalog.bees_rollout.wan_target_machine_id!==
+                    learner.assigned_machine_id)||
+            !supportsJobRuntime(host,actor)||!lease||
+            nativeResourceBlock(actor,lease)||gpuStartBlock(actor,lease,host))
+            return 'Every Bees remote actor needs its original live owner, exact Unity source and acknowledged resource/GPU proof.';
+    }
+    return null;
+}
 function nativeStartReadiness(snapshot, job) {
     const block=reason=>({eligible:false,reason});
     if(job?.distributed_abort_requested_at)
@@ -1171,10 +1449,19 @@ function nativeStartReadiness(snapshot, job) {
             !['cpu','memory'].every(c=>
                 machine.execution_capabilities?.cgroup_controllers.includes(c))))
         return block('Linux cgroup v2 CPU and memory controllers are unavailable.');
-    if(!supportsTinyBrainsProfile(machine,job))
-        return block('The assigned worker does not approve this TinyBrains profile, GPU mode, checkpoint import and update count.');
+    const activation=machine.design_catalog?.[job.project_id]?.activation_status;
+    // An existing claim retains the loaded release. New claims are
+    // paused separately so a partially dispatched WAN group is never
+    // stranded merely because an operator selected a later build.
+    if(['bees_native','bees_rollout'].includes(job.project_id)&&
+        !job.lease_id&&activation&&activation!=='active')
+        return block('Selected Unity release awaits activation; inspect Machines.');
+    if(!supportsJobRuntime(machine,job))
+        return block('The assigned native worker does not approve this job\'s frozen simulation/runtime identity.');
     if(!supportsDesign(machine.design_catalog,job.project_id,job.frozen_parameters))
         return block('The assigned worker has not approved this exact Design configuration.');
+    const beesGroup=beesWanGroupBlock(snapshot,job);
+    if(beesGroup)return block(beesGroup);
     const curriculum=courierCurriculumBlock(snapshot,job,machine);
     if(curriculum)return block(curriculum);
     if(!distributedRolloutHost(snapshot,job,machine))
@@ -1795,6 +2082,9 @@ function allocationBlockReason(machines,job,preferredMachineId=null) {
     if(!candidates.length)
         return preferredMachineId?'The selected worker is offline or unavailable.'
             :'No worker is connected.';
+    if(job.project_id==='bees_native'&&
+        !candidates.some(machine=>supportsJobRuntime(machine,job)))
+        return 'No connected Linux worker has the frozen Bees Unity executable and MA-POCA trainer hashes.';
     if(job.project_id==='tinybrains'&&
         !candidates.some(machine=>supportsTinyBrainsProfile(machine,job)))
         return 'No eligible worker approves this TinyBrains profile, GPU mode, checkpoint import and update count.';
@@ -1845,7 +2135,7 @@ function allocationChoice(machines,reservations,job,preferredMachineId=null,
             machine.software_update_blocked!==true&&
             (canPrepareSimulation(machine,selected)||
                 supportsEvaluation(machine.evaluation_suites,selected)&&
-                supportsTinyBrainsProfile(machine,selected)&&
+                supportsJobRuntime(machine,selected)&&
                 supportsDesign(machine.design_catalog,selected.project_id,selected.frozen_parameters)&&
                 (!snapshot||!courierCurriculumBlock(snapshot,selected,machine)))&&
             (!snapshot||distributedRolloutHost(snapshot,selected,machine))&&
@@ -2046,6 +2336,7 @@ function ensureDistributedRoles(state) {
     for(const [parent,id,roleName] of [
         ['tinybrains','tinybrains_rollout','TinyBrains rollout collectors'],
         ['courier','courier_lineage','Courier remote lineages'],
+        ['bees_native','bees_rollout','Bees Unity WAN simulation actors'],
     ]) {
         if(!state.projects.some(p=>p.id===parent&&p.adapter==='unconfigured')||
             state.projects.some(p=>p.id===id))continue;
@@ -2846,6 +3137,7 @@ class ExperimentHub {
                 (blocked.continuation_of_job_id||blocked.after_job_id)+
                 ' released capacity without an eligible stage handoff; stage '+
                 blocked.id+' requires operator review.');
+            let wanWaitingReason=null;
             // Fulfill at most one frozen candidate decision per pass.
             // Evaluation/checkpoint mismatches remain visible and cannot
             // silently promote a different native model.
@@ -2866,6 +3158,15 @@ class ExperimentHub {
                 try {
                     const decision=this.rankCandidates({
                         candidate_job_ids:plan.candidate_job_ids});
+                    if(plan.reuse_wan_group===true) {
+                        const parent=candidates.find(job=>job?.id===decision.winner_job_id);
+                        const layout=beesCandidateWanRequest(snapshot,parent,plan);
+                        const blocked=beesCandidateWanCapacityBlock(snapshot,layout,session);
+                        if(blocked) {
+                            wanWaitingReason=blocked;
+                            continue;
+                        }
+                    }
                     const result=this.queueBestCandidate({...plan,
                         selection_plan_id:plan.id,
                         expected_winner_job_id:decision.winner_job_id,
@@ -2919,8 +3220,38 @@ class ExperimentHub {
             const startingMachines=new Set(snapshot.jobs.filter(j=>
                 ['start_requested','launch_requested'].includes(j.status)&&
                 !j.capacity_released_at).map(j=>j.assigned_machine_id));
+            // An automatically selected WAN winner is one atomic bundle,
+            // not a set of independent queued jobs. Only the current armed
+            // session may launch it, and only after every original claim is ready.
+            const automaticWanGroups=(snapshot.candidate_selections||[])
+                .filter(plan=>plan.status==='queued'&&plan.reuse_wan_group===true&&
+                    plan.promoted_bundle_id)
+                .map(plan=>snapshot.jobs.filter(job=>
+                    job.resource_bundle?.id===plan.promoted_bundle_id)
+                    .sort((a,b)=>a.resource_bundle.index-b.resource_bundle.index))
+                .filter(members=>members.length>1&&members[0]?.project_id==='bees_native'&&
+                    members.length===members[0].resource_bundle.size&&
+                    members.every(job=>job.status==='waiting_adapter'&&!job.dispatch_id&&job.lease_id&&
+                        !reservedForGroupStarts.has(job.id)&&
+                        this.automationSessionCurrent(session.session_id,job.assigned_machine_id)));
+            for(const members of automaticWanGroups) {
+                if(members.some(job=>blockedMachines.has(job.assigned_machine_id)||
+                    startingMachines.has(job.assigned_machine_id)||
+                    job.resources.gpu_count>0&&!session.start_qualified_gpu||
+                    job.native_start_readiness?.eligible!==true))continue;
+                this.authorizeResourceBundle({
+                    bundle_id:members[0].resource_bundle.id,
+                    expected_job_ids:members.map(job=>job.id),
+                    confirm_start:true,release_on_terminal:true,
+                },'automation');
+                session.managed_job_ids.push(...members.map(job=>job.id));
+                session.last_started_project_id='bees_native';
+                return transitioned('Authorized all '+members.length+
+                    ' Bees WAN winner continuation members as one verified bundle.');
+            }
             for(const job of pendingStarts) {
-                if((job.resources.gpu_count!==0&&!session.start_qualified_gpu)||!job.lease_id||
+                if(beesWanJob(job)||
+                    (job.resources.gpu_count!==0&&!session.start_qualified_gpu)||!job.lease_id||
                     !session.machine_ids.includes(job.assigned_machine_id)||
                     blockedMachines.has(job.assigned_machine_id)||
                     startingMachines.has(job.assigned_machine_id)||
@@ -2941,11 +3272,17 @@ class ExperimentHub {
             const overcommitted=new Set(selected.filter(m=>m.capacity_overcommitted).map(m=>m.id));
             const queuedLeases=new Set(pending.map(job=>job.lease_id));
             session.claimed_lease_ids=session.claimed_lease_ids.filter(id=>queuedLeases.has(id));
+            // Reserved WAN groups came from an approved winner decision;
+            // the current session must still separately opt into GPU probes.
+            if(session.claim_exclusive_gpu&&session.probe_exclusive_gpu)
+                session.claimed_lease_ids=[...new Set([...session.claimed_lease_ids,
+                    ...automaticWanGroups.flatMap(members=>members
+                        .filter(job=>job.resources.gpu_count>0).map(job=>job.lease_id))])];
             const owned=new Set(session.claimed_lease_ids);
             const canHostJob=(machine,job)=>
                 machine.installed_projects?.includes(job.project_id)&&
                 supportsEvaluation(machine.evaluation_suites,job)&&
-                supportsTinyBrainsProfile(machine,job)&&
+                supportsJobRuntime(machine,job)&&
                 (job.resources.gpu_count===0||
                     machine.gpu_projects?.includes(job.project_id)&&
                     (machine.agent_platform==='linux'
@@ -3058,7 +3395,7 @@ class ExperimentHub {
             }
             const claimable=job=>{
                 const r=job.resources;
-                return !job.lease_id&&r.ram_mb>=128&&(
+                return !beesWanJob(job)&&!job.lease_id&&r.ram_mb>=128&&(
                     r.gpu_count===0&&!(r.gpus||[]).length||
                     session.claim_exclusive_gpu&&(
                         r.gpu_count===1&&['exclusive','shared'].includes(r.gpu_mode)||
@@ -3101,14 +3438,14 @@ class ExperimentHub {
                 session.machine_ids.includes(j.assigned_machine_id)&&
                 !session.managed_job_ids.includes(j.id)&&!j.capacity_released_at&&
                 ['finished','stopped'].includes(j.status)&&j.lease_id);
-            session.waiting_reason=manualComplete
+            session.waiting_reason=wanWaitingReason||(manualComplete
                 ?'Completed jobs outside this automation session retain capacity until manually released.'
                 :overcommitted.size
                     ?'Outstanding claims exceed CPU/RAM capacity on '+[...overcommitted].join(', ')+
                         '; move idle claims or release verified capacity.'
                     :session.start_qualified_gpu||session.claim_exclusive_gpu
                         ?'Awaiting capacity, agent receipts or a platform-specific GPU authorization.'
-                        :'No eligible CPU-only transition; awaiting agent receipts or available capacity.';
+                        :'No eligible CPU-only transition; awaiting agent receipts or available capacity.');
             return this.automationStatus();
         }catch(error) {
             // An ambiguous state must never provoke repeated automatic
@@ -3240,6 +3577,10 @@ class ExperimentHub {
         if(machine.software_update_blocked)
             throw Error(softwareActivationBlock(this.snapshot(),machine.id)||
                 'Machine software update is activating; new leases are blocked.');
+        const activation=machine.design_catalog?.[project.id]?.activation_status;
+        if(['bees_native','bees_rollout'].includes(project.id)&&
+            activation&&activation!=='active')
+            throw Error('New Bees claims are paused while the selected Unity release is being activated on '+machine.id+'.');
         const place=resourcePlacements([machine],next.reservations,wanted)[0];
         if(!place.online || !place.capacity_fits)
             throw Error('Requested capacity is unavailable on this machine.');
@@ -3562,7 +3903,7 @@ class ExperimentHub {
                 throw Error('Checkpoint continuation must stay on the original machine.');
             const machine=machines.get(move.machine_id);
             if(machine?.status!=='connected'||!machine.installed_projects?.includes(job.project_id)||
-                !supportsEvaluation(machine.evaluation_suites,job)||!supportsTinyBrainsProfile(machine,job)||
+                !supportsEvaluation(machine.evaluation_suites,job)||!supportsJobRuntime(machine,job)||
                 !distributedRolloutHost({machines:[...machines.values()],jobs:next.jobs},job,machine))
                 throw Error('Destination requires a connected adapter supporting the project, configuration and evaluation suite.');
             return {job,source,machine};
@@ -3781,6 +4122,9 @@ class ExperimentHub {
         const job=snapshot.jobs.find(j=>j.id===value.job_id);
         if(job?.project_id==='courier_lineage')
             throw Error('Courier remote PPO workers must Start through the frozen distributed group.');
+        if(job?.project_id==='bees_rollout'||
+            job?.project_id==='bees_native'&&job.frozen_parameters?.wan_actors>0)
+            throw Error('Bees WAN learners and remote actors must Start together through their verified resource bundle.');
         const readiness=nativeStartReadiness(snapshot,job);
         if(!readiness.eligible) {
             // One explicit Start approval may wait for an approved, CPU-only
@@ -4968,6 +5312,10 @@ class ExperimentHub {
             throw Error('Explicitly confirm which managed job to stop.');
         const next=copy(this.state);
         const job=next.jobs.find(j=>j.id===value.job_id);
+        if(job?.resource_bundle&&
+            (job.project_id==='bees_rollout'||
+             job.project_id==='bees_native'&&job.frozen_parameters?.wan_actors>0))
+            throw Error('Stop the Bees WAN learner and all remote simulation actors through their resource bundle.');
         if(!job||!job.dispatch_id||
             !['start_requested','launch_requested','running','unverified'].includes(job.status))
             throw Error('Only a dispatched, nonterminal job may request a native stop.');
@@ -5060,6 +5408,16 @@ class ExperimentHub {
                 lease.machine_id!==machine.id||job.assigned_machine_id!==machine.id||
                 lease.project_id!==job.project_id)
                 throw Error('Native execution report does not match its job and machine.');
+            // Terminal evaluation archives are observational only. Keep
+            // draining both receipt streams without reopening native capacity.
+            if(job.project_id==='bees_native'&&supportsEvaluation(evaluationSuites,job)&&
+                ['finished','stopped','failed'].includes(report.state)&&
+                (!['finished','stopped','failed'].includes(job.status)||job.status===report.state))
+                for(const field of ['bees_evaluation_failure_pending','bees_evaluation_history_pending'])
+                    if(typeof report[field]==='boolean'&&job[field]!==report[field]) {
+                        job[field]=report[field];
+                        changed=true;
+                    }
             // Released capacity stays released. Final-model qualification
             // and observation-only TinyBrains backlog receipts are separate.
             if(lease.status==='released'&&lease.released_at&&
@@ -5128,6 +5486,8 @@ class ExperimentHub {
                             changed=true;
                         }
                     }
+                    if(job.project_id==='bees_native'&&supportsEvaluation(evaluationSuites,job)&&
+                        retainFinalEvaluations(job,report,true))changed=true;
                     accepted.set(report.job_id,{progress:null,evaluation:null,
                         evaluationIssue:null,resources:null});
                 }
@@ -5143,7 +5503,7 @@ class ExperimentHub {
                 ?'stop_requested':report.state;
             if(state==='launch_requested'&&job.status!=='start_requested')continue;
             if(job.status==='stop_requested'&&report.state==='launch_requested')continue;
-            if(['courier','tinybrains'].includes(job.project_id)) {
+            if(['courier','tinybrains','bees_native'].includes(job.project_id)) {
                 if(state==='finished'&&report.checkpoint_ready_verified===true) {
                     job.checkpoint_ready_verified=true;
                     changed=true;
@@ -5242,7 +5602,7 @@ class ExperimentHub {
             // Independently validate failed-attempt observations. They are
             // inert for Stop, continuation and candidate ranking and cannot
             // replace any successful checkpoint receipt.
-            if(report.state==='running'&&activeEvaluation(job)&&
+            if((report.state==='running'||job.project_id==='bees_native'&&report.state==='stop_requested')&&activeEvaluation(job)&&
                 supportsEvaluation(evaluationSuites,job)&&
                 report.evaluation_failures!=null)try {
                 const rules=evaluationRules(activeEvaluation(job));
@@ -5366,6 +5726,11 @@ class ExperimentHub {
                     job.final_progress=selected;
                     changed=true;
                 }
+                // Final Bees evaluation is part of the native job. Retain
+                // it with the verified terminal model without requiring the
+                // operator to first release the otherwise terminal lease.
+                if(job.project_id==='bees_native'&&supportsEvaluation(evaluationSuites,job)&&
+                    retainFinalEvaluations(job,report,true))changed=true;
                 if(job.release_on_terminal&&['finished','stopped'].includes(job.status))
                     this.releaseIn(next,lease);
             }
@@ -5375,10 +5740,13 @@ class ExperimentHub {
         // learner's worker, and never infer a native process has disappeared.
         for(const learner of next.jobs.filter(j=>
             (j.project_id==='tinybrains'&&j.distributed_rollout_managed===true||
-                j.project_id==='courier'&&j.distributed_courier_managed===true)&&
+                j.project_id==='courier'&&j.distributed_courier_managed===true||
+                j.project_id==='bees_native'&&j.frozen_parameters?.wan_actors>0&&
+                    j.resource_bundle?.index===1)&&
             ['finished','failed','stopped'].includes(j.status))) {
             const workerProject=learner.project_id==='courier'
-                ?'courier_lineage':'tinybrains_rollout';
+                ?'courier_lineage':learner.project_id==='bees_native'
+                    ?'bees_rollout':'tinybrains_rollout';
             for(const child of next.jobs.filter(j=>j.project_id===workerProject&&
                 j.frozen_parameters?.learner_job_id===learner.id)) {
                 if(['running','launch_requested','unverified'].includes(child.status)) {
@@ -5416,6 +5784,34 @@ class ExperimentHub {
                 }
             }
         }
+        // A remote actor's terminal failure invalidates the frozen WAN
+        // population. Ask the one authoritative learner to checkpoint and
+        // Stop; never silently continue an incomplete distributed experiment.
+        // The learner's terminal receipt then drives the standard sidecar
+        // shutdown path above on the next authenticated observation.
+        for(const learner of next.jobs.filter(j=>
+            j.project_id==='bees_native'&&j.frozen_parameters?.wan_actors>0&&
+            j.resource_bundle?.index===1&&
+            ['running','launch_requested','unverified'].includes(j.status))) {
+            const ended=next.jobs.find(child=>
+                child.project_id==='bees_rollout'&&
+                child.frozen_parameters?.learner_job_id===learner.id&&
+                child.resource_bundle?.id===learner.resource_bundle.id&&
+                ['finished','stopped','failed'].includes(child.status));
+            if(!ended)continue;
+            const lease=next.reservations.find(item=>
+                item.id===learner.lease_id&&item.job_id===learner.id&&
+                item.machine_id===learner.assigned_machine_id&&
+                item.project_id==='bees_native'&&
+                item.status==='acknowledged'&&
+                item.issued_by==='experiment-hub');
+            if(!lease||!learner.dispatch_id)continue;
+            learner.status='stop_requested';
+            learner.stop_requested_at=now();
+            learner.status_reason='Bees WAN actor '+ended.id.slice(-8)+
+                ' ended ('+ended.status+'); saving the authoritative checkpoint and stopping the incomplete distributed group.';
+            changed=true;
+        }
         if(this.reconcileDistributedAborts(next))changed=true;
         return changed;
     }
@@ -5434,7 +5830,8 @@ class ExperimentHub {
                 !j.capacity_released_at&&
                 ['finished','stopped'].includes(j.status)||
              j.dispatch_id&&supportsEvaluation(machine.evaluation_suites,j)&&
-                finalEvaluationPending(snapshot,j,observedAt,this.evaluationHistory)||
+                (finalEvaluationPending(snapshot,j,observedAt,this.evaluationHistory)||
+                    beesEvaluationArchivePending(j,observedAt))||
              j.dispatch_id&&j.status==='finished'&&
                 Boolean(j.checkpoint_reinspection_requested_at)||
              j.status==='waiting_adapter'&&
@@ -5478,6 +5875,7 @@ class ExperimentHub {
                 l.machine_id===machineId&&(l.status==='acknowledged'||
                     (l.status==='released'&&l.released_at&&
                         (finalEvaluationPending(snapshot,job,observedAt,this.evaluationHistory)||
+                         beesEvaluationArchivePending(job,observedAt)||
                          Boolean(job.checkpoint_reinspection_requested_at)))));
             if(!lease)continue;
             const adapterInstalled=machine.installed_projects.includes(job.project_id);
@@ -5516,7 +5914,7 @@ class ExperimentHub {
                     !lease.receipt_fresh||
                     machine.native_preflight_passed!==true||
                     !supportsEvaluation(machine.evaluation_suites,job)||
-                    !supportsTinyBrainsProfile(machine,job)||
+                    !supportsJobRuntime(machine,job)||
                     !distributedRolloutHost(snapshot,job,machine)||
                     !courierLineageHost(snapshot,job,machine)||
                     nativeResourceBlock(job,lease)||
@@ -5569,7 +5967,30 @@ class ExperimentHub {
                     ...(action==='inspect'&&job.checkpoint_reinspection_requested_at
                         ?{reverify_checkpoint:true}:{}),
                     ...(job.evaluation_stop?{evaluation_stop:copy(job.evaluation_stop)}:{}),
+                    ...(action==='stop'&&job.project_id==='bees_native'&&
+                        evaluationComplete(job.evaluation_stop_evidence,
+                            job.evaluation_stop,job.dispatch_id)?{
+                        evaluation_stop_checkpoint_sha256:job.evaluation_stop_evidence.checkpoint_sha256,
+                    }:action==='stop'&&job.project_id==='bees_native'&&
+                        job.evaluation_monitor?.regression_alert?.stop_on_regression===true&&
+                        job.evaluation_regression_stop_evidence?.dispatch_id===job.dispatch_id&&
+                        SHA256.test(String(job.evaluation_regression_stop_evidence?.checkpoint_sha256||''))?{
+                        evaluation_stop_checkpoint_sha256:job.evaluation_regression_stop_evidence.checkpoint_sha256,
+                        evaluation_stop_kind:'regression',
+                    }:{}),
                     ...(job.evaluation_monitor?{evaluation_monitor:copy(job.evaluation_monitor)}:{}),
+                    ...(job.project_id==='bees_native'&&activeEvaluation(job)?{
+                        evaluation_archive_ack:job.bees_evaluation_archive_cursor||null,
+                        ...(['finished','stopped','failed'].includes(job.status)?{
+                            bees_final_evaluation_needed:missingFinalEvaluationRules(job,true).length>0,
+                        }:{}),
+                        evaluation_failure_archive_ack:(()=>{
+                            try {
+                                return this.evaluationHistory.latestFailure(job,
+                                    evaluationRules(activeEvaluation(job))[0].suite_id);
+                            }catch {return null;}
+                        })(),
+                    }:{}),
                     ...(lease.status==='released'||verifiedTinyBrainsTerminal(job)
                         ?{final_checkpoint_sha256:job.checkpoint_model_sha256}:{}),
                     ...(terminalTinyBrainsBacklog(job)?{drain_checkpoint_backlog:true}:{}),
@@ -6030,10 +6451,14 @@ class ExperimentHub {
         // Keep non-authoritative history independent from the native Stop
         // path. Only a separate, explicitly opted-in and immutable receipt
         // regression decision may request native Stop after fsynced archive.
-        const regressionStops=new Map();
+        const regressionStops=new Map(),beesArchiveCursors=new Map();
         // Machine registration contains enrollment identity, not the
         // authenticated heartbeat's advertised evaluator capabilities.
         const reportedEvaluationSuites=report.evaluation_suites;
+        const advanceBeesArchive=(job,receipt)=>{
+            if(this.evaluationHistory.matchesReceipt(job,receipt))
+                beesArchiveCursors.set(job.id,receipt);
+        };
         for(const report of reports) {
             const job=this.state.jobs.find(j=>j.id===report.job_id);
             const policy=activeEvaluation(job);
@@ -6077,11 +6502,20 @@ class ExperimentHub {
                     this.evaluationHistory.recordIssue(job,issue,rule?.suite_id||null);
                 }
             }
-            if(terminalFailureReport&&Array.isArray(report.evaluation_failures)&&
+            const beesTerminal=job.project_id==='bees_native'&&
+                ['finished','stopped','failed'].includes(job.status)&&
+                report.state===job.status&&job.assigned_machine_id===machine.id&&
+                report.lease_id===job.lease_id&&
+                supportsEvaluation(reportedEvaluationSuites,job);
+            if((terminalFailureReport||beesTerminal)&&Array.isArray(report.evaluation_failures)&&
                 report.evaluation_failures.length<=8)
                 for(const failure of report.evaluation_failures)
-                    if(failure?.checkpoint_sha256===job.checkpoint_model_sha256)
+                    if(beesTerminal||failure?.checkpoint_sha256===job.checkpoint_model_sha256)
                         this.evaluationHistory.recordFailure(job,failure);
+            if(beesTerminal&&!terminalFailureReport)
+                for(const issue of report.evaluation_issues||[])
+                    this.evaluationHistory.recordIssue(job,issue,
+                        evaluationRules(policy).find(rule=>issue.startsWith(rule.suite_id+': '))?.suite_id||null);
             const raw=Array.isArray(report.evaluations)?report.evaluations:
                 report.evaluation?[report.evaluation]:[];
             for(const value of raw) {
@@ -6105,6 +6539,8 @@ class ExperimentHub {
                     }
                     if(stored&&JSON.stringify(stored)===JSON.stringify(receipt)) {
                         this.evaluationHistory.record(job,receipt);
+                        if(job.project_id==='bees_native'&&report.state==='running'&&
+                            acceptedReports.has(job.id))advanceBeesArchive(job,receipt);
                         if(report.state==='running'&&job.status==='running'&&
                             acceptedReports.has(job.id)&&
                             job.evaluation_monitor?.regression_alert?.stop_on_regression===true&&
@@ -6115,14 +6551,46 @@ class ExperimentHub {
                     }
                 }catch { /* Reject unaccepted or unrelated receipt observations. */ }
             }
+            // A late intermediate checkpoint is never a final receipt or
+            // success/regression Stop trigger. Preserve its measurements in
+            // the durable chart history without replacing candidate cohorts.
+            if((beesTerminal||job.project_id==='bees_native'&&
+                job.status==='stop_requested'&&report.state==='stop_requested'&&
+                acceptedReports.has(job.id))&&report.bees_checkpoint_evaluation!=null) {
+                const rule=evaluationRules(policy)[0];
+                try {
+                    const receipt=evaluationEvidence(report.bees_checkpoint_evaluation,rule,job.dispatch_id);
+                    const pinned=job.evaluation_suite_definitions?.[rule.suite_id];
+                    if(!receipt.suite_sha256||!receipt.runtime_sha256||
+                        (pinned&&pinned!==receipt.suite_sha256)||
+                        conflictingEvaluationReceipt(job,receipt))
+                        throw Error('Conflicting or unpinned Bees intermediate checkpoint receipt.');
+                    this.evaluationHistory.record(job,receipt);
+                    advanceBeesArchive(job,receipt);
+                }catch(error) {
+                    this.evaluationHistory.recordIssue(job,
+                        (rule.suite_id+': checkpoint history: '+String(error.message||error)).slice(0,160),
+                        rule.suite_id);
+                }
+            }
         }
         // Commit an independent regression Stop as a normal durable native
         // lifecycle transition, never as a model-selection or continuation
         // authorization. The original authenticated owner remains responsible
         // for stopping, verifying checkpoints and releasing resources.
-        if(regressionStops.size) {
+        if(regressionStops.size||beesArchiveCursors.size) {
             const updated=copy(this.state);
             let stopChanged=false;
+            for(const [jobId,receipt] of beesArchiveCursors) {
+                const job=updated.jobs.find(item=>item.id===jobId);
+                if(!job||job.dispatch_id!==receipt.dispatch_id)continue;
+                if(job.bees_evaluation_archive_cursor!==receipt.checkpoint_sha256) {
+                    job.bees_evaluation_archive_cursor=receipt.checkpoint_sha256;
+                    job.evaluation_suite_definitions={...job.evaluation_suite_definitions,
+                        [receipt.suite_id]:receipt.suite_sha256};
+                    stopChanged=true;
+                }
+            }
             for(const [jobId,evidence] of regressionStops) {
                 const job=updated.jobs.find(j=>j.id===jobId);
                 const lease=updated.reservations.find(l=>
@@ -6393,7 +6861,7 @@ class ExperimentHub {
                 x.machine_id===machine.id && x.issued_by==='experiment-hub' &&
                 ['offered','acknowledged'].includes(x.status)
             ).map(x=>({
-                id:x.id,status:x.status,resources:copy(x.resources),
+                id:x.id,status:x.status,project_id:x.project_id,resources:copy(x.resources),
                 // This is an expected PCI binding, not GPU isolation or
                 // a process launch token. The agent checks it against sysfs.
                 gpu_bindings:physicalGpuBindings(machine,report,x.resources,x.gpu_bindings)||[],
@@ -6486,6 +6954,8 @@ class ExperimentHub {
         if(project.id==='ants')throw Error('Ants-v2 Hub integration is retired.');
         const params = project.id==='tinybrains'
             ?tinyBrainsDesignParameters(value.parameters):config(value.parameters);
+        if(project.id==='bees_native')params.evaluation_seed??=42;
+        validateBeesNativeDefinition(project.id,params);
         const previous=value.id?this.state.configurations.find(c=>
             c.id===value.id&&c.project_id===project.id&&
             c.revision===value.revision):null;
@@ -6534,6 +7004,7 @@ class ExperimentHub {
         if(monitor)item.evaluation_monitor=monitor;
         else if(Object.hasOwn(value,'evaluation_monitor'))delete item.evaluation_monitor;
         compatibleMonitoringStop(item.evaluation_monitor,item.evaluation_stop);
+        validateBeesFinalEvaluation(project.id,params,item);
         if(project.id==='tinybrains') {
             const frozen=approvedTinyBrainsEnvironment(params,designMachines);
             if(frozen)item.environment_snapshot=frozen;
@@ -6590,10 +7061,10 @@ class ExperimentHub {
         if(!root)throw Error('Job not found; refresh Train.');
         if(root.adapter!=='unconfigured'||root.project_id==='ants')
             throw Error('Only native Experiment Hub job records can be deleted here.');
-        if(['tinybrains_rollout','courier_lineage'].includes(root.project_id))
+        if(['tinybrains_rollout','courier_lineage','bees_rollout'].includes(root.project_id))
             throw Error('Delete a remote collector through its original learner group.');
         const sidecars=next.jobs.filter(j=>
-            ['tinybrains_rollout','courier_lineage'].includes(j.project_id)&&
+            ['tinybrains_rollout','courier_lineage','bees_rollout'].includes(j.project_id)&&
             j.frozen_parameters?.learner_job_id===root.id);
         const selected=[root,...sidecars],ids=new Set(selected.map(j=>j.id));
         if(ids.size!==value.expected_job_ids.length||
@@ -6664,7 +7135,7 @@ class ExperimentHub {
         if(!original||original.adapter!=='unconfigured'||
             !['waiting_adapter','waiting_predecessor'].includes(original.status)||
             original.dispatch_id||original.start_first_offered_at||
-            ['ants','bees','tinybrains_rollout','courier_lineage'].includes(original.project_id))
+            ['ants','bees','bees_rollout','tinybrains_rollout','courier_lineage'].includes(original.project_id))
             throw Error('Only a never-dispatched learner job can be edited.');
         if(original.configuration_sha256!==value.expected_configuration_sha256||
             (original.lease_id||null)!==value.expected_lease_id||
@@ -6769,6 +7240,152 @@ class ExperimentHub {
         this.commit(next);
         return copy(job);
     }
+    // Freeze one Bees MA-POCA learner and its complete WAN actor population in
+    // a single Hub transaction. ResourceBundle owns all starts/stops; workers
+    // own only Unity simulation and inference, never PPO or checkpoints.
+    queueBeesDistributedGroup(value) {
+        const next=copy(this.state);
+        const {bundleId,jobs,leases}=this.queueBeesDistributedGroupIn(next,value,this.snapshot());
+        this.commit(next);
+        return {
+            bundle_id:bundleId,
+            members:jobs.map(copy),
+            leases:leases.map(lease=>({...copy(lease),receipt_fresh:false})),
+            starts_authorized:0,
+            note:'All remote Bees actors and one authoritative PPO learner are now reserved. Use resource-bundle Start only after authenticated broker tunnels and lease receipts are ready.',
+        };
+    }
+    queueBeesDistributedGroupIn(next,value,snapshot,learnerOverrides=undefined) {
+        if(!object(value)||value.confirm_queue!==true||
+            Object.keys(value).some(key=>!['confirm_queue','learner','actors'].includes(key))||
+            !object(value.learner)||
+            Object.keys(value.learner).some(key=>![
+                'configuration_id','expected_revision','resources','machine_id',
+                'continuation_of_job_id','run_name',
+            ].includes(key))||
+            !ID.test(String(value.learner.machine_id||''))||
+            !Array.isArray(value.actors)||value.actors.length<1||
+            value.actors.length>8||
+            value.actors.some(item=>!object(item)||Object.keys(item).some(key=>
+                !['machine_id','resources','envs','device'].includes(key))||
+                !ID.test(String(item.machine_id||''))||
+                !Number.isSafeInteger(item.envs)||item.envs<1||item.envs>64||
+                !['cpu','cuda'].includes(item.device))||
+            new Set(value.actors.map(item=>item.machine_id)).size!==value.actors.length||
+            value.actors.some(item=>item.machine_id===value.learner.machine_id))
+            throw Error('Bees WAN group needs one native learner and 1–8 separately leased remote machines.');
+        const machines=new Map(snapshot.machines.map(machine=>[machine.id,machine]));
+        const owner=machines.get(value.learner.machine_id);
+        const eligible=machine=>machine&&machine.status==='connected'&&
+            ['linux','win32'].includes(machine.agent_platform)&&
+            machine.local_executor_enabled===true&&
+            machine.native_preflight_passed===true&&
+            (machine.agent_platform==='win32'||(
+                machine.execution_capabilities?.cgroup_v2_detected===true&&
+                ['cpu','memory'].every(capability=>
+                    machine.execution_capabilities.cgroup_controllers?.includes(capability))))&&
+            machine.software_update_blocked!==true;
+        if(!eligible(owner)||owner.agent_platform!=='linux')
+            throw Error('Bees distributed learner requires a connected enrolled Linux machine with native resource controls.');
+        // The native Bees learner uses one operator-approved loopback broker
+        // port per host, not a distinct port per job. Do not reserve a second
+        // WAN group that could race the existing listener even when CPU/GPU
+        // claims would otherwise fit.
+        const existingWan=snapshot.jobs.find(job=>
+            job.project_id==='bees_native'&&
+            job.assigned_machine_id===owner.id&&
+            (job.frozen_parameters?.wan_actors??0)>0&&
+            (!job.capacity_released_at||
+                !['finished','stopped','failed','cancelled'].includes(job.status)));
+        if(existingWan)
+            throw Error('A Bees WAN learner already holds or may still own the fixed broker port on '+
+                owner.id+' (job '+existingWan.id+'). Reconcile and release its capacity before reserving another WAN group.');
+        const configRow=next.configurations.find(item=>
+            item.id===value.learner.configuration_id);
+        if(!configRow||configRow.project_id!=='bees_native'||
+            (configRow.parameters?.wan_actors??0)!==value.actors.length)
+            throw Error('Saved Bees native learner must request exactly the selected number of WAN actor machines.');
+        if(!supportsJobRuntime(owner,{
+            project_id:'bees_native',frozen_parameters:configRow.parameters,
+        })||!owner.design_catalog?.bees_native?.wan_key_fingerprint)
+            throw Error('The selected Bees learner does not approve its frozen WAN Unity runtime and secret key.');
+        const key=owner.design_catalog.bees_native.wan_key_fingerprint;
+        for(const actor of value.actors) {
+            // The enrolled actor has one fixed loopback WAN-forward port.
+            // Even when CPU/GPU capacity remains, a second unreleased
+            // Bees actor on this host cannot bind an independent broker.
+            const existingActor=snapshot.jobs.find(job=>
+                job.project_id==='bees_rollout'&&
+                job.assigned_machine_id===actor.machine_id&&
+                (!job.capacity_released_at||
+                    !['finished','stopped','failed','cancelled'].includes(job.status)));
+            if(existingActor)
+                throw Error('Bees WAN actor '+actor.machine_id+
+                    ' still owns or may own its fixed forward port (job '+
+                    existingActor.id+'). Release the previous actor before reserving a new group.');
+            const machine=machines.get(actor.machine_id);
+            if(!eligible(machine)||!machine.installed_projects?.includes('bees_rollout')||
+                !machine.design_catalog?.bees_rollout||
+                (machine.design_catalog.bees_rollout.activation_status&&
+                    machine.design_catalog.bees_rollout.activation_status!=='active')||
+                machine.design_catalog.bees_rollout.wan_key_fingerprint!==key||
+                ['wan_release_sha256','trainer_sha256','runtime_version'].some(field=>
+                    machine.design_catalog.bees_rollout[field]!==configRow.parameters[field])||
+                machine.design_catalog.bees_rollout.wan_forward_managed===true&&
+                    machine.design_catalog.bees_rollout.wan_target_machine_id!==owner.id)
+                throw Error('Bees WAN actor '+actor.machine_id+
+                    ' does not approve the learner Unity, PPO runtime or private broker key.');
+        }
+        const learner=this.queueIn(next,value.learner,learnerOverrides,false,true);
+        if(learner.project_id!=='bees_native'||learner.status!=='waiting_adapter'||
+            learner.frozen_parameters.wan_actors!==value.actors.length)
+            throw Error('Bees WAN learner is not an unstarted native Hub job.');
+        const learnerLease=this.claimJobIn(next,learner,owner.id,owner);
+        const bundleId=crypto.randomUUID(),jobs=[learner],leases=[learnerLease];
+        const root=learner.artifact_lineage_root_id||learner.id;
+        const timestamp=now();
+        for(const [index,actor] of value.actors.entries()) {
+            const machine=machines.get(actor.machine_id);
+            const budget=resourceRequest(actor.resources);
+            if(actor.envs>budget.cpus||
+                (actor.device==='cuda'
+                    ?budget.gpu_count!==1||budget.gpu_mode!=='exclusive'||
+                        (machine.agent_platform==='win32'&&
+                            machine.design_catalog?.bees_rollout?.cuda_enabled!==true)
+                    :budget.gpu_count!==0))
+                throw Error('Bees WAN actor environment count/GPU mode differs from its CPU and GPU resource lease.');
+            const roleConfig={
+                id:crypto.randomUUID(),project_id:'bees_rollout',
+                name:'Bees WAN actor '+(index+1)+' for '+learner.id.slice(-8),
+                parameters:{
+                    learner_job_id:learner.id,lineage_root_id:root,
+                    slot:index,envs:actor.envs,device:actor.device,
+                    worker_sha256:machine.design_catalog.bees_rollout.worker_sha256,
+                    worker_payload_sha256:machine.design_catalog.bees_rollout.worker_payload_sha256,
+                    wan_release_sha256:learner.frozen_parameters.wan_release_sha256,
+                    trainer_sha256:learner.frozen_parameters.trainer_sha256,
+                    runtime_version:learner.frozen_parameters.runtime_version,
+                    wan_key_fingerprint:key,
+                },
+                revision:1,created_at:timestamp,updated_at:timestamp,
+            };
+            next.configurations.push(roleConfig);
+            const job=this.queueIn(next,{
+                configuration_id:roleConfig.id,expected_revision:1,
+                resources:budget,
+            },undefined,true);
+            if(job.status!=='waiting_adapter')
+                throw Error('Bees WAN actor must be reserved before its first Start.');
+            const lease=this.claimJobIn(next,job,machine.id,machine);
+            jobs.push(job);leases.push(lease);
+        }
+        for(const [index,job] of jobs.entries()) {
+            job.resource_bundle={id:bundleId,index:index+1,size:jobs.length};
+            job.release_on_terminal=true;
+        }
+        return {bundleId,jobs,leases};
+    }
+
     // The resource bundle UI is currently hidden because its practical
     // usefulness is uncertain. This feature may be removed in the future;
     // retain the API and existing bundle lifecycle until that decision.
@@ -6794,6 +7411,9 @@ class ExperimentHub {
                 ].includes(key))||
                 !ID.test(String(selection.machine_id||'')))
                 throw Error('Each bundle member requires a saved configuration, machine ID and fixed resource budget.');
+            // Queue only in the uncommitted draft: the preparation gate must
+            // inspect the actual frozen job, not an uninitialized binding.
+            const job=this.queueIn(next,selection);
             const machine=machines.find(host=>host.id===selection.machine_id);
             const preparing=canPrepareSimulation(machine,job);
             if(!machine||machine.status!=='connected'||
@@ -6805,7 +7425,6 @@ class ExperimentHub {
                      !['cpu','memory'].every(controller=>
                          machine.execution_capabilities?.cgroup_controllers?.includes(controller)))))
                 throw Error('Bundle member '+(index+1)+' requires a connected, qualified native machine.');
-            const job=this.queueIn(next,selection);
             if(job.project_id==='tinybrains_rollout'||job.project_id==='courier_lineage'||
                 job.project_id==='bees'||job.project_id==='ants'||
                 (job.project_id==='tinybrains'&&job.frozen_parameters?.remote_rollouts===true)||
@@ -6814,7 +7433,7 @@ class ExperimentHub {
                 job.continuation_of_job_id||job.after_job_id||
                 (!preparing&&(!machine.installed_projects?.includes(job.project_id)||
                     !supportsEvaluation(machine.evaluation_suites,job)||
-                    !supportsTinyBrainsProfile(machine,job))))
+                    !supportsJobRuntime(machine,job))))
                 throw Error('Bundle member '+(index+1)+' requires an approved independent project adapter or a preparable CPU-only simulation.');
             const courierMulti=job.project_id==='courier'&&
                 ['linux','win32'].includes(machine.agent_platform)&&
@@ -6857,7 +7476,11 @@ class ExperimentHub {
     // Grant independent machine-local native Starts for a reserved bundle
     // in one registry commit. Each Start is independently OS-enforced by its
     // machine; this grants no simultaneous-run or data-plane guarantee.
-    authorizeResourceBundle(value) {
+    authorizeResourceBundle(value,origin='operator') {
+        if(this.softwareMaintenance)
+            throw Error('Software release maintenance is in progress; no new bundle Start is authorized.');
+        if(!['operator','automation'].includes(origin))
+            throw Error('Unknown bundle Start authorization source.');
         if(!object(value)||Object.keys(value).some(key=>![
             'bundle_id','expected_job_ids','confirm_start','release_on_terminal',
         ].includes(key))||
@@ -6866,6 +7489,13 @@ class ExperimentHub {
             throw Error('Select an exact bundle and its terminal-release policy.');
         const snapshot=this.snapshot();
         const members=exactResourceBundle(snapshot,value,'confirm_start');
+        if(origin==='automation'&&(!members.every(job=>
+            this.automationSessionCurrent(this.automation.session_id,job.assigned_machine_id)&&
+            (job.resources.gpu_count===0||this.automation.start_qualified_gpu))||
+            !(this.state.candidate_selections||[]).some(plan=>plan.status==='queued'&&
+                plan.reuse_wan_group===true&&plan.promoted_bundle_id===value.bundle_id&&
+                plan.promoted_job_id===members[0].id)))
+            throw Error('Current native automation does not authorize this Bees WAN winner bundle.');
         for(const job of members) {
             const readiness=nativeStartReadiness(snapshot,job);
             if(!readiness.eligible)
@@ -6887,6 +7517,8 @@ class ExperimentHub {
         for(const job of members) {
             const selected=next.jobs.find(item=>item.id===job.id);
             selected.status='start_requested';
+            if(origin==='automation')
+                selected.automation_start_session_id=this.automation.session_id;
             selected.dispatch_id=crypto.randomUUID();
             selected.start_requested_at=startedAt;
             selected.start_first_offered_at=null;
@@ -7868,8 +8500,7 @@ class ExperimentHub {
             throw Error('Select 2–16 distinct candidate job IDs.');
         const jobs=ids.map(id=>this.state.jobs.find(job=>job.id===id));
         if(jobs.some(job=>!job))throw Error('Candidate job is missing.');
-        const roots=jobs.map(job=>job.artifact_lineage_root_id||job.id);
-        if(new Set(roots).size!==roots.length)
+        if(!independentCandidateLineages(this.state,jobs))
             throw Error('Compare independent checkpoint lineages, not repeated stages from one model.');
         const compared=jobs.map(job=>{
             const lease=this.state.reservations.find(l=>l.id===job.lease_id&&
@@ -7918,21 +8549,37 @@ class ExperimentHub {
                 JSON.stringify(value.candidate_job_ids)||
              plan.configuration_id!==value.configuration_id||
              plan.expected_revision!==value.expected_revision||
+             Boolean(plan.reuse_wan_group)!==Boolean(value.reuse_wan_group)||
+             Boolean(plan.inherit_winner_optimizer)!==Boolean(value.inherit_winner_optimizer)||
              JSON.stringify(plan.resources)!==JSON.stringify(value.resources)))
             throw Error('Candidate selection plan changed or was already fulfilled.');
         const parent=next.jobs.find(j=>j.id===decision.winner_job_id);
-        const job=this.queueIn(next,{
-            configuration_id:value.configuration_id,
-            expected_revision:value.expected_revision,
-            resources:value.resources,
-            continuation_of_job_id:parent.id,
-        });
+        const overrides=beesWinnerOptimizer(parent,value);
+        let job,group=null;
+        if(parent.project_id==='bees_native'&&parent.frozen_parameters?.wan_actors>0) {
+            const snapshot=this.snapshot();
+            const layout=beesCandidateWanRequest(snapshot,parent,value);
+            if(!layout.released)
+                throw Error('Release all original Bees WAN actor capacity before promoting the winning learner.');
+            group=this.queueBeesDistributedGroupIn(next,layout.request,snapshot,overrides);
+            job=group.jobs[0];
+        }else {
+            if(value.reuse_wan_group===true)
+                throw Error('The winning candidate is not a distributed Bees WAN learner.');
+            job=this.queueIn(next,{
+                configuration_id:value.configuration_id,
+                expected_revision:value.expected_revision,
+                resources:value.resources,
+                continuation_of_job_id:parent.id,
+            },overrides);
+        }
         job.expected_parent_model_sha256=parent.checkpoint_model_sha256;
         job.candidate_selection={
             candidate_job_ids:value.candidate_job_ids.slice(),
             winner_job_id:parent.id,
             checkpoint_sha256:parent.checkpoint_model_sha256,
             score:decision.ranked[0].score,
+            ...(overrides?{inherited_winner_optimizer:true}:{}),
             selected_at:now(),
             ...(plan?{selection_plan_id:plan.id}:{}),
         };
@@ -7941,13 +8588,16 @@ class ExperimentHub {
             delete plan.error;
             plan.winner_job_id=parent.id;
             plan.promoted_job_id=job.id;
+            if(group)plan.promoted_bundle_id=group.bundleId;
             plan.resolved_at=job.candidate_selection.selected_at;
             plan.scores=decision.ranked.map(item=>({
                 job_id:item.job_id,score:item.score,
             }));
         }
         this.commit(next);
-        return {job:copy(job),selection:decision};
+        return {job:copy(job),selection:decision,
+            ...(group?{bundle_id:group.bundleId,members:group.jobs.map(copy),
+                leases:group.leases.map(lease=>({...copy(lease),receipt_fresh:false}))}:{})};
     }
     // A reusable winner selection is armed before experiments finish.
     // Its result and the selected continuation commit together, never
@@ -7961,26 +8611,14 @@ class ExperimentHub {
             new Set(ids).size!==ids.length)
             throw Error('Select 2–16 distinct candidate jobs.');
         const jobs=ids.map(id=>this.state.jobs.find(j=>j.id===id));
-        if(jobs.some(j=>!j)||!['courier','tinybrains'].includes(jobs[0].project_id)||
+        if(jobs.some(j=>!j)||!['courier','tinybrains','bees_native'].includes(jobs[0].project_id)||
             jobs.some(j=>j.project_id!==jobs[0].project_id||
                 !activeEvaluation(j)||
                 !['waiting_adapter','waiting_predecessor','start_requested',
                     'launch_requested','running','stop_requested','finished','stopped'].includes(j.status)))
             throw Error('Candidate jobs must belong to one supported project and have independent evaluations.');
-        const roots=jobs.map(j=>j.artifact_lineage_root_id||j.id);
-        // A verified finished checkpoint may be forked into independent
-        // training jobs. Those siblings are valid candidate experiments
-        // even though their source artifact lineage root is shared.
-        const parentId=jobs[0].continuation_of_job_id;
-        const forkSource=this.state.jobs.find(j=>j.id===parentId);
-        const independentForks=Boolean(parentId&&forkSource&&
-            forkSource.status==='finished'&&forkSource.capacity_released_at&&
-            forkSource.checkpoint_ready_verified===true&&
-            SHA256.test(String(forkSource.checkpoint_model_sha256||''))&&
-            jobs.every(j=>j.continuation_of_job_id===parentId&&
-                j.expected_parent_model_sha256===forkSource.checkpoint_model_sha256));
         const policies=jobs.map(candidateEvaluationPolicy);
-        if((new Set(roots).size!==roots.length&&!independentForks)||
+        if(!independentCandidateLineages(this.state,jobs)||
             new Set(policies.map(item=>item.signature)).size!==1)
             throw Error('Candidate models need independent lineages or verified checkpoint forks, and matching frozen evaluation policies.');
         const suiteDigests=new Map();
@@ -8007,10 +8645,28 @@ class ExperimentHub {
             (Object.hasOwn(selected.parameters,'import_checkpoint')||
                 Object.hasOwn(selected.parameters,'import_checkpoint_sha256')))
             throw Error('Candidate winner continuation needs a TinyBrains configuration without an external checkpoint import.');
-        const pin=jobs[0].project_id==='courier'?'config_sha256':'profile_sha256';
-        if(!SHA256.test(String(selected.parameters?.[pin]||''))||
-            jobs.some(j=>j.frozen_parameters?.[pin]!==selected.parameters[pin]))
-            throw Error('Every candidate must be compatible with the same approved continuation environment.');
+        const reuseWan=jobs[0].project_id==='bees_native'&&selected.parameters.wan_actors>0;
+        if(Boolean(value.reuse_wan_group)!==Boolean(reuseWan))
+            throw Error('Explicitly confirm reuse of the original WAN actor group for a distributed Bees continuation.');
+        if(jobs[0].project_id==='bees_native') {
+            for(const candidate of jobs) {
+                const parameters={...selected.parameters,...beesWinnerOptimizer(candidate,value)};
+                validateBeesNativeDefinition('bees_native',parameters,resourceRequest(value.resources));
+                validateBeesContinuation(candidate,parameters);
+                if(reuseWan) {
+                    if(candidate.frozen_parameters.wan_actors!==selected.parameters.wan_actors)
+                        throw Error('Every WAN candidate must have the same actor count as the continuation configuration.');
+                    beesCandidateWanRequest(this.state,candidate,value);
+                }
+            }
+        }else {
+            if(value.inherit_winner_optimizer===true)
+                throw Error('Winner optimizer inheritance is only supported for Bees Unity.');
+            const pin=jobs[0].project_id==='courier'?'config_sha256':'profile_sha256';
+            if(!SHA256.test(String(selected.parameters?.[pin]||''))||
+                jobs.some(j=>j.frozen_parameters?.[pin]!==selected.parameters[pin]))
+                throw Error('Every candidate must be compatible with the same approved continuation environment.');
+        }
         const resources=resourceRequest(value.resources);
         const next=copy(this.state),plans=next.candidate_selections||[];
         // The winner job retains its own decision and the contender jobs
@@ -8029,7 +8685,9 @@ class ExperimentHub {
         const plan={id:crypto.randomUUID(),project_id:jobs[0].project_id,
             candidate_job_ids:ids.slice(),
             configuration_id:selected.id,expected_revision:selected.revision,
-            resources,status:'waiting',created_at:now()};
+            resources,status:'waiting',created_at:now(),
+            ...(reuseWan?{reuse_wan_group:true}:{}),
+            ...(value.inherit_winner_optimizer===true?{inherit_winner_optimizer:true}:{})};
         plans.push(plan);
         next.candidate_selections=plans;
         this.commit(next);
@@ -8068,8 +8726,8 @@ class ExperimentHub {
             const job=this.queueIn(next,{
                 ...stage,continuation_of_job_id:predecessor,
             });
-            if(!['tinybrains','courier'].includes(job.project_id))
-                throw Error('Checkpoint pipelines require the TinyBrains or Courier adapter.');
+            if(!['tinybrains','courier','bees_native'].includes(job.project_id))
+                throw Error('Checkpoint pipelines require a compatible checkpoint-capable adapter.');
             jobs.push(copy(job));
             predecessor=job.id;
         }
@@ -8077,7 +8735,8 @@ class ExperimentHub {
         return {jobs,executable:false,
             note:'Frozen pipeline only; native execution remains subject to separate authorization.'};
     }
-    queueIn(next,value,placementParameters) {
+    queueIn(next,value,placementParameters,internalBeesRollout=false,
+        internalBeesGroup=false) {
         if (!object(value) || typeof value.configuration_id !== 'string')
             throw Error('Select a saved configuration to queue.');
         const selected = next.configurations.find(x=>x.id===value.configuration_id);
@@ -8096,6 +8755,12 @@ class ExperimentHub {
         // directory, or process arguments can be supplied in the job request.
         const frozen = project.id==='tinybrains'
             ?tinyBrainsDesignParameters(selected.parameters):config(selected.parameters);
+        if(project.id==='bees_native') {
+            frozen.evaluation_seed??=42;
+            // Only the confirmed candidate-promotion path supplies winner
+            // overrides. Validate the actual frozen inputs below.
+            if(placementParameters!==undefined)Object.assign(frozen,copy(placementParameters));
+        }
         // New TinyBrains jobs must freeze the complete map/player-count stage.
         // Older saved designs omitted it and silently inherited basic-tiny-2p
         // from their checkpoints, even when the run was labeled Full Maps.
@@ -8104,6 +8769,11 @@ class ExperimentHub {
             frozen.training_stage='full_multiplayer';
         requireCourierTrainingPin(project.id,frozen);
         const resources = resourceRequest(value.resources);
+        validateBeesNativeDefinition(project.id,frozen,resources);
+        validateBeesFinalEvaluation(project.id,frozen,selected);
+        if(project.id==='bees_native'&&frozen.wan_actors>0&&
+            internalBeesGroup!==true)
+            throw Error('Bees distributed WAN learners must be queued with their entire reserved actor group in the Bees WAN Design panel.');
         const runName=value.run_name==null||value.run_name===''
             ?null:name(value.run_name,'Run name');
         if(project.id==='tinybrains') {
@@ -8113,7 +8783,8 @@ class ExperimentHub {
         if(project.id==='courier'&&(Object.hasOwn(frozen,'remote_lineage_plan')||
             Object.hasOwn(frozen,'shared_policy_cpus')))
             throw Error('Only a reserved Courier group can freeze its approved endpoint plan.');
-        if(placementParameters!==undefined)Object.assign(frozen,copy(placementParameters));
+        if(project.id!=='bees_native'&&placementParameters!==undefined)
+            Object.assign(frozen,copy(placementParameters));
         // Hardware choice belongs to the lease. A saved TinyBrains policy
         // profile without an explicit device works with a CPU-only, one-GPU
         // or multi-GPU lease without requiring a separate profile.
@@ -8148,6 +8819,39 @@ class ExperimentHub {
             if(!shared&&frozen.remote_lineages===true&&
                 (!Number.isSafeInteger(frozen.workers)||frozen.workers<2||frozen.workers>64))
                 throw Error('Distributed Courier requires an explicit, frozen population of at least two PPO lineages.');
+        }
+        if(project.id==='bees_rollout') {
+            const learner=next.jobs.find(j=>j.id===frozen.learner_job_id);
+            const fields=['learner_job_id','lineage_root_id','worker_sha256',
+                'trainer_sha256','runtime_version','wan_key_fingerprint',
+                'worker_payload_sha256','wan_release_sha256','envs','device','slot'];
+            if(internalBeesRollout!==true||
+                Object.keys(frozen).some(key=>!fields.includes(key))||
+                !UUID.test(String(frozen.learner_job_id||''))||
+                !UUID.test(String(frozen.lineage_root_id||''))||
+                !Number.isSafeInteger(frozen.slot)||frozen.slot<0||frozen.slot>7||
+                !Number.isSafeInteger(frozen.envs)||frozen.envs<1||
+                frozen.envs>64||frozen.envs>resources.cpus||
+                !['cpu','cuda'].includes(frozen.device)||
+                (frozen.device==='cuda'
+                    ?resources.gpu_count!==1||resources.gpu_mode!=='exclusive'
+                    :resources.gpu_count!==0)||
+                !learner||learner.project_id!=='bees_native'||
+                learner.status!=='waiting_adapter'||
+                learner.dispatch_id||
+                learner.frozen_parameters?.wan_actors<1||
+                frozen.slot>=learner.frozen_parameters.wan_actors||
+                frozen.lineage_root_id!==
+                    (learner.artifact_lineage_root_id||learner.id)||
+                ['wan_release_sha256','trainer_sha256',
+                    'runtime_version','wan_key_fingerprint'].some(key=>
+                        frozen[key]!==learner.frozen_parameters[key])||
+                next.jobs.some(job=>job.project_id==='bees_rollout'&&
+                    job.frozen_parameters?.learner_job_id===learner.id&&
+                    job.frozen_parameters?.slot===frozen.slot&&
+                    job.status!=='cancelled')||
+                ancestorId!==null||afterId!==null)
+                throw Error('Bees WAN actor must be an immutable member of one reserved native learner group.');
         }
         if(project.id==='courier_lineage') {
             const learner=next.jobs.find(j=>j.id===frozen.learner_job_id);
@@ -8205,8 +8909,8 @@ class ExperimentHub {
         let parent=null,dependency=null,waitingPredecessor=false;
         let dependencyReady=false;
         if(ancestorId!==null) {
-            if(!['tinybrains','courier'].includes(project.id))
-                throw Error('Checkpoint continuation requires the TinyBrains or Courier adapter.');
+            if(!['tinybrains','courier','bees_native'].includes(project.id))
+                throw Error('Checkpoint continuation requires an installed checkpoint-capable adapter.');
             if(typeof ancestorId!=='string'||!UUID.test(ancestorId))
                 throw Error('Select a valid predecessor job for continuation.');
             parent=next.jobs.find(j=>j.id===ancestorId);
@@ -8241,14 +8945,17 @@ class ExperimentHub {
                 throw Error('This predecessor already has an active or unresolved successor.');
         }
         if(parent) {
+            if(project.id==='bees_native')validateBeesContinuation(parent,frozen);
             if(project.id==='courier'&&(
                 (parent.frozen_parameters?.shared_policy===true)!==(frozen.shared_policy===true)||
                 frozen.shared_policy===true&&parent.frozen_parameters?.seed!==frozen.seed))
                 throw Error('Courier continuation must preserve the predecessor training mode and shared-policy seed.');
-            const digestField=project.id==='courier'?'config_sha256':'profile_sha256';
-            const digest=parent.frozen_parameters?.[digestField];
-            if(typeof digest!=='string'||digest!==frozen[digestField])
-                throw Error('Checkpoint continuation requires the same approved configuration digest as the predecessor.');
+            if(project.id!=='bees_native') {
+                const digestField=project.id==='courier'?'config_sha256':'profile_sha256';
+                const digest=parent.frozen_parameters?.[digestField];
+                if(typeof digest!=='string'||digest!==frozen[digestField])
+                    throw Error('Checkpoint continuation requires the same approved configuration digest as the predecessor.');
+            }
         }
         if(afterId!==null) {
             if(!UUID.test(String(afterId)))
@@ -8318,7 +9025,7 @@ class ExperimentHub {
                 .update(JSON.stringify(frozen)).digest('hex'),
             frozen_parameters:frozen, resources,
             ...(selectedMetrics?.length?{metric_selection:selectedMetrics.slice()}:{}),
-            ...(['courier','tinybrains'].includes(project.id)
+            ...(['courier','tinybrains','bees_native'].includes(project.id)
                 ?{checkpoint_proof_required:true}:{}),
             ...(selected.evaluation_stop
                 ?{evaluation_stop:evaluationPolicy(selected.evaluation_stop)}:{}),
@@ -8408,6 +9115,10 @@ class ExperimentHub {
             (plan.learner_job_id===job.id||
              plan.collector_job_ids.includes(job.id))))
             throw Error('Cancel the pending distributed group approval before cancelling an individual native job.');
+        if(job.resource_bundle&&
+            (job.project_id==='bees_rollout'||
+             job.project_id==='bees_native'&&job.frozen_parameters?.wan_actors>0))
+            throw Error('Cancel the complete Bees WAN resource bundle, not one reserved actor or learner.');
         if (job.status==='cancelled') return copy(job);
         const cancelledAt=now();
         if(job.project_id==='tinybrains'&&job.distributed_rollout_managed===true||

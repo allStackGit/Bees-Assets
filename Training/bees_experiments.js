@@ -32,6 +32,16 @@ const { paths, readJson, writeJsonAtomic, ensureDir, loadConfig, resolvePython, 
 const HOST = '127.0.0.1';
 // A fixed port also prevents two coordinators from writing the same state file.
 const PORT = 7148;
+const forwardedPortRaw=String(process.env.BEES_EXPERIMENTS_FORWARDED_PORT||'');
+const forwardedPort=forwardedPortRaw?Number(forwardedPortRaw):null;
+if(forwardedPortRaw&&(
+    !/^[1-9][0-9]*$/.test(forwardedPortRaw)||
+    !Number.isSafeInteger(forwardedPort)||
+    forwardedPort<1024||forwardedPort>65535||
+    [PORT,7149].includes(forwardedPort)))
+    throw Error('BEES_EXPERIMENTS_FORWARDED_PORT must be a distinct private loopback TCP port.');
+const allowedManagerHosts=new Set([PORT,...(forwardedPort?[forwardedPort]:[])]
+    .flatMap(port=>['127.0.0.1:'+port,'localhost:'+port]));
 const DATA_ROOT = selectedRoot(paths.trainingRoot);
 const DB = path.join(DATA_ROOT, 'experiments-v1.json');
 const HTML = path.join(__dirname, 'experiments.html');
@@ -2344,9 +2354,8 @@ async function exportExperimentLogs(item, res, percent) {
 
 const server = http.createServer(async (req, res) => {
     const host = req.headers.host, origin = req.headers.origin;
-    if (!((host === HOST + ':' + PORT || host === 'localhost:' + PORT) &&
-        (!origin || origin === 'http://' + HOST + ':' + PORT ||
-         origin === 'http://localhost:' + PORT))) {
+    if (!allowedManagerHosts.has(host) ||
+        (origin&&!allowedManagerHosts.has(origin.replace(/^http:\/\//,'')))) {
         return json(res, 403, { error: 'Loopback-only web interface.' });
     }
     try {
@@ -2420,6 +2429,15 @@ const server = http.createServer(async (req, res) => {
             const result=hubAdminRoute(requireHub(),'GET',route,
                 url.searchParams,null,bees);
             if(result)return json(res,result.status,result.data);
+        }
+        if (req.method === 'GET' && route === '/api/hub/bees/summary') {
+            // Compact read-only projection; avoid copying mutable experiment
+            // definitions and the unrelated native registry over the tunnel.
+            return json(res, 200, {
+                active_id:state.active_id,
+                queue_armed:state.armed,
+                runs:state.items.map(beesComparisonJob),
+            });
         }
         if (req.method === 'GET' && route === '/api/hub/bees/workers') {
             // This is a view of Bees' authoritative control plane, not a second
@@ -2564,20 +2582,31 @@ const server = http.createServer(async (req, res) => {
         if (route === '/api/hub/bees/start' ||
             route === '/api/hub/bees/stop' ||
             route === '/api/hub/bees/build' ||
-            route === '/api/hub/bees/update-workers') {
+            route === '/api/hub/bees/update-workers' ||
+            route === '/api/hub/bees/import-workers') {
             if (state.active_id || state.armed || state.stop_requested || busy) {
                 return json(res, 409, {
                     error:'An experiment or another operator action owns training. Use experiment controls.',
                 });
             }
             const action = route.slice('/api/hub/bees/'.length);
+            const importWorkers = action === 'import-workers';
+            const incoming = importWorkers ? String(value.manifest_path || '') : '';
+            if (importWorkers) {
+                if (value.confirm_import !== true)
+                    return json(res, 409, {error:'Explicitly confirm importing the Halifax Unity worker release.'});
+                if (!path.isAbsolute(incoming) ||
+                    path.basename(incoming).toLowerCase() !== 'worker-build-manifest.json')
+                    return json(res, 400, {error:'Specify an absolute path to worker-build-manifest.json on the Bees manager.'});
+            }
             // Initial build must be possible before any Bees release or control
             // server exists. The operator itself owns bootstrap validation.
-            if (action === 'build' && !fs.existsSync(paths.latestReleasePath)) {
-                if (value.confirm_build !== true)
+            if ((action === 'build' || importWorkers) && !fs.existsSync(paths.latestReleasePath)) {
+                if (!importWorkers && value.confirm_build !== true)
                     return json(res, 409, {error:'Confirm the initial training release build.'});
                 return json(res, 202, {
-                    operation:runHubOperatorOperation('Initial Bees RL build', async()=>invokeBuild({})),
+                    operation:runHubOperatorOperation('Initial Bees RL build',
+                        async()=>invokeBuild(importWorkers ? {offlineWorkers:incoming} : {})),
                 });
             }
             const before = await control();
@@ -2596,11 +2625,12 @@ const server = http.createServer(async (req, res) => {
             if (before.desired.training_enabled) {
                 return json(res, 409, {error:'Stop the current training run safely first.'});
             }
-            if (action === 'build') {
-                if (value.confirm_build !== true)
+            if (action === 'build' || importWorkers) {
+                if (!importWorkers && value.confirm_build !== true)
                     return json(res, 409, {error:'Confirm the training release build.'});
                 return json(res, 202, {
-                    operation:runHubOperatorOperation('Bees RL build', async()=>invokeBuild({})),
+                    operation:runHubOperatorOperation('Bees RL build',
+                        async()=>invokeBuild(importWorkers ? {offlineWorkers:incoming} : {})),
                 });
             }
             if (action === 'update-workers') {

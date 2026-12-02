@@ -24,7 +24,7 @@ const dockerCapable=supervisor=>supervisor instanceof DockerSupervisor||
     supervisor?.dockerSupervisor instanceof DockerSupervisor;
 
 class LocalExecution {
-    constructor({machineId,supervisor,projects}) {
+    constructor({machineId,supervisor,projects,beesReleaseController=null}) {
         if(!ID.test(String(machineId||''))||!supervisor||
             !Array.isArray(projects)||
             projects.some(p=>!ID.test(p)||p==='bees')||
@@ -33,6 +33,8 @@ class LocalExecution {
         this.machineId=machineId;
         this.supervisor=supervisor;
         this.projects=projects.slice();
+        this.beesReleaseController=beesReleaseController;
+        this.beesReleaseStatus=beesReleaseController?.status()||null;
         this.evaluationSuites={};
         this.refreshEvaluationSuites();
     }
@@ -70,11 +72,35 @@ class LocalExecution {
         this.evaluationSuites=next;
         return structuredClone(next);
     }
+    refreshBeesRelease({allowActivation=true}={}) {
+        if(!this.beesReleaseController)return false;
+        const idle=allowActivation&&Boolean(this.supervisor.qualifiedAt)&&
+            !this.supervisor.snapshot().some(record=>
+                !['finished','stopped','failed'].includes(record.state)||record.quarantined_at)&&
+            !this.supervisor.gpuProbeCleanupPending?.();
+        const result=this.beesReleaseController.refresh(idle);
+        if(!result)return false;
+        this.beesReleaseStatus=result.status;
+        if(!result.replacements)return false;
+        const maps=[this.supervisor.adapters];
+        if(this.supervisor instanceof MixedLinuxSupervisor)
+            maps.push(this.supervisor.native.adapters);
+        for(const role of Object.keys(result.replacements)) {
+            if(!this.projects.includes(role)||maps.some(map=>!Object.hasOwn(map,role)))
+                throw Error('Bees release activation cannot change enrolled adapter ownership.');
+        }
+        for(const map of maps)Object.assign(map,result.replacements);
+        return true;
+    }
     advertisement(){
+        const catalog=Object.assign({},...this.projects.map(project=>
+            this.supervisor.adapters?.[project]?.design_catalog||{}));
+        for(const role of ['bees_native','bees_rollout'])
+            if(catalog[role]&&this.beesReleaseStatus)
+                catalog[role]={...catalog[role],...this.beesReleaseStatus};
         return {local_executor:true,installed_projects:this.projects.slice(),
             evaluation_suites:this.refreshEvaluationSuites(),
-            design_catalog:Object.assign({},...this.projects.map(project=>
-                this.supervisor.adapters?.[project]?.design_catalog||{})),
+            design_catalog:catalog,
             tinybrains_profiles:{...this.supervisor.adapters?.tinybrains?.tinybrains_profiles},
             tinybrains_cuda_profiles:[...(this.supervisor.adapters?.tinybrains?.tinybrains_cuda_profiles||[])],
             tinybrains_thread_overrides:[...(this.supervisor.adapters?.tinybrains?.tinybrains_thread_overrides||[])],
@@ -115,7 +141,8 @@ class LocalExecution {
             tinybrains_imports:{...this.supervisor.adapters?.tinybrains?.tinybrains_imports},
             linux_single_gpu_qualification:this.supervisor.gpuEnabled===true&&
                 (this.supervisor instanceof LinuxSupervisor||
-                    this.supervisor instanceof DockerSupervisor),
+                    this.supervisor instanceof DockerSupervisor||
+                    this.supervisor instanceof MixedLinuxSupervisor),
             gpu_projects:this.projects.filter(project=>
                 this.supervisor.gpuEnabled===true&&
                 (!this.supervisor.gpuProjects||this.supervisor.gpuProjects.includes(project))&&
@@ -226,7 +253,8 @@ class LocalExecution {
                             :{gpu_pci_address:lease.gpu_bindings[0].pci_address}),
                     }));
                 const result=await this.supervisor.qualifyGpuDeviceAccess(
-                    lease.gpu_bindings,{...runtime,ram_mb:job.resources.ram_mb});
+                    lease.gpu_bindings,{...runtime,ram_mb:job.resources.ram_mb,
+                        project_id:job.project_id});
                 if(!Array.isArray(result?.selected)||
                     result.selected.length!==count||
                     result.selected.some((pci,i)=>
@@ -271,7 +299,11 @@ class LocalExecution {
                     diagnostic='Missing local ownership record; inspect the native supervisor before recovery.';
                 }
             }else if(order.action==='stop') {
-                observed=await this.supervisor.stop(job.id);
+                observed=await this.supervisor.stop(job.id,
+                    job.project_id==='bees_native'&&job.evaluation_stop_checkpoint_sha256
+                        ?{evaluationCheckpointSha256:job.evaluation_stop_checkpoint_sha256,
+                            evaluationStopKind:job.evaluation_stop_kind}
+                        :undefined);
             }else {
                 observed=await this.supervisor.reconcile(job.id);
             }
@@ -336,13 +368,18 @@ class LocalExecution {
         if(ownsArtifacts&&(state==='running'&&lease.status==='acknowledged'||
             (lease.status==='released'||lease.status==='acknowledged'&&
                 job.project_id==='tinybrains')&&
-            ['finished','stopped'].includes(state)&&job.final_checkpoint_sha256)&&activeEvaluation(job)&&
+            ['finished','stopped'].includes(state)&&job.final_checkpoint_sha256&&
+                (job.project_id!=='bees_native'||job.bees_final_evaluation_needed!==false))&&activeEvaluation(job)&&
             supportsEvaluation(this.evaluationSuites,job)) {
             const results=[],failures=[],issues=[];
             for(const rule of evaluationRules(activeEvaluation(job))) {
                 const context=Object.freeze({
                     job_id:job.id,project_id:job.project_id,
                     artifact_lineage_root_id:job.artifact_lineage_root_id||job.id,
+                    continuation_of_job_id:job.continuation_of_job_id||null,
+                    frozen_parameters:job.frozen_parameters,
+                    state,final_checkpoint_sha256:job.final_checkpoint_sha256||null,
+                    evaluation_archive_ack:job.evaluation_archive_ack||null,
                     dispatch_id:order.dispatch_id,suite_id:rule.suite_id,
                 });
                 try {
@@ -355,7 +392,7 @@ class LocalExecution {
                     issues.push((rule.suite_id+': '+
                         String(error.message||error)).slice(0,160));
                 }
-                if(typeof localAdapter.readEvaluationFailure==='function')try {
+                if(job.project_id!=='bees_native'&&typeof localAdapter.readEvaluationFailure==='function')try {
                     const failure=localAdapter.readEvaluationFailure(context);
                     if(failure!=null&&(state==='running'||
                         failure.checkpoint_sha256===job.final_checkpoint_sha256))
@@ -379,7 +416,7 @@ class LocalExecution {
                 report.evaluation=results[0];
             }
         }
-        const checkpointProject=['courier','tinybrains'].includes(job.project_id);
+        const checkpointProject=['courier','tinybrains','bees_native'].includes(job.project_id);
         if(checkpointProject&&(lease.status!=='released'||
             order.action==='inspect'&&job.reverify_checkpoint===true||
             report.evaluation||report.evaluations)&&
@@ -422,6 +459,80 @@ class LocalExecution {
                     String(error.message||error)).slice(0,220);
             }
         }
+        if(job.project_id==='bees_native'&&ownsArtifacts&&lease.status==='acknowledged'&&
+            ['finished','stopped'].includes(state)&&report.checkpoint_model_sha256&&
+            job.bees_final_evaluation_needed!==false&&
+            activeEvaluation(job)&&supportsEvaluation(this.evaluationSuites,job)) {
+            const rule=evaluationRules(activeEvaluation(job))[0];
+            try {
+                const receipt=await localAdapter.readEvaluation(Object.freeze({
+                    job_id:job.id,project_id:job.project_id,
+                    artifact_lineage_root_id:job.artifact_lineage_root_id||job.id,
+                    continuation_of_job_id:job.continuation_of_job_id||null,
+                    frozen_parameters:job.frozen_parameters,
+                    state,final_checkpoint_sha256:report.checkpoint_model_sha256,
+                    dispatch_id:order.dispatch_id,suite_id:rule.suite_id,
+                }));
+                if(receipt&&receipt.checkpoint_sha256===report.checkpoint_model_sha256)
+                    report.evaluation=evaluationEvidence(receipt,rule,order.dispatch_id);
+            }catch(error) {
+                report.evaluation_issue=(rule.suite_id+': '+String(error.message||error)).slice(0,160);
+                report.evaluation_issues=[report.evaluation_issue];
+            }
+        }
+        // Once PPO stops, continue draining immutable intermediate
+        // evaluations separately from the authoritative final model receipt.
+        if(job.project_id==='bees_native'&&ownsArtifacts&&
+            ['stop_requested','finished','stopped','failed'].includes(state)&&
+            activeEvaluation(job)&&supportsEvaluation(this.evaluationSuites,job)&&
+            typeof localAdapter?.readEvaluation==='function') {
+            const rule=evaluationRules(activeEvaluation(job))[0];
+            try {
+                const receipt=await localAdapter.readEvaluation(Object.freeze({
+                    job_id:job.id,project_id:job.project_id,
+                    artifact_lineage_root_id:job.artifact_lineage_root_id||job.id,
+                    continuation_of_job_id:job.continuation_of_job_id||null,
+                    frozen_parameters:job.frozen_parameters,state,checkpoint_history:true,
+                    evaluation_archive_ack:job.evaluation_archive_ack||null,
+                    dispatch_id:order.dispatch_id,suite_id:rule.suite_id,
+                }));
+                report.bees_evaluation_history_pending=Boolean(receipt);
+                if(receipt)
+                    report.bees_checkpoint_evaluation=evaluationEvidence(receipt,rule,order.dispatch_id);
+            }catch(error) {
+                report.bees_evaluation_history_pending=true;
+                const issue=(rule.suite_id+': checkpoint history: '+
+                    String(error.message||error)).slice(0,160);
+                report.evaluation_issues=[...new Set([...(report.evaluation_issues||[]),issue])].slice(-8);
+                report.evaluation_issue=report.evaluation_issues.at(-1);
+            }
+        }
+        if(job.project_id==='bees_native'&&ownsArtifacts&&
+            ['running','stop_requested','finished','stopped','failed'].includes(state)&&
+            activeEvaluation(job)&&supportsEvaluation(this.evaluationSuites,job)&&
+            typeof localAdapter?.readEvaluationFailure==='function') {
+            const rule=evaluationRules(activeEvaluation(job))[0];
+            const context=Object.freeze({
+                job_id:job.id,project_id:job.project_id,
+                artifact_lineage_root_id:job.artifact_lineage_root_id||job.id,
+                continuation_of_job_id:job.continuation_of_job_id||null,
+                frozen_parameters:job.frozen_parameters,state,
+                final_checkpoint_sha256:report.checkpoint_model_sha256||job.final_checkpoint_sha256||null,
+                evaluation_failure_archive_ack:job.evaluation_failure_archive_ack||null,
+                dispatch_id:order.dispatch_id,suite_id:rule.suite_id,
+            });
+            try {
+                const failure=await localAdapter.readEvaluationFailure(context);
+                report.bees_evaluation_failure_pending=Boolean(failure);
+                if(failure)report.evaluation_failures=[evaluationFailure(failure,context)];
+            }catch(error) {
+                report.bees_evaluation_failure_pending=true;
+                const issue=(rule.suite_id+': failure observation: '+
+                    String(error.message||error)).slice(0,160);
+                report.evaluation_issues=[...new Set([...(report.evaluation_issues||[]),issue])].slice(-8);
+                report.evaluation_issue=report.evaluation_issues.at(-1);
+            }
+        }
         if(lease.status!=='released'&&ownsArtifacts&&typeof localAdapter?.readProgress==='function'&&
             ['running','stop_requested','finished','failed','stopped']
                 .includes(state)) {
@@ -453,7 +564,31 @@ function fromEnvironment(env=process.env,options={}) {
         throw Error('Specify absolute local adapter module and supervisor state directory.');
     // This module path is chosen by the machine administrator in local
     // environment configuration, never by the Hub, a job or a heartbeat.
-    const adapters=(options.loadAdapters||require)(adapterFile);
+    let adapters=(options.loadAdapters||require)(adapterFile);
+    let beesReleaseController=adapters?.beesReleaseController||null;
+    if(!adapters||typeof adapters!=='object'||Array.isArray(adapters))
+        throw Error('The enrolled machine adapter module must export a project map.');
+    // Add Bees Unity to a machine's existing trusted adapter map without
+    // replacing its TinyBrains/Courier owners or their approved profiles.
+    // The optional roles are chosen only in the machine-local environment;
+    // no Hub job can provide a module path or install a new adapter.
+    if(env.EXPERIMENT_HUB_BEES_ADDON_ROLES!==undefined) {
+        if(typeof env.EXPERIMENT_HUB_BEES_ADDON_ROLES!=='string')
+            throw Error('The machine-local Bees additive role selection must be text.');
+        const roles=env.EXPERIMENT_HUB_BEES_ADDON_ROLES.split(',');
+        if(!roles.length||roles.length>2||
+            roles.some(role=>!['bees_native','bees_rollout'].includes(role))||
+            new Set(roles).size!==roles.length)
+            throw Error('Bees additive adapters must select one or both approved Unity roles.');
+        const addon=(options.loadBeesAdapters||require)('./experiment_hub_worker_adapters');
+        if(!addon||typeof addon!=='object'||Array.isArray(addon)||
+            Object.keys(addon).length!==roles.length||
+            roles.some(role=>!Object.hasOwn(addon,role))||
+            adapters&&roles.some(role=>Object.hasOwn(adapters,role)))
+            throw Error('Bees Unity additive adapter roles conflict with the installed machine adapters.');
+        beesReleaseController=addon.beesReleaseController||null;
+        adapters={...adapters,...addon};
+    }
     if(!adapters||typeof adapters!=='object'||Array.isArray(adapters)||
         Object.entries(adapters).some(([project,adapter])=>
             !ID.test(project)||project==='bees'||
@@ -509,12 +644,14 @@ function fromEnvironment(env=process.env,options={}) {
         const local={root,machineId,adapters,helperPath,helperSha256,
             gpuEnabled:env.EXPERIMENT_HUB_ENABLE_CUDA==='1'||
                 (env.EXPERIMENT_HUB_TINYBRAINS_CUDA==='1'&&
-                    adapters.tinybrains_rollout?.gpu_execution==='cuda')};
+                    adapters.tinybrains_rollout?.gpu_execution==='cuda')||
+                (env.EXPERIMENT_HUB_BEES_WAN_CUDA==='1'&&
+                    adapters.bees_rollout?.gpu_execution==='cuda')};
         supervisor=options.createSupervisor
             ?options.createSupervisor(local)
             :new WindowsSupervisor(local);
     }
     return new LocalExecution({machineId,supervisor,
-        projects:Object.keys(adapters)});
+        projects:Object.keys(adapters),beesReleaseController});
 }
 module.exports={LocalExecution,fromEnvironment};

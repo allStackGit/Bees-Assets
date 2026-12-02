@@ -561,7 +561,19 @@ function loadConfig() {
 }
 
 function resolvePython(config) {
-    return resolveCommand(config.python || 'python');
+    const requested = String(process.env.BEES_PYTHON || config.python || 'python').trim();
+    if (!requested) throw Error('Bees bootstrap Python path is empty.');
+    try {
+        return resolveCommand(requested);
+    } catch (error) {
+        // Debian does not always provide a 'python' command. Only fall back
+        // for the default command, never for an explicitly configured path.
+        if (process.platform === 'linux' &&
+            !process.env.BEES_PYTHON && requested === 'python') {
+            return resolveCommand('python3');
+        }
+        throw error;
+    }
 }
 
 function resolveGit() {
@@ -593,7 +605,48 @@ function resolveGit() {
 
 function resolveUnityEditor(config) {
     const configured = process.env.BEES_UNITY_EDITOR || config.unityEditor;
-    if (configured && exists(configured)) return path.resolve(configured);
+    if (configured) {
+        if (!exists(configured)) {
+            throw new Error('Configured Unity Editor does not exist: ' + configured);
+        }
+        return path.resolve(configured);
+    }
+
+    if (process.platform === 'linux') {
+        // Unity Hub's default editor layout on Linux. Prefer the project's
+        // pinned editor, not the newest installed editor, when it is known.
+        const projectVersion = path.join(paths.beesRoot, 'ProjectSettings', 'ProjectVersion.txt');
+        let expectedVersion = '';
+        if (exists(projectVersion)) {
+            const match = readText(projectVersion).match(/^m_EditorVersion:\s*(\S+)/m);
+            if (match) expectedVersion = match[1];
+        }
+        const roots = [
+            path.join(os.homedir(), 'Unity', 'Hub', 'Editor'),
+            '/opt/unity/Hub/Editor',
+        ];
+        for (const root of roots) {
+            if (!exists(root)) continue;
+            const versions = expectedVersion
+                ? [expectedVersion]
+                : fs.readdirSync(root, { withFileTypes: true })
+                    .filter(entry => entry.isDirectory())
+                    .map(entry => entry.name)
+                    .sort((a, b) => b.localeCompare(a));
+            for (const version of versions) {
+                const candidate = path.join(root, version, 'Editor', 'Unity');
+                if (exists(candidate)) return path.resolve(candidate);
+            }
+        }
+        if (expectedVersion) {
+            throw new Error(
+                'Unity ' + expectedVersion + ' is required by the project but was not found ' +
+                'under ~/Unity/Hub/Editor or /opt/unity/Hub/Editor. ' +
+                'Set BEES_UNITY_EDITOR to the matching Editor/Unity executable.'
+            );
+        }
+    }
+
     if (process.platform === 'win32') {
         const root = 'C:\\Program Files\\Unity\\Hub\\Editor';
         if (exists(root)) {
@@ -676,8 +729,8 @@ function testPythonCode(python, code) {
     return result.status === 0;
 }
 
-function invokePythonJson(python, args, cwd = paths.assetsRoot) {
-    const result = runSync(python, args, { cwd });
+function invokePythonJson(python, args, cwd = paths.assetsRoot, env = process.env) {
+    const result = runSync(python, args, { cwd, env });
     const output = String(result.stdout || '').trim();
     if (!output) throw new Error(python + ' produced no JSON output for ' + args[0] + '.');
     try {
@@ -859,17 +912,53 @@ function powershellExecutable() {
     }
 }
 
+function linuxProcessIdentity(pid) {
+    // Linux /proc start ticks and boot UUID form a stable PID-birth identity,
+    // including across PID reuse and reboots. The shared state field is named
+    // process_start_utc for Windows compatibility; on Linux it stores this
+    // opaque identity, not a wall-clock timestamp.
+    const proc = path.join('/proc', String(pid));
+    try {
+        const statLine = () => {
+            const line = fs.readFileSync(path.join(proc, 'stat'), 'utf8');
+            const closing = line.lastIndexOf(')');
+            if (closing < 0) return null;
+            const fields = line.slice(closing + 2).trim().split(/\s+/);
+            const startTicks = fields[19]; // /proc/<pid>/stat field 22
+            if (!/^[0-9]+$/.test(String(startTicks || '')) ||
+                ['Z', 'X', 'x'].includes(fields[0])) return null;
+            return startTicks;
+        };
+        const firstTicks = statLine();
+        if (!firstTicks) return null;
+        const bootId = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+        if (!/^[0-9a-f-]{36}$/.test(bootId)) return null;
+        const argv = fs.readFileSync(path.join(proc, 'cmdline'), 'utf8').split('\0');
+        const argv0 = argv[0];
+        if (!argv0 || !path.isAbsolute(argv0)) return null;
+        const executable = path.resolve(argv0);
+        // Python virtualenv and system binaries can be symlinks. Confirm that
+        // argv0 still resolves to the kernel-observed executable, not a
+        // similarly named process supplied by another owner.
+        if (fs.realpathSync.native(executable) !==
+            fs.realpathSync.native(path.join(proc, 'exe'))) return null;
+        if (statLine() !== firstTicks) return null;
+        return {
+            pid,
+            process_start_utc: 'linux-proc:' + bootId + ':' + firstTicks,
+            executable_path: executable,
+        };
+    } catch (_) {
+        // Inaccessible or exited processes never qualify as owned.
+        return null;
+    }
+}
+
 function getProcessIdentity(pid) {
     const id = Number(pid);
     if (!Number.isInteger(id) || id <= 0) return null;
-    if (process.platform !== 'win32') {
-        try {
-            process.kill(id, 0);
-            return { pid: id, process_start_utc: '', executable_path: '' };
-        } catch (_) {
-            return null;
-        }
-    }
+    if (process.platform === 'linux') return linuxProcessIdentity(id);
+    if (process.platform !== 'win32') return null;
     const ps = powershellExecutable();
     const script =
         '$p=Get-Process -Id ' + id + ' -ErrorAction SilentlyContinue;' +
@@ -929,7 +1018,31 @@ function getStateReferencedLivePid(state) {
 }
 
 function findManagedProcessByOwnerToken(expectedExecutable, ownerToken, label) {
-    if (!ownerToken || process.platform !== 'win32') return null;
+    if (!ownerToken) return null;
+    if (process.platform === 'linux') {
+        const matches = [];
+        for (const item of fs.readdirSync('/proc', { withFileTypes: true })) {
+            if (!item.isDirectory() || !/^[0-9]+$/.test(item.name)) continue;
+            const pid = Number(item.name);
+            let argv;
+            try {
+                argv = fs.readFileSync(path.join('/proc', item.name, 'cmdline'), 'utf8')
+                    .split('\0').filter(Boolean);
+            } catch (_) {
+                continue;
+            }
+            if (!argv.includes(String(ownerToken))) continue;
+            const identity = getProcessIdentity(pid);
+            if (identity && samePath(identity.executable_path, expectedExecutable)) {
+                matches.push(identity);
+            }
+        }
+        if (matches.length > 1) {
+            throw Error('Multiple ' + label + ' processes claim the managed owner token. Refusing ambiguous recovery.');
+        }
+        return matches[0] || null;
+    }
+    if (process.platform !== 'win32') return null;
     const ps = powershellExecutable();
     const env = {
         ...process.env,

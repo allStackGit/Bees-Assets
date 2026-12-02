@@ -1030,18 +1030,21 @@ def _install_managed_learner_progress_marker():
     restarts so shutdown stays fail-closed and preserves that optimizer lineage.
     """
 
+    from bees_hub_live_metrics import configured, learner_sample_due, publish_learner_step
+
     path = _managed_learner_progress_path()
-    if path is None:
+    live_enabled = configured()
+    if path is None and not live_enabled:
         return None
 
     from mlagents.trainers.trainer_controller import TrainerController
 
     original = TrainerController.advance
     run_id = os.environ.get("BEES_TRAINING_RUN_ID", "").strip()
-    marker_written = False
+    marker_written = path is None
     try:
-        existing = json.loads(path.read_text(encoding="utf-8"))
-        marker_written = (
+        existing = json.loads(path.read_text(encoding="utf-8")) if path is not None else {}
+        marker_written = path is None or (
             isinstance(existing, dict)
             and str(existing.get("run_id", "")).strip() == run_id
             and isinstance(existing.get("step"), int)
@@ -1054,7 +1057,8 @@ def _install_managed_learner_progress_marker():
     def advance_with_progress(controller, env_manager):
         nonlocal marker_written
         result = original(controller, env_manager)
-        if marker_written:
+        live_due = live_enabled and learner_sample_due()
+        if marker_written and not live_due:
             return result
 
         steps = []
@@ -1065,7 +1069,9 @@ def _install_managed_learner_progress_marker():
                 continue
             if step > 0:
                 steps.append(step)
-        if steps:
+        if live_due:
+            publish_learner_step(max(steps, default=0))
+        if steps and not marker_written:
             try:
                 _atomic_json(
                     path,
@@ -1483,6 +1489,8 @@ def main() -> None:
         managed_stop_event, managed_stop_watcher
     )
     original_maybe_save_model = _install_model_snapshot_requests()
+    from bees_hub_checkpoint_evaluation import install_checkpoint_publisher
+    checkpoint_publisher = install_checkpoint_publisher()
     original_trainer_advance = _install_managed_learner_progress_marker()
     torch_utils.torch.load = device_safe_torch_load
     sys.argv = [previous_argv[0], *trainer_args]
@@ -1500,6 +1508,8 @@ def main() -> None:
             managed_stop_watcher.join(timeout=1.0)
         if previous_sigbreak_handler is not None:
             signal.signal(signal.SIGBREAK, previous_sigbreak_handler)
+        if checkpoint_publisher is not None:
+            checkpoint_publisher()
         if original_maybe_save_model is not None:
             from mlagents.trainers.trainer.rl_trainer import RLTrainer
             RLTrainer._maybe_save_model = original_maybe_save_model

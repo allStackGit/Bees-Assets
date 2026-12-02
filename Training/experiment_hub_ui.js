@@ -1632,6 +1632,168 @@ document.addEventListener('DOMContentLoaded', () => {
     // Build capacity bundles from the same saved project configurations and
     // authenticated machine choices used by normal job Start. A bundle never
     // transmits arbitrary executable paths or worker network endpoints.
+
+    // Reserve one native Bees learner plus a fixed remote Unity actor group.
+    // The Hub's existing resource-bundle controls handle later Start/Stop.
+    // No browser field supplies an executable, authentication key or port.
+    let beesWanUiReady=false;
+    function beesWanGroupUi() {
+        if(beesWanUiReady)return;
+        beesWanUiReady=true;
+        const panel=document.createElement('section');
+        panel.id='hub-bees-wan-group';
+        panel.className='hub-standalone';
+        panel.innerHTML='<h4>Bees Unity — distributed WAN training</h4>'+
+            '<p class="muted">Reserve one authoritative MA-POCA learner and 1–8 independently leased Linux Unity actors. '+
+            'Actors can own a private Tailnet SSH forward when enrolled for it; otherwise install a private loopback forward before Start. '+
+            'Reserving does not start any workload.</p>'+
+            '<div class="hub-controls">'+
+            '<label>Saved WAN learner <select id="hub-bees-wan-config"></select></label>'+
+            '<label>Learner machine <select id="hub-bees-wan-learner"></select></label>'+
+            '<label>Learner CPUs <input id="hub-bees-wan-learner-cpus" type="number" min="1" max="256" value="8"></label>'+
+            '<label>Learner RAM (MiB) <input id="hub-bees-wan-learner-ram" type="number" min="128" value="16384"></label>'+
+            '<label>Learner exclusive GPUs <select id="hub-bees-wan-learner-gpus"><option value="0">CPU</option><option value="1" selected>1 GPU</option></select></label></div>'+
+            '<div id="hub-bees-wan-actors"></div>'+
+            '<div class="hub-controls"><button type="button" id="hub-bees-wan-add">Add remote actor</button>'+
+            '<button type="button" id="hub-bees-wan-reserve">Reserve Bees WAN group</button></div>'+
+            '<p id="hub-bees-wan-result" class="hub-notice" role="status"></p>';
+        $('hub-resource-bundle-rows').parentElement.insertAdjacentElement('beforebegin',panel);
+        $('hub-bees-wan-add').addEventListener('click',()=>{
+            addBeesWanActor();
+            renderBeesWanGroup();
+        });
+        $('hub-bees-wan-config').addEventListener('change',renderBeesWanGroup);
+        $('hub-bees-wan-learner').addEventListener('change',renderBeesWanGroup);
+        $('hub-bees-wan-reserve').addEventListener('click',async()=>{
+            try {
+                const config=state.configurations.find(c=>c.id===$('hub-bees-wan-config').value);
+                const learnerMachine=$('hub-bees-wan-learner').value;
+                const rows=[...$('hub-bees-wan-actors').children];
+                if(!config||!learnerMachine||!rows.length||rows.length>8||
+                    config.parameters.wan_actors!==rows.length)
+                    throw Error('Choose a WAN learner whose saved remote actor count equals the selected machine count.');
+                const budget=(cpu,ram,gpu)=>({
+                    cpus:Number(cpu),ram_mb:Number(ram),gpu_count:Number(gpu),
+                });
+                const machines=new Set([learnerMachine]);
+                const actors=rows.map(row=>{
+                    const machine_id=row.querySelector('.hub-bees-wan-machine').value;
+                    if(!machine_id||machines.has(machine_id))
+                        throw Error('Every WAN actor requires a distinct machine, separate from the learner.');
+                    machines.add(machine_id);
+                    const gpu=row.querySelector('.hub-bees-wan-gpus').value;
+                    const host=state?.machines?.find(m=>m.id===machine_id);
+                    if(gpu==='1'&&host?.agent_platform==='win32'&&
+                        host.design_catalog?.bees_rollout?.cuda_enabled!==true)
+                        throw Error('Selected Windows Bees actor has not enrolled a CUDA-enabled runtime.');
+                    return {
+                        machine_id,
+                        resources:budget(row.querySelector('.hub-bees-wan-cpus').value,
+                            row.querySelector('.hub-bees-wan-ram').value,gpu),
+                        envs:Number(row.querySelector('.hub-bees-wan-envs').value),
+                        device:gpu==='1'?'cuda':'cpu',
+                    };
+                });
+                if(!confirm('Reserve the selected Bees learner and '+actors.length+
+                    ' remote Unity actors on '+machines.size+
+                    ' machines? The native WAN resource bundle will not Start automatically.'))return;
+                const result=await action('hub/distributed/bees',{
+                    confirm_queue:true,
+                    learner:{
+                        configuration_id:config.id,expected_revision:config.revision,
+                        machine_id:learnerMachine,
+                        resources:budget($('hub-bees-wan-learner-cpus').value,
+                            $('hub-bees-wan-learner-ram').value,
+                            $('hub-bees-wan-learner-gpus').value),
+                    },
+                    actors,
+                });
+                feedback('hub-bees-wan-result',
+                    'Reserved '+result.members.length+' native jobs in bundle '+
+                    result.bundle_id.slice(-8)+'. Use the resource-bundle Start controls after private tunnels and leases are ready.');
+                await reload();
+            }catch(error){
+                feedback('hub-bees-wan-result',String(error.message||error));
+            }
+        });
+        addBeesWanActor();
+    }
+    function addBeesWanActor() {
+        const parent=$('hub-bees-wan-actors');
+        if(parent.children.length>=8)return;
+        const row=document.createElement('div');
+        row.className='hub-pipeline-stage';
+        row.innerHTML='<label>Remote machine <select class="hub-bees-wan-machine"></select></label>'+
+            '<label>Unity environments <input class="hub-bees-wan-envs" type="number" min="1" max="64" value="4"></label>'+
+            '<label>CPUs <input class="hub-bees-wan-cpus" type="number" min="1" max="256" value="4"></label>'+
+            '<label>RAM (MiB) <input class="hub-bees-wan-ram" type="number" min="128" value="8192"></label>'+
+            '<label>GPU <select class="hub-bees-wan-gpus"><option value="0">CPU</option>'+
+            '<option value="1">1 exclusive GPU</option></select></label>'+
+            '<button type="button" class="hub-bees-wan-remove">Remove</button>';
+        row.querySelector('.hub-bees-wan-machine').addEventListener('change',()=>{
+            const target=row.querySelector('.hub-bees-wan-machine').value;
+            const host=state?.machines?.find(m=>m.id===target);
+            if(host?.agent_platform==='win32'&&
+                host.design_catalog?.bees_rollout?.cuda_enabled!==true)
+                row.querySelector('.hub-bees-wan-gpus').value='0';
+        });
+        row.querySelector('.hub-bees-wan-remove').addEventListener('click',()=>{
+            row.remove();renderBeesWanGroup();
+        });
+        parent.append(row);
+    }
+    function renderBeesWanGroup() {
+        if(!beesWanUiReady)return;
+        const panel=$('hub-bees-wan-group');
+        panel.hidden=project!=='bees_native';
+        if(panel.hidden)return;
+        const configs=(state?.configurations||[]).filter(c=>
+            c.project_id==='bees_native'&&Number.isSafeInteger(c.parameters?.wan_actors)&&
+            c.parameters.wan_actors>=1&&c.parameters.wan_actors<=8);
+        const selected=$('hub-bees-wan-config'),previous=selected.value;
+        refreshSelectOptions(selected,configs.map(c=>
+            new Option(c.name+' · '+c.parameters.wan_actors+' WAN actors',c.id)));
+        if(configs.some(c=>c.id===previous))selected.value=previous;
+        const config=configs.find(c=>c.id===selected.value);
+        const members=(state?.machines||[]).filter(machine=>
+            machine.status==='connected'&&
+            ['linux','win32'].includes(machine.agent_platform)&&
+            machine.local_executor_enabled===true&&machine.native_preflight_passed===true);
+        const supports=(machine,role)=>config&&machine.installed_projects?.includes(role)&&
+            (role==='bees_native'?
+                ['worker_sha256','worker_payload_sha256','wan_release_sha256',
+                    'trainer_sha256','runtime_version','wan_key_fingerprint']:
+                ['wan_release_sha256','trainer_sha256','runtime_version',
+                    'wan_key_fingerprint']).every(key=>
+                machine.design_catalog?.[role]?.[key]===config.parameters[key]);
+        const learner=$('hub-bees-wan-learner'),prior=learner.value;
+        const learners=members.filter(machine=>machine.agent_platform==='linux'&&
+            supports(machine,'bees_native'));
+        refreshSelectOptions(learner,learners.map(machine=>
+            new Option(machine.name+' ('+machine.id+')',machine.id)));
+        if(learners.some(machine=>machine.id===prior))learner.value=prior;
+        const actors=members.filter(machine=>supports(machine,'bees_rollout')&&
+            machine.id!==learner.value&&
+            (machine.design_catalog.bees_rollout.wan_forward_managed!==true||
+                machine.design_catalog.bees_rollout.wan_target_machine_id===learner.value));
+        for(const row of $('hub-bees-wan-actors').children) {
+            const input=row.querySelector('.hub-bees-wan-machine');
+            const value=input.value;
+            refreshSelectOptions(input,actors.map(machine=>
+                new Option(machine.name+' ('+machine.id+' · '+
+                    (machine.agent_platform==='win32'
+                        ?machine.design_catalog.bees_rollout.cuda_enabled
+                            ?'Windows CUDA ready':'Windows CPU only'
+                        :'Linux')+' · '+
+                    (machine.design_catalog.bees_rollout.wan_forward_managed
+                        ?'managed SSH':'manual forward')+')',machine.id)));
+            if(actors.some(machine=>machine.id===value))input.value=value;
+        }
+        $('hub-bees-wan-add').disabled=
+            $('hub-bees-wan-actors').children.length>=8;
+        $('hub-bees-wan-reserve').disabled=
+            !config||!learner.value||!actors.length;
+    }
     function addResourceBundleMember() {
         const container=$('hub-resource-bundle-rows');
         if(container.children.length>=16)return;
@@ -2388,11 +2550,12 @@ document.addEventListener('DOMContentLoaded', () => {
         });
         $('hub-compare-selection-preview').disabled=!readyForRanking||
             new Set(chosenIds).size!==chosenIds.length||
-            !['courier','tinybrains'].includes(project);
+            !['courier','tinybrains','bees_native'].includes(project);
         $('hub-compare-selection-queue').textContent=readyForRanking
             ?'Queue best evaluated continuation':'Schedule candidate selection';
         $('hub-compare-selection-queue').disabled=chosenIds.length<2||
             new Set(chosenIds).size!==chosenIds.length||!configs.length||
+            !['courier','tinybrains','bees_native'].includes(project)||
             chosenIds.some(id=>jobs.find(j=>j.id===id)?.evaluation_history_only);
         const allPlans=(state.candidate_selections||[])
             .filter(p=>p.project_id===project);
@@ -4345,6 +4508,21 @@ document.addEventListener('DOMContentLoaded', () => {
                 if(entry&&(!parameters.config_sha256||
                     entry.config_sha256===parameters.config_sha256))
                     return {entry,machine};
+            }else if(project==='bees_native') {
+                const entry=machine.design_catalog?.bees_native;
+                if([2,3].includes(entry?.native_job_protocol)&&(!entry.activation_status||entry.activation_status==='active')&&
+                    (!parameters.worker_sha256||entry.worker_sha256===parameters.worker_sha256)&&
+                    (!parameters.trainer_sha256||
+                        entry.trainer_sha256===parameters.trainer_sha256)&&
+                    (!parameters.worker_payload_sha256||
+                        entry.worker_payload_sha256===parameters.worker_payload_sha256)&&
+                    (!parameters.wan_release_sha256||
+                        entry.wan_release_sha256===parameters.wan_release_sha256)&&
+                    (!parameters.runtime_version||
+                        entry.runtime_version===parameters.runtime_version)&&
+                    (!parameters.wan_key_fingerprint||
+                        entry.wan_key_fingerprint===parameters.wan_key_fingerprint))
+                    return {entry,machine};
             }else if(project==='tinybrains') {
                 const catalog=machine.status==='connected'
                     ?machine.design_catalog?.tinybrains
@@ -4365,6 +4543,19 @@ document.addEventListener('DOMContentLoaded', () => {
     function projectDefaultParameters() {
         const choice=designDefinition();
         if(!choice)return {};
+        if(project==='bees_native')return {
+            worker_sha256:choice.entry.worker_sha256,
+            trainer_sha256:choice.entry.trainer_sha256,
+            ...(choice.entry.worker_payload_sha256
+                ?{worker_payload_sha256:choice.entry.worker_payload_sha256}:{}),
+            ...(choice.entry.wan_release_sha256
+                ?{wan_release_sha256:choice.entry.wan_release_sha256}:{}),
+            runtime_version:choice.entry.runtime_version,
+            ...(choice.entry.wan_key_fingerprint
+                ?{wan_key_fingerprint:choice.entry.wan_key_fingerprint}:{}),
+            max_steps:100000,envs:8,seed:42,evaluation_seed:42,device:'cuda',
+            hyperparameters:{},
+        };
         if(project==='courier')return {
             config_sha256:choice.entry.config_sha256,
             seed:42,max_rounds:1000,checkpoint_rounds:250,
@@ -4407,6 +4598,19 @@ document.addEventListener('DOMContentLoaded', () => {
         try {parameters=JSON.parse($('hub-config-json').value);}catch {}
         const cadence=Number($('hub-evaluation-frequency').value);
         const monitoring=$('hub-evaluation-mode').value==='monitor';
+        if(project==='bees_native') {
+            const saving=parameters.checkpoint_interval??
+                designDefinition(parameters)?.entry.fields?.find(entry=>entry.key==='checkpoint_interval')?.default;
+            note.textContent=Number.isSafeInteger(saving)&&saving>0
+                ?'Bees saves a checkpoint every '+saving.toLocaleString()+' environment steps. '+
+                    (monitoring&&Number.isSafeInteger(cadence)&&cadence>0
+                        ?'Request an independent benchmark every '+cadence+
+                            ' saved checkpoint(s), approximately '+(saving*cadence).toLocaleString()+
+                            ' environment steps. Busy evaluators skip snapshots without blocking PPO. '
+                        :'')+'Baseline and final evaluations are configured separately. Keep the evaluation seed fixed when comparing training runs.'
+                :'Select a compatible Bees Design with a checkpoint interval.';
+            return;
+        }
         let saving=null,unit=project==='tinybrains'?'PPO updates':'rounds';
         if(project==='courier') {
             saving=parameters.checkpoint_rounds;
@@ -4435,6 +4639,20 @@ document.addEventListener('DOMContentLoaded', () => {
             ' Running jobs retain their frozen checkpoint interval.';
     }
     $('hub-evaluation-frequency').addEventListener('input',refreshEvaluationCheckpointNotice);
+    const beesFlag=field=>'--rl-'+field.key.slice('environment_args.'.length).replaceAll('_','-');
+    function beesArgumentValue(parameters,field) {
+        const args=parameters.environment_args||[];
+        const flag=beesFlag(field);
+        const find=name=>args.find(arg=>arg.split('=')[0].toLowerCase()===name);
+        const existing=find(flag)||
+            (['--rl-map-size-min','--rl-map-size-max'].includes(flag)?find('--rl-map-size'):null);
+        if(!existing)return field.default;
+        const index=existing.indexOf('=');
+        const raw=index<0?'true':existing.slice(index+1);
+        if(field.type==='boolean')return ['true','on','yes','1'].includes(raw.toLowerCase());
+        if(field.type==='enum')return raw.toLowerCase();
+        return Number(raw);
+    }
     function readDesignControls() {
         const controls=[...$('hub-design-editor').querySelectorAll('[data-design-key]')];
         const runControls=[...$('hub-design-run').querySelectorAll('[data-design-run]')];
@@ -4445,6 +4663,16 @@ document.addEventListener('DOMContentLoaded', () => {
         if(!choice)throw Error('Matching approved project defaults are unavailable. Reconnect the worker or edit Advanced JSON.');
         // Older, empty native drafts can be upgraded without discarding their
         // saved unknown fields or altering any explicit trusted identities.
+        if(project==='bees_native') {
+            parameters.worker_sha256??=choice.entry.worker_sha256;
+            parameters.trainer_sha256??=choice.entry.trainer_sha256;
+            parameters.worker_payload_sha256??=choice.entry.worker_payload_sha256;
+            if(choice.entry.wan_release_sha256)
+                parameters.wan_release_sha256??=choice.entry.wan_release_sha256;
+            parameters.runtime_version??=choice.entry.runtime_version;
+            if(choice.entry.wan_key_fingerprint)
+                parameters.wan_key_fingerprint??=choice.entry.wan_key_fingerprint;
+        }
         if(project==='courier'&&!parameters.config_sha256)
             parameters.config_sha256=choice.entry.config_sha256;
         if(project==='tinybrains'&&!parameters.profile&&!parameters.profile_sha256) {
@@ -4453,6 +4681,7 @@ document.addEventListener('DOMContentLoaded', () => {
             parameters.updates??=1000;
         }
         const overrides={...parameters.design_overrides};
+        const beesEnv=new Map();
         for(const field of choice.entry.fields) {
             const input=controls.find(el=>el.dataset.designKey===field.key);
             if(!input)throw Error('Reload Design: a project parameter field is missing.');
@@ -4469,8 +4698,45 @@ document.addEventListener('DOMContentLoaded', () => {
                     field.type==='integer'&&!Number.isSafeInteger(value))
                     throw Error(field.label+' must be within the approved range.');
             }
-            if(value===field.default)delete overrides[field.key];
+            if(project==='bees_native') {
+                if(field.key.startsWith('environment_args.')) {
+                    beesEnv.set(beesFlag(field),{value,field});
+                }else if(field.key.startsWith('hyperparameters.')) {
+                    const name=field.key.slice('hyperparameters.'.length);
+                    if(!parameters.hyperparameters)parameters.hyperparameters={};
+                    if(value===field.default)delete parameters.hyperparameters[name];
+                    else parameters.hyperparameters[name]=value;
+                }else parameters[field.key]=value;
+            }else if(value===field.default)delete overrides[field.key];
             else overrides[field.key]=value;
+        }
+        if(project==='bees_native'&&beesEnv.size) {
+            const previous=parameters.environment_args||[];
+            const fixed='--rl-map-size',lo='--rl-map-size-min',hi='--rl-map-size-max';
+            const existing=new Set(previous.map(arg=>arg.split('=')[0].toLowerCase()));
+            const args=previous.filter(arg=>{
+                const flag=arg.split('=')[0].toLowerCase();
+                return !beesEnv.has(flag)&&flag!==fixed;
+            });
+            for(const [flag,{value,field}] of beesEnv) {
+                if(flag===lo||flag===hi)continue;
+                if(value!==field.default||existing.has(flag))args.push(flag+'='+String(value));
+            }
+            const min=beesEnv.get(lo)?.value,max=beesEnv.get(hi)?.value;
+            if(min!==undefined&&max!==undefined) {
+                if(min>max)throw Error('Minimum map size cannot exceed maximum map size.');
+                if(min!==max)args.push(lo+'='+min,hi+'='+max);
+                else if(min!==30||existing.has(fixed)||existing.has(lo)||existing.has(hi))
+                    args.push(fixed+'='+min);
+            }
+            for(const input of $('hub-design-editor').querySelectorAll('[data-bees-roster]')) {
+                const flag=input.dataset.beesRoster;
+                const index=args.findIndex(arg=>arg.split('=')[0].toLowerCase()===flag);
+                if(index>=0)args.splice(index,1);
+                const roster=input.value.trim();
+                if(roster)args.push(flag+'='+roster);
+            }
+            parameters.environment_args=args;
         }
         if(project==='courier') {
             const effective=Object.fromEntries(choice.entry.fields.map(field=>[
@@ -4545,7 +4811,19 @@ document.addEventListener('DOMContentLoaded', () => {
                 throw Error(key.replace(/_/g,' ')+' is outside its approved limits.');
             parameters[key]=value;
         }
-        if(Object.keys(overrides).length) {
+        if(project==='bees_native') {
+            const effective=Object.fromEntries(choice.entry.fields.filter(f=>
+                f.key.startsWith('hyperparameters.')).map(f=>[
+                    f.key.slice('hyperparameters.'.length),
+                    parameters.hyperparameters?.[f.key.slice('hyperparameters.'.length)]??f.default,
+                ]));
+            if(effective.buffer_size<effective.batch_size||
+                effective.buffer_size%effective.batch_size!==0)
+                throw Error('PPO buffer size must be a positive multiple of minibatch size.');
+            delete parameters.design_overrides;
+            delete parameters.design_source_sha256;
+            delete parameters.training_schema_sha256;
+        }else if(Object.keys(overrides).length) {
             parameters.design_overrides=overrides;
             if(project==='tinybrains')
                 parameters.design_source_sha256=choice.machine.design_catalog.tinybrains.source_sha256;
@@ -4572,6 +4850,12 @@ document.addEventListener('DOMContentLoaded', () => {
             map_catalog:chosen?.entry?.map_catalog||null,
             opponent_catalog:chosen?.entry?.opponent_catalog||null,
             config_sha256:chosen?.entry?.config_sha256||null,
+            worker_sha256:chosen?.entry?.worker_sha256||null,
+            worker_payload_sha256:chosen?.entry?.worker_payload_sha256||null,
+            wan_release_sha256:chosen?.entry?.wan_release_sha256||null,
+            trainer_sha256:chosen?.entry?.trainer_sha256||null,
+            runtime_version:chosen?.entry?.runtime_version||null,
+            wan_key_fingerprint:chosen?.entry?.wan_key_fingerprint||null,
             profile_sha256:chosen?.entry?.profile_sha256||null,
             training_schema_sha256:chosen?.entry?.training_schema_sha256||null,
             source_sha256:chosen?.machine?.design_catalog?.tinybrains?.source_sha256||null});
@@ -4590,8 +4874,15 @@ document.addEventListener('DOMContentLoaded', () => {
             $('hub-design-editor').contains(document.activeElement)))return;
         renderedDesignSignature=signature;
         const editor=$('hub-design-editor');
+        const rebind=$('hub-design-bees-rebind');
+        const currentBees=project==='bees_native'?designDefinition():null;
+        rebind.hidden=!(project==='bees_native'&&currentBees&&
+            (!chosen||!parameters.worker_payload_sha256));
+        rebind.textContent=currentBees
+            ?'Use current Unity build on '+currentBees.machine.id
+            :'Use current Unity build';
         $('hub-design-availability').textContent=project==='bees'||chosen?'':(
-            project==='courier'||project==='tinybrains'
+            ['courier','tinybrains','bees_native'].includes(project)
                 ?'Editable project defaults require a connected worker with a trusted, compatible Design-capable adapter. Existing drafts remain preserved; Advanced JSON can be viewed without a worker.'
                 :'This project has no installed Design schema. Registering a project does not install its training adapter.');
         editor.hidden=!chosen;
@@ -4713,12 +5004,24 @@ document.addEventListener('DOMContentLoaded', () => {
             $('hub-design-run').append(benchmarkLabel);
         }
         $('hub-design-source').textContent='Defaults from '+machine.id+
-            ' · approved '+(project==='courier'?'environment':'profile')+
-            ' '+(entry.config_sha256||entry.profile_sha256).slice(0,12)+
+            ' · approved '+(project==='bees_native'?'Unity worker':project==='courier'?'environment':'profile')+
+            ' '+(entry.worker_sha256||entry.config_sha256||entry.profile_sha256).slice(0,12)+
             '. Overrides are frozen in each saved draft and verified by the worker at Start.'+
             (project==='tinybrains'
                 ?' These defaults come from the frozen source run specification. Unchanged settings continue with the imported optimizer checkpoint, which may have different current values.'
                 :'');
+        const designFieldValue=field=>{
+            if(project!=='bees_native')
+                return parameters.design_overrides?.[field.key]??field.default;
+            if(field.key.startsWith('environment_args.'))return beesArgumentValue(parameters,field);
+            let value=parameters;
+            for(const segment of field.key.split('.')) {
+                if(value==null||!Object.hasOwn(value,segment))
+                    return field.default;
+                value=value[segment];
+            }
+            return value;
+        };
         for(const field of entry.fields) {
             const label=document.createElement('label');
             const input=document.createElement('input');
@@ -4726,8 +5029,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if(field.type==='boolean') {
                 label.className='hub-design-checkbox';
                 input.type='checkbox';
-                input.checked=parameters.design_overrides?.[field.key]??
-                    field.default;
+                input.checked=designFieldValue(field);
                 const text=document.createElement('span');
                 text.className='hub-design-checkbox-text';
                 text.textContent=field.label;
@@ -4737,7 +5039,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 const select=document.createElement('select');
                 select.dataset.designKey=field.key;
                 select.replaceChildren(...field.options.map(option=>new Option(option,option)));
-                const current=parameters.design_overrides?.[field.key]??field.default;
+                const current=designFieldValue(field);
                 select.value=field.options.includes(current)?current:field.default;
                 select.addEventListener('change',()=>{
                     try{readDesignControls();feedback('hub-config-message','');}
@@ -4755,8 +5057,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 input.type='number';
                 input.step=field.type==='integer'?'1':'any';
                 input.min=String(field.min);input.max=String(field.max);
-                input.value=String(parameters.design_overrides?.[field.key]??
-                    field.default);
+                input.value=String(designFieldValue(field));
             }
             const hint=document.createElement('small');
             hint.textContent=field.key+' · default '+String(field.default)+
@@ -4769,6 +5070,28 @@ document.addEventListener('DOMContentLoaded', () => {
             });
             $(field.section==='training'?'hub-design-training':
                 'hub-design-environment').append(label);
+        }
+        if(project==='bees_native'&&entry.fields.some(f=>f.key.startsWith('environment_args.'))) {
+            for(const [flag,title,placeholder] of [
+                ['--rl-bee-ship-types','Bee ship roster','Default: Wasp (fixed) or built-in sampled pool'],
+                ['--rl-human-ship-types','Human ship roster','Default: Gunship (fixed) or built-in sampled pool'],
+            ]) {
+                const label=document.createElement('label');
+                label.textContent=title;
+                const input=document.createElement('input');
+                input.type='text';input.maxLength=192;input.placeholder=placeholder;
+                input.dataset.beesRoster=flag;
+                const arg=(parameters.environment_args||[]).find(value=>value.split('=')[0].toLowerCase()===flag);
+                input.value=arg?.slice(arg.indexOf('=')+1)||'';
+                input.addEventListener('change',()=>{
+                    try{readDesignControls();feedback('hub-config-message','');}
+                    catch(error){feedback('hub-config-message',error.message);}
+                });
+                const hint=document.createElement('small');
+                hint.textContent='Comma-separated ship types. Leave blank for Unity defaults. In fixed mode use one type or one per ship; sampled mode chooses from a unique pool.';
+                label.append(input,hint);
+                $('hub-design-environment').append(label);
+            }
         }
         for(const section of ['training','environment']) {
             const target=$('hub-design-'+section);
@@ -4794,11 +5117,37 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         }
     }
+    $('hub-design-bees-rebind').addEventListener('click',()=>{
+        try {
+            if(project!=='bees_native')return;
+            const choice=designDefinition();
+            if(!choice)throw Error('No connected learner approves a current Unity worker.');
+            const parameters=JSON.parse($('hub-config-json').value);
+            const fields=['worker_sha256','trainer_sha256','runtime_version',
+                'worker_payload_sha256','wan_release_sha256','wan_key_fingerprint'];
+            if(parameters.wan_actors>0&&!choice.entry.wan_key_fingerprint)
+                throw Error('The current Unity learner does not approve WAN training.');
+            if(!confirm('Use the current Unity worker and trainer on '+choice.machine.id+
+                '? Training settings are preserved. This only changes the draft; save it before creating new runs. Checkpoints from an incompatible older build cannot resume.'))return;
+            for(const field of fields) {
+                if(choice.entry[field]===undefined)delete parameters[field];
+                else parameters[field]=choice.entry[field];
+            }
+            $('hub-config-json').value=JSON.stringify(parameters,null,2);
+            renderDesignEditor(true);
+            feedback('hub-config-message','Draft uses the current Unity build. Save as a new configuration or revise the existing draft.');
+        }catch(error){feedback('hub-config-message',error.message);}
+    });
     $('hub-design-reset').addEventListener('click',()=>{
         try {
             const parameters=JSON.parse($('hub-config-json').value);
             const chosen=designDefinition(parameters);
             if(!chosen)throw Error('No matching approved project defaults.');
+            if(project==='bees_native') {
+                $('hub-config-json').value=JSON.stringify(projectDefaultParameters(),null,2);
+                renderDesignEditor(true);
+                return;
+            }
             delete parameters.design_overrides;
             delete parameters.design_source_sha256;
             delete parameters.training_schema_sha256;
@@ -5797,7 +6146,17 @@ document.addEventListener('DOMContentLoaded', () => {
         const matching=machines.filter(machine=>{
             const entry=machine.design_catalog?.[project];
             if(!entry)return false;
-            return project==='courier'
+            return project==='bees_native'
+                ?entry.worker_sha256===params.worker_sha256&&
+                    (!params.worker_payload_sha256||
+                        entry.worker_payload_sha256===params.worker_payload_sha256)&&
+                    (!params.wan_release_sha256||
+                        entry.wan_release_sha256===params.wan_release_sha256)&&
+                    entry.trainer_sha256===params.trainer_sha256&&
+                    entry.runtime_version===params.runtime_version&&
+                    ((params.wan_actors||0)===0||
+                        entry.wan_key_fingerprint===params.wan_key_fingerprint)
+                :project==='courier'
                 ?entry.config_sha256===params.config_sha256&&
                     (!params.training_schema_sha256||
                         params.training_schema_sha256===entry.training_schema_sha256)
@@ -6078,7 +6437,7 @@ document.addEventListener('DOMContentLoaded', () => {
             })
             .map(j=>j.continuation_of_job_id||j.after_job_id));
         const availableParents=(state.jobs||[]).filter(j=>
-            ['tinybrains','courier'].includes(project)&&j.project_id===project&&
+            ['tinybrains','courier','bees_native'].includes(project)&&j.project_id===project&&
             (!successors.has(j.id)||(j.status==='finished'&&
                 Boolean(j.capacity_released_at)&&
                 j.checkpoint_ready_verified===true&&
@@ -6086,7 +6445,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 j.assigned_machine_id&&j.dispatch_id&&(
                     (j.status==='finished'&&
                         (j.checkpoint_ready_verified===true||
-                         j.checkpoint_proof_required!==true))||
+                         j.project_id!=='bees_native'&&
+                            j.checkpoint_proof_required!==true))||
                     (j.status==='stopped'&&
                         j.checkpoint_stop_verified===true&&j.capacity_released_at)||
                     ['start_requested','launch_requested','running'].includes(j.status))||
@@ -6170,16 +6530,16 @@ document.addEventListener('DOMContentLoaded', () => {
         refreshSelectOptions(kind, [
             new Option('Fresh jobs in sequence (wait for predecessor)','independent'),
             new Option('Independent trials (can run concurrently)','batch'),
-            ...(['tinybrains','courier'].includes(project)
-                ?[new Option('Checkpoint continuation (sequential, inherited model)','continuation')]
+            ...(['tinybrains','courier','bees_native'].includes(project)
+                ?[new Option('Checkpoint continuation (sequential, inherited optimizer)','continuation')]
                 :[])]);
         if(pipelineKindProject===project&&
             ['independent','batch','continuation'].includes(oldKind)&&
-            (oldKind!=='continuation'||['tinybrains','courier'].includes(project)))
+            (oldKind!=='continuation'||['tinybrains','courier','bees_native'].includes(project)))
             kind.value=oldKind;
-        else kind.value=['tinybrains','courier'].includes(project)?'batch':'independent';
+        else kind.value=['tinybrains','courier','bees_native'].includes(project)?'batch':'independent';
         pipelineKindProject=project;
-        const checkpointPipeline=['tinybrains','courier'].includes(project)&&kind.value==='continuation';
+        const checkpointPipeline=['tinybrains','courier','bees_native'].includes(project)&&kind.value==='continuation';
         const trialBatch=kind.value==='batch';
         $('hub-pipeline-add').textContent=trialBatch?'Add trial':'Add stage';
         $('hub-pipeline-queue').textContent=trialBatch?'Queue all trials':'Queue entire pipeline';
@@ -6187,7 +6547,7 @@ document.addEventListener('DOMContentLoaded', () => {
             ?'Prequeue checkpoint-continuation stages'
             :trialBatch?'Queue independent trials together':'Queue fresh project jobs in sequence';
         $('hub-pipeline-description').textContent=checkpointPipeline
-            ?'Two to sixteen stages with the same approved base configuration digest, on the original worker. Courier curriculum transitions may change compatible environment difficulty, food availability, energy and map dimensions while preserving the policy architecture. Natural completion advances only with a verified saved checkpoint; evaluation-triggered Stop additionally requires native checkpoint-preserving shutdown. Manual Stops and failures hold later stages for review.'
+            ?'Two to sixteen stages on the original worker. Bees preserves the Unity executable, learner runtime, trainer and random seed while resuming the optimizer; training step targets may increase. Courier curriculum stages may change compatible environment settings. Every stage requires a verified durable checkpoint and released capacity. Manual Stops and failures hold queued successors for review.'
             :trialBatch?'Two to sixteen fresh jobs with separate artifact lineages. Select saved configurations for each seed or parameter variant. The jobs are eligible independently as qualified capacity becomes available.':
                 'Two to sixteen fresh, independent jobs from any non-Bees project. Each job gets its own artifact lineage and may use a different machine. No checkpoint, optimizer or qualification result is inherited. A verified finish or an evaluation-driven Stop can advance the next job after capacity release. Manual Stops and failures do not advance. Queueing never starts training.';
         $('hub-pipeline-predecessor-label').textContent=checkpointPipeline
@@ -6230,6 +6590,7 @@ document.addEventListener('DOMContentLoaded', () => {
             }
             renderResourceBundleMembers();
         }
+        renderBeesWanGroup();
         $('hub-job-queue').disabled=['bees','ants'].includes(project)||!configs.length;
         const previousMachine=$('hub-job-machine').value;
         refreshSelectOptions($('hub-job-machine'), [new Option('Automatic best fit',''),
@@ -7674,6 +8035,24 @@ document.addEventListener('DOMContentLoaded', () => {
                 ?'Authenticated local native preflight passed; verify limits for each launched job. GPU not isolated.'
                 :m.native_preflight_reason||
                     capability?.reason||'No authenticated native capability report.';
+            const unity=m.design_catalog?.bees_native||m.design_catalog?.bees_rollout;
+            if(m.design_catalog?.bees_native&&![2,3].includes(m.design_catalog.bees_native.native_job_protocol)) {
+                const warning=document.createElement('div');
+                warning.className='hub-secondary';
+                warning.textContent='Native runner outdated: rebuild and activate a current Unity release before queuing training.';
+                control.append(warning);
+            }
+            if(unity?.activation_status) {
+                const status=document.createElement('div');
+                status.className='hub-secondary';
+                status.textContent='Unity '+unity.loaded_build_id+' · '+
+                    (unity.activation_status==='active'?'active':
+                        unity.activation_status==='pending'?'new build awaiting old Bees claims and idle activation':
+                        'activation failed: '+(unity.activation_issue||'inspect agent'));
+                if(unity.selected_release_sha256)
+                    status.title='Selected release '+unity.selected_release_sha256;
+                control.append(status);
+            }
             cell(tr,m.last_seen_at?.replace('T',' ').slice(0,19)||'—');
             const actions=cell(tr,'');
             actions.append(button(m.agent_enrolled?'Rotate':'Enroll',async()=>{
@@ -8080,8 +8459,8 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     $('hub-compare-selection-queue').addEventListener('click',async()=>{
         try {
-            if(!['courier','tinybrains'].includes(project))
-                throw Error('Model promotion needs the Courier or TinyBrains adapter.');
+            if(!['courier','tinybrains','bees_native'].includes(project))
+                throw Error('Model promotion needs a checkpoint-capable evaluated adapter.');
             const candidateIds=compareSlots.map(slot=>$('hub-compare-'+slot).value)
                 .filter(Boolean);
             if(candidateIds.length<2||new Set(candidateIds).size!==candidateIds.length)
@@ -8097,6 +8476,15 @@ document.addEventListener('DOMContentLoaded', () => {
                 expected_revision:configuration.revision,resources,
             };
             const jobs=candidateIds.map(id=>state.jobs.find(j=>j.id===id));
+            const wan=project==='bees_native'&&jobs.some(j=>j?.frozen_parameters?.wan_actors>0);
+            const wanNotice=wan
+                ?'\nThe winner retains its original learner host and actor machines, CPU/RAM/GPU budgets and environment counts. All previous actor capacity must be released. The new group is reserved atomically; native Starts still require qualified group authorization.'
+                :'';
+            if(wan)payload.reuse_wan_group=true;
+            const optimizerNotice=project==='bees_native'
+                ?'\nThe selected winner retains its training seed and PPO hyperparameters (including its learning rate). The saved next-stage configuration supplies all other settings.'
+                :'';
+            if(project==='bees_native')payload.inherit_winner_optimizer=true;
             const complete=jobs.every(j=>j&&
                 ['finished','stopped'].includes(j.status)&&j.capacity_released_at);
             if(complete) {
@@ -8104,17 +8492,18 @@ document.addEventListener('DOMContentLoaded', () => {
                 const winner=decision.ranked[0];
                 if(!confirm('Queue the best independently evaluated '+project+
                     ' candidate?\n'+candidateRankingText(decision)+
-                    '\nThe next stage resumes only when the native model bytes still match the evaluated checkpoint.'))return;
+                    '\nThe next stage resumes only when the native model bytes still match the evaluated checkpoint.'+optimizerNotice+wanNotice))return;
                 const result=await action('hub/candidates/promote',{
                     ...payload,expected_winner_job_id:winner.job_id,
                     confirm_queue:true,
                 });
                 feedback('hub-compare-selection-message',
                     'Queued exact-model continuation '+result.job.id+
-                    ' from winning candidate '+winner.job_id+'.');
+                    ' from winning candidate '+winner.job_id+
+                    (result.bundle_id?' · reserved WAN bundle '+result.bundle_id:'')+'.');
             }else {
                 if(!confirm('Schedule '+candidateIds.length+' '+project+
-                    ' candidates for automatic best-model selection when all complete? The coordinator will require identical suites, verified final model bytes and released capacity; invalid results require review.'))return;
+                    ' candidates for automatic best-model selection when all complete? The coordinator will require identical suites, verified final model bytes and released capacity; invalid results require review.'+optimizerNotice+wanNotice))return;
                 const plan=await action('hub/candidates/schedule',{
                     ...payload,confirm_queue:true,
                 });
@@ -8147,13 +8536,17 @@ document.addEventListener('DOMContentLoaded', () => {
             const winner=decision.ranked[0];
             if(!confirm('Resolve reviewed selection '+plan.id+' and queue the winning '+
                 plan.project_id+' checkpoint?\n'+candidateRankingText(decision)+
-                '\nThe original frozen next-stage configuration and resources will be used.'))return;
+                '\nThe original frozen next-stage configuration and resources will be used.'+
+                (plan.inherit_winner_optimizer?' The winner retains its exact training seed and PPO hyperparameters.':'')+
+                (plan.reuse_wan_group?' The winning original Bees WAN actor layout will be reserved again.':'')))return;
             const result=await action('hub/candidates/promote',{
                 selection_plan_id:plan.id,
                 candidate_job_ids:plan.candidate_job_ids,
                 configuration_id:plan.configuration_id,
                 expected_revision:plan.expected_revision,
                 resources:plan.resources,
+                ...(plan.reuse_wan_group?{reuse_wan_group:true}:{}),
+                ...(plan.inherit_winner_optimizer?{inherit_winner_optimizer:true}:{}),
                 expected_winner_job_id:winner.job_id,
                 confirm_review:true,confirm_queue:true,
             });
@@ -8591,6 +8984,8 @@ document.addEventListener('DOMContentLoaded', () => {
         }catch(e){feedback('hub-plan-result',e.message);}
     });
 
+    beesWanGroupUi();
+    renderBeesWanGroup();
     $('hub-resource-bundle-add').addEventListener('click',()=>{
         addResourceBundleMember();
         renderResourceBundleMembers();
@@ -8633,7 +9028,7 @@ document.addEventListener('DOMContentLoaded', () => {
     $('hub-pipeline-queue').addEventListener('click',async()=>{
         if(project==='bees'||!state)return;
         try {
-            const checkpointPipeline=['tinybrains','courier'].includes(project)&&
+            const checkpointPipeline=['tinybrains','courier','bees_native'].includes(project)&&
                 $('hub-pipeline-kind').value==='continuation';
             const trialBatch=$('hub-pipeline-kind').value==='batch';
             const configs=state.configurations.filter(c=>checkpointPipeline

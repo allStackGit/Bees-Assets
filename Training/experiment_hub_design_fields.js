@@ -215,7 +215,7 @@ function validField(field) {
 function validateCatalog(raw,installed=[],approved={}) {
     if(raw==null)return {};
     if(!raw||typeof raw!=='object'||Array.isArray(raw)||
-        Object.keys(raw).some(key=>!['courier','tinybrains'].includes(key))||
+        Object.keys(raw).some(key=>!['courier','tinybrains','bees_native','bees_rollout'].includes(key))||
         JSON.stringify(raw).length>32768)
         throw Error('Invalid bounded project Design catalogue.');
     const validateFields=entry=>{
@@ -268,6 +268,84 @@ function validateCatalog(raw,installed=[],approved={}) {
             metric_catalog:metricCatalog(raw.courier.metric_catalog),
             ...(raw.courier.training_schema_sha256
                 ?{training_schema_sha256:raw.courier.training_schema_sha256}:{})};
+    }
+    const unityActivation=entry=>{
+        if(entry.activation_status===undefined)return {};
+        if(!['active','pending','failed'].includes(entry.activation_status)||
+            !/^[a-f0-9]{64}$/.test(String(entry.loaded_release_sha256||''))||
+            !/^[A-Za-z0-9._-]{1,160}$/.test(String(entry.loaded_build_id||''))||
+            (entry.selected_release_sha256!==undefined&&
+                !/^[a-f0-9]{64}$/.test(entry.selected_release_sha256))||
+            (entry.activation_issue!==undefined&&
+                (typeof entry.activation_issue!=='string'||entry.activation_issue.length>180||
+                    /[\r\n\x00]/.test(entry.activation_issue))))
+            throw Error('Invalid Bees Unity local activation observation.');
+        return {activation_status:entry.activation_status,
+            loaded_release_sha256:entry.loaded_release_sha256,loaded_build_id:entry.loaded_build_id,
+            ...(entry.selected_release_sha256?{selected_release_sha256:entry.selected_release_sha256}:{}),
+            ...(entry.activation_issue?{activation_issue:entry.activation_issue}:{})};
+    };
+    if(raw.bees_native!==undefined) {
+        const entry=raw.bees_native;
+        if(!installed.includes('bees_native')||
+            !/^[0-9a-f]{64}$/.test(String(entry?.worker_sha256||''))||
+            !/^[0-9a-f]{64}$/.test(String(entry?.trainer_sha256||''))||
+            !/^[0-9a-f]{64}$/.test(String(entry?.runtime_version||'')))
+            throw Error('Bees native Design defaults require pinned Unity worker and MA-POCA trainer SHA-256 values.');
+        if(entry.wan_release_sha256!==undefined&&
+            !/^[0-9a-f]{64}$/.test(entry.wan_release_sha256))
+            throw Error('Bees WAN source release must use a pinned content digest.');
+        if(entry.worker_payload_sha256!==undefined&&
+            !/^[0-9a-f]{64}$/.test(entry.worker_payload_sha256))
+            throw Error('Bees game package requires a complete Unity player content hash.');
+        if(entry.wan_key_fingerprint!==undefined&&
+            !/^[0-9a-f]{64}$/.test(entry.wan_key_fingerprint))
+            throw Error('Bees WAN private key identity must be a pinned SHA-256 fingerprint.');
+        if(entry.native_job_protocol!==undefined&&
+            (!Number.isSafeInteger(entry.native_job_protocol)||entry.native_job_protocol<0))
+            throw Error('Invalid Bees native job protocol.');
+        result.bees_native={...validateFields(entry),...unityActivation(entry),
+            native_job_protocol:entry.native_job_protocol??0,
+            worker_sha256:entry.worker_sha256,
+            trainer_sha256:entry.trainer_sha256,
+            runtime_version:entry.runtime_version,
+            ...(entry.worker_payload_sha256
+                ?{worker_payload_sha256:entry.worker_payload_sha256}:{}),
+            ...(entry.wan_key_fingerprint
+                ?{wan_key_fingerprint:entry.wan_key_fingerprint,
+                    wan_release_sha256:entry.wan_release_sha256}:{}),
+            metric_catalog:metricCatalog(entry.metric_catalog)};
+    }
+    if(raw.bees_rollout!==undefined) {
+        const entry=raw.bees_rollout;
+        if(!installed.includes('bees_rollout')||
+            !['worker_sha256','worker_payload_sha256','wan_release_sha256',
+                'trainer_sha256','runtime_version',
+                'wan_key_fingerprint'].every(key=>
+                    /^[0-9a-f]{64}$/.test(String(entry?.[key]||''))))
+            throw Error('Bees remote actor must advertise exact Unity, PPO, runtime and WAN key hashes.');
+        if(entry.cuda_enabled!==undefined&&
+            typeof entry.cuda_enabled!=='boolean')
+            throw Error('Bees WAN Windows CUDA option must be explicitly trusted.');
+        if(entry.wan_forward_managed!==undefined&&
+            typeof entry.wan_forward_managed!=='boolean')
+            throw Error('Bees WAN actor SSH ownership must be a trusted boolean.');
+        if(entry.wan_forward_managed===true&&
+            !/^[a-z][a-z0-9_-]{0,47}$/.test(String(entry.wan_target_machine_id||''))||
+            entry.wan_forward_managed!==true&&
+                entry.wan_target_machine_id!==undefined)
+            throw Error('Bees WAN actor SSH forward must have one pinned learner machine.');
+        result.bees_rollout={...validateFields(entry),...unityActivation(entry),
+            worker_sha256:entry.worker_sha256,
+            worker_payload_sha256:entry.worker_payload_sha256,
+            wan_release_sha256:entry.wan_release_sha256,
+            trainer_sha256:entry.trainer_sha256,
+            runtime_version:entry.runtime_version,
+            wan_key_fingerprint:entry.wan_key_fingerprint,
+            wan_forward_managed:entry.wan_forward_managed===true,
+            cuda_enabled:entry.cuda_enabled===true,
+            ...(entry.wan_forward_managed===true
+                ?{wan_target_machine_id:entry.wan_target_machine_id}:{})};
     }
     if(raw.tinybrains!==undefined) {
         const profiles=raw.tinybrains?.profiles;

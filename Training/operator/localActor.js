@@ -28,6 +28,9 @@ const {
     writeTextAtomic,
 } = require('./common');
 
+const { binding: gpuBinding } = require('./gpuBinding');
+const { preflightExternalLearner } = require('./runtime');
+
 const LOCAL_ACTOR_ENTRYPOINT = 'bees_elastic_wan_actor_worker.py';
 
 function localActorSupervisorAgentPath(preparedRuntime) {
@@ -55,7 +58,7 @@ function localActorSettings(config) {
         minEnvs: Number(value.minEnvs ?? 1),
         maxEnvs: Number(value.maxEnvs ?? 64),
         autoTune: value.autoTune === true,
-        torchDevice: String(value.torchDevice || 'cpu'),
+        torchDevice: String(process.env.BEES_LOCAL_ACTOR_TORCH_DEVICE || value.torchDevice || 'cpu'),
     };
     if (!enabled) return settings;
     for (const [name, number] of [
@@ -77,8 +80,8 @@ function localActorSettings(config) {
             'localActor env bounds must satisfy 1 <= minEnvs <= initialEnvs <= maxEnvs <= 64.'
         );
     }
-    if (!settings.torchDevice.trim()) {
-        throw new Error('localActor.torchDevice must be non-empty.');
+    if (!['cpu','cuda'].includes(settings.torchDevice)) {
+        throw new Error('localActor.torchDevice must be cpu or cuda.');
     }
     return settings;
 }
@@ -169,6 +172,7 @@ function localActorSupervisorCommandHash(
     supervisorArgs,
     fallbackCommand,
     runtimeVersion,
+    gpuFingerprint = '',
 ) {
     return sha256Text([
         path.resolve(bootstrapPython),
@@ -176,6 +180,7 @@ function localActorSupervisorCommandHash(
         sha256File(agent),
         ...supervisorArgs.map(String),
         String(runtimeVersion || ''),
+        String(gpuFingerprint || ''),
         ...fallbackCommand.map(String),
     ].join(os.EOL));
 }
@@ -321,12 +326,17 @@ async function startLocalActorIfNeeded(
         }
     }
 
+    const gpu = gpuBinding(config, 'local-actor');
+    if (gpu.index !== null) {
+        preflightExternalLearner(preparedRuntime.learner_python, config, 'local-actor');
+    }
     const commandHash = localActorSupervisorCommandHash(
         bootstrapPython,
         agent,
         supervisorArgs,
         fallbackCommand,
         fallbackRuntimeVersion,
+        gpu.fingerprint,
     );
 
     if (existing) {
@@ -380,6 +390,7 @@ async function startLocalActorIfNeeded(
         owner_token: ownerToken,
         executable_path: path.resolve(bootstrapPython),
         command_hash: commandHash,
+        gpu_binding:gpu.fingerprint || null,
         supervisor_agent: path.resolve(agent),
         trainer_id: prepared.trainer_id,
         release_runtime_version: String(preparedRuntime.runtime_version),
@@ -401,6 +412,7 @@ async function startLocalActorIfNeeded(
     try {
         child = spawn(bootstrapPython, launchArgs, {
             cwd: path.resolve(preparedRuntime.runtime_root),
+            env: gpu.environment,
             detached: true,
             windowsHide: true,
             stdio: ['ignore', stdoutFd, stderrFd],

@@ -16,6 +16,7 @@ const FRONTEND_PATHS=new Set([
     'Training/experiment_hub_ui.js',
     'Training/experiment_hub_local_services_ui.js',
     'Training/experiment_hub_tinybrains_library_ui.js',
+    'Training/experiment_hub_bees_bridge_ui.js',
     'Training/experiment_hub_beaker.svg',
 ]);
 async function workerChangedPaths(repo,base,head) {

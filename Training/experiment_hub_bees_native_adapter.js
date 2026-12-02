@@ -1,0 +1,837 @@
+'use strict';
+
+// Native Hub execution for independent Bees Unity MA-POCA training runs.
+// This does not import or impersonate the legacy single-lineage Bees operator.
+// Only an enrolled local administrator may install these trusted paths.
+const fs=require('node:fs');
+const path=require('node:path');
+const crypto=require('node:crypto');
+const {spawnSync}=require('node:child_process');
+const {validateProgress}=require('./experiment_hub_progress');
+const {fields:environmentFields,validateEnvironmentArgs}=require('./experiment_hub_bees_environment');
+const trainerSettings=require('./experiment_hub_bees_hyperparameters');
+const {prepare: prepareImmutableRuntime}=require('./experiment_hub_bees_immutable_runtime');
+const {privateKey,brokerPort}=require('./experiment_hub_bees_wan_identity');
+const {unityWorkerTreeSha256,pinnedWorkerRelease}=
+    require('./experiment_hub_bees_worker_identity');
+
+const UUID=/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+const SHA=/^[0-9a-f]{64}$/;
+const HUB_NATIVE_JOB_PROTOCOL=3;
+const MIN_NATIVE_JOB_PROTOCOL=2;
+const PCI=/^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$/;
+const SAFE_PATH=/^[A-Za-z0-9_./:@=+\-, ]+$/;
+
+function fileHash(source) {
+    const digest=crypto.createHash('sha256');
+    const fd=fs.openSync(source,'r');
+    const block=Buffer.allocUnsafe(1024*1024);
+    try{
+        while(true) {
+            const size=fs.readSync(fd,block,0,block.length,null);
+            if(!size)break;
+            digest.update(block.subarray(0,size));
+        }
+    }finally{fs.closeSync(fd);}
+    return digest.digest('hex');
+}
+function trustedFile(raw,description,executable=false) {
+    if(typeof raw!=='string'||!path.isAbsolute(raw)||!SAFE_PATH.test(raw))
+        throw Error(description+' requires a safe, absolute installed path.');
+    const resolved=fs.realpathSync(raw);
+    if(!SAFE_PATH.test(resolved))throw Error(description+' resolved to an unsupported path.');
+    const stat=fs.statSync(resolved);
+    if(!stat.isFile()||(executable&&(stat.mode&0o111)===0))
+        throw Error(description+' is not a usable installed file.');
+    return resolved;
+}
+function jobPath(artifacts,context) {
+    const id=context?.job_id,root=context?.artifact_lineage_root_id;
+    const parent=context?.continuation_of_job_id||null;
+    if(context?.project_id!=='bees_native'||!UUID.test(String(id||''))||
+        !UUID.test(String(root||''))||
+        (parent!==null&&(!UUID.test(String(parent))||parent===id||root===id))||
+        (parent===null&&root!==id))
+        throw Error('Bees native job requires a verified immutable Hub-owned checkpoint lineage.');
+    return path.join(artifacts,id);
+}
+function normalize(parameters,context,approved) {
+    const allowed=new Set([
+        'max_steps','envs','device','seed','hyperparameters','environment_args',
+        'worker_sha256','trainer_sha256','runtime_version','evaluation_profile','evaluation_matches','evaluation_seed','batch_inference','checkpoint_interval',
+        'wan_actors','wan_key_fingerprint','worker_payload_sha256',
+        'wan_release_sha256',
+    ]);
+    if(!parameters||typeof parameters!=='object'||Array.isArray(parameters)||
+        Object.keys(parameters).some(key=>!allowed.has(key)))
+        throw Error('Bees native job has unrecognized training parameters.');
+    const maxSteps=parameters.max_steps,envs=parameters.envs,seed=parameters.seed;
+    if(!Number.isSafeInteger(maxSteps)||maxSteps<1000||maxSteps>100000000000||
+        !Number.isSafeInteger(envs)||envs<1||envs>64||
+        !Number.isSafeInteger(context.cpu_quota)||envs>context.cpu_quota||
+        !Number.isSafeInteger(seed)||seed<0||seed>2147483647)
+        throw Error('Bees native training needs 1,000–100 billion steps, 1–64 environments within the CPU lease, and a valid seed.');
+    const device=parameters.device;
+    if(!['cpu','cuda'].includes(device)||
+        (device==='cuda'?!PCI.test(String(context.gpu_pci_address||''))||
+            Boolean(context.gpu_pci_addresses)||context.gpu_mode!=='exclusive':
+            Boolean(context.gpu_pci_address||context.gpu_pci_addresses)))
+        throw Error('Bees native device must match exactly one exclusive ROCm lease or a CPU-only allocation.');
+    if(parameters.worker_sha256!==approved.worker_sha256||
+        parameters.worker_payload_sha256!==approved.worker_payload_sha256||
+        parameters.trainer_sha256!==approved.trainer_sha256||
+        parameters.runtime_version!==approved.runtime_version)
+        throw Error('Bees native job source hashes differ from the locally approved Unity worker and MA-POCA configuration.');
+    const envArgs=validateEnvironmentArgs(parameters.environment_args??[]);
+    const overrides=trainerSettings.validate(parameters.hyperparameters??{},
+        approved.protocol,approved.trainer_defaults);
+    const batching=parameters.batch_inference??true;
+    if(typeof batching!=='boolean')
+        throw Error('Bees batched cross-worker inference must be a boolean.');
+    const wanActors=parameters.wan_actors??0;
+    if(!Number.isSafeInteger(wanActors)||wanActors<0||wanActors>8||
+        (wanActors>0&&(!approved.wan_key_fingerprint||
+            parameters.wan_key_fingerprint!==approved.wan_key_fingerprint||
+            parameters.worker_payload_sha256!==approved.worker_payload_sha256||
+            parameters.wan_release_sha256!==approved.wan_release_sha256))||
+        (wanActors===0&&parameters.wan_key_fingerprint!==undefined&&
+            parameters.wan_key_fingerprint!==approved.wan_key_fingerprint))
+        throw Error('Bees native WAN actors require an approved private broker key and 1–8 remote actors.');
+    const interval=parameters.checkpoint_interval??2000000;
+    if(!Number.isSafeInteger(interval)||interval<1000||interval>100000000000)
+        throw Error('Invalid Bees checkpoint interval.');
+    const profile=parameters.evaluation_profile??'off';
+    const matches=parameters.evaluation_matches??8;
+    // Already frozen pre-upgrade jobs retain their original training-seed
+    // benchmark identity. New Hub Designs pin an independent evaluation seed.
+    const evaluationSeed=parameters.evaluation_seed??seed;
+    if(!['off','scripted-maps-v1','scripted-coverage-v2'].includes(profile)||
+        !Number.isSafeInteger(matches)||matches<1||matches>100||
+        !Number.isSafeInteger(evaluationSeed)||evaluationSeed<0||evaluationSeed>2147483647)
+        throw Error('Bees evaluation profile must be off, scripted-maps-v1 or scripted-coverage-v2, with 1–100 matches per scenario.');
+    return {maxSteps,envs,seed,device,profile,matches,evaluationSeed,batching,wanActors,interval,
+        environmentArgs:envArgs.slice(),hyperparameters:{...overrides}};
+}
+
+const DESIGN_FIELDS=Object.freeze([
+    ...environmentFields,
+    {key:'max_steps',label:'Training environment steps',section:'training',
+        type:'integer',default:100000,min:1000,max:100000000000},
+    {key:'checkpoint_interval',label:'Checkpoint interval (environment steps)',
+        section:'training',type:'integer',default:2000000,min:1000,max:100000000000},
+    {key:'envs',label:'Parallel Unity environments',section:'environment',
+        type:'integer',default:8,min:1,max:64},
+    {key:'seed',label:'Training random seed',section:'training',
+        type:'integer',default:42,min:0,max:2147483647},
+    {key:'device',label:'Learner device',section:'training',
+        type:'enum',default:'cuda',options:['cuda','cpu']},
+    {key:'batch_inference',label:'Batch policy inference across Unity environments',
+        section:'training',type:'boolean',default:true},
+    {key:'wan_actors',label:'Remote WAN simulation actor machines',
+        section:'environment',type:'integer',default:0,min:0,max:8},
+    {key:'evaluation_profile',label:'Independent scripted evaluation profile',section:'training',
+        type:'enum',default:'off',options:['off','scripted-maps-v1','scripted-coverage-v2']},
+    {key:'evaluation_matches',label:'Matches per evaluation scenario',section:'training',
+        type:'integer',default:8,min:1,max:100},
+    {key:'evaluation_seed',label:'Independent evaluation seed',section:'training',
+        type:'integer',default:42,min:0,max:2147483647},
+]);
+// Post-training benchmark suites are independent of PPO. The native runner
+// publishes these only after it has frozen the final ONNX checkpoint.
+const BEES_FINAL_SUITES=Object.freeze({
+    'scripted-maps-v1':'bees_scripted_maps_v1',
+    'scripted-coverage-v2':'bees_scripted_coverage_v2',
+});
+const METRICS=Object.freeze(['training_steps','training_steps_this_job','elapsed_training_seconds',
+    'learner_progress_age_seconds','mean_group_reward','extrinsic_value_estimate','extrinsic_baseline_estimate',
+    'ppo_updates_this_job','ppo_total_seconds','ppo_total_minibatches','ppo_update_seconds',
+    'ppo_materialize_seconds','ppo_minibatches','ppo_update_experiences','ppo_minibatches_per_second','ppo_busy_fraction',
+    'environment_steps_per_second','mean_reward','mean_episode_steps',
+    'policy_loss','value_loss','policy_entropy','self_play_elo',
+    'self_play_win_rate','evaluation_elapsed_seconds',
+    'evaluation_cases_total',
+    'evaluation_cases_completed','evaluation_matches_completed',
+    'evaluation_matches','evaluation_cases',
+    'evaluation_win_rate','evaluation_timeout_rate','evaluation_score_rate',
+    'policy_candidate_ready',
+    'wan_active_actors','wan_active_environments',
+    'wan_remote_steps_per_second','wan_trainer_steps_per_second',
+    'wan_trajectory_queue_batches','wan_backpressure_last_minute',
+    ...[1,2,3,4,5,6].flatMap(players=>[
+        'evaluation_score_rate_'+players+'p',
+        'evaluation_timeout_rate_'+players+'p',
+    ]),
+    ...[32,64,128,256].flatMap(size=>[
+        'evaluation_score_rate_map'+size,
+        'evaluation_timeout_rate_map'+size,
+    ]),
+    'evaluation_score_rate_pursuit','evaluation_score_rate_strafe']);
+
+function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifactRoot,
+    wanKeyPath=null,wanBrokerPort=55051,releaseManifestPath=null,
+    runtimeArchive=null,runtimeSha256=null,runtimeVersion=null,runtimeBuildId=null}) {
+    if(process.platform!=='linux')
+        throw Error('The first native Bees Unity training adapter requires the Linux ROCm supervisor.');
+    const project=fs.realpathSync(projectRoot);
+    const artifacts=fs.realpathSync(artifactRoot);
+    if(!/^[A-Za-z0-9_./:@=+\-,]+$/.test(project)||
+        !/^[A-Za-z0-9_./:@=+\-,]+$/.test(artifacts))
+        throw Error('Bees native owner directories must be valid systemd argument paths.');
+    if(!fs.statSync(project).isDirectory()||
+        !fs.statSync(artifacts).isDirectory()||
+        artifacts===project||artifacts.startsWith(project+path.sep)||
+        project.startsWith(artifacts+path.sep))
+        throw Error('Bees native artifacts must be outside the Unity checkout.');
+    const python=trustedFile(pythonPath,'Bees native Python',true);
+    const worker=trustedFile(workerExecutable,'Bees Linux dedicated worker',true);
+    // Native Hub source is captured once at enrollment using the same
+    // immutable, content-addressed package used by Bees' legacy control
+    // plane. A later Git checkout edit cannot change queued job behavior.
+    const pinned=prepareImmutableRuntime({
+        project,python,artifactRoot:artifacts,workerSha:fileHash(worker),
+        runtimeArchive,runtimeSha256,runtimeVersion,runtimeBuildId,
+    });
+    const trainer=trustedFile(pinned.trainer,'Frozen Bees trainer YAML');
+    const training=trustedFile(pinned.training,'Frozen Bees ML-Agents learner');
+    const runner=trustedFile(pinned.runner,'Frozen Bees native Hub runner');
+    // An installed player may still carry an earlier frozen runner. Keep its
+    // historical artifacts readable, but never dispatch a newer job schema to it.
+    const protocol=Number(/^HUB_NATIVE_JOB_PROTOCOL = (\d+)\r?$/m.exec(
+        fs.readFileSync(runner,'utf8'))?.[1]||0);
+    const evaluator=trustedFile(pinned.evaluator,'Frozen Bees benchmark evaluator');
+    const evaluatorCore=trustedFile(pinned.evaluatorCore,'Frozen Bees evaluation runtime');
+    const opponentScript=trustedFile(pinned.opponentScript,'Frozen Bees scripted opponent library');
+    if(path.basename(worker)!=='Bees RL Training.x86_64')
+        throw Error('Bees native Hub requires the dedicated Linux Unity worker.');
+    const paths=Object.fromEntries(trainerSettings.SCHEMA.slice(0,protocol>=3?undefined:7)
+        .map(row=>[row[0],row[6].split('.')]));
+    const probe=spawnSync(python,['-c',
+        'import json,sys,mlagents,torch,yaml,tensorboard\n'+
+        'assert sys.version_info[:2]==(3,10)\n'+
+        'assert __import__("importlib.metadata",fromlist=["version"]).version("mlagents")=="1.1.0"\n'+
+        'behavior=yaml.safe_load(open(sys.argv[1],encoding="utf-8"))["behaviors"]["BeesRL1v1"]\n'+
+        'assert behavior["trainer_type"]=="poca"\n'+
+        'def lookup(keys):\n    value=behavior\n    for key in keys: value=value[key]\n    return value\n'+
+        'print(json.dumps({key:lookup(keys) for key,keys in json.loads(sys.argv[2]).items()}))',
+        trainer,JSON.stringify(paths)],
+        {cwd:project,timeout:20000,encoding:'utf8',windowsHide:true,maxBuffer:16384});
+    if(probe.error||probe.status!==0)
+        throw Error('Bees native adapter requires an installed Python 3.10 ML-Agents 1.1.0 learner with PyTorch and TensorBoard.');
+    const defaults=JSON.parse(String(probe.stdout||'').trim().split(/\r?\n/).at(-1));
+    const hyperFields=trainerSettings.fields(protocol,defaults);
+    const key=wanKeyPath?privateKey(wanKeyPath):null;
+    const port=brokerPort(wanBrokerPort);
+    const release=releaseManifestPath?
+        pinnedWorkerRelease(releaseManifestPath,worker):null;
+    const payload=release?.worker_payload_sha256??unityWorkerTreeSha256(worker);
+    const approved={protocol,trainer_defaults:Object.freeze(defaults),
+        ...(key?{wan_key_fingerprint:key.fingerprint}:{}),
+        worker_payload_sha256:payload,
+        wan_release_sha256:key?(release?.release_sha256??payload):null,
+        worker_sha256:fileHash(worker),
+        runtime_version:pinned.runtimeVersion,
+        trainer_sha256:fileHash(trainer),
+        training_sha256:fileHash(training),
+        runner_sha256:fileHash(runner),
+        evaluator_sha256:fileHash(evaluator),
+        evaluator_core_sha256:fileHash(evaluatorCore),
+        opponent_script_sha256:fileHash(opponentScript),
+    };
+
+    function checkpointForJob(jobId,expectedRoot) {
+        if(!UUID.test(String(jobId||''))||!UUID.test(String(expectedRoot||'')))
+            throw Error('Invalid Bees checkpoint ancestry.');
+        const root=path.join(artifacts,jobId);
+        const metadata=path.join(root,'model.json');
+        if(fs.realpathSync(metadata)!==metadata||
+            fs.statSync(metadata).size>4096)
+            throw Error('Bees checkpoint receipt is missing or redirected.');
+        const receipt=JSON.parse(fs.readFileSync(metadata,'utf8'));
+        if(![1,2].includes(receipt.schema_version)||receipt.job_id!==jobId||
+            (receipt.schema_version===1?jobId:receipt.lineage_root_id)!==expectedRoot||
+            !SHA.test(String(receipt.sha256||''))||
+            !SHA.test(String(receipt.checkpoint_sha256||''))||
+            typeof receipt.model!=='string'||!path.isAbsolute(receipt.model)||
+            typeof receipt.checkpoint!=='string'||!path.isAbsolute(receipt.checkpoint)||
+            !receipt.model.startsWith(path.join(root,'results')+path.sep)||
+            !receipt.checkpoint.startsWith(path.join(root,'results')+path.sep)||
+            path.basename(receipt.checkpoint)!=='checkpoint.pt')
+            throw Error('Invalid Bees native checkpoint receipt.');
+        const model=fs.realpathSync(receipt.model);
+        const optimizer=fs.realpathSync(receipt.checkpoint);
+        const within=path.join(root,'results')+path.sep;
+        if(!model.startsWith(within)||!optimizer.startsWith(within)||
+            !fs.statSync(model).isFile()||!fs.statSync(optimizer).isFile()||
+            fs.statSync(model).size<1||fs.statSync(optimizer).size<1||
+            fileHash(model)!==receipt.sha256||
+            fileHash(optimizer)!==receipt.checkpoint_sha256)
+            throw Error('Native Bees model or optimizer checkpoint differs from committed bytes.');
+        return receipt;
+    }
+    function checkpoint(context) {
+        jobPath(artifacts,context);
+        return checkpointForJob(context.job_id,context.artifact_lineage_root_id);
+    }
+    function continuation(context,frozen) {
+        const parentId=context.continuation_of_job_id||null;
+        if(!parentId)return {parent_id:null,model_sha256:null,checkpoint_sha256:null};
+        if(!SHA.test(String(context.expected_parent_model_sha256||'')))
+            throw Error('Bees checkpoint continuation lacks a pinned parent model digest.');
+        const receipt=checkpointForJob(parentId,context.artifact_lineage_root_id);
+        if(receipt.sha256!==context.expected_parent_model_sha256)
+            throw Error('Bees parent checkpoint model changed since the Hub recorded it.');
+        const source=path.join(artifacts,parentId,'job.json');
+        if(fs.realpathSync(source)!==source||fs.statSync(source).size>65536)
+            throw Error('Bees parent frozen job definition is missing or redirected.');
+        const parent=JSON.parse(fs.readFileSync(source,'utf8'));
+        if(parent.job_id!==parentId||
+            (parent.lineage_root_id||parent.job_id)!==context.artifact_lineage_root_id||
+            parent.game_sha256!==approved.worker_sha256||
+            parent.game_payload_sha256!==approved.worker_payload_sha256||
+            parent.trainer_sha256!==approved.trainer_sha256||
+            parent.runtime_version!==approved.runtime_version||
+            parent.seed!==frozen.seed||
+            (frozen.wanActors>0||parent.schema_version===3)&&(
+                frozen.wanActors===0||parent.schema_version!==3||
+                parent.wan_release_sha256!==approved.wan_release_sha256||
+                parent.wan_key_fingerprint!==approved.wan_key_fingerprint))
+            throw Error('Bees parent Unity binary, learner runtime or seed differs from the approved continuation.');
+        const previous=parent.hyperparameters||{};
+        if([...new Set([...Object.keys(previous),...Object.keys(frozen.hyperparameters)])]
+            .some(key=>previous[key]!==frozen.hyperparameters[key]))
+            throw Error('Bees optimizer hyperparameters changed across exact checkpoint continuation.');
+        return {
+            parent_id:parentId,
+            model_sha256:receipt.sha256,
+            checkpoint_sha256:receipt.checkpoint_sha256,
+        };
+    }
+
+    function evaluationJob(context) {
+        if(context?.project_id!=='bees_native'||
+            !UUID.test(String(context.dispatch_id||''))||
+            !Object.values(BEES_FINAL_SUITES).includes(context.suite_id))
+            throw Error('Invalid Bees evaluation dispatch or suite.');
+        const root=jobPath(artifacts,context);
+        const input=path.join(root,'job.json');
+        if(fs.realpathSync(input)!==input||fs.statSync(input).size>65536)
+            throw Error('Frozen Bees evaluation job is unavailable.');
+        const job=JSON.parse(fs.readFileSync(input,'utf8'));
+        const suite=BEES_FINAL_SUITES[job.evaluation_profile];
+        if(job.job_id!==context.job_id||suite!==context.suite_id||
+            job.runtime_version!==context.frozen_parameters?.runtime_version||
+            job.game_sha256!==context.frozen_parameters?.worker_sha256||
+            job.game_identity_version===2&&
+                job.game_payload_sha256!==context.frozen_parameters?.worker_payload_sha256||
+            (job.evaluation_seed??job.seed)!==
+                (context.frozen_parameters?.evaluation_seed??context.frozen_parameters?.seed))
+            throw Error('Bees evaluation suite differs from its frozen job.');
+        const definition=JSON.stringify({
+            suite_id:suite,profile:job.evaluation_profile,
+            matches_per_case:job.evaluation_matches,seed:job.evaluation_seed??job.seed,
+            game_sha256:job.game_sha256,
+            ...(job.game_identity_version===2?{
+                game_payload_sha256:job.game_payload_sha256,
+            }:{}),
+            evaluator_sha256:job.evaluator_sha256,
+            evaluator_core_sha256:job.evaluator_core_sha256,
+            opponent_script_sha256:job.opponent_script_sha256,
+            runtime_sha256:job.runtime_version,
+        });
+        return {root,job,suite,definition,
+            suiteHash:crypto.createHash('sha256').update(definition,'utf8').digest('hex')};
+    }
+    return {
+        executable:python,cwd:project,stop_policy:'interrupt-main',
+        checkpoint_stop_file(context) {
+            return path.join(jobPath(artifacts,context),'stop.request');
+        },
+        design_catalog:{bees_native:{version:1,native_job_protocol:protocol,
+            worker_sha256:approved.worker_sha256,
+            runtime_version:approved.runtime_version,
+            trainer_sha256:approved.trainer_sha256,
+            worker_payload_sha256:approved.worker_payload_sha256,
+            ...(key?{wan_key_fingerprint:key.fingerprint,
+                wan_release_sha256:approved.wan_release_sha256}:{}),
+            fields:[...DESIGN_FIELDS,...hyperFields].map(field=>({...field})),
+            metric_catalog:{base:[...METRICS]}}},
+        gpu_verify_args(parameters,context) {
+            if(parameters?.device!=='cuda'||!PCI.test(String(context.gpu_pci_address||'')))
+                throw Error('Bees GPU qualification requires a pinned ROCm PCI identity.');
+            return ['-B',path.join(__dirname,
+                'experiment_hub_tinybrains_rocm_verify.py'),context.gpu_pci_address];
+        },
+        // Both training and Unity worker hashes are carried in every saved
+        // configuration and remain independently verified at machine Start.
+        bees_native_versions:{...approved},
+        artifact_export_dir(jobId) {
+            if(!UUID.test(String(jobId)))throw Error('Invalid Bees native export identity.');
+            return path.join(artifacts,jobId);
+        },
+        checkpoint_ready(context) {checkpoint(context);return true;},
+        model_checkpoint_sha256(context) {return checkpoint(context).sha256;},
+        evaluation_suites:Object.values(BEES_FINAL_SUITES),
+        readEvaluation(context) {
+            const {root,job,suite,definition,suiteHash}=evaluationJob(context);
+            const complete=path.join(root,'checkpoint-evaluations','completed');
+            const snapshots=()=>{
+                if(!fs.existsSync(complete))return [];
+                if(fs.realpathSync(complete)!==complete)
+                    throw Error('Bees checkpoint evaluation directory is redirected.');
+                return fs.readdirSync(complete,{withFileTypes:true}).filter(entry=>
+                    entry.isDirectory()&&!entry.isSymbolicLink()&&SHA.test(entry.name))
+                    .map(entry=>{
+                        const dir=path.join(complete,entry.name);
+                        const file=path.join(dir,'snapshot.json');
+                        if(fs.realpathSync(file)!==file||!fs.statSync(file).isFile()||
+                            fs.statSync(file).size>4096)
+                            throw Error('Invalid Bees completed snapshot identity.');
+                        const snapshot=JSON.parse(fs.readFileSync(file,'utf8'));
+                        if(snapshot.schema_version!==1||snapshot.model_sha256!==entry.name||
+                            !Number.isSafeInteger(snapshot.step)||snapshot.step<0)
+                            throw Error('Bees completed checkpoint identity changed.');
+                        return {dir,sha:entry.name,step:snapshot.step};
+                    }).sort((a,b)=>a.step-b.step||a.sha.localeCompare(b.sha));
+            };
+            let chosen,receipt;
+            if(context.state==='running'||context.checkpoint_history===true) {
+                const rows=snapshots();
+                const prior=rows.findIndex(row=>row.sha===context.evaluation_archive_ack);
+                // The next result is not presented until the preceding
+                // observation has reached the durable Hub evaluation archive.
+                chosen=rows[prior+1];
+                if(!chosen)return null;
+            }else {
+                receipt=checkpoint(context);
+                if(receipt.sha256!==context.final_checkpoint_sha256)return null;
+                chosen=snapshots().find(row=>row.sha===receipt.sha256)||
+                    {dir:path.join(root,'evaluations'),sha:receipt.sha256,
+                        step:receipt.steps_completed};
+            }
+            const summary=path.join(chosen.dir,'summary.json');
+            if(!fs.existsSync(summary))return null;
+            if(fs.realpathSync(summary)!==summary||
+                !fs.statSync(summary).isFile()||fs.statSync(summary).size>32768)
+                throw Error('Bees evaluation summary is redirected or oversized.');
+            const summaryHash=fileHash(summary);
+            const data=JSON.parse(fs.readFileSync(summary,'utf8'));
+            const model=chosen.dir===path.join(root,'evaluations')
+                ?receipt.model:path.join(chosen.dir,'model.onnx');
+            if(fs.realpathSync(model)!==model||fileHash(model)!==chosen.sha)
+                throw Error('Bees evaluation model bytes differ from the selected checkpoint.');
+            const cases=job.evaluation_profile==='scripted-maps-v1'
+                ?[['small_1v1_pursuit','pursuit'],['medium_2v2_strafe','strafe'],
+                  ['large_4v4_pursuit','pursuit'],['wide_6v6_strafe','strafe']]
+                :[1,2,3,4,5,6].flatMap(players=>[32,64,128,256].flatMap(size=>
+                    ['pursuit','strafe'].map(opponent=>[
+                        'p'+players+'_map'+size+'_'+opponent,opponent])));
+            if(data.schema_version!==1||data.job_id!==job.job_id||
+                data.profile!==job.evaluation_profile||data.model_sha256!==chosen.sha||
+                (chosen.step!==undefined&&data.steps_completed!==chosen.step)||
+                data.case_count!==cases.length||!Array.isArray(data.cases)||
+                data.cases.length!==cases.length)
+                throw Error('Bees checkpoint evaluation inventory is inconsistent.');
+            const totals={matches:0,wins:0,draws:0,losses:0,timeouts:0};
+            for(const [index,[label,opponent]] of cases.entries()) {
+                const item=data.cases[index];
+                if(item?.case!==label||item.opponent!==opponent||
+                    !SHA.test(String(item.report_sha256||''))||
+                    !/^[A-Za-z0-9_-]+\.json$/.test(String(item.report_file||'')))
+                    throw Error('Bees checkpoint evaluation case is not the frozen scenario.');
+                const file=path.join(chosen.dir,item.report_file);
+                if(fs.realpathSync(file)!==file||!fs.statSync(file).isFile()||
+                    fs.statSync(file).size>4194304||fileHash(file)!==item.report_sha256)
+                    throw Error('Bees benchmark case report changed.');
+                const proof=JSON.parse(fs.readFileSync(file,'utf8'));
+                if(proof.schema_version!==1||proof.run_id!==job.job_id||
+                    proof.candidate_sha256!==chosen.sha||
+                    proof.environment_executable_sha256!==job.game_sha256||
+                    (job.game_identity_version===2&&proof.build_id!==job.game_payload_sha256)||
+                    proof.evaluation_code_sha256!==job.evaluator_core_sha256||
+                    proof.opponent_script_sha256!==job.opponent_script_sha256||
+                    proof.opponent_path!=='scripted:'+opponent||
+                    proof.benchmark?.id!=='bees-native-'+label.replaceAll('_','-')||
+                    proof.benchmark?.seed!==((job.evaluation_seed??job.seed)+131071+index*65537)%2147483648||
+                    item.matches!==job.evaluation_matches)
+                    throw Error('Bees benchmark proof differs from its frozen model, runtime or scenario.');
+                for(const key of Object.keys(totals)) {
+                    if(!Number.isSafeInteger(item[key])||item[key]<0||
+                        item[key]>item.matches||proof.metrics?.[key]!==item[key])
+                        throw Error('Bees checkpoint evaluation outcome is invalid.');
+                    totals[key]+=item[key];
+                }
+                if(item.wins+item.draws+item.losses!==item.matches||item.timeouts>item.draws)
+                    throw Error('Bees checkpoint evaluation outcome totals differ.');
+            }
+            for(const key of Object.keys(totals))
+                if(data['total_'+key]!==totals[key])
+                    throw Error('Bees checkpoint evaluation summary does not match case receipts.');
+            if(fileHash(summary)!==summaryHash||fileHash(model)!==chosen.sha)
+                throw Error('Bees evaluation files changed during verification.');
+            return {
+                schema_version:1,suite_id:suite,
+                suite_sha256:suiteHash,
+                suite_definition_canonical:definition,
+                dispatch_id:context.dispatch_id,checkpoint_sha256:chosen.sha,
+                trials:totals.matches,successes:totals.wins,
+                runtime_sha256:job.runtime_version,
+                evaluated_at:fs.statSync(summary).mtime.toISOString(),
+                ...(Number.isSafeInteger(data.steps_completed)?
+                    {steps_completed:data.steps_completed}:{}),
+                metrics:{
+                    score_rate:{value:(totals.wins+0.5*(totals.draws-totals.timeouts))/totals.matches,unit:'ratio'},
+                    timeout_rate:{value:totals.timeouts/totals.matches,unit:'ratio'},
+                    draw_count:{value:totals.draws,unit:'count'},
+                },
+            };
+        },
+        readEvaluationFailure(context) {
+            const {root,job,suite,suiteHash}=evaluationJob(context);
+            const failed=path.join(root,'checkpoint-evaluations','failed');
+            const attempts=[];
+            function read(directory,expectedSha,model,expectedStep) {
+                const file=path.join(directory,'failure.json');
+                if(!fs.existsSync(file))return;
+                if(fs.realpathSync(file)!==file||!fs.statSync(file).isFile()||
+                    fs.statSync(file).size>4096)
+                    throw Error('Bees evaluation failure receipt is redirected or oversized.');
+                const data=JSON.parse(fs.readFileSync(file,'utf8'));
+                if(data.schema_version!==1||data.model_sha256!==expectedSha||
+                    data.steps_completed!==expectedStep||
+                    !Number.isSafeInteger(expectedStep)||expectedStep<0||
+                    typeof data.attempted_at!=='string'||
+                    !Number.isFinite(Date.parse(data.attempted_at))||
+                    new Date(data.attempted_at).toISOString()!==data.attempted_at||
+                    typeof data.reason!=='string'||!data.reason||
+                    data.reason.length>160||data.reason.split(/\s+/).join(' ')!==data.reason)
+                    throw Error('Invalid Bees failed evaluation attempt.');
+                attempts.push({directory,model,data});
+            }
+            if(fs.existsSync(failed)) {
+                if(fs.realpathSync(failed)!==failed)
+                    throw Error('Bees failed evaluation directory is redirected.');
+                for(const entry of fs.readdirSync(failed,{withFileTypes:true})) {
+                    if(!entry.isDirectory()||entry.isSymbolicLink()||
+                        !/^[a-f0-9]{64}-[a-f0-9]{32}$/.test(entry.name))continue;
+                    const directory=path.join(failed,entry.name);
+                    const identity=path.join(directory,'snapshot.json');
+                    if(fs.realpathSync(identity)!==identity||!fs.statSync(identity).isFile()||
+                        fs.statSync(identity).size>4096)
+                        throw Error('Invalid Bees failed checkpoint snapshot.');
+                    const snapshot=JSON.parse(fs.readFileSync(identity,'utf8'));
+                    const sha=entry.name.slice(0,64);
+                    if(snapshot.schema_version!==1||snapshot.model_sha256!==sha)
+                        throw Error('Bees failed checkpoint snapshot identity changed.');
+                    read(directory,sha,path.join(directory,'model.onnx'),snapshot.step);
+                }
+            }
+            const finalDirectory=path.join(root,'evaluations');
+            if(['finished','stopped'].includes(context.state)&&
+                fs.existsSync(path.join(finalDirectory,'failure.json'))) {
+                const receipt=checkpoint(context);
+                if(receipt.sha256!==context.final_checkpoint_sha256)
+                    throw Error('Final Bees failed evaluation differs from verified model.');
+                const identity=JSON.parse(fs.readFileSync(path.join(root,'model.json'),'utf8'));
+                read(finalDirectory,receipt.sha256,receipt.model,identity.steps_completed);
+            }
+            const key=row=>row.data.attempted_at+':'+row.data.model_sha256;
+            attempts.sort((a,b)=>key(a).localeCompare(key(b)));
+            const ack=context.evaluation_failure_archive_ack;
+            const after=ack?ack.attempted_at+':'+ack.checkpoint_sha256:null;
+            const next=attempts.find(row=>!after||key(row)>after);
+            if(!next)return null;
+            if(fs.realpathSync(next.model)!==next.model||
+                !fs.statSync(next.model).isFile()||fileHash(next.model)!==next.data.model_sha256)
+                throw Error('Bees failed evaluation model bytes changed.');
+            return {
+                schema_version:1,evaluation_status:'failed',
+                project_id:'bees_native',job_id:job.job_id,dispatch_id:context.dispatch_id,
+                suite_id:suite,suite_sha256:suiteHash,
+                runtime_sha256:job.runtime_version,
+                checkpoint_sha256:next.data.model_sha256,
+                steps_completed:next.data.steps_completed,
+                attempted_at:next.data.attempted_at,reason:next.data.reason,
+            };
+        },
+        args(parameters,context) {
+            jobPath(artifacts,context);
+            if(protocol<MIN_NATIVE_JOB_PROTOCOL||protocol>HUB_NATIVE_JOB_PROTOCOL)
+                throw Error('The selected Unity release contains an obsolete native runner. Rebuild and activate a current worker release.');
+            const frozen=normalize(parameters,context,approved);
+            if(fileHash(worker)!==approved.worker_sha256||
+                fs.readFileSync(path.join(pinned.root,'bees-runtime-version.txt'),'utf8').trim()!==
+                    approved.runtime_version||
+                fileHash(trainer)!==approved.trainer_sha256||
+                fileHash(training)!==approved.training_sha256||
+                fileHash(runner)!==approved.runner_sha256||
+                fileHash(evaluator)!==approved.evaluator_sha256||
+                fileHash(evaluatorCore)!==approved.evaluator_core_sha256||
+                fileHash(opponentScript)!==approved.opponent_script_sha256)
+                throw Error('Installed Bees Unity worker or trainer changed after native adapter enrollment.');
+            const parent=continuation(context,frozen);
+            const monitor=context.evaluation_monitor,stop=context.evaluation_stop;
+            const policy=monitor||stop;
+            let schedule=null;
+            if(policy) {
+                const suite=BEES_FINAL_SUITES[frozen.profile];
+                if(!suite||[monitor,stop].filter(Boolean).some(rule=>
+                    rule.all_of||rule.suite_id!==suite))
+                    throw Error('Bees checkpoint evaluation requires the frozen scripted profile.');
+                schedule={
+                    every_n_checkpoints:monitor?.every_n_checkpoints??1,
+                    min_seconds:(monitor?.min_minutes_between_evaluations??0)*60,
+                    include_baseline:Boolean(monitor&&monitor.include_baseline!==false),
+                    include_final:monitor?.include_final!==false,
+                    cpu_threads:Math.max(1,Math.min(2,context.cpu_quota)),
+                    stop_on_regression:monitor?.regression_alert?.stop_on_regression===true,
+                    stop_min_trials:stop?.min_trials??null,
+                    stop_min_success_rate:stop?.min_success_rate??null,
+                };
+            }
+            const root=jobPath(artifacts,context);
+            const wan=frozen.wanActors>0;
+            const currentRelease=release?
+                pinnedWorkerRelease(releaseManifestPath,worker):null;
+            if((currentRelease?.worker_payload_sha256??unityWorkerTreeSha256(worker))!==
+                    approved.worker_payload_sha256||
+                currentRelease&&currentRelease.release_sha256!==release.release_sha256||
+                wan&&privateKey(key.path).fingerprint!==key.fingerprint)
+                throw Error('Bees Unity player, release or private WAN key changed after enrollment.');
+            fs.mkdirSync(root,{mode:0o700});
+            const job={
+                schema_version:wan?3:2,job_id:context.job_id,
+                lineage_root_id:context.artifact_lineage_root_id,
+                continuation_of_job_id:parent.parent_id,
+                expected_parent_model_sha256:parent.model_sha256,
+                expected_parent_checkpoint_sha256:parent.checkpoint_sha256,
+                game_binary:worker,game_sha256:approved.worker_sha256,
+                game_payload_sha256:approved.worker_payload_sha256,
+                game_identity_version:2,
+                runtime_version:approved.runtime_version,
+                training_script:training,training_sha256:approved.training_sha256,
+                trainer_source:trainer,trainer_sha256:approved.trainer_sha256,
+                output_root:root,num_envs:frozen.envs,max_steps:frozen.maxSteps,
+                seed:frozen.seed,device:frozen.device,
+                hyperparameters:frozen.hyperparameters,
+                environment_args:frozen.environmentArgs,
+                expected_gpu_pci:context.gpu_pci_address??null,
+                ...(wan?{wan_actors:frozen.wanActors,
+                    wan_release_sha256:approved.wan_release_sha256,
+                    wan_broker_port:port,
+                    wan_key_file:key.path,
+                    wan_key_fingerprint:key.fingerprint}:{}),
+                evaluation_profile:frozen.profile,
+                evaluation_matches:frozen.matches,
+                evaluation_seed:frozen.evaluationSeed,
+                checkpoint_interval:frozen.interval,
+                ...(schedule?{evaluation_schedule:schedule}:{}),
+                batch_inference:frozen.batching,
+                evaluator_script:evaluator,evaluator_sha256:approved.evaluator_sha256,
+                evaluator_core:evaluatorCore,
+                evaluator_core_sha256:approved.evaluator_core_sha256,
+                opponent_script:opponentScript,
+                opponent_script_sha256:approved.opponent_script_sha256,
+            };
+            const input=path.join(root,'job.json');
+            fs.writeFileSync(input,JSON.stringify(job,null,2)+'\n',
+                {flag:'wx',mode:0o600});
+            return ['-B',runner,'--job',input];
+        },
+        readProgress(context) {
+            const root=jobPath(artifacts,context);
+            const progress=path.join(root,'progress.json');
+            let fd;
+            try {
+                if(fs.realpathSync(progress)!==progress)
+                    throw Error('Native Bees progress path is redirected.');
+                fd=fs.openSync(progress,'r');
+                const stat=fs.fstatSync(fd);
+                if(!stat.isFile()||stat.size<1||stat.size>32768)
+                    throw Error('Invalid Bees progress report size.');
+                const bytes=Buffer.alloc(stat.size);
+                if(fs.readSync(fd,bytes,0,bytes.length,0)!==bytes.length)
+                    throw Error('Bees progress was modified during reading.');
+                const value=JSON.parse(bytes.toString('utf8'));
+                const summary=path.join(root,'evaluations','summary.json');
+                try {
+                    if(fs.realpathSync(summary)!==summary||
+                        fs.statSync(summary).size>32768)
+                        throw Error('Bees evaluation summary was redirected or is too large.');
+                    const data=JSON.parse(fs.readFileSync(summary,'utf8'));
+                    const receipt=checkpoint(context);
+                    const trials=data.total_matches,wins=data.total_wins,
+                        draws=data.total_draws,timeouts=data.total_timeouts,
+                        losses=data.total_losses;
+                    if(data.schema_version!==1||data.job_id!==context.job_id||
+                        !['scripted-maps-v1','scripted-coverage-v2'].includes(data.profile)||
+                        data.model_sha256!==receipt.sha256||
+                        ![trials,wins,draws,timeouts,losses].every(x=>
+                            Number.isSafeInteger(x)&&x>=0)||
+                        !trials||wins+draws+losses!==trials||timeouts>draws)
+                        throw Error('Bees native evaluation totals are inconsistent.');
+                    const cases=data.cases;
+                    const requiredCases=data.profile==='scripted-coverage-v2'?48:4;
+                    if(data.case_count!==requiredCases||!Array.isArray(cases)||
+                        cases.length!==requiredCases)
+                        throw Error('Bees evaluation case inventory is incomplete.');
+                    const unique=new Set();
+                    const totals={matches:0,wins:0,draws:0,losses:0,timeouts:0};
+                    const byPlayers=new Map(),byMaps=new Map(),byOpponents=new Map();
+                    const addBucket=(buckets,key,item)=>{
+                        const bucket=buckets.get(key)||{matches:0,wins:0,draws:0,timeouts:0};
+                        bucket.matches+=item.matches;
+                        bucket.wins+=item.wins;
+                        bucket.draws+=item.draws;
+                        bucket.timeouts+=item.timeouts;
+                        buckets.set(key,bucket);
+                    };
+                    for(const item of cases) {
+                        if(!item||typeof item!=='object'||
+                            typeof item.case!=='string'||unique.has(item.case)||
+                            !['pursuit','strafe'].includes(item.opponent)||
+                            !Number.isSafeInteger(item.matches)||
+                            item.matches<1||item.matches>100)
+                            throw Error('Malformed or duplicated Bees evaluation case.');
+                        unique.add(item.case);
+                        for(const key of Object.keys(totals)) {
+                            if(!Number.isSafeInteger(item[key])||
+                                item[key]<0||item[key]>item.matches)
+                                throw Error('Invalid Bees evaluation case accounting.');
+                            totals[key]+=item[key];
+                        }
+                        if(item.wins+item.draws+item.losses!==item.matches||
+                            item.timeouts>item.draws)
+                            throw Error('Bees evaluation case outcomes are inconsistent.');
+                        if(data.profile==='scripted-coverage-v2') {
+                            const match=/^p([1-6])_map(32|64|128|256)_(pursuit|strafe)$/
+                                .exec(item.case);
+                            if(!match||item.opponent!==match[3])
+                                throw Error('Bees coverage case identity is invalid.');
+                            addBucket(byPlayers,Number(match[1]),item);
+                            addBucket(byMaps,Number(match[2]),item);
+                            addBucket(byOpponents,match[3],item);
+                        }
+                    }
+                    for(const key of Object.keys(totals))
+                        if(totals[key]!==data['total_'+key])
+                            throw Error('Bees evaluation case totals do not agree with the summary.');
+                    if(data.profile==='scripted-coverage-v2'&&
+                        (byPlayers.size!==6||byMaps.size!==4||byOpponents.size!==2||
+                         [...byPlayers.values(),...byMaps.values(),...byOpponents.values()]
+                             .some(x=>x.matches<1)))
+                        throw Error('Bees evaluation player-count coverage is incomplete.');
+                    const rate=(wins+0.5*(draws-timeouts))/trials;
+                    const measured={
+                        evaluation_matches:{value:trials,unit:'count'},
+                        evaluation_cases:{value:requiredCases,unit:'count'},
+                        evaluation_win_rate:{value:wins/trials,unit:'ratio'},
+                        evaluation_timeout_rate:{value:timeouts/trials,unit:'ratio'},
+                        evaluation_score_rate:{value:rate,unit:'ratio'},
+                    };
+                    for(const [players,item] of byPlayers) {
+                        measured['evaluation_score_rate_'+players+'p']={
+                            value:(item.wins+0.5*(item.draws-item.timeouts))/item.matches,
+                            unit:'ratio',
+                        };
+                        measured['evaluation_timeout_rate_'+players+'p']={
+                            value:item.timeouts/item.matches,unit:'ratio',
+                        };
+                    }
+                    const score=item=>
+                        (item.wins+0.5*(item.draws-item.timeouts))/item.matches;
+                    for(const [size,item] of byMaps) {
+                        measured['evaluation_score_rate_map'+size]={
+                            value:score(item),unit:'ratio',
+                        };
+                        measured['evaluation_timeout_rate_map'+size]={
+                            value:item.timeouts/item.matches,unit:'ratio',
+                        };
+                    }
+                    for(const [opponent,item] of byOpponents) {
+                        measured['evaluation_score_rate_'+opponent]={
+                            value:score(item),unit:'ratio',
+                        };
+                    }
+                    value.source_modified_at=fs.statSync(summary).mtime.toISOString();
+                    value.metrics={...value.metrics,...measured};
+                }catch(error) {
+                    if(error.code!=='ENOENT')throw error;
+                }
+                // The candidate is an immutable, exportable ONNX artifact.
+                // It is not an authorization to deploy or promote the network.
+                const candidateDir=path.join(root,'policy-candidate');
+                const candidateManifest=path.join(candidateDir,'manifest.json');
+                try {
+                    if(fs.realpathSync(candidateDir)!==candidateDir||
+                        fs.realpathSync(candidateManifest)!==candidateManifest||
+                        fs.statSync(candidateManifest).size>32768)
+                        throw Error('Native Bees policy candidate is redirected or oversized.');
+                    const published=JSON.parse(fs.readFileSync(candidateManifest,'utf8'));
+                    const receipt=checkpoint(context);
+                    // Historical terminal jobs belong to their own frozen
+                    // job definition, not the newly activated worker release.
+                    const input=path.join(root,'job.json');
+                    if(fs.realpathSync(input)!==input||fs.statSync(input).size>65536)
+                        throw Error('Bees frozen job definition is missing or redirected.');
+                    const original=JSON.parse(fs.readFileSync(input,'utf8'));
+                    if(original.job_id!==context.job_id||
+                        (original.lineage_root_id||original.job_id)!==context.artifact_lineage_root_id)
+                        throw Error('Bees candidate job identity changed.');
+                    if(![1,2].includes(published.schema_version)||
+                        published.kind!=='bees-unity-onnx-candidate'||
+                        published.deployment_status!=='not-promoted'||
+                        published.job_id!==context.job_id||
+                        published.lineage_root_id!==context.artifact_lineage_root_id||
+                        published.model_file!=='model.onnx'||
+                        published.model_sha256!==receipt.sha256||
+                        published.optimizer_checkpoint_sha256!==receipt.checkpoint_sha256||
+                        published.unity_worker_sha256!==original.game_sha256||
+                        (published.unity_worker_payload_sha256!==undefined&&
+                            published.unity_worker_payload_sha256!==original.game_payload_sha256)||
+                        (published.wan_release_sha256!==undefined&&
+                            published.wan_release_sha256!==original.wan_release_sha256)||
+                        published.runtime_version!==original.runtime_version)
+                        throw Error('Native Bees policy candidate identity differs from its training job.');
+                    const model=path.join(candidateDir,'model.onnx');
+                    if(fs.realpathSync(model)!==model||
+                        !fs.statSync(model).isFile()||
+                        fs.statSync(model).size!==published.model_size_bytes||
+                        fileHash(model)!==published.model_sha256)
+                        throw Error('Native Bees exported policy model changed after publication.');
+                    if(published.schema_version===2) {
+                        const effective=path.join(candidateDir,'trainer.yaml');
+                        if(published.training_step!==receipt.steps_completed||
+                            published.training_config_file!=='trainer.yaml'||
+                            !SHA.test(String(published.training_config_sha256||''))||
+                            fs.realpathSync(effective)!==effective||
+                            !fs.statSync(effective).isFile()||fs.statSync(effective).size>1048576||
+                            fileHash(effective)!==published.training_config_sha256||
+                            fileHash(path.join(root,'trainer.yaml'))!==published.training_config_sha256)
+                            throw Error('Native Bees candidate effective trainer or training step changed.');
+                    }
+                    const evidence=published.evaluation;
+                    if(evidence!==null) {
+                        const summary=path.join(candidateDir,'evaluation-summary.json');
+                        if(evidence?.file!=='evaluation-summary.json'||
+                            !SHA.test(String(evidence.sha256||''))||
+                            fs.realpathSync(summary)!==summary||
+                            fileHash(summary)!==evidence.sha256)
+                            throw Error('Native Bees policy candidate evaluation evidence changed.');
+                    }
+                    value.metrics={...value.metrics,
+                        policy_candidate_ready:{value:1,unit:'count'}};
+                    value.source_modified_at=fs.statSync(candidateManifest).mtime.toISOString();
+                }catch(error) {
+                    if(error.code!=='ENOENT')throw error;
+                }
+                return validateProgress(value,'bees_native');
+            }catch(error) {
+                if(error.code==='ENOENT')return null;
+                throw error;
+            }finally{
+                if(fd!==undefined)fs.closeSync(fd);
+            }
+        },
+    };
+}
+module.exports={createBeesNativeAdapter};

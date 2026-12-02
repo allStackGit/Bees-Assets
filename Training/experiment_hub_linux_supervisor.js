@@ -209,6 +209,10 @@ function validateLocalInput(job,lease,machineId,adapters,hostOs=os,gpuEnabled=fa
         dispatch_id:job.dispatch_id||null,evaluation_suite_id:job.evaluation_stop?.suite_id||
             job.evaluation_stop?.all_of?.[0]?.suite_id||null,
         continuation_of_job_id:predecessor,
+        ...(job.project_id==='bees_native'?{
+            evaluation_monitor:job.evaluation_monitor||null,
+            evaluation_stop:job.evaluation_stop||null,
+        }:{}),
         continuation_mode:continuationMode,
         artifact_lineage_root_id:lineageRoot,
         ...(job.expected_parent_model_sha256?
@@ -310,7 +314,7 @@ function terminalResult(record,result,exitStatus) {
         diagnostic:'Linux workload failed (systemd result: '+reason+', main status: '+status+').'};
 }
 function checkpointStopVerified(record,receipt) {
-    return Boolean(['courier','tinybrains'].includes(record.project_id)&&record.stop_requested_at&&
+    return Boolean(['courier','tinybrains','bees_native'].includes(record.project_id)&&record.stop_requested_at&&
         record.stop_policy==='interrupt-main'&&receipt?.result==='success'&&
         receipt.exit_code==='exited'&&receipt.exit_status==='0');
 }
@@ -776,7 +780,7 @@ class LinuxSupervisor {
         }
         if(p.ActiveState==='inactive'||p.ActiveState==='failed') {
             const result=terminalResult(record,p.Result,p.ExecMainStatus);
-            const receipt=['courier','tinybrains'].includes(record.project_id)&&record.stop_requested_at&&
+            const receipt=['courier','tinybrains','bees_native'].includes(record.project_id)&&record.stop_requested_at&&
                 result.state==='finished'?this.readTerminalReceipt(record):null;
             return {...result,checkpoint_stop_verified:checkpointStopVerified(record,receipt),
                 active:false,unit_exists:true,pid:null,cpu_time_ns:numeric(p.CPUUsageNSec),
@@ -804,6 +808,28 @@ class LinuxSupervisor {
             !record.quarantined_at&&result.active&&
             result.unit_exists===true) {
             try {
+                // Deliver evaluation-triggered Stop provenance before the
+                // normal empty marker. The runner verifies the exact local
+                // benchmark, then evaluates the final saved model separately.
+                if(record.project_id==='bees_native'&&
+                    /^[0-9a-f]{64}$/.test(String(record.evaluation_stop_checkpoint_sha256||''))) {
+                    const proof=path.join(path.dirname(record.checkpoint_stop_file),
+                        'evaluation-stop.json');
+                    const value=JSON.stringify({schema_version:1,
+                        checkpoint_sha256:record.evaluation_stop_checkpoint_sha256,
+                        ...(record.evaluation_stop_kind?{kind:record.evaluation_stop_kind}:{})})+'\n';
+                    const temp=proof+'.tmp-'+crypto.randomUUID();
+                    try {
+                        if(!this.fs.existsSync(proof)) {
+                            this.fs.writeFileSync(temp,value,{flag:'wx',mode:0o600});
+                            this.fs.linkSync(temp,proof);
+                        }
+                        if(this.fs.readFileSync(proof,'utf8')!==value)
+                            throw Error('Conflicting Bees evaluation Stop provenance.');
+                    }finally {
+                        if(this.fs.existsSync(temp))this.fs.unlinkSync(temp);
+                    }
+                }
                 this.fs.writeFileSync(record.checkpoint_stop_file,'',
                     {flag:'wx',mode:0o600});
             }catch(error) {
@@ -896,7 +922,7 @@ class LinuxSupervisor {
                 r.job_id===job.continuation_of_job_id);
             if(!parent||parent.project_id!==job.project_id||
                 (parent.state!=='finished'&&!(parent.state==='stopped'&&
-                    ['courier','tinybrains'].includes(parent.project_id)&&parent.checkpoint_stop_verified===true))||
+                    ['courier','tinybrains','bees_native'].includes(parent.project_id)&&parent.checkpoint_stop_verified===true))||
                 (parent.artifact_lineage_root_id||parent.job_id)!==
                     job.artifact_lineage_root_id)
                 throw Error('Local predecessor is missing, unverified or not terminal.');
@@ -1012,9 +1038,17 @@ class LinuxSupervisor {
         }
         return observed;
     }
-    async stop(jobId) {
+    async stop(jobId,options={}) {
         const record=this.state.records.find(r=>r.job_id===jobId);
         if(!record)throw Error('Unknown locally supervised job.');
+        const evaluated=options.evaluationCheckpointSha256;
+        const kind=options.evaluationStopKind;
+        if(kind!==undefined&&(kind!=='regression'||evaluated===undefined))
+            throw Error('Invalid Bees evaluation Stop kind.');
+        if(evaluated!==undefined&&
+            (record.project_id!=='bees_native'||!record.checkpoint_stop_file||
+             !/^[0-9a-f]{64}$/.test(String(evaluated))))
+            throw Error('Invalid Bees evaluation-triggered checkpoint Stop identity.');
         // Re-check exact unit identity AND quota properties before stopping.
         // A service with failed/missing kernel limits must still be
         // stoppable by its owning agent. Exact unit identity and the
@@ -1026,7 +1060,9 @@ class LinuxSupervisor {
         // Persist the stop intent first. No automatic retry is safe if the
         // service-manager call or agent crashes while signal delivery is unknown.
         const updated={...record,state:'stop_requested',
-            stop_requested_at:new Date().toISOString()};
+            stop_requested_at:new Date().toISOString(),
+            ...(evaluated?{evaluation_stop_checkpoint_sha256:evaluated}:{ }),
+            ...(kind?{evaluation_stop_kind:kind}:{})};
         this.commit(this.state.records.map(r=>r.job_id===jobId?updated:r));
         // A checkpoint-aware adapter receives a STOP marker instead of a
         // systemd SIGINT. Its normal successful exit is verified by the
