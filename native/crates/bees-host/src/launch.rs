@@ -3657,7 +3657,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?),
             )?;
             if args.next().is_some() { return Err(invalid(USAGE).into()); }
-            return run_menu(&catalog, &output, false, None);
+            return run_menu(&catalog, &output, false, None, None);
         }
         #[cfg(not(feature = "client"))]
         return Err(invalid("The battle menu requires building with --features client").into());
@@ -5152,22 +5152,42 @@ impl CampaignDeploymentRequirements {
     }
 }
 
+struct CampaignFleetState<'a> {
+    side: i32,
+    created: &'a [NativeCreatedSquad],
+    tactics: &'a [NativeSavedSquadTactics],
+    roster: &'a [(i64, i64, i64)],
+    purchases: &'a [NativePurchasedShip],
+    casualties: Option<&'a HashSet<i64>>,
+}
+
+impl<'a> From<CampaignMission<'a>> for CampaignFleetState<'a> {
+    fn from(mission: CampaignMission<'a>) -> Self {
+        Self {
+            side: mission.player_side,
+            created: mission.created_squads.unwrap_or(&[]),
+            tactics: mission.tactics.unwrap_or(&[]),
+            roster: mission.authored_roster.unwrap_or(&[]),
+            purchases: mission.purchased_ships.unwrap_or(&[]),
+            casualties: mission.lost_fleet_ids,
+        }
+    }
+}
+
 fn compose_campaign_player_fleet(
-    source: &mut NativePhysicalScene, template: &NativePhysicalScene, mission: CampaignMission<'_>,
+    source: &mut NativePhysicalScene, template: &NativePhysicalScene, fleet: CampaignFleetState<'_>,
 ) -> Result<(usize, usize, usize), Box<dyn Error>> {
     let empty = HashSet::new();
-    let casualties = mission.lost_fleet_ids.unwrap_or(&empty);
-    source.install_created_squads(mission.player_side, mission.created_squads.unwrap_or(&[]))
+    let casualties = fleet.casualties.unwrap_or(&empty);
+    source.install_created_squads(fleet.side, fleet.created)
         .map_err(|error| contextual("saved native campaign squads", error))?;
-    source.apply_saved_squad_tactics(mission.player_side, mission.tactics.unwrap_or(&[]))
+    source.apply_saved_squad_tactics(fleet.side, fleet.tactics)
         .map_err(|error| contextual("restored SavedSquad tactics", error))?;
-    let reassigned = source.apply_authored_fleet_roster(
-        template, mission.player_side, mission.authored_roster.unwrap_or(&[]), casualties,
-    ).map_err(|error| contextual("saved authored FleetShip roster", error))?;
-    let purchased = source.install_purchased_ships(
-        template, mission.player_side, mission.purchased_ships.unwrap_or(&[]), casualties,
-    ).map_err(|error| contextual("purchased campaign ships", error))?;
-    let lost = source.omit_killed_fleet_ships(mission.player_side, casualties)
+    let reassigned = source.apply_authored_fleet_roster(template, fleet.side, fleet.roster, casualties)
+        .map_err(|error| contextual("saved authored FleetShip roster", error))?;
+    let purchased = source.install_purchased_ships(template, fleet.side, fleet.purchases, casualties)
+        .map_err(|error| contextual("purchased campaign ships", error))?;
+    let lost = source.omit_killed_fleet_ships(fleet.side, casualties)
         .map_err(|error| contextual("saved campaign fleet", error))?;
     Ok((reassigned, purchased, lost))
 }
@@ -5177,7 +5197,7 @@ fn prepare_campaign_fleet(
 ) -> Result<(NativePhysicalScene, LevelConfig, CampaignDeploymentRequirements), Box<dyn Error>> {
     let (template, level) = load_native_fleet_edit_scene_with_level(config)?;
     let mut source = template.clone();
-    compose_campaign_player_fleet(&mut source, &template, mission)?;
+    compose_campaign_player_fleet(&mut source, &template, mission.into())?;
     let required = CampaignDeploymentRequirements::from_level(&level, &source);
     Ok((source, level, required))
 }
@@ -8172,7 +8192,7 @@ fn stage_saved_freeplay_deployment(
 }
 
 #[cfg(feature = "client")]
-fn run_freeplay_practice(save_root: &Path, variant: SavedFreeplayVariant)
+fn run_squad_practice(save_root: &Path, variant: SavedFreeplayVariant)
     -> Result<(), Box<dyn Error>>
 {
     if env::var_os("BEES_NATIVE_REMOTE_LISTEN").is_some() {
@@ -9358,7 +9378,7 @@ fn run_library_host(settings: &NativeSavedHost, save_root: &Path,
         // unlocks and interrupted-World recovery. It returns a mission ID,
         // never starts another physics simulation in the parent window.
         let Some((mission_id, side)) =
-            run_campaign_game_menu(&games[index], &career_root, true, false, None)?
+            run_campaign_game_menu(&games[index], &career_root, true, false, None, None)?
         else { return Ok(()) };
         if !tokens.contains_key(&side.to_string()) {
             return Err(invalid("multiplayer host has no token for the campaign player side").into());
@@ -11206,9 +11226,20 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                         .map(|_| FishTankLibraryTarget { save_root, game_id: &game.id, config })
                 })
             } else { None };
+            let practice = stock_paths.as_ref().zip(stock_freeplay.as_ref()).map(|(paths, (stock, _, _))|
+                CampaignPracticeAccess {
+                    save_root,
+                    stock,
+                    queen: original_queen.as_ref(),
+                    originals: unity_freeplay::OriginalSourceFiles {
+                        configuration: Some(&paths.configuration),
+                        collision_matrix: Some(&paths.collision_matrix),
+                        starting_settings: None,
+                    },
+                });
             let base = career_saves::library_base(save_root, game_kind, game_id);
             career_saves::active(&base).map_err(Box::<dyn Error>::from).and_then(|career|
-                run_menu(&games[index], &career, bee_queen_unlocked, fish_tank_target))
+                run_menu(&games[index], &career, bee_queen_unlocked, fish_tank_target, practice))
         } else {
             run_library_quick_battle(
                 save_root, game_id, &games[index],
@@ -11278,11 +11309,59 @@ fn show_original_challenge_completion(
 }
 
 #[cfg(feature = "client")]
+struct CampaignPracticeAccess<'a> {
+    save_root: &'a Path,
+    stock: &'a OriginalGameSources,
+    queen: Option<&'a Value>,
+    originals: unity_freeplay::OriginalSourceFiles<'a>,
+}
+
+#[cfg(feature = "client")]
+fn run_campaign_practice(
+    catalog: &battle_catalog::BattleCatalog, entry: &battle_catalog::BattleEntry,
+    root: &Path, output_root: &Path, access: &CampaignPracticeAccess<'_>,
+) -> Result<(), Box<dyn Error>> {
+    let variant = {
+        let _writer = battle_catalog::CampaignWriterLease::acquire(output_root)?;
+        let progress = catalog.load_progress(output_root)?;
+        let mission = entry.mission.as_ref().filter(|mission| mission.unlocked(&progress))
+            .ok_or_else(|| invalid("practice needs an unlocked campaign mission"))?;
+        let side = mission.player_side;
+        let config = resolve(root, entry.config_for(&progress));
+        let (template, _) = load_native_fleet_edit_scene_with_level(&config)?;
+        let mut source = template.clone();
+        let casualties = mission.persist_fleet_losses.then(|| progress.lost_player_fleet_ids(side))
+            .transpose()?;
+        let created = progress.created_squads_for_side(side);
+        let tactics = progress.tactics_for_side(side);
+        let mut roster = progress.authored_roster_for_side(side);
+        roster.retain(|(id, _, _)| casualties.as_ref().is_none_or(|lost| !lost.contains(id)));
+        let mut purchases = progress.purchases_for_side(side);
+        purchases.retain(|ship| ship.saved_squad_id > 0 &&
+            casualties.as_ref().is_none_or(|lost| !lost.contains(&ship.fleet_ship_id)));
+        compose_campaign_player_fleet(&mut source, &template, CampaignFleetState {
+            side, created: &created, tactics: &tactics, roster: &roster,
+            purchases: &purchases, casualties: casualties.as_ref(),
+        })?;
+        source.finalize_campaign_squad_tactics(side, &tactics)
+            .map_err(|error| contextual("campaign practice formation", error))?;
+        unity_freeplay::prepare_campaign_practice(
+            &source, side, &progress, access.stock, access.queen, access.originals,
+        )?
+    };
+    if let Some(variant) = variant {
+        run_squad_practice(access.save_root, variant)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "client")]
 fn run_menu(
     catalog_path: &Path, output_root: &Path, bee_queen_unlocked: bool,
     fish_tank_target: Option<FishTankLibraryTarget<'_>>,
+    practice: Option<CampaignPracticeAccess<'_>>,
 ) -> Result<(), Box<dyn Error>> {
-    run_campaign_game_menu(catalog_path, output_root, false, bee_queen_unlocked, fish_tank_target)?;
+    run_campaign_game_menu(catalog_path, output_root, false, bee_queen_unlocked, fish_tank_target, practice)?;
     Ok(())
 }
 
@@ -11304,6 +11383,7 @@ fn run_campaign_game_menu(
     catalog_path: &Path, output_root: &Path, hosted: bool,
     bee_queen_unlocked: bool,
     fish_tank_target: Option<FishTankLibraryTarget<'_>>,
+    practice: Option<CampaignPracticeAccess<'_>>,
 ) -> Result<Option<(String, i32)>, Box<dyn Error>> {
     use bees_host::game_audio::NativeUiFeedback;
     use bees_host::presentation::{
@@ -11888,11 +11968,14 @@ fn run_campaign_game_menu(
         if let Some(cue) = feedback.take().or_else(|| launch_failed.then_some(NativeUiFeedback::Error)) {
             menu_audio.play_ui_feedback(cue);
         }
+        let practice_missions = catalog.battles.iter().zip(&row_states)
+            .map(|(entry, (unlocked, _))| practice.is_some() && *unlocked && entry.mission.is_some())
+            .collect::<Vec<_>>();
         let action = select_battle(&rows, &mut selected, launch_failed,
             &fleet_rows, &squad_rows, Some(&fleet_rankings),
             Some(&squad_rankings), &shop_rows, available, &transfer_rows,
             &create_rows, &tactics_rows, &delete_rows, &name_rows,
-            codex_known.as_deref(),
+            codex_known.as_deref(), &practice_missions,
             {
                 let (score, score_complete) = progress.campaign_score_summary();
                 let (counts, match_history_complete) = progress.player_match_summary();
@@ -11909,6 +11992,17 @@ fn run_campaign_game_menu(
         let Some(action) = action? else { break };
         let index = match action {
             NativeBattleMenuAction::Play(index) => index,
+            NativeBattleMenuAction::Practice(index) => {
+                let access = practice.as_ref().expect("practice is enabled only with stock sources");
+                let entry = &catalog.battles[index];
+                let result = run_campaign_practice(&catalog, entry, root, output_root, access);
+                progress = catalog.load_progress(output_root)?;
+                launch_failed = result.is_err();
+                if let Err(error) = result {
+                    eprintln!("Could not practice with {}: {error}", entry.title);
+                }
+                continue;
+            }
             NativeBattleMenuAction::CreateSquad { side, template_saved_squad_id } => {
                 let result = run_create_saved_squad(
                     &catalog_path, output_root, side, template_saved_squad_id,
@@ -12631,7 +12725,7 @@ fn run_battle(
         let mut restored_casualties = 0_usize;
         if let Some(mission) = mission {
             let (reassigned, installed, removed) =
-                compose_campaign_player_fleet(&mut source, template.as_ref(), mission)?;
+                compose_campaign_player_fleet(&mut source, template.as_ref(), mission.into())?;
             restored_casualties = removed;
             if reassigned != 0 {
                 println!("{}", json!({

@@ -79,6 +79,8 @@ struct SourceSquad {
     side: i32,
     ships: Vec<SourceShip>,
     chosen_shooting_strategy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    should_chase: Option<bool>,
     cease_fire: Option<bool>,
     is_matching_speed: Option<bool>,
     color: Option<SourceColor>,
@@ -669,6 +671,7 @@ fn apply_squad_settings(squad: &mut Value, saved: &SourceSquad, slowest: Option<
     }
     if let Some(color) = &saved.color { squad["custom_color_rgb"] = json!(color.rgb()?); }
     if let Some(cease_fire) = saved.cease_fire { squad["cease_fire"] = json!(cease_fire); }
+    if let Some(chase) = saved.should_chase { squad["should_chase"] = json!(chase); }
     if let Some(matching) = saved.is_matching_speed {
         squad["matching_speed"] = json!(if matching { slowest } else { None });
     }
@@ -1346,7 +1349,7 @@ fn default_player_squad(
         .ok_or_else(|| invalid("the available stock or authored hulls contain no affordable player fighter"))?;
     Ok(SourceSquad {
         id: None, name: None, side: player_side, chosen_shooting_strategy: None, cease_fire: None,
-        is_matching_speed: None, color: None,
+        is_matching_speed: None, color: None, should_chase: None,
         ships: vec![SourceShip { fleet_id: None, ship_type: kind.name.clone(), offset: Some(Point::default()) }],
     })
 }
@@ -2297,7 +2300,8 @@ impl OwnedFreeplayFleet {
             self.highest_saved_squad_id = self.highest_saved_squad_id.max(draft.id);
             self.squads.push(SourceSquad {
                 id: Some(draft.id), name: Some(draft.name.clone()), side, ships,
-                chosen_shooting_strategy: None, cease_fire: None, is_matching_speed: None, color: None,
+                chosen_shooting_strategy: None, cease_fire: None, is_matching_speed: None,
+                color: None, should_chase: None,
             });
         }
         self.reserve.retain(|ship| reserve.contains_key(&ship.id));
@@ -2408,10 +2412,10 @@ impl OwnedFreeplayFleet {
                     save_root, &baseline, side as i32 + 1, &progress, &catalog, score_before_reset()?,
                 );
             } else if choice == 3 {
-                if let Some(variant) = prepare_squad_practice(side, practice_squads,
-                    sources, originals)?
+                let copies = practice_squads.into_iter().map(|(squad, cost)| (squad.clone(), cost)).collect();
+                if let Some(variant) = prepare_squad_practice(side, copies, sources, originals)?
                 {
-                    super::run_freeplay_practice(save_root, variant)?;
+                    super::run_squad_practice(save_root, variant)?;
                 }
                 continue;
             } else {
@@ -3126,19 +3130,72 @@ impl OwnedFreeplayFleet {
     }
 }
 
+pub(super) fn prepare_campaign_practice(
+    source: &NativePhysicalScene, side: i32, progress: &super::battle_catalog::CampaignProgress<'_>,
+    sources: &super::OriginalGameSources, queen: Option<&Value>, originals: OriginalSourceFiles<'_>,
+) -> Result<Option<SavedFreeplayVariant>, Box<dyn Error>> {
+    let faction = (side - 1) as usize;
+    let catalog = bees_sim::ship_assets::ShipAssetCatalog::embedded()
+        .map_err(|error| contextual("campaign practice ship catalog", error))?;
+    let hulls: HashMap<_, _> = source.entities.iter().filter_map(|entity| match entity {
+        NativeAuthoredEntity::Ship(ship) if ship.side == side &&
+            !ship.vitals.is_dead() && source.fleet.get(ship.entity_id)
+                .is_some_and(|entry| entry.has_persistent_fleet_value) =>
+            Some((ship.entity_id, ship.ship_type)),
+        _ => None,
+    }).collect();
+    let candidates: Vec<_> = source.source_squads.iter().filter(|squad|
+        squad.side == side && squad.player_permissions.user_controlled &&
+        squad.is_carrier_squad != Some(true) &&
+        squad.hivemind.as_ref().is_none_or(|owner| !owner.hivemind_controlled)
+    ).filter_map(|squad| {
+        let id = squad.saved_squad_id.filter(|&id| id > 0)?;
+        let ships = squad.members.iter().filter_map(|id| hulls.get(id).map(|kind| (id, kind)))
+            .map(|(&entity, &kind)| {
+                let offset = source.authored_formation_offset(entity)?;
+                Some(SourceShip {
+                    fleet_id: None, ship_type: catalog.by_type(kind)?.name.clone(),
+                    offset: Some(Point { x: offset.x, y: offset.y }),
+                })
+            }).collect::<Option<Vec<_>>>()?;
+        let supply = imported_squad_supply(ships.iter(), faction, sources, queen, &catalog)?;
+        let color = squad.custom_color_rgb.map(|[r, g, b]| SourceColor {
+            r: f32::from(r) / 255.0, g: f32::from(g) / 255.0,
+            b: f32::from(b) / 255.0, a: 1.0,
+        });
+        Some((SourceSquad {
+            id: None, name: Some(progress.squad_label(id)), side, ships,
+            chosen_shooting_strategy: Some(squad.shooting.name.to_owned()),
+            should_chase: Some(squad.should_chase),
+            cease_fire: squad.cease_fire,
+            is_matching_speed: Some(squad.matching_speed.is_some()),
+            color,
+        }, supply))
+    }).collect();
+    if candidates.is_empty() {
+        use bees_host::presentation::{BattleMenuRow, select_library_list};
+        let rows = [BattleMenuRow {
+            title: "Return to campaign",
+            status: "",
+            unlocked: true,
+        }];
+        select_library_list("No saved squads available for practice", &rows, &mut 0, false)?;
+        return Ok(None);
+    }
+    prepare_squad_practice(faction, candidates, sources, originals)
+}
+
 fn prepare_squad_practice(
-    side: usize, candidates: Vec<(&SourceSquad, u64)>, sources: &super::OriginalGameSources,
+    side: usize, mut candidates: Vec<(SourceSquad, u64)>, sources: &super::OriginalGameSources,
     originals: OriginalSourceFiles<'_>,
 ) -> Result<Option<SavedFreeplayVariant>, Box<dyn Error>> {
     use bees_host::presentation::{BattleMenuRow, select_library_list};
 
-    let copies = candidates.into_iter().map(|(squad, supply)| {
-        let mut squad = squad.clone();
+    for (squad, _) in &mut candidates {
         squad.id = None;
         for ship in &mut squad.ships { ship.fleet_id = None; }
-        (squad, supply)
-    }).collect();
-    let Some(fleet) = pick_starting_fleet("Choose practice squads", copies, None)? else {
+    }
+    let Some(fleet) = pick_starting_fleet("Choose practice squads", candidates, None)? else {
         return Ok(None);
     };
     let maps = source_maps()?;
@@ -3522,7 +3579,8 @@ fn reserve_squad_formation(
     }
     Ok(SourceSquad {
         id: Some(id), name: Some(name), side: side as i32 + 1, ships,
-        chosen_shooting_strategy: None, cease_fire: None, is_matching_speed: None, color: None,
+        chosen_shooting_strategy: None, cease_fire: None, is_matching_speed: None,
+        color: None, should_chase: None,
     })
 }
 
@@ -3772,7 +3830,7 @@ fn source_formation_squad(
     }).collect();
     Ok(SourceSquad {
         id: None, name: None, side, ships, chosen_shooting_strategy: None, cease_fire: None,
-        is_matching_speed: None, color: None,
+        is_matching_speed: None, color: None, should_chase: None,
     })
 }
 

@@ -239,6 +239,7 @@ pub struct NativeTacticsMenuRow {
 
 pub enum NativeBattleMenuAction {
     Play(usize),
+    Practice(usize),
     CreateSquad { side: i32, template_saved_squad_id: i64 },
     DuplicateSquad { side: i32, template_saved_squad_id: i64 },
     DeleteSquad { side: i32, saved_squad_id: i64 },
@@ -574,12 +575,13 @@ pub fn select_battle(
     delete_rows: &[NativeDeleteSquadMenuRow],
     name_rows: &[NativeNameMenuRow],
     codex_types: Option<&[u8]>,
+    practice_missions: &[bool],
     career_stats: NativeCampaignMenuStats,
 ) -> Result<Option<NativeBattleMenuAction>, minifb::Error> {
     select_battle_inner(rows, selected, launch_failed, fleet_rows, squad_rows,
         ranking_rows, squad_ranking_rows, shop_rows, banked_tsv,
         transfer_rows, create_rows, tactics_rows,
-        delete_rows, name_rows, codex_types, Some(career_stats), None)
+        delete_rows, name_rows, codex_types, practice_missions, Some(career_stats), None)
 }
 
 /// The packaged-game launcher uses the same list renderer without exposing
@@ -594,7 +596,7 @@ pub fn select_library_list(
     title: &str, rows: &[BattleMenuRow<'_>], selected: &mut usize, launch_failed: bool,
 ) -> Result<Option<usize>, minifb::Error> {
     match select_battle_inner(rows, selected, launch_failed,
-        &[], &[], None, None, &[], 0, &[], &[], &[], &[], &[], None, None, Some(title))? {
+        &[], &[], None, None, &[], 0, &[], &[], &[], &[], &[], None, &[], None, Some(title))? {
         Some(NativeBattleMenuAction::Play(index)) => Ok(Some(index)),
         _ => Ok(None),
     }
@@ -1057,6 +1059,7 @@ fn select_battle_inner(
     delete_rows: &[NativeDeleteSquadMenuRow],
     name_rows: &[NativeNameMenuRow],
     codex_types: Option<&[u8]>,
+    practice_missions: &[bool],
     career_stats: Option<NativeCampaignMenuStats>,
     library_title: Option<&str>,
 ) -> Result<Option<NativeBattleMenuAction>, minifb::Error> {
@@ -2035,6 +2038,10 @@ fn select_battle_inner(
             continue;
         }
         navigate_rows(&window, selected, &mut first, titles.len());
+        let practice_available = practice_missions.get(*selected) == Some(&true);
+        if practice_available && window.is_key_pressed(Key::F3, KeyRepeat::No) {
+            return Ok(Some(NativeBattleMenuAction::Practice(*selected)));
+        }
         if window.is_key_pressed(Key::Enter, KeyRepeat::No) && rows[*selected].unlocked {
             return Ok(Some(NativeBattleMenuAction::Play(*selected)));
         }
@@ -2042,6 +2049,9 @@ fn select_battle_inner(
         if pressed && !mouse_down {
             if let Some((x, y)) = super::virtual_window_mouse(&window, WIDTH, HEIGHT) {
                 let y = y as usize;
+                if practice_available && (220.0..580.0).contains(&x) && (68..94).contains(&y) {
+                    return Ok(Some(NativeBattleMenuAction::Practice(*selected)));
+                }
                 if (100.0..700.0).contains(&x) && (LIST_TOP..LIST_TOP + PAGE_SIZE * ROW_HEIGHT).contains(&y) {
                     let row = (y - LIST_TOP) / ROW_HEIGHT;
                     if first + row < titles.len() && (y - LIST_TOP) % ROW_HEIGHT < ROW_HEIGHT - 4 {
@@ -2061,6 +2071,7 @@ fn select_battle_inner(
         let subtitle = match library_title {
             Some("Bees Native") => "Campaigns and quick battles",
             Some(_) => "",
+            None if practice_available => "F3: practice with squads from the selected mission",
             None => "Choose a battle to play",
         };
         text::draw_centered(&mut pixels, WIDTH, 78, subtitle, 1, MUTED);
