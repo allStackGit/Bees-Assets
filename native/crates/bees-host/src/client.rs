@@ -47,7 +47,7 @@ enum ResultCommand {
 }
 
 impl ResultCommand {
-    fn row(self, controls: NativeResultControls) -> (&'static str, Key) {
+    fn row(self, controls: NativeResultControls, squad_practice: bool) -> (&'static str, Key) {
         match self {
             Self::Play(NativeResultAction::PlayAgain) => ("Enter: keep going (next round)", Key::Enter),
             Self::Play(NativeResultAction::WatchRecording)
@@ -58,6 +58,7 @@ impl ResultCommand {
             Self::ChooseSquads => ("B: choose new squads", Key::B),
             Self::SwitchSides(_) => ("Z: switch factions", Key::Z),
             Self::Save => ("L: save level setup", Key::L),
+            Self::Close if squad_practice => ("Esc: return to squad editor", Key::Escape),
             Self::Close => ("Esc: exit", Key::Escape),
         }
     }
@@ -245,6 +246,7 @@ pub struct NativeClient {
     /// Original in-battle menu; reuses help's frozen simulation clock.
     battle_menu_open: bool,
     battle_menu_press: Option<usize>,
+    squad_practice: bool,
     surrender_confirmation: Option<(WorldId, u64, i32)>,
     /// Read-only Fleet Codex modal. Reuses the existing help pause/input
     /// boundary rather than introducing an independent game clock.
@@ -455,6 +457,7 @@ impl NativeClient {
             paused: false, game_speed: 0, show_controls_help: false,
             controls, controls_open: false,
             battle_menu_open: false, battle_menu_press: None,
+            squad_practice: false,
             surrender_confirmation: None,
             codex_open: false,
             codex_selected: 18,
@@ -757,6 +760,10 @@ impl NativeClient {
 
     pub fn set_freeplay_fog_allowed(&mut self,allowed:bool) {
         self.allow_freeplay_fog=allowed;
+    }
+
+    pub fn set_squad_practice(&mut self, practice: bool) {
+        self.squad_practice = practice;
     }
 
     pub fn set_freeplay_restart_allowed(&mut self,allowed:bool) {
@@ -1131,6 +1138,7 @@ impl NativeClient {
                     self.next_step = Instant::now();
                     return Ok(NativeClientAction::Wait);
                 }
+                Some(3) if self.squad_practice => return Ok(NativeClientAction::Quit),
                 Some(3) => {
                     if let Some(side) = view.player_authority.player_viewer_side()
                         .filter(|&side| view.can_surrender(side)) {
@@ -1218,7 +1226,7 @@ impl NativeClient {
             };
             self.left_was_down = left;
             let command = commands.find(|command|
-                self.window.is_key_pressed(command.row(controls).1, KeyRepeat::No))
+                self.window.is_key_pressed(command.row(controls, self.squad_practice).1, KeyRepeat::No))
                 .or(clicked);
             match command {
                 Some(ResultCommand::Play(action)) => return Ok(NativeClientAction::Result(action)),
@@ -1517,6 +1525,7 @@ impl NativeClient {
         if !self.playback && !self.show_controls_help && !briefing &&
             self.held_fire_target.is_none() && view.terminal_result.is_none() &&
             self.window.is_active() && self.window.is_key_pressed(Key::F4, KeyRepeat::No) {
+            if self.squad_practice { return Ok(NativeClientAction::Quit); }
             if let Some(side) = view.player_authority.player_viewer_side() {
                 if view.can_surrender(side) {
                     self.surrender_confirmation = Some((view.world_id, view.episode_revision, side));
@@ -2602,11 +2611,12 @@ impl NativeClient {
                 self.allow_new_squads,
                 self.allow_switch_sides &&
                     view.player_authority.player_viewer_side().is_some(),
+                self.squad_practice,
             );
         } else if self.codex_open {
             self.renderer.draw_fleet_codex(&view, self.codex_selected);
         } else if self.show_controls_help {
-            self.renderer.draw_controls_help(self.controls.wasd_camera(), spectator);
+            self.renderer.draw_controls_help(self.controls.wasd_camera(), spectator, self.squad_practice);
         } else if let Some(controls) = self.result_controls.filter(|_| self.match_summary_visible) {
             let side = view.player_authority.player_viewer_side();
             let owner = side.unwrap_or(0);
@@ -2666,7 +2676,7 @@ impl NativeClient {
                     if result_hover == Some(command) {
                         highlighted = Some(count);
                     }
-                    rows[count] = command.row(controls).0;
+                    rows[count] = command.row(controls, self.squad_practice).0;
                     count += 1;
                 }
                 self.renderer.draw_match_summary(&rows[..count], highlighted);
@@ -2715,7 +2725,7 @@ impl NativeClient {
                 view.world_id.0, view.tick, status, selected,
                 self.result_controls.map_or("Space pause, N step, ", NativeResultControls::hint))
         } else { format!(
-            "Bees native | World {} | Episode {} | Tick {} | {} ships, {} shots | {} selected | {}{} | {} | Weapon contacts {} | F1 controls | F4 surrender | Esc menu",
+            "Bees native | World {} | Episode {} | Tick {} | {} ships, {} shots | {} selected | {}{} | {} | Weapon contacts {} | F1 controls | F4 {} | Esc menu",
             view.world_id.0, view.episode_revision, view.tick, counts.ships, counts.projectiles,
             self.renderer.selection.squads().len(),
             if self.paused { "PAUSED" } else {
@@ -2726,6 +2736,7 @@ impl NativeClient {
                 counts.range_queries, counts.range_candidates_culled, counts.missing_range_data,
                 counts.aim_points, counts.missing_aim_data) }
             else { "off".to_owned() },
+            if self.squad_practice { "leave practice" } else { "surrender" },
         ) };
         self.window.set_title(&title);
             self.last_title_update = Some(now);

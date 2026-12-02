@@ -234,15 +234,9 @@ pub(super) fn choose_custom_freeplay() -> Result<Option<FreeplaySetup>, Box<dyn 
 
     let maps = source_maps()?;
     let planets = std::iter::once(("Random planet", -1, u32::MAX))
-        .chain(maps.iter().enumerate().map(|(index, map)| {
-            let title = match map.backdrop {
-                NativeMapBackdrop::Pluto => "Pluto",
-                NativeMapBackdrop::Neptune => "Neptune",
-                NativeMapBackdrop::Titania => "Titania",
-                NativeMapBackdrop::Uranus => "Uranus",
-            };
-            (title, index as i32, (map.half_extents[0] * 2.0) as u32)
-        })).collect::<Vec<_>>();
+        .chain(maps.iter().enumerate().map(|(index, map)|
+            (map.title(), index as i32, (map.half_extents[0] * 2.0) as u32)))
+        .collect::<Vec<_>>();
     let terrain = [("Open field", "No", 0), ("Random obstacle field", "", 0)]
         .into_iter().chain(NAMED_FREEPLAY_TERRAIN.iter().map(|&(name, size)| (name, name, size)))
         .collect::<Vec<_>>();
@@ -485,6 +479,15 @@ pub(super) fn stock_collision_asteroids() -> Result<LegacyCollisionAsteroids, se
 }
 
 impl SourceMap {
+    fn title(&self) -> &'static str {
+        match self.backdrop {
+            NativeMapBackdrop::Pluto => "Pluto",
+            NativeMapBackdrop::Neptune => "Neptune",
+            NativeMapBackdrop::Titania => "Titania",
+            NativeMapBackdrop::Uranus => "Uranus",
+        }
+    }
+
     pub(super) fn faction_homes(&self, player_side: i32) -> [[f32; 2]; 2] {
         if player_side == 1 { [self.player_home, self.ai_home] }
         else { [self.ai_home, self.player_home] }
@@ -2303,7 +2306,7 @@ impl OwnedFreeplayFleet {
 
     pub(super) fn manage_squads(
         save_root: &Path, settings: Option<&StockStartingSettings>, sources: &super::OriginalGameSources,
-        queen: Option<&Value>, unlocked: [bool; 2],
+        queen: Option<&Value>, originals: OriginalSourceFiles<'_>, unlocked: [bool; 2],
         score_before_reset: impl Fn() -> Result<super::NativeFreeplayTotals, Box<dyn Error>>,
     ) -> Result<(), Box<dyn Error>> {
         use bees_host::presentation::{select_library_list, BattleMenuRow};
@@ -2327,6 +2330,7 @@ impl OwnedFreeplayFleet {
         let squad_limit = settings.map_or(LEGACY_FREEPLAY_SQUAD_SIZE, StockStartingSettings::squad_limit);
         let mut selected = 0;
         loop {
+            let practice_squads = fleet.practice_candidates(side, sources, queen, &catalog);
             let mut reserves = fleet.reserve.iter()
                 .filter(|ship| super::unity_fleet_progress::unity_faction(ship.kind) == side as i32 + 1)
                 .filter_map(|ship| {
@@ -2355,6 +2359,11 @@ impl OwnedFreeplayFleet {
                 BattleMenuRow { title: "Create saved squad", status: &available, unlocked: can_create },
                 BattleMenuRow { title: "Fleet and squad records", status: "", unlocked: true },
                 BattleMenuRow { title: "Reset this faction", status: "", unlocked: true },
+                BattleMenuRow {
+                    title: "Practice with saved squads",
+                    status: "",
+                    unlocked: !practice_squads.is_empty(),
+                },
             ];
             rows.extend(squads.iter().map(|(_, name, status)| BattleMenuRow {
                 title: name, status, unlocked: true,
@@ -2398,8 +2407,15 @@ impl OwnedFreeplayFleet {
                 return fleet.commit_faction_reset(
                     save_root, &baseline, side as i32 + 1, &progress, &catalog, score_before_reset()?,
                 );
+            } else if choice == 3 {
+                if let Some(variant) = prepare_squad_practice(side, practice_squads,
+                    sources, originals)?
+                {
+                    super::run_freeplay_practice(save_root, variant)?;
+                }
+                continue;
             } else {
-                let (id, name, _) = &squads[choice - 3];
+                let (id, name, _) = &squads[choice - 4];
                 let squad = fleet.squads.iter().find(|squad| squad.id == Some(*id))
                     .ok_or_else(|| invalid("FreePlay squad to edit no longer exists"))?;
                 let mut vacancies = HashMap::new();
@@ -3093,6 +3109,72 @@ impl OwnedFreeplayFleet {
                 fleet
             }))
     }
+
+    fn practice_candidates(
+        &self, side: usize, sources: &super::OriginalGameSources, queen: Option<&Value>,
+        catalog: &bees_sim::ship_assets::ShipAssetCatalog,
+    ) -> Vec<(&SourceSquad, u64)> {
+        self.squads.iter().filter(|squad| squad.side == side as i32 + 1 &&
+            squad.ships.iter().any(|ship| !is_freeplay_casualty(ship, &self.lost_hulls)))
+            .filter_map(|squad| {
+                // The original practice battle restores every formation
+                // slot of a chosen squad with a fresh copy.
+                let supply = imported_squad_supply(squad.ships.iter(), side, sources, queen, catalog)?;
+                Some((squad, supply))
+            })
+            .collect()
+    }
+}
+
+fn prepare_squad_practice(
+    side: usize, candidates: Vec<(&SourceSquad, u64)>, sources: &super::OriginalGameSources,
+    originals: OriginalSourceFiles<'_>,
+) -> Result<Option<SavedFreeplayVariant>, Box<dyn Error>> {
+    use bees_host::presentation::{BattleMenuRow, select_library_list};
+
+    let copies = candidates.into_iter().map(|(squad, supply)| {
+        let mut squad = squad.clone();
+        squad.id = None;
+        for ship in &mut squad.ships { ship.fleet_id = None; }
+        (squad, supply)
+    }).collect();
+    let Some(fleet) = pick_starting_fleet("Choose practice squads", copies, None)? else {
+        return Ok(None);
+    };
+    let maps = source_maps()?;
+    let rows = maps.iter().map(|map| BattleMenuRow {
+        title: map.title(),
+        status: "",
+        unlocked: true,
+    }).collect::<Vec<_>>();
+    let Some(map_index) = select_library_list("Practice Arena", &rows, &mut 0, false)? else {
+        return Ok(None);
+    };
+    let setup = FreeplaySetup {
+        map_index: i32::try_from(map_index)?,
+        asteroid_option: 0,
+        fog_of_war: 0,
+        mining: 0,
+        ..FreeplaySetup::default()
+    };
+    let mut entropy = [0; 8];
+    getrandom::getrandom(&mut entropy).map_err(|_| invalid("squad practice requires OS entropy"))?;
+    let seed = u64::from_le_bytes(entropy);
+    let mut random = RandomStream::new(seed ^ 0x5960_7d18_99b2_8a64);
+    let mut available = sources.ships[1 - side].iter().filter_map(|ship|
+        ship["ship_type"].as_u64().and_then(|kind| u8::try_from(kind).ok()))
+        .filter(|&kind| stock_deployable_hull(1 - side, kind, sources, None).is_some())
+        .collect::<Vec<_>>();
+    available.sort_unstable();
+    available.dedup();
+    let opposition = FreeplayOpposition::Generated {
+        count: 4 * (random.next_below(3) as usize + 1),
+        classes: OpponentClasses::Mixed,
+        available,
+    };
+    prepare_generated_freeplay_run(
+        side as i32 + 1, seed, opposition, originals, Some(fleet), Some(setup), true,
+    ).map(Some)
 }
 
 type FreeplayRankScore = (u64, u64);
@@ -3949,7 +4031,20 @@ pub(super) fn prepare_generated_freeplay(
     originals: OriginalSourceFiles<'_>, starting_fleet: Option<StartingFleet>,
     setup: Option<FreeplaySetup>,
 ) -> Result<SavedFreeplayVariant, Box<dyn Error>> {
+    prepare_generated_freeplay_run(player_side, seed, opposition, originals, starting_fleet, setup, false)
+}
+
+fn prepare_generated_freeplay_run(
+    player_side: i32, seed: u64, opposition: FreeplayOpposition,
+    originals: OriginalSourceFiles<'_>, starting_fleet: Option<StartingFleet>,
+    setup: Option<FreeplaySetup>, practice: bool,
+) -> Result<SavedFreeplayVariant, Box<dyn Error>> {
     let side = 3 - player_side;
+    let (name, run_id, prepared_kind) = match (practice, setup.is_some()) {
+        (true, _) => ("Squad Practice", "native-squad-practice", "native_squad_practice_prepared"),
+        (false, true) => ("Custom FreePlay", "native-custom-freeplay", "native_custom_freeplay_prepared"),
+        (false, false) => ("Random FreePlay", "native-random-freeplay", "native_random_freeplay_prepared"),
+    };
     let settings = setup.unwrap_or_default();
     let mut map_index = settings.map_index;
     if map_index == -1 && settings.minimum_map_size != 0 {
@@ -3962,7 +4057,7 @@ pub(super) fn prepare_generated_freeplay(
     }
     let level = SourceLevel {
         id: i64::from_le_bytes(seed.to_le_bytes()), side,
-        name: if setup.is_some() { "Custom FreePlay" } else { "Random FreePlay" }.into(), map_index,
+        name: name.into(), map_index,
         obstacles: Some(settings.terrain.into()), obstacle_map_index: None, obstacle_list: Vec::new(),
         asteroid_option: settings.asteroid_option, fog_of_war: settings.fog_of_war,
         mining: settings.mining, supply_capacity: 1,
@@ -3976,13 +4071,14 @@ pub(super) fn prepare_generated_freeplay(
     let (mut variant, mut report) = prepare_freeplay(
         level, None, false, None, None, &sources, originals.starting_settings, Some(options),
     )?;
-    report["kind"] = json!(if setup.is_some() { "native_custom_freeplay_prepared" } else { "native_random_freeplay_prepared" });
+    report["kind"] = json!(prepared_kind);
     report["seed"] = json!(seed);
     report["opposition_source"] = json!(if copied_opposition { "saved_squad_copies" } else { "generated" });
     report["prepare_wall_seconds"] = json!(started.elapsed().as_secs_f64());
     println!("{report}");
-    variant.run["run_id"] = json!(if setup.is_some() { "native-custom-freeplay" } else { "native-random-freeplay" });
-    variant.run["host_recovery_checkpoint"] = json!("native-host-checkpoint.json");
+    variant.run["run_id"] = json!(run_id);
+    variant.run["host_recovery_checkpoint"] = if practice { Value::Null }
+        else { json!("native-host-checkpoint.json") };
     Ok(variant)
 }
 

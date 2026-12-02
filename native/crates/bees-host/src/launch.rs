@@ -3726,7 +3726,7 @@ fn require_replayable_remote_host(config: &RunConfig) -> io::Result<()> {
 }
 
 #[derive(Clone, Copy)]
-enum NativeRoundArchive {
+enum NativeRoundArchive<'a> {
     Nested,
     #[cfg(feature = "client")]
     QuickBattle,
@@ -3734,6 +3734,8 @@ enum NativeRoundArchive {
     GeneratedBattle,
     #[cfg(feature = "client")]
     SavedFreeplay,
+    #[cfg_attr(not(feature = "client"), allow(dead_code))]
+    Practice(&'a Path),
 }
 
 fn run_session(
@@ -3796,7 +3798,7 @@ fn run_session_with_queen_access(
     capture: Option<PathBuf>, replay_inputs: Option<PathBuf>,
     mission: Option<CampaignMission<'_>>, original_queen: Option<&Value>,
     original_factory: Option<&Value>, sources: &OriginalGameSources,
-    round_archive: NativeRoundArchive,
+    round_archive: NativeRoundArchive<'_>,
 ) -> Result<(), Box<dyn Error>> {
     run_session_with_freeplay_access(
         config_path, play, view, output, capture, replay_inputs, mission,
@@ -3811,7 +3813,7 @@ fn run_session_with_freeplay_access(
     capture: Option<PathBuf>, mut replay_inputs: Option<PathBuf>,
     mission: Option<CampaignMission<'_>>, original_queen: Option<&Value>,
     original_factory: Option<&Value>, sources: &OriginalGameSources,
-    round_archive: NativeRoundArchive,
+    round_archive: NativeRoundArchive<'_>,
     #[cfg(feature = "client")] freeplay: Option<&FreeplayRosterAccess<'_>>,
 ) -> Result<(), Box<dyn Error>> {
     let mut config_path = config_path.canonicalize()?;
@@ -8135,20 +8137,28 @@ fn set_saved_freeplay_commander(
 }
 
 #[cfg(feature = "client")]
-fn stage_saved_freeplay_deployment(
-    save_root: &Path, variant: SavedFreeplayVariant,
-) -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
-    let output = new_library_battle_output(save_root, SAVED_FREEPLAY_ROSTER_GAME_ID)?;
-    let folder = output.parent().expect("allocated saved FreePlay battle folder");
-    for (relative, bytes) in variant.assets {
-        let path = replay_asset_path(folder, &relative, true)?
+fn write_freeplay_battle_source(folder: &Path, variant: &SavedFreeplayVariant)
+    -> Result<PathBuf, Box<dyn Error>>
+{
+    for (relative, bytes) in &variant.assets {
+        let path = replay_asset_path(folder, relative, true)?
             .ok_or_else(|| invalid("unsafe saved-level asset path"))?;
-        bees_host::checkpoint_file::persist_new_bytes(&path, &bytes)
+        bees_host::checkpoint_file::persist_new_bytes(&path, bytes)
             .map_err(|error| contextual("saved-level battle asset", error))?;
     }
     let source = folder.join("replay-source-run.json");
     persist_new_json(&source, &variant.run)
         .map_err(|error| contextual("saved-level battle source", error))?;
+    Ok(source)
+}
+
+#[cfg(feature = "client")]
+fn stage_saved_freeplay_deployment(
+    save_root: &Path, variant: SavedFreeplayVariant,
+) -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
+    let output = new_library_battle_output(save_root, SAVED_FREEPLAY_ROSTER_GAME_ID)?;
+    let folder = output.parent().expect("allocated saved FreePlay battle folder");
+    let source = write_freeplay_battle_source(folder, &variant)?;
     let start = QuickBattleStart::capture(&source, false)?
         .ok_or_else(|| invalid("saved-level deployment requires host recovery"))?;
     save_native_quick_battle_start(&output, &start)?;
@@ -8159,6 +8169,21 @@ fn stage_saved_freeplay_deployment(
         "opponent_deployment": variant.run["levels"][0][FreeplayFleetSlot::Opponent.field()],
     }));
     Ok((source, output))
+}
+
+#[cfg(feature = "client")]
+fn run_freeplay_practice(save_root: &Path, variant: SavedFreeplayVariant)
+    -> Result<(), Box<dyn Error>>
+{
+    if env::var_os("BEES_NATIVE_REMOTE_LISTEN").is_some() {
+        return Err(invalid("squad practice is a local battle").into());
+    }
+    let scratch = NativeUnsavedRounds::create()?;
+    let source = write_freeplay_battle_source(&scratch.0, &variant)?;
+    run_session_with_queen_access(
+        &source, true, true, Some(scratch.0.join("run")), None, None, None,
+        None, None, &OriginalGameSources::default(), NativeRoundArchive::Practice(save_root),
+    )
 }
 
 #[cfg(feature = "client")]
@@ -8614,7 +8639,7 @@ fn archive_battle_physics(
 
 #[cfg(feature = "client")]
 fn stage_repeat_library_battle(
-    config: &Path, prior_output: &Path, archive: NativeRoundArchive, start: Option<&QuickBattleStart>,
+    config: &Path, prior_output: &Path, archive: NativeRoundArchive<'_>, start: Option<&QuickBattleStart>,
 ) -> Result<PathBuf, Box<dyn Error>> {
     let (game, _) = numbered_library_battle(Some(prior_output))
         .ok_or_else(|| invalid("expected a numbered library battle"))?;
@@ -8660,7 +8685,7 @@ fn saved_freeplay_edit_source(config: &Path, prior_output: &Path)
 fn run_library_quick_battle(
     save_root: &Path, game_id: &str, config: &Path,
     original_queen: Option<&Value>, original_factory: Option<&Value>,
-    sources: &OriginalGameSources, round_archive: NativeRoundArchive,
+    sources: &OriginalGameSources, round_archive: NativeRoundArchive<'_>,
 ) -> Result<(), Box<dyn Error>> {
     run_library_quick_battle_with_freeplay(
         save_root, game_id, config, original_queen, original_factory, sources, round_archive, None,
@@ -8671,7 +8696,7 @@ fn run_library_quick_battle(
 fn run_library_quick_battle_with_freeplay(
     save_root: &Path, game_id: &str, config: &Path,
     original_queen: Option<&Value>, original_factory: Option<&Value>,
-    sources: &OriginalGameSources, round_archive: NativeRoundArchive,
+    sources: &OriginalGameSources, round_archive: NativeRoundArchive<'_>,
     freeplay: Option<&FreeplayRosterAccess<'_>>,
 ) -> Result<(), Box<dyn Error>> {
     let root = save_root.join("battles").join(game_id);
@@ -10623,8 +10648,15 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                 }
                 let (stock, _, _) = stock_freeplay.as_ref()
                     .ok_or_else(|| invalid("fleet management needs original stock hulls"))?;
+                let paths = stock_paths.as_ref()
+                    .ok_or_else(|| invalid("fleet management needs original stock settings"))?;
                 unity_freeplay::OwnedFreeplayFleet::manage_squads(
                     save_root, stock_starting.as_ref(), stock, original_queen.as_ref(),
+                    unity_freeplay::OriginalSourceFiles {
+                        configuration: Some(&paths.configuration),
+                        collision_matrix: Some(&paths.collision_matrix),
+                        starting_settings: None,
+                    },
                     random_freeplay_factions, || {
                         let (totals, _) = scan_library_match_history(&battles, &fish_tank_games)?;
                         Ok(totals)
@@ -12306,10 +12338,9 @@ fn load_run_stage_assets_with(
 fn run_battle(
     config_path: &Path, play: bool, view: bool, output: Option<&Path>,
     capture: Option<&Path>, replay_number: u64, replay_inputs: Option<&Path>,
-    round_archive: NativeRoundArchive, mission: Option<CampaignMission<'_>>,
+    round_archive: NativeRoundArchive<'_>, mission: Option<CampaignMission<'_>>,
 ) -> Result<Option<BattleRestart>, Box<dyn Error>> {
-    #[cfg(not(feature = "client"))]
-    let _ = round_archive;
+    let practice = matches!(round_archive, NativeRoundArchive::Practice(_));
     let run_start = Instant::now();
     let root = config_path.parent().ok_or_else(|| invalid("missing config directory"))?;
     let fish_tank_unlock_path = if replay_inputs.is_none() {
@@ -13656,11 +13687,15 @@ fn run_battle(
     // run outputs. A window setup failure leaves no live episode to abandon.
     #[cfg(feature = "client")]
     let mut client = if view {
-        let profile_root = output.and_then(career_saves::battle_profile_root)
-            .map(Path::to_owned).unwrap_or_else(|| default_native_user_save_root(root));
+        let profile_root = match round_archive {
+            NativeRoundArchive::Practice(profile) => profile.to_owned(),
+            _ => output.and_then(career_saves::battle_profile_root)
+                .map(Path::to_owned).unwrap_or_else(|| default_native_user_save_root(root)),
+        };
         let mut client = bees_host::client::NativeClient::new_for_profile(
             client_bounds[0], Some(&profile_root),
         )?;
+        client.set_squad_practice(practice);
         client.set_fish_tank_history(fish_tank_history);
         client.set_audio_preferences(profile_root.join("audio-settings.json"));
         // Hot-seat is restricted to a single offline source Level whose
@@ -13686,12 +13721,12 @@ fn run_battle(
         // FishTank, not campaign or Challenge. Never let a recorded
         // battle disable the live source's authorized visibility.
         client.set_freeplay_fog_allowed(
-            mission.is_none() && replay_inputs.is_none(),
+            !practice && mission.is_none() && replay_inputs.is_none(),
         );
         // FreePlay restart must not roll back durable Campaign/Challenge
         // rewards or the other commander's shared multiplayer clock.
         client.set_freeplay_restart_allowed(
-            mission.is_none() && replay_inputs.is_none() && remote_step_interval.is_none() &&
+            !practice && mission.is_none() && replay_inputs.is_none() && remote_step_interval.is_none() &&
             can_start_fresh_native_round(&config),
         );
         client.set_freeplay_save_options(freeplay_save_allowed,
@@ -16219,7 +16254,7 @@ fn run_battle(
                 ledger.episodes_finished == u64::from(config.episodes_per_world),
         }))
     } else { None };
-    let battle_score_mode = if playback.is_some() || mission.is_some() ||
+    let battle_score_mode = if practice || playback.is_some() || mission.is_some() ||
         !(play || remote_step_interval.is_some())
     {
         None
@@ -16792,7 +16827,7 @@ fn run_battle(
             let start_next_round = mission.is_none() && replay_inputs.is_none() &&
                 remote_step_interval.is_none() && can_start_fresh_native_round(&config);
             let has_recording = replay_inputs.is_some() || recorded_inputs.is_some();
-            let controls = match (start_next_round, has_recording) {
+            let controls = match (!practice && start_next_round, !practice && has_recording) {
                 (true, true) => NativeResultControls::PlayAgainOrWatch,
                 (true, false) => NativeResultControls::PlayAgain,
                 (false, true) => NativeResultControls::WatchAgain,

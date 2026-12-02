@@ -5025,9 +5025,11 @@ impl NativeSoftwareRenderer {
     #[cfg(feature = "client")]
     pub fn draw_battle_menu(
         &mut self,was_paused:bool,can_surrender:bool,can_restart:bool,
-        can_save_level:bool,can_choose_squads:bool,can_switch_sides:bool,
+        can_save_level:bool,can_choose_squads:bool,can_switch_sides:bool,squad_practice:bool,
     ) {
-        let surrender=if can_surrender {
+        let surrender=if squad_practice {
+            "S: leave practice and return to squad editor"
+        } else if can_surrender {
             "S: surrender this battle (confirmation required)"
         } else {"S: surrender unavailable for this World"};
         let status=if was_paused {"Battle was already paused"}
@@ -5134,7 +5136,7 @@ impl NativeSoftwareRenderer {
         );
     }
 
-    pub fn draw_controls_help(&mut self, wasd_camera: bool, spectator: bool) {
+    pub fn draw_controls_help(&mut self, wasd_camera: bool, spectator: bool, squad_practice: bool) {
         if spectator {
             let lines = &[
                 "FISH TANK CONTROLS",
@@ -5159,7 +5161,8 @@ impl NativeSoftwareRenderer {
             if wasd_camera { "WASD / arrows / middle-drag: pan   Wheel: zoom" }
             else { "Right: move / attack   Middle-drag or arrows: pan   Wheel: zoom" },
             "F: fit map   I: minimap   B: weapon ranges   F6: edge pan",
-            "Space: pause   N: single step   F12: game speed 1x/1.5x/2x   F4: surrender",
+            if squad_practice { "Space: pause   N: single step   F12: game speed   F4: leave practice" }
+            else { "Space: pause   N: single step   F12: game speed 1x/1.5x/2x   F4: surrender" },
             "COMMANDS",
             "C: hold   Shift+W: attack on sight   V: cease fire   E: chase",
             "G: guard   P: patrol   M: mine   H: heal   R: retreat",
@@ -5170,7 +5173,8 @@ impl NativeSoftwareRenderer {
             "T: point fire   Hold J: fire   J+B: range+fire   X: stop",
             "Backspace: cancel target   F9: change local commander",
             "AUDIO / PERFORMANCE",
-            "F7: mute   Shift+F7: FreePlay fog   F10/F11: effect level",
+            if squad_practice { "F7: mute   F10/F11: effect level" }
+            else { "F7: mute   Shift+F7: FreePlay fog   F10/F11: effect level" },
             "F8: performance   Shift+letters: shooting 1-16 and source tactics",
         ];
         Self::draw_help_panel(&mut self.pixels, self.width, self.height,
