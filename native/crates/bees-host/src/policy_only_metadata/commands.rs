@@ -331,7 +331,9 @@ impl NativePolicyOnlyMetadata {
             } else {
                 // Player UserAggressive checks the authentic current
                 // attack snapshot before superseding the old command.
-                self.live_aggressive_snapshot(world, roster, owner, enemy_owner, false)
+                self.live_aggressive_snapshot(
+                    world, roster, owner, enemy_owner, NativeAggressiveSnapshotPhase::Approach,
+                )
                     .map_err(&err)?;
                 None
             };

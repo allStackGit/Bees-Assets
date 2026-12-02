@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use bees_gameplay::commands::{
     Activation, GameCommandError, NativeCommandOrigin, NativeScoutingContext,
-    NativeLocalCommandAction, NativeLocalCommandSource,
+    NativeAggressiveSnapshotPhase, NativeLocalCommandAction, NativeLocalCommandSource,
 };
 use bees_gameplay::level_events::{
     NativeLevelEventError, NativeLevelEventProcessor, NativeLocalBombingTargets,
@@ -946,7 +946,7 @@ impl NativePolicyOnlyMetadata {
                     // Ordinary attack and specialized bombers have
                     // different authored weapon eligibility requirements.
                     self.live_aggressive_snapshot(
-                        world, events.roster(), owner, target, false,
+                        world, events.roster(), owner, target, NativeAggressiveSnapshotPhase::Approach,
                     ).map_err(NativeLevelEventError::Commands)?;
                 }
                 Some(enemy)
