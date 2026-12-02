@@ -29,6 +29,16 @@ UUID = re.compile(r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
 PROJECT = re.compile(r"^[a-z][a-z0-9_-]{0,47}$")
 METRIC = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 COLLECTOR_SOURCE = re.compile(r"^collector_([0-9a-f]{32})_(host|src|logs)$")
+# Fixed column order makes source snapshots directly sortable in spreadsheets.
+BEES_RAW_FIELDS = ["epoch", "episodes", "duration_sum", "bee_wins", "human_wins",
+                   "draw_count", "timeout_count"] + [
+    side + "_" + field for side in ("bee", "human") for field in (
+        "shots", "shot_episodes", "hits", "hit_shots", "miss_sum", "miss_samples",
+        "near_miss_sum", "near_miss_samples", "aim_error_sum", "aim_error_samples",
+        "aim_within_5_sum", "aim_within_5_samples", "alignment_sum", "alignment_samples",
+        "shot_distance_sum", "shot_distance_samples", "first_fire_distance_sum",
+        "first_fire_distance_samples", "first_hit_distance_sum", "first_hit_distance_samples")
+]
 SUFFIXES = {".json", ".jsonl", ".ndjson", ".csv", ".tsv", ".txt", ".log"}
 DENIED_PARTS = {
     ".git", "private", "secrets", "credentials", "keys", "checkpoints",
@@ -118,7 +128,12 @@ def bees_policy_files(root: Path, job_id: str) -> list[tuple[Path, str]]:
 class SelectedObservationRows:
     """Stream one captured native observation file into a selected-metric CSV."""
 
-    def __init__(self, job_id: str, project: str, names: set[str] | None, writer) -> None:
+    def __init__(self, job_id: str, project: str, names: set[str] | None, writer,
+                 gameplay_writer=None, parent_job_id=None) -> None:
+        self.gameplay_writer = gameplay_writer
+        self.parent_job_id = parent_job_id or job_id
+        self.last_gameplay = None
+        self.gameplay_rows = 0
         self.job_id = job_id
         self.project = project
         self.names = names
@@ -134,8 +149,22 @@ class SelectedObservationRows:
         row = json.loads(raw)
         if row.get("job_id") != self.job_id or row.get("project_id") != self.project:
             raise ValueError("Observation archive lineage does not match the selected job")
+        if self.gameplay_writer is not None:
+            raw = {name[9:]: measurement["value"] for name, measurement in
+                   (row.get("metrics") or {}).items() if name.startswith("bees_raw_")}
+            if raw and "epoch" in raw and "episodes" in raw:
+                identity = (row.get("dispatch_id"), raw)
+                if identity != self.last_gameplay:
+                    self.gameplay_writer.writerow([self.parent_job_id, self.job_id,
+                        self.project, row.get("machine_id"), row.get("dispatch_id"),
+                        row.get("observed_at"), row.get("source_modified_at"),
+                        row.get("steps_completed")] + [raw.get(key) for key in BEES_RAW_FIELDS])
+                    self.gameplay_rows += 1
+                    self.last_gameplay = identity
         for origin, field in (("trainer", "metrics"), ("resource", "resource_metrics")):
             for name, measurement in (row.get(field) or {}).items():
+                if self.writer is None or name.startswith("bees_raw_"):
+                    continue
                 if self.names is not None and name not in self.names:
                     continue
                 self.writer.writerow((
@@ -319,7 +348,7 @@ def export(spec: dict, output: Path) -> dict:
                     "-" + key[16:20] + "-" + key[20:])
         expected = (child_id + "-resources.jsonl" if kind == "host" else
                     child_id + ".jsonl" if kind == "src" else child_id)
-        if (project != "tinybrains" or
+        if (project not in ("tinybrains", "bees_native") or
             (entry["job_id"], child_id) not in collector_pairs or
             Path(entry["path"]).name != expected):
             raise ValueError("Collector artifact source is not a managed child")
@@ -488,7 +517,7 @@ def export(spec: dict, output: Path) -> dict:
                 writer.writerow((
                     "job_id", "observed_at", "source_modified_at",
                     "experiment_id", "segment_id", "steps_completed",
-                    "break_before", "metric", "value", "unit",
+                    "break_before", "metric", "value", "unit", "numerator", "denominator",
                 ))
                 for entry in spec.get("progress", {}).get("samples", []):
                     if entry.get("job_id") not in selected_ids:
@@ -504,6 +533,8 @@ def export(spec: dict, output: Path) -> dict:
                                 point.get("steps_completed"),
                                 point.get("break_before", False),
                                 name, measurement["value"], measurement["unit"],
+                                (point.get("metric_weights") or {}).get(name, {}).get("numerator"),
+                                (point.get("metric_weights") or {}).get(name, {}).get("denominator"),
                             ))
                             rows += 1
             add_file(temp_path, "hub-selected-metric-samples.csv")
@@ -585,6 +616,19 @@ def export(spec: dict, output: Path) -> dict:
                 "observation_kind", "trainer_source_status", "origin",
                 "metric", "value", "unit",
             ))
+        gameplay_path = None
+        gameplay_stream = None
+        gameplay_writer = None
+        gameplay_rows = 0
+        if project in ("bees_native", "bees_rollout"):
+            gameplay_stream = tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", newline="", dir=output.parent,
+                prefix="bees-gameplay-", suffix=".csv", delete=False)
+            gameplay_path = Path(gameplay_stream.name)
+            gameplay_writer = csv.writer(gameplay_stream)
+            gameplay_writer.writerow(["learner_job_id", "source_job_id", "source_project_id",
+                "machine_id", "dispatch_id", "observed_at", "source_modified_at",
+                "source_steps_completed"] + BEES_RAW_FIELDS)
         found_by_job = {job["id"]: 0 for job in jobs}
         # Hub observations prove that telemetry reached the coordinator,
         # not that the remote trainer's original histories were collected.
@@ -702,10 +746,11 @@ def export(spec: dict, output: Path) -> dict:
                     evaluation_writer is not None else
                     SelectedObservationRows(
                         child_id or job_id,
-                        "tinybrains_rollout" if child_id else project,
+                        ("bees_rollout" if project == "bees_native" else "tinybrains_rollout")
+                        if child_id else project,
                         None if all_recorded_metrics else set(metrics),
-                        selected_observation_writer)
-                    if is_observation and (metrics or all_recorded_metrics)
+                        selected_observation_writer, gameplay_writer, job_id)
+                    if is_observation and (metrics or all_recorded_metrics or gameplay_writer is not None)
                     else None)
                 add_file(source, prefix + "/" + source.name, observer)
                 if isinstance(observer, IndependentEvaluationRows):
@@ -716,6 +761,7 @@ def export(spec: dict, output: Path) -> dict:
                 elif observer is not None:
                     observation_sources += 1
                     observation_rows += observer.rows
+                    gameplay_rows += observer.gameplay_rows
                     partial_observation_files += int(observer.finish())
                 found_by_job[job_id] += 1
                 # Hub evaluation histories are independently measured
@@ -735,6 +781,14 @@ def export(spec: dict, output: Path) -> dict:
             selected_observation_stream.close()
             selected_observation_stream = None
             add_file(selected_observation_path, "hub-selected-observation-metrics.csv")
+        if gameplay_stream is not None:
+            gameplay_stream.close()
+            gameplay_stream = None
+            add_file(gameplay_path, "bees-gameplay-source-counters.csv")
+            manifest["bees_gameplay_source_rows"] = gameplay_rows
+            manifest["bees_gameplay_source_scope"] = ("changed cumulative source snapshots; "
+                "difference only within the same source job, dispatch and reader epoch; "
+                "empty fields are unavailable, not zero; derived chart intervals are separate")
         if evaluation_stream is not None:
             evaluation_stream.close()
             evaluation_stream = None
@@ -782,6 +836,10 @@ def export(spec: dict, output: Path) -> dict:
             selected_observation_stream.close()
         if 'selected_observation_path' in locals() and selected_observation_path is not None:
             selected_observation_path.unlink(missing_ok=True)
+        if 'gameplay_stream' in locals() and gameplay_stream is not None:
+            gameplay_stream.close()
+        if 'gameplay_path' in locals() and gameplay_path is not None:
+            gameplay_path.unlink(missing_ok=True)
         if 'evaluation_stream' in locals() and evaluation_stream is not None:
             evaluation_stream.close()
         if 'evaluation_path' in locals() and evaluation_path is not None:
