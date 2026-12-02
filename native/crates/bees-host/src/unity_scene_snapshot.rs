@@ -2244,11 +2244,14 @@ impl NativePhysicalScene {
         &mut self, side: i32, selected: &[i64],
         required_squads: &HashSet<i64>, required_ships: &HashSet<i64>,
     ) -> Result<usize, NativeSnapshotError> {
+        let invalid = NativeSnapshotError::InvalidNativeLayout;
+        if !matches!(side, 1 | 2) || !self.allows_campaign_fleet_edit(side) {
+            return Err(invalid("campaign deployment requires a source-owned player fleet"));
+        }
         let candidates = self.campaign_reservable_squads(side, required_squads, required_ships);
         let eligible: HashSet<_> = candidates.iter().filter_map(|squad| squad.saved_squad_id).collect();
         let chosen: HashSet<_> = selected.iter().copied().collect();
-        let invalid = NativeSnapshotError::InvalidNativeLayout;
-        if eligible.is_empty() || eligible.len() != candidates.len() ||
+        if eligible.len() != candidates.len() ||
             chosen.len() != selected.len() || !chosen.is_subset(&eligible)
         {
             return Err(invalid("invalid SavedSquad selection for this campaign battle"));
@@ -3750,11 +3753,13 @@ impl NativePhysicalScene {
     pub fn validate_campaign_deployment(&self, player_side: i32)
         -> Result<(), NativeSnapshotError>
     {
-        if !matches!(player_side, 1 | 2) ||
-            !self.source_squads.iter().any(|squad|
-                squad.side == player_side && squad.player_permissions.user_controlled &&
-                !squad.members.is_empty())
-        {
+        let controlled: HashSet<_> = self.source_squads.iter()
+            .filter(|squad| squad.side == player_side && squad.player_permissions.user_controlled)
+            .flat_map(|squad| squad.members.iter().copied()).collect();
+        let survives = self.entities.iter().any(|entity| matches!(entity,
+            NativeAuthoredEntity::Ship(ship) if controlled.contains(&ship.entity_id) &&
+                !ship.vitals.is_dead()));
+        if !matches!(player_side, 1 | 2) || !survives {
             return Err(NativeSnapshotError::InvalidNativeLayout(
                 "the saved campaign fleet has no surviving player-controlled squad",
             ));

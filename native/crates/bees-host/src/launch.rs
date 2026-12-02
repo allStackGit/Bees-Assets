@@ -2194,9 +2194,9 @@ const USAGE: &str = "Usage: bees [play|run|serve] <run.json> [--output-dir <new-
        bees generate-server-credentials --output-dir <new-private-dir> [--side <1|2>] [--spectators]
        bees serve-receipts <saved-game-battle-root> [--headless] [--seconds <1-86400>]
        bees status <catalog.json> --output-dir <battle-runs>
-       bees campaign <catalog.json> --output-dir <battle-runs> --mission <mission-id>
+       bees campaign <catalog.json> --output-dir <battle-runs> --mission <mission-id> [--list-deployment | --deploy <id,id,...|none>]
        bees campaign <catalog.json> --output-dir <battle-runs> --all
-       bees campaign <catalog.json> --output-dir <battle-runs> --mission <mission-id> --serve [--prepare-deployment]
+       bees campaign <catalog.json> --output-dir <battle-runs> --mission <mission-id> --serve [--prepare-deployment | --deploy <id,id,...|none>]
        bees replay-campaign <campaign-replay-setup.json> --output-dir <new-dir> --replay-inputs <player-inputs.jsonl>
        bees import-unity-controls <user-settings.json> [--output-dir <library-saves>]
        bees import-unity-progress <user-progress.json> --output-dir <library-saves>
@@ -3534,19 +3534,29 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         }
         if selector != "--mission" { return Err(invalid(USAGE).into()); }
         let mission_id = args.next().ok_or_else(|| invalid(USAGE))?;
-        let serve = match args.next() {
-            None => false,
-            Some(flag) if flag == "--serve" => true,
+        let mut flags = args.peekable();
+        let serve = flags.next_if(|flag| flag == "--serve").is_some();
+        let selected;
+        let mode = match flags.next() {
+            None => CatalogBattleMode::Headless,
+            Some(flag) if serve && flag == "--prepare-deployment" => {
+                #[cfg(not(feature = "client"))]
+                return Err(invalid("--prepare-deployment requires a build with the client feature").into());
+                #[cfg(feature = "client")]
+                { CatalogBattleMode::HostedPreparation }
+            }
+            Some(flag) if flag == "--deploy" => {
+                let value = flags.next().ok_or_else(|| invalid(USAGE))?;
+                selected = parse_campaign_deployment(value.to_str()
+                    .ok_or_else(|| invalid("campaign deployment must contain SavedSquad IDs"))?)?;
+                CatalogBattleMode::Selected(&selected)
+            }
+            Some(flag) if !serve && flag == "--list-deployment" => CatalogBattleMode::ListDeployment,
             _ => return Err(invalid(USAGE).into()),
         };
-        let prepare_deployment = match args.next() {
-            None => false,
-            Some(flag) if serve && flag == "--prepare-deployment" => true,
-            _ => return Err(invalid(USAGE).into()),
-        };
-        if args.next().is_some() { return Err(invalid(USAGE).into()); }
+        if flags.next().is_some() { return Err(invalid(USAGE).into()); }
         return run_campaign_mission(&catalog_path, &output,
-            &mission_id.to_string_lossy(), serve, prepare_deployment);
+            &mission_id.to_string_lossy(), serve, mode);
     }
     if first == "serve-receipts" {
         let game_root = career_saves::resolve_requested_output(
@@ -4527,19 +4537,35 @@ fn ensure_no_interrupted_campaign_edit(
     Ok(())
 }
 
+fn parse_campaign_deployment(value: &str) -> io::Result<Vec<i64>> {
+    const MAX_SQUADS: usize = 32768;
+    if value == "none" { return Ok(Vec::new()); }
+    let invalid_ids = || invalid("use distinct positive SavedSquad IDs separated by commas, or 'none'");
+    if value.len() > MAX_SQUADS * 20 { return Err(invalid_ids()); }
+    let mut ids = value.split(',').map(|id| id.parse::<i64>().ok().filter(|&id| id > 0)
+        .ok_or_else(invalid_ids)).collect::<io::Result<Vec<_>>>()?;
+    ids.sort_unstable();
+    if ids.len() > MAX_SQUADS || ids.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(invalid_ids());
+    }
+    Ok(ids)
+}
+
 #[derive(Clone, Copy)]
-enum CatalogBattleMode {
+enum CatalogBattleMode<'a> {
     Headless,
+    Selected(&'a [i64]),
+    ListDeployment,
     #[cfg(feature = "client")]
     Local,
     #[cfg(feature = "client")]
     HostedPreparation,
 }
 
-impl CatalogBattleMode {
+impl CatalogBattleMode<'_> {
     fn opens_battle_window(self) -> bool {
         match self {
-            Self::Headless => false,
+            Self::Headless | Self::Selected(_) | Self::ListDeployment => false,
             #[cfg(feature = "client")]
             Self::Local => true,
             #[cfg(feature = "client")]
@@ -4554,7 +4580,7 @@ fn launch_catalog_battle(
     catalog_root: &Path,
     output_root: &Path,
     next_number: &mut u64,
-    mode: CatalogBattleMode,
+    mode: CatalogBattleMode<'_>,
     fish_tank_target: Option<FishTankLibraryTarget<'_>>,
 ) -> Result<Option<PathBuf>, Box<dyn Error>> {
     let interactive = mode.opens_battle_window();
@@ -4574,6 +4600,23 @@ fn launch_catalog_battle(
                     "campaign mission {} still owns an interrupted World; resume it before starting {}",
                     prior.mission_id, chosen.id,
                 )).into());
+            }
+            if matches!(mode, CatalogBattleMode::ListDeployment) {
+                println!("{}", json!({
+                    "kind": "native_campaign_deployment_options",
+                    "mission_id": chosen.id,
+                    "interrupted": true,
+                    "selected_saved_squads": prior.deployed_squads,
+                }));
+                return Ok(None);
+            }
+            if let CatalogBattleMode::Selected(requested) = mode {
+                if prior.deployed_squads.as_ref().is_none_or(|saved|
+                    saved.len() != requested.len() ||
+                    saved.iter().any(|id| requested.binary_search(id).is_err()))
+                {
+                    return Err(invalid("the interrupted campaign battle already has a different deployment").into());
+                }
             }
             // An interrupted World already has its immutable scene, fleet,
             // HiveMind command state and one-time reward allocation. Verify
@@ -4774,19 +4817,42 @@ fn launch_catalog_battle(
             victory_grants: &grants,
             victory_squads: &grant_squads,
         });
-    #[cfg(feature = "client")]
-    let deployment = if let Some(owner) = mission.filter(|_| {
-        matches!(mode, CatalogBattleMode::Local | CatalogBattleMode::HostedPreparation) &&
-            entry.mission.as_ref().is_some_and(|item| item.preparation.is_some())
-    })
-    {
-        match choose_campaign_deployment(&config, entry.title.trim(), &progress, owner)? {
-            CampaignDeploymentChoice::Authored => None,
-            CampaignDeploymentChoice::Selected(squads) => Some(squads),
-            CampaignDeploymentChoice::Cancelled => return Ok(None),
+    let deployment = match mode {
+        CatalogBattleMode::Selected(selected) => {
+            let owner = mission.ok_or_else(|| invalid("a deployment requires a campaign mission"))?;
+            let (source, level, required) = prepare_campaign_fleet(&config, owner)?;
+            validate_campaign_selection(source, &level, &required, owner.player_side, selected)?;
+            Some(std::borrow::Cow::Borrowed(selected))
         }
-    } else { None };
-    #[cfg(feature = "client")]
+        CatalogBattleMode::ListDeployment => {
+            let owner = mission.ok_or_else(|| invalid("a deployment requires a campaign mission"))?;
+            let (source, level, required) = prepare_campaign_fleet(&config, owner)?;
+            let rows = campaign_deployment_rows(&source, &required, &progress, owner.player_side)?;
+            println!("{}", json!({
+                "kind": "native_campaign_deployment_options",
+                "mission_id": owner.mission_id,
+                "interrupted": false,
+                "supply_capacity": level.supply_capacity,
+                "squads": rows,
+            }));
+            return Ok(None);
+        }
+        #[cfg(feature = "client")]
+        CatalogBattleMode::Local | CatalogBattleMode::HostedPreparation
+            if entry.mission.as_ref().is_some_and(|item| item.preparation.is_some()) =>
+        {
+            let owner = mission.ok_or_else(|| invalid("a deployment requires a campaign mission"))?;
+            match choose_campaign_deployment(&config, entry.title.trim(), &progress, owner)? {
+                CampaignDeploymentChoice::Authored => None,
+                CampaignDeploymentChoice::Selected(mut squads) => {
+                    squads.sort_unstable();
+                    Some(std::borrow::Cow::Owned(squads))
+                }
+                CampaignDeploymentChoice::Cancelled => return Ok(None),
+            }
+        }
+        _ => None,
+    };
     let mission = mission.map(|mut mission| {
         mission.deployed_squads = deployment.as_deref();
         mission
@@ -5104,11 +5170,86 @@ fn compose_campaign_player_fleet(
     Ok((reassigned, purchased, lost))
 }
 
+fn prepare_campaign_fleet(
+    config: &Path, mission: CampaignMission<'_>,
+) -> Result<(NativePhysicalScene, LevelConfig, CampaignDeploymentRequirements), Box<dyn Error>> {
+    let (template, level) = load_native_fleet_edit_scene_with_level(config)?;
+    let mut source = template.clone();
+    compose_campaign_player_fleet(&mut source, &template, mission)?;
+    let required = CampaignDeploymentRequirements::from_level(&level, &source);
+    Ok((source, level, required))
+}
+
+fn validate_campaign_selection(
+    mut source: NativePhysicalScene, level: &LevelConfig,
+    required: &CampaignDeploymentRequirements, side: i32, selected: &[i64],
+) -> io::Result<()> {
+    source.select_campaign_squads(side, selected, &required.squads, &required.ships)
+        .map_err(|error| contextual("campaign battle deployment", error))?;
+    source.validate_campaign_deployment(side)
+        .map_err(|error| contextual("campaign battle deployment", error))?;
+    if let Some(capacity) = level.supply_capacity {
+        validate_source_supply_capacity(&source, capacity)?;
+    }
+    Ok(())
+}
+
 #[cfg(feature = "client")]
 enum CampaignDeploymentChoice {
     Authored,
     Selected(Vec<i64>),
     Cancelled,
+}
+
+#[derive(Serialize)]
+struct CampaignDeploymentRow {
+    saved_squad_id: Option<i64>,
+    name: String,
+    living_ships: usize,
+    supply: Option<u64>,
+    required: bool,
+}
+
+fn campaign_deployment_rows(
+    source: &NativePhysicalScene, required: &CampaignDeploymentRequirements,
+    progress: &battle_catalog::CampaignProgress<'_>, side: i32,
+) -> io::Result<Vec<CampaignDeploymentRow>> {
+    let selectable: HashSet<_> = source.campaign_reservable_squads(side, &required.squads, &required.ships)
+        .into_iter().map(|squad| squad.item_id).collect();
+    let living: HashMap<_, _> = source.entities.iter().filter_map(|entity| match entity {
+        NativeAuthoredEntity::Ship(ship) if !ship.vitals.is_dead() =>
+            Some((ship.entity_id, ship)),
+        _ => None,
+    }).collect();
+    let mut rows = Vec::new();
+    for squad in &source.source_squads {
+        if squad.side != side || !squad.player_permissions.user_controlled ||
+            squad.is_carrier_squad == Some(true)
+        {
+            continue;
+        }
+        let members = squad.members.iter().filter_map(|id| living.get(id));
+        let living_ships = members.clone().count();
+        if living_ships == 0 { continue; }
+        let supply = squad.saved_squad_id.map(|_| {
+            members.map(|ship| ship.vitals.max_tsv()).try_fold(0_u64, |sum, tsv|
+                u64::try_from(tsv).ok().and_then(|value| sum.checked_add(value))
+                    .ok_or_else(|| invalid("invalid campaign squad supply")))
+        }).transpose()?;
+        let name = squad.saved_squad_id.map_or_else(
+            || squad.hotkey_number.map_or_else(|| "Story squad".to_owned(),
+                |number| format!("Story squad {number}")),
+            |id| progress.squad_label(id),
+        );
+        rows.push(CampaignDeploymentRow {
+            saved_squad_id: squad.saved_squad_id,
+            name,
+            living_ships,
+            supply,
+            required: !selectable.contains(&squad.item_id),
+        });
+    }
+    Ok(rows)
 }
 
 #[cfg(feature = "client")]
@@ -5117,71 +5258,36 @@ fn choose_campaign_deployment(
     mission: CampaignMission<'_>,
 ) -> Result<CampaignDeploymentChoice, Box<dyn Error>> {
     use bees_host::presentation::{choose_campaign_squads, FreeplaySquadRow};
-    let (template, level) = load_native_fleet_edit_scene_with_level(config)?;
-    let mut source = template.clone();
-    compose_campaign_player_fleet(&mut source, &template, mission)?;
-    let required = CampaignDeploymentRequirements::from_level(&level, &source);
-    let candidates = source.campaign_reservable_squads(mission.player_side, &required.squads, &required.ships);
-    if candidates.is_empty() { return Ok(CampaignDeploymentChoice::Authored); }
+    let (source, level, required) = prepare_campaign_fleet(config, mission)?;
     if level.supply_capacity.is_some_and(|cap| cap.player_side != mission.player_side ||
         matches!(cap.basis, SupplyCapacityBasis::StartingFleet))
     {
         return Ok(CampaignDeploymentChoice::Authored);
     }
+    let roster = campaign_deployment_rows(&source, &required, progress, mission.player_side)?;
+    if roster.iter().all(|row| row.required) { return Ok(CampaignDeploymentChoice::Authored); }
     let deployed_supply = deployed_saved_squad_supply(&source, mission.player_side)?;
-    let living: HashMap<_, _> = source.entities.iter().filter_map(|entity| match entity {
-        NativeAuthoredEntity::Ship(ship) if !ship.vitals.is_dead() =>
-            Some((ship.entity_id, ship)),
-        _ => None,
-    }).collect();
-    let selectable: HashSet<_> = candidates.iter().map(|squad| squad.item_id).collect();
-    let mut rows = Vec::new();
-    for squad in &source.source_squads {
-        if squad.side != mission.player_side || !squad.player_permissions.user_controlled ||
-            squad.is_carrier_squad == Some(true)
-        {
-            continue;
+    let mut rows: Vec<_> = roster.into_iter().map(|row| {
+        let mut label = format!("{}  |  {} ships", row.name, row.living_ships);
+        if let Some(supply) = row.supply {
+            label.push_str(&format!("  |  {supply} TSV"));
         }
-        let members = squad.members.iter().filter_map(|id| living.get(id));
-        let member_count = members.clone().count();
-        if member_count == 0 { continue; }
-        let supply = if squad.saved_squad_id.is_some() {
-            // The aggregate was validated above against the same living SavedSquad hulls.
-            members.map(|ship| ship.vitals.max_tsv() as u64).fold(0, u64::saturating_add)
-        } else { 0 };
-        let name = squad.saved_squad_id.map_or_else(
-            || squad.hotkey_number.map_or_else(|| "Story squad".to_owned(),
-                |number| format!("Story squad {number}")),
-            |id| progress.squad_label(id),
-        );
-        let label = if squad.saved_squad_id.is_some() {
-            format!("{name}  |  {member_count} ships  |  {supply} TSV")
-        } else {
-            format!("{name}  |  {member_count} ships")
-        };
-        rows.push(FreeplaySquadRow {
-            item_id: squad.saved_squad_id.unwrap_or(squad.item_id),
+        FreeplaySquadRow {
+            item_id: row.saved_squad_id.unwrap_or(0),
             label,
-            supply,
+            supply: row.supply.unwrap_or(0),
             deployed: true,
-            required: !selectable.contains(&squad.item_id),
-        });
-    }
+            required: row.required,
+        }
+    }).collect();
     let optional_supply = rows.iter().filter(|row| !row.required).map(|row| row.supply)
         .fold(0, u64::saturating_add);
     let fixed_supply = deployed_supply
         .checked_sub(optional_supply).ok_or_else(|| invalid("campaign supply counts overlap"))?;
     let selection = choose_campaign_squads(title, &mut rows, fixed_supply,
         level.supply_capacity.map(|cap| cap.max_tsv), |selected| {
-            let mut proposed = source.clone();
-            proposed.select_campaign_squads(mission.player_side, selected, &required.squads, &required.ships)
-                .map_err(|error| format!("Could not deploy those squads: {error:?}"))?;
-            proposed.validate_campaign_deployment(mission.player_side)
-                .map_err(|_| "Choose a surviving player squad".to_owned())?;
-            if let Some(capacity) = level.supply_capacity {
-                validate_source_supply_capacity(&proposed, capacity).map_err(|error| error.to_string())?;
-            }
-            Ok(())
+            validate_campaign_selection(source.clone(), &level, &required, mission.player_side, selected)
+                .map_err(|error| error.to_string())
         })?;
     Ok(selection.map_or(CampaignDeploymentChoice::Cancelled, CampaignDeploymentChoice::Selected))
 }
@@ -6795,15 +6901,8 @@ fn print_campaign_batch_progress(
 
 fn run_campaign_mission(
     catalog_path: &Path, output_root: &Path, mission_id: &str, serve: bool,
-    prepare_deployment: bool,
+    mode: CatalogBattleMode<'_>,
 ) -> Result<(), Box<dyn Error>> {
-    let mode = match prepare_deployment {
-        false => CatalogBattleMode::Headless,
-        #[cfg(feature = "client")]
-        true => CatalogBattleMode::HostedPreparation,
-        #[cfg(not(feature = "client"))]
-        true => return Err(invalid("--prepare-deployment requires a build with the client feature").into()),
-    };
     let catalog_path = catalog_path.canonicalize()?;
     let catalog: battle_catalog::BattleCatalog =
         serde_json::from_slice(&fs::read(&catalog_path)?)?;
