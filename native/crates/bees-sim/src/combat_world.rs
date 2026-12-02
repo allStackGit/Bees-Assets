@@ -3482,9 +3482,8 @@ impl CombatWorld {
         if !self.physics.ships()[index].motion.mobile {
             return Ok(GamePointOrderResult::Unchanged);
         }
-        let active_path = self.navigation_requests.active_destination(ship_id);
-        if let Some((active_destination, worker_running)) = active_path {
-            if !order.newly_found_obstacle && destination == active_destination {
+        if let Some((active_path, worker_running)) = self.navigation_requests.active_request(ship_id) {
+            if !order.newly_found_obstacle && destination == active_path.destination {
                 return Ok(GamePointOrderResult::Searching(NavigationRequestDisposition::Unchanged));
             }
             if worker_running {
@@ -3651,30 +3650,37 @@ impl CombatWorld {
         &self, ship_id: i64, motion: &ShipMotion, newly_found_obstacle: bool,
     ) -> Option<GamePointOrder> {
         let steering = self.game_ship_steering.get(&ship_id)?;
-        // MoveToPoint will inspect current obstacles when the newer
-        // deferred destination is released.
+        // Deferred commands and failed-path retry timers already own the
+        // next move. A route that exhausted its retries stays failed until a
+        // new command, so sensor maintenance cannot turn it into an arrival.
         if self.pending_game_point_orders.contains_key(&ship_id) ||
-            steering.has_deferred_direct_destination() {
+            steering.has_deferred_direct_destination() ||
+            steering.has_pending_path_retry() ||
+            steering.route_unavailable() {
             return None;
         }
-        let final_destination = steering.final_destination
+        let active = self.navigation_requests.active_request(ship_id)
+            .map(|(request, _)| request);
+        let target = active.map(|request| request.destination)
+            .or(steering.final_destination)
             .or_else(|| motion.has_target_coordinates.then_some(motion.target_coordinates));
-        let destination = if newly_found_obstacle {
-            // An idle ship requests a path back to its current position.
-            final_destination.unwrap_or(motion.position)
-        } else {
-            // The refresh reads FinalDestination, which StopMoving clears
-            // to zero in the source, rather than a previous order's endpoint.
-            final_destination.unwrap_or(Vec2::ZERO)
+        let destination = match target {
+            Some(destination) => destination,
+            // An idle ship can make room for a newly arrived asteroid.
+            None if newly_found_obstacle => motion.position,
+            // A recurring sensor check has no destination to refresh.
+            None => return None,
         };
         let latest = self.latest_game_point_orders.get(&ship_id);
         if let Some(geometry) = self.level_geometry {
-            let ship_clearance = steering.path_clearance
+            let ship_clearance = active.map(|request| request.ship_clearance)
+                .or(steering.path_clearance)
                 .or_else(|| latest.map(|order| order.ship_clearance))?;
             return Some(GamePointOrder {
                 destination, ship_clearance,
                 map_bounds: geometry.map_bounds, has_obstacles: geometry.has_obstacles,
-                can_override_bounds: self.ship_bounds_overrides.contains(&ship_id),
+                can_override_bounds: self.ship_bounds_overrides.contains(&ship_id) ||
+                    latest.is_some_and(|order| order.can_override_bounds),
                 newly_found_obstacle,
             });
         }

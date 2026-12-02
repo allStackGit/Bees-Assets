@@ -325,9 +325,9 @@ impl NavigationRequests {
         self.ships.get(&ship_id).is_some_and(has_current_path)
     }
 
-    pub(crate) fn active_destination(&self, ship_id: i64) -> Option<(Vec2, bool)> {
+    pub(crate) fn active_request(&self, ship_id: i64) -> Option<(NavigationRequest, bool)> {
         let owner = self.ships.get(&ship_id)?;
-        Some((current_path(owner)?.destination, owner.running.is_some()))
+        Some((current_path(owner)?, owner.running.is_some()))
     }
 
     pub fn lifecycle_id(&self, ship_id: i64) -> Option<u64> {
