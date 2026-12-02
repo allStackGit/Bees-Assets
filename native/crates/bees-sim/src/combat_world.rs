@@ -3483,7 +3483,12 @@ impl CombatWorld {
             return Ok(GamePointOrderResult::Unchanged);
         }
         if let Some((active_path, worker_running)) = self.navigation_requests.active_request(ship_id) {
-            if !order.newly_found_obstacle && destination == active_path.destination {
+            if !order.newly_found_obstacle &&
+                active_path.matches_destination(destination, order.ship_clearance)
+            {
+                // A matching search may have been queued by a lower-level
+                // caller. Stash the complete game order for retry handling.
+                self.latest_game_point_orders.insert(ship_id, order);
                 return Ok(GamePointOrderResult::Searching(NavigationRequestDisposition::Unchanged));
             }
             if worker_running {
@@ -3507,8 +3512,18 @@ impl CombatWorld {
         if in_bounds {
             let motion = &self.physics.ships()[index].motion;
             if !order.newly_found_obstacle && motion.has_target_coordinates &&
-                (destination - motion.target_coordinates).length_squared() < 1.5 * 1.5 {
-                return Ok(GamePointOrderResult::Unchanged);
+                (destination - motion.target_coordinates).length_squared() < 1.5 * 1.5
+            {
+                let steering = &self.game_ship_steering[&ship_id];
+                // An intermediate waypoint can be close to the new order
+                // even when the installed route ends much farther away.
+                if !steering.is_following_path ||
+                    self.latest_game_point_orders.get(&ship_id).is_some_and(|&prior|
+                        prior.ship_clearance == order.ship_clearance &&
+                        self.ship_bounded_destination(ship_id, prior) == destination)
+                {
+                    return Ok(GamePointOrderResult::Unchanged);
+                }
             }
             if order.newly_found_obstacle ||
                 self.ship_movement_obstacle(ship_id, destination)?.is_some() {
@@ -3849,7 +3864,8 @@ impl CombatWorld {
             }
         }
         let continues_retry = self.latest_game_point_orders.get(&ship_id)
-            .is_some_and(|&order| self.ship_bounded_destination(ship_id, order) == destination);
+            .is_some_and(|&order| order.ship_clearance == ship_clearance &&
+                self.ship_bounded_destination(ship_id, order) == destination);
         let disposition = self.navigation_requests.request(
             ship_id, position, destination, ship_clearance,
             newly_found_obstacle,
@@ -4011,11 +4027,15 @@ impl CombatWorld {
                     // context to safely re-enter MoveToPoint.
                     let may_retry = self.latest_game_point_orders.get(&job.ship_id)
                         .is_some_and(|&order|
-                            (if override_bounds { order.destination }
-                             else { order.bounded_destination() }) == job.destination);
+                            job.matches_destination(
+                                if override_bounds { order.destination }
+                                else { order.bounded_destination() },
+                                order.ship_clearance,
+                            ));
                     if may_retry {
                         steering.failed_path(motion);
                     } else {
+                        self.latest_game_point_orders.remove(&job.ship_id);
                         steering.mark_route_unavailable(motion);
                     }
                 }

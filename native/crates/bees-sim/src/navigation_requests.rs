@@ -30,6 +30,12 @@ pub struct NavigationRequest {
     pub ship_clearance: i32,
 }
 
+impl NavigationRequest {
+    pub(crate) fn matches_destination(self, destination: Vec2, clearance: i32) -> bool {
+        self.destination == destination && self.ship_clearance == clearance
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavigationRequestDisposition {
     Queued,
@@ -335,7 +341,7 @@ impl NavigationRequests {
     }
 
     /// Implements the relevant MoveToPoint behavior:
-    ///   - duplicate destination while searching => leave request alone;
+    ///   - duplicate destination and clearance while searching => leave request alone;
     ///   - newly detected obstacle or changed destination while running =>
     ///     invalidate, retain only latest, and wait for old worker;
     ///   - changed destination while still queued => replace in place.
@@ -353,8 +359,9 @@ impl NavigationRequests {
         }
         let owner = self.ships.get(&ship_id)
             .ok_or(NavigationRequestError::UnknownShip)?;
-        let existing_destination = current_path(owner).map(|job| job.destination);
-        if existing_destination == Some(destination) && !newly_found_obstacle {
+        if !newly_found_obstacle && current_path(owner).is_some_and(|job|
+            job.matches_destination(destination, ship_clearance))
+        {
             return Ok(NavigationRequestDisposition::Unchanged);
         }
         let lifecycle_id = owner.lifecycle_id;
@@ -431,7 +438,7 @@ impl NavigationRequests {
         let Some(owner) = self.ships.get_mut(&job.ship_id) else { return false; };
         if owner.lifecycle_id != job.lifecycle_id || owner.running != Some(job) ||
             !owner.deferred.is_some_and(|request|
-                request.destination == destination && request.ship_clearance == clearance) {
+                request.matches_destination(destination, clearance)) {
             return false;
         }
         owner.running = None;
