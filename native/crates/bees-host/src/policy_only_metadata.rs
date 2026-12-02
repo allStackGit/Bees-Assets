@@ -243,6 +243,7 @@ pub struct NativePolicyOnlyMetadata {
     pub(crate) reinforcement_idle_ticks_skipped: u64,
     pub(crate) reinforcement_wakeup_scans: u64,
     pub(crate) reinforcement_routes: bees_gameplay::level_rules::NativeReinforcementRouteMeasurements,
+    authored_scripted_queues: HashMap<SquadLifetime, scripted::NativeScriptedQueueState>,
     scripted_queues: Vec<scripted::NativeScriptedQueueState>,
     scripted_members: Vec<bees_sim::squad_movement::SquadFormationMember>,
     scripted_friendlies: Vec<bees_gameplay::commands::NativeFriendlySquad>,
@@ -650,10 +651,14 @@ impl NativePolicyOnlyMetadata {
             .map(|queue| (queue.owner, queue)).collect();
         let mut unique = HashSet::new();
         for queue in &mut saved.scripted_queues {
-            let valid_binding = match known_queues.get(&queue.owner) {
-                Some(authored) => queue.restore_target_owners(authored),
-                None => player.squads.contains_key(&queue.owner) &&
+            let valid_binding = match (
+                self.authored_scripted_queues.get(&queue.owner),
+                known_queues.get(&queue.owner),
+            ) {
+                (None, None) => player.squads.contains_key(&queue.owner) &&
                     queue.valid_queen_minion_recovery(),
+                (authored, live) => authored.is_some_and(|plan| queue.restore_target_owners(plan)) ||
+                    live.is_some_and(|plan| queue.restore_target_owners(plan)),
             };
             if !valid_binding || !queue.valid_recovery() || !unique.insert(queue.owner) {
                 return Err(Error::InvalidScriptedState);
@@ -997,6 +1002,7 @@ impl NativePolicyOnlyMetadata {
             reinforcement_idle_ticks_skipped: 0,
             reinforcement_wakeup_scans: 0,
             reinforcement_routes: Default::default(),
+            authored_scripted_queues: HashMap::new(),
             scripted_queues: Vec::new(),
             scripted_members: Vec::new(),
             scripted_friendlies: Vec::new(),

@@ -385,7 +385,7 @@ impl NativePolicyOnlyMetadata {
         if !dt_seconds.is_finite() || dt_seconds <= 0.0 {
             return Err("scripted queue requires the source Level fixed-step duration");
         }
-        if !self.scripted_queues.is_empty() {
+        if !self.authored_scripted_queues.is_empty() || !self.scripted_queues.is_empty() {
             return Err("initial mission queues were already installed");
         }
         let mut seen = HashSet::new();
@@ -573,6 +573,10 @@ impl NativePolicyOnlyMetadata {
             .expect("validated live authored squad"));
         self.scripted_retry_ticks =
             (1.0_f64 / f64::from(dt_seconds)).ceil().max(1.0) as u64;
+        // A completed queue can leave the live list before an older save is loaded.
+        self.authored_scripted_queues = staged.iter()
+            .map(|state| (state.owner, state.clone()))
+            .collect();
         self.scripted_queues = staged;
         Ok(())
     }
