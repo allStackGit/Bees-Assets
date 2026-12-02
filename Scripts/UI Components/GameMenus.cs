@@ -32,6 +32,7 @@ namespace Assets.Scripts.UIComponents
         public Action LevelSummaryAction;
         public bool IsMiniMapOpen;
 
+        private bool _menuOwnsPause;
         public bool HoveringOverMiniMapButton;
         public bool IsSquadActionBoxOpen => ActionBox != null && SquadActionBoxUI.activeSelf;
         public bool HasSquadActionBox => !Stage.IsTraining && ActionBox != null && CurrentLevel.CurrentLevelOptions.HasSquadActionBox;
@@ -56,7 +57,7 @@ namespace Assets.Scripts.UIComponents
                     ChooseNewSquadsButton.SetActive(false);
                     SwitchSidesButton.SetActive(false);
                     SaveAsLevelButton.SetActive(false);
-                    ExitToMainMenuButton.SetActive(false);
+                    ExitToMainMenuButton.SetActive(ConfigData.IsTestingLevel);
                 }
                 else if (ConfigData.CurrentGameMode == ConfigData.GameModes.FreePlay &&
                          ConfigData.Configuration.UserSide == ConfigData.Configuration.HumanSide &&
@@ -114,13 +115,42 @@ namespace Assets.Scripts.UIComponents
         }
         public void OpenMenu()
         {
-            //Debug.Log("Opening menu");
-            CurrentLevel.Pause();
+            if (MenuContainer.activeSelf) return;
+            _menuOwnsPause = !CurrentLevel.State.IsPaused;
+            if (_menuOwnsPause) CurrentLevel.Pause();
             MenuContainer.SetActive(true);
         }
+        public void HandleMenuKey()
+        {
+            // Confirmation windows are separate instantiated roots. Closing the pause
+            // menu behind them must not release the game's pause.
+            if (ExitConfirmationDialogue?.IsOpen == true) { ExitConfirmationDialogue.Hide(); return; }
+            if (ConfirmSurrenderDialogue?.IsOpen == true) { ConfirmSurrenderDialogue.Hide(); return; }
+            if (CampaignLevelEndedDialogue?.IsOpen == true || CampaignCompletedDialogue?.IsOpen == true ||
+                SummaryPanel.activeInHierarchy || LevelEndedDialogue.activeInHierarchy) return;
+            if (Settings != null && Settings.gameObject.activeInHierarchy)
+            {
+                Settings.ExitSettings();
+                return;
+            }
+            if (Codex != null && Codex.gameObject.activeInHierarchy)
+            {
+                Codex.ExitCodex();
+                return;
+            }
+            if (Controls != null && Controls.gameObject.activeInHierarchy)
+            {
+                Controls.Exit();
+                return;
+            }
+            if (SaveLevelDialogue.activeSelf) { SaveLevelDialogue.SetActive(false); return; }
+            if (MenuContainer.activeSelf) CloseDialogue();
+            else OpenMenu();
+        }
+
         public void ConfirmExitGame()
         {
-            if (ConfigData.CurrentGameMode != ConfigData.GameModes.FishTank)
+            if (ConfigData.CurrentGameMode != ConfigData.GameModes.FishTank || ConfigData.IsTestingLevel)
             {
                 Debug.Log("Asking for confirmation");
                 DeselectButton();
@@ -190,10 +220,17 @@ namespace Assets.Scripts.UIComponents
         {
             //Debug.Log("Closing dialogue");
             DeselectButton();
+            bool wasMenuOpen = MenuContainer.activeSelf;
+            if (Settings != null && Settings.gameObject.activeInHierarchy) Settings.ExitSettings();
+            if (Codex != null && Codex.gameObject.activeInHierarchy) Codex.ExitCodex();
+            if (Controls != null && Controls.gameObject.activeInHierarchy) Controls.Exit();
+            ExitConfirmationDialogue?.Hide();
+            ConfirmSurrenderDialogue?.Hide();
             LevelEndedDialogue.SetActive(false);
             SaveLevelDialogue.SetActive(false);
             MenuContainer.SetActive(false);
-            CurrentLevel.UnPause();
+            if (!wasMenuOpen || _menuOwnsPause) CurrentLevel.UnPause();
+            _menuOwnsPause = false;
         }
         public void RestartLevel()
         {
@@ -374,7 +411,7 @@ namespace Assets.Scripts.UIComponents
             DeselectButton();
             //Debug.Log("Settings!");
             Settings.ViewSettings();
-            //Settings.ViewControls();
+            Settings.ViewControls();
         }
         public void DeselectButton()
         {
@@ -406,20 +443,23 @@ namespace Assets.Scripts.UIComponents
 
         public void ChangeGameSpeed()
         {
-            if (Stage.TimeScale == 1)
-            {
-                Stage.TimeScale = 1.5f;
-            }
-            else if (Stage.TimeScale == 1.5f)
-            {
-                Stage.TimeScale = 2f;
-            }
-            else
-            {
-                Stage.TimeScale = 1f;
-            }
-            Time.timeScale = Stage.TimeScale;
-            GameSpeedButtonText.text = $"{Stage.TimeScale}x";
+            SetGameSpeed(Stage.TimeScale < 1.5f ? 1.5f :
+                Stage.TimeScale < 2f ? 2f : 1f);
+        }
+
+        public void StepGameSpeed(int direction)
+        {
+            if (direction > 0)
+                SetGameSpeed(Stage.TimeScale < 1.5f ? 1.5f : 2f);
+            else if (direction < 0)
+                SetGameSpeed(Stage.TimeScale > 1.5f ? 1.5f : 1f);
+        }
+
+        private void SetGameSpeed(float speed)
+        {
+            Stage.TimeScale = speed;
+            if (!CurrentLevel.State.IsPaused) Time.timeScale = speed;
+            GameSpeedButtonText.text = $"{speed}x";
         }
 
 

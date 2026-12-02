@@ -140,12 +140,12 @@ namespace Assets.Scripts.Levels
                             }
 
                             Tooltip basicTooltip = Instantiate(Stage.Menus.TooltipPrefab, Stage.Menus.UIOverlay.transform).GetComponent<Tooltip>();
-                            basicTooltip.Show("To mine, first select your Factory ships, then right click on ore-rich asteroids. Once the Factory arrives, it will automatically begin collecting materials.", true);
+                            basicTooltip.ShowSequence(new List<string>
+                            {
+                                "To mine, first select your Factory ships, then right click on ore-rich asteroids. Once the Factory arrives, it will automatically begin collecting materials.",
+                                "You can retreat from the mission at any time. Just send your ships to the green zone on the left side of the map where they can retreat to safety."
+                            }, true);
                             basicTooltip.Place(Vector2.zero, new Vector2(150, 200));
-
-                            Tooltip endMissionTooltip = Instantiate(Stage.Menus.TooltipPrefab, Stage.Menus.UIOverlay.transform).GetComponent<Tooltip>();
-                            endMissionTooltip.Show("You can retreat from the mission at any time. Just send your ships to the green zone on the left side of the map where they can retreat to safety.", true);
-                            endMissionTooltip.Place(new Vector2(-400, 0), new Vector2(150, 200));
 
                             GameObject exitBox = Instantiate(Stage.Prefabs.ExitZonePrefab, Map.transform);
                             exitBox.transform.localPosition = new Vector2(-512, 0);
@@ -161,11 +161,10 @@ namespace Assets.Scripts.Levels
                             };
 
                             NextTriggers.Add(new Trigger(
-                                () => !basicTooltip.gameObject.activeSelf && !endMissionTooltip.gameObject.activeSelf,
+                                () => !basicTooltip.TooltipObject.activeSelf,
                                 () =>
                                 {
-                                    Destroy(basicTooltip);
-                                    Destroy(endMissionTooltip);
+                                    Destroy(basicTooltip.gameObject);
                                     Stage.Menus.TogglePausePanel();
                                     Stage.EnablePlayerControl();
                                     StartNeptune2Waves();

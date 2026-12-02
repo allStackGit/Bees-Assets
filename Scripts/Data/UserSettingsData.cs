@@ -39,7 +39,7 @@ namespace Assets.Scripts.Data
             new HotKey("Fastest", new List<KeyCode>{KeyCode.LeftShift, KeyCode.B}),
             new HotKey("Slowest", new List<KeyCode>{KeyCode.LeftShift, KeyCode.N}),
             new HotKey("Most Valuable", new List<KeyCode>{KeyCode.LeftShift, KeyCode.M}),
-            new HotKey("Least Valuable", new List<KeyCode>{KeyCode.LeftShift, KeyCode.Comma}),
+            new HotKey("Least Valuable", new List<KeyCode>{KeyCode.LeftShift, KeyCode.L}),
 
             new HotKey("Select Squad #1", new List<KeyCode>{KeyCode.Alpha1}),
             new HotKey("Select Squad #2", new List<KeyCode>{KeyCode.Alpha2}),
@@ -53,6 +53,9 @@ namespace Assets.Scripts.Data
             new HotKey("Select Squad #0", new List<KeyCode>{KeyCode.Alpha0}),
 
             new HotKey("Open Menu", new List<KeyCode>{KeyCode.Escape}),
+            new HotKey("Select Entire Fleet", new List<KeyCode>{KeyCode.LeftControl, KeyCode.A}),
+            new HotKey("Increase Game Speed", new List<KeyCode>{KeyCode.LeftShift, KeyCode.Period}),
+            new HotKey("Decrease Game Speed", new List<KeyCode>{KeyCode.LeftShift, KeyCode.Comma}),
             new HotKey("Show Ranges", new List<KeyCode>{KeyCode.R}),
             new HotKey("Manual Fire", new List<KeyCode>{KeyCode.F}),
             new HotKey("Show Ranges + Manual Fire", new List<KeyCode>{KeyCode.F, KeyCode.R}),
@@ -92,9 +95,16 @@ namespace Assets.Scripts.Data
                 Dictionary<string, int[]> hotKeys = AotJson.ParseStringIntArrayDictionary(json["HotKeys"]);
                 foreach (string hotKeyName in hotKeys.Keys)
                 {
+                    List<KeyCode> keys = hotKeys[hotKeyName].Select(k => (KeyCode)k).ToList();
+                    // The former default Shift+Comma now decreases game speed. Preserve
+                    // customized bindings and migrate only the old default.
+                    if (hotKeyName == "Least Valuable" &&
+                        !hotKeys.ContainsKey("Decrease Game Speed") &&
+                        keys.Count == 2 && keys.Contains(KeyCode.LeftShift) && keys.Contains(KeyCode.Comma))
+                        keys = new List<KeyCode> { KeyCode.LeftShift, KeyCode.L };
                     AddHotKey(new HotKey(
                         hotKeyName,
-                        hotKeys[hotKeyName].Select(k => (KeyCode)k).ToList(),
+                        keys,
                         ContinuousInputActions.Contains(hotKeyName),
                         HeldDownInputActions.Contains(hotKeyName)));
                 }

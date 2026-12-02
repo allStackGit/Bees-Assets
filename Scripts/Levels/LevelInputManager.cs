@@ -11,6 +11,7 @@ namespace Assets.Scripts.Levels
 {
     public class LevelInputManager
     {
+        private bool _dialogueOwnsLeftPress;
         private bool _leftMouseClicked;
         private float _leftMouseClickedTime;
         private bool _leftMouseDoubleClicked;
@@ -109,24 +110,26 @@ namespace Assets.Scripts.Levels
                         hotKey.SetAction(() => SelectSquadByNumber(int.Parse(hotKey.Name.Substring(hotKey.Name.Length - 1))));
                         break;
                     case "Open Menu":
-                        ScaledTimer resetKeyTimer = new ScaledTimer();
                         hotKey.SetAction(() =>
                         {
-                            if (!Stage.Menus.MenuContainer.activeSelf)
+                            if (_selectingGuardTarget || _selectingPatrolArea)
                             {
-                                Stage.Menus.OpenMenu();
+                                CancelTargetSelection();
+                                return;
                             }
-                            else
-                            {
-                                Stage.Menus.CloseDialogue();
-                            }
-
-                            if (resetKeyTimer.IsCanceled)
-                            {
-                                resetKeyTimer.Reuse(.5f, () => hotKey.ManuallySetInputRelease(true));
-                                Level.AddTimer(resetKeyTimer);
-                            }
+                            Stage.Menus.HandleMenuKey();
                         });
+                        break;
+                    case "Select Entire Fleet":
+                        hotKey.SetAction(() => Level.State.SelectSquads(
+                            Level.State.GetSquadsBySide(ConfigData.Configuration.UserSide)
+                                .Where(squad => squad != null && squad.CanBeSelected()).ToList()));
+                        break;
+                    case "Increase Game Speed":
+                        hotKey.SetAction(() => Stage.Menus.StepGameSpeed(1));
+                        break;
+                    case "Decrease Game Speed":
+                        hotKey.SetAction(() => Stage.Menus.StepGameSpeed(-1));
                         break;
                     case "Show Ranges":
                         hotKey.SetAction(() =>
@@ -305,6 +308,10 @@ namespace Assets.Scripts.Levels
 
             if (Input.GetMouseButtonDown(LeftClick))
             {
+                _dialogueOwnsLeftPress = Stage.CutsceneManager != null &&
+                    Stage.CutsceneManager.DialogueManager != null &&
+                    Stage.CutsceneManager.DialogueManager.IsDialogueVisible;
+                if (_dialogueOwnsLeftPress) return;
                 if (EventSystem.IsPointerOverGameObject())
                 {
                     CheckForMiniMapNavigation(LeftClick);
@@ -318,6 +325,16 @@ namespace Assets.Scripts.Levels
             }
             else if (Input.GetMouseButtonUp(LeftClick))
             {
+                if (_dialogueOwnsLeftPress ||
+                    (Stage.CutsceneManager != null &&
+                     Stage.CutsceneManager.DialogueManager != null &&
+                     Stage.CutsceneManager.DialogueManager.IsDialogueVisible))
+                {
+                    _dialogueOwnsLeftPress = false;
+                    _isLeftMouseDragging = false;
+                    Selector.Deactivate();
+                    return;
+                }
                 if (EventSystem.IsPointerOverGameObject() && !_isLeftMouseDragging) return;
                 _leftMouseButtonUp = true;
             }
@@ -334,14 +351,21 @@ namespace Assets.Scripts.Levels
             }
             else if (Input.GetMouseButtonUp(RightClick))
             {
-                if (EventSystem.IsPointerOverGameObject()) return;
-                _rightMouseButtonUp = true;
                 _isRightMouseDownPrior = false;
                 _isRightMouseDragging = false;
+                if (EventSystem.IsPointerOverGameObject())
+                {
+                    if (_selectingGuardTarget) CancelTargetSelection();
+                    return;
+                }
+                _rightMouseButtonUp = true;
             }
 
-            if (Input.GetAxis("Mouse ScrollWheel") > 0) _scrollPositive = true;
-            else if (Input.GetAxis("Mouse ScrollWheel") < 0) _scrollNegative = true;
+            if (!EventSystem.IsPointerOverGameObject())
+            {
+                if (Input.GetAxis("Mouse ScrollWheel") > 0) _scrollPositive = true;
+                else if (Input.GetAxis("Mouse ScrollWheel") < 0) _scrollNegative = true;
+            }
 
             _checkInputs_edgePixels = Utilities.WorldUnitsToScreenPixels(Stage.MouseScrollDistanceFromEdge, Stage.Camera);
             if (_checkInputs_mouse.x < _checkInputs_edgePixels.x) _mouseAtLeftEdge = true;
@@ -352,7 +376,7 @@ namespace Assets.Scripts.Levels
 
             if (Input.GetMouseButton(LeftClick))
             {
-                if (EventSystem.IsPointerOverGameObject()) return;
+                if (_dialogueOwnsLeftPress || EventSystem.IsPointerOverGameObject()) return;
                 if (Mathf.Abs(Input.GetAxis("Mouse X")) > .5f || Mathf.Abs(Input.GetAxis("Mouse Y")) > .5f) _isLeftMouseDragging = true;
             }
 
@@ -440,16 +464,26 @@ namespace Assets.Scripts.Levels
         private void CheckActions()
         {
             _checkActions_mouseScrollSpeed = Stage.ScrollSpeed * 20 * Time.deltaTime;
-            foreach (HotKey hotKey in _hotKeys) hotKey.CheckInput();
+            foreach (HotKey hotKey in _hotKeys)
+            {
+                if (hotKey.Name == "Open Menu" || !Level.State.IsPaused)
+                    hotKey.CheckInput();
+                else if (hotKey.CheckInputRelease())
+                    hotKey.ReleaseAction?.Invoke();
+            }
             if (HasPauseInput()) Debug.Break();
 
             if (!Level.State.IsPaused)
             {
                 CheckClickCollision();
 
-                if (HasDragMoveSquadsInput()) MoveSquads(Stage.Camera.ScreenToWorldPoint(Input.mousePosition));
-                else if (HasSelectingGuardShipInput()) SetSelectingGuard(_clickedShip);
-                else if (HasAttackingShipInput()) _clickedShip.Clicked(RightClick);
+                if (_selectingGuardTarget && _rightMouseButtonUp)
+                {
+                    if (HasSelectingGuardShipInput()) SetSelectingGuard(_clickedShip);
+                    else CancelTargetSelection();
+                }
+                else if (!_selectingGuardTarget && HasDragMoveSquadsInput()) MoveSquads(Stage.Camera.ScreenToWorldPoint(Input.mousePosition));
+                else if (HasAttackingShipInput()) _clickedShip?.Clicked(RightClick);
                 else if (HasFullRetreatCommandInput()) SetSquadsToFullRetreat((WarpGate)_clickedShip);
                 else if (HasHealCommandInput()) SetSquadsToHeal(_clickedShip.Squad.GetShips().Where(s => s.ShipType == ConfigData.ShipTypes.Beehive).Select(b => (Beehive)b).ToList());
                 else if (HasMiningCommandInput()) SetSquadsToMine(_clickedMiningAsteroid);
@@ -490,12 +524,14 @@ namespace Assets.Scripts.Levels
 
         public void SetPatrolAreaActive()
         {
+            _selectingGuardTarget = false;
             Cursor.SetCursor(Stage.PatrolCursor, Vector2.zero, CursorMode.Auto);
             _selectingPatrolArea = true;
         }
 
         public void SetSelectGuardTargetActive()
         {
+            _selectingPatrolArea = false;
             Cursor.SetCursor(Stage.GuardCursor, Vector2.zero, CursorMode.Auto);
             _selectingGuardTarget = true;
         }
@@ -503,8 +539,15 @@ namespace Assets.Scripts.Levels
         private void SetSelectingGuard(Ship ship)
         {
             Level.State.GetSelectedSquads().ForEach(squad => squad.UserGuard(ship.Squad));
+            CancelTargetSelection();
+        }
+
+        private void CancelTargetSelection()
+        {
             _selectingGuardTarget = false;
-            Cursor.SetCursor(null, Vector2.zero, CursorMode.Auto);
+            _selectingPatrolArea = false;
+            Cursor.SetCursor(IsFiringManually ? Stage.ManualFireCursor : null,
+                IsFiringManually ? Stage.CursorSpot : Vector2.zero, CursorMode.Auto);
         }
 
         private List<Ship> _checkForSelectingSquad_ships;

@@ -21,6 +21,7 @@ namespace Assets.Scripts.UIComponents
         private bool _hasStarted;
         private bool _hasFinished;
         private bool _wasActive;
+        private string _presentedText;
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterAssembliesLoaded)]
         private static void Install()
@@ -66,6 +67,7 @@ namespace Assets.Scripts.UIComponents
             _hasStarted = false;
             _hasFinished = false;
             _wasActive = false;
+            _presentedText = null;
         }
 
         private void LateUpdate()
@@ -78,21 +80,25 @@ namespace Assets.Scripts.UIComponents
             bool isActive = _menus.MissionStatus.activeInHierarchy;
             if (!isActive)
             {
-                // If the serialized object was briefly active before mission setup hid it, re-arm
-                // so the first real objective presentation still receives the animation.
                 if (_hasStarted && !_hasFinished)
-                {
-                    _hasStarted = false;
-                }
+                    _statusRect.position = _targetWorldPosition;
+                _hasStarted = false;
+                _hasFinished = false;
                 _wasActive = false;
                 return;
             }
 
-            if (!_hasStarted && !_wasActive)
+            string text = _menus.MissionStatusText != null ? _menus.MissionStatusText.text : null;
+            if (!_wasActive || text != _presentedText)
             {
+                // A changed objective can arrive while the prior slide is still running.
+                // Restore its HUD position before capturing the next destination.
+                if (_hasStarted && !_hasFinished)
+                    _statusRect.position = _targetWorldPosition;
                 BeginPresentation();
+                if (_hasStarted) _presentedText = text;
             }
-            _wasActive = true;
+            _wasActive = _hasStarted;
 
             if (!_hasStarted || _hasFinished)
             {
