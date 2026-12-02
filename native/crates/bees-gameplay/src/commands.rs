@@ -498,6 +498,9 @@ pub struct CommandMeasurements {
     /// Subset requiring Unity's all-own/all-enemy weapon range predicate.
     /// This is only requested for due position-hold timer callbacks.
     pub aggressive_all_target_snapshot_requests: u64,
+    /// In-flight pursuit cursors adjusted after an earlier member was lost.
+    #[serde(default)]
+    pub aggressive_pursuit_cursor_adjustments: u64,
     /// Successful authored Fire Barge proximity snapshots on due timers.
     pub bombing_snapshot_requests: u64,
     /// Total (ship,target) trigger pairs supplied by those snapshots.
@@ -1132,7 +1135,8 @@ impl NativeSquadCommandDirector {
             refresh_command_formation_members(&mut run.members, source_offsets);
         }
         if let Some(run) = active.aggressive.as_mut() {
-            refresh_command_formation_members(&mut run.members, source_offsets);
+            self.measurements.aggressive_pursuit_cursor_adjustments +=
+                u64::from(run.refresh_survivor_formation(source_offsets));
         }
         if let Some(run) = active.bombing.as_mut() {
             refresh_command_formation_members(&mut run.members, source_offsets);

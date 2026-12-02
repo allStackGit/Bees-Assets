@@ -15,10 +15,10 @@ use bees_sim::squad_movement::{
 };
 use bees_sim::timer::ScaledTimer;
 
-use crate::squads::NativeSquadRoster;
+use crate::{squad_geometry::SquadMemberOffset, squads::NativeSquadRoster};
 use super::targeting::{NativeAttackTarget, NativeTargetApproach};
 use super::{
-    CommandFinishCause, GameCommandError, NativeSquadOrder,
+    refresh_command_formation_members, CommandFinishCause, GameCommandError, NativeSquadOrder,
     NativeSwipeCommandSnapshot,
 };
 
@@ -167,6 +167,21 @@ impl AggressiveRun {
         )
     }
 
+    pub(super) fn refresh_survivor_formation(
+        &mut self, source_offsets: &[SquadMemberOffset],
+    ) -> bool {
+        let previous_cursor = self.next_coroutine_member;
+        // Compaction keeps the order of survivors. Rebase the cursor to
+        // count only surviving members that already received their order.
+        self.next_coroutine_member = previous_cursor.map(|index|
+            self.members.iter().take(index).filter(|member|
+                source_offsets.iter().any(|entry| entry.ship_id == member.ship_id)
+            ).count()
+        );
+        refresh_command_formation_members(&mut self.members, source_offsets);
+        self.next_coroutine_member != previous_cursor
+    }
+
     pub(super) fn needs_all_target_range(&self) -> bool {
         self.comfortably_in_range
     }
@@ -277,9 +292,9 @@ impl AggressiveRun {
                 return Err(GameCommandError::InvalidSquad);
             }
         }
-        if index == self.members.len() {
-            // The final post-yield resume does not access EnemySquad,
-            // current targets, or weapon data in Unity.
+        if index >= self.members.len() {
+            // The final post-yield resume does not read target data. Older
+            // checkpoints can also contain a cursor beyond the survivor list.
             self.next_coroutine_member = None;
             return Ok(None);
         }
