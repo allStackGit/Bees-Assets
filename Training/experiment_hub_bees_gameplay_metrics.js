@@ -48,6 +48,7 @@ function pooledGameplayMetrics(snapshots,expected) {
         if(values.length)result['group_'+key]={value:values.reduce((sum,v)=>sum+v.value,0),unit:'count'};
     }
     for(const [key,denominator] of Object.entries(weighted)) {
+        if(available.some(m=>m[denominator]?.value>0&&!m[key]))continue;
         const pairs=available.map(m=>[m[key],m[denominator]])
             .filter(([v,d])=>v&&d?.unit==='count'&&d.value>0);
         if(!pairs.length||pairs.some(([v])=>v.unit!==pairs[0][0].unit))continue;
