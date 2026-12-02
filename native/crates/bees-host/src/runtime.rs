@@ -353,7 +353,7 @@ pub struct NativeHostRuntime<M, A, B, S> {
     connection: DurableHiveMindConnection,
     sink: S,
     sampler: NativeStatusSampler,
-    campaign_fleet_careers: Option<crate::fleet_inventory::NativeCampaignFleetStandings>,
+    fleet_careers: Option<crate::fleet_inventory::NativeFleetStandings>,
 }
 
 /// Hot policy changes are separate from PPO hyperparameter changes. A
@@ -426,7 +426,7 @@ where
         Ok(Self {
             simulation, driver, model, connection, sink,
             sampler: NativeStatusSampler::new(baseline),
-            campaign_fleet_careers: None,
+            fleet_careers: None,
         })
     }
 
@@ -2019,10 +2019,10 @@ where
         self.connection.queue_outcomes(batch)
     }
 
-    pub fn set_campaign_fleet_careers(
-        &mut self, careers: Option<crate::fleet_inventory::NativeCampaignFleetStandings>,
+    pub fn set_fleet_careers(
+        &mut self, careers: Option<crate::fleet_inventory::NativeFleetStandings>,
     ) {
-        self.campaign_fleet_careers = careers;
+        self.fleet_careers = careers;
     }
 
     /// Borrow one immutable, live World for rendering. Only the actual
@@ -2059,7 +2059,7 @@ where
                 .and_then(|dialogue| dialogue.pluto_gunship_command_handoff()),
             campaign_score: world.state.metadata.campaign_score_snapshot(),
             campaign_codex: world.state.metadata.campaign_codex_classes(),
-            campaign_fleet_careers: self.campaign_fleet_careers.as_ref(),
+            fleet_careers: self.fleet_careers.as_ref(),
             player_match_counts: world.state.metadata.player_match_counts(),
             player_loss_types: world.state.metadata.player_loss_types(),
             player_minerals_mined: world.state.metadata.player_minerals_mined(),

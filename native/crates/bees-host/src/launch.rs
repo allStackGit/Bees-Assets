@@ -23,7 +23,7 @@ use bees_host::checkpoint_file::{NativeHostCheckpointFile, persist_new_json};
 use bees_host::source_command_scheduler::{NativeSourceCommandScheduler, NativeSourceCommandSchedulerCheckpoint};
 use bees_host::policy_only_metadata::NativePolicyOnlyMetadata;
 use bees_host::fleet_inventory::{
-    NativeCampaignFleetStandings, NativeFleetCareerHistory, NativeFleetCombatStats,
+    NativeFleetStandings, NativeFleetCareerHistory, NativeFleetCombatStats,
 };
 use bees_host::notification_file::{DurableDiagnosticNotifications, EpisodeEvaluationContext, NativeDiagnosticMeasurements, recover_command_outcomes};
 use bees_host::policy_process::{PolicyProcessError, ResidentPolicyProcess};
@@ -2566,6 +2566,31 @@ struct ImportedFreeplayTracking {
     tracks_saved_squads: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     created_squads: Vec<OwnedFreeplaySquadDraft>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inspection_sha256: Option<String>,
+}
+
+const FREEPLAY_CAREER_ASSET: &str = "freeplay-career.json";
+const FREEPLAY_CAREER_LIMIT: u64 = 32 * 1024 * 1024;
+
+fn read_freeplay_career(root: &Path, expected: &str) -> io::Result<NativeFleetCareerHistory> {
+    let path = root.join(FREEPLAY_CAREER_ASSET);
+    let metadata = fs::symlink_metadata(&path)?;
+    if !metadata.file_type().is_file() || metadata.len() > FREEPLAY_CAREER_LIMIT {
+        return Err(invalid("invalid frozen FreePlay career asset"));
+    }
+    let bytes = fs::read(&path)?;
+    if format!("{:x}", Sha256::digest(&bytes)) != expected {
+        return Err(invalid("frozen FreePlay career asset changed"));
+    }
+    let history: NativeFleetCareerHistory = serde_json::from_slice(&bytes)?;
+    if history.ships.iter().any(|(&id, ship)| id != ship.fleet_ship_id ||
+        ship.ranks.contains(&Some(0)) ||
+        ship.battles_won.zip(ship.battles_fought).is_some_and(|(wins, battles)| wins > battles))
+    {
+        return Err(invalid("invalid FleetShip in frozen FreePlay career asset"));
+    }
+    Ok(history)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -4000,6 +4025,9 @@ fn native_start_asset_digests(
     }
     if let Some(path) = &run.stage_palette {
         files.insert("stage_palette".to_owned(), resolve(root, path));
+    }
+    if run.imported_freeplay_fleet.as_ref().is_some_and(|tracking| tracking.inspection_sha256.is_some()) {
+        files.insert("freeplay_career".to_owned(), root.join(FREEPLAY_CAREER_ASSET));
     }
     if let Some(path) = &run.model_manifest {
         files.insert("model_manifest".to_owned(), resolve(root, path));
@@ -7822,6 +7850,21 @@ impl SavedFreeplayVariant {
         if let Some(document) = self.run.as_object_mut() {
             document.remove("imported_freeplay_fleet");
         }
+        self.assets.retain(|(path, _)| path.as_path() != Path::new(FREEPLAY_CAREER_ASSET));
+    }
+
+    fn attach_fleet_inspection(&mut self, history: &NativeFleetCareerHistory) -> io::Result<()> {
+        let tracking = self.run.get_mut("imported_freeplay_fleet").and_then(Value::as_object_mut)
+            .ok_or_else(|| invalid("FreePlay inspection needs an owned fleet"))?;
+        let bytes = serde_json::to_vec(history)?;
+        if bytes.len() as u64 > FREEPLAY_CAREER_LIMIT {
+            return Err(invalid("frozen FreePlay career exceeds the archive size limit"));
+        }
+        tracking.insert("inspection_sha256".to_owned(),
+            json!(format!("{:x}", Sha256::digest(&bytes))));
+        self.assets.retain(|(path, _)| path.as_path() != Path::new(FREEPLAY_CAREER_ASSET));
+        self.assets.push((FREEPLAY_CAREER_ASSET.into(), bytes));
+        Ok(())
     }
 
     fn asset(&self, path: &Path) -> io::Result<&[u8]> {
@@ -7860,6 +7903,9 @@ fn capture_saved_freeplay_assets(
             let (role, path) = slot.asset();
             (role, Path::new(path))
         }))
+        .chain(run.imported_freeplay_fleet.as_ref()
+            .and_then(|tracking| tracking.inspection_sha256.as_ref())
+            .map(|_| ("freeplay_career", Path::new(FREEPLAY_CAREER_ASSET))))
         .map(|(role, path)| {
             let bytes = fs::read(resolve(root, path))?;
             if saved.assets_sha256.get(role) != Some(&format!("{:x}", Sha256::digest(&bytes))) {
@@ -8758,15 +8804,19 @@ fn archive_battle_physics(
     let mut assets = Vec::new();
     let donors = freeplay_donor_assets(&run.levels[0])
         .map(|(slot, _)| Path::new(slot.asset().1));
+    let career = run.imported_freeplay_fleet.as_ref()
+        .and_then(|tracking| tracking.inspection_sha256.as_ref())
+        .map(|_| Path::new(FREEPLAY_CAREER_ASSET));
     for asset in std::iter::once(run.levels[0].scene.as_path())
-        .chain(run.collision_matrix.as_deref()).chain(run.stage_palette.as_deref()).chain(donors)
+        .chain(run.collision_matrix.as_deref()).chain(run.stage_palette.as_deref()).chain(donors).chain(career)
     {
         // Keep the relative layout so replay hashes see the unchanged run.
         let Some(source) = replay_asset_path(parent, asset, false)? else {
             return Ok(false);
         };
         let metadata = fs::symlink_metadata(&source)?;
-        if !metadata.file_type().is_file() || metadata.len() > 4 * 1024 * 1024 {
+        let limit = if Some(asset) == career { FREEPLAY_CAREER_LIMIT } else { 4 * 1024 * 1024 };
+        if !metadata.file_type().is_file() || metadata.len() > limit {
             return Ok(false);
         }
         assets.push((asset, fs::read(source)?));
@@ -9832,12 +9882,12 @@ fn choose_generated_freeplay(
     let mut owned = unity_freeplay::OwnedFreeplayFleet::open_or_seed(save_root, starting, &catalog)?
         .map(|fleet| fleet.with_battle_progress(save_root, &catalog)).transpose()?;
     let Some(opposition) = choose_freeplay_opposition(1 - side, custom, stock, queen,
-        visible_ships[1 - side].as_deref(), owned.as_ref().map(|(fleet, _)| fleet), &catalog)?
+        visible_ships[1 - side].as_deref(), owned.as_ref().map(|(fleet, _, _)| fleet), &catalog)?
         else { return Ok(None); };
     let requested_supply = setup.and_then(|settings| settings.supply);
     let configured_supply = requested_supply.or_else(|| starting.map(|settings| settings.supply_capacity(side)));
-    let supply = configured_supply.or_else(|| owned.as_ref().and_then(|(fleet, _)| fleet.owned_supply(side)));
-    let use_owned = if let Some((fleet, _)) = &owned {
+    let supply = configured_supply.or_else(|| owned.as_ref().and_then(|(fleet, _, _)| fleet.owned_supply(side)));
+    let use_owned = if let Some((fleet, _, _)) = &owned {
         let deployable = fleet.has_deployable_fleet(side, supply, stock, queen, &catalog);
         if fleet.is_native() {
             if !deployable {
@@ -9853,10 +9903,10 @@ fn choose_generated_freeplay(
         } else { false }
     } else { false };
     let starting = if use_owned {
-        let (fleet, baseline) = owned.take().ok_or_else(|| invalid("owned FreePlay roster is missing"))?;
+        let (fleet, baseline, progress) = owned.take().ok_or_else(|| invalid("owned FreePlay roster is missing"))?;
         let squad_limit = starting.map_or(unity_freeplay::LEGACY_FREEPLAY_SQUAD_SIZE,
             unity_freeplay::StockStartingSettings::squad_limit);
-        let Some(fleet) = fleet.choose_fleet(baseline, side, supply, squad_limit, stock, queen, &catalog)?
+        let Some(fleet) = fleet.choose_fleet(baseline, &progress, side, supply, squad_limit, stock, queen, &catalog)?
             else { return Ok(None); };
         Some(fleet)
     } else if let Some(starting) = starting {
@@ -12610,6 +12660,14 @@ fn run_battle(
             return Err(invalid("invalid imported FreePlay tracking roster").into());
         }
     }
+    let freeplay_career = config.imported_freeplay_fleet.as_ref()
+        .and_then(|tracking| tracking.inspection_sha256.as_deref().map(|digest| (tracking, digest)))
+        .map(|(tracking, digest)| {
+            if mission.is_some() || config.levels.len() != 1 || config.episodes_per_world != 1 {
+                return Err(invalid("owned FreePlay career requires one standalone battle"));
+            }
+            read_freeplay_career(root, digest).map(|history| (tracking, history))
+        }).transpose()?;
     if config.fish_tank && (mission.is_some() || config.levels.len() != 1 ||
         !(1..=64).contains(&config.episodes_per_world) || config.model_manifest.is_some() ||
         config.policy_capture.is_some() || config.levels[0].groups.is_some() ||
@@ -13789,6 +13847,9 @@ fn run_battle(
                 source.fleet.enable_campaign_score(score_side);
             }
         }
+        if freeplay_career.is_some() {
+            source.fleet.enable_career_tracking();
+        }
         // A dual-controller native Level can present the other real
         // commander's match score without turning the AI side of ordinary
         // single-player games into a fictitious second player.
@@ -13897,8 +13958,20 @@ fn run_battle(
                     .map(|id| (ship.entity_id, id)),
             _ => None,
         }).collect();
-        Some(NativeCampaignFleetStandings::new(owner.player_side, history, identities))
-    });
+        Some(NativeFleetStandings::new(owner.player_side, history, identities))
+    }).or_else(|| freeplay_career.map(|(tracking, history)| {
+        let source = &source_levels[0];
+        let physical: HashMap<_, _> = source.entities.iter().filter_map(|entity| match entity {
+            NativeAuthoredEntity::Ship(ship) if ship.side == tracking.side &&
+                source.fleet.get(ship.entity_id).is_some_and(|entry| entry.has_persistent_fleet_value) =>
+                Some((ship.entity_id, ship.ship_type)),
+            _ => None,
+        }).collect();
+        let identities = tracking.ships.iter().filter(|ship|
+            physical.get(&ship.battle_id) == Some(&ship.ship_type)
+        ).map(|ship| (ship.battle_id, ship.source_id)).collect();
+        NativeFleetStandings::new(tracking.side, history, identities)
+    }));
     #[cfg(feature = "client")]
     let client_zoom_limits: Vec<_> =
         source_levels.iter().map(|scene| scene.camera_zoom).collect();
@@ -14336,7 +14409,7 @@ fn run_battle(
     let mut host = assets.build_imported_policy_runtime(
         launches, model, connection, sink,
     ).map_err(|error| contextual("native Level construction", error))?;
-    host.set_campaign_fleet_careers(fleet_careers);
+    host.set_fleet_careers(fleet_careers);
     if let Some(workers) = navigation_workers {
         for index in 0..config.levels.len() {
             host.edit_level(index, |state, _| {

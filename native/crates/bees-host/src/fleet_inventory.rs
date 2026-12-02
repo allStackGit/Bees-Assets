@@ -159,14 +159,14 @@ impl NativeFleetCareerHistory {
 
 /// View-only battle binding. Reserve hulls stay in the comparison set;
 /// physical deaths use the same inventory as the eventual campaign receipt.
-pub struct NativeCampaignFleetStandings {
+pub struct NativeFleetStandings {
     side: i32,
     history: NativeFleetCareerHistory,
     by_entity: HashMap<i64, i64>,
     by_fleet: HashMap<i64, i64>,
 }
 
-impl NativeCampaignFleetStandings {
+impl NativeFleetStandings {
     pub fn new(side: i32, history: NativeFleetCareerHistory, by_entity: HashMap<i64, i64>) -> Self {
         let by_fleet = by_entity.iter().map(|(&entity, &fleet)| (fleet, entity)).collect();
         Self { side, history, by_entity, by_fleet }

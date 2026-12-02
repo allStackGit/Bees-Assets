@@ -2575,7 +2575,7 @@ impl NativeClient {
         if inspecting && now.duration_since(self.hover_started) >= Duration::from_secs(1) {
             if let Some(ship_id) = self.hovered_ship {
                 let owned_side = view.player_authority.player_viewer_side().filter(|&side|
-                    view.campaign_fleet_careers.is_some() &&
+                    view.fleet_careers.is_some() &&
                     view.combat.ship(ship_id).is_some_and(|ship|
                         ship.side == side && !ship.vitals.is_dead()) &&
                     view.combat.ship_body(ship_id).is_some_and(|body| body.active) &&
@@ -2589,7 +2589,7 @@ impl NativeClient {
                         sample.target != target || view.tick < sample.tick ||
                         view.tick >= sample.tick.saturating_add(refresh))
                     {
-                        let career = view.inspect_campaign_fleet_ship(side, ship_id);
+                        let career = view.inspect_fleet_ship_career(side, ship_id);
                         self.fleet_career_inspection = Some(FleetCareerInspection {
                             target, tick: view.tick, career,
                         });

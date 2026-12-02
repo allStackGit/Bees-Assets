@@ -2543,7 +2543,7 @@ impl NativeRemotePlay {
                 let minerals = stats.and_then(|item| item.minerals_mined_this_level);
                 let career = if permitted {
                     career_samples.entry((side, ship_id)).or_insert_with(|| {
-                        let career = view.inspect_campaign_fleet_ship(side, ship_id);
+                        let career = view.inspect_fleet_ship_career(side, ship_id);
                         measurements.fleet_career_inspection_samples += u64::from(career.is_some());
                         career
                     }).as_ref()

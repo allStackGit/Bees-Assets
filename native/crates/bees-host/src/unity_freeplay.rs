@@ -2095,9 +2095,8 @@ impl OwnedFreeplayFleet {
 
     pub(super) fn with_battle_progress(
         self, save_root: &Path, catalog: &bees_sim::ship_assets::ShipAssetCatalog,
-    ) -> Result<(Self, String), Box<dyn Error>> {
-        let (fleet, baseline, _) = self.load_progress(save_root, catalog)?;
-        Ok((fleet, baseline))
+    ) -> Result<(Self, String, ImportedFreeplayProgress), Box<dyn Error>> {
+        self.load_progress(save_root, catalog)
     }
 
     fn load_progress(
@@ -2568,12 +2567,10 @@ impl OwnedFreeplayFleet {
         }
     }
 
-    fn choose_hull_record(
+    fn career_hulls(
         &self, side: i32, progress: &ImportedFreeplayProgress,
         catalog: &bees_sim::ship_assets::ShipAssetCatalog,
-    ) -> Result<Option<FreeplaySquadEdit>, Box<dyn Error>> {
-        use bees_host::presentation::{enter_fleet_hull_name, select_library_list, show_freeplay_record, BattleMenuRow};
-
+    ) -> BTreeMap<i64, (u8, &'static str)> {
         let known_kind = |kind| super::unity_fleet_progress::unity_faction(kind) == side;
         let history = self.unity_history.as_ref();
         let mut known = BTreeMap::new();
@@ -2598,6 +2595,53 @@ impl OwnedFreeplayFleet {
         }
         known.extend(self.reset_hulls.iter().filter(|(_, kind)| known_kind(**kind))
             .map(|(&id, &kind)| (id, (kind, "Retired"))));
+        known
+    }
+
+    fn career_inspection(
+        &self, side: i32, progress: &ImportedFreeplayProgress,
+        catalog: &bees_sim::ship_assets::ShipAssetCatalog,
+    ) -> bees_host::fleet_inventory::NativeFleetCareerHistory {
+        use bees_host::fleet_inventory::{NativeFleetCareerHistory, NativeFleetCareerStats, NativeFleetCombatStats};
+        let records: Vec<_> = self.career_hulls(side, progress, catalog).into_iter()
+            .filter(|(_, (_, placement))| !matches!(*placement, "Lost" | "Retired"))
+            .map(|(id, _)| {
+                let imported = self.unity_history.as_ref().and_then(|history| history.fleet_ships.get(&id));
+                let native = progress.fleet_ships.get(&id);
+                let scores = hull_record_scores(imported, native);
+                let fought = imported.map_or(0, |ship| ship.fought)
+                    .saturating_add(native.map_or(0, |ship| ship.battles_fought));
+                (id, scores, fought)
+            }).collect();
+        let ranks = freeplay_record_ranks(records.iter().map(|&(id, scores, _)| (id, scores)));
+        let ships = records.into_iter().map(|(id, scores, fought)| {
+            let combat = scores[0].zip(scores[1]).zip(scores[2]).map(|(((shots, _), (damage, _)), (received, _))|
+                NativeFleetCombatStats {
+                    observed_turret_shots: shots, enemy_tsv_damage_done: damage,
+                    tsv_damage_received: received, source_kills: scores[3].map(|(kills, _)| kills),
+                    ..NativeFleetCombatStats::default()
+                });
+            (id, NativeFleetCareerStats {
+                fleet_ship_id: id,
+                name: self.hull_name(id).map(str::to_owned),
+                battles_fought: Some(fought),
+                battles_won: scores[4].map(|(wins, _)| wins),
+                combat,
+                minerals_mined: scores[5].map(|(minerals, _)| minerals),
+                ranks: std::array::from_fn(|metric| ranks[metric].get(&id).map(|rank| *rank as u64)),
+            })
+        }).collect();
+        NativeFleetCareerHistory { complete: false, ships }
+    }
+
+    fn choose_hull_record(
+        &self, side: i32, progress: &ImportedFreeplayProgress,
+        catalog: &bees_sim::ship_assets::ShipAssetCatalog,
+    ) -> Result<Option<FreeplaySquadEdit>, Box<dyn Error>> {
+        use bees_host::presentation::{enter_fleet_hull_name, select_library_list, show_freeplay_record, BattleMenuRow};
+
+        let history = self.unity_history.as_ref();
+        let known = self.career_hulls(side, progress, catalog);
         let items = known.into_iter().filter_map(|(id, (kind, placement))| {
             let class = &catalog.by_type(kind)?.name;
             Some((id, self.hull_title(id, class), format!("  [{placement}]"), !matches!(placement, "Lost" | "Retired")))
@@ -3064,7 +3108,7 @@ impl OwnedFreeplayFleet {
     }
 
     pub(super) fn choose_fleet(
-        self, baseline: String, side: usize, cap: Option<i32>, squad_limit: usize,
+        self, baseline: String, progress: &ImportedFreeplayProgress, side: usize, cap: Option<i32>, squad_limit: usize,
         sources: &super::OriginalGameSources, queen: Option<&Value>,
         catalog: &bees_sim::ship_assets::ShipAssetCatalog,
     ) -> Result<Option<StartingFleet>, Box<dyn Error>> {
@@ -3073,14 +3117,14 @@ impl OwnedFreeplayFleet {
         let first_draft = next_draft;
         let title = if native { "Owned FreePlay fleet" } else { "Imported Unity FreePlay fleet" };
         let mut candidates = Vec::new();
-        for mut squad in self.squads.into_iter().filter(|squad| squad.side == side as i32 + 1) {
+        for mut squad in self.squads.iter().filter(|squad| squad.side == side as i32 + 1).cloned() {
             squad.ships.retain(|ship| !is_freeplay_casualty(ship, &self.lost_hulls));
             if let Some(cost) = imported_squad_supply(squad.ships.iter(), side, sources, queen, catalog) {
                 candidates.push((squad, cost));
             }
         }
         let mut reserve_by_class = BTreeMap::<u8, Vec<i64>>::new();
-        for ship in self.reserve {
+        for ship in &self.reserve {
             reserve_by_class.entry(ship.kind).or_default().push(ship.id);
         }
         for (kind, ids) in reserve_by_class {
@@ -3106,6 +3150,7 @@ impl OwnedFreeplayFleet {
         Ok(pick_starting_fleet(title, candidates, cap)?
             .map(|mut fleet| {
                 fleet.tracking_baseline = Some(baseline);
+                fleet.fleet_inspection = Some(self.career_inspection(side as i32 + 1, progress, catalog));
                 if native {
                     fleet.created_squad_ids.extend(fleet.squads.iter().filter_map(|squad|
                         squad.id.filter(|&id| id > first_draft)));
@@ -3291,9 +3336,7 @@ fn freeplay_record_ranks<const N: usize>(
             else { complete[metric] = false; }
         }
     }
-    let compare = |(left, left_total): FreeplayRankScore, (right, right_total): FreeplayRankScore| {
-        (u128::from(left) * u128::from(right_total)).cmp(&(u128::from(right) * u128::from(left_total)))
-    };
+    let compare = bees_host::fleet_inventory::NativeFleetRankMetric::compare;
     std::array::from_fn(|metric| {
         if !complete[metric] { return BTreeMap::new(); }
         let entries = &mut candidates[metric];
@@ -3622,6 +3665,7 @@ pub(super) struct StartingFleet {
     supply_capacity: i32,
     squads: Vec<SourceSquad>,
     tracking_baseline: Option<String>,
+    fleet_inspection: Option<bees_host::fleet_inventory::NativeFleetCareerHistory>,
     created_squad_ids: Vec<i64>,
 }
 
@@ -3766,7 +3810,7 @@ fn pick_starting_fleet(
     }
     let supply_capacity = cap.map_or_else(|| i32::try_from(supply), Ok)?;
     Ok(Some(StartingFleet {
-        supply_capacity, squads, tracking_baseline: None, created_squad_ids: Vec::new(),
+        supply_capacity, squads, tracking_baseline: None, fleet_inspection: None, created_squad_ids: Vec::new(),
     }))
 }
 
@@ -3905,6 +3949,7 @@ fn owned_fleet_tracking(
     }).collect::<io::Result<Vec<_>>>()?;
     Ok(super::ImportedFreeplayTracking {
         baseline, battle_nonce: None, side, ships, tracks_saved_squads: true, created_squads,
+        inspection_sha256: None,
     })
 }
 
@@ -3930,7 +3975,7 @@ pub(super) fn choose_owned_saved_deployment(
     let catalog = stage.ship_catalog();
     let Some(fleet) = OwnedFreeplayFleet::open_or_seed(access.save_root, access.starting, catalog)?
         else { return Ok(None); };
-    let (fleet, baseline) = fleet.with_battle_progress(access.save_root, catalog)?;
+    let (fleet, baseline, progress) = fleet.with_battle_progress(access.save_root, catalog)?;
 
     let map_cap = level.supply_capacity.filter(|cap| cap.player_side == side).map(|cap| cap.max_tsv);
     let account_cap = access.starting.map(|settings| settings.supply_capacity(side_index))
@@ -3958,7 +4003,7 @@ pub(super) fn choose_owned_saved_deployment(
         None => return Ok(Some(SavedFreeplaySelection::Cancelled)),
     }
     let squad_limit = access.starting.map_or(LEGACY_FREEPLAY_SQUAD_SIZE, StockStartingSettings::squad_limit);
-    let Some(fleet) = fleet.choose_fleet(baseline, side_index, available, squad_limit,
+    let Some(fleet) = fleet.choose_fleet(baseline, &progress, side_index, available, squad_limit,
         access.stock, access.queen, catalog)?
         else { return Ok(Some(SavedFreeplaySelection::Cancelled)); };
 
@@ -4057,6 +4102,9 @@ fn install_owned_saved_deployment(
     draft.run["next_squad_item_id"] = json!(plan.next_squad.max(allocator));
     draft.run["host_recovery_checkpoint"] = json!("native-host-checkpoint.json");
     draft.run["imported_freeplay_fleet"] = serde_json::to_value(tracking)?;
+    if let Some(history) = fleet.fleet_inspection.as_ref() {
+        draft.attach_fleet_inspection(history)?;
+    }
     Ok(draft)
 }
 
@@ -4452,6 +4500,7 @@ fn prepare_freeplay(
     let fit_generated_formations = generated.as_ref().is_some_and(|options|
         options.setup.is_some() || matches!(&options.opposition, FreeplayOpposition::Saved(_)));
     let mut tracking_baseline = None;
+    let mut fleet_inspection = None;
     let mut created_squad_ids = Vec::new();
     if let Some(mut options) = generated {
         let catalog = stage.ship_catalog();
@@ -4465,6 +4514,7 @@ fn prepare_freeplay(
         if let Some(starting) = options.starting_fleet.take() {
             level.supply_capacity = starting.supply_capacity;
             tracking_baseline = starting.tracking_baseline;
+            fleet_inspection = starting.fleet_inspection;
             created_squad_ids = starting.created_squad_ids;
             player_squads = Some(starting.squads);
         } else if let Some(cap) = options.setup.and_then(|setup| setup.supply) {
@@ -4581,6 +4631,9 @@ fn prepare_freeplay(
     })?;
     let final_config: RunConfig = serde_json::from_value(document.clone())?;
     let mut variant = SavedFreeplayVariant { run: document, assets: bundled };
+    if let Some(history) = fleet_inspection.as_ref() {
+        variant.attach_fleet_inspection(history)?;
+    }
     let stage = load_frozen_freeplay_stage(&final_config, &variant.assets)?;
     validate_fire_tank_contacts(&layout, &stage)?;
     let mut final_level = final_config.levels.into_iter().next()
