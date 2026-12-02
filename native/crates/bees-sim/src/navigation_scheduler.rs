@@ -48,6 +48,8 @@ pub struct NavigationSchedulerStep {
     pub applied: usize,
     pub requeued: usize,
     pub stale_static_results_requeued: usize,
+    /// Jobs launched with updated animated terrain while an older search ran.
+    pub animated_static_overlap_launches: usize,
     pub redirected: usize,
     pub discarded: usize,
     pub busy_workers: usize,
@@ -226,11 +228,9 @@ impl NavigationScheduler {
     /// for this fixed frame. All completed worker results are handled before
     /// allocating fresh slots, exactly like Unity Pathfinder.Update.
     ///
-    /// A static geometry change blocks further dispatch until *existing*
-    /// workers finish. This matches Unity's static-layer rebuild barrier
-    /// and avoids applying a rebuilt clearance map into a live search.
-    /// Dynamic asteroid changes instead get a new immutable snapshot on
-    /// the next frame, even while older tasks continue using the prior one.
+    /// Structural static changes retain the source rebuild barrier. For
+    /// moving asteroids and animated static poses, fresh jobs use a new
+    /// immutable snapshot while older tasks finish on theirs.
     pub fn pump(
         &mut self,
         world: &mut CombatWorld,
@@ -250,13 +250,13 @@ impl NavigationScheduler {
         // animated static shapes and invalidated navigation workspaces.
         let geometry_epoch = world.navigation_geometry_epoch();
         let snapshot_frame = (fixed_frame, geometry_epoch);
+        let animated_static_changed = world.has_moving_static_navigation_obstacles() &&
+            self.snapshot_frame.is_none_or(|(_, epoch)| epoch != geometry_epoch);
         if self.static_geometry_revision != Some(static_geometry_revision) ||
-            static_geometry_dirty ||
-            world.has_moving_static_navigation_obstacles() &&
-                self.snapshot_frame.is_none_or(|(_, epoch)| epoch != geometry_epoch)
+            static_geometry_dirty && (!animated_static_changed ||
+                runtime.world_static_revision() != Some(static_geometry_revision))
         {
             self.pending_static_rebuild = true;
-            self.clearance_snapshot = None;
         }
         let mut step = NavigationSchedulerStep::default();
         self.drain_completed(world, &mut step)?;
@@ -304,7 +304,8 @@ impl NavigationScheduler {
         if self.clearance_snapshot.is_none() ||
             (moving_asteroids_present && self.snapshot_frame != Some(snapshot_frame)) ||
             self.snapshot_moving_asteroids_present != Some(moving_asteroids_present) ||
-            self.pending_static_rebuild {
+            animated_static_changed || self.pending_static_rebuild
+        {
             let refresh_static = static_geometry_dirty || world.static_navigation_needs_refresh(runtime);
             world.refresh_world_navigation(runtime, refresh_static, collision_asteroids_enabled)?;
             // A prior frame's buffer can be overwritten only when no
@@ -330,6 +331,7 @@ impl NavigationScheduler {
             .expect("snapshot created when workers can launch");
         let frame = runtime.map_frame();
         let static_revision = world.static_navigation_revision();
+        let overlapping_pose_update = animated_static_changed && self.busy_workers() > 0;
         for worker in &mut self.workers {
             if !worker.alive || worker.running.is_some() { continue; }
             let Some(request) = world.claim_next_path_job() else { break };
@@ -345,6 +347,7 @@ impl NavigationScheduler {
             }
             worker.running = Some((request, static_revision));
             step.launched += 1;
+            step.animated_static_overlap_launches += usize::from(overlapping_pose_update);
         }
         step.busy_workers = self.busy_workers();
         if step.busy_workers == 0 && world.has_waiting_path_jobs() {

@@ -418,6 +418,8 @@ pub struct NativeNavigationWorkerMeasurements {
     #[serde(default)]
     pub stale_static_results_requeued: u64,
     #[serde(default)]
+    pub animated_static_overlap_launches: u64,
+    #[serde(default)]
     pub redirected: u64,
     pub discarded: u64,
     pub clearance_refreshes: u64,
@@ -438,6 +440,7 @@ impl NativeNavigationWorkerMeasurements {
         self.completed += other.completed;
         self.requeued += other.requeued;
         self.stale_static_results_requeued += other.stale_static_results_requeued;
+        self.animated_static_overlap_launches += other.animated_static_overlap_launches;
         self.redirected += other.redirected;
         self.discarded += other.discarded;
         self.clearance_refreshes += other.clearance_refreshes;
