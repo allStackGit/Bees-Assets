@@ -159,7 +159,7 @@ function renderPage(html,runtime={}) {
         '</div>';
     const evaluationPanel='<div class="hub-standalone" id="hub-evaluation-service-controls">'+
         '<h3>Independent evaluation services</h3>'+
-        '<p class="muted">Set up missing frozen Nano/Micro suites and manage their timers here. '+
+        '<p class="muted">Manage the selected project’s installed independent evaluation services here. '+
         'Starting a timer schedules evaluations; Run now requests one immediate evaluation. '+
         'Stopping a timer does not stop training or interrupt a running evaluation.</p>'+
         '<div class="hub-controls">'+
@@ -191,6 +191,14 @@ function renderPage(html,runtime={}) {
             '#bees-controls,[data-hub-tab][data-project="bees"],'+
             '#hub-copy-bees-form,#hub-save-bees-draft{display:none!important}\n'+
             (runtime.bees_bridge_configured?'':'#hub-external-bees-controls{display:none!important}\n')+
+            'html:not([data-hub-selected-project="tinybrains"]):not([data-hub-selected-project="courier"]) #hub-evaluation-service-controls{display:none!important}\n'+
+            'html:not([data-hub-selected-project="tinybrains"]) #hub-local-evaluator-setup,'+
+            'html:not([data-hub-selected-project="tinybrains"]) #hub-local-evaluator-mini-source,'+
+            'html:not([data-hub-selected-project="tinybrains"]) #hub-local-evaluator-mini-setup,'+
+            'html:not([data-hub-selected-project="tinybrains"]) #hub-local-evaluator-history-source,'+
+            'html:not([data-hub-selected-project="tinybrains"]) #hub-local-evaluator-history-freeze,'+
+            'html:not([data-hub-selected-project="tinybrains"]) #hub-local-evaluator-map-results,'+
+            'html:not([data-hub-selected-project="courier"]) #hub-local-courier-evaluator-setup{display:none!important}\n'+
             '.hub-version{font-size:12px;font-weight:700;line-height:1.5;'+
             'max-width:400px;overflow-wrap:anywhere;color:#333}\n</style>')
         .replace('</header>',versionPanel+'</header>')
