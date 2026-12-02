@@ -1997,7 +1997,9 @@ where
         // Use the Level's finished-command list, not a second per-frame
         // scan of all player squads, to release source Lock On state.
         for finished in state.events.latest_finished_commands() {
-            state.metadata.player_command_finished(finished.owner);
+            if !state.events.commands().has_active(finished.owner) {
+                state.metadata.player_command_finished(finished.owner);
+            }
         }
         if !state.events.completed() {
             if let Some(dialogue) = &mut state.campaign_dialogue {

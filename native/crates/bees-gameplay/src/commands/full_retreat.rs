@@ -53,7 +53,11 @@ impl FullRetreatRun {
                 return Err(GameCommandError::InvalidSquad);
             }
             side = Some(ship.side);
-            if ship.ship_type == WARP_GATE_TYPE { continue; }
+            if ship.ship_type == WARP_GATE_TYPE ||
+                world.game_warp_participant_gate(member.ship_id).is_some_and(|gate|
+                    world.game_warp_participant_committed(member.ship_id, gate)) {
+                continue;
+            }
             if !world.ship_body(member.ship_id).is_some_and(|body| body.active) {
                 return Err(GameCommandError::InvalidSquad);
             }
@@ -84,11 +88,6 @@ impl FullRetreatRun {
                 if previous.is_none_or(|prior|
                     prior.gate_id != held || !prior.participants.contains(&id)) {
                     return Err(GameCommandError::InvalidSquad);
-                }
-                if held != gate_id && world.game_warp_participant_committed(id, held) {
-                    // The current order owns a departure already queued
-                    // for the next physics step.
-                    return Ok(None);
                 }
             }
         }
@@ -215,30 +214,31 @@ impl FullRetreatRun {
             !self.accounted_warps.insert(*ship_id) {
             return false;
         }
-        if world.ship(*ship_id).is_some_and(|ship|
-            matches!(ship.ship_type, DRONE_TYPE | STRIKER_TYPE)) {
-            self.earned_tsv = self.earned_tsv
-                .saturating_sub(i64::from(*preserved_tsv));
-        }
+        self.earned_tsv = retreat_tsv_after_warp(world, *ship_id, *preserved_tsv, self.earned_tsv);
         true
     }
 
-    /// A replacement inherits only same-gate/same-ship registrations.
-    /// Never cancel its pending fixed-step warps or the shared animation.
-    pub(super) fn release_all(
+    /// Hand pending departures to the completion receipt and release
+    /// only travelling ships that the successor did not take.
+    pub(super) fn release_travellers(
         &self, world: &mut CombatWorld, successor: Option<&Self>,
-    ) {
+    ) -> Vec<i64> {
+        let mut departing = Vec::new();
         for &id in &self.participants {
-            if successor.is_some_and(|next|
-                next.gate_id == self.gate_id &&
-                next.participants.contains(&id)) {
+            if world.game_warp_participant_gate(id) != Some(self.gate_id) {
                 continue;
             }
-            if world.game_warp_participant_gate(id) == Some(self.gate_id) {
+            if world.game_warp_participant_committed(id, self.gate_id) {
+                departing.push(id);
+            } else if successor.is_none_or(|next|
+                next.gate_id != self.gate_id || !next.participants.contains(&id)) {
                 world.release_game_warp_participant(id);
             }
         }
+        departing
     }
+
+    pub(super) fn gate_id(&self) -> i64 { self.gate_id }
 
     pub(super) fn advance(
         &mut self, world: &mut CombatWorld,
@@ -292,5 +292,16 @@ impl FullRetreatRun {
                 .finish_update(due);
         }
         Ok((None, callbacks))
+    }
+}
+
+pub(super) fn retreat_tsv_after_warp(
+    world: &CombatWorld, ship_id: i64, preserved_tsv: i32, tsv: i64,
+) -> i64 {
+    if world.ship(ship_id).is_some_and(|ship|
+        matches!(ship.ship_type, DRONE_TYPE | STRIKER_TYPE)) {
+        tsv.saturating_sub(i64::from(preserved_tsv))
+    } else {
+        tsv
     }
 }

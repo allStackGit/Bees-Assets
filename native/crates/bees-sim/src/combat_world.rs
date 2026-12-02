@@ -1298,6 +1298,7 @@ pub trait CombatRecoveryView {
     fn ship(&self, id: i64) -> Option<&CombatShip>;
     fn ship_body(&self, id: i64) -> Option<&ShipBody>;
     fn total_living_ships(&self) -> usize;
+    fn has_committed_game_warp(&self, ship_id: i64, gate_id: i64) -> bool;
 }
 
 impl CombatRecoveryView for CombatWorldRecoveryPrepared {
@@ -1310,6 +1311,10 @@ impl CombatRecoveryView for CombatWorldRecoveryPrepared {
     }
 
     fn total_living_ships(&self) -> usize { self.live_ship_total }
+
+    fn has_committed_game_warp(&self, ship_id: i64, gate_id: i64) -> bool {
+        self.snapshot.game_specials.pending_warps.contains(&(ship_id, gate_id))
+    }
 }
 
 impl CombatRecoveryView for CombatWorld {
@@ -1323,6 +1328,10 @@ impl CombatRecoveryView for CombatWorld {
 
     fn total_living_ships(&self) -> usize {
         CombatWorld::total_living_ships(self)
+    }
+
+    fn has_committed_game_warp(&self, ship_id: i64, gate_id: i64) -> bool {
+        self.game_warp_participant_committed(ship_id, gate_id)
     }
 }
 
@@ -2400,6 +2409,7 @@ impl CombatWorld {
         // exact recovered source ship identities; they must not migrate
         // to a reused slot or independently inferred nearby hull.
         let specials = &snapshot.game_specials;
+        let mut pending_warp_ships = HashSet::with_capacity(specials.pending_warps.len());
         let has_ship_type = |id: i64, kind: u8| {
             ship_by_id.get(&id).is_some_and(|&index|
                 snapshot.ships[index].ship_type == kind &&
@@ -2459,8 +2469,11 @@ impl CombatWorld {
                     .is_some_and(|session| session.contains_participant(ship))
             ) ||
             specials.pending_warps.iter().any(|&(ship, gate)|
-                specials.warp_by_ship.get(&ship) != Some(&gate)
-            ) ||
+                !pending_warp_ships.insert(ship) || specials.warp_by_ship.get(&ship) != Some(&gate) ||
+                !specials.warp_sessions.get(&gate)
+                    .is_some_and(|session| session.contains_committed(ship))
+            ) || specials.warp_sessions.values().map(|session| session.committed_count()).sum::<usize>()
+                != specials.pending_warps.len() ||
             specials.pending_player_scout_beacons.iter().any(|&id|
                 !has_ship_type(id, 18) || !specials.scouts.contains_key(&id)
             ) ||
@@ -6015,6 +6028,7 @@ impl CombatWorld {
         }
         if let Some(side) = self.surrendered_side {
             self.begin_weapon_rank_tick();
+            self.apply_pending_game_warps()?;
             // Unity Surrender calls Ship.Kill, not EndKill. Preserve all
             // physical death effects and permanent casualty attribution,
             // including stationary hulls, carriers and healing cascades.

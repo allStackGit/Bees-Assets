@@ -513,6 +513,8 @@ pub struct CommandMeasurements {
     pub scouting_beacons_dropped: u64,
     pub scouting_first_sightings: u64,
     pub full_retreat_warps: u64,
+    #[serde(default)]
+    pub full_retreat_deferred_completions: u64,
     /// Current lifecycle-owned commands requiring fresh friendly geometry.
     pub active_following: usize,
     /// Current lifecycle-owned FullRetreat commands needing warp settlement.
@@ -559,11 +561,21 @@ struct ActiveCommandCheckpoint {
     member_ids: Vec<i64>,
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeferredWarpSettlement {
+    finished: FinishedNativeCommand,
+    gate_id: i64,
+    ships: Vec<i64>,
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeCommandDirectorCheckpoint {
     schema_version: u32,
     active: Vec<ActiveCommandCheckpoint>,
+    #[serde(default)]
+    deferred_warp_settlements: Vec<DeferredWarpSettlement>,
     #[serde(default)]
     pending_squad_speeds: Vec<(SquadLifetime, f32)>,
     measurements: CommandMeasurements,
@@ -683,6 +695,8 @@ pub struct NativeSquadCommandDirector {
     /// Sorted by (level, squad, lifecycle), matching the deterministic
     /// native ordering while avoiding a per-frame key sort.
     active: BTreeMap<SquadLifetime, ActiveNativeCommand>,
+    /// A retired order still owns credit for its already accepted departures.
+    deferred_warp_settlements: Vec<DeferredWarpSettlement>,
     /// SetSquadSpeed writes ship speeds immediately. Level consumes the
     /// last squad-level speed write at its next ownership boundary.
     pending_squad_speeds: BTreeMap<SquadLifetime, f32>,
@@ -703,6 +717,7 @@ impl NativeSquadCommandDirector {
             active: self.active.iter().map(|(&owner, command)|
                 ActiveCommandCheckpoint::capture(owner, command),
             ).collect(),
+            deferred_warp_settlements: self.deferred_warp_settlements.clone(),
             pending_squad_speeds: self.pending_squad_speeds.iter()
                 .map(|(&owner, &speed)| (owner, speed)).collect(),
             measurements: self.measurements,
@@ -745,8 +760,20 @@ impl NativeSquadCommandDirector {
                 return Err(GameCommandError::InvalidCombatSnapshot);
             }
         }
+        let mut deferred_ships = HashSet::new();
+        for deferred in &checkpoint.deferred_warp_settlements {
+            let owner = deferred.finished.owner;
+            let squad = roster.get(owner).ok_or(GameCommandError::InvalidSquad)?;
+            if deferred.finished.selection.kind() != LocalCommandKind::FullRetreat ||
+                deferred.ships.is_empty() || deferred.ships.iter().any(|&ship|
+                    !deferred_ships.insert(ship) || !squad.members.contains(&ship) ||
+                    !world.has_committed_game_warp(ship, deferred.gate_id)) {
+                return Err(GameCommandError::InvalidCombatSnapshot);
+            }
+        }
         Ok(Self {
             active,
+            deferred_warp_settlements: checkpoint.deferred_warp_settlements,
             pending_squad_speeds,
             measurements: checkpoint.measurements,
             completed_scratch: Vec::new(),
@@ -994,11 +1021,22 @@ impl NativeSquadCommandDirector {
     ) {
         // Most training worlds have no FullRetreat command. Avoid
         // rescanning potentially large combat event buffers in that case.
-        if self.measurements.active_full_retreat == 0 { return; }
+        if self.measurements.active_full_retreat == 0 && self.deferred_warp_settlements.is_empty() {
+            return;
+        }
         for event in world.events() {
             let bees_sim::combat_world::CombatEvent::ShipWarped {
-                ship_id, ..
+                ship_id, gate_id, preserved_tsv, ..
             } = event else { continue; };
+            if let Some(deferred) = self.deferred_warp_settlements.iter_mut().find(|deferred|
+                deferred.gate_id == *gate_id && deferred.ships.contains(ship_id)) {
+                let tsv = deferred.finished.capability_command_tsv.unwrap_or_default();
+                deferred.finished.capability_command_tsv = Some(
+                    full_retreat::retreat_tsv_after_warp(world, *ship_id, *preserved_tsv, tsv),
+                );
+                self.measurements.full_retreat_warps += 1;
+                continue;
+            }
             let Some(owner) = owner_of_ship(*ship_id) else { continue; };
             let Some(retreat) = self.active.get_mut(&owner)
                 .and_then(|active| active.full_retreat.as_mut()) else {
@@ -1008,6 +1046,15 @@ impl NativeSquadCommandDirector {
                 self.measurements.full_retreat_warps += 1;
             }
         }
+    }
+
+    pub(crate) fn publish_deferred_warp_completions(&mut self, finished: &mut Vec<FinishedNativeCommand>) {
+        let ready = self.deferred_warp_settlements.len();
+        if ready == 0 { return; }
+        self.measurements.full_retreat_deferred_completions += ready as u64;
+        finished.extend(self.deferred_warp_settlements.drain(..).map(|entry| entry.finished));
+        // Settle predecessors before commands retired by this tick's deaths.
+        finished.rotate_right(ready);
     }
 
     /// Source GameState.RemoveShip releases an unavailable Heal member's
@@ -1847,10 +1894,6 @@ impl NativeSquadCommandDirector {
             .and_then(|old| old.heal.as_mut()) {
             previous.release_superseded(world, active.heal.as_ref());
         }
-        if let Some(previous) = self.active.get(&squad.owner)
-            .and_then(|prior| prior.full_retreat.as_ref()) {
-            previous.release_all(world, active.full_retreat.as_ref());
-        }
         // Both special commands select via Bomb weapons. Retain only
         // members still owning a Bomb command after atomic replacement.
         let retained_bomb_members: &[i64] =
@@ -1884,22 +1927,12 @@ impl NativeSquadCommandDirector {
             self.measurements.active_full_retreat -=
                 usize::from(previous.full_retreat.is_some());
         }
-        let superseded = replaced.map(|old| {
-            FinishedNativeCommand {
-                targeting: old.targeting,
-                targeting_targeted_enemy: old.targeting_eligible(),
-                owner: squad.owner, selection: old.selection,
-                cause: CommandFinishCause::Superseded,
-                shooting_targeted_enemy: old.preferred_weapon_enemy.is_some(),
-                capability_command_tsv: old.mining.as_ref()
-                    .map(|mining| mining.mined_tsv)
-                    .or_else(|| old.heal.as_ref().map(|heal| heal.earned_tsv))
-                    .or_else(|| old.full_retreat.as_ref()
-                        .map(|retreat| retreat.earned_tsv)),
-            }
-        });
+        self.measurements.superseded += u64::from(replaced.is_some());
+        let superseded = replaced.and_then(|old| finish_command(
+            world, &mut self.deferred_warp_settlements, squad.owner, old,
+            CommandFinishCause::Superseded, self.active[&squad.owner].full_retreat.as_ref(),
+        ));
         self.measurements.activated += 1;
-        self.measurements.superseded += u64::from(superseded.is_some());
         self.measurements.peak_active =
             self.measurements.peak_active.max(self.active.len());
         Ok(Activation::Applied {
@@ -2556,38 +2589,37 @@ impl NativeSquadCommandDirector {
                 if let Some(bombing) = active.bombing.as_ref() {
                     bombing.release_all(world);
                 }
-                if let Some(retreat) = active.full_retreat.as_ref() {
-                    retreat.release_all(world, None);
+                if let Some(receipt) = finish_command(
+                    world, &mut self.deferred_warp_settlements, owner, active, cause, None,
+                ) {
+                    finished.push(receipt);
+                } else {
+                    self.measurements.completed += 1;
                 }
-                finished.push(FinishedNativeCommand {
-                    targeting: active.targeting,
-                    targeting_targeted_enemy: active.targeting_eligible(),
-                    owner, selection: active.selection, cause,
-                    shooting_targeted_enemy: active.preferred_weapon_enemy.is_some(),
-                    capability_command_tsv: active.mining.as_ref()
-                        .map(|mining| mining.mined_tsv)
-                        .or_else(|| active.heal.as_ref().map(|heal| heal.earned_tsv))
-                        .or_else(|| active.full_retreat.as_ref()
-                            .map(|retreat| retreat.earned_tsv)),
-                });
             }
         }
         self.measurements.completed += finished.len() as u64;
         Ok(())
     }
 
+    pub(crate) fn unsettled_command_count(&self) -> usize {
+        self.active.len() + self.deferred_warp_settlements.len()
+    }
+
     /// A failed world cannot safely run more callbacks or claim its TSV.
-    /// Drain every origin without touching partially updated physics. Only
-    /// HiveMind origins carry server discard/reconciliation obligations.
+    /// Drain every origin without touching partially updated physics.
     pub(crate) fn take_failed_commands(
         &mut self,
     ) -> impl Iterator<Item = (SquadLifetime, NativeCommandSelection)> {
         let active = std::mem::take(&mut self.active);
         self.pending_squad_speeds.clear();
-        self.measurements.aborted += active.len() as u64;
+        let deferred = std::mem::take(&mut self.deferred_warp_settlements);
+        self.measurements.aborted += (active.len() + deferred.len()) as u64;
         self.measurements.active_following = 0;
         self.measurements.active_full_retreat = 0;
         active.into_iter().map(|(owner, command)| (owner, command.selection))
+            .chain(deferred.into_iter().map(|entry|
+                (entry.finished.owner, entry.finished.selection)))
     }
 
     /// Unity command finalization queues a fresh HiveMind request when the
@@ -2625,7 +2657,9 @@ impl NativeSquadCommandDirector {
             .and_then(|active| active.charge.as_ref()) {
             charge.release_all(world)?;
         }
-        let retired = self.active.remove(&owner).map(|mut active| {
+        let removed = self.active.remove(&owner);
+        let had_command = removed.is_some();
+        let retired = removed.and_then(|mut active| {
             self.measurements.active_following -=
                 usize::from(active.following.is_some());
             self.measurements.active_full_retreat -=
@@ -2636,29 +2670,38 @@ impl NativeSquadCommandDirector {
             if let Some(bombing) = active.bombing.as_ref() {
                 bombing.release_all(world);
             }
-            if let Some(retreat) = active.full_retreat.as_ref() {
-                retreat.release_all(world, None);
-            }
-            FinishedNativeCommand {
-                targeting: active.targeting,
-                targeting_targeted_enemy: active.targeting_eligible(),
-                owner, selection: active.selection,
-                cause,
-                shooting_targeted_enemy: active.preferred_weapon_enemy.is_some(),
-                capability_command_tsv: active.mining.as_ref()
-                    .map(|mining| mining.mined_tsv)
-                    .or_else(|| active.heal.as_ref().map(|heal| heal.earned_tsv))
-                    .or_else(|| active.full_retreat.as_ref()
-                        .map(|retreat| retreat.earned_tsv)),
-            }
+            finish_command(world, &mut self.deferred_warp_settlements, owner, active, cause, None)
         });
         if cause == CommandFinishCause::Superseded {
-            self.measurements.superseded += u64::from(retired.is_some());
+            self.measurements.superseded += u64::from(had_command);
         } else {
-            self.measurements.retired += u64::from(retired.is_some());
+            self.measurements.retired += u64::from(had_command);
         }
         Ok(retired)
     }
+}
+
+fn finish_command(
+    world: &mut CombatWorld, deferred: &mut Vec<DeferredWarpSettlement>, owner: SquadLifetime,
+    active: ActiveNativeCommand, cause: CommandFinishCause, next_retreat: Option<&FullRetreatRun>,
+) -> Option<FinishedNativeCommand> {
+    let finished = FinishedNativeCommand {
+        targeting: active.targeting,
+        targeting_targeted_enemy: active.targeting_eligible(),
+        owner, selection: active.selection, cause,
+        shooting_targeted_enemy: active.preferred_weapon_enemy.is_some(),
+        capability_command_tsv: active.mining.as_ref().map(|run| run.mined_tsv)
+            .or_else(|| active.heal.as_ref().map(|run| run.earned_tsv))
+            .or_else(|| active.full_retreat.as_ref().map(|run| run.earned_tsv)),
+    };
+    if let Some(retreat) = active.full_retreat {
+        let ships = retreat.release_travellers(world, next_retreat);
+        if !ships.is_empty() {
+            deferred.push(DeferredWarpSettlement { finished, gate_id: retreat.gate_id(), ships });
+            return None;
+        }
+    }
+    Some(finished)
 }
 
 /// Unity Guard.SetFinalize resets surviving members to Squad.MaxSpeed,

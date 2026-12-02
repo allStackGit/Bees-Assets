@@ -29,7 +29,8 @@ impl GameWarpGateSession {
     ) -> bool {
         self.elapsed.is_finite() && self.elapsed >= 0.0 &&
         self.waiting.is_subset(&self.participants) &&
-        self.committed.is_subset(&self.participants) &&
+        self.committed.is_subset(&self.waiting) &&
+        (self.committed.is_empty() || self.ready()) &&
         self.participants.iter().all(|id|
             by_ship.get(id) == Some(&gate_id)
         )
@@ -37,6 +38,14 @@ impl GameWarpGateSession {
 
     pub(super) fn contains_participant(&self, ship_id: i64) -> bool {
         self.participants.contains(&ship_id)
+    }
+
+    pub(super) fn contains_committed(&self, ship_id: i64) -> bool {
+        self.committed.contains(&ship_id)
+    }
+
+    pub(super) fn committed_count(&self) -> usize {
+        self.committed.len()
     }
 
     fn new() -> Self {

@@ -740,7 +740,7 @@ impl NativeLevelEventProcessor {
         if self.failed_commands_drained {
             return Ok(0);
         }
-        let active = self.commands.active_count();
+        let active = self.commands.unsettled_command_count();
         // An abort must be visible even when no HiveMind command exists:
         // otherwise an empty outbox could be mistaken for a valid rollout.
         Self::reserve_output_records(
@@ -2076,6 +2076,7 @@ impl NativeLevelEventProcessor {
             self.failed = true;
             return Err(NativeLevelEventError::Roster(error));
         }
+        self.commands.publish_deferred_warp_completions(&mut self.finished);
         // Preserve retirements across multi-step parallel rollout
         // windows. The shared WebSocket connection may not run until
         // after an entire world window completes. Late replies are
