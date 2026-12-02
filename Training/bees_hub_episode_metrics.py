@@ -1,11 +1,11 @@
-"""Incremental, job-local Unity episode measurements for native Hub jobs.
+"""Read each complete Unity episode once; publish only additive source counters.
 
-Only completed schema-1 training episodes are counted. Optional telemetry
-categories may be absent; their missing denominators are not treated as zero.
+Counters are cumulative within a reader epoch. The Hub owns interval
+formation, cross-machine aggregation, and all statistical analysis.
 """
-from collections import deque
 import json
 import math
+import secrets
 from pathlib import Path
 
 
@@ -18,21 +18,78 @@ def count(value):
 
 
 class EpisodeMetrics:
-    def __init__(self, root: Path, window=500):
+    def __init__(self, root: Path):
         self.root = root
-        self.window = window
-        self.episodes = deque(maxlen=window)
         self.positions = {}
         self.total = 0
+        self.epoch = secrets.randbits(39)
+        self.totals = {}
+
+    def add(self, key, value, unit="count"):
+        if value is None:
+            return
+        old = self.totals.get(key, {"value": 0, "unit": unit})
+        self.totals[key] = {"value": old["value"] + value, "unit": unit}
+
+    def consume(self, record):
+        if not isinstance(record, dict) or record.get("schema") != 1:
+            return
+        outcome = record.get("outcome")
+        duration = number(record.get("duration_s"))
+        if outcome not in ("bee", "human", "draw", "timeout") or duration is None:
+            return
+        self.total += 1
+        self.add("episodes", 1)
+        self.add("duration_sum", duration, "seconds")
+        for kind in ("bee", "human", "draw", "timeout"):
+            self.add(kind + ("_wins" if kind in ("bee", "human") else "_count"), int(outcome == kind))
+
+        for side in ("bee", "human"):
+            data = record.get(side)
+            if not isinstance(data, dict):
+                continue
+            def add(name, value, unit="count"):
+                self.add(side + "_" + name, value, unit)
+
+            def pair(values, field, samples, name, unit="count"):
+                numerator = (count if unit == "count" else number)(values.get(field))
+                denominator = count(values.get(samples))
+                if numerator is not None and denominator is not None:
+                    add(name + "_sum", numerator, unit)
+                    add(name + "_samples", denominator)
+
+            combat = data.get("combat")
+            if isinstance(combat, dict):
+                shots = count(combat.get("shots"))
+                if shots is not None:
+                    add("shots", shots)
+                    add("shot_episodes", 1)
+                    # Only unique damaging root projectiles support a true
+                    # hit fraction. Do not substitute damage-event counts.
+                    hits = count(data.get("projectiles_hit"))
+                    if hits is not None and hits <= shots:
+                        add("hits", hits)
+                        add("hit_shots", shots)
+                pair(combat, "missed_projectile_shots", "completed_projectile_shots", "miss")
+                pair(combat, "near_missed_projectile_shots_within_2",
+                     "completed_projectile_shots", "near_miss")
+
+            aim = data.get("aim")
+            if isinstance(aim, dict):
+                pair(aim, "error_sum_deg", "samples", "aim_error", "scalar")
+                pair(aim, "within_5deg", "samples", "aim_within_5")
+                pair(aim, "turret_aligned", "turret_alignment_samples", "alignment")
+                pair(aim, "shot_distance_sum", "shot_distance_samples", "shot_distance", "scalar")
+                for field in ("first_fire_distance", "first_hit_distance"):
+                    value = number(aim.get(field))
+                    if value is not None:
+                        add(field + "_sum", value, "scalar")
+                        add(field + "_samples", 1)
 
     def refresh(self):
-        # Separate file per Unity process/session, including rotated segments.
-        # Never ingest evaluation logs or logs from a previous job.
-        fresh = []
-        total = 0
-        paths = sorted(self.root.glob("BeesEpisode-*.jsonl"))
-        self.positions = {path: offset for path, offset in self.positions.items() if path in paths}
-        for path in paths:
+        # Per-process/session filenames are immutable except for appends.
+        # Do not reset the cursor and recount a truncated source file.
+        for path in sorted(self.root.glob("BeesEpisode-*.jsonl")):
             if path.is_symlink() or not path.is_file():
                 continue
             try:
@@ -40,9 +97,8 @@ class EpisodeMetrics:
                     offset = self.positions.get(path, 0)
                     handle.seek(0, 2)
                     if handle.tell() < offset:
-                        offset = 0
+                        continue
                     handle.seek(offset)
-                    # A partially written line is retried next poll.
                     end = offset + 2 * 1024 * 1024
                     while handle.tell() < end:
                         before = handle.tell()
@@ -51,7 +107,6 @@ class EpisodeMetrics:
                             break
                         if not line.endswith(b"\n"):
                             if len(line) > 1024 * 1024:
-                                # Discard an oversized record, not its next fragment.
                                 while line and not line.endswith(b"\n"):
                                     line = handle.readline(1024 * 1024 + 1)
                             else:
@@ -59,119 +114,13 @@ class EpisodeMetrics:
                                 break
                         else:
                             try:
-                                record = json.loads(line)
-                                if (isinstance(record, dict) and record.get("schema") == 1
-                                        and record.get("outcome") in ("bee", "human", "draw", "timeout")
-                                        and number(record.get("duration_s")) is not None):
-                                    fresh.append(record)
-                                    total += 1
-                                    if len(fresh) >= 2 * self.window:
-                                        fresh.sort(key=lambda item: str(item.get("utc", "")))
-                                        fresh = fresh[-self.window:]
+                                self.consume(json.loads(line))
                             except (ValueError, TypeError, UnicodeError):
                                 pass
-                    self.positions[path] = handle.tell()
+                        self.positions[path] = handle.tell()
             except OSError:
                 continue
-        self.total += total
-        # Unity emits UTC timestamps. Merge concurrent workers by completion time.
-        if fresh:
-            ordered = sorted([*self.episodes, *fresh],
-                             key=lambda record: str(record.get("utc", "")))
-            self.episodes = deque(ordered[-self.window:], maxlen=self.window)
-        return self.snapshot()
-
-    def snapshot(self):
-        rows = list(self.episodes)
-        if not rows:
-            return {}
-        result = {}
-
-        def emit(key, value, unit="scalar"):
-            if number(value) is not None and value <= 10**12:
-                result[key] = {"value": value, "unit": unit}
-
-        def ratio(key, numerator, denominator, unit="ratio"):
-            if denominator and (unit != "ratio" or numerator <= denominator):
-                emit(key, numerator / denominator, unit)
-
-        emit("training_completed_episodes", self.total, "count")
-        emit("training_episode_window", len(rows), "count")
-        for outcome in ("bee", "human", "draw", "timeout"):
-            n = sum(row["outcome"] == outcome for row in rows)
-            name = outcome + "_win" if outcome in ("bee", "human") else outcome
-            emit(name + "_count", n, "count")
-            ratio(name + "_rate", n, len(rows))
-        emit("mean_episode_duration_seconds",
-             sum(row["duration_s"] for row in rows) / len(rows), "seconds")
-
-        for side in ("bee", "human"):
-            def key(name):
-                return side + "_" + name
-
-            side_rows = [row[side] for row in rows if isinstance(row.get(side), dict)]
-            combats = [row for row in side_rows if isinstance(row.get("combat"), dict)]
-            aims = [row["aim"] for row in side_rows if isinstance(row.get("aim"), dict)]
-
-            def paired(records, numerator, denominator, name, unit="ratio", sample_name=None):
-                pairs = [(number(row.get(numerator)), count(row.get(denominator)))
-                         for row in records]
-                pairs = [(n, d) for n, d in pairs if n is not None and d is not None]
-                if pairs:
-                    samples = sum(d for _, d in pairs)
-                    ratio(key(name), sum(n for n, _ in pairs), samples, unit)
-                    emit(key(sample_name or name + "_samples"), samples, "count")
-
-            shot_rows = [row for row in combats if count(row["combat"].get("shots")) is not None]
-            if shot_rows:
-                shots = sum(row["combat"]["shots"] for row in shot_rows)
-                emit(key("shots"), shots, "count")
-                emit(key("shot_episode_samples"), len(shot_rows), "count")
-                ratio(key("shots_per_episode"), shots, len(shot_rows), "scalar")
-            hit_rows = []
-            for row in shot_rows:
-                combat = row["combat"]
-                hits = count(row.get("projectiles_hit"))
-                if hits is None:
-                    parts = [count(combat.get(k)) for k in
-                             ("turret_hits", "special_hits", "other_hits")]
-                    if all(v is not None for v in parts):
-                        hits = sum(parts)
-                if hits is not None:
-                    hit_rows.append((hits, combat["shots"]))
-            if hit_rows:
-                hits, shots = (sum(pair[i] for pair in hit_rows) for i in (0, 1))
-                emit(key("hits"), hits, "count")
-                emit(key("hit_sample_shots"), shots, "count")
-                ratio(key("hits_per_shot"), hits, shots, "scalar")
-                # Older splash-damage counts can exceed shots; preserve the
-                # effectiveness ratio above without inventing a probability.
-                ratio(key("hit_rate"), hits, shots)
-
-            data = [row["combat"] for row in combats]
-            for field, name in (("completed_projectile_shots", "completed_shots"),
-                                ("missed_projectile_shots", "missed_shots"),
-                                ("near_missed_projectile_shots_within_2", "near_misses")):
-                values = [count(row.get(field)) for row in data]
-                values = [v for v in values if v is not None]
-                if values:
-                    emit(key(name), sum(values), "count")
-            paired(data, "missed_projectile_shots", "completed_projectile_shots", "miss_rate")
-            paired(data, "near_missed_projectile_shots_within_2",
-                   "completed_projectile_shots", "near_miss_rate")
-            samples = [count(row.get("samples")) for row in aims]
-            samples = [v for v in samples if v is not None]
-            if samples:
-                emit(key("aim_samples"), sum(samples), "count")
-            paired(aims, "error_sum_deg", "samples", "mean_aim_error_deg", "scalar")
-            paired(aims, "within_5deg", "samples", "aim_within_5_rate")
-            paired(aims, "turret_aligned", "turret_alignment_samples", "turret_alignment_rate")
-            for field in ("first_fire_distance", "first_hit_distance"):
-                values = [number(row.get(field)) for row in aims]
-                values = [v for v in values if v is not None]
-                if values:
-                    emit(key("mean_" + field), sum(values) / len(values))
-                    emit(key(field + "_samples"), len(values), "count")
-            paired(aims, "shot_distance_sum", "shot_distance_samples",
-                   "mean_shot_distance", "scalar", "shot_distance_samples")
-        return result
+        # An empty but healthy source is distinguishable from no report.
+        return {"bees_raw_epoch": {"value": self.epoch, "unit": "count"},
+                "bees_raw_episodes": {"value": self.total, "unit": "count"},
+                **{"bees_raw_" + key: value for key, value in self.totals.items()}}
