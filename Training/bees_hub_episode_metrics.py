@@ -165,7 +165,7 @@ class EpisodeMetrics:
                 emit(key("aim_samples"), sum(samples), "count")
             paired(aims, "error_sum_deg", "samples", "mean_aim_error_deg", "scalar")
             paired(aims, "within_5deg", "samples", "aim_within_5_rate")
-            paired(aims, "turret_aligned", "samples", "turret_alignment_rate")
+            paired(aims, "turret_aligned", "turret_alignment_samples", "turret_alignment_rate")
             for field in ("first_fire_distance", "first_hit_distance"):
                 values = [number(row.get(field)) for row in aims]
                 values = [v for v in values if v is not None]
