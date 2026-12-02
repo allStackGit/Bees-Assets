@@ -81,6 +81,13 @@ pub struct NativeSourcePlayerInputs {
     pub ships: HashMap<i64, NativeSourceFormation>,
 }
 
+struct AuthoredRecoveryRoster {
+    ships: HashSet<i64>,
+    formations: HashSet<i64>,
+    agents: HashSet<i64>,
+    fleet: HashSet<i64>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PolicyOnlyMetadataError {
     MissingAgent(i64),
@@ -235,6 +242,7 @@ pub struct NativePolicyOnlyMetadata {
     queen_templates: HashMap<i64, Arc<NativeQueenTemplate>>,
     pub queen_controller_measurements: NativeQueenControllerMeasurements,
     player: NativeSourcePlayerInputs,
+    authored_recovery_roster: AuthoredRecoveryRoster,
     /// Original wave data remains available after deployment for save recovery.
     pub(crate) authored_reinforcements: Vec<Arc<crate::reinforcements::ReinforcementWave>>,
     pub(crate) reinforcements: std::collections::VecDeque<Arc<crate::reinforcements::ReinforcementWave>>,
@@ -341,7 +349,7 @@ impl NativePlayerSourceCheckpoint {
     fn prepare_restore(
         self,
         source: &NativeSourcePlayerInputs,
-        source_hivemind: &HashMap<SquadLifetime, bees_gameplay::level_host::NativeHiveMindSquadSource>,
+        source_formations: &HashSet<i64>,
     ) -> Result<(
         NativeSourcePlayerInputs,
         HashMap<SquadLifetime, bees_gameplay::level_host::NativeHiveMindSquadSource>,
@@ -349,7 +357,7 @@ impl NativePlayerSourceCheckpoint {
         use NativePolicySourceLedgerRestoreError as Error;
         if self.human_side != source.human_side ||
             self.has_obstacles != source.has_obstacles ||
-            source.ships.keys().any(|id| !self.ships.contains_key(id)) ||
+            source_formations.iter().any(|id| !self.ships.contains_key(id)) ||
             self.ships.iter().any(|(&id, formation)|
                 id <= 0 || !formation.offset.is_finite() || formation.clearance < 0
             ) {
@@ -359,8 +367,7 @@ impl NativePlayerSourceCheckpoint {
             .ok_or(Error::InvalidPlayerOwnership)?;
         let hivemind = restored_lifetime_map(self.hivemind_squads)
             .ok_or(Error::InvalidPlayerOwnership)?;
-        if source.squads.keys().any(|owner| !squads.contains_key(owner)) ||
-            source_hivemind.keys().any(|owner| !hivemind.contains_key(owner)) {
+        if hivemind.keys().any(|owner| !squads.contains_key(owner)) {
             return Err(Error::InvalidPlayerOwnership);
         }
         let mut commands = HashMap::with_capacity(self.commands.len());
@@ -383,7 +390,7 @@ impl NativePlayerSourceCheckpoint {
                 return Err(Error::InvalidPlayerOwnership);
             }
         }
-        if source.commands.keys().any(|owner| !commands.contains_key(owner)) ||
+        if squads.keys().any(|owner| !commands.contains_key(owner)) ||
             self.chasing.iter().any(|owner| !owner.valid() || !squads.contains_key(owner)) {
             return Err(Error::InvalidPlayerOwnership);
         }
@@ -577,12 +584,11 @@ impl NativePolicyOnlyMetadata {
             ) {
             return Err(Error::InvalidSide);
         }
-        if self.authored_ships.keys().any(|id|
+        let source = &self.authored_recovery_roster;
+        if source.ships.iter().any(|id|
             !saved.authored_ships.contains_key(id)
-        ) || self.agents.keys().any(|id|
+        ) || source.agents.iter().any(|id|
             !saved.agents.contains_key(id)
-        ) || self.effective_vision.keys().any(|id|
-            !saved.effective_vision.contains_key(id)
         ) || saved.authored_ships.iter().any(|(&id, source)|
             id <= 0 || !source.valid()
         ) || saved.effective_vision.len() != saved.authored_ships.len() ||
@@ -621,7 +627,7 @@ impl NativePolicyOnlyMetadata {
                     !saved.authored_ships.contains_key(&value)
                 )
             ) || saved.dynamic_policy_ships.iter().any(|id|
-                !saved.agents.contains_key(id)
+                source.ships.contains(id) || !saved.agents.contains_key(id)
             ) || saved.retired_policy_pending.iter().any(|id|
                 !saved.agents.get(id).is_some_and(|agent|
                     saved.dynamic_policy_ships.contains(id) ||
@@ -644,8 +650,8 @@ impl NativePolicyOnlyMetadata {
         {
             return Err(Error::InvalidPolicyAgents);
         }
-         let (player, hivemind_squads) = saved.player.prepare_restore(
-            &self.player, &self.hivemind_squads,
+        let (player, hivemind_squads) = saved.player.prepare_restore(
+            &self.player, &source.formations,
         )?;
         let known_queues: HashMap<_, _> = self.scripted_queues.iter()
             .map(|queue| (queue.owner, queue)).collect();
@@ -703,7 +709,9 @@ impl NativePolicyOnlyMetadata {
             }
             Some(pluto_combat_released)
         };
-        let fleet = self.fleet.prepare_restore(saved.fleet).map_err(Error::Fleet)?;
+        let fleet = self.fleet.prepare_restore_for_source(
+            saved.fleet, |id| source.fleet.contains(&id),
+        ).map_err(Error::Fleet)?;
         if saved.authored_ships.keys().any(|id| fleet.get(*id).is_none()) {
             return Err(Error::InvalidPolicyAgents);
         }
@@ -973,6 +981,12 @@ impl NativePolicyOnlyMetadata {
                 !player.squads.contains_key(owner)) {
             return Err(PolicyOnlyMetadataError::InvalidSource);
         }
+        let authored_recovery_roster = AuthoredRecoveryRoster {
+            ships: authored_ships.keys().copied().collect(),
+            formations: player.ships.keys().copied().collect(),
+            agents: agent_map.keys().copied().collect(),
+            fleet: fleet.source_ship_ids().collect(),
+        };
         Ok(Self {
             targeting_context: None, remote_player_side: None, activate_mining: None,
             activate_fog_of_war: None, hivemind_active: None, hivemind_initial_delay_seconds: None,
@@ -996,6 +1010,7 @@ impl NativePolicyOnlyMetadata {
             queen_templates: HashMap::new(),
             queen_controller_measurements: NativeQueenControllerMeasurements::default(),
             player,
+            authored_recovery_roster,
             authored_reinforcements: Vec::new(),
             reinforcements: std::collections::VecDeque::new(),
             reinforcement_wakeup: crate::reinforcements::ReinforcementWakeup::default(),
@@ -2302,11 +2317,15 @@ impl crate::runtime::NativeHostRecoverableMetadata for NativePolicyOnlyMetadata 
             .map_err(|_| "native authored source ledger failed recovery preflight")
     }
 
-    fn validate_staged_combat(
+    fn validate_staged_level(
         &self,
         prepared: &Self::Prepared,
-        combat: &dyn bees_sim::combat_world::CombatRecoveryView,
+        level: &bees_gameplay::level_rules::NativeLevelRecoveryPrepared,
     ) -> Result<(), &'static str> {
+        use bees_sim::combat_world::CombatRecoveryView;
+        let combat = level.staged_combat();
+        let roster = level.staged_roster();
+        let mut deferred_squads = HashSet::new();
         let mut pending = prepared.remaining_reinforcements.iter().peekable();
         for wave in &self.authored_reinforcements {
             let awaits_deployment = pending.peek().is_some_and(|next| Arc::ptr_eq(wave, next));
@@ -2314,8 +2333,16 @@ impl crate::runtime::NativeHostRecoverableMetadata for NativePolicyOnlyMetadata 
                 return Err("native reinforcement queue disagrees with recovered ship ownership");
             }
             if awaits_deployment {
+                deferred_squads.extend(wave.squad_owners());
                 pending.next();
             }
+        }
+        if roster.source_order().iter().chain(&deferred_squads).any(|owner|
+            !prepared.player.squads.contains_key(owner)
+        ) || prepared.player.squads.keys().any(|owner|
+            roster.get(*owner).is_none() && !deferred_squads.contains(owner)
+        ) {
+            return Err("native player commands do not match recovered squad ownership");
         }
         // Originally imported policy participants may be deferred. Only
         // source-created children, not-yet-retired dynamic controllers,
@@ -2328,17 +2355,20 @@ impl crate::runtime::NativeHostRecoverableMetadata for NativePolicyOnlyMetadata 
                 )
             )
         };
+        let source = &self.authored_recovery_roster;
         if prepared.dynamic_policy_ships.iter().any(|&id| !dynamic_agent(id)) ||
-            prepared.agents.keys().filter(|id| !self.agents.contains_key(id))
+            prepared.agents.keys().filter(|id| !source.agents.contains(id))
                 .any(|&id| !dynamic_agent(id)) ||
             prepared.authored_ships.keys().filter(|id|
-                !self.authored_ships.contains_key(id)
+                !source.ships.contains(id)
             ).any(|&id| combat.ship(id).is_none()) ||
             prepared.player.ships.keys().filter(|id|
-                !self.player.ships.contains_key(id)
-            ).any(|&id| combat.ship(id).is_none())
+                !source.formations.contains(id)
+            ).any(|&id| combat.ship(id).is_none()) ||
+            prepared.fleet.source_ship_ids().any(|id|
+                !source.fleet.contains(&id) && combat.ship(id).is_none())
         {
-            return Err("native source agents do not match recovered physical ships");
+            return Err("native source ship records do not match recovered physical ships");
         }
         Ok(())
     }

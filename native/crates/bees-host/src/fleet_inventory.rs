@@ -156,6 +156,17 @@ impl NativeFleetInventory {
     pub fn prepare_restore(
         &self, checkpoint: NativeFleetInventoryCheckpoint,
     ) -> Result<Self, NativeFleetRestoreError> {
+        self.prepare_restore_for_source(checkpoint, |id| self.entries.contains_key(&id))
+    }
+
+    pub(crate) fn source_ship_ids(&self) -> impl Iterator<Item = i64> + '_ {
+        self.entries.keys().copied()
+    }
+
+    pub(crate) fn prepare_restore_for_source(
+        &self, checkpoint: NativeFleetInventoryCheckpoint,
+        is_source_ship: impl Fn(i64) -> bool,
+    ) -> Result<Self, NativeFleetRestoreError> {
         use NativeFleetRestoreError as Error;
         if checkpoint.schema_version != 1 {
             return Err(Error::InvalidVersion);
@@ -189,6 +200,7 @@ impl NativeFleetInventory {
             restored.score_history_incomplete = true;
         }
         for (&ship, old) in &self.entries {
+            if !is_source_ship(ship) { continue; }
             let saved = restored.entries.get(&ship).ok_or(Error::MissingSourceShip)?;
             if old.has_persistent_fleet_value != saved.has_persistent_fleet_value {
                 return Err(Error::ChangedFleetOwnership);
@@ -197,8 +209,7 @@ impl NativeFleetInventory {
         if restored.entries.iter().any(|(&id, entry)|
             id <= 0 || entry.ship_id != id ||
             entry.minerals_mined_this_level < 0 ||
-            (!self.entries.contains_key(&id) &&
-                entry.has_persistent_fleet_value)
+            (entry.has_persistent_fleet_value && !is_source_ship(id))
         ) {
             return Err(Error::InvalidEntry);
         }

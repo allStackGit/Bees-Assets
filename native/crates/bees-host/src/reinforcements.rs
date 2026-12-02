@@ -157,6 +157,10 @@ impl ReinforcementWave {
         self.squads.iter().any(|squad| squad.owner == owner)
     }
 
+    pub(crate) fn squad_owners(&self) -> impl Iterator<Item = SquadLifetime> + '_ {
+        self.squads.iter().map(|squad| squad.owner)
+    }
+
     /// The exact deferred combat wave that releases Pluto II's HiveMind.
     pub(crate) fn is_pluto_combat_wave(&self) -> bool {
         matches!(self.due, ReinforcementDue::Event(

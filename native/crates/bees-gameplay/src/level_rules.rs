@@ -1205,6 +1205,10 @@ impl NativeLevelRecoveryPrepared {
     pub fn staged_combat(&self) -> &CombatWorldRecoveryPrepared {
         &self.combat
     }
+
+    pub fn staged_roster(&self) -> &crate::squads::NativeSquadRoster {
+        &self.events.roster
+    }
 }
 
 pub struct NativeLevelState<M, A> {

@@ -171,10 +171,10 @@ pub trait NativeHostRecoverableMetadata {
     fn prepare_metadata_recovery(
         &self, snapshot: serde_json::Value,
     ) -> Result<Self::Prepared, &'static str>;
-    fn validate_staged_combat(
+    fn validate_staged_level(
         &self,
         prepared: &Self::Prepared,
-        combat: &dyn bees_sim::combat_world::CombatRecoveryView,
+        level: &bees_gameplay::level_rules::NativeLevelRecoveryPrepared,
     ) -> Result<(), &'static str>;
     fn commit_metadata_recovery(&mut self, prepared: Self::Prepared);
 }
@@ -576,8 +576,8 @@ where
                 .map_err(|error| HostRecoveryError::Level { index, error })?;
             let metadata = world.state.metadata.prepare_metadata_recovery(metadata)
                 .map_err(|error| HostRecoveryError::Metadata { index, error })?;
-            world.state.metadata.validate_staged_combat(
-                &metadata, level.staged_combat(),
+            world.state.metadata.validate_staged_level(
+                &metadata, &level,
             ).map_err(|error| HostRecoveryError::Metadata { index, error })?;
             staged.push((clock, level, metadata));
         }

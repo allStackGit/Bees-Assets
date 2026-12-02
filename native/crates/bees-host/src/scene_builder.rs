@@ -461,6 +461,7 @@ impl NativeSceneAssets {
             combat.reserve_future_ship_id(id, side).map_err(NativeSceneBuildError::Combat)?;
         }
         install_ship_attachments(&mut combat, attachments)?;
+        combat.seal_authored_ship_recovery();
         if let Some(escort) = authored.episode.escort_status() {
             // The physics trigger and episode terminal share one target.
             combat.configure_escort_target(escort.escorted_ship_id)

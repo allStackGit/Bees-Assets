@@ -390,7 +390,7 @@ pub enum NativeLevelEventRecoveryError {
 /// alongside policy clocks before the authoritative CombatWorld transaction.
 pub(crate) struct NativeLevelEventRecoveryPrepared {
     next_tick: u64,
-    roster: NativeSquadRoster,
+    pub(crate) roster: NativeSquadRoster,
     commands: NativeSquadCommandDirector,
     episode: NativeEpisodeRewardCoordinator,
     group: Option<NativeGroupRewardDelivery>,

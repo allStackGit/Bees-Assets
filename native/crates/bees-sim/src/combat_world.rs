@@ -1049,6 +1049,13 @@ struct AuthoredObstacleRecovery {
     lethal: bool,
 }
 
+struct AuthoredShipRecovery {
+    count: usize,
+    scout_beacons: HashMap<i64, ScoutBeaconSpec>,
+    queens: BTreeMap<i64, QueenRuntime>,
+    special_weapons: BTreeMap<i64, NativeSpecialWeaponSpec>,
+}
+
 pub struct CombatWorld {
     physics: KinematicPhysics,
     projectile_assets: Arc<ProjectileAssetCatalog>,
@@ -1058,6 +1065,7 @@ pub struct CombatWorld {
     // Side-indexed sets keep terminal checks O(1) even for large waves.
     reserved_ship_ids: HashMap<i32, HashSet<i64>>,
     ships: Vec<CombatShip>,
+    authored_ship_recovery: Option<AuthoredShipRecovery>,
     /// Actual live MapObjects: paired with ObstacleBody collider slots in
     /// the same KinematicPhysics world, not perception-only replicas.
     map_objects: HashMap<i64, CombatMapObject>,
@@ -1371,6 +1379,7 @@ impl CombatWorld {
             next_entity_id: 1,
             reserved_ship_ids: HashMap::new(),
             ships: Vec::new(),
+            authored_ship_recovery: None,
             map_objects: HashMap::new(),
             authored_obstacle_recovery: HashMap::new(),
             range_visible_map_objects: HashSet::new(),
@@ -1817,6 +1826,17 @@ impl CombatWorld {
         self.tracked_order_measurements
     }
 
+    /// Capture the authored roster after scene assembly, before runtime ships can join.
+    pub fn seal_authored_ship_recovery(&mut self) {
+        self.authored_ship_recovery.get_or_insert_with(|| AuthoredShipRecovery {
+            count: self.ships.len(),
+            scout_beacons: self.scout_beacon_specs.clone(),
+            queens: self.game_queens.clone(),
+            special_weapons: self.special_weapons.iter()
+                .map(|(&id, contacts)| (id, contacts.source_spec())).collect(),
+        });
+    }
+
     /// Capture these actual CombatWorld owners at a fixed-tick boundary.
     /// Callers must also checkpoint the other CombatWorld/Level ownership
     /// before claiming that the battle is recoverable.
@@ -1989,20 +2009,19 @@ impl CombatWorld {
         let authored_spawn = self.source_spawn_configuration_checkpoint();
         let recovered_spawn = &snapshot.source_spawn_configuration;
         if recovered_spawn.full_asteroid_stage != authored_spawn.full_asteroid_stage ||
-            recovered_spawn.fragments != authored_spawn.fragments ||
-            authored_spawn.scout_beacon_specs.iter().any(|(&id, spec)|
-                recovered_spawn.scout_beacon_specs.get(&id) != Some(spec)
-            ) {
+            recovered_spawn.fragments != authored_spawn.fragments {
             return Err(CombatWorldError::InvalidRecoveryCheckpoint);
         }
         let physics = self.physics.restored_for_same_geometry(snapshot.physics.take()
             .ok_or(CombatWorldError::InvalidRecoveryCheckpoint)?)?;
+        let authored_count = self.authored_ship_recovery.as_ref()
+            .map_or(self.ships.len(), |source| source.count);
         // Scene construction installs the immutable authored starting
         // roster. Reinforcements, Queen/Scout children and projectile or
         // asteroid pools append new slots during play. Their exact saved
         // shapes and lifecycle order are already owned by physics.
         if physics.ships().len() != snapshot.ships.len() ||
-            snapshot.ships.len() < self.ships.len() ||
+            snapshot.ships.len() < authored_count ||
             physics.projectiles().len() != snapshot.projectiles.len() ||
             physics.obstacles().len() != snapshot.obstacles.len() ||
             physics.ships().iter().zip(&snapshot.ships)
@@ -2010,7 +2029,7 @@ impl CombatWorld {
             // Only the originally constructed source hulls have a
             // reference geometry here. Runtime offspring are validated
             // from the same saved physical slots and spawn metadata.
-            physics.ships().iter().zip(self.physics.ships())
+            physics.ships().iter().zip(&self.physics.ships()[..authored_count])
                 .any(|(restored, source)|
                     !restored.matches_source_geometry(source)
                 ) ||
@@ -2024,7 +2043,7 @@ impl CombatWorld {
         // Ship slots are append-only. Terrain slots can be recycled, so
         // validate their authored shapes and prop configuration by entity ID.
         if snapshot.next_entity_id <= 0 ||
-            snapshot.ships.iter().zip(&self.ships).any(|(saved, current)|
+            snapshot.ships.iter().zip(&self.ships[..authored_count]).any(|(saved, current)|
                 saved.entity_id != current.entity_id ||
                 saved.side != current.side ||
                 saved.ship_type != current.ship_type
@@ -2079,7 +2098,16 @@ impl CombatWorld {
         {
             return Err(CombatWorldError::InvalidRecoveryCheckpoint);
         }
-        if snapshot.source_spawn_configuration.scout_beacon_specs.iter().any(
+        let live = |id| ship_by_id.get(&id).is_some_and(|&index|
+            physics.ships()[index].active && !snapshot.ships[index].vitals.is_dead());
+        let source_scouts = self.authored_ship_recovery.as_ref()
+            .map_or(&self.scout_beacon_specs, |source| &source.scout_beacons);
+        if source_scouts.iter().any(|(&id, spec)|
+            match recovered_spawn.scout_beacon_specs.get(&id) {
+                Some(saved) => saved != spec,
+                None => live(id),
+            }
+        ) || recovered_spawn.scout_beacon_specs.iter().any(
             |(&id, spec)| !spec.valid() ||
                 ship_by_id.get(&id).is_none_or(|&index|
                     snapshot.ships[index].ship_type != scout::SCOUT_TYPE
@@ -2242,23 +2270,21 @@ impl CombatWorld {
         }
         // Bomb, Charge and proximity contact memory must continue from
         // the original authored weapon, not a newly generated range.
-        if self.special_weapons.iter().any(|(&ship_id, source)| {
-            // The destination scene still contains authored prefabs for
-            // ships that the checkpoint has already killed. Those dead
-            // owners correctly have no restored trigger cache. A live
-            // authored ship must still restore its exact source weapon.
-            let live = ship_by_id.get(&ship_id).is_some_and(|&index|
-                !snapshot.ships[index].vitals.is_dead() &&
-                physics.ships()[index].active);
-            live && snapshot.special_weapons.get(&ship_id)
-                .is_none_or(|restored| !restored.matches_source(source))
+        let source_special = |id| match &self.authored_ship_recovery {
+            Some(source) => source.special_weapons.get(&id).copied(),
+            None => self.special_weapons.get(&id).map(|contacts| contacts.source_spec()),
+        };
+        if snapshot.ships[..authored_count].iter().any(|ship| {
+            let id = ship.entity_id;
+            live(id) && source_special(id).is_some_and(|source|
+                snapshot.special_weapons.get(&id)
+                    .is_none_or(|restored| restored.source_spec() != source))
         }) || snapshot.special_weapons.iter().any(|(&ship_id, contacts)| {
                 let Some(&index) = ship_by_id.get(&ship_id) else {
                     return true;
                 };
                 !contacts.valid_recovery(snapshot.ships[index].ship_type) ||
-                self.special_weapons.get(&ship_id)
-                    .is_some_and(|source| !contacts.matches_source(source))
+                source_special(ship_id).is_some_and(|source| contacts.source_spec() != source)
             }) ||
             snapshot.special_body_entries.iter().any(|&(owner, target)|
                 target <= 0 || !snapshot.special_weapons.contains_key(&owner) ||
@@ -2346,6 +2372,11 @@ impl CombatWorld {
         // Queen waves use authored immutable templates, never serialized
         // new copies of assets. Both delayed waves and their source
         // registration order survive a native game/headless restart.
+        let source_queens = self.authored_ship_recovery.as_ref()
+            .map_or(&self.game_queens, |source| &source.queens);
+        if source_queens.keys().any(|&id| live(id) && !snapshot.queens.contains_key(&id)) {
+            return Err(CombatWorldError::InvalidRecoveryCheckpoint);
+        }
         let mut game_queens = BTreeMap::new();
         for (&queen_id, saved) in &snapshot.queens {
             if !ship_by_id.contains_key(&queen_id) ||
@@ -2355,7 +2386,7 @@ impl CombatWorld {
             // Initial Queens must match their loaded authored source.
             // Deferred Queens have no startup runtime: their saved
             // immutable minion template is validated and reused.
-            let recovered = if let Some(authored) = self.game_queens.get(&queen_id) {
+            let recovered = if let Some(authored) = source_queens.get(&queen_id) {
                 authored.prepare_restore(saved)
             } else {
                 QueenRuntime::restore_deferred_source(saved)

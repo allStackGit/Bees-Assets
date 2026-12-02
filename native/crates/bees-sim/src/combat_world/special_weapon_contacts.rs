@@ -68,8 +68,8 @@ impl SpecialWeaponContacts {
         self.charge.ids().len() + self.proximity.ids().len()
     }
 
-    pub(super) fn matches_source(&self, source: &Self) -> bool {
-        self.spec == source.spec
+    pub(super) fn source_spec(&self) -> NativeSpecialWeaponSpec {
+        self.spec
     }
 
     pub(super) fn valid_recovery(&self, ship_type: u8) -> bool {
