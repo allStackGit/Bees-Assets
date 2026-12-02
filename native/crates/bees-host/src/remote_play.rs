@@ -1874,6 +1874,7 @@ impl NativeRemotePlay {
                                 "episode_revision": claimed_revision,
                                 "ship_id": ship_id, "processed": false, "tick": null,
                                 "stats": null, "in_combat": null,
+                                "career": null,
                                 "minerals_mined_this_level": null,
                             }));
                             self.measurements.ship_inspection_replies += 1;
@@ -2528,12 +2529,16 @@ impl NativeRemotePlay {
                     (requested_world, requested_revision) == episode &&
                     view.combat.ship(ship_id).is_some_and(|ship|
                         !ship.vitals.is_dead() && ship.side == side) &&
+                    view.combat.ship_body(ship_id).is_some_and(|body| body.active) &&
                     view.roster.owning_squad(ship_id)
                         .is_some_and(|owner| owns_player_side(view, owner, side));
                 let stats = permitted.then(||
                     view.player_authority.player_ship_battle_statistics(ship_id)
                 ).flatten();
                 let minerals = stats.and_then(|item| item.minerals_mined_this_level);
+                let career = if permitted {
+                    view.campaign_fleet_careers.and_then(|fleet| fleet.get(&ship_id))
+                } else { None };
                 let in_combat = permitted.then(||
                     view.combat.ship_in_combat(ship_id)
                 ).flatten();
@@ -2546,6 +2551,7 @@ impl NativeRemotePlay {
                     "processed": permitted,
                     "tick": view.tick,
                     "stats": stats,
+                    "career": career,
                     "in_combat": in_combat,
                     "minerals_mined_this_level": minerals,
                 }));

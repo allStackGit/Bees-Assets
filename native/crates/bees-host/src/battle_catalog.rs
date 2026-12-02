@@ -10,7 +10,7 @@ use bees_host::unity_scene_snapshot::{NativePurchasedShip, NativeCreatedSquad, N
 use serde_json::{json, Value};
 
 use super::{invalid, CampaignOutcome, CampaignFleetShipOutcome};
-use bees_host::fleet_inventory::{NativeFleetCombatStats, NativePlayerMatchCounts};
+use bees_host::fleet_inventory::{NativeFleetCareerHistory, NativeFleetCombatStats, NativePlayerMatchCounts};
 
 /// Exclusive campaign owner for the native menu, headless missions and
 /// all fleet edits. A stable OS lock survives as a pathname, but ownership
@@ -644,6 +644,32 @@ struct MissionProgress {
 }
 
 impl CampaignProgress<'_> {
+    pub(super) fn fleet_inspection_history(&self, side: i32) -> NativeFleetCareerHistory {
+        let mut history = NativeFleetCareerHistory {
+            complete: self.battles_without_fleet_data == 0,
+            ships: Default::default(),
+        };
+        for (&id, record) in &self.fleet {
+            if record.side != side { continue; }
+            let mut career = history.new_ship(id);
+            career.name = self.fleet_names.get(&id).cloned();
+            career.battles_fought = history.complete.then_some(record.battles_fought);
+            career.battles_won = history.complete.then_some(record.battles_won);
+            career.minerals_mined = history.complete.then_some(record.minerals_mined);
+            career.combat = (history.complete && record.combat_history_complete)
+                .then_some(record.combat);
+            history.ships.insert(id, career);
+        }
+        // Renaming a fresh source hull can precede its first battle receipt.
+        for (&id, name) in &self.fleet_names {
+            if self.fleet.contains_key(&id) { continue; }
+            let mut career = history.new_ship(id);
+            career.name = Some(name.clone());
+            history.ships.insert(id, career);
+        }
+        history
+    }
+
     pub(super) fn seed_unity_fleet(&mut self, baseline: &super::unity_fleet_progress::FleetBaseline) {
         if let Some(opening) = &baseline.opening {
             self.banked_minerals = opening.balance;

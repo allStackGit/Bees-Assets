@@ -22,7 +22,7 @@ use bees_host::runtime::{NativeHostRuntime, NativeHostSocketEvent};
 use bees_host::checkpoint_file::{NativeHostCheckpointFile, persist_new_json};
 use bees_host::source_command_scheduler::{NativeSourceCommandScheduler, NativeSourceCommandSchedulerCheckpoint};
 use bees_host::policy_only_metadata::NativePolicyOnlyMetadata;
-use bees_host::fleet_inventory::NativeFleetCombatStats;
+use bees_host::fleet_inventory::{NativeFleetCareerHistory, NativeFleetCombatStats};
 use bees_host::notification_file::{DurableDiagnosticNotifications, EpisodeEvaluationContext, NativeDiagnosticMeasurements, recover_command_outcomes};
 use bees_host::policy_process::{PolicyProcessError, ResidentPolicyProcess};
 use bees_host::policy_action_trace::{PolicyActionPlayback, PolicyActionRecorder};
@@ -2260,6 +2260,7 @@ struct CampaignMission<'a> {
     mission_id: &'a str,
     player_side: i32,
     deployed_squads: Option<&'a [i64]>,
+    fleet_inspection: Option<&'a NativeFleetCareerHistory>,
     /// Source-authorized original Codex classes at this battle's start.
     codex_known: Option<&'a [u8]>,
     /// Frozen source character-contact state at battle start. None means
@@ -2320,6 +2321,8 @@ struct CampaignReplaySetup {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     deployed_squads: Option<Vec<i64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    fleet_inspection: Option<NativeFleetCareerHistory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     codex_known: Option<Vec<u8>>,
     #[serde(default)]
     met_scientists: Option<bool>,
@@ -2377,6 +2380,7 @@ impl CampaignReplaySetup {
             mission_id: mission.mission_id.to_owned(),
             player_side: mission.player_side,
             deployed_squads: mission.deployed_squads.map(<[i64]>::to_vec),
+            fleet_inspection: mission.fleet_inspection.cloned(),
             codex_known: mission.codex_known.map(<[u8]>::to_vec),
             met_scientists: mission.met_scientists,
             record_fleet_stats: mission.record_fleet_stats,
@@ -2455,6 +2459,7 @@ impl CampaignReplaySetup {
             mission_id: &self.mission_id,
             player_side: self.player_side,
             deployed_squads: self.deployed_squads.as_deref(),
+            fleet_inspection: self.fleet_inspection.as_ref(),
             codex_known: self.codex_known.as_deref(),
             met_scientists: self.met_scientists,
             record_fleet_stats: self.record_fleet_stats,
@@ -4792,11 +4797,15 @@ fn launch_catalog_battle(
                     invalid("Neptune salvage FleetShip identities exhausted"))
         }).transpose()?;
     let codex_known = catalog.codex_known_types(&progress);
+    let fleet_inspection = entry.mission.as_ref()
+        .filter(|_| interactive || env::var_os("BEES_NATIVE_REMOTE_LISTEN").is_some())
+        .map(|mission| progress.fleet_inspection_history(mission.player_side));
     let mission = catalog.campaign_id.as_deref().zip(entry.mission.as_ref())
         .map(|(campaign_id, mission)| CampaignMission {
             fish_tank_target,
             campaign_id, mission_id: &mission.id, player_side: mission.player_side,
             deployed_squads: None,
+            fleet_inspection: fleet_inspection.as_ref(),
             codex_known: codex_known.as_deref(),
             met_scientists: mission.met_scientists_after.as_deref()
                 .map(|earlier| progress.completed(earlier)),
@@ -13820,6 +13829,17 @@ fn run_battle(
     let remote_map_background = source_levels[0].map_background;
     let remote_camera_zoom = source_levels[0].camera_zoom;
     let remote_edge_scrolling = source_levels[0].camera_edge_scrolling;
+    let fleet_careers = mission.and_then(|owner| {
+        let history = owner.fleet_inspection?;
+        let source = &source_levels[0];
+        Some(source.entities.iter().filter_map(|entity| match entity {
+            NativeAuthoredEntity::Ship(ship) if ship.side == owner.player_side &&
+                source.fleet.get(ship.entity_id).is_some_and(|entry| entry.has_persistent_fleet_value) =>
+                ship.fleet_ship_id.filter(|id| *id > 0)
+                    .map(|id| (ship.entity_id, history.for_ship(id))),
+            _ => None,
+        }).collect())
+    });
     #[cfg(feature = "client")]
     let client_zoom_limits: Vec<_> =
         source_levels.iter().map(|scene| scene.camera_zoom).collect();
@@ -14257,6 +14277,7 @@ fn run_battle(
     let mut host = assets.build_imported_policy_runtime(
         launches, model, connection, sink,
     ).map_err(|error| contextual("native Level construction", error))?;
+    host.set_campaign_fleet_careers(fleet_careers);
     if let Some(workers) = navigation_workers {
         for index in 0..config.levels.len() {
             host.edit_level(index, |state, _| {

@@ -353,6 +353,7 @@ pub struct NativeHostRuntime<M, A, B, S> {
     connection: DurableHiveMindConnection,
     sink: S,
     sampler: NativeStatusSampler,
+    campaign_fleet_careers: Option<std::collections::HashMap<i64, crate::fleet_inventory::NativeFleetCareerStats>>,
 }
 
 /// Hot policy changes are separate from PPO hyperparameter changes. A
@@ -425,6 +426,7 @@ where
         Ok(Self {
             simulation, driver, model, connection, sink,
             sampler: NativeStatusSampler::new(baseline),
+            campaign_fleet_careers: None,
         })
     }
 
@@ -2017,6 +2019,12 @@ where
         self.connection.queue_outcomes(batch)
     }
 
+    pub fn set_campaign_fleet_careers(
+        &mut self, careers: Option<std::collections::HashMap<i64, crate::fleet_inventory::NativeFleetCareerStats>>,
+    ) {
+        self.campaign_fleet_careers = careers;
+    }
+
     /// Borrow one immutable, live World for rendering. Only the actual
     /// active combat/physics bodies are exposed, with their exact original
     /// IDs/poses. The borrow prevents stepping or resetting this world
@@ -2051,6 +2059,7 @@ where
                 .and_then(|dialogue| dialogue.pluto_gunship_command_handoff()),
             campaign_score: world.state.metadata.campaign_score_snapshot(),
             campaign_codex: world.state.metadata.campaign_codex_classes(),
+            campaign_fleet_careers: self.campaign_fleet_careers.as_ref(),
             player_match_counts: world.state.metadata.player_match_counts(),
             player_loss_types: world.state.metadata.player_loss_types(),
             player_minerals_mined: world.state.metadata.player_minerals_mined(),

@@ -316,6 +316,7 @@ pub struct NativeRenderWorldView<'a> {
     pub campaign_score: Option<(i32, i64)>,
     /// Original progression rights, borrowed from the live source Level.
     pub campaign_codex: Option<(i32, &'a [bool; bees_sim::ship_assets::SHIP_TYPE_COUNT])>,
+    pub(crate) campaign_fleet_careers: Option<&'a std::collections::HashMap<i64, crate::fleet_inventory::NativeFleetCareerStats>>,
     /// Source GameState summary (ships lost, safely returned, credited
     /// kills); owned by the same checkpoint as live physical combat.
     pub player_match_counts: Option<(u64, u64, u64)>,

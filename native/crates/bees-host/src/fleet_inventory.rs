@@ -6,7 +6,7 @@
 //! conflated; the common reward coordinator demands the values by ship ID.
 //! One registration per actual source ship, no per-step scans or telemetry.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use bees_gameplay::level_rules::NativeLevelRewardMetadata;
 use bees_sim::rl_shaping::DamageRewardMetadata;
 use bees_sim::combat_world::{CombatEvent, CombatWorld};
@@ -63,6 +63,44 @@ pub struct NativeFleetCombatStats {
     pub scout_beacons_deployed: u64,
     #[serde(default)]
     pub queen_minions_spawned: u64,
+}
+
+/// Committed career values at battle start. A partial historical ledger
+/// can still identify a hull without presenting its missing totals as zero.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeFleetCareerStats {
+    pub fleet_ship_id: i64,
+    pub name: Option<String>,
+    pub battles_fought: Option<u64>,
+    pub battles_won: Option<u64>,
+    pub combat: Option<NativeFleetCombatStats>,
+    pub minerals_mined: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeFleetCareerHistory {
+    pub complete: bool,
+    pub ships: BTreeMap<i64, NativeFleetCareerStats>,
+}
+
+impl NativeFleetCareerHistory {
+    pub fn for_ship(&self, id: i64) -> NativeFleetCareerStats {
+        self.ships.get(&id).cloned().unwrap_or_else(|| self.new_ship(id))
+    }
+
+    pub fn new_ship(&self, id: i64) -> NativeFleetCareerStats {
+        NativeFleetCareerStats {
+            fleet_ship_id: id, name: None,
+            battles_fought: self.complete.then_some(0),
+            battles_won: self.complete.then_some(0),
+            combat: self.complete.then_some(NativeFleetCombatStats {
+                source_kills: Some(0), ..NativeFleetCombatStats::default()
+            }),
+            minerals_mined: self.complete.then_some(0),
+        }
+    }
 }
 
 /// Original GameState's per-match player death and departure counters.

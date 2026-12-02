@@ -25,7 +25,7 @@ use serde_json::{json, Value};
 use super::{NativeCamera, NativeSoftwareRenderer, NativeControls, WorldMoveDrag, text};
 use super::codex::{native_codex, codex_lines};
 use super::minimap::MiniMapLayout;
-use super::software::{draw_manual_fire_cursor, draw_movement_marker, RemoteShipArt};
+use super::software::{append_fleet_career, draw_manual_fire_cursor, draw_movement_marker, RemoteShipArt};
 use super::tactical_hud::{HudAction, HudRect, ACTIONS, CONTEXT_ATTACK_RADIUS_SQUARED,
     DESTINATION_MARKER_RADIUS_PIXELS, battle_marker_color, shooting_hit, shooting_rect};
 use bees_hivemind::protocol::SHOOTING_STRATEGIES;
@@ -697,6 +697,15 @@ impl RemoteVisual {
     }
 }
 
+struct ShipInspectionResult {
+    target: (u64, u64, i64),
+    stats: Option<Value>,
+    career: Option<crate::fleet_inventory::NativeFleetCareerStats>,
+    minerals: Option<i64>,
+    sample_tick: u64,
+    in_combat: Option<bool>,
+}
+
 struct PeerClient {
     socket: RemoteSocket,
     incoming: Vec<u8>,
@@ -741,7 +750,7 @@ struct PeerClient {
     /// At most one outstanding UI-only inspection on this authenticated
     /// socket. The full fleet never enters the projected world snapshot.
     inspection_pending: Option<(u64,u64,i64,u64)>,
-    inspection_result: Option<(u64,u64,i64,Option<Value>,Option<i64>,u64,Option<bool>)>,
+    inspection_result: Option<ShipInspectionResult>,
     pause_episode: Option<(u64,u64)>,
     authenticated: bool,
     connected: bool,
@@ -1448,6 +1457,17 @@ impl PeerClient {
                         Some(value.clone())
                     } else { None };
                     let minerals=message["minerals_mined_this_level"].as_i64();
+                    let career = if processed && !message["career"].is_null() {
+                        let career: crate::fleet_inventory::NativeFleetCareerStats =
+                            serde_json::from_value(message["career"].clone())?;
+                        if career.fleet_ship_id <= 0 ||
+                            career.battles_won.zip(career.battles_fought)
+                                .is_some_and(|(won, fought)| won > fought)
+                        {
+                            return Err(invalid("invalid authenticated FleetShip career").into());
+                        }
+                        Some(career)
+                    } else { None };
                     let in_combat=if processed {
                         if !message["in_combat"].is_null() &&
                             message["in_combat"].as_bool().is_none()
@@ -1461,9 +1481,9 @@ impl PeerClient {
                             invalid("authenticated ship inspection lacks a simulation tick"))?
                     } else { 0 };
                     self.inspection_pending=None;
-                    self.inspection_result=Some((
-                        world,revision,ship,stats,minerals,sample_tick,in_combat,
-                    ));
+                    self.inspection_result = Some(ShipInspectionResult {
+                        target: (world, revision, ship), stats, career, minerals, sample_tick, in_combat,
+                    });
                     self.metrics.inspection_receipts+=1;
                 }
                 Some("input_result") => {
@@ -5630,8 +5650,8 @@ pub fn connect_remote_with_trust(
                     .filter(|dt|dt.is_finite() && *dt>0.0)
                     .map(|dt|(1.0/dt).ceil().max(1.0) as u64).unwrap_or(50);
                 let fresh=peer.inspection_result.as_ref().is_some_and(|value|
-                    (value.0,value.1,value.2)==(world,revision,id) &&
-                    current_tick < value.5.saturating_add(refresh_after));
+                    value.target == (world, revision, id) &&
+                    current_tick < value.sample_tick.saturating_add(refresh_after));
                 if !fresh && peer.inspection_pending.is_none() {
                     let request=peer.next_request;
                     let frame=json!({
@@ -5689,18 +5709,21 @@ pub fn connect_remote_with_trust(
                         };
                         lines.push(detail.to_owned());
                     }
-                    if let Some((world,revision,id,stats,minerals,_,in_combat))=
-                        peer.inspection_result.as_ref()
-                    {
+                    if let Some(result) = peer.inspection_result.as_ref() {
+                        let (world, revision, id) = result.target;
                         let current=peer.state.as_ref().is_some_and(|state|
-                            state["world_id"].as_u64()==Some(*world) &&
-                            state["episode_revision"].as_u64()==Some(*revision));
-                        if current && ship["id"].as_i64()==Some(*id) {
-                            if let Some(in_combat)=in_combat {
-                                lines.push(format!("Combat activity: {}",
-                                    if *in_combat { "Engaged" } else { "Idle" }));
+                            state["world_id"].as_u64()==Some(world) &&
+                            state["episode_revision"].as_u64()==Some(revision));
+                        if current && ship["id"].as_i64()==Some(id) {
+                            let miner = matches!(ship["ship_type"].as_u64(), Some(4 | 9));
+                            if let Some(career) = &result.career {
+                                append_fleet_career(&mut lines, career, miner);
                             }
-                            if let Some(stats)=stats {
+                            if let Some(in_combat) = result.in_combat {
+                                lines.push(format!("Combat activity: {}",
+                                    if in_combat { "Engaged" } else { "Idle" }));
+                            }
+                            if let Some(stats) = &result.stats {
                                 let kills=stats["source_kills"].as_u64()
                                     .map(|value|value.to_string())
                                     .unwrap_or_else(||"unavailable".to_owned());
@@ -5713,8 +5736,8 @@ pub fn connect_remote_with_trust(
                                     stats["enemy_tsv_damage_done"].as_u64().unwrap_or(0),
                                     stats["tsv_damage_received"].as_u64().unwrap_or(0),
                                 ));
-                                if matches!(ship["ship_type"].as_u64(),Some(4|9)) {
-                                    if let Some(mined)=minerals {
+                                if miner {
+                                    if let Some(mined) = result.minerals {
                                         lines.push(format!(
                                             "Minerals mined this battle: {mined}",
                                         ));

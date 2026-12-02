@@ -5380,12 +5380,16 @@ impl NativeSoftwareRenderer {
             None => format!("Physical ship: {ship_id}"),
         };
         let mut lines = vec![banner, life, resources, formation, state.to_owned()];
-        // Source ShowShipStats exposes the real FleetShip's shot, damage
-        // and kill counters. These are this battle's observations; lifetime
-        // totals are kept by campaign progression and must not be guessed.
         // Hide private career information about enemy ships even when their
         // physical hull is currently visible through fog.
         if view.player_authority.player_viewer_side() == Some(ship.side) {
+            if view.roster.owning_squad(ship_id).is_some_and(|owner|
+                view.player_authority.player_owns_squad(owner, ship.side))
+            {
+                if let Some(career) = view.campaign_fleet_careers.and_then(|fleet| fleet.get(&ship_id)) {
+                    append_fleet_career(&mut lines, career, matches!(ship.ship_type, 4 | 9));
+                }
+            }
             if let Some(in_combat) = view.combat.ship_in_combat(ship_id) {
                 lines.push(format!("Combat activity: {}",
                     if in_combat { "Engaged" } else { "Idle" }));
@@ -6018,6 +6022,33 @@ impl NativeSoftwareRenderer {
             let doubled = error * 2;
             if doubled >= delta_y { error += delta_y; x += step_x; }
             if doubled <= delta_x { error += delta_x; y += step_y; }
+        }
+    }
+}
+
+#[cfg(feature = "client")]
+pub(super) fn append_fleet_career(
+    lines: &mut Vec<String>, career: &crate::fleet_inventory::NativeFleetCareerStats,
+    miner: bool,
+) {
+    lines.push(career.name.as_ref().map_or_else(
+        || format!("FleetShip #{}", career.fleet_ship_id),
+        |name| format!("{name}  |  FleetShip #{}", career.fleet_ship_id),
+    ));
+    if let (Some(fought), Some(won)) = (career.battles_fought, career.battles_won) {
+        lines.push(format!("Career: {fought} battles | {won} wins"));
+    }
+    if let Some(combat) = &career.combat {
+        let kills = combat.source_kills.map_or_else(|| "unavailable".to_owned(), |count| count.to_string());
+        lines.push(format!("Career: {} shots | {kills} kills", combat.observed_turret_shots));
+        lines.push(format!("Career damage: {} dealt | {} received (TSV)",
+            combat.enemy_tsv_damage_done, combat.tsv_damage_received));
+    } else {
+        lines.push("Career combat history incomplete".to_owned());
+    }
+    if miner {
+        if let Some(minerals) = career.minerals_mined {
+            lines.push(format!("Career minerals mined: {minerals}"));
         }
     }
 }
