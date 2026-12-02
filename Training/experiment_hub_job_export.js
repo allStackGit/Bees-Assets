@@ -132,7 +132,11 @@ function resourceProvenance(snapshot,selectedJobs) {
                 job.distributed_rollout_managed===true
                 ?registry.filter(other=>other.project_id==='tinybrains_rollout'&&
                     other.frozen_parameters?.learner_job_id===job.id)
-                :[];
+                :job?.project_id==='bees_native'&&job.frozen_parameters?.wan_actors>0
+                    ?registry.filter(other=>other.project_id==='bees_rollout'&&
+                        other.resource_bundle?.id===job.resource_bundle?.id&&
+                        other.frozen_parameters?.learner_job_id===job.id)
+                    :[];
             return {
                 job_id:selected.id,project_id:selected.project_id,
                 assigned_machine_id:job?.assigned_machine_id??null,
@@ -280,12 +284,15 @@ class JobExporter {
         const linkedCollectorSources=legacy?[]:jobs.filter(job=>
             !job.evaluation_history_only).flatMap(selected=>{
             const learner=snapshot.jobs.find(job=>
-                job.id===selected.id&&job.project_id==='tinybrains'&&
-                job.distributed_rollout_managed===true);
+                job.id===selected.id&&(
+                    job.project_id==='tinybrains'&&job.distributed_rollout_managed===true||
+                    job.project_id==='bees_native'&&job.frozen_parameters?.wan_actors>0));
             if(!learner)return [];
+            const childProject=learner.project_id==='bees_native'?'bees_rollout':'tinybrains_rollout';
             const children=snapshot.jobs.filter(job=>
-                job.project_id==='tinybrains_rollout'&&UUID.test(job.id)&&
-                job.frozen_parameters?.learner_job_id===learner.id);
+                job.project_id===childProject&&UUID.test(job.id)&&
+                job.frozen_parameters?.learner_job_id===learner.id&&
+                (childProject!=='bees_rollout'||job.resource_bundle?.id===learner.resource_bundle?.id));
             if(children.length>8)
                 throw Error('Distributed learner has more than eight collector jobs.');
             const archive=path.join(this.dataRoot,'hub-observations-v1');
@@ -298,8 +305,8 @@ class JobExporter {
                 const machine=Object.hasOwn(configured.machineRoots,
                     child.assigned_machine_id)
                     ?configured.machineRoots[child.assigned_machine_id]:null;
-                const root=machine&&Object.hasOwn(machine,'tinybrains_rollout')
-                    ?machine.tinybrains_rollout:null;
+                const root=machine&&Object.hasOwn(machine,childProject)
+                    ?machine[childProject]:null;
                 if(root&&fs.existsSync(root)&&!trustedRoot(root))
                     throw Error('Selected collector mount is redirected or unowned.');
                 const synced=path.join(this.dataRoot,'hub-remote-artifacts',child.id);
