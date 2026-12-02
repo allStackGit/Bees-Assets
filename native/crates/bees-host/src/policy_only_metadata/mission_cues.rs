@@ -186,12 +186,7 @@ impl NativeMissionEvent {
                         if *ship_id == id
                 )
             ),
-            Self::MapObjectDestroyed(id) => world.events().iter().any(|event|
-                matches!(event,
-                    bees_sim::combat_world::CombatEvent::MapObjectDestroyed { object_id, .. }
-                        if *object_id == id
-                )
-            ),
+            Self::MapObjectDestroyed(id) => world.map_object_destroyed_this_tick(id),
             Self::MiningAsteroidDepleted(id) => world.events().iter().any(|event|
                 matches!(event,
                     bees_sim::combat_world::CombatEvent::MiningAsteroidDepleted { obstacle_id }

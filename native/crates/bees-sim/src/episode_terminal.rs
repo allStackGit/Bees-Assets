@@ -74,6 +74,9 @@ pub struct EpisodeTerminalMeasurements {
     pub draws: u64,
     pub demolition_successes: u64,
     pub demolition_failures: u64,
+    /// The target was unavailable without a physical destruction event.
+    #[serde(default)]
+    pub demolition_targets_unavailable: u64,
     pub escorts_delivered: u64,
     pub escorts_lost: u64,
     /// Authored target-ship objectives completed from a named physical death,
@@ -215,8 +218,9 @@ struct ArmedSurvival {
 }
 
 /// An authored physical MapObject demolition contract. The attacker wins
-/// only when the canonical combat world retires the exact target object;
-/// the defender wins on the deadline or final attacker elimination.
+/// when the canonical combat world records destruction of the exact object.
+/// The defender wins if the target is removed without destruction, the
+/// deadline passes, or the attacker is eliminated.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct DemolitionObjective {
     pub attacking_side: i32,
@@ -912,10 +916,12 @@ impl NativeEpisodeTerminal {
             };
             // A last-ship death cannot deny a same-tick destruction victory,
             // and reserved reinforcement hulls still belong to the attacker.
-            let target_destroyed = world.map_object(objective.target_map_object_id).is_none();
+            let target_missing = world.map_object(objective.target_map_object_id).is_none();
+            let target_destroyed = target_missing &&
+                world.map_object_destroyed_this_tick(objective.target_map_object_id);
             let winner = if target_destroyed {
                 objective.attacking_side
-            } else if (attacker_dead &&
+            } else if target_missing || (attacker_dead &&
                 !world.has_reserved_future_ships_on_side(objective.attacking_side)) ||
                 self.measurements.ticks_observed >= demolition.deadline_tick
             {
@@ -934,6 +940,8 @@ impl NativeEpisodeTerminal {
             self.completed = Some(outcome);
             self.measurements.demolition_successes += u64::from(target_destroyed);
             self.measurements.demolition_failures += u64::from(!target_destroyed);
+            self.measurements.demolition_targets_unavailable +=
+                u64::from(target_missing && !target_destroyed);
             world.frozen_after_elimination = true;
             return Ok(Some(outcome));
         }

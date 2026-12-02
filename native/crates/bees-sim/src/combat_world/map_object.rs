@@ -62,6 +62,13 @@ impl CombatWorld {
         Ok(())
     }
 
+    /// Physical destruction is distinct from removing a collider or prop.
+    pub fn map_object_destroyed_this_tick(&self, entity_id: i64) -> bool {
+        !self.map_objects.contains_key(&entity_id) &&
+            self.events.iter().any(|event| matches!(event,
+                CombatEvent::MapObjectDestroyed { object_id, .. } if *object_id == entity_id))
+    }
+
     /// Aim at the current authored collider, which can be offset from
     /// the object transform or move while the command is active.
     pub fn map_object_aim_point(&self, entity_id: i64) -> Option<Vec2> {
