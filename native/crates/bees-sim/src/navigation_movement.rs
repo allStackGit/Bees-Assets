@@ -213,6 +213,14 @@ impl GameShipSteering {
         self.target_direction.is_some() || self.has_point_order()
     }
 
+    pub(crate) fn has_deferred_direct_destination(&self) -> bool {
+        self.deferred_direct_destination.is_some()
+    }
+
+    pub(crate) fn clear_deferred_direct_destination(&mut self) {
+        self.deferred_direct_destination = None;
+    }
+
     pub(crate) fn has_point_order(&self) -> bool {
         self.final_destination.is_some() ||
             self.deferred_direct_destination.is_some() ||

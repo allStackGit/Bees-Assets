@@ -16062,6 +16062,7 @@ fn run_battle(
             "game_pursuits_in_range": status.simulation.game_pursuits_in_range,
             "asteroid_avoidance_orders": status.simulation.asteroid_avoidance_orders,
             "asteroid_avoidance_refreshes": status.simulation.asteroid_avoidance_refreshes,
+            "superseded_game_path_retries": status.simulation.superseded_game_path_retries,
             "unarmed_weapon_holders_skipped": status.simulation.unarmed_weapon_holders_skipped,
             "capability_cooldown_owners_advanced":
                 status.simulation.capability_cooldown_owners_advanced,

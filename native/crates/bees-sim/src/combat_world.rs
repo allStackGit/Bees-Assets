@@ -3459,14 +3459,17 @@ impl CombatWorld {
         if motion.is_policy_controlled && !motion.user_controlled {
             return Err(CombatWorldError::UnsupportedPolicyActions);
         }
-        if motion.cannot_change_movement_orders {
+        let locked = motion.cannot_change_movement_orders;
+        let steering = self.game_ship_steering.get_mut(&ship_id).expect("validated steering");
+        // A full point order replaces a previous low-level direct order,
+        // even when a movement lock still owns the physical controller.
+        steering.clear_deferred_direct_destination();
+        if locked {
             self.pending_game_point_orders.insert(ship_id, order);
             return Ok(GamePointOrderResult::DeferredByMovementLock);
         }
-        // Ordinary point orders replace the tracked-replan interval.
         // A tracked caller arms its own interval after dispatch.
-        self.game_ship_steering.get_mut(&ship_id)
-            .expect("validated steering").clear_tracked_replan();
+        steering.clear_tracked_replan();
         self.pending_game_point_orders.remove(&ship_id);
         let destination = self.ship_bounded_destination(ship_id, order);
         if !self.physics.ships()[index].motion.mobile {
@@ -3585,13 +3588,16 @@ impl CombatWorld {
     /// Tick source ScaledTimer path retries before the ship's ordinary
     /// fixed-step steering. A scheduled failure retry is never allowed to
     /// restart a still-running or superseded request.
-    fn advance_failed_game_paths(&mut self, dt: f32) -> Result<(), CombatWorldError> {
+    fn advance_failed_game_paths(&mut self, dt: f32) -> Result<u64, CombatWorldError> {
         let mut ready = Vec::new();
+        let mut superseded = 0;
         for (&ship_id, steering) in &mut self.game_ship_steering {
-            if steering.advance_failed_path_retry(dt) {
-                if let Some(&order) = self.latest_game_point_orders.get(&ship_id) {
-                    ready.push((ship_id, order));
-                }
+            if !steering.advance_failed_path_retry(dt) { continue; }
+            if self.pending_game_point_orders.contains_key(&ship_id) ||
+                steering.has_deferred_direct_destination() {
+                superseded += 1;
+            } else if let Some(&order) = self.latest_game_point_orders.get(&ship_id) {
+                ready.push((ship_id, order));
             }
         }
         ready.sort_unstable_by_key(|(ship_id, _)| *ship_id);
@@ -3620,7 +3626,7 @@ impl CombatWorld {
             order.newly_found_obstacle = false;
             self.move_ship_to_point(ship_id, order)?;
         }
-        Ok(())
+        Ok(superseded)
     }
 
     fn remove_nearby_asteroid(&mut self, ship_id: i64, asteroid_id: i64) {
@@ -3638,6 +3644,12 @@ impl CombatWorld {
         &self, ship_id: i64, motion: &ShipMotion, newly_found_obstacle: bool,
     ) -> Option<GamePointOrder> {
         let steering = self.game_ship_steering.get(&ship_id)?;
+        // MoveToPoint will inspect current obstacles when the newer
+        // deferred destination is released.
+        if self.pending_game_point_orders.contains_key(&ship_id) ||
+            steering.has_deferred_direct_destination() {
+            return None;
+        }
         let final_destination = steering.final_destination
             .or_else(|| motion.has_target_coordinates.then_some(motion.target_coordinates));
         let destination = if newly_found_obstacle {
@@ -6144,7 +6156,7 @@ impl CombatWorld {
         }
 
         self.apply_unlocked_game_point_orders()?;
-        self.advance_failed_game_paths(dt)?;
+        let superseded_game_path_retries = self.advance_failed_game_paths(dt)?;
         let asteroid_avoidance_refreshes = self.advance_asteroid_navigation_refresh(dt)?;
         // Reuse the canonical physics live-slot registry. Retired ship
         // arrays remain append-only for attribution, but never impose
@@ -6338,6 +6350,7 @@ impl CombatWorld {
             game_pursuits_in_range,
             asteroid_avoidance_orders,
             asteroid_avoidance_refreshes,
+            superseded_game_path_retries,
             // Exact current empty holders, not a guessed CPU or GPU gain.
             // Both weapon advancement and range refresh bypass these IDs.
             unarmed_weapon_holders_skipped: (self.ship_weapons.len() -
