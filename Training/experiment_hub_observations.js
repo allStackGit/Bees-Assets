@@ -4,6 +4,8 @@
 // This is diagnostic history, not a training, checkpoint or evaluation authority.
 // Original trainer histories remain the source of truth for training updates.
 const fs=require('node:fs');
+const crypto=require('node:crypto');
+const {gameplayMetrics,withoutRaw}=require('./experiment_hub_bees_gameplay_metrics');
 const path=require('node:path');
 const UUID=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const MAX_RECORD_BYTES=65536;
@@ -83,6 +85,7 @@ class ObservationArchive {
                             !Number.isFinite(priorAt))
                             throw Error('Observation archive lineage is invalid.');
                         last={project_id:row.project_id,at:priorAt,
+                            gameplayFingerprint:row.gameplay_fingerprint??null,
                             size:stat.size,dev:stat.dev,ino:stat.ino};
                     }
                     this.lastByJob.set(key,last);
@@ -98,6 +101,10 @@ class ObservationArchive {
                     this.issues.delete(key);
                     return false;
                 }
+                const bees=!hostOnly&&['bees_native','bees_rollout'].includes(job.project_id);
+                const raw=bees?gameplayMetrics(progress.metrics):{};
+                const fingerprint=raw.bees_raw_epoch?crypto.createHash('sha256').update(
+                    JSON.stringify([job.dispatch_id,raw])).digest('hex'):last?.gameplayFingerprint??null;
                 const observation={
                     schema_version:1,job_id:job.id,project_id:job.project_id,
                     dispatch_id:job.dispatch_id??null,machine_id:job.assigned_machine_id??null,
@@ -106,7 +113,10 @@ class ObservationArchive {
                     experiment_id:hostOnly?null:progress.experiment_id,
                     segment_id:hostOnly?null:progress.segment_id,
                     steps_completed:hostOnly?null:progress.steps_completed,
-                    metrics:hostOnly?{}:progress.metrics,
+                    metrics:hostOnly?{}:bees?withoutRaw(progress.metrics):progress.metrics,
+                    ...(bees&&fingerprint?{gameplay_fingerprint:fingerprint}:{}),
+                    ...(raw.bees_raw_epoch&&fingerprint!==last?.gameplayFingerprint?
+                        {gameplay_totals:raw}:{}),
                     resource_metrics:resourceMetrics,
                     ...(hostOnly?{
                         observation_kind:'host_only',
@@ -137,7 +147,7 @@ class ObservationArchive {
                     }
                     throw writeError;
                 }
-                this.lastByJob.set(key,{project_id:job.project_id,at,
+                this.lastByJob.set(key,{project_id:job.project_id,at,gameplayFingerprint:fingerprint,
                     size:stat.size+body.length,dev:stat.dev,ino:stat.ino});
                 this.issues.delete(key);
                 return true;
