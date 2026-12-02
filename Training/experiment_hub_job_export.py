@@ -133,6 +133,8 @@ class SelectedObservationRows:
         self.gameplay_writer = gameplay_writer
         self.parent_job_id = parent_job_id or job_id
         self.last_gameplay = None
+        self.last_gameplay_at = None
+        self.last_gameplay_steps = None
         self.gameplay_rows = 0
         self.job_id = job_id
         self.project = project
@@ -150,17 +152,40 @@ class SelectedObservationRows:
         if row.get("job_id") != self.job_id or row.get("project_id") != self.project:
             raise ValueError("Observation archive lineage does not match the selected job")
         if self.gameplay_writer is not None:
+            counters = row.get("gameplay_totals") or row.get("metrics") or {}
             raw = {name[9:]: measurement["value"] for name, measurement in
-                   (row.get("metrics") or {}).items() if name.startswith("bees_raw_")}
+                   counters.items() if name.startswith("bees_raw_")}
             if raw and "epoch" in raw and "episodes" in raw:
                 identity = (row.get("dispatch_id"), raw)
                 if identity != self.last_gameplay:
+                    previous = self.last_gameplay[1] if self.last_gameplay is not None else None
+                    boundary = previous is not None and (
+                        self.last_gameplay[0] != row.get("dispatch_id") or
+                        previous.get("epoch") != raw["epoch"] or
+                        any(raw[key] < previous[key] for key in raw
+                            if key != "epoch" and key in previous))
+                    status = "reset_baseline" if boundary else (
+                        "since_source_start" if previous is None else "interval")
+                    def difference(key):
+                        if key == "epoch":
+                            return raw["epoch"]
+                        if boundary or key not in raw:
+                            return None
+                        if previous is None or previous.get("episodes") == 0:
+                            return raw[key] - (previous or {}).get(key, 0)
+                        if key not in previous:
+                            return None
+                        return raw[key] - previous[key]
                     self.gameplay_writer.writerow([self.parent_job_id, self.job_id,
                         self.project, row.get("machine_id"), row.get("dispatch_id"),
-                        row.get("observed_at"), row.get("source_modified_at"),
-                        row.get("steps_completed")] + [raw.get(key) for key in BEES_RAW_FIELDS])
+                        status, None if boundary else self.last_gameplay_at,
+                        row.get("source_modified_at"), row.get("observed_at"),
+                        None if boundary else self.last_gameplay_steps,
+                        row.get("steps_completed")] + [difference(key) for key in BEES_RAW_FIELDS])
                     self.gameplay_rows += 1
                     self.last_gameplay = identity
+                    self.last_gameplay_at = row.get("source_modified_at")
+                    self.last_gameplay_steps = row.get("steps_completed")
         for origin, field in (("trainer", "metrics"), ("resource", "resource_metrics")):
             for name, measurement in (row.get(field) or {}).items():
                 if self.writer is None or name.startswith("bees_raw_"):
@@ -627,8 +652,9 @@ def export(spec: dict, output: Path) -> dict:
             gameplay_path = Path(gameplay_stream.name)
             gameplay_writer = csv.writer(gameplay_stream)
             gameplay_writer.writerow(["learner_job_id", "source_job_id", "source_project_id",
-                "machine_id", "dispatch_id", "observed_at", "source_modified_at",
-                "source_steps_completed"] + BEES_RAW_FIELDS)
+                "machine_id", "dispatch_id", "interval_status", "source_interval_start",
+                "source_interval_end", "hub_received_at", "source_start_steps",
+                "source_end_steps"] + BEES_RAW_FIELDS)
         found_by_job = {job["id"]: 0 for job in jobs}
         # Hub observations prove that telemetry reached the coordinator,
         # not that the remote trainer's original histories were collected.
@@ -784,11 +810,12 @@ def export(spec: dict, output: Path) -> dict:
         if gameplay_stream is not None:
             gameplay_stream.close()
             gameplay_stream = None
-            add_file(gameplay_path, "bees-gameplay-source-counters.csv")
+            add_file(gameplay_path, "bees-gameplay-source-intervals.csv")
             manifest["bees_gameplay_source_rows"] = gameplay_rows
-            manifest["bees_gameplay_source_scope"] = ("changed cumulative source snapshots; "
-                "difference only within the same source job, dispatch and reader epoch; "
-                "empty fields are unavailable, not zero; derived chart intervals are separate")
+            manifest["bees_gameplay_source_scope"] = ("non-overlapping additive source intervals, "
+                "one row per changed counter snapshot; reader epoch is an identity, not a count; "
+                "reset_baseline rows contain no measurements; empty fields are unavailable, not zero; "
+                "original cumulative observations and derived chart intervals are separate")
         if evaluation_stream is not None:
             evaluation_stream.close()
             evaluation_stream = None
