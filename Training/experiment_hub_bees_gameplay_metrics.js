@@ -94,16 +94,20 @@ function intervalMetrics(current,previous=null) {
     }
     return {metrics,weights};
 }
+function withoutGameplay(metrics) {
+    const result=withoutRaw(metrics);
+    // Pre-correction rolling metrics remain in original archives but
+    // are not comparable to disjoint interval observations.
+    for(const key of Object.keys(result))if(GAMEPLAY_METRICS.includes(key)||
+        key.startsWith('group_')||/^(?:bee|human)_/.test(key)||
+        ['training_episode_window','draw_count','timeout_count'].includes(key))delete result[key];
+    return result;
+}
 function chartGameplayPoints(points) {
     let previous=null;
     return points.map(point=>{
         const current=gameplayMetrics(point.metrics);
-        const metrics=withoutRaw(point.metrics);
-        // Pre-correction rolling metrics remain in original archives but
-        // are not comparable to disjoint interval observations.
-        for(const key of Object.keys(metrics))if(GAMEPLAY_METRICS.includes(key)||
-            key.startsWith('group_')||/^(?:bee|human)_/.test(key)||
-            key==='training_episode_window')delete metrics[key];
+        const metrics=withoutGameplay(point.metrics);
         if(!current.bees_raw_epoch)return {...point,metrics};
         const result=intervalMetrics(current,previous);
         previous=current;
@@ -112,4 +116,4 @@ function chartGameplayPoints(points) {
             break_before:point.break_before||Boolean(result.reset)};
     });
 }
-module.exports={GAMEPLAY_METRICS,gameplayMetrics,withoutRaw,pooledGameplayMetrics,intervalMetrics,chartGameplayPoints};
+module.exports={GAMEPLAY_METRICS,gameplayMetrics,withoutRaw,withoutGameplay,pooledGameplayMetrics,intervalMetrics,chartGameplayPoints};
