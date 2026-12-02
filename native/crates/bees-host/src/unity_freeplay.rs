@@ -3957,6 +3957,33 @@ pub(super) fn choose_owned_saved_deployment(
     draft: &SavedFreeplayVariant, name: &str, access: &super::FreeplayRosterAccess<'_>,
     preferred_side: Option<i32>,
 ) -> Result<Option<super::SavedFreeplaySelection>, Box<dyn Error>> {
+    choose_owned_deployment(draft, Some(name), access, preferred_side)
+}
+
+pub(super) fn choose_owned_freeplay_rematch(
+    folder: &Path, draft: SavedFreeplayVariant, access: &super::FreeplayRosterAccess<'_>,
+    owner: &super::ImportedFreeplayTracking,
+) -> Result<super::SavedFreeplaySelection, Box<dyn Error>> {
+    use super::SavedFreeplaySelection;
+
+    // An abandoned attempt still owns the same deployment. Archive a fresh
+    // copy so the restarted battle can settle under the existing identity.
+    if owned_freeplay_result(folder, &owner.baseline)?.is_none() {
+        return Ok(SavedFreeplaySelection::Variant(draft));
+    }
+    if let Some(selection) = choose_owned_deployment(&draft, None, access, Some(owner.side))? {
+        return Ok(selection);
+    }
+    bees_host::presentation::show_library_notice("FreePlay rematch unavailable", &[
+        "The current owned fleet cannot deploy on this map.".to_owned(),
+    ])?;
+    Ok(SavedFreeplaySelection::Cancelled)
+}
+
+fn choose_owned_deployment(
+    draft: &SavedFreeplayVariant, name: Option<&str>, access: &super::FreeplayRosterAccess<'_>,
+    preferred_side: Option<i32>,
+) -> Result<Option<super::SavedFreeplaySelection>, Box<dyn Error>> {
     use bees_host::presentation::{select_library_list, BattleMenuRow};
     use super::SavedFreeplaySelection;
 
@@ -3993,14 +4020,16 @@ pub(super) fn choose_owned_saved_deployment(
     if !fleet.has_deployable_fleet(side_index, available, access.stock, access.queen, catalog) {
         return Ok(None);
     }
-    let rows = [
-        BattleMenuRow { title: "Deploy current owned fleet", status: "  [Battle counts toward fleet records]", unlocked: true },
-        BattleMenuRow { title: "Use frozen battle setup", status: "", unlocked: true },
-    ];
-    match select_library_list(name, &rows, &mut 0, false)? {
-        Some(0) => {}
-        Some(_) => return Ok(None),
-        None => return Ok(Some(SavedFreeplaySelection::Cancelled)),
+    if let Some(name) = name {
+        let rows = [
+            BattleMenuRow { title: "Deploy current owned fleet", status: "  [Battle counts toward fleet records]", unlocked: true },
+            BattleMenuRow { title: "Use frozen battle setup", status: "", unlocked: true },
+        ];
+        match select_library_list(name, &rows, &mut 0, false)? {
+            Some(0) => {}
+            Some(_) => return Ok(None),
+            None => return Ok(Some(SavedFreeplaySelection::Cancelled)),
+        }
     }
     let squad_limit = access.starting.map_or(LEGACY_FREEPLAY_SQUAD_SIZE, StockStartingSettings::squad_limit);
     let Some(fleet) = fleet.choose_fleet(baseline, &progress, side_index, available, squad_limit,

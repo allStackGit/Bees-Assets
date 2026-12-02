@@ -3961,13 +3961,30 @@ fn run_session_with_freeplay_access(
             if let Some(prior) = source_output.as_deref()
                 .filter(|path| numbered_library_battle(Some(path)).is_some())
             {
-                let start = QuickBattleStart::capture(&config_path, false)?;
-                let next = stage_repeat_library_battle(&config_path, prior, round_archive, start.as_ref())?;
+                let selection = match (round_archive, restart.fresh_round, freeplay) {
+                    (NativeRoundArchive::SavedFreeplay, Some(NativeBattleScoreMode::Freeplay), Some(access)) =>
+                        prepare_owned_freeplay_rematch(&config_path, prior, access)?,
+                    _ => SavedFreeplaySelection::Original,
+                };
+                let (source, next) = match selection {
+                    SavedFreeplaySelection::Cancelled => break,
+                    SavedFreeplaySelection::Original => {
+                        let start = QuickBattleStart::capture(&config_path, false)?;
+                        let next = stage_repeat_library_battle(&config_path, prior, round_archive, start.as_ref())?;
+                        (config_path.clone(), next)
+                    }
+                    SavedFreeplaySelection::Variant(variant) => {
+                        let save_root = native_library_save_root(Some(prior))
+                            .ok_or_else(|| invalid("FreePlay rematch needs a game library"))?;
+                        stage_saved_freeplay_deployment(save_root, variant)?
+                    }
+                };
                 println!("{}", json!({
                     "kind": "native_quick_battle_next_round",
-                    "source": config_path, "run": next,
+                    "source": source, "run": next,
                 }));
                 battle_capture = capture.as_ref().map(|_| next.join("final.ppm"));
+                config_path = source;
                 source_output = Some(next.clone());
                 battle_output = Some(next);
                 replay_number = 0;
@@ -8893,6 +8910,30 @@ fn saved_freeplay_edit_source(config: &Path, prior_output: &Path)
         commander_side: None,
         unity_import_sha256: None,
     })
+}
+
+#[cfg(feature = "client")]
+fn prepare_owned_freeplay_rematch(
+    config: &Path, prior_output: &Path, access: &FreeplayRosterAccess<'_>,
+) -> Result<SavedFreeplaySelection, Box<dyn Error>> {
+    let folder = prior_output.parent().ok_or_else(|| invalid("missing FreePlay battle archive"))?;
+    if config.file_name().is_none_or(|name| name != "replay-source-run.json") ||
+        config.parent().map(Path::canonicalize).transpose()? != Some(folder.canonicalize()?)
+    {
+        return Ok(SavedFreeplaySelection::Original);
+    }
+    let bytes = fs::read(config)?;
+    let run: RunConfig = serde_json::from_slice(&bytes)?;
+    let Some(owner) = &run.imported_freeplay_fleet else { return Ok(SavedFreeplaySelection::Original); };
+    let saved = saved_freeplay_edit_source(config, prior_output)?;
+    if saved.source_sha256 != format!("{:x}", Sha256::digest(&bytes)) {
+        return Err(invalid("FreePlay setup changed while preparing its rematch").into());
+    }
+    let draft = SavedFreeplayVariant {
+        run: serde_json::from_slice(&bytes)?,
+        assets: capture_saved_freeplay_assets(folder, &run, &saved)?,
+    };
+    unity_freeplay::choose_owned_freeplay_rematch(folder, draft, access, owner)
 }
 
 #[cfg(feature = "client")]
