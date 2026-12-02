@@ -202,7 +202,7 @@ namespace Assets.Scripts.Levels
             // Near arrival a tiny tracked-target update must not reverse or spin
             // the formation just because its center has overshot by a few units.
             float headingThreshold = Mathf.Max(2f, GetFormationRadius() * .25f);
-            if ((formationCenter - Destination).sqrMagnitude > 0.01f &&
+            if ((!HasDestination || (formationCenter - Destination).sqrMagnitude > 0.01f) &&
                 travel.sqrMagnitude > headingThreshold * headingThreshold)
                 _formationForward = travel.normalized;
             float formationCompression = 1f;

@@ -256,7 +256,8 @@ namespace Assets.Scripts.Levels
             {
                 if (ship.Side == ConfigData.Configuration.UserSide)
                 {
-                    _lastShipRetreated = State.GetShips(ship.Side).Count(candidate => candidate.IsMobile) == 1;
+                    if (ship.IsMobile)
+                        _lastShipRetreated = State.GetShips(ship.Side).Count(candidate => candidate.IsMobile) == 1;
                     ship.EndKill();
                 }
             };

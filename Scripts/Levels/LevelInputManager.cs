@@ -594,7 +594,7 @@ namespace Assets.Scripts.Levels
         private Ship _checkForAttackAISquad_currentShip;
         private Vector2 _moveSquads_localized;
         private List<Squad> _moveSquads_selectedSquads;
-         private Vector2 _checkForSelectingPatrolArea_startingPosition;
+        private Vector2 _checkForSelectingPatrolArea_startingPosition;
         private Vector2 _checkForSelectingPatrolArea_endingPosition;
         private RaycastHit2D[] _checkClickCollision_hits;
         private int _checkClickCollision_i;
@@ -665,8 +665,8 @@ namespace Assets.Scripts.Levels
             // Exit/mission zones intentionally funnel ships into a common area.
             // Retain their original movement semantics rather than assigning
             // some squads outside the zone's trigger.
-            bool moveIntoZone = Physics2D.OverlapPointAll(targetPosition).Any(hit =>
-                hit.GetComponentInParent<Zone>() != null);
+            bool moveIntoZone = _moveSquads_selectedSquads.Count > 1 &&
+                Physics2D.OverlapPointAll(targetPosition).Any(hit => hit.GetComponentInParent<Zone>() != null);
             if (_moveSquads_selectedSquads.Count == 1 || moveIntoZone)
             {
                 Level.RecordSimulationInput("user-move",
@@ -693,30 +693,56 @@ namespace Assets.Scripts.Levels
             else if (target.y <= Level.MinY + edge || target.y >= Level.MaxY - edge)
                 lateral = Vector2.right;
 
-            var ordered = _moveSquads_selectedSquads
-                .OrderBy(s => Vector2.Dot(s.GetPosition(), lateral)).ThenBy(s => s.ItemId).ToList();
-            var radii = ordered.Select(s => s.GetFormationRadius()).ToArray();
-            float length = radii.Sum(r => r * 2f) + Mathf.Max(0, ordered.Count - 1) * 2f;
-            float cursor = -length * .5f;
-            // Translate and, only if the map cannot accommodate the full line,
-            // compress the entire set of centres instead of clamping each to
-            // the same boundary point.
-            Vector2 first = lateral * (-length * .5f + radii[0]);
-            Vector2 last = lateral * (length * .5f - radii[radii.Length - 1]);
-            Vector2 low = Vector2.Min(first, last);
-            Vector2 high = Vector2.Max(first, last);
+            Vector2 forward = new Vector2(-lateral.y, lateral.x);
+            if (Vector2.Dot(forward, travel) < 0f) forward = -forward;
+
+            // Use compact ranks for large fleets instead of a line spanning the
+            // entire battlefield. Preserve the group's relative front/back and
+            // left/right ordering as much as possible to reduce crossing paths.
+            const float squadGap = 2f;
+            int columns = Mathf.CeilToInt(Mathf.Sqrt(_moveSquads_selectedSquads.Count));
+            var frontToBack = _moveSquads_selectedSquads
+                .OrderByDescending(s => Vector2.Dot(s.GetPosition(), forward))
+                .ThenBy(s => s.ItemId).ToList();
+            var slots = new List<(Squad squad, Vector2 offset)>(frontToBack.Count);
+            float depth = 0f;
+            for (int row = 0; row < frontToBack.Count; row += columns)
+            {
+                var rank = frontToBack.Skip(row).Take(columns)
+                    .OrderBy(s => Vector2.Dot(s.GetPosition(), lateral)).ThenBy(s => s.ItemId).ToList();
+                var radii = rank.Select(s => s.GetFormationRadius()).ToArray();
+                float radius = radii.Max();
+                float width = radii.Sum(r => r * 2f) + (rank.Count - 1) * squadGap;
+                float cursor = -width * .5f;
+                for (int i = 0; i < rank.Count; i++)
+                {
+                    Vector2 offset = lateral * (cursor + radii[i]) - forward * (depth + radius);
+                    slots.Add((rank[i], offset));
+                    cursor += radii[i] * 2f + squadGap;
+                }
+                depth += 2f * radius + squadGap;
+            }
+            Vector2 recenter = forward * ((depth - squadGap) * .5f);
+            // Translate and, only if necessary, uniformly compress the group
+            // of destinations to fit the map instead of collapsing them to an edge.
+            Vector2 low = slots[0].offset + recenter;
+            Vector2 high = low;
+            foreach (var slot in slots)
+            {
+                low = Vector2.Min(low, slot.offset + recenter);
+                high = Vector2.Max(high, slot.offset + recenter);
+            }
             float scale = 1f;
-            if (high.x - low.x > 0f) scale = Mathf.Min(scale, (Level.MaxX - Level.MinX) / (high.x - low.x));
-            if (high.y - low.y > 0f) scale = Mathf.Min(scale, (Level.MaxY - Level.MinY) / (high.y - low.y));
+            if (high.x > low.x) scale = Mathf.Min(scale, (Level.MaxX - Level.MinX) / (high.x - low.x));
+            if (high.y > low.y) scale = Mathf.Min(scale, (Level.MaxY - Level.MinY) / (high.y - low.y));
             scale = Mathf.Clamp01(scale);
             target.x = Mathf.Clamp(target.x, Level.MinX - low.x * scale, Level.MaxX - high.x * scale);
             target.y = Mathf.Clamp(target.y, Level.MinY - low.y * scale, Level.MaxY - high.y * scale);
 
-            for (int i = 0; i < ordered.Count; i++)
+            foreach (var slot in slots)
             {
-                Squad squad = ordered[i];
-                Vector2 destination = Level.ForceBounds(target + lateral * ((cursor + radii[i]) * scale));
-                cursor += radii[i] * 2f + 2f;
+                Squad squad = slot.squad;
+                Vector2 destination = Level.ForceBounds(target + (slot.offset + recenter) * scale);
                 Level.RecordSimulationInput("user-move", $"{squad.ItemId}|{destination.x:R}|{destination.y:R}");
                 squad.FinalizeUserCommand();
                 squad.Move(destination);
