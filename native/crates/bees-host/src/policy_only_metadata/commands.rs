@@ -108,24 +108,6 @@ impl NativePolicyOnlyMetadata {
         })
     }
 
-    fn ship_has_target(&self, world: &mut CombatWorld, own: i64, enemy: i64)
-        -> Result<bool, GameCommandError>
-    {
-        let source = self.authored_ships.get(&own).ok_or(GameCommandError::MissingCombatSnapshot)?;
-        for slot in 0..5 {
-            if world.special_weapon_spec(own).is_some_and(|spec| spec.slot == slot) {
-                return Ok(world.ship(enemy).is_some_and(|ship| !ship.vitals.is_dead()));
-            }
-            // Unsupported Bomb/Charge subclasses cannot masquerade as unarmed
-            // or use turret eligibility. Their real adapter remains required.
-            if source.observed_weapons[slot].is_some() && world.weapon_range(own, slot)?.is_none() {
-                return Err(GameCommandError::MissingCombatSnapshot);
-            }
-            if world.is_weapon_ship_target_valid(own, slot, enemy)? { return Ok(true); }
-        }
-        Ok(false)
-    }
-
     pub(super) fn live_circle_snapshot(&self, world: &mut CombatWorld, roster: &NativeSquadRoster,
         owner: SquadLifetime, enemy: SquadLifetime,
     ) -> Result<NativeCircleCommandSnapshot, GameCommandError> {
@@ -137,7 +119,7 @@ impl NativePolicyOnlyMetadata {
         } else { Vec2::ZERO };
         assemble_circle_snapshot_from_live_weapons(world, roster, owner, enemy, center, enemy_center,
             |world, id| Ok(world.weapon_target_rank_stats(id)?.max_range as f32),
-            |world, own, enemy| self.ship_has_target(world, own, enemy))
+            |world, own, enemy| self.source_ship_valid_target(world, own, enemy))
     }
 
     pub(super) fn live_swipe_snapshot(&self, world: &mut CombatWorld, roster: &NativeSquadRoster,
@@ -171,7 +153,7 @@ impl NativePolicyOnlyMetadata {
                 Ok::<_, GameCommandError>(value && world.weapon_target_rank_stats(id)?.firepower == 0.0))?)
         } else { None };
         assemble_aggressive_snapshot_from_live_weapons(world, roster, owner, attack, need_all, defenseless,
-            |world, own, enemy| self.ship_has_target(world, own, enemy))
+            |world, own, enemy| self.source_ship_valid_target(world, own, enemy))
     }
 
     /// Unity Squad.CheckChase: one source-timed decision every second,
