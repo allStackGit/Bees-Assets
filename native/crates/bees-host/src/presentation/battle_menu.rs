@@ -8,7 +8,7 @@ use crate::game_audio::NativeGameAudio;
 
 use super::{text, codex::{native_codex, codex_lines}};
 use crate::unity_scene_snapshot::{NativeSquadColorSetting, NativeSavedSquadFormation,
-    NativeSavedShipPlacement};
+    NativeSavedShipPlacement, NativeSquadFormationKind};
 use crate::fleet_inventory::NativePlayerMatchCounts;
 
 /// The on-screen palette is a convenience; the CLI accepts any RGB.
@@ -808,6 +808,25 @@ pub fn edit_freeplay_formation(
     show_formation(&mut window, &mut pixels, name, slots, true)
 }
 
+fn freeplay_formation_preset(
+    kind: NativeSquadFormationKind, slots: &[FreeplayFormationSlot], origin: [f32; 2],
+) -> Option<Vec<[f32; 2]>> {
+    let template = NativeSavedSquadFormation { kind, ..NativeSavedSquadFormation::authored() };
+    let positions = template.preview_slots(slots.len())?;
+    let count = positions.len() as f32;
+    let [sum_x, sum_y] = positions.iter().fold([0.0, 0.0], |[x, y], slot| [x + slot.x, y + slot.y]);
+    // Keep the source spacing for small hulls. Larger hulls need additional
+    // room on each axis so adjacent slots can still deploy together.
+    let spacing = slots.iter().fold([1.0_f32; 2], |[x, y], slot| [
+        x.max(slot.footprint[0] / 15.0), y.max(slot.footprint[1] / 15.0),
+    ]);
+    let positions = positions.into_iter().map(|slot| [
+        origin[0] + (slot.x - sum_x / count) * spacing[0],
+        origin[1] + (slot.y - sum_y / count) * spacing[1],
+    ]).collect::<Vec<_>>();
+    positions.iter().flatten().all(|value| (-4096.0..=4096.0).contains(value)).then_some(positions)
+}
+
 fn show_formation(
     window: &mut Window, pixels: &mut [u32], name: &str,
     slots: &mut [FreeplayFormationSlot], editable: bool,
@@ -818,13 +837,30 @@ fn show_formation(
     const FIELD_WIDTH: usize = WIDTH - 2 * FIELD_X;
     const FIELD_HEIGHT: usize = 298;
     const CENTER: [f32; 2] = [(WIDTH / 2) as f32, (FIELD_Y + FIELD_HEIGHT / 2) as f32];
-    let scene_extent = slots.iter().fold([1.0_f32; 2], |extent, slot| [
-        extent[0].max(slot.offset[0].abs() + slot.footprint[0] / 2.0),
-        extent[1].max(slot.offset[1].abs() + slot.footprint[1] / 2.0),
-    ]);
-    let scale = 6.0_f32.min((FIELD_WIDTH as f32 / 2.0 - 20.0) / scene_extent[0])
-        .min((FIELD_HEIGHT as f32 / 2.0 - 20.0) / scene_extent[1]);
-    let center = |[x, y]: [f32; 2]| [CENTER[0] + x * scale, CENTER[1] - y * scale];
+    const PRESET_Y: usize = 58;
+    const PRESET_HEIGHT: usize = 22;
+    const PRESET_WIDTH: usize = FIELD_WIDTH / 6;
+    let mut presets = Vec::new();
+    if editable {
+        use NativeSquadFormationKind::*;
+        let count = slots.len() as f32;
+        let origin = slots.iter().fold([0.0, 0.0], |[x, y], slot|
+            [x + slot.offset[0], y + slot.offset[1]]).map(|sum| sum / count);
+        presets.extend([
+            ("Line", Line), ("Box", Box), ("Arrow", HollowPyramid),
+            ("Rectangle", Rectangle), ("Pyramid", Pyramid),
+        ].map(|(label, kind)| (label, freeplay_formation_preset(kind, slots, origin))));
+        presets.push(("Restore", Some(slots.iter().map(|slot| slot.offset).collect())));
+    }
+    let fit = |slots: &[FreeplayFormationSlot]| {
+        let extent = slots.iter().fold([1.0_f32; 2], |extent, slot| [
+            extent[0].max(slot.offset[0].abs() + slot.footprint[0] / 2.0),
+            extent[1].max(slot.offset[1].abs() + slot.footprint[1] / 2.0),
+        ]);
+        6.0_f32.min((FIELD_WIDTH as f32 / 2.0 - 20.0) / extent[0])
+            .min((FIELD_HEIGHT as f32 / 2.0 - 20.0) / extent[1])
+    };
+    let mut scale = fit(slots);
     let mut selected = 0;
     let mut dragging = None::<[f32; 2]>;
     let mut was_down = window.get_mouse_down(MouseButton::Left);
@@ -835,6 +871,17 @@ fn show_formation(
         if window.is_key_pressed(Key::Enter, KeyRepeat::No) { return Ok(editable); }
         let mouse = super::virtual_window_mouse(window, WIDTH, HEIGHT);
         let down = window.get_mouse_down(MouseButton::Left);
+        let hovered_preset = mouse.filter(|&(x, y)|
+            (FIELD_X as f32..(FIELD_X + PRESET_WIDTH * presets.len()) as f32).contains(&x) &&
+            (PRESET_Y as f32..(PRESET_Y + PRESET_HEIGHT) as f32).contains(&y))
+            .map(|(x, _)| (x as usize - FIELD_X) / PRESET_WIDTH);
+        if down && !was_down {
+            if let Some(offsets) = hovered_preset.and_then(|index| presets[index].1.as_ref()) {
+                for (slot, &offset) in slots.iter_mut().zip(offsets) { slot.offset = offset; }
+                scale = fit(slots);
+            }
+        }
+        let center = |[x, y]: [f32; 2]| [CENTER[0] + x * scale, CENTER[1] - y * scale];
         let over_apply = mouse.is_some_and(|(x, y)| (310.0..490.0).contains(&x) &&
             (419.0..450.0).contains(&y));
         if down && !was_down {
@@ -904,7 +951,19 @@ fn show_formation(
         pixels.fill(0x080e19);
         text::draw_centered(pixels, WIDTH, 15,
             if editable { "Squad formation" } else { "Inspect squad" }, 2, TEXT);
-        text::draw_centered(pixels, WIDTH, 53, text::fit(name, WIDTH - 100), 1, MUTED);
+        text::draw_centered(pixels, WIDTH, if editable { 44 } else { 53 },
+            text::fit(name, WIDTH - 100), 1, MUTED);
+        for (index, (label, offsets)) in presets.iter().enumerate() {
+            let left = FIELD_X + index * PRESET_WIDTH;
+            let background = if offsets.is_some() && hovered_preset == Some(index) { 0x255052 }
+                else { 0x1a3145 };
+            for y in PRESET_Y..PRESET_Y + PRESET_HEIGHT {
+                pixels[y * WIDTH + left..y * WIDTH + left + PRESET_WIDTH - 4].fill(background);
+            }
+            let color = if offsets.is_some() { TEXT } else { MUTED };
+            let x = left + (PRESET_WIDTH - 4 - text::width(label, 1)) / 2;
+            text::draw_at(pixels, WIDTH, x, PRESET_Y + 7, label, 1, color);
+        }
         for y in FIELD_Y..FIELD_Y + FIELD_HEIGHT {
             let row = &mut pixels[y * WIDTH + FIELD_X..y * WIDTH + FIELD_X + FIELD_WIDTH];
             row.fill(if y == CENTER[1] as usize { 0x20354e } else { 0x101c2d });

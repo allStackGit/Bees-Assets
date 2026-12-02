@@ -1487,6 +1487,7 @@ enum FreeplaySquadSetting {
     ShootingStrategy(Option<String>),
     CeaseFire(Option<bool>),
     MatchSpeed(Option<bool>),
+    Chase(Option<bool>),
     Color(Option<SourceColor>),
 }
 
@@ -2935,6 +2936,7 @@ impl OwnedFreeplayFleet {
                     }
                     FreeplaySquadSetting::CeaseFire(value) => squad.cease_fire = *value,
                     FreeplaySquadSetting::MatchSpeed(value) => squad.is_matching_speed = *value,
+                    FreeplaySquadSetting::Chase(value) => squad.should_chase = *value,
                     FreeplaySquadSetting::Color(color) => {
                         if let Some(color) = color { color.rgb()?; }
                         squad.color = color.clone();
@@ -3470,6 +3472,7 @@ fn choose_freeplay_squad_setting(
         BattleMenuRow { title: "Shooting strategy", status: &strategy_status, unlocked: true },
         BattleMenuRow { title: "Cease fire", status: toggle_status(squad.cease_fire), unlocked: true },
         BattleMenuRow { title: "Match speed", status: toggle_status(squad.is_matching_speed), unlocked: true },
+        BattleMenuRow { title: "Chase enemies", status: toggle_status(squad.should_chase), unlocked: true },
         BattleMenuRow { title: "Squad color", status: &color_status, unlocked: true },
     ];
     let Some(action) = select_library_list(name, &actions, &mut 0, false)? else { return Ok(None); };
@@ -3485,9 +3488,13 @@ fn choose_freeplay_squad_setting(
                 .filter(|&choice| entries[choice] != strategy)
                 .map(|choice| FreeplaySquadSetting::ShootingStrategy(entries[choice].map(str::to_owned)))
         }
-        1 | 2 => {
-            let (heading, current) = if action == 1 { ("Cease Fire", squad.cease_fire) }
-                else { ("Match Speed", squad.is_matching_speed) };
+        1..=3 => {
+            let toggles: [(&str, Option<bool>, fn(Option<bool>) -> FreeplaySquadSetting); 3] = [
+                ("Cease Fire", squad.cease_fire, FreeplaySquadSetting::CeaseFire),
+                ("Match Speed", squad.is_matching_speed, FreeplaySquadSetting::MatchSpeed),
+                ("Chase Enemies", squad.should_chase, FreeplaySquadSetting::Chase),
+            ];
+            let (heading, current, set) = toggles[action - 1];
             let values = [None, Some(true), Some(false)];
             let rows = ["Use hull defaults", "On", "Off"].map(|title| BattleMenuRow {
                 title, status: "", unlocked: true,
@@ -3495,10 +3502,9 @@ fn choose_freeplay_squad_setting(
             let mut selected = values.iter().position(|&value| value == current).unwrap_or(0);
             select_library_list(heading, &rows, &mut selected, false)?
                 .filter(|&choice| values[choice] != current)
-                .map(|choice| if action == 1 { FreeplaySquadSetting::CeaseFire(values[choice]) }
-                    else { FreeplaySquadSetting::MatchSpeed(values[choice]) })
+                .map(|choice| set(values[choice]))
         }
-        3 => {
+        4 => {
             let rows = ["Use hull defaults", "Clear custom color", "Enter RGB color"].map(|title| BattleMenuRow {
                 title, status: "", unlocked: true,
             });
