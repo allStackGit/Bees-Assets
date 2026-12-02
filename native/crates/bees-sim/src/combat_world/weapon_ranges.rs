@@ -61,39 +61,43 @@ impl CombatWorld {
     /// the union of genuine post-physics weapon RangeCollider contacts for
     /// every living human ship. This is the existing combat target cache,
     /// not an extra mission-specific distance search or a new AI sensor.
-    pub fn player_weapons_contact_enemy(&self, player_side: i32, enemy_id: i64) -> bool {
-        if !self.ship(enemy_id).is_some_and(|ship| !ship.vitals.is_dead()) {
+    pub fn player_combat_contacts_enemy(&self, player_side: i32, enemy_id: i64) -> bool {
+        if !self.ship(enemy_id).is_some_and(|ship|
+            ship.side != player_side && !ship.vitals.is_dead()
+        ) {
             return false;
         }
+        let living_ally = |id| self.ship(id).is_some_and(|ship|
+            ship.side == player_side && !ship.vitals.is_dead());
         self.armed_weapon_ships.iter().any(|&ship_id|
-            self.ship(ship_id).is_some_and(|ship|
-                ship.side == player_side && !ship.vitals.is_dead()) &&
+            living_ally(ship_id) &&
             self.ship_weapons[&ship_id].range_contacts.iter()
                 .any(|contacts| contacts.contains(enemy_id))
+        ) || self.special_weapons.iter().any(|(&ship_id, contacts)|
+            living_ally(ship_id) && contacts.contacts_enemy(enemy_id)
         )
     }
 
-    /// The source Uranus I Scout creates a ProximityCollider CircleCollider2D
-    /// at the source Ship.Sight radius. Test against the same authoritative
-    /// post-physics enemy primary hull used by weapon RangeColliders;
-    /// campaign story only consumes the resulting boolean.
-    pub fn scout_source_proximity_contact(
-        &self, scout_id: i64, enemy_id: i64, radius: f32,
+    /// Scouts and Beacons check an authored proximity circle against the
+    /// post-physics enemy hull without allocating a contact registry.
+    pub fn source_scout_or_beacon_contact(
+        &self, observer_id: i64, enemy_id: i64, radius: f32,
     ) -> bool {
         if !radius.is_finite() || radius <= 0.0 { return false; }
-        let (Some(&scout_index), Some(&enemy_index)) =
-            (self.ship_by_id.get(&scout_id), self.ship_by_id.get(&enemy_id))
+        let (Some(&observer_index), Some(&enemy_index)) =
+            (self.ship_by_id.get(&observer_id), self.ship_by_id.get(&enemy_id))
         else { return false };
-        let scout = &self.ships[scout_index];
+        let observer = &self.ships[observer_index];
         let enemy = &self.ships[enemy_index];
-        if scout.side == enemy.side || scout.ship_type != 18 ||
-            scout.vitals.is_dead() || enemy.vitals.is_dead() ||
-            !self.physics.ships()[scout_index].active ||
+        if observer.side == enemy.side ||
+            !matches!(observer.ship_type, scout::SCOUT_TYPE | crate::ship_assets::BEACON_TYPE) ||
+            observer.vitals.is_dead() || enemy.vitals.is_dead() ||
+            !self.physics.ships()[observer_index].active ||
             !self.physics.ships()[enemy_index].active {
             return false;
         }
         self.physics.ship_primary_overlaps_circle(
-            enemy_index, self.physics.ships()[scout_index].motion.position, radius,
+            enemy_index, self.physics.ships()[observer_index].motion.position, radius,
         )
     }
 

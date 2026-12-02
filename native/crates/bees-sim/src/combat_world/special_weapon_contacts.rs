@@ -53,6 +53,10 @@ pub struct SpecialWeaponMeasurements {
 }
 
 impl SpecialWeaponContacts {
+    pub(super) fn contacts_enemy(&self, target_id: i64) -> bool {
+        self.charge.contains(target_id) || self.proximity.contains(target_id)
+    }
+
     /// Existing physical ProximityCollider contact from the shared combat
     /// sweep. A BombingRun may use this to continue closing into hull
     /// contact instead of stopping at the normal ShipTurningRadius.

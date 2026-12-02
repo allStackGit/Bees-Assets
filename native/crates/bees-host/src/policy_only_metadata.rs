@@ -1614,28 +1614,30 @@ impl NativeLevelCommandContext for NativePolicyOnlyMetadata {
         // ProximityCollider sight to 60, then restores its normal sight.
         // CombatWorld uses the original enemy primary hull and a physical
         // collider overlap, shared by playable and headless simulation.
-        world.scout_source_proximity_contact(scout_id, honeybee_id, 60.0)
+        world.source_scout_or_beacon_contact(scout_id, honeybee_id, 60.0)
     }
 
     fn uranus_offensive_bumblebee_discovered(
         &self, world: &CombatWorld, player_side: i32, bumblebee_id: i64,
     ) -> bool {
-        if world.player_weapons_contact_enemy(player_side, bumblebee_id) {
+        if world.player_combat_contacts_enemy(player_side, bumblebee_id) {
             return true;
         }
         // The source adds a HumanProximityCollider to every living human
-        // Scout in Uranus I. Reuse each original Ship.Sight and the actual
-        // physical target collider; this does no work in other missions.
+        // Scout in Uranus I, and Beacons already carry their own. Reuse
+        // the source sight and actual physical target collider.
         self.effective_vision.iter().any(|(&ship_id, vision)| {
-            let Some(scout) = world.ship(ship_id) else { return false };
-            if scout.side != player_side || scout.ship_type != 18 ||
-                scout.vitals.is_dead() { return false }
+            let Some(observer) = world.ship(ship_id) else { return false };
+            if observer.side != player_side ||
+                !matches!(observer.ship_type, 18 | bees_sim::ship_assets::BEACON_TYPE) ||
+                observer.vitals.is_dead()
+            { return false; }
             let Some(sight) = vision.source_sight else { return false };
             let radius = if sight > 0 { sight as f32 } else {
                 self.authored_ships.get(&ship_id)
                     .map_or(0.0, |source| source.max_weapon_range)
             };
-            world.scout_source_proximity_contact(ship_id, bumblebee_id, radius)
+            world.source_scout_or_beacon_contact(ship_id, bumblebee_id, radius)
         })
     }
 
