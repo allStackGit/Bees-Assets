@@ -620,12 +620,13 @@ pub fn choose_freeplay_squads(
 }
 
 pub fn choose_campaign_squads(
-    mission: &str, squads: &mut [FreeplaySquadRow], fixed_supply: u64,
+    mission: &str, squads: &mut [FreeplaySquadRow], formations: &[Vec<FreeplayFormationSlot>],
+    fixed_supply: u64,
     cap: Option<u64>,
     preflight: impl FnMut(&[i64]) -> Result<(), String>,
 ) -> Result<Option<Vec<i64>>, minifb::Error> {
     choose_fleet_items(
-        mission, squads, fixed_supply, cap, FleetPicker::Campaign, preflight,
+        mission, squads, fixed_supply, cap, FleetPicker::Campaign(formations), preflight,
     )
 }
 
@@ -635,21 +636,26 @@ pub fn choose_freeplay_reserve(
     choose_fleet_items(faction, ships, 0, Some(max as u64), FleetPicker::Reserve, |_| Ok(()))
 }
 
-enum FleetPicker { Freeplay, Campaign, Reserve }
+#[derive(Clone, Copy)]
+enum FleetPicker<'a> { Freeplay, Campaign(&'a [Vec<FreeplayFormationSlot>]), Reserve }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FleetPickerHit { Toggle(usize), Inspect(usize), Launch }
 
 fn choose_fleet_items(
     subtitle: &str, squads: &mut [FreeplaySquadRow], fixed_supply: u64, cap: Option<u64>,
-    picker: FleetPicker, mut preflight: impl FnMut(&[i64]) -> Result<(), String>,
+    picker: FleetPicker<'_>, mut preflight: impl FnMut(&[i64]) -> Result<(), String>,
 ) -> Result<Option<Vec<i64>>, minifb::Error> {
     if squads.is_empty() { return Ok(None); }
-    let campaign = matches!(picker, FleetPicker::Campaign);
+    let formations = match picker { FleetPicker::Campaign(formations) => Some(formations), _ => None };
+    let campaign = formations.is_some();
     let allow_fixed_only = campaign && squads.iter().any(|squad| squad.required);
     let (window_title, heading, units, action, selected_label) = match picker {
         FleetPicker::Reserve =>
             ("Bees | Reserve Hulls", "CHOOSE RESERVE HULLS", "hulls", "F: use selected hulls", "SELECTED"),
         FleetPicker::Freeplay =>
             ("Bees | Saved Level Squads", "CHOOSE DEPLOYED SQUADS", "TSV", "F: apply squads", "DEPLOY"),
-        FleetPicker::Campaign =>
+        FleetPicker::Campaign(_) =>
             ("Bees | Campaign Deployment", "CHOOSE DEPLOYED SQUADS", "TSV", "F: launch mission", "DEPLOY"),
     };
     let mut window = Window::new(window_title, WIDTH, HEIGHT, WindowOptions {
@@ -663,16 +669,22 @@ fn choose_fleet_items(
     let mut pressed = None;
     let mut feedback = None;
     const START_TOP: usize = LIST_TOP + ROW_HEIGHT * PAGE_SIZE + 8;
+    const INSPECT_COLUMN: std::ops::Range<f32> = 500.0..620.0;
     while window.is_open() {
         if window.is_key_pressed(Key::Escape, KeyRepeat::No) { return Ok(None); }
         navigate_rows(&window, &mut selected, &mut first, squads.len());
         let hover = super::virtual_window_mouse(&window, WIDTH, HEIGHT).and_then(|(x, y)| {
             if !(52.0..(WIDTH - 52) as f32).contains(&x) { return None; }
             let y = y as usize;
-            if (START_TOP..START_TOP + 32).contains(&y) { return Some(squads.len()); }
+            if (START_TOP..START_TOP + 32).contains(&y) {
+                return Some(FleetPickerHit::Launch);
+            }
             if !(LIST_TOP..LIST_TOP + ROW_HEIGHT * PAGE_SIZE).contains(&y) { return None; }
             let index = first + (y - LIST_TOP) / ROW_HEIGHT;
-            (index < squads.len()).then_some(index)
+            (index < squads.len()).then(|| {
+                if campaign && INSPECT_COLUMN.contains(&x) { FleetPickerHit::Inspect(index) }
+                else { FleetPickerHit::Toggle(index) }
+            })
         });
         let down = window.get_mouse_down(MouseButton::Left);
         let activated = if down && !mouse_down {
@@ -682,9 +694,27 @@ fn choose_fleet_items(
             pressed.take().filter(|&index| hover == Some(index))
         } else { None };
         mouse_down = down;
-        let toggle = activated.filter(|&index| index < squads.len())
-            .or_else(|| (window.is_key_pressed(Key::Space, KeyRepeat::No) ||
-                window.is_key_pressed(Key::Enter, KeyRepeat::No)).then_some(selected));
+        let inspect = match activated {
+            Some(FleetPickerHit::Inspect(index)) => Some(index),
+            _ => window.is_key_pressed(Key::I, KeyRepeat::No).then_some(selected),
+        };
+        if let Some(index) = inspect {
+            if let Some(formation) = formations.and_then(|items| items.get(index))
+                .filter(|items| !items.is_empty())
+            {
+                selected = index;
+                let mut preview = formation.to_vec();
+                show_formation(&mut window, &mut pixels, &squads[selected].label, &mut preview, false)?;
+                mouse_down = window.get_mouse_down(MouseButton::Left);
+                pressed = None;
+                continue;
+            }
+        }
+        let toggle = match activated {
+            Some(FleetPickerHit::Toggle(index)) => Some(index),
+            _ => (window.is_key_pressed(Key::Space, KeyRepeat::No) ||
+                window.is_key_pressed(Key::Enter, KeyRepeat::No)).then_some(selected),
+        };
         if let Some(index) = toggle {
             selected = index;
             if squads[index].required {
@@ -703,7 +733,7 @@ fn choose_fleet_items(
         } else { selected_supply > 0 };
         let can_start = has_selection &&
             cap.is_none_or(|cap| used <= cap);
-        if can_start && (activated == Some(squads.len()) || window.is_key_pressed(Key::F, KeyRepeat::No)) {
+        if can_start && (activated == Some(FleetPickerHit::Launch) || window.is_key_pressed(Key::F, KeyRepeat::No)) {
             let deployment = squads.iter().filter(optional)
                 .map(|squad| squad.item_id).collect::<Vec<_>>();
             match preflight(&deployment) {
@@ -724,12 +754,18 @@ fn choose_fleet_items(
         for (offset, squad) in squads.iter().skip(first).take(PAGE_SIZE).enumerate() {
             let index = first + offset;
             let top = LIST_TOP + offset * ROW_HEIGHT;
-            if index == selected || hover == Some(index) {
+            let over_inspect = hover == Some(FleetPickerHit::Inspect(index));
+            if index == selected || hover == Some(FleetPickerHit::Toggle(index)) || over_inspect {
                 for y in top..top + ROW_HEIGHT - 3 {
                     pixels[y * WIDTH + 52..y * WIDTH + WIDTH - 52].fill(0x20354e);
                 }
             }
-            text::draw_at(&mut pixels, WIDTH, 65, top + 6, text::fit(&squad.label, WIDTH - 250), 1, TEXT);
+            let label_width = if campaign { 425 } else { WIDTH - 250 };
+            text::draw_at(&mut pixels, WIDTH, 65, top + 6, text::fit(&squad.label, label_width), 1, TEXT);
+            if campaign {
+                text::draw_at(&mut pixels, WIDTH, 510, top + 6, "Inspect", 1,
+                    if over_inspect { TEXT } else { MUTED });
+            }
             let state = if squad.required { "REQUIRED" }
                 else if squad.deployed { selected_label } else { "RESERVE" };
             text::draw_at(&mut pixels, WIDTH, WIDTH - 160, top + 6, state, 1,
@@ -742,7 +778,7 @@ fn choose_fleet_items(
         text::draw_centered(&mut pixels, WIDTH, START_TOP + 3,
             action, 1, if can_start { TEXT } else { MUTED });
         let hint = feedback.as_deref().unwrap_or(if campaign {
-            "Click or Space: toggle squad for this mission   Esc: cancel"
+            "Space: toggle deployment   I: inspect squad   Esc: cancel"
         } else { "Click or press Space to toggle   Esc: cancel" });
         text::draw_centered(&mut pixels, WIDTH, HEIGHT - 32,
             text::fit(hint, WIDTH - 104), 1, MUTED);
@@ -751,8 +787,10 @@ fn choose_fleet_items(
     Ok(None)
 }
 
+#[derive(Clone)]
 pub struct FreeplayFormationSlot {
     pub hull: String,
+    pub ship_type: u8,
     pub offset: [f32; 2],
     pub footprint: [f32; 2],
     pub vacant: bool,
@@ -767,6 +805,14 @@ pub fn edit_freeplay_formation(
     })?;
     window.set_target_fps(30);
     let mut pixels = vec![0; WIDTH * HEIGHT];
+    show_formation(&mut window, &mut pixels, name, slots, true)
+}
+
+fn show_formation(
+    window: &mut Window, pixels: &mut [u32], name: &str,
+    slots: &mut [FreeplayFormationSlot], editable: bool,
+) -> Result<bool, minifb::Error> {
+    if slots.is_empty() { return Ok(false); }
     const FIELD_X: usize = 44;
     const FIELD_Y: usize = 84;
     const FIELD_WIDTH: usize = WIDTH - 2 * FIELD_X;
@@ -781,13 +827,13 @@ pub fn edit_freeplay_formation(
     let center = |[x, y]: [f32; 2]| [CENTER[0] + x * scale, CENTER[1] - y * scale];
     let mut selected = 0;
     let mut dragging = None::<[f32; 2]>;
-    let mut was_down = false;
+    let mut was_down = window.get_mouse_down(MouseButton::Left);
     let mut apply_pressed = false;
 
     while window.is_open() {
         if window.is_key_pressed(Key::Escape, KeyRepeat::No) { return Ok(false); }
-        if window.is_key_pressed(Key::Enter, KeyRepeat::No) { return Ok(true); }
-        let mouse = super::virtual_window_mouse(&window, WIDTH, HEIGHT);
+        if window.is_key_pressed(Key::Enter, KeyRepeat::No) { return Ok(editable); }
+        let mouse = super::virtual_window_mouse(window, WIDTH, HEIGHT);
         let down = window.get_mouse_down(MouseButton::Left);
         let over_apply = mouse.is_some_and(|(x, y)| (310.0..490.0).contains(&x) &&
             (419.0..450.0).contains(&y));
@@ -804,12 +850,12 @@ pub fn edit_freeplay_formation(
                 }) {
                     selected = index;
                     let [cx, cy] = center(slots[selected].offset);
-                    dragging = Some([x - cx, y - cy]);
+                    if editable { dragging = Some([x - cx, y - cy]); }
                 }
             }
         }
         if !down && was_down {
-            if apply_pressed && over_apply { return Ok(true); }
+            if apply_pressed && over_apply { return Ok(editable); }
             apply_pressed = false;
             dragging = None;
         }
@@ -817,6 +863,13 @@ pub fn edit_freeplay_formation(
         if window.is_key_pressed(Key::Tab, KeyRepeat::No) {
             selected = (selected + 1) % slots.len();
             dragging = None;
+        }
+        if !editable {
+            if window.is_key_pressed(Key::Left, KeyRepeat::Yes) {
+                selected = (selected + slots.len() - 1) % slots.len();
+            } else if window.is_key_pressed(Key::Right, KeyRepeat::Yes) {
+                selected = (selected + 1) % slots.len();
+            }
         }
 
         let slot = &mut slots[selected];
@@ -834,7 +887,7 @@ pub fn edit_freeplay_formation(
                 .any(|(current, wanted)| (*current - wanted).abs() > 0.01);
         }
         for (key, axis, distance) in moves {
-            if window.is_key_pressed(key, KeyRepeat::Yes) {
+            if editable && window.is_key_pressed(key, KeyRepeat::Yes) {
                 offset[axis] += distance;
                 moved = true;
             }
@@ -849,8 +902,9 @@ pub fn edit_freeplay_formation(
         }
 
         pixels.fill(0x080e19);
-        text::draw_centered(&mut pixels, WIDTH, 15, "Squad formation", 2, TEXT);
-        text::draw_centered(&mut pixels, WIDTH, 53, text::fit(name, WIDTH - 100), 1, MUTED);
+        text::draw_centered(pixels, WIDTH, 15,
+            if editable { "Squad formation" } else { "Inspect squad" }, 2, TEXT);
+        text::draw_centered(pixels, WIDTH, 53, text::fit(name, WIDTH - 100), 1, MUTED);
         for y in FIELD_Y..FIELD_Y + FIELD_HEIGHT {
             let row = &mut pixels[y * WIDTH + FIELD_X..y * WIDTH + FIELD_X + FIELD_WIDTH];
             row.fill(if y == CENTER[1] as usize { 0x20354e } else { 0x101c2d });
@@ -873,21 +927,27 @@ pub fn edit_freeplay_formation(
                     if let Some(last) = rest.last_mut() { *last = color; }
                 }
             }
+            if !slot.vacant {
+                super::software::draw_formation_hull(pixels, WIDTH, HEIGHT, slot.ship_type,
+                    [x0 + 1, y0 + 1, x1.saturating_sub(1), y1.saturating_sub(1)]);
+            }
         }
         let slot = &slots[selected];
         let [x, y] = slot.offset;
         let state = if slot.vacant { "  [Vacant slot]" } else { "" };
         let selected_label = format!("{}{}   X {x:.2}   Y {y:.2}", slot.hull, state);
-        text::draw_centered(&mut pixels, WIDTH, 391, text::fit(&selected_label, WIDTH - 96), 1, TEXT);
+        text::draw_centered(pixels, WIDTH, 391, text::fit(&selected_label, WIDTH - 96), 1, TEXT);
         for y in 419..450 {
             pixels[y * WIDTH + 310..y * WIDTH + 490].fill(
                 if over_apply { 0x255052 } else { 0x1a3b40 });
         }
-        text::draw_centered(&mut pixels, WIDTH, 423, "Apply formation", 1, TEXT);
-        text::draw_centered(&mut pixels, WIDTH, 463,
-            "Drag or use arrows   Tab: next hull   Shift: fine movement   Esc: cancel",
+        text::draw_centered(pixels, WIDTH, 423,
+            if editable { "Apply formation" } else { "Back to deployment" }, 1, TEXT);
+        text::draw_centered(pixels, WIDTH, 463,
+            if editable { "Drag or use arrows   Tab: next hull   Shift: fine movement   Esc: cancel" }
+            else { "Click a hull or use Left/Right   Esc: back" },
             1, MUTED);
-        window.update_with_buffer(&pixels, WIDTH, HEIGHT)?;
+        window.update_with_buffer(pixels, WIDTH, HEIGHT)?;
     }
     Ok(false)
 }

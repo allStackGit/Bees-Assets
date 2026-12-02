@@ -4823,13 +4823,13 @@ fn launch_catalog_battle(
         CatalogBattleMode::Selected(selected) => {
             let owner = mission.ok_or_else(|| invalid("a deployment requires a campaign mission"))?;
             let (source, level, required) = prepare_campaign_fleet(&config, owner)?;
-            validate_campaign_selection(source, &level, &required, owner.player_side, selected)?;
+            validate_campaign_selection(source, &level, &required, owner, selected)?;
             Some(std::borrow::Cow::Borrowed(selected))
         }
         CatalogBattleMode::ListDeployment => {
             let owner = mission.ok_or_else(|| invalid("a deployment requires a campaign mission"))?;
             let (source, level, required) = prepare_campaign_fleet(&config, owner)?;
-            let rows = campaign_deployment_rows(&source, &required, &progress, owner.player_side)?;
+            let rows = campaign_deployment_rows(&source, &required, &progress, owner)?;
             println!("{}", json!({
                 "kind": "native_campaign_deployment_options",
                 "mission_id": owner.mission_id,
@@ -5204,16 +5204,31 @@ fn prepare_campaign_fleet(
 
 fn validate_campaign_selection(
     mut source: NativePhysicalScene, level: &LevelConfig,
-    required: &CampaignDeploymentRequirements, side: i32, selected: &[i64],
+    required: &CampaignDeploymentRequirements, mission: CampaignMission<'_>, selected: &[i64],
 ) -> io::Result<()> {
+    let side = mission.player_side;
     source.select_campaign_squads(side, selected, &required.squads, &required.ships)
         .map_err(|error| contextual("campaign battle deployment", error))?;
     source.validate_campaign_deployment(side)
         .map_err(|error| contextual("campaign battle deployment", error))?;
+    project_campaign_enemy_losses(&mut source, mission)?;
+    source.finalize_campaign_squad_tactics(side, mission.tactics.unwrap_or(&[]))
+        .map_err(|error| contextual("campaign battle formation", error))?;
     if let Some(capacity) = level.supply_capacity {
         validate_source_supply_capacity(&source, capacity)?;
     }
     Ok(())
+}
+
+fn project_campaign_enemy_losses(
+    source: &mut NativePhysicalScene, mission: CampaignMission<'_>,
+) -> io::Result<usize> {
+    if let Some(lost) = mission.enemy_lost_fleet_ids {
+        source.omit_killed_campaign_enemy_ships(3 - mission.player_side, lost)
+            .map_err(|error| contextual("persistent enemy campaign fleet", error))
+    } else {
+        Ok(0)
+    }
 }
 
 #[cfg(feature = "client")]
@@ -5230,12 +5245,41 @@ struct CampaignDeploymentRow {
     living_ships: usize,
     supply: Option<u64>,
     required: bool,
+    formation_edits_pending: bool,
+    hulls: Vec<CampaignDeploymentHull>,
+}
+
+#[derive(Serialize)]
+struct CampaignDeploymentHull {
+    ship_type: u8,
+    class: String,
+    fleet_ship_id: Option<i64>,
+    fleet_ship_name: Option<String>,
+    offset: [f32; 2],
+    footprint: [f32; 2],
+    max_tsv: u64,
 }
 
 fn campaign_deployment_rows(
     source: &NativePhysicalScene, required: &CampaignDeploymentRequirements,
-    progress: &battle_catalog::CampaignProgress<'_>, side: i32,
+    progress: &battle_catalog::CampaignProgress<'_>, mission: CampaignMission<'_>,
 ) -> io::Result<Vec<CampaignDeploymentRow>> {
+    let side = mission.player_side;
+    let formations = mission.tactics.filter(|settings| settings.iter().any(|squad|
+        squad.formation.is_some() || squad.placements.as_ref().is_some_and(|slots| !slots.is_empty())
+    )).map(|settings| {
+        let mut preview = source.clone();
+        project_campaign_enemy_losses(&mut preview, mission)?;
+        preview.apply_campaign_formations(side, settings)
+            .map_err(|error| contextual("campaign deployment formation", error))?;
+        Ok::<_, io::Error>(preview)
+    });
+    // A squad left in reserve can make room for a saved formation. Preserve
+    // the picker if validating all authored hulls together rejects the edit.
+    let formation_edits_pending = formations.as_ref().is_some_and(Result::is_err);
+    let source = formations.as_ref().and_then(|preview| preview.as_ref().ok()).unwrap_or(source);
+    let classes = bees_sim::ship_assets::ShipAssetCatalog::embedded()
+        .map_err(|error| contextual("campaign deployment ship classes", error))?;
     let selectable: HashSet<_> = source.campaign_reservable_squads(side, &required.squads, &required.ships)
         .into_iter().map(|squad| squad.item_id).collect();
     let living: HashMap<_, _> = source.entities.iter().filter_map(|entity| match entity {
@@ -5250,14 +5294,31 @@ fn campaign_deployment_rows(
         {
             continue;
         }
-        let members = squad.members.iter().filter_map(|id| living.get(id));
-        let living_ships = members.clone().count();
+        let members = squad.members.iter().filter_map(|id| living.get(id)).copied().collect::<Vec<_>>();
+        let living_ships = members.len();
         if living_ships == 0 { continue; }
-        let supply = squad.saved_squad_id.map(|_| {
-            members.map(|ship| ship.vitals.max_tsv()).try_fold(0_u64, |sum, tsv|
-                u64::try_from(tsv).ok().and_then(|value| sum.checked_add(value))
-                    .ok_or_else(|| invalid("invalid campaign squad supply")))
-        }).transpose()?;
+        let center = members.iter().map(|ship| ship.motion.position)
+            .fold(Vec2::ZERO, |sum, point| sum + point) * (living_ships as f32).recip();
+        let hulls = members.into_iter().map(|ship| {
+            let offset = source.authored_formation_offset(ship.entity_id)
+                .unwrap_or(ship.motion.position - center);
+            let class = classes.by_type(ship.ship_type).ok_or_else(||
+                invalid("campaign hull has no original ship class"))?;
+            Ok(CampaignDeploymentHull {
+                ship_type: ship.ship_type,
+                class: class.name.clone(),
+                fleet_ship_id: ship.fleet_ship_id,
+                fleet_ship_name: ship.fleet_ship_id.and_then(|id| progress.fleet_ship_name(id))
+                    .map(str::to_owned),
+                offset: [offset.x, offset.y],
+                footprint: [2.0 * ship.game_movement.half_width, 2.0 * ship.game_movement.half_height],
+                max_tsv: u64::try_from(ship.vitals.max_tsv())
+                    .map_err(|_| invalid("invalid campaign hull supply"))?,
+            })
+        }).collect::<io::Result<Vec<_>>>()?;
+        let supply = squad.saved_squad_id.map(|_| hulls.iter().try_fold(0_u64, |sum, hull|
+            sum.checked_add(hull.max_tsv).ok_or_else(|| invalid("invalid campaign squad supply"))
+        )).transpose()?;
         let name = squad.saved_squad_id.map_or_else(
             || squad.hotkey_number.map_or_else(|| "Story squad".to_owned(),
                 |number| format!("Story squad {number}")),
@@ -5269,6 +5330,8 @@ fn campaign_deployment_rows(
             living_ships,
             supply,
             required: !selectable.contains(&squad.item_id),
+            formation_edits_pending,
+            hulls,
         });
     }
     Ok(rows)
@@ -5279,36 +5342,50 @@ fn choose_campaign_deployment(
     config: &Path, title: &str, progress: &battle_catalog::CampaignProgress<'_>,
     mission: CampaignMission<'_>,
 ) -> Result<CampaignDeploymentChoice, Box<dyn Error>> {
-    use bees_host::presentation::{choose_campaign_squads, FreeplaySquadRow};
+    use bees_host::presentation::{choose_campaign_squads, FreeplayFormationSlot, FreeplaySquadRow};
     let (source, level, required) = prepare_campaign_fleet(config, mission)?;
     if level.supply_capacity.is_some_and(|cap| cap.player_side != mission.player_side ||
         matches!(cap.basis, SupplyCapacityBasis::StartingFleet))
     {
         return Ok(CampaignDeploymentChoice::Authored);
     }
-    let roster = campaign_deployment_rows(&source, &required, progress, mission.player_side)?;
+    let roster = campaign_deployment_rows(&source, &required, progress, mission)?;
     if roster.iter().all(|row| row.required) { return Ok(CampaignDeploymentChoice::Authored); }
     let deployed_supply = deployed_saved_squad_supply(&source, mission.player_side)?;
-    let mut rows: Vec<_> = roster.into_iter().map(|row| {
+    let (mut rows, formations): (Vec<_>, Vec<Vec<_>>) = roster.into_iter().map(|row| {
         let mut label = format!("{}  |  {} ships", row.name, row.living_ships);
         if let Some(supply) = row.supply {
             label.push_str(&format!("  |  {supply} TSV"));
         }
-        FreeplaySquadRow {
+        if row.formation_edits_pending {
+            label.push_str("  |  Authored formation");
+        }
+        let row_data = FreeplaySquadRow {
             item_id: row.saved_squad_id.unwrap_or(0),
             label,
             supply: row.supply.unwrap_or(0),
             deployed: true,
             required: row.required,
-        }
-    }).collect();
+        };
+        let formation = row.hulls.into_iter().map(|ship| {
+            let mut hull = ship.class;
+            if let Some(name) = ship.fleet_ship_name { hull.push_str(&format!("  ({name})")); }
+            if let Some(id) = ship.fleet_ship_id { hull.push_str(&format!("  #{id}")); }
+            hull.push_str(&format!("  |  {} TSV", ship.max_tsv));
+            FreeplayFormationSlot {
+                hull, ship_type: ship.ship_type, offset: ship.offset,
+                footprint: ship.footprint, vacant: false,
+            }
+        }).collect();
+        (row_data, formation)
+    }).unzip();
     let optional_supply = rows.iter().filter(|row| !row.required).map(|row| row.supply)
         .fold(0, u64::saturating_add);
     let fixed_supply = deployed_supply
         .checked_sub(optional_supply).ok_or_else(|| invalid("campaign supply counts overlap"))?;
-    let selection = choose_campaign_squads(title, &mut rows, fixed_supply,
+    let selection = choose_campaign_squads(title, &mut rows, &formations, fixed_supply,
         level.supply_capacity.map(|cap| cap.max_tsv), |selected| {
-            validate_campaign_selection(source.clone(), &level, &required, mission.player_side, selected)
+            validate_campaign_selection(source.clone(), &level, &required, mission, selected)
                 .map_err(|error| error.to_string())
         })?;
     Ok(selection.map_or(CampaignDeploymentChoice::Cancelled, CampaignDeploymentChoice::Selected))

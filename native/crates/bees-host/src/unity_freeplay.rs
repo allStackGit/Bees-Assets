@@ -3494,6 +3494,7 @@ fn choose_freeplay_formation(
         let id = ship.fleet_id.ok_or_else(|| invalid("FreePlay formation slot has no hull ID"))?;
         Ok(FreeplayFormationSlot {
             hull: format!("{}  #{id}", ship.ship_type),
+            ship_type: kind.ship_type,
             offset: ship.offset.unwrap_or_default().coordinates(),
             footprint: [footprint.x, footprint.y],
             vacant: is_freeplay_casualty(ship, lost),

@@ -1234,6 +1234,14 @@ pub(super) fn draw_dialogue_portrait(
         .max(1).min(box_size).min(canvas_width - x);
     let height = ((sprite.height as f32 * scale).round() as usize)
         .max(1).min(box_size).min(canvas_height - y);
+    blit_ui_sprite(pixels, pitch, sprite, x, y, width, height);
+    true
+}
+
+fn blit_ui_sprite(
+    pixels: &mut [u32], pitch: usize, sprite: &NativeSprite,
+    x: usize, y: usize, width: usize, height: usize,
+) {
     for row in 0..height {
         let source_y = row * sprite.height / height;
         for col in 0..width {
@@ -1251,7 +1259,6 @@ pub(super) fn draw_dialogue_portrait(
             };
         }
     }
-    true
 }
 
 fn source_beacon_enemy_art() -> Option<&'static SourceShipAtlas> {
@@ -1268,6 +1275,29 @@ fn source_ship_art() -> Option<&'static SourceShipAtlas> {
     ATLAS.get_or_init(|| load_source_art(
         "ship-sprites.rgba", SourceShipAtlas::decode,
     )).as_ref()
+}
+
+#[cfg(feature = "client")]
+pub(super) fn draw_formation_hull(
+    pixels: &mut [u32], width: usize, height: usize, ship_type: u8,
+    [left, top, right, bottom]: [usize; 4],
+) {
+    let Some(sprite) = source_ship_art().and_then(|atlas|
+        atlas.sprites.get(usize::from(ship_type))?.as_ref())
+        .map(|art| &art.sprite) else { return; };
+    if left >= right || top >= bottom || right > width || bottom > height ||
+        pixels.len() < width * height
+    {
+        return;
+    }
+    let bounds_width = right - left;
+    let bounds_height = bottom - top;
+    let scale = (bounds_width as f32 / sprite.width as f32)
+        .min(bounds_height as f32 / sprite.height as f32);
+    let sprite_width = ((sprite.width as f32 * scale).round() as usize).clamp(1, bounds_width);
+    let sprite_height = ((sprite.height as f32 * scale).round() as usize).clamp(1, bounds_height);
+    blit_ui_sprite(pixels, width, sprite, left + (bounds_width - sprite_width) / 2,
+        top + (bounds_height - sprite_height) / 2, sprite_width, sprite_height);
 }
 
 fn source_ship_effects() -> Option<&'static SourceShipAtlas> {
