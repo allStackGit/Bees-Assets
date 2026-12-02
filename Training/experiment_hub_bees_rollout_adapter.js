@@ -24,17 +24,18 @@ const safeLocal=value=>process.platform==='win32'
         !/[\x00-\x1f]/.test(value)
     :SAFE.test(String(value||''));
 
-function trustedFile(raw,label,executable=false) {
+function trustedFile(raw,label,executable=false,preservePath=false) {
     if(typeof raw!=='string'||!path.isAbsolute(raw)||!safeLocal(raw))
         throw Error(label+' must be an approved absolute Linux path.');
     const real=fs.realpathSync(raw);
-    if(real!==raw||!safeLocal(real))
+    if((!preservePath&&real!==raw)||!safeLocal(real))
         throw Error(label+' may not be redirected.');
     const st=fs.statSync(raw);
     if(!st.isFile()||executable&&process.platform!=='win32'&&
         (st.mode&0o111)===0)
         throw Error(label+' is not a usable installed file.');
-    return real;
+    // Only the locally configured Python interpreter may retain its venv symlink.
+    return preservePath?raw:real;
 }
 function createBeesRolloutAdapter({
     projectRoot,pythonPath,workerExecutable,artifactRoot,
@@ -54,7 +55,7 @@ function createBeesRolloutAdapter({
         !fs.statSync(artifacts).isDirectory()||
         project===artifacts||artifacts.startsWith(project+path.sep))
         throw Error('Bees remote actor artifacts must use a separate real local directory.');
-    const python=trustedFile(pythonPath,'Bees remote Python',true);
+    const python=trustedFile(pythonPath,'Bees remote Python',true,true);
     const worker=trustedFile(workerExecutable,'Bees Linux Unity worker',true);
     if(path.basename(worker)!==(process.platform==='win32'
         ?'Bees RL Training.exe':'Bees RL Training.x86_64'))
@@ -131,7 +132,8 @@ function createBeesRolloutAdapter({
         cwd:project,encoding:'utf8',timeout:20000,maxBuffer:16384,
     });
     if(py.error||py.status!==0)
-        throw Error('Bees remote actor requires Python 3.10 with ML-Agents 1.1.0, torch, and TensorBoard.');
+        throw Error('Bees remote Python probe failed: '+
+            String(py.error?.message||py.stderr||py.stdout||py.status).trim().slice(-1600));
     if(enableWindowsCuda) {
         const gpu=spawnSync(python,['-B','-c',
             'import torch; assert torch.version.cuda and torch.cuda.is_available()'],{
