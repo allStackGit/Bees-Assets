@@ -158,7 +158,9 @@ function createBeesRolloutAdapter({
         ...(enableWindowsCuda?{gpu_execution:'cuda'}:{}),
         design_catalog:{bees_rollout:{
             version:1,fields:[],
-            ...(fs.readFileSync(runtime.runner,'utf8').includes('from bees_hub_episode_metrics import EpisodeMetrics')?
+            ...(fs.readFileSync(runtime.runner,'utf8').includes('from bees_hub_episode_metrics import EpisodeMetrics')&&
+                fs.existsSync(path.join(path.dirname(runtime.runner),'bees_hub_episode_metrics.py'))&&
+                fs.readFileSync(path.join(path.dirname(runtime.runner),'bees_hub_episode_metrics.py'),'utf8').includes('bees_raw_epoch')?
                 {metric_catalog:{base:[...GAMEPLAY_METRICS]}}:{}),
             worker_sha256:approved.worker_sha256,
             worker_payload_sha256:approved.worker_payload_sha256,
