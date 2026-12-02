@@ -66,6 +66,10 @@ pub struct GameShipSteering {
     /// Flares use the error before applying the turn, even on a waypoint change.
     #[serde(default)]
     movement_flare_bank: Option<u8>,
+    // Older saves stored a pursuit speed override here. CurrentSpeed
+    // already lives in the physical checkpoint.
+    #[serde(default, skip_serializing, rename = "pursuit_speeds")]
+    _legacy_pursuit_speeds: serde::de::IgnoredAny,
 }
 
 impl GameShipSteering {
@@ -94,6 +98,7 @@ impl GameShipSteering {
             path_failures: 0, failed_path_retry_timer: None,
             tracked_replan_wait_seconds: 0.0,
             velocity_speed: None, movement_flare_bank: None,
+            _legacy_pursuit_speeds: serde::de::IgnoredAny,
         })
     }
 
