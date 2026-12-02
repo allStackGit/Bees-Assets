@@ -179,10 +179,8 @@ fn authored_type_sequence_matches(
     }
 }
 
-/// Require Titania I's real demolition maze and source-composed 90s Bee
-/// arrival. RepairMinesweeperDemolitionTargets gives each Fire Tank its
-/// own static obstacle; duplicate links must never survive publication.
-fn titania_minesweeper_matches_source(
+/// Titania I's source-composed 90s Bee arrival.
+fn titania_minesweeper_wave_matches_source(
     waves: &[crate::reinforcements::NativeReinforcementPlan],
     bee_side: i32,
     squads: &[NativeSourceSquad],
@@ -203,34 +201,8 @@ fn titania_minesweeper_matches_source(
         NativeAuthoredEntity::Ship(ship) => Some((ship.entity_id, ship)),
         _ => None,
     }).collect();
-    if authored_reinforcement_types(wave, bee_side, &by_squad, &by_ship)
-        .is_none_or(|types| !authored_type_sequence_matches(&types, &[15, 21, 16], false))
-    {
-        return false;
-    }
-
-    let obstacle_ids = entities.iter().filter_map(|entity| match entity {
-        NativeAuthoredEntity::BoxObstacle { entity_id, .. } |
-        NativeAuthoredEntity::PolygonObstacle { entity_id, .. } => Some(*entity_id),
-        _ => None,
-    }).collect::<HashSet<_>>();
-    let mut linked = HashSet::new();
-    let mut fire_tanks = 0;
-    for entity in entities {
-        let NativeAuthoredEntity::MapObject { object, .. } = entity else {
-            continue;
-        };
-        if object.kind != bees_sim::map_object::MapObjectKind::FireTank {
-            continue;
-        }
-        fire_tanks += 1;
-        let Some(target_id) = object.fire_tank
-            .and_then(|tank| tank.target_obstacle_id) else { return false };
-        if !obstacle_ids.contains(&target_id) || !linked.insert(target_id) {
-            return false;
-        }
-    }
-    fire_tanks > 0
+    authored_reinforcement_types(wave, bee_side, &by_squad, &by_ship)
+        .is_some_and(|types| authored_type_sequence_matches(&types, &[15, 21, 16], false))
 }
 
 /// Off-map Titania II squad placement may scan around obstacles for a
@@ -4529,6 +4501,10 @@ impl NativePhysicalScene {
                 .map_err(NativeSnapshotError::Episode)
         }.map_err(NativePolicyOnlyLevelError::Snapshot)?;
         use bees_gameplay::campaign_dialogue::CampaignDialogueSpec;
+        if matches!(setup.campaign_dialogue, Some(CampaignDialogueSpec::TitaniaMinesweeper { .. })) {
+            crate::campaign_staging::repair_titania1_fire_tank_links(&mut self.entities)
+                .map_err(|_| NativePolicyOnlyLevelError::InvalidCampaignDialogue)?;
+        }
         match setup.campaign_dialogue {
             Some(CampaignDialogueSpec::PlutoReinforcements { player_side, scout_id })
                 if player_side != human_side || scout_id <= 0 ||
@@ -4605,7 +4581,7 @@ impl NativePhysicalScene {
                         (zone.activation_radius - 50.0).abs() <= 0.001 &&
                         zone.activation_from_center &&
                         zone.layer == 20) ||
-                    !titania_minesweeper_matches_source(
+                    !titania_minesweeper_wave_matches_source(
                         &setup.reinforcements, bee_side,
                         &self.source_squads, &self.entities,
                     ) ||

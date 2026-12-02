@@ -143,6 +143,57 @@ pub(crate) fn authored_obstacle_bodies(
     Ok(obstacles)
 }
 
+/// Unity Titania I keeps a fully linked maze. If a prefab repeats a
+/// target or omits one, the original setup assigns every tank its nearest
+/// unused wall in source registration order.
+pub(crate) fn repair_titania1_fire_tank_links(
+    entities: &mut [NativeAuthoredEntity],
+) -> Result<(), &'static str> {
+    let boxes = BoxObstacleCatalog::embedded().map_err(|_| "Invalid source box assets")?;
+    let walls: HashSet<_> = entities.iter().filter_map(|entity| match entity {
+        NativeAuthoredEntity::BoxObstacle { entity_id, prefab_name, .. } =>
+            boxes.by_name(prefab_name).filter(|asset| asset.kind == ObstacleKind::StaticObstacle)
+                .map(|_| *entity_id),
+        NativeAuthoredEntity::PolygonObstacle { entity_id, .. } => Some(*entity_id),
+        _ => None,
+    }).collect();
+    let tanks: Vec<_> = entities.iter().enumerate().filter_map(|(index, entity)| {
+        let NativeAuthoredEntity::MapObject { object, body } = entity else { return None; };
+        object.fire_tank.map(|config| (index, body.pose.position, config.target_obstacle_id))
+    }).collect();
+    if tanks.is_empty() || walls.len() < tanks.len() {
+        return Err("Titania I needs a distinct source wall for every Fire Tank");
+    }
+
+    let mut assigned = HashSet::with_capacity(tanks.len());
+    if tanks.iter().all(|&(_, _, target)|
+        target.is_some_and(|target| walls.contains(&target) && assigned.insert(target)))
+    {
+        return Ok(());
+    }
+
+    let candidates = authored_obstacle_bodies(entities)?.into_iter()
+        .filter(|body| walls.contains(&body.id)).collect::<Vec<_>>();
+    assigned.clear();
+    let mut repaired = Vec::with_capacity(tanks.len());
+    for (index, position, _) in tanks {
+        let wall = candidates.iter().filter(|body| !assigned.contains(&body.id))
+            .min_by(|left, right|
+                (left.pose.position - position).length_squared().total_cmp(
+                    &(right.pose.position - position).length_squared()))
+            .ok_or("Titania I has too few active source walls")?;
+        assigned.insert(wall.id);
+        repaired.push((index, wall.id));
+    }
+    for (index, wall) in repaired {
+        let NativeAuthoredEntity::MapObject { object, .. } = &mut entities[index] else {
+            unreachable!("selected Fire Tank");
+        };
+        object.fire_tank.as_mut().expect("selected Fire Tank").target_obstacle_id = Some(wall);
+    }
+    Ok(())
+}
+
 impl<A> NativeAuthoredLevel<NativePolicyOnlyMetadata, A> {
     /// Unity StageTitania2HumanFleetAtCenter runs BEFORE the briefing and
     /// before its four initial enemy arrivals. Reposition real player squads
