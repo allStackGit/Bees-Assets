@@ -2496,13 +2496,18 @@ impl NativeSquadCommandDirector {
                             finished_by_poll = true;
                         }
                     } else {
-                        let orders_finished = command.movement_route_unavailable ||
-                            command.member_ids.iter().all(|&id|
-                                !world.ship_has_pending_game_destination(id));
-                        if orders_finished {
+                        let arrived = match command.selection.local_command {
+                            LocalCommandKind::Retreat => CommandFinishCause::ReachedRetreatDestination,
+                            LocalCommandKind::MoveToPoint => CommandFinishCause::ReachedSpecifiedDestination,
+                            _ => CommandFinishCause::ReachedRandomDestination,
+                        };
+                        if let Some(cause) = point_move_completion(
+                            world, command.member_ids.iter().copied(),
+                            command.movement_route_unavailable, arrived,
+                        ) {
                             if let Some(route) = command.patrol.as_mut() {
                                 // Rotate before moving, matching Unity Patrol.
-                                // A blocked formation still advances the route.
+                                // A blocked leg still advances the route.
                                 let next = (route.current + 1) % route.corners.len();
                                 issue_squad_move(
                                     world, navigation, &route.members,
@@ -2510,18 +2515,6 @@ impl NativeSquadCommandDirector {
                                 )?;
                                 route.current = next;
                             } else {
-                                let route_unavailable = command.movement_route_unavailable ||
-                                    command.member_ids.iter().any(|&id|
-                                        world.ship_game_route_unavailable(id));
-                                self.measurements.movement_routes_unavailable += u64::from(route_unavailable);
-                                let cause = match command.selection.local_command {
-                                    _ if route_unavailable => CommandFinishCause::MovementRouteUnavailable,
-                                    LocalCommandKind::Retreat =>
-                                        CommandFinishCause::ReachedRetreatDestination,
-                                    LocalCommandKind::MoveToPoint =>
-                                        CommandFinishCause::ReachedSpecifiedDestination,
-                                    _ => CommandFinishCause::ReachedRandomDestination,
-                                };
                                 self.completed_scratch.push((owner, cause));
                                 finished_by_poll = true;
                             }
@@ -2561,6 +2554,8 @@ impl NativeSquadCommandDirector {
             self.completed_scratch.sort_unstable_by_key(|&(owner, _)| owner);
         }
         for (owner, cause) in self.completed_scratch.drain(..) {
+            self.measurements.movement_routes_unavailable +=
+                u64::from(cause == CommandFinishCause::MovementRouteUnavailable);
             // Source Guard.SetFinalize must release its speed override,
             // regardless of whether it ended normally or its target died.
             if let Some(guard) = self.active.get(&owner)
@@ -2679,6 +2674,19 @@ impl NativeSquadCommandDirector {
         }
         Ok(retired)
     }
+}
+
+fn point_move_completion(
+    world: &CombatWorld, members: impl IntoIterator<Item = i64>,
+    order_rejected: bool, arrived: CommandFinishCause,
+) -> Option<CommandFinishCause> {
+    if order_rejected { return Some(CommandFinishCause::MovementRouteUnavailable); }
+    let mut unavailable = false;
+    for id in members {
+        if world.ship_has_pending_game_destination(id) { return None; }
+        unavailable |= world.ship_game_route_unavailable(id);
+    }
+    Some(if unavailable { CommandFinishCause::MovementRouteUnavailable } else { arrived })
 }
 
 fn finish_command(

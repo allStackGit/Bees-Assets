@@ -15,7 +15,7 @@ use bees_sim::squad_movement::{
 use crate::squads::NativeSquadRoster;
 use super::targeting::{NativeAttackTarget, NativeTargetApproach};
 use super::{
-    choose_random_coordinate, CommandFinishCause, GameCommandError,
+    choose_random_coordinate, point_move_completion, CommandFinishCause, GameCommandError,
     NativeSquadOrder, NativeSwipeCommandSnapshot,
 };
 
@@ -26,6 +26,8 @@ pub(super) struct InAndOutRun {
     formation: SquadFormationOptions,
     return_point: Vec2,
     reached_enemy: bool,
+    #[serde(default)]
+    return_order_rejected: bool,
     approach: NativeTargetApproach,
 }
 
@@ -63,6 +65,7 @@ impl InAndOutRun {
             formation: squad.formation,
             return_point,
             reached_enemy: false,
+            return_order_rejected: false,
             approach: NativeTargetApproach::default(),
         }))
     }
@@ -107,21 +110,17 @@ impl InAndOutRun {
                 // Command.SetAndMove records the requested ReturnPoint.
                 // Squad.Move may adjust individual navigation destinations,
                 // but does not rewrite Command.GetDestination.
-                issue_squad_move(
+                self.return_order_rejected = issue_squad_move(
                     world, navigation, &self.members,
                     self.return_point, self.formation,
-                )?;
+                )?.is_none();
             }
             return Ok(None);
         }
 
-        if self.members.iter().all(|member|
-            world.ship_body(member.ship_id).is_some_and(|body|
-                body.active && !body.motion.has_target_coordinates
-            )
-        ) {
-            return Ok(Some(CommandFinishCause::ReturnedToStart));
-        }
-        Ok(None)
+        Ok(point_move_completion(
+            world, self.members.iter().map(|member| member.ship_id),
+            self.return_order_rejected, CommandFinishCause::ReturnedToStart,
+        ))
     }
 }

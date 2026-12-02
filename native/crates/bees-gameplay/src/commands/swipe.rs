@@ -18,7 +18,7 @@ use bees_sim::squad_movement::{
 use crate::squads::NativeSquadRoster;
 use super::targeting::{NativeAttackTarget, NativeTargetApproach};
 use super::{
-    assemble_circle_snapshot_from_live_weapons,
+    assemble_circle_snapshot_from_live_weapons, point_move_completion,
     CommandFinishCause, GameCommandError,
     NativeEnemyTargetStats, NativeSquadOrder,
 };
@@ -94,6 +94,8 @@ pub(super) struct SwipeRun {
     formation: SquadFormationOptions,
     reached_enemy: bool,
     swipe_destination: Vec2,
+    #[serde(default)]
+    swipe_order_rejected: bool,
     approach: NativeTargetApproach,
 }
 
@@ -120,6 +122,7 @@ impl SwipeRun {
             formation: squad.formation,
             reached_enemy: false,
             swipe_destination: Vec2::ZERO,
+            swipe_order_rejected: false,
             approach: NativeTargetApproach::default(),
         }))
     }
@@ -179,21 +182,16 @@ impl SwipeRun {
                 circle_angle.cos() * distance,
                 circle_angle.sin() * distance,
             );
-            issue_squad_move(
+            self.swipe_order_rejected = issue_squad_move(
                 world, navigation, &self.members, destination, self.formation,
-            )?;
+            )?.is_none();
             self.swipe_destination = destination;
             return Ok(None);
         }
 
-        let all_arrived = self.members.iter().all(|member|
-            world.ship_body(member.ship_id).is_some_and(|body|
-                body.active && !body.motion.has_target_coordinates
-            )
-        );
-        if all_arrived {
-            return Ok(Some(CommandFinishCause::SwipeFinished));
-        }
-        Ok(None)
+        Ok(point_move_completion(
+            world, self.members.iter().map(|member| member.ship_id),
+            self.swipe_order_rejected, CommandFinishCause::SwipeFinished,
+        ))
     }
 }

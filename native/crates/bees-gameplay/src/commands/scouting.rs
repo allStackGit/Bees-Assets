@@ -107,12 +107,9 @@ impl ScoutingRun {
             if self.members.is_empty() {
                 return Ok((Some(CommandFinishCause::SquadRetired), callbacks));
             }
-            let all_reached = self.members.iter().all(|member|
-                world.ship_body(member.ship_id).is_some_and(|body|
-                    body.active && !body.motion.has_target_coordinates
-                )
-            );
-            if all_reached {
+            let awaiting_route = self.members.iter().any(|member|
+                world.ship_has_pending_game_destination(member.ship_id));
+            if !awaiting_route {
                 // Unity Squad.GetPosition uses authored *sprite* extents,
                 // not collision-hull bounds. Only ask the Level for this
                 // geometry when the five-second timer must choose a new
