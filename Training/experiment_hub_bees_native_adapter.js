@@ -143,7 +143,7 @@ const BEES_FINAL_SUITES=Object.freeze({
     'scripted-maps-v1':'bees_scripted_maps_v1',
     'scripted-coverage-v2':'bees_scripted_coverage_v2',
 });
-const {GAMEPLAY_METRICS,GROUP_METRICS}=require('./experiment_hub_bees_gameplay_metrics');
+const {GAMEPLAY_METRICS}=require('./experiment_hub_bees_gameplay_metrics');
 const METRICS=Object.freeze(['training_steps','training_steps_this_job','elapsed_training_seconds',
     'learner_progress_age_seconds','mean_group_reward','extrinsic_value_estimate','extrinsic_baseline_estimate',
     'ppo_updates_this_job','ppo_total_seconds','ppo_total_minibatches','ppo_update_seconds',
@@ -200,8 +200,9 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
     // historical artifacts readable, but never dispatch a newer job schema to it.
     const protocol=Number(/^HUB_NATIVE_JOB_PROTOCOL = (\d+)\r?$/m.exec(
         fs.readFileSync(runner,'utf8'))?.[1]||0);
+    const gameplaySource=path.join(pinned.root,'bees_hub_episode_metrics.py');
     const gameplay=fs.readFileSync(runner,'utf8').includes('from bees_hub_episode_metrics import EpisodeMetrics')&&
-        fs.existsSync(path.join(pinned.root,'bees_hub_episode_metrics.py'));
+        fs.existsSync(gameplaySource)&&fs.readFileSync(gameplaySource,'utf8').includes('bees_raw_epoch');
     const evaluator=trustedFile(pinned.evaluator,'Frozen Bees benchmark evaluator');
     const evaluatorCore=trustedFile(pinned.evaluatorCore,'Frozen Bees evaluation runtime');
     const opponentScript=trustedFile(pinned.opponentScript,'Frozen Bees scripted opponent library');
@@ -359,8 +360,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             ...(key?{wan_key_fingerprint:key.fingerprint,
                 wan_release_sha256:approved.wan_release_sha256}:{}),
             fields:[...DESIGN_FIELDS,...hyperFields].map(field=>({...field})),
-            metric_catalog:{base:[...METRICS,...(gameplay?GAMEPLAY_METRICS:[])],
-                ...(gameplay&&key?{remote_rollouts:[...GROUP_METRICS]}:{})}}},
+            metric_catalog:{base:[...METRICS,...(gameplay?GAMEPLAY_METRICS:[])]}}},
         gpu_verify_args(parameters,context) {
             if(parameters?.device!=='cuda'||!PCI.test(String(context.gpu_pci_address||'')))
                 throw Error('Bees GPU qualification requires a pinned ROCm PCI identity.');
