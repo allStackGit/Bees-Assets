@@ -1,63 +1,115 @@
 'use strict';
 
-// Each reporter owns a bounded rolling window of completed Unity episodes.
-// A distributed pool combines those windows, never unweighted worker rates.
-const counts=['training_completed_episodes','training_episode_window',
-    'bee_win_count','human_win_count','draw_count','timeout_count'];
-const weighted={
-    bee_win_rate:'training_episode_window',human_win_rate:'training_episode_window',
-    draw_rate:'training_episode_window',timeout_rate:'training_episode_window',
-    mean_episode_duration_seconds:'training_episode_window',
+const crypto=require('node:crypto');
+const PREFIX='bees_raw_';
+const ratios={
+    bee_win_rate:['bee_wins','episodes','ratio'],
+    human_win_rate:['human_wins','episodes','ratio'],
+    draw_rate:['draw_count','episodes','ratio'],
+    timeout_rate:['timeout_count','episodes','ratio'],
+    mean_episode_duration_seconds:['duration_sum','episodes','seconds'],
 };
+const counts={training_completed_episodes:'episodes'};
 for(const side of ['bee','human']) {
-    for(const name of ['shots','shot_episode_samples','hits','hit_sample_shots',
-        'completed_shots','missed_shots','near_misses','aim_samples',
-        'miss_rate_samples','near_miss_rate_samples','mean_aim_error_deg_samples',
-        'aim_within_5_rate_samples','turret_alignment_rate_samples',
-        'first_fire_distance_samples','first_hit_distance_samples','shot_distance_samples'])
-        counts.push(side+'_'+name);
-    for(const [name,denominator] of Object.entries({
-        shots_per_episode:'shot_episode_samples',hit_rate:'hit_sample_shots',
-        hits_per_shot:'hit_sample_shots',miss_rate:'miss_rate_samples',
-        near_miss_rate:'near_miss_rate_samples',mean_aim_error_deg:'mean_aim_error_deg_samples',
-        aim_within_5_rate:'aim_within_5_rate_samples',
-        turret_alignment_rate:'turret_alignment_rate_samples',
-        mean_first_fire_distance:'first_fire_distance_samples',
-        mean_first_hit_distance:'first_hit_distance_samples',
-        mean_shot_distance:'shot_distance_samples',
-    }))weighted[side+'_'+name]=side+'_'+denominator;
+    counts[side+'_shots']=side+'_shots';
+    counts[side+'_hits']=side+'_hits';
+    counts[side+'_completed_shots']=side+'_miss_samples';
+    counts[side+'_missed_shots']=side+'_miss_sum';
+    counts[side+'_near_misses']=side+'_near_miss_sum';
+    counts[side+'_aim_samples']=side+'_aim_error_samples';
+    for(const [name,[n,d,unit]] of Object.entries({
+        shots_per_episode:['shots','shot_episodes','scalar'],
+        hit_rate:['hits','hit_shots','ratio'],
+        miss_rate:['miss_sum','miss_samples','ratio'],
+        near_miss_rate:['near_miss_sum','near_miss_samples','ratio'],
+        mean_aim_error_deg:['aim_error_sum','aim_error_samples','scalar'],
+        aim_within_5_rate:['aim_within_5_sum','aim_within_5_samples','ratio'],
+        turret_alignment_rate:['alignment_sum','alignment_samples','ratio'],
+        mean_first_fire_distance:['first_fire_distance_sum','first_fire_distance_samples','scalar'],
+        mean_first_hit_distance:['first_hit_distance_sum','first_hit_distance_samples','scalar'],
+        mean_shot_distance:['shot_distance_sum','shot_distance_samples','scalar'],
+    }))ratios[side+'_'+name]=[side+'_'+n,side+'_'+d,unit];
 }
-const GAMEPLAY_METRICS=Object.freeze([...counts,...Object.keys(weighted)]);
-const GROUP_METRICS=Object.freeze(['group_reporting_workers','group_expected_workers',
-    ...GAMEPLAY_METRICS.map(key=>'group_'+key)]);
+const RAW_KEYS=new Set(['epoch',...Object.values(counts),
+    ...Object.values(ratios).flatMap(([n,d])=>[n,d])]);
+const GAMEPLAY_METRICS=Object.freeze([...Object.keys(ratios),...Object.keys(counts)]);
 function gameplayMetrics(metrics) {
-    return Object.fromEntries(GAMEPLAY_METRICS.filter(key=>metrics?.[key])
-        .map(key=>[key,metrics[key]]));
+    return Object.fromEntries([...RAW_KEYS].filter(key=>metrics?.[PREFIX+key])
+        .map(key=>[PREFIX+key,metrics[PREFIX+key]]));
 }
-function pooledGameplayMetrics(snapshots,expected) {
-    const available=snapshots.filter(m=>m?.training_episode_window?.unit==='count'&&
-        m.training_episode_window.value>0);
-    const result={
-        group_reporting_workers:{value:available.length,unit:'count'},
-        group_expected_workers:{value:expected,unit:'count'},
-    };
-    // Do not silently substitute a partial fleet for the configured group.
-    if(available.length!==expected)return result;
-    for(const key of counts) {
-        const values=available.map(m=>m[key]).filter(v=>v?.unit==='count');
-        if(values.length)result['group_'+key]={value:values.reduce((sum,v)=>sum+v.value,0),unit:'count'};
-    }
-    for(const [key,denominator] of Object.entries(weighted)) {
-        if(available.some(m=>m[denominator]?.value>0&&!m[key]))continue;
-        const pairs=available.map(m=>[m[key],m[denominator]])
-            .filter(([v,d])=>v&&d?.unit==='count'&&d.value>0);
-        if(!pairs.length||pairs.some(([v])=>v.unit!==pairs[0][0].unit))continue;
-        const total=pairs.reduce((sum,[,d])=>sum+d.value,0);
-        result['group_'+key]={
-            value:pairs.reduce((sum,[v,d])=>sum+v.value*d.value,0)/total,
-            unit:pairs[0][0].unit,
-        };
+function withoutRaw(metrics) {
+    return Object.fromEntries(Object.entries(metrics||{}).filter(([key])=>!key.startsWith(PREFIX)));
+}
+// Pool only a complete set of source snapshots; the epoch identifies the
+// exact dispatch/reader set. Missing optional counters stay missing, not zero.
+function pooledGameplayMetrics(sources,expected) {
+    if(sources.length!==expected||sources.some(s=>
+        !s.metrics?.bees_raw_epoch||!s.metrics?.bees_raw_episodes))return {};
+    const epoch=parseInt(crypto.createHash('sha256').update(JSON.stringify(
+        sources.map(s=>[s.id,s.metrics.bees_raw_epoch.value]).sort((a,b)=>a[0].localeCompare(b[0]))
+    )).digest('hex').slice(0,9),16);
+    const result={bees_raw_epoch:{value:epoch,unit:'count'}};
+    for(const key of RAW_KEYS) {
+        if(key==='epoch')continue;
+        const name=PREFIX+key;
+        const values=sources.map(s=>s.metrics[name]);
+        const present=values.filter(Boolean);
+        if(!present.length||present.some(v=>v.unit!==present[0].unit))continue;
+        // A worker without completed episodes contributes a genuine zero.
+        if(values.some((v,i)=>!v&&sources[i].metrics.bees_raw_episodes.value>0))continue;
+        result[name]={value:present.reduce((sum,v)=>sum+v.value,0),unit:present[0].unit};
     }
     return result;
 }
-module.exports={GAMEPLAY_METRICS,GROUP_METRICS,gameplayMetrics,pooledGameplayMetrics};
+// Use cumulative counters at retained chart boundaries. Coalescing or
+// decimating chart points therefore never discards completed episodes.
+function intervalMetrics(current,previous=null) {
+    if(!current.bees_raw_epoch||!current.bees_raw_episodes)return {metrics:{},weights:{}};
+    const reset=previous&&current.bees_raw_epoch.value!==previous.bees_raw_epoch?.value;
+    const rollback=previous&&Object.entries(current).some(([key,v])=>
+        key!==PREFIX+'epoch'&&previous[key]&&v.value<previous[key].value);
+    const metrics={},weights={};
+    const total=current.bees_raw_episodes.value;
+    metrics.training_completed_episodes={value:total,unit:'count'};
+    if(reset||rollback)return {metrics,weights,reset:true};
+    const delta=key=>{
+        const value=current[PREFIX+key];
+        if(!value)return null;
+        const old=previous?.[PREFIX+key];
+        if(previous&&!old&&previous.bees_raw_episodes?.value>0)return null;
+        const n=value.value-(old?.value||0);
+        return n>=0?n:null;
+    };
+    if(!(delta('episodes')>0))return {metrics,weights};
+    for(const [key,raw] of Object.entries(counts)) {
+        if(key==='training_completed_episodes')continue;
+        const value=delta(raw);
+        if(value!==null)metrics[key]={value,unit:'count'};
+    }
+    for(const [key,[n,d,unit]] of Object.entries(ratios)) {
+        const numerator=delta(n),denominator=delta(d);
+        if(numerator===null||!(denominator>0)||unit==='ratio'&&numerator>denominator)continue;
+        metrics[key]={value:numerator/denominator,unit};
+        weights[key]={numerator,denominator};
+    }
+    return {metrics,weights};
+}
+function chartGameplayPoints(points) {
+    let previous=null;
+    return points.map(point=>{
+        const current=gameplayMetrics(point.metrics);
+        const metrics=withoutRaw(point.metrics);
+        // Pre-correction rolling metrics remain in original archives but
+        // are not comparable to disjoint interval observations.
+        for(const key of Object.keys(metrics))if(GAMEPLAY_METRICS.includes(key)||
+            key.startsWith('group_')||/^(?:bee|human)_/.test(key)||
+            key==='training_episode_window')delete metrics[key];
+        if(!current.bees_raw_epoch)return {...point,metrics};
+        const result=intervalMetrics(current,previous);
+        previous=current;
+        return {...point,metrics:{...metrics,...result.metrics},
+            metric_weights:result.weights,
+            break_before:point.break_before||Boolean(result.reset)};
+    });
+}
+module.exports={GAMEPLAY_METRICS,gameplayMetrics,withoutRaw,pooledGameplayMetrics,intervalMetrics,chartGameplayPoints};
