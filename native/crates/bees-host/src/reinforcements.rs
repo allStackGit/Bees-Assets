@@ -151,6 +151,10 @@ impl ReinforcementWakeup {
 }
 
 impl ReinforcementWave {
+    pub(crate) fn contains_squad(&self, owner: SquadLifetime) -> bool {
+        self.squads.iter().any(|squad| squad.owner == owner)
+    }
+
     /// True only for Pluto II's actual deferred combat deployment. The
     /// checkpoint stores the remaining queue, so its consumed prefix is
     /// evidence that the original tutorial released the Bee wave.

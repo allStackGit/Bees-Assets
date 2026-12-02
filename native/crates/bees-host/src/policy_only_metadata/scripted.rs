@@ -5,7 +5,7 @@
 //! director owns timers, completion and command identifiers. No independent
 //! scripted physics or HiveMind outcome IDs are created.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use bees_gameplay::commands::{
@@ -295,6 +295,9 @@ pub struct NativeScriptedQueuePlan {
 pub(super) struct NativeScriptedQueueState {
     pub(super) owner: SquadLifetime,
     orders: Vec<NativeScriptedOrder>,
+    /// Prepared target lifetimes include reserved, not yet deployed squads.
+    #[serde(default)]
+    target_owners: BTreeMap<i64, SquadLifetime>,
     cursor: usize,
     repeat: bool,
     ready_tick: u64,
@@ -313,8 +316,20 @@ impl NativeScriptedQueueState {
         self.owner.valid() && !self.orders.is_empty() &&
         self.cursor <= self.orders.len() &&
         self.orders.iter().all(NativeScriptedOrder::valid) &&
-        !(self.on_deployment && self.wait_for_entry) &&
+        self.target_owners.iter().all(|(&id, target)| target.valid() &&
+            target.squad_id == id && target.level_id == self.owner.level_id &&
+            self.orders.iter().any(|order| order.target_squad().is_some_and(|(item, _)| item == id))) &&
         self.ready_tick < u64::MAX
+    }
+
+    pub(super) fn restore_target_owners(&mut self, authored: &Self) -> bool {
+        if self.orders != authored.orders {
+            return false;
+        }
+        if self.target_owners.is_empty() {
+            self.target_owners.clone_from(&authored.target_owners);
+        }
+        self.target_owners == authored.target_owners
     }
 
     /// Only the source Queen child admission path appends queues after
@@ -410,9 +425,10 @@ impl NativePolicyOnlyMetadata {
                     return Err("source MapObject bombardment requires an attacking demolition side or an exact discovered Fire Tank cue");
                 }
             }
+            let mut target_owners = BTreeMap::new();
             for order in &plan.orders {
                 if let Some((target_id, enemy)) = order.target_squad() {
-                    let live_target = squads.iter().any(|target|
+                    let live_target = squads.iter().find(|target|
                         target.owner.squad_id == target_id &&
                         target.owner.level_id == squad.owner.level_id &&
                         (target.side != squad.side) == enemy &&
@@ -424,7 +440,9 @@ impl NativePolicyOnlyMetadata {
                     let vacant_target = vacant_squads.get(&target_id)
                         .is_some_and(|&side| (side != squad.side) == enemy &&
                             target_id != plan.squad_item_id);
-                    if !live_target && !vacant_target {
+                    if let Some(target) = live_target {
+                        target_owners.insert(target_id, target.owner);
+                    } else if !vacant_target {
                         return Err("scripted command needs an authenticated friendly or opposing source squad");
                     }
                 }
@@ -530,7 +548,7 @@ impl NativePolicyOnlyMetadata {
                 }
             };
             staged.push(NativeScriptedQueueState {
-                owner: squad.owner, orders: plan.orders,
+                owner: squad.owner, orders: plan.orders, target_owners,
                 cursor: 0, repeat: plan.repeat, ready_tick,
                 on_deployment: is_deferred,
                 wait_for_entry: matches!(plan.activation, NativeScriptedActivation::OnArrival),
@@ -583,17 +601,17 @@ impl NativePolicyOnlyMetadata {
         {
             return Err("live scripted command source lacks formation or settings");
         }
+        let mut target_owners = BTreeMap::new();
         for order in &plan.orders {
             if let Some((target_id, enemy)) = order.target_squad() {
-                if !roster.source_order().iter().copied().any(|target_owner|
+                let target = roster.source_order().iter().copied().find(|target_owner|
                     target_owner.level_id == owner.level_id &&
                     target_owner.squad_id == target_id &&
-                    (enemy || target_owner != owner) &&
-                    roster.get(target_owner).is_some_and(|target|
+                    (enemy || *target_owner != owner) &&
+                    roster.get(*target_owner).is_some_and(|target|
                         (target.side != squad.side) == enemy)
-                ) {
-                    return Err("live scripted command needs a real friendly or opposing squad");
-                }
+                ).ok_or("live scripted command needs a real friendly or opposing squad")?;
+                target_owners.insert(target_id, target);
             }
         }
         // Insertion is in actual Level.State.Squads order, not numeric ID
@@ -606,7 +624,7 @@ impl NativePolicyOnlyMetadata {
                 .is_some_and(|index| index < destination)
         );
         self.scripted_queues.insert(insert_at, NativeScriptedQueueState {
-            owner, orders: plan.orders, cursor: 0, repeat: plan.repeat,
+            owner, orders: plan.orders, target_owners, cursor: 0, repeat: plan.repeat,
             ready_tick: 1, on_deployment: false, wait_for_entry: false,
             required_event: None, event_armed: true, claimed: true,
         });
@@ -650,6 +668,7 @@ impl NativePolicyOnlyMetadata {
         // target uses the existing one-second script retry cadence.
         self.scripted_queues.push(NativeScriptedQueueState {
             owner: child, orders: vec![NativeScriptedOrder::BombingNearest],
+            target_owners: BTreeMap::new(),
             cursor: 0, repeat: true, ready_tick: 1,
             on_deployment: false, wait_for_entry: false,
             required_event: None, event_armed: true, claimed: true,
@@ -695,6 +714,13 @@ impl NativePolicyOnlyMetadata {
                         if identity.source == NativeLocalCommandSource::Scripted
                 )) {
                 counts.executing_queues += 1;
+            } else if state.orders.get(state.cursor)
+                .and_then(NativeScriptedOrder::target_squad)
+                .and_then(|(id, _)| state.target_owners.get(&id))
+                .is_some_and(|&target| roster.get(target).is_none() &&
+                    self.reinforcements.iter().any(|wave| wave.contains_squad(target)))
+            {
+                counts.waiting_for_target_deployment += 1;
             } else {
                 counts.ready_queues += 1;
             }
@@ -751,6 +777,7 @@ impl NativePolicyOnlyMetadata {
                 self.scripted_counts.queues_cancelled += 1;
                 continue;
             }
+            self.scripted_queues[index].on_deployment = false;
             if completed_tick < self.scripted_queues[index].ready_tick {
                 index += 1;
                 continue;
@@ -897,14 +924,18 @@ impl NativePolicyOnlyMetadata {
                 let own_side = events.roster().get(owner)
                     .ok_or(NativeLevelEventError::Commands(GameCommandError::InvalidSquad))?
                     .side;
-                let target = events.roster().source_order().iter().copied()
-                    .find(|candidate| candidate.squad_id == item_id &&
-                        candidate.level_id == owner.level_id &&
-                        (enemy_side || *candidate != owner) &&
-                        events.roster().get(*candidate).is_some_and(|entry|
-                            (entry.side != own_side) == enemy_side &&
-                            !entry.members.is_empty()));
-                let Some(target) = target else {
+                let target = self.scripted_queues[index].target_owners.get(&item_id).copied();
+                if target.is_some_and(|target| events.roster().get(target).is_none() &&
+                    self.reinforcements.iter().any(|wave| wave.contains_squad(target)))
+                {
+                    index += 1;
+                    continue;
+                }
+                let Some(target) = target.filter(|target|
+                    (enemy_side || *target != owner) &&
+                    events.roster().get(*target).is_some_and(|entry|
+                        (entry.side != own_side) == enemy_side && !entry.members.is_empty()))
+                else {
                     // A prepared Guard or enemy order whose actual target
                     // retired completes without inventing a substitute.
                     self.scripted_queues[index].cursor += 1;

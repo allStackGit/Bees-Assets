@@ -311,6 +311,8 @@ pub struct NativeScriptedQueueMeasurements {
     #[serde(default)]
     pub waiting_for_mining_asteroid_depletion: usize,
     pub waiting_for_deployment: usize,
+    #[serde(default)]
+    pub waiting_for_target_deployment: usize,
     pub waiting_for_start_time: usize,
     pub waiting_for_arrival: usize,
     /// Already running a native command from this authored queue.
@@ -375,6 +377,7 @@ impl NativeScriptedQueueMeasurements {
         self.waiting_for_map_object_destruction += other.waiting_for_map_object_destruction;
         self.waiting_for_mining_asteroid_depletion += other.waiting_for_mining_asteroid_depletion;
         self.waiting_for_deployment += other.waiting_for_deployment;
+        self.waiting_for_target_deployment += other.waiting_for_target_deployment;
         self.waiting_for_start_time += other.waiting_for_start_time;
         self.waiting_for_arrival += other.waiting_for_arrival;
         self.executing_queues += other.executing_queues;

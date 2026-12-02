@@ -562,7 +562,7 @@ impl NativePolicyOnlyMetadata {
 
     /// Stage before any World, FleetShip or Level owner is changed.
     pub fn prepare_source_ledger_recovery(
-        &self, saved: NativePolicySourceLedgerCheckpoint,
+        &self, mut saved: NativePolicySourceLedgerCheckpoint,
     ) -> Result<NativePolicySourceLedgerPrepared, NativePolicySourceLedgerRestoreError> {
         use NativePolicySourceLedgerRestoreError as Error;
         if saved.schema_version != 4 {
@@ -644,21 +644,18 @@ impl NativePolicyOnlyMetadata {
          let (player, hivemind_squads) = saved.player.prepare_restore(
             &self.player, &self.hivemind_squads,
         )?;
-        let known_queues = self.scripted_queues.iter().map(|queue|
-            queue.owner
-        ).collect::<HashSet<_>>();
-        if saved.scripted_queues.iter().any(|queue|
-            !queue.valid_recovery() ||
-            (!known_queues.contains(&queue.owner) &&
-                (!player.squads.contains_key(&queue.owner) ||
-                    !queue.valid_queen_minion_recovery()))
-        ) || {
-            let mut unique = HashSet::new();
-            saved.scripted_queues.iter().any(|queue|
-                !unique.insert(queue.owner)
-            )
-        } {
-            return Err(Error::InvalidScriptedState);
+        let known_queues: HashMap<_, _> = self.scripted_queues.iter()
+            .map(|queue| (queue.owner, queue)).collect();
+        let mut unique = HashSet::new();
+        for queue in &mut saved.scripted_queues {
+            let valid_binding = match known_queues.get(&queue.owner) {
+                Some(authored) => queue.restore_target_owners(authored),
+                None => player.squads.contains_key(&queue.owner) &&
+                    queue.valid_queen_minion_recovery(),
+            };
+            if !valid_binding || !queue.valid_recovery() || !unique.insert(queue.owner) {
+                return Err(Error::InvalidScriptedState);
+            }
         }
         if !saved.chase_elapsed_seconds.is_finite() ||
             saved.chase_elapsed_seconds < 0.0 ||
