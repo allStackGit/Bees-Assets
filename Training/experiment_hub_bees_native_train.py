@@ -551,7 +551,7 @@ class EventProgress:
                 self.last_step=self.steps
                 self.last_at=current
         metrics=dict(self.values)
-        metrics.update(self.episode_metrics.refresh())
+        metrics.update(self.episode_metrics.refresh(drain=self.training_finished_at is not None))
         if self.live_sample_at is not None:
             metrics["learner_progress_age_seconds"]={
                 "value":max(0,current-self.live_sample_at),"unit":"seconds"}
