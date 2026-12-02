@@ -16,6 +16,8 @@ use super::carrier::CARRIER_SHIP_TYPE;
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GameStrikerCarrier {
     pub carrier_id: Option<i64>,
+    /// Spawn formation in imported scenes and existing checkpoints.
+    /// Active gameplay orders use the current survivor formation.
     pub offset_from_center: Vec2,
     pub refill_distance: f32,
 }
@@ -109,8 +111,11 @@ impl CombatWorld {
     /// the configured return radius, independent of the 1s reload timer.
     /// The caller checks its game command's return/completion conditions.
     pub fn rearm_game_striker_near_carrier(
-        &mut self, striker_id: i64,
+        &mut self, striker_id: i64, return_point: Vec2,
     ) -> Result<bool, CombatWorldError> {
+        if !return_point.is_finite() {
+            return Err(CombatWorldError::InvalidGameStriker);
+        }
         let runtime = self.game_strikers.get(&striker_id)
             .ok_or(CombatWorldError::InvalidGameStriker)?;
         let Some(carrier_id) = runtime.carrier.carrier_id else {
@@ -132,8 +137,7 @@ impl CombatWorld {
         let carrier_pos = self.physics.ships()[carrier_index].motion.position;
         let distance_sq = runtime.carrier.refill_distance.powi(2);
         if (striker - carrier_pos).length_squared() >= distance_sq &&
-            (striker - carrier_pos - runtime.carrier.offset_from_center)
-                .length_squared() >= distance_sq {
+            (striker - return_point).length_squared() >= distance_sq {
             return Ok(false);
         }
         if let Some(runtime) = self.game_strikers.get_mut(&striker_id) {

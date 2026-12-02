@@ -298,8 +298,10 @@ fn return_game_striker(
     if ship.vitals.is_dead() { return Ok(false) }
     let Some(body) = world.ship_body(carrier_id) else { return Ok(false) };
     if !body.active { return Ok(false) }
-    let destination = body.motion.position + carrier.offset_from_center;
-    if world.rearm_game_striker_near_carrier(member.ship_id)? {
+    // Ship.Kill rebases the survivors' Ship.OffsetFromCenter. The
+    // command already received that formation before its next poll.
+    let destination = body.motion.position + member.offset_from_center;
+    if world.rearm_game_striker_near_carrier(member.ship_id, destination)? {
         return Ok(true);
     }
     world.move_ship_to_tracked_point(member.ship_id, GamePointOrder {
