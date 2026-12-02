@@ -637,6 +637,15 @@ const HUB_GPU_METRIC_SUFFIXES=Object.freeze({
     power_w: "Current physical GPU power draw. Indicates load, not energy attributable to this particular job.",
 });
 function hubMetricDescription(name,units=[]) {
+    if(name==='group_reporting_workers'||name==='group_expected_workers')
+        return 'Number of learner/actor machines with a fresh completed-episode window, or the expected group size.';
+    if(name.startsWith('group_'))return 'Pooled Bees gameplay over each group machine’s latest rolling episode window, weighted by the measurement sample count. '+hubMetricDescription(name.slice(6),units);
+    if(/^(bee|human)_(win_rate|hit_rate|hits_per_shot|miss_rate|near_miss_rate|mean_shot_distance|mean_first_fire_distance|mean_first_hit_distance|mean_aim_error_deg|aim_within_5_rate)$/.test(name)) {
+        const side=name.startsWith('bee_')?'Bee':'Human';
+        const meaning=name.slice(side.length+1);
+        const definitions={win_rate:'wins divided by all completed episodes',hit_rate:'projectile hits divided by shots fired when this is a bounded fraction',hits_per_shot:'hits per firing action; may exceed one in legacy splash-damage data',miss_rate:'missed projectiles divided by completed projectiles',near_miss_rate:'projectiles passing within two units of an enemy without hitting, divided by completed projectiles',mean_shot_distance:'mean distance to the best-aligned live enemy along the actual launch direction, in Unity units',mean_first_fire_distance:'mean first firing distance among episodes with a measured first shot',mean_first_hit_distance:'mean distance at first enemy damage among episodes with a measured hit',mean_aim_error_deg:'mean requested aiming error in degrees, weighted by aim samples',aim_within_5_rate:'fraction of sampled requested aim directions within five degrees of a live enemy'};
+        return side+': '+definitions[meaning]+'. Training episode telemetry, not independent evaluation.';
+    }
     if(/^eval_[a-z][a-z0-9_]{0,11}_[a-f0-9]{12}_(?:[a-f0-9]{8}|unverifi)$/.test(name)||
         /^eval_[a-z][a-z0-9_]{0,20}_[a-f0-9]{12}$/.test(name))
         return 'Independent fixed-suite success rate measured at an identified checkpoint. Compare only the same frozen suite definition and evaluator runtime.';
@@ -2671,7 +2680,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     (identity.runtimeShas.length>1
                         ?' · compare matching evaluator groups only.':''); 
                 option.title=option.dataset.description;
-            }else option.dataset.category=knownLearningMetrics.includes(key)
+            }else option.dataset.category=(knownLearningMetrics.includes(key)||key.startsWith('group_')&&knownLearningMetrics.includes(key.slice(6)))
                 ?'Learning outcomes':knownPerformanceMetrics.includes(key)
                     ?'Performance and resources':'Other recorded metrics';
             return option;
@@ -5387,7 +5396,10 @@ document.addEventListener('DOMContentLoaded', () => {
             // Compact Monitor summaries should show the trainer's recorded
             // learning outcomes as well as steps; timing-only summaries
             // can misleadingly look like missing learning telemetry.
-            const preferred=['selection_candidate_survival_score',
+            const beesPreferred=['group_bee_win_rate','group_human_win_rate',
+                'group_bee_hit_rate','group_human_hit_rate','group_reporting_workers',
+                'bee_win_rate','human_win_rate','bee_hit_rate','human_hit_rate','timeout_rate'];
+            const preferred=[...(['bees_native','bees_rollout'].includes(job.project_id)?beesPreferred:[]),'selection_candidate_survival_score',
                 'selection_incumbent_survival_score','selection_champion_promoted',
                 'training_completed_matches','training_win_rate',
                 'training_score_rate','training_mean_score_margin',
@@ -5403,7 +5415,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         ?(measurement.value*100).toFixed(1)+'%'
                         :measurement.value.toLocaleString()+' '+measurement.unit));
             const remaining=Math.max(0,Object.keys(p.metrics).length-values.length);
-            return 'Steps '+p.steps_completed.toLocaleString()+
+            return (job.project_id==='bees_rollout'?'Completed episodes ':'Steps ')+p.steps_completed.toLocaleString()+
                 ' · '+values.join(' · ')+
                 (remaining?' · +'+remaining+' more':'')+signal+workerSignal+
                 enginePressureSignal+connectSignal+remotePrepSignal+dispatchSignal+
@@ -5900,6 +5912,10 @@ document.addEventListener('DOMContentLoaded', () => {
             'active_training_time','job_cpu_cores','host_cpu_busy_pct',
         ],
         bees_native:[
+            'group_reporting_workers','group_expected_workers',
+            'group_bee_win_rate','group_human_win_rate','group_draw_rate','group_timeout_rate',
+            'group_bee_hit_rate','group_human_hit_rate','group_bee_mean_shot_distance','group_human_mean_shot_distance',
+            'group_bee_mean_aim_error_deg','group_human_mean_aim_error_deg','group_training_completed_episodes',
             'bee_win_rate','human_win_rate','draw_rate','timeout_rate',
             'bee_hit_rate','human_hit_rate','bee_hits_per_shot','human_hits_per_shot',
             'bee_mean_shot_distance','human_mean_shot_distance','mean_episode_duration_seconds',
@@ -6278,6 +6294,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const catalog=entry.metric_catalog||{};
             const add=group=>{for(const name of catalog[group]||[])available.add(name);};
             add('base');
+            if(project==='bees_native'&&(params.wan_actors||0)>0)add('remote_rollouts');
             if(project==='courier') {
                 const defaults=Object.fromEntries(entry.fields.map(field=>[
                     field.key,field.default,
@@ -6363,7 +6380,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 ?'Previously recorded by this saved configuration revision.'
                 :'Supported for this configuration; an individual run may not emit it.');
             option.selected=requested.has(key);
-            option.dataset.category=key.startsWith('eval_')||knownLearningMetrics.includes(key)
+            option.dataset.category=key.startsWith('eval_')||(knownLearningMetrics.includes(key)||key.startsWith('group_')&&knownLearningMetrics.includes(key.slice(6)))
                 ?'Learning outcomes':knownPerformanceMetrics.includes(key)
                     ?'Performance and resources':'Other supported metrics';
             return option;
