@@ -1518,11 +1518,7 @@ impl NativeSoftwareRenderer {
         player_authority: &dyn NativePlayerAuthority,
         counts: &mut NativeRenderCounts,
     ) {
-        if self.last_visual_event_batch == Some((world, revision, tick)) {
-            return;
-        }
-        self.last_visual_event_batch = Some((world, revision, tick));
-        self.begin_death_scene(world, revision);
+        if !self.begin_combat_visual_event_batch(world, revision, tick) { return; }
         for event in combat.events() {
             if let bees_sim::combat_world::CombatEvent::CommandHealingCross {
                 beehive_id, source_ship_id,
@@ -1644,6 +1640,18 @@ impl NativeSoftwareRenderer {
             counts.ship_deaths_observed += usize::from(observed);
             counts.ship_death_visuals_dropped += usize::from(dropped);
         }
+    }
+
+    /// Local frames and LAN snapshots can both be drawn several times per
+    /// physical tick. Admit transient effects once before drawing them.
+    pub(super) fn begin_combat_visual_event_batch(
+        &mut self, world: WorldId, revision: u64, tick: u64,
+    ) -> bool {
+        let key = (world, revision, tick);
+        if self.last_visual_event_batch == Some(key) { return false; }
+        self.begin_death_scene(world, revision);
+        self.last_visual_event_batch = Some(key);
+        true
     }
 
     /// Preserve both the transient visual effects and their actual measured

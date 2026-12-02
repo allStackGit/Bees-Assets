@@ -89,6 +89,7 @@ enum TargetMode {
 }
 
 const MAX_PENDING_ORDER_TIMINGS: usize = 4096;
+const MAX_COMBAT_CUES_PER_RENDER: usize = 128;
 
 #[derive(Default)]
 struct WireCounts {
@@ -99,6 +100,8 @@ struct WireCounts {
     compressed_snapshot_uncompressed_bytes: u64,
     decompress_wall_seconds: f64,
     snapshots: u64,
+    coalesced_combat_cues_retained: u64,
+    coalesced_combat_cues_dropped: u64,
     frames_rendered: u64,
     orders_sent: u64,
     acknowledgments: u64,
@@ -498,7 +501,10 @@ impl RemoteArtwork {
             }
         }
         self.raster.begin_death_scene(WorldId(episode.0), episode.1);
-        for cue in state["audio_events"].as_array().into_iter().flatten() {
+        let cues = state["audio_events"].as_array().filter(|cues|
+            !cues.is_empty() &&
+            self.raster.begin_combat_visual_event_batch(WorldId(episode.0), episode.1, tick));
+        for cue in cues.into_iter().flatten() {
             if let Some(id) = cue["healing_cross_retired"]["beehive_id"].as_i64() {
                 self.raster.retire_beehive_healing_crosses(id);
             }
@@ -887,6 +893,8 @@ impl PeerClient {
         // Coalescing is already performed by the authoritative host. Process
         // only complete JSON lines; never render or apply half a message.
         let mut start = 0;
+        let mut accepted_state_this_poll = false;
+        let mut retained_combat_cues = 0;
         for index in 0..self.incoming.len() {
             if self.incoming[index] != b'\n' { continue; }
             let mut message: Value = serde_json::from_slice(&self.incoming[start..index])?;
@@ -1024,6 +1032,7 @@ impl PeerClient {
                         self.pause_episode = Some((world_id,revision));
                     }
                     if new_episode {
+                        retained_combat_cues = 0;
                         self.inspection_result = None;
                         let newer_receipt = self.fish_tank_result.as_ref().is_some_and(
                             |((receipt_world, receipt_revision), _)| *receipt_world == world_id &&
@@ -1052,7 +1061,26 @@ impl PeerClient {
                     {
                         self.fleet_practice_pending = None;
                     }
+                    // Several complete snapshots can arrive between renders.
+                    // Keep the latest physical view and carry forward the
+                    // earlier, still-unpresented cues for the same episode.
+                    if accepted_state_this_poll && !new_episode {
+                        if let Some(Value::Array(mut cues)) = self.state.as_mut()
+                            .and_then(|prior| prior.get_mut("audio_events")).map(Value::take)
+                        {
+                            let earlier = cues.len();
+                            if let Value::Array(later) = message["audio_events"].take() {
+                                cues.extend(later);
+                            }
+                            let dropped = cues.len().saturating_sub(MAX_COMBAT_CUES_PER_RENDER);
+                            cues.drain(..dropped);
+                            retained_combat_cues = earlier.saturating_sub(dropped) as u64;
+                            self.metrics.coalesced_combat_cues_dropped += dropped as u64;
+                            message["audio_events"] = Value::Array(cues);
+                        }
+                    }
                     self.state = Some(message);
+                    accepted_state_this_poll = true;
                     self.metrics.snapshots += 1;
                 }
                 Some("held_fire_released") => {
@@ -1502,6 +1530,7 @@ impl PeerClient {
                 _ => return Err(invalid("unexpected native multiplayer protocol message").into()),
             }
         }
+        self.metrics.coalesced_combat_cues_retained += retained_combat_cues;
         if start > 0 { self.incoming.drain(..start); }
         // A rejected host session must not send previously queued player
         // commands to a different battle, or overwrite the reconnect
@@ -6056,6 +6085,8 @@ pub fn connect_remote_with_trust(
         "session_wall_seconds":session_seconds,
         "bytes_received":peer.metrics.bytes_received,
         "compressed_snapshots":peer.metrics.compressed_snapshots,
+        "coalesced_combat_cues_retained":peer.metrics.coalesced_combat_cues_retained,
+        "coalesced_combat_cues_dropped":peer.metrics.coalesced_combat_cues_dropped,
         "compressed_snapshot_wire_bytes":peer.metrics.compressed_snapshot_wire_bytes,
         "compressed_snapshot_uncompressed_bytes":peer.metrics.compressed_snapshot_uncompressed_bytes,
         "compressed_snapshot_decompression_wall_seconds":peer.metrics.decompress_wall_seconds,
