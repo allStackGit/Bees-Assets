@@ -50,6 +50,9 @@ pub(crate) struct GamePursuit {
 #[serde(deny_unknown_fields)]
 pub struct GameShipSteering {
     pub profile: GameMovementProfile,
+    /// Authored clearance for collision-asteroid avoidance.
+    #[serde(default)]
+    pub(crate) path_clearance: Option<i32>,
     pub final_destination: Option<Vec2>,
     pub is_following_path: bool,
     pub remaining_egress_waypoints: usize,
@@ -77,6 +80,7 @@ impl GameShipSteering {
     /// one-second replan clock, not a new route from the current position.
     pub fn valid_recovery(&self) -> bool {
         self.profile.valid() &&
+        self.path_clearance.is_none_or(|clearance| clearance >= 0) &&
         self.final_destination.is_none_or(|point| point.is_finite()) &&
         self.next_waypoints.iter().all(|point| point.is_finite()) &&
         self.target_direction.is_none_or(|angle| angle.is_finite()) &&
@@ -91,7 +95,7 @@ impl GameShipSteering {
     pub fn new(profile: GameMovementProfile) -> Option<Self> {
         if !profile.valid() { return None; }
         Some(Self {
-            profile, final_destination: None,
+            profile, path_clearance: None, final_destination: None,
             is_following_path: false, remaining_egress_waypoints: 0,
             next_waypoints: VecDeque::new(), target_direction: None,
             deferred_direct_destination: None,

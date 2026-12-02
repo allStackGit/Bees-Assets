@@ -16060,6 +16060,8 @@ fn run_battle(
             "game_velocity_preserved_steps": status.simulation.game_velocity_preserved_steps,
             "game_point_speed_restores": status.simulation.game_point_speed_restores,
             "game_pursuits_in_range": status.simulation.game_pursuits_in_range,
+            "asteroid_avoidance_orders": status.simulation.asteroid_avoidance_orders,
+            "asteroid_avoidance_refreshes": status.simulation.asteroid_avoidance_refreshes,
             "unarmed_weapon_holders_skipped": status.simulation.unarmed_weapon_holders_skipped,
             "capability_cooldown_owners_advanced":
                 status.simulation.capability_cooldown_owners_advanced,

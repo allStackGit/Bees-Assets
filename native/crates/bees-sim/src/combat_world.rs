@@ -2643,7 +2643,16 @@ impl CombatWorld {
         self.pending_asteroid_breakups = pools.pending_breakups;
         self.expired_asteroid_ids = pools.expired_asteroid_ids;
         let movement = snapshot.movement;
-        self.game_ship_steering = movement.steering;
+        let mut steering = movement.steering;
+        // Older saves omit clearance. Fresh scene setup supplies it for
+        // ships already constructed at the start of this Level.
+        for (&id, controller) in &mut steering {
+            if controller.path_clearance.is_none() {
+                controller.path_clearance = self.game_ship_steering.get(&id)
+                    .and_then(|authored| authored.path_clearance);
+            }
+        }
+        self.game_ship_steering = steering;
         self.movement_refresh_phase = movement.movement_refresh_phase;
         self.game_pursuits.clear();
         self.game_match_speeds.clear();
@@ -3213,6 +3222,16 @@ impl CombatWorld {
         Ok(())
     }
 
+    pub fn configure_ship_path_clearance(
+        &mut self, ship_id: i64, clearance: i32,
+    ) -> Result<(), CombatWorldError> {
+        if clearance < 0 { return Err(CombatWorldError::InvalidGameMovementProfile); }
+        let steering = self.game_ship_steering.get_mut(&ship_id)
+            .ok_or(CombatWorldError::MissingGameMovementProfile)?;
+        steering.path_clearance = Some(clearance);
+        Ok(())
+    }
+
     /// Persistent source Ship.CanOverrideBounds must be supplied by the
     /// Level, independently of active specials or transient point orders.
     pub fn configure_ship_bounds_override(
@@ -3606,13 +3625,41 @@ impl CombatWorld {
         }
     }
 
+    fn asteroid_avoidance_order(
+        &self, ship_id: i64, motion: &ShipMotion, newly_found_obstacle: bool,
+    ) -> Option<GamePointOrder> {
+        let steering = self.game_ship_steering.get(&ship_id)?;
+        let final_destination = steering.final_destination
+            .or_else(|| motion.has_target_coordinates.then_some(motion.target_coordinates));
+        let destination = if newly_found_obstacle {
+            // An idle ship requests a path back to its current position.
+            final_destination.unwrap_or(motion.position)
+        } else {
+            // The refresh reads FinalDestination, which StopMoving clears
+            // to zero in the source, rather than a previous order's endpoint.
+            final_destination.unwrap_or(Vec2::ZERO)
+        };
+        let latest = self.latest_game_point_orders.get(&ship_id);
+        if let Some(geometry) = self.level_geometry {
+            let ship_clearance = steering.path_clearance
+                .or_else(|| latest.map(|order| order.ship_clearance))?;
+            return Some(GamePointOrder {
+                destination, ship_clearance,
+                map_bounds: geometry.map_bounds, has_obstacles: geometry.has_obstacles,
+                can_override_bounds: self.ship_bounds_overrides.contains(&ship_id),
+                newly_found_obstacle,
+            });
+        }
+        latest.map(|&order| GamePointOrder { destination, newly_found_obstacle, ..order })
+    }
+
     /// Ship.NearbyAsteroidDoubleCheck, one shared recurring timer per ship.
     /// An active A* worker must not be invalidated by each one-second sensor
     /// tick. When it completes, the next refresh can reassess the route from
-    /// live asteroid positions and the last Level-issued destination.
+    /// live asteroid positions and the installed movement destination.
     fn advance_asteroid_navigation_refresh(
         &mut self, dt: f32,
-    ) -> Result<(), CombatWorldError> {
+    ) -> Result<u64, CombatWorldError> {
         let nearby = &self.nearby_asteroids_by_ship;
         self.asteroid_navigation_refresh.retain(|ship_id, _| nearby.contains_key(ship_id));
         let mut ready = Vec::new();
@@ -3623,6 +3670,7 @@ impl CombatWorld {
             }
         }
         ready.sort_unstable();
+        let mut orders = 0;
         for ship_id in ready {
             let Some(&index) = self.ship_by_id.get(&ship_id) else { continue };
             let body = &self.physics.ships()[index];
@@ -3632,12 +3680,12 @@ impl CombatWorld {
                 self.navigation_requests.is_pathfinding(ship_id) {
                 continue;
             }
-            let Some(mut order) = self.latest_game_point_orders.get(&ship_id).copied()
+            let Some(order) = self.asteroid_avoidance_order(ship_id, &body.motion, false)
                 else { continue };
-            order.newly_found_obstacle = false;
             self.move_ship_to_point(ship_id, order)?;
+            orders += 1;
         }
-        Ok(())
+        Ok(orders)
     }
 
     /// The equivalent of Unity's WaitingTargetCoordinates release after a
@@ -5525,7 +5573,7 @@ impl CombatWorld {
     /// trigger callbacks separately. Proximity establishes NearbyShips,
     /// then a primary overlap applies CollisionAsteroid.ShipCollision's
     /// shared asteroid and ship damage rules.
-    fn process_asteroid_ship_contacts(&mut self) -> Result<(), CombatWorldError> {
+    fn process_asteroid_ship_contacts(&mut self) -> Result<u64, CombatWorldError> {
         self.newly_nearby_asteroid_ships.clear();
         let exiting = self.physics.proximity_ship_exits().len();
         for index in 0..exiting {
@@ -5547,10 +5595,13 @@ impl CombatWorld {
                 let nearby = self.nearby_asteroids_by_ship.entry(contact.ship_id).or_default();
                 if !nearby.contains(&contact.obstacle_id) {
                     nearby.push(contact.obstacle_id);
-                    self.newly_nearby_asteroid_ships.push(contact.ship_id);
-                    self.asteroid_navigation_refresh
-                        .entry(contact.ship_id)
-                        .or_insert_with(|| ScaledTimer::new(1.0, true, false));
+                    let motion = &self.physics.ships()[ship_index].motion;
+                    if motion.mobile && self.ships[ship_index].ship_type != 17 &&
+                        (!motion.is_policy_controlled || motion.user_controlled) {
+                        self.newly_nearby_asteroid_ships.push(contact.ship_id);
+                        self.asteroid_navigation_refresh.entry(contact.ship_id)
+                            .or_insert_with(|| ScaledTimer::new(1.0, true, false));
+                    }
                 }
             }
         }
@@ -5617,6 +5668,7 @@ impl CombatWorld {
         // multiple asteroid proximity colliders enter simultaneously.
         self.newly_nearby_asteroid_ships.sort_unstable();
         self.newly_nearby_asteroid_ships.dedup();
+        let mut orders = 0;
         for index in 0..self.newly_nearby_asteroid_ships.len() {
             let ship_id = self.newly_nearby_asteroid_ships[index];
             let Some(&ship_index) = self.ship_by_id.get(&ship_id) else { continue };
@@ -5626,12 +5678,12 @@ impl CombatWorld {
                 (body.motion.is_policy_controlled && !body.motion.user_controlled) {
                 continue;
             }
-            let Some(mut order) = self.latest_game_point_orders.get(&ship_id).copied()
+            let Some(order) = self.asteroid_avoidance_order(ship_id, &body.motion, true)
                 else { continue };
-            order.newly_found_obstacle = true;
             self.move_ship_to_point(ship_id, order)?;
+            orders += 1;
         }
-        Ok(())
+        Ok(orders)
     }
 
     /// CollisionAsteroid.GotKilledInCollision schedules DelayKill after 0.35s,
@@ -6069,7 +6121,7 @@ impl CombatWorld {
 
         self.apply_unlocked_game_point_orders()?;
         self.advance_failed_game_paths(dt)?;
-        self.advance_asteroid_navigation_refresh(dt)?;
+        let asteroid_avoidance_refreshes = self.advance_asteroid_navigation_refresh(dt)?;
         // Reuse the canonical physics live-slot registry. Retired ship
         // arrays remain append-only for attribution, but never impose
         // per-tick steering cost on long Queen/reinforcement battles.
@@ -6226,7 +6278,7 @@ impl CombatWorld {
         self.pending_obstacle_contacts
             .extend_from_slice(self.physics.obstacle_trigger_entries());
         self.process_map_border_contacts();
-        self.process_asteroid_ship_contacts()?;
+        let asteroid_avoidance_orders = self.process_asteroid_ship_contacts()?;
         self.process_asteroid_hull_contacts();
         if let Some(random) = random {
             self.spawn_pending_asteroid_fragments(random)?;
@@ -6260,6 +6312,8 @@ impl CombatWorld {
             game_velocity_preserved_steps,
             game_point_speed_restores,
             game_pursuits_in_range,
+            asteroid_avoidance_orders,
+            asteroid_avoidance_refreshes,
             // Exact current empty holders, not a guessed CPU or GPU gain.
             // Both weapon advancement and range refresh bypass these IDs.
             unarmed_weapon_holders_skipped: (self.ship_weapons.len() -

@@ -275,6 +275,7 @@ impl CombatWorld {
         minion_motion.user_controlled = user_controlled;
         self.spawn_ship(&minion.asset, id, side, minion.vitals, minion_motion)?;
         self.configure_ship_game_movement(id, minion.movement)?;
+        self.configure_ship_path_clearance(id, minion.path_clearance)?;
         self.configure_game_ship_original_health(id, minion.original_health)?;
         self.set_ship_collision_profile(id, ShipCollisionProfile {
             original_health: minion.original_health, size_class: minion.size_class,

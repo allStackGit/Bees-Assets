@@ -36,6 +36,8 @@ pub struct StepCounts {
     /// Point movement changed the current speed after writing velocity.
     pub game_point_speed_restores: u64,
     pub game_pursuits_in_range: u64,
+    pub asteroid_avoidance_orders: u64,
+    pub asteroid_avoidance_refreshes: u64,
     /// Count of existing empty weapon holders omitted from the two
     /// physical mounted-weapon ownership sweeps this fixed tick.
     pub unarmed_weapon_holders_skipped: u64,
@@ -123,6 +125,10 @@ pub struct Measurements {
     pub game_point_speed_restores: u64,
     #[serde(default)]
     pub game_pursuits_in_range: u64,
+    #[serde(default)]
+    pub asteroid_avoidance_orders: u64,
+    #[serde(default)]
+    pub asteroid_avoidance_refreshes: u64,
     /// Existing zero-mount weapon holders omitted from every fixed step's
     /// mounted weapon and range passes, not inferred CPU utilization.
     #[serde(default)]
@@ -224,6 +230,8 @@ impl Default for Measurements {
             game_velocity_preserved_steps: 0,
             game_point_speed_restores: 0,
             game_pursuits_in_range: 0,
+            asteroid_avoidance_orders: 0,
+            asteroid_avoidance_refreshes: 0,
             unarmed_weapon_holders_skipped: 0,
             capability_cooldown_owners_advanced: 0,
             capability_cooldown_owners_skipped: 0,
@@ -318,6 +326,8 @@ impl Measurements {
         self.game_velocity_preserved_steps += counts.game_velocity_preserved_steps;
         self.game_point_speed_restores += counts.game_point_speed_restores;
         self.game_pursuits_in_range += counts.game_pursuits_in_range;
+        self.asteroid_avoidance_orders += counts.asteroid_avoidance_orders;
+        self.asteroid_avoidance_refreshes += counts.asteroid_avoidance_refreshes;
         self.unarmed_weapon_holders_skipped += counts.unarmed_weapon_holders_skipped;
         self.capability_cooldown_owners_advanced += counts.capability_cooldown_owners_advanced;
         self.capability_cooldown_owners_skipped += counts.capability_cooldown_owners_skipped;
@@ -407,6 +417,8 @@ impl Measurements {
         self.game_velocity_preserved_steps += other.game_velocity_preserved_steps;
         self.game_point_speed_restores += other.game_point_speed_restores;
         self.game_pursuits_in_range += other.game_pursuits_in_range;
+        self.asteroid_avoidance_orders += other.asteroid_avoidance_orders;
+        self.asteroid_avoidance_refreshes += other.asteroid_avoidance_refreshes;
         self.unarmed_weapon_holders_skipped += other.unarmed_weapon_holders_skipped;
         self.capability_cooldown_owners_advanced += other.capability_cooldown_owners_advanced;
         self.capability_cooldown_owners_skipped += other.capability_cooldown_owners_skipped;

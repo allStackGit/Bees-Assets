@@ -6028,6 +6028,7 @@ impl NativePhysicalScene {
                 entity_id: ship.entity_id, ship_type: ship.ship_type,
                 cease_fire: ship.policy_cease_fire, turrets: authored_turrets,
                 side: ship.side, vitals, motion, game_movement,
+                path_clearance: ship.path_clearance,
                 can_override_bounds: ship.can_override_bounds,
                 original_health: ship.original_health,
                 size_class: ship.size_class,
