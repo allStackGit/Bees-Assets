@@ -4614,7 +4614,7 @@ impl CombatWorld {
     /// active policy projectile roots that have neither contacted an enemy
     /// nor already marked a near miss. It shares the physical ship grid
     /// with Barge contact work; there is no per-shot full-ship scan.
-    fn update_policy_projectile_near_passes(&mut self, dt: f32) {
+    fn update_policy_projectile_near_passes(&mut self, dt: f32, integrated_id_limit: i64) {
         if self.shot_outcomes.measurements().in_flight_roots == 0 {
             return;
         }
@@ -4622,30 +4622,36 @@ impl CombatWorld {
             // Release the immutable registry borrow before the exact
             // proximity query mutates the shared physics spatial grid.
             let index = self.physics.active_projectile_indices()[slot];
-            let root = self.physics.projectiles()[index]
-                .motion.attribution.root_shot_id;
-            if !self.shot_outcomes.needs_nearness(root) { continue; }
-            let shooter_side = self.projectiles[index].owner.shooter_side;
-            if self.physics.projectile_near_candidates(
-                index, dt, NEAR_MISS_DISTANCE, &mut self.projectile_near_candidates,
-            ) {
-                self.shot_outcomes.record_ship_grid_rebuild();
+            if self.projectiles[index].entity_id < integrated_id_limit {
+                self.update_policy_projectile_near_pass(index, dt);
             }
-            self.shot_outcomes.record_near_candidates(
-                self.projectile_near_candidates.len(),
-            );
-            for &candidate in &self.projectile_near_candidates {
-                let target = &self.ships[candidate];
-                if target.side == shooter_side || target.vitals.is_dead() {
-                    continue;
-                }
-                self.shot_outcomes.record_near_hull_check();
-                if self.physics.projectile_passed_near_ship(
-                    index, candidate, dt, NEAR_MISS_DISTANCE,
-                ) {
-                    self.shot_outcomes.near_enemy(root);
-                    break;
-                }
+        }
+    }
+
+    fn update_policy_projectile_near_pass(&mut self, index: usize, dt: f32) {
+        let root = self.physics.projectiles()[index]
+            .motion.attribution.root_shot_id;
+        if !self.shot_outcomes.needs_nearness(root) { return; }
+        let shooter_side = self.projectiles[index].owner.shooter_side;
+        if self.physics.projectile_near_candidates(
+            index, dt, NEAR_MISS_DISTANCE, &mut self.projectile_near_candidates,
+        ) {
+            self.shot_outcomes.record_ship_grid_rebuild();
+        }
+        self.shot_outcomes.record_near_candidates(
+            self.projectile_near_candidates.len(),
+        );
+        for &candidate in &self.projectile_near_candidates {
+            let target = &self.ships[candidate];
+            if target.side == shooter_side || target.vitals.is_dead() {
+                continue;
+            }
+            self.shot_outcomes.record_near_hull_check();
+            if self.physics.projectile_passed_near_ship(
+                index, candidate, dt, NEAR_MISS_DISTANCE,
+            ) {
+                self.shot_outcomes.near_enemy(root);
+                break;
             }
         }
     }
@@ -6373,10 +6379,11 @@ impl CombatWorld {
         self.update_explosion_timelines(dt)?;
         let new_contacts = self.physics.step(dt, collision_matrix)?;
         self.pending_contacts.extend_from_slice(new_contacts);
+        let integrated_id_limit = self.next_entity_id;
+        let map_object_impacts = self.dispatch_projectile_obstacle_entries(dt)?;
         let weapon_range_counts = self.refresh_weapon_range_contacts(collision_matrix);
         self.refresh_special_weapon_contacts(collision_matrix);
-        self.update_policy_projectile_near_passes(dt);
-        let map_object_impacts = self.dispatch_projectile_obstacle_entries()?;
+        self.update_policy_projectile_near_passes(dt, integrated_id_limit);
         // Source MapBorder.OnTriggerEnter2D can end Barge.ChargeForward
         // immediately. Reuse the physics ship/obstacle entry stream before
         // accepting any later enemy-hull contacts in this fixed step.

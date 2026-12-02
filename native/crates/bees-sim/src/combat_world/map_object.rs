@@ -190,7 +190,7 @@ impl CombatWorld {
 
     /// MapObject.OnTriggerEnter2D runs directly when the physics contact
     /// arrives. Other obstacle contacts still belong to Projectile.FixedUpdate.
-    pub(super) fn dispatch_projectile_obstacle_entries(&mut self) -> Result<u64, CombatWorldError> {
+    pub(super) fn dispatch_projectile_obstacle_entries(&mut self, dt: f32) -> Result<u64, CombatWorldError> {
         if self.map_objects.is_empty() {
             self.pending_obstacle_contacts.extend_from_slice(self.physics.obstacle_trigger_entries());
             return Ok(0);
@@ -200,8 +200,13 @@ impl CombatWorld {
             let contact = self.physics.obstacle_trigger_entries()[index];
             let Some(&obstacle) = self.obstacle_by_id.get(&contact.obstacle_id) else { continue };
             if self.obstacles[obstacle].kind == ObstacleKind::MapObject {
+                let Some(&shot) = self.projectile_by_id.get(&contact.projectile_id) else { continue };
+                if !self.physics.projectiles()[shot].active { continue; }
+                // Record the integrated flight before this immediate
+                // contact ends the shot and settles its policy root.
+                self.update_policy_projectile_near_pass(shot, dt);
                 let previous_events = self.events.len();
-                self.resolve_obstacle_contact(contact)?;
+                self.resolve_map_object_contact(contact, shot, obstacle)?;
                 map_object_impacts += u64::from(self.events.len() != previous_events);
             } else {
                 self.pending_obstacle_contacts.push(contact);
