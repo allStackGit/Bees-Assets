@@ -112,8 +112,8 @@ function renderPage(html,runtime={}) {
     const versionPanel='<div class="hub-version" id="hub-version-status"'+
         versionAttributes+' role="status">'+versionLabel+'</div>';
     const beesPanel='<div class="hub-standalone" id="hub-external-bees-controls">'+
-        '<h3>Bees Unity training — external coordinator</h3>'+
-        '<p class="muted">Bees builds, training, checkpoints and remote workers belong to the separate Bees Experiment Manager. '+
+        '<h3>Legacy Bees manager — optional bridge</h3>'+
+        '<p class="muted">Legacy Bees runs remain owned by the original Bees Experiment Manager. Native Bees experiments use the Hub scheduler. '+
         'This panel never launches Bees jobs through the native scheduler.</p>'+
         (Number.isInteger(runtime.bees_bridge_port)
             ?'<p><a href="http://127.0.0.1:'+runtime.bees_bridge_port+'/" target="_blank" rel="noopener noreferrer">'+
@@ -190,6 +190,7 @@ function renderPage(html,runtime={}) {
         .replace('</style>',
             '#bees-controls,[data-hub-tab][data-project="bees"],'+
             '#hub-copy-bees-form,#hub-save-bees-draft{display:none!important}\n'+
+            (runtime.bees_bridge_configured?'':'#hub-external-bees-controls{display:none!important}\n')+
             '.hub-version{font-size:12px;font-weight:700;line-height:1.5;'+
             'max-width:400px;overflow-wrap:anywhere;color:#333}\n</style>')
         .replace('</header>',versionPanel+'</header>')
@@ -198,11 +199,9 @@ function renderPage(html,runtime={}) {
         .replace('<div id="hub-evaluations-library"></div>',
             '<div id="hub-evaluations-library"></div>'+evaluationPanel)
         .replace('<body>','<body>\n<div class="hub-standalone" role="status">'+
-            '<strong>NATIVE EXPERIMENT HUB</strong> — '+
-            (runtime.bees_bridge_configured
-                ?'Bees training is owned by an external Bees Experiment Manager. '
-                :'Bees/Unity training controls require a configured external Bees Experiment Manager. ')+
-            'Only an enrolled worker with a locally installed trusted adapter may execute a native Hub job.'+
+            '<strong>EXPERIMENT HUB</strong> — '+
+            'Bees, TinyBrains and Courier training use Hub-managed resources. '+
+            'Only enrolled workers with locally installed trusted adapters may execute jobs.'+
             '</div>')
         +'\n<script src="/experiment-hub-services.js?v='+
             runtime.frontend_revision+'"></script>'+
