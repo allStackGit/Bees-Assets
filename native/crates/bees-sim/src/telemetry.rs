@@ -40,6 +40,8 @@ pub struct StepCounts {
     pub asteroid_avoidance_refreshes: u64,
     /// Immediate projectile impacts on destructible MapObjects.
     pub map_object_impacts: u64,
+    /// Exact collision tests against the active campaign exit zone.
+    pub extraction_hull_tests: u64,
     pub superseded_game_path_retries: u64,
     /// Count of existing empty weapon holders omitted from the two
     /// physical mounted-weapon ownership sweeps this fixed tick.
@@ -134,6 +136,8 @@ pub struct Measurements {
     pub asteroid_avoidance_refreshes: u64,
     #[serde(default)]
     pub map_object_impacts: u64,
+    #[serde(default)]
+    pub extraction_hull_tests: u64,
     #[serde(default)]
     pub superseded_game_path_retries: u64,
     /// Existing zero-mount weapon holders omitted from every fixed step's
@@ -240,6 +244,7 @@ impl Default for Measurements {
             asteroid_avoidance_orders: 0,
             asteroid_avoidance_refreshes: 0,
             map_object_impacts: 0,
+            extraction_hull_tests: 0,
             superseded_game_path_retries: 0,
             unarmed_weapon_holders_skipped: 0,
             capability_cooldown_owners_advanced: 0,
@@ -338,6 +343,7 @@ impl Measurements {
         self.asteroid_avoidance_orders += counts.asteroid_avoidance_orders;
         self.asteroid_avoidance_refreshes += counts.asteroid_avoidance_refreshes;
         self.map_object_impacts += counts.map_object_impacts;
+        self.extraction_hull_tests += counts.extraction_hull_tests;
         self.superseded_game_path_retries += counts.superseded_game_path_retries;
         self.unarmed_weapon_holders_skipped += counts.unarmed_weapon_holders_skipped;
         self.capability_cooldown_owners_advanced += counts.capability_cooldown_owners_advanced;
@@ -431,6 +437,7 @@ impl Measurements {
         self.asteroid_avoidance_orders += other.asteroid_avoidance_orders;
         self.asteroid_avoidance_refreshes += other.asteroid_avoidance_refreshes;
         self.map_object_impacts += other.map_object_impacts;
+        self.extraction_hull_tests += other.extraction_hull_tests;
         self.superseded_game_path_retries += other.superseded_game_path_retries;
         self.unarmed_weapon_holders_skipped += other.unarmed_weapon_holders_skipped;
         self.capability_cooldown_owners_advanced += other.capability_cooldown_owners_advanced;

@@ -1736,7 +1736,7 @@ where
             }
         }
         if state.combat.surrendered_side().is_none() {
-            state.combat.step_extraction(&self.collision_matrix)?;
+            counts.extraction_hull_tests = state.combat.step_extraction(&self.collision_matrix)?;
             if let Some(scout) = state.campaign_dialogue.as_ref()
                 .and_then(|dialogue| dialogue.pluto_scout_ready_to_depart())
             {

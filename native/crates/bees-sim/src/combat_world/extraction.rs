@@ -44,6 +44,10 @@ pub(super) struct ExtractionState {
 }
 
 impl ExtractionState {
+    pub(super) fn delivered_escort(&self) -> Option<i64> {
+        self.escort_ship_id.filter(|_| self.escort_delivered)
+    }
+
     /// Authored trigger and escort objective are immutable for this Level.
     /// Activation and delivery are actual source gameplay state.
     pub(super) fn valid_recovery(&self, authored: &Self) -> bool {
@@ -222,14 +226,14 @@ impl CombatWorld {
         self.retire_dead_ship_with_mode(index, 0, 0, true)
     }
 
-    pub fn step_extraction(&mut self, collisions: &CollisionMatrix) -> Result<(), CombatWorldError> {
-        let Some(state) = self.extraction.as_ref() else { return Ok(()) };
+    pub fn step_extraction(&mut self, collisions: &CollisionMatrix) -> Result<u64, CombatWorldError> {
+        let Some(state) = self.extraction.as_ref() else { return Ok(0) };
         let zone = state.zone;
         if !state.active && zone.requires_player_activation {
             // The player has not opened the original campaign retreat
             // corridor. Merely flying near its future coordinates must
             // never activate it or trigger a successful extraction.
-            return Ok(());
+            return Ok(0);
         }
         if !state.active {
             let radius_squared = zone.activation_radius * zone.activation_radius;
@@ -238,9 +242,9 @@ impl CombatWorld {
             // center. Uranus II's source retreat trigger spans most of the
             // map height; ships crossing its upper/lower edge must receive
             // exactly the same exit contacts as ships near the center.
-            let activated = self.ships.iter().zip(self.physics.ships()).any(|(ship, body)| {
-                if !body.active || ship.side != zone.player_side { return false; }
-                let point = body.motion.position;
+            let activated = self.physics.active_ship_indices().iter().any(|&index| {
+                if self.ships[index].side != zone.player_side { return false; }
+                let point = self.physics.ships()[index].motion.position;
                 if zone.activation_from_center {
                     (point - zone.center).length_squared() < radius_squared
                 } else {
@@ -256,7 +260,7 @@ impl CombatWorld {
             }
             // The source instantiates the trigger from a Level callback.
             // Its first contacts arrive on the next physics step.
-            return Ok(());
+            return Ok(0);
         }
         // Snapshot the trigger's immutable identity before asking other
         // CombatWorld subsystems about reinforcements or collider overlaps.
@@ -269,12 +273,22 @@ impl CombatWorld {
         // incorrectly marked as a successful full-fleet extraction.
         let pending_friendly_reinforcements =
             self.has_reserved_future_ships_on_side(zone.player_side);
-        let hits = self.physics.ship_ids_overlapping_box(zone.bounds())?
-            .filter_map(|id| self.ship_by_id.get(&id).copied())
-            .filter(|&index| self.ships[index].side == zone.player_side &&
-                escort_ship_id.is_none_or(|id| self.ships[index].entity_id == id) &&
-                collisions.allows(zone.layer, self.physics.ships()[index].layer))
-            .collect::<Vec<_>>();
+        let slots = if let Some(escort) = escort_ship_id {
+            let Some(index) = self.ship_by_id.get(&escort) else { return Ok(0) };
+            std::slice::from_ref(index)
+        } else {
+            self.physics.active_ship_indices()
+        };
+        let mut hull_tests = 0;
+        let candidates = slots.iter().copied().filter(|&index| {
+            let ship = &self.ships[index];
+            let body = &self.physics.ships()[index];
+            let eligible = body.active && !ship.vitals.is_dead() && ship.side == zone.player_side &&
+                collisions.allows(zone.layer, body.layer);
+            hull_tests += u64::from(eligible);
+            eligible
+        });
+        let hits: Vec<_> = self.physics.ship_slots_overlapping_box(zone.bounds(), candidates)?.collect();
         for index in hits {
             let ship_id = self.ships[index].entity_id;
             if self.extraction.as_ref().is_some_and(|state|
@@ -290,6 +304,6 @@ impl CombatWorld {
             }
             self.finish_safe_departure(index)?;
         }
-        Ok(())
+        Ok(hull_tests)
     }
 }

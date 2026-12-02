@@ -2063,6 +2063,12 @@ impl CombatWorld {
         ) {
             return Err(CombatWorldError::InvalidRecoveryCheckpoint);
         }
+        if snapshot.extraction.as_ref().and_then(extraction::ExtractionState::delivered_escort)
+            .is_some_and(|id| ship_by_id.get(&id).is_none_or(|&index|
+                physics.ships()[index].active || !snapshot.ships[index].vitals.is_dead()))
+        {
+            return Err(CombatWorldError::InvalidRecoveryCheckpoint);
+        }
         if snapshot.source_spawn_configuration.scout_beacon_specs.iter().any(
             |(&id, spec)| !spec.valid() ||
                 ship_by_id.get(&id).is_none_or(|&index|

@@ -1978,12 +1978,20 @@ impl KinematicPhysics {
     pub fn ship_ids_overlapping_box(&self, bounds: Aabb)
         -> Result<impl Iterator<Item = i64> + '_, PhysicsError>
     {
+        Ok(self.ship_slots_overlapping_box(bounds, self.active_ship_indices.iter().copied())?
+            .map(move |index| self.ships[index].id))
+    }
+
+    /// Use the same exact hull query for a caller's eligible physical slots.
+    pub(crate) fn ship_slots_overlapping_box<'a>(
+        &'a self, bounds: Aabb, candidates: impl Iterator<Item = usize> + 'a,
+    ) -> Result<impl Iterator<Item = usize> + 'a, PhysicsError> {
         let query = Self::box_query(bounds)?;
-        Ok(self.active_ship_indices.iter().filter_map(move |&index| {
+        Ok(candidates.filter(move |&index| {
             let ship = &self.ships[index];
             let pose = Pose { position: ship.motion.position,
                 rotation_degrees: ship.motion.rotation_degrees };
-            (ship.active && ship.collider.overlaps_at_pose(&query, pose)).then_some(ship.id)
+            ship.active && ship.collider.overlaps_at_pose(&query, pose)
         }))
     }
 
