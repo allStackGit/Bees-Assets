@@ -598,7 +598,7 @@ mod tests {
             rules.step(&mut world, &[], 0.02).unwrap();
             detonated |= world.state.events().iter().any(|event|
                 matches!(event, CombatEvent::BombDetonated {
-                    projectile_id, target_id: 3,
+                    projectile_id, target_id: 3, ..
                 } if *projectile_id == shot_id));
             hit |= world.state.events().iter().any(|event|
                 matches!(event, CombatEvent::Hit(h)

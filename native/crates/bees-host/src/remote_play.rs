@@ -3192,14 +3192,12 @@ fn collect_remote_audio(
                 ).map(|(_, body)| body.motion.position)),
             ),
             CombatEvent::BombDetonated {
-                projectile_id, target_id, origin,
-            } => (
-                "huge_explosion",
-                (*origin).or_else(|| view.combat.render_projectile(*projectile_id)
-                    .map(|(_, body)| body.motion.position))
-                    .or_else(|| view.combat.ship_body(*target_id)
-                        .map(|body| body.motion.position)),
-            ),
+                projectile_id, target_id, origin, ..
+            } => {
+                impact = Some((*projectile_id, *target_id, false));
+                ("explosion", (*origin).or_else(||
+                    view.combat.ship_body(*target_id).map(|body| body.motion.position)))
+            },
             CombatEvent::FireTankObstacleBrokenApart { origin, bounds, .. } => {
                 // Never disclose a hidden tank through a visible wall or
                 // a hidden wall through an explosion at a visible tank.
@@ -3281,7 +3279,12 @@ fn collect_remote_audio(
                     "target_id": target_id,
                     "fatal": fatal,
                 });
-                if let Some((kind, origin)) = crate::presentation::projectile_splash(
+                if let CombatEvent::BombDetonated { target_local_offset, .. } = event {
+                    cue["combat_impact"]["projectile_type"] = json!(12);
+                    if let Some(offset) = target_local_offset {
+                        cue["combat_impact"]["target_local_offset"] = json!([offset.x, offset.y]);
+                    }
+                } else if let Some((kind, origin)) = crate::presentation::projectile_splash(
                     view.combat, projectile_id,
                 ).filter(|(_, origin)|
                     !view.player_authority.player_fog_of_war_enabled() ||
@@ -3327,7 +3330,7 @@ fn collect_remote_audio(
             if let Some(index) = displaced {
                 let removed = pending.remove(index);
                 measurements.audio_events_dropped += 1;
-                if removed["effect"] == "impact" {
+                if removed["combat_impact"].is_object() {
                     measurements.combat_impacts_dropped += 1;
                 }
                 if matches!(event, CombatEvent::ShipDied { .. }) {
@@ -3719,7 +3722,7 @@ fn current_state(
     // The source fog restricts shots just as it restricts enemy hulls.
     let mut audible_beam_ids = Vec::new();
     let projectiles: Vec<_> = view.combat.render_projectiles().filter_map(|(shot, body)| {
-        let position = view.combat.projectile_display_position(shot, body);
+        let position = view.combat.projectile_display_position(shot, body)?;
         let shot_visible = !fog || sources.covers(position, measurements);
         // Unity emits the sound at the cannon, even after the growing
         // beam's center leaves view. A hidden shot and hidden shooter do

@@ -30,7 +30,7 @@ use crate::asteroid_fragments::{
 use crate::box_obstacle_assets::BoxObstacleCatalog;
 use crate::polygon_obstacle_assets::PolygonObstacleCatalog;
 use crate::explosion_lifecycle::{ExplosionAction, ExplosionEvent, ExplosionTimeline};
-use crate::bomb::{BombAction, StrikerBombFuse};
+use crate::bomb::{BombAction, BombStage, StrikerBombFuse};
 use crate::combat::{CombatError, DamageSource, HitEvent, ShipVitals};
 use crate::damage::can_basic_projectile_damage;
 use crate::damage_reservations::{
@@ -306,6 +306,8 @@ pub enum CombatEvent {
         /// Absent from older serialized checkpoint events.
         #[serde(default)]
         origin: Option<Vec2>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_local_offset: Option<Vec2>,
     },
     /// Striker.TryToDropBombs created the real delayed StrikerBomb fuse.
     StrikerBombDropped {
@@ -3033,15 +3035,16 @@ impl CombatWorld {
         })
     }
 
-    /// A bomb's fuse advances before physics. Read its attached transform
-    /// from the completed target pose for both local and remote rendering.
+    /// Read a live bomb's transform from the completed target pose.
+    /// Detonation hides its sprite while the delayed damage still owns the slot.
     pub fn projectile_display_position(
         &self, shot: &CombatProjectile, body: &ProjectileBody,
-    ) -> Vec2 {
+    ) -> Option<Vec2> {
         match &shot.behavior {
-            ImpactBehavior::StrikerBomb(fuse) =>
-                self.live_bomb_attachment(fuse).unwrap_or(body.motion.position),
-            _ => body.motion.position,
+            ImpactBehavior::StrikerBomb(fuse) if fuse.stage() == BombStage::Fuse =>
+                self.live_bomb_attachment(fuse),
+            ImpactBehavior::StrikerBomb(_) => None,
+            _ => Some(body.motion.position),
         }
     }
 
@@ -5127,13 +5130,14 @@ impl CombatWorld {
         let mut slot = 0;
         while slot < self.physics.active_projectile_indices().len() {
             let index = self.physics.active_projectile_indices()[slot];
-            let (target_id, shooter_fleet_id, attachment) = {
+            let (target_id, shooter_fleet_id, local_offset, attachment) = {
                 let ImpactBehavior::StrikerBomb(fuse) =
                     &self.projectiles[index].behavior else {
                         slot += 1;
                         continue;
                     };
                 (fuse.contacted_ship_id(), fuse.shooter_fleet_ship_id(),
+                    fuse.local_attachment_offset(),
                     self.live_bomb_attachment(fuse))
             };
             let target_alive = attachment.is_some();
@@ -5155,6 +5159,7 @@ impl CombatWorld {
                         projectile_id: self.projectiles[index].entity_id,
                         target_id,
                         origin: Some(self.physics.projectiles()[index].motion.position),
+                        target_local_offset: Some(local_offset),
                     });
                 }
                 BombAction::EndWithoutDamage => self.end_projectile(index),

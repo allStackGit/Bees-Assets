@@ -391,6 +391,17 @@ def pack_projectiles():
     ])
 
 
+def pack_projectile_impacts():
+    clips = [
+        (kind, f"Projectiles/{image}", f"Projectiles/Animations/{clip}")
+        for kind, image, clip in PROJECTILE_IMPACTS
+    ]
+    # Striker Bomb Explosion.prefab uses the Tiny Explosion controller.
+    clips.append((12, "Ships/Parts/Ship Explosions/Tiny Explosion.png",
+                  "Ships/Parts/Animations/Tiny Explosion.anim"))
+    return pack_projectile_clips(clips, one_shot=True)
+
+
 def source_sprite_clip(image, clip):
     texture = ROOT / "Sprites" / image
     metadata = texture.with_suffix(".png.meta").read_text(encoding="utf-8")
@@ -691,10 +702,7 @@ def main():
     queen_explosion = pack_queen_explosion()
     effects, effect_count = pack_ship_effects()
     projectiles, projectile_count = pack_projectiles()
-    impacts, _ = pack_projectile_clips([
-        (kind, f"Projectiles/{image}", f"Projectiles/Animations/{clip}")
-        for kind, image, clip in PROJECTILE_IMPACTS
-    ], one_shot=True)
+    impacts, _ = pack_projectile_impacts()
     asteroids, asteroid_count = pack(
         ASTEROID_IMAGES, ROOT / "Sprites/Asteroids", b"BAS1", False,
     )

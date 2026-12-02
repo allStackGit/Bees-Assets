@@ -1140,7 +1140,7 @@ impl NativeGameAudio {
                 CombatEvent::BombDetonated {
                     origin, target_id, ..
                 } => (
-                    Effect::HugeExplosion,
+                    Effect::Explosion,
                     (*origin).or_else(|| combat.ship_body(*target_id)
                         .map(|body| body.motion.position)),
                 ),

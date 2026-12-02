@@ -354,6 +354,7 @@ struct CombatImpactVisual {
     position: Vec2,
     fatal: bool,
     projectile_type: Option<u8>,
+    target_local_offset: Option<Vec2>,
 }
 
 /// Pure rendering of the source Beehive.SpawnHealingCross callback. The
@@ -1543,10 +1544,26 @@ impl NativeSoftwareRenderer {
                             tick, hit.projectile_id, hit.target_id,
                             splash.map_or(body.motion.position, |(_, point)| point),
                             hit.delta.killed, splash.map(|(kind, _)| kind),
+                            None,
                         );
                         counts.combat_impacts_observed += usize::from(admitted);
                         counts.combat_impact_visuals_dropped += usize::from(dropped);
                     }
+                }
+                continue;
+            }
+            if let bees_sim::combat_world::CombatEvent::BombDetonated {
+                projectile_id, target_id, origin, target_local_offset,
+            } = event {
+                if let Some(position) = (*origin).or_else(||
+                    combat.ship_body(*target_id).map(|body| body.motion.position))
+                {
+                    let (admitted, dropped) = self.record_combat_impact(
+                        tick, *projectile_id, *target_id, position, false, Some(12),
+                        *target_local_offset,
+                    );
+                    counts.combat_impacts_observed += usize::from(admitted);
+                    counts.combat_impact_visuals_dropped += usize::from(dropped);
                 }
                 continue;
             }
@@ -1570,6 +1587,7 @@ impl NativeSoftwareRenderer {
                         tick, projectile_id, obstacle_id,
                         splash.map_or(body.pose.position, |(_, point)| point),
                         false, splash.map(|(kind, _)| kind),
+                        None,
                     );
                     counts.combat_impacts_observed += usize::from(admitted);
                     counts.combat_impact_visuals_dropped += usize::from(dropped);
@@ -1682,11 +1700,12 @@ impl NativeSoftwareRenderer {
         (true, dropped)
     }
 
-    /// Capture only genuine positive-damage events. Multiple drawing passes
+    /// Capture physical impact or detonation events. Multiple drawing passes
     /// over one tick must not restart an effect, and old episodes cannot leak.
     pub(super) fn record_combat_impact(&mut self,
         born_tick: u64, projectile_id: i64, target_id: i64,
         position: Vec2, fatal: bool, projectile_type: Option<u8>,
+        target_local_offset: Option<Vec2>,
     ) -> (bool, bool) {
         if !position.is_finite() || self.impact_effects.iter().any(|fx|
             fx.born_tick == born_tick && fx.projectile_id == projectile_id &&
@@ -1699,14 +1718,21 @@ impl NativeSoftwareRenderer {
         } else { false };
         self.impact_effects.push(CombatImpactVisual {
             born_tick, projectile_id, target_id, position, fatal, projectile_type,
+            target_local_offset: target_local_offset.filter(|point| point.is_finite()),
         });
         (true, dropped)
+    }
+
+    #[cfg(feature = "client")]
+    pub(super) fn has_attached_combat_impacts(&self) -> bool {
+        self.impact_effects.iter().any(|effect| effect.target_local_offset.is_some())
     }
 
     /// A short fixed-step flash shared by local and authenticated LAN views.
     /// Nothing here changes collision, combat RNG or training state.
     pub(super) fn draw_combat_impact_visuals(&mut self,
         tick: u64, fixed_dt: f32,
+        ship_pose: impl Fn(i64) -> Option<Pose>,
     ) -> usize {
         if !fixed_dt.is_finite() || fixed_dt <= 0.0 { return 0; }
         if self.impact_effects.is_empty() { return 0; }
@@ -1725,15 +1751,21 @@ impl NativeSoftwareRenderer {
         let mut drawn = 0;
         for i in 0..self.impact_effects.len() {
             let fx = self.impact_effects[i];
+            let (position, rotation) = if let Some(offset) = fx.target_local_offset {
+                let Some(pose) = ship_pose(fx.target_id) else { continue };
+                (pose.transform_point(offset), pose.rotation_degrees.to_radians())
+            } else {
+                (fx.position, 0.0)
+            };
             let elapsed = (tick - fx.born_tick) as f32 * fixed_dt;
             if let Some(art) = clip(fx.projectile_type) {
-                drawn += usize::from(self.draw_sprite(art.frame(elapsed), fx.position, 0.0,
+                drawn += usize::from(self.draw_sprite(art.frame(elapsed), position, rotation,
                     self.camera.pixels_per_unit / art.pixels_per_unit, 1.0));
                 continue;
             }
             let progress = (elapsed / 0.3).clamp(0.0, 1.0);
             let radius = 0.7 + progress * (if fx.fatal { 4.0 } else { 2.4 });
-            let (x, y) = self.project(fx.position);
+            let (x, y) = self.project(position);
             let pixels = radius * self.camera.pixels_per_unit;
             if x < -pixels || y < -pixels ||
                 x > self.width as f32 + pixels ||
@@ -3660,8 +3692,9 @@ impl NativeSoftwareRenderer {
             self.projectile_art_ticks.clear();
         }
         for (projectile, body) in view.combat.render_projectiles() {
+            let Some(position) = view.combat.projectile_display_position(projectile, body)
+                else { continue };
             counts.projectiles += 1;
-            let position = view.combat.projectile_display_position(projectile, body);
             let center_visible = position.x >= viewport.min.x &&
                 position.x <= viewport.max.x &&
                 position.y >= viewport.min.y &&
@@ -3731,7 +3764,12 @@ impl NativeSoftwareRenderer {
             loaded_ship_remains_art_classes();
         counts.ship_remains_color_cache_variants = self.colored_ship_remains.len();
         counts.combat_impact_visual_draws =
-            self.draw_combat_impact_visuals(view.tick, view.fixed_step_seconds);
+            self.draw_combat_impact_visuals(view.tick, view.fixed_step_seconds, |id| {
+                let body = view.combat.ship_body(id).filter(|body| body.active)?;
+                Some(Pose {
+                    position: body.motion.position, rotation_degrees: body.motion.rotation_degrees,
+                })
+            });
         counts.healing_crosses_drawn =
             self.draw_healing_cross_visuals(view.tick, view.fixed_step_seconds);
         // Overlay the selected weapons after all battle sprites and before fog.

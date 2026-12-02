@@ -255,6 +255,7 @@ struct RemoteArtwork {
     asteroids: HashSet<i64>,
     fire_tanks: HashSet<i64>,
     shot_first_seen: HashMap<i64, (u64, u64)>,
+    impact_ship_poses: HashMap<i64, Pose>,
     episode: Option<(u64, u64)>,
     fog_enabled: bool,
     fog_coverage: Vec<u8>,
@@ -272,6 +273,7 @@ impl RemoteArtwork {
             projectiles: HashSet::new(),
             asteroids: HashSet::new(), fire_tanks: HashSet::new(),
             shot_first_seen: HashMap::new(),
+            impact_ship_poses: HashMap::new(),
             episode: None, fog_enabled: false,
             fog_coverage: vec![0; FIELD * HEIGHT],
         })
@@ -527,6 +529,7 @@ impl RemoteArtwork {
                     born_tick, projectile, target,
                     point_from_wire(&impact["position"]).unwrap_or(Vec2::new(x, y)), fatal,
                     impact["projectile_type"].as_u64().and_then(|kind| u8::try_from(kind).ok()),
+                    point_from_wire(&impact["target_local_offset"]),
                 );
                 stats.combat_impacts_received += u64::from(admitted);
                 stats.combat_impact_visuals_dropped += u64::from(dropped);
@@ -562,8 +565,17 @@ impl RemoteArtwork {
         stats.queen_explosion_layer_draws += queen_layers as u64;
         stats.beehive_shrinking_frame_draws += beehive_shrinking as u64;
         stats.beehive_final_blast_draws += beehive_blasts as u64;
-        stats.combat_impact_visual_draws +=
-            self.raster.draw_combat_impact_visuals(tick, dt) as u64;
+        self.impact_ship_poses.clear();
+        if self.raster.has_attached_combat_impacts() {
+            self.impact_ship_poses.extend(state["ships"].as_array().into_iter().flatten()
+                .filter_map(|ship| Some((ship["id"].as_i64()?, Pose {
+                    position: visual.position(ship, 0, fraction)?,
+                    rotation_degrees: visual.heading(ship, fraction),
+                }))));
+        }
+        let impact_ship_poses = &self.impact_ship_poses;
+        stats.combat_impact_visual_draws += self.raster.draw_combat_impact_visuals(tick, dt,
+            |id| impact_ship_poses.get(&id).copied()) as u64;
         stats.healing_crosses_drawn +=
             self.raster.draw_healing_cross_visuals(tick, dt) as u64;
         if !self.selected_ships.is_empty() {
