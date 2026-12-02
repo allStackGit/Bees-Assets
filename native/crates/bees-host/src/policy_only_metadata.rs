@@ -2007,7 +2007,8 @@ impl NativeLevelCommandContext for NativePolicyOnlyMetadata {
         &mut self, combat: &CombatWorld,
     ) -> Result<(), bees_sim::navigation::NavigationError> {
         self.navigation.refresh_world_static(
-            combat.static_navigation_revision(), combat.static_navigation_obstacles(),
+            combat.static_navigation_revision(), combat.navigation_geometry_epoch(),
+            combat.static_navigation_obstacles(),
         )?;
         Ok(())
     }

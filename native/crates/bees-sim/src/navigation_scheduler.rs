@@ -96,7 +96,7 @@ pub struct NavigationScheduler {
     workers: Vec<Worker>,
     replies: mpsc::Receiver<Reply>,
     clearance_snapshot: Option<Arc<NavigationSearchSnapshot>>,
-    snapshot_frame: Option<u64>,
+    snapshot_frame: Option<(u64, u64)>,
     snapshot_moving_asteroids_present: Option<bool>,
     static_geometry_revision: Option<u64>,
     pending_static_rebuild: bool,
@@ -238,8 +238,12 @@ impl NavigationScheduler {
         // workers after every step even though its geometry was unchanged.
         // World-owned revision tracks admission; the caller also detects
         // animated static shapes and invalidated navigation workspaces.
+        let geometry_epoch = world.navigation_geometry_epoch();
+        let snapshot_frame = (fixed_frame, geometry_epoch);
         if self.static_geometry_revision != Some(static_geometry_revision) ||
-            static_geometry_dirty
+            static_geometry_dirty ||
+            world.has_moving_static_navigation_obstacles() &&
+                self.snapshot_frame.is_none_or(|(_, epoch)| epoch != geometry_epoch)
         {
             self.pending_static_rebuild = true;
             self.clearance_snapshot = None;
@@ -288,14 +292,11 @@ impl NavigationScheduler {
         let moving_asteroids_present = collision_asteroids_enabled &&
             world.dynamic_navigation_asteroids().next().is_some();
         if self.clearance_snapshot.is_none() ||
-            (moving_asteroids_present && self.snapshot_frame != Some(fixed_frame)) ||
+            (moving_asteroids_present && self.snapshot_frame != Some(snapshot_frame)) ||
             self.snapshot_moving_asteroids_present != Some(moving_asteroids_present) ||
             self.pending_static_rebuild {
-            world.refresh_world_navigation(
-                runtime,
-                self.pending_static_rebuild,
-                collision_asteroids_enabled,
-            )?;
+            let refresh_static = static_geometry_dirty || world.static_navigation_needs_refresh(runtime);
+            world.refresh_world_navigation(runtime, refresh_static, collision_asteroids_enabled)?;
             // A prior frame's buffer can be overwritten only when no
             // in-flight worker still holds that immutable snapshot. Most
             // short searches have finished by the next dispatch; retain
@@ -309,7 +310,7 @@ impl NavigationScheduler {
                     runtime.clearance().search_snapshot()
                 ));
             }
-            self.snapshot_frame = Some(fixed_frame);
+            self.snapshot_frame = Some(snapshot_frame);
             self.snapshot_moving_asteroids_present = Some(moving_asteroids_present);
             self.pending_static_rebuild = false;
             self.static_geometry_revision = Some(static_geometry_revision);

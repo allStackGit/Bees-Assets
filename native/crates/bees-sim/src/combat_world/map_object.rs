@@ -112,6 +112,7 @@ impl CombatWorld {
         // add-only revision would leave paths blocked after a Fire Tank
         // destroyed its wall.
         self.static_navigation_revision = self.static_navigation_revision.wrapping_add(1);
+        self.navigation_geometry_epoch = self.navigation_geometry_epoch.wrapping_add(1);
         self.obstacle_by_id.remove(&linked_id);
         self.lethal_static_obstacle_ids.remove(&linked_id);
         self.static_stay_counts.remove(&linked_id);

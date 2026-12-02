@@ -1240,6 +1240,8 @@ pub struct CombatWorld {
     /// actual StaticObstacle admission increments this revision. Animation
     /// is separately recorded because its pose advances in physics.step.
     static_navigation_revision: u64,
+    /// Changes after a simulation step or a between-step terrain mutation.
+    navigation_geometry_epoch: u64,
     moving_static_navigation_obstacles: bool,
     asteroid_border_states: HashMap<i64, AsteroidBorderState>,
     /// Directional child-proximity contacts; a primary collider entry only
@@ -1438,6 +1440,7 @@ impl CombatWorld {
             asteroid_navigation_refresh: HashMap::new(),
             obstacle_by_id: HashMap::new(),
             static_navigation_revision: 0,
+            navigation_geometry_epoch: 0,
             moving_static_navigation_obstacles: false,
             asteroid_border_states: HashMap::new(),
             nearby_asteroid_pairs: HashSet::new(),
@@ -2688,6 +2691,7 @@ impl CombatWorld {
         self.asteroid_border_states = movement.asteroid_border_states;
         self.nearby_asteroid_pairs = movement.nearby_asteroid_pairs;
         self.static_navigation_revision = movement.static_navigation_revision;
+        self.navigation_geometry_epoch = self.navigation_geometry_epoch.wrapping_add(1);
         self.moving_static_navigation_obstacles = movement.moving_static_navigation_obstacles;
         self.pending_contacts = movement.pending_contacts;
         self.processing_contacts = movement.processing_contacts;
@@ -3001,6 +3005,8 @@ impl CombatWorld {
         self.static_navigation_revision
     }
 
+    pub fn navigation_geometry_epoch(&self) -> u64 { self.navigation_geometry_epoch }
+
     pub fn has_moving_static_navigation_obstacles(&self) -> bool {
         self.moving_static_navigation_obstacles
     }
@@ -3008,8 +3014,9 @@ impl CombatWorld {
     /// One shared cache-validity contract for game orders, automatic chase,
     /// scripted queues and synchronous training route searches.
     pub fn static_navigation_needs_refresh(&self, runtime: &NavigationRuntime) -> bool {
-        self.moving_static_navigation_obstacles ||
-            runtime.world_static_revision() != Some(self.static_navigation_revision)
+        runtime.world_static_revision() != Some(self.static_navigation_revision) ||
+            self.moving_static_navigation_obstacles &&
+                runtime.world_static_epoch() != Some(self.navigation_geometry_epoch)
     }
 
     /// Only StaticObstacle participates in Unity's baked static clearance.
@@ -4032,12 +4039,14 @@ impl CombatWorld {
     ) -> Result<(Option<NavigationRasterCounts>, NavigationRasterCounts), CombatWorldError> {
         let static_counts = if static_changed {
             Some(runtime.refresh_world_static(
-                self.static_navigation_revision, self.static_navigation_obstacles(),
+                self.static_navigation_revision, self.navigation_geometry_epoch,
+                self.static_navigation_obstacles(),
             )?)
         } else {
             None
         };
-        let dynamic_counts = runtime.refresh_dynamic(
+        let dynamic_counts = runtime.refresh_world_dynamic(
+            self.navigation_geometry_epoch,
             collision_asteroids_enabled,
             self.dynamic_navigation_asteroids(),
         )?;
@@ -4435,6 +4444,9 @@ impl CombatWorld {
             self.obstacles.push(obstacle);
         }
         self.next_entity_id = next_id;
+        if is_asteroid || obstacle_kind == ObstacleKind::StaticObstacle {
+            self.navigation_geometry_epoch = self.navigation_geometry_epoch.wrapping_add(1);
+        }
         if obstacle_kind == ObstacleKind::StaticObstacle {
             self.static_navigation_revision =
                 self.static_navigation_revision.wrapping_add(1);
@@ -5770,6 +5782,7 @@ impl CombatWorld {
             vitals.is_dead = true;
         }
         self.physics.retire_obstacle(index);
+        self.navigation_geometry_epoch = self.navigation_geometry_epoch.wrapping_add(1);
         self.discovery.retire(DiscoveryKind::Obstacle, entity_id);
         self.obstacle_by_id.remove(&entity_id);
         self.asteroid_border_states.remove(&entity_id);
@@ -6071,6 +6084,7 @@ impl CombatWorld {
                 ..StepCounts::default()
             });
         }
+        self.navigation_geometry_epoch = self.navigation_geometry_epoch.wrapping_add(1);
         self.advance_combat_activity(dt);
         self.begin_weapon_rank_tick();
         self.apply_pending_game_warps()?;

@@ -67,6 +67,8 @@ pub struct NavigationRasterMeasurements {
     pub static_rebuilds: u64,
     pub dynamic_asteroid_passes: u64,
     pub static_only_restores: u64,
+    #[serde(default)]
+    pub dynamic_layer_reuses: u64,
 }
 
 impl NavigationRasterMeasurements {
@@ -74,6 +76,7 @@ impl NavigationRasterMeasurements {
         self.static_rebuilds += other.static_rebuilds;
         self.dynamic_asteroid_passes += other.dynamic_asteroid_passes;
         self.static_only_restores += other.static_only_restores;
+        self.dynamic_layer_reuses += other.dynamic_layer_reuses;
     }
 }
 
@@ -90,6 +93,8 @@ pub struct NavigationRuntime {
     /// Last authoritative CombatWorld static obstacle revision that
     /// populated this clearance. None after external manual map edits.
     world_static_revision: Option<u64>,
+    world_static_epoch: Option<u64>,
+    world_dynamic_epoch: Option<(u64, bool)>,
     raster_measurements: NavigationRasterMeasurements,
     search_measurements: NavigationSearchWork,
 }
@@ -108,6 +113,7 @@ impl NavigationRuntime {
         let clearance = NavigationClearance::new(grid, &vec![false; n])?;
         Ok(Self { map_frame: frame, clearance, search,
             static_obstacles_present: None, world_static_revision: None,
+            world_static_epoch: None, world_dynamic_epoch: None,
             raster_measurements: NavigationRasterMeasurements::default(),
             search_measurements: NavigationSearchWork::default() })
     }
@@ -118,6 +124,8 @@ impl NavigationRuntime {
         // External map edits must not inherit the no-static-obstacles fast path.
         self.static_obstacles_present = None;
         self.world_static_revision = None;
+        self.world_static_epoch = None;
+        self.world_dynamic_epoch = None;
         &mut self.clearance
     }
     /// Query the current static component cache in world coordinates.
@@ -137,6 +145,10 @@ impl NavigationRuntime {
 
     pub fn world_static_revision(&self) -> Option<u64> {
         self.world_static_revision
+    }
+
+    pub(crate) fn world_static_epoch(&self) -> Option<u64> {
+        self.world_static_epoch
     }
 
     pub fn raster_measurements(&self) -> NavigationRasterMeasurements {
@@ -166,6 +178,8 @@ impl NavigationRuntime {
         self.raster_measurements = counters;
         self.static_obstacles_present = None;
         self.world_static_revision = None;
+        self.world_static_epoch = None;
+        self.world_dynamic_epoch = None;
     }
 
     /// Update after authored static objects are created, moved or destroyed.
@@ -185,6 +199,8 @@ impl NavigationRuntime {
         )?;
         self.static_obstacles_present = Some(counts.active_obstacles != 0);
         self.world_static_revision = None;
+        self.world_static_epoch = None;
+        self.world_dynamic_epoch = None;
         self.raster_measurements.static_rebuilds += 1;
         Ok(counts)
     }
@@ -193,13 +209,30 @@ impl NavigationRuntime {
     /// monotonic revision, not a renderer or inference-side copy. A map
     /// edit through clearance_mut() invalidates this stamp automatically.
     pub fn refresh_world_static<'a, I>(
-        &mut self, revision: u64, live_static: I,
+        &mut self, revision: u64, epoch: u64, live_static: I,
     ) -> Result<NavigationRasterCounts, NavigationError>
     where
         I: IntoIterator<Item = (i64, &'a ObstacleBody)>,
     {
         let counts = self.refresh_static(live_static)?;
         self.world_static_revision = Some(revision);
+        self.world_static_epoch = Some(epoch);
+        Ok(counts)
+    }
+
+    pub(crate) fn refresh_world_dynamic<'a, I>(
+        &mut self, epoch: u64, enabled: bool, live_asteroids: I,
+    ) -> Result<NavigationRasterCounts, NavigationError>
+    where
+        I: IntoIterator<Item = (i64, &'a ObstacleBody)>,
+    {
+        if self.world_dynamic_epoch.is_some_and(|(cached_epoch, cached_enabled)|
+            cached_enabled == enabled && (!enabled || cached_epoch == epoch)) {
+            self.raster_measurements.dynamic_layer_reuses += 1;
+            return Ok(NavigationRasterCounts::default());
+        }
+        let counts = self.refresh_dynamic(enabled, live_asteroids)?;
+        self.world_dynamic_epoch = Some((epoch, enabled));
         Ok(counts)
     }
 
@@ -214,6 +247,7 @@ impl NavigationRuntime {
     where
         I: IntoIterator<Item = (i64, &'a ObstacleBody)>,
     {
+        self.world_dynamic_epoch = None;
         if !moving_asteroids_enabled {
             self.clearance.restore_static_only();
             self.raster_measurements.static_only_restores += 1;

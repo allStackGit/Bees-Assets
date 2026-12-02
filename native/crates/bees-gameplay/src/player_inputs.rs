@@ -1130,7 +1130,8 @@ impl<'a> NativePlayerSupportCommandPlan<'a> {
                 .map_err(NativePlayerInputError::Source)?;
             let asteroids = state.metadata.collision_asteroids_enabled();
             let navigation = state.metadata.navigation_mut();
-            state.combat.refresh_world_navigation(navigation, true, asteroids)
+            let static_changed = state.combat.static_navigation_needs_refresh(navigation);
+            state.combat.refresh_world_navigation(navigation, static_changed, asteroids)
                 .map_err(|error| NativePlayerInputError::Source(error.into()))?;
             state.events.activate_local_command(tick, &mut state.combat, navigation,
                 &mut world.random, squad, &current.friendlies, self.source.settings,
@@ -1328,7 +1329,8 @@ impl NativePlayerMovePlan {
             // made between fixed steps. All ship orders remain in bees-sim.
             let asteroids = state.metadata.collision_asteroids_enabled();
             let navigation = state.metadata.navigation_mut();
-            state.combat.refresh_world_navigation(navigation, true, asteroids)
+            let static_changed = state.combat.static_navigation_needs_refresh(navigation);
+            state.combat.refresh_world_navigation(navigation, static_changed, asteroids)
                 .map_err(|error| NativePlayerInputError::Source(error.into()))?;
             issue_squad_move(&mut state.combat, navigation, &self.authority.members,
                 self.input.destination, self.authority.options)
