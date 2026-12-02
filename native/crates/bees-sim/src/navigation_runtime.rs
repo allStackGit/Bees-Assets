@@ -95,6 +95,7 @@ pub struct NavigationRuntime {
     world_static_revision: Option<u64>,
     world_static_epoch: Option<u64>,
     world_dynamic_epoch: Option<(u64, bool)>,
+    world_recovery_generation: u64,
     raster_measurements: NavigationRasterMeasurements,
     search_measurements: NavigationSearchWork,
 }
@@ -114,6 +115,7 @@ impl NavigationRuntime {
         Ok(Self { map_frame: frame, clearance, search,
             static_obstacles_present: None, world_static_revision: None,
             world_static_epoch: None, world_dynamic_epoch: None,
+            world_recovery_generation: 0,
             raster_measurements: NavigationRasterMeasurements::default(),
             search_measurements: NavigationSearchWork::default() })
     }
@@ -121,12 +123,15 @@ impl NavigationRuntime {
     pub fn map_frame(&self) -> NavigationMapFrame { self.map_frame }
     pub fn clearance(&self) -> &NavigationClearance { &self.clearance }
     pub fn clearance_mut(&mut self) -> &mut NavigationClearance {
-        // External map edits must not inherit the no-static-obstacles fast path.
+        self.invalidate_world_clearance();
+        &mut self.clearance
+    }
+
+    fn invalidate_world_clearance(&mut self) {
         self.static_obstacles_present = None;
         self.world_static_revision = None;
         self.world_static_epoch = None;
         self.world_dynamic_epoch = None;
-        &mut self.clearance
     }
     /// Query the current static component cache in world coordinates.
     pub fn are_statically_connected(
@@ -145,6 +150,21 @@ impl NavigationRuntime {
 
     pub fn world_static_revision(&self) -> Option<u64> {
         self.world_static_revision
+    }
+
+    pub(crate) fn world_recovery_generation(&self) -> u64 {
+        self.world_recovery_generation
+    }
+
+    /// Checkpoints replace obstacle ownership and can reuse a historical
+    /// revision number. Drop the cache stamps at that specific boundary.
+    pub(crate) fn synchronize_world_recovery_generation(&mut self, generation: u64) -> bool {
+        if self.world_recovery_generation == generation {
+            return false;
+        }
+        self.world_recovery_generation = generation;
+        self.invalidate_world_clearance();
+        true
     }
 
     pub(crate) fn world_static_epoch(&self) -> Option<u64> {

@@ -1242,6 +1242,8 @@ pub struct CombatWorld {
     static_navigation_revision: u64,
     /// Changes after a simulation step or a between-step terrain mutation.
     navigation_geometry_epoch: u64,
+    /// Process-local identity for navigation results and caches after restore.
+    navigation_recovery_generation: u64,
     moving_static_navigation_obstacles: bool,
     asteroid_border_states: HashMap<i64, AsteroidBorderState>,
     /// Directional child-proximity contacts; a primary collider entry only
@@ -1441,6 +1443,7 @@ impl CombatWorld {
             obstacle_by_id: HashMap::new(),
             static_navigation_revision: 0,
             navigation_geometry_epoch: 0,
+            navigation_recovery_generation: 0,
             moving_static_navigation_obstacles: false,
             asteroid_border_states: HashMap::new(),
             nearby_asteroid_pairs: HashSet::new(),
@@ -2691,6 +2694,7 @@ impl CombatWorld {
         self.asteroid_border_states = movement.asteroid_border_states;
         self.nearby_asteroid_pairs = movement.nearby_asteroid_pairs;
         self.static_navigation_revision = movement.static_navigation_revision;
+        self.navigation_recovery_generation = self.navigation_recovery_generation.wrapping_add(1);
         self.navigation_geometry_epoch = self.navigation_geometry_epoch.wrapping_add(1);
         self.moving_static_navigation_obstacles = movement.moving_static_navigation_obstacles;
         self.pending_contacts = movement.pending_contacts;
@@ -3007,6 +3011,10 @@ impl CombatWorld {
 
     pub fn navigation_geometry_epoch(&self) -> u64 { self.navigation_geometry_epoch }
 
+    pub(crate) fn navigation_recovery_generation(&self) -> u64 {
+        self.navigation_recovery_generation
+    }
+
     pub fn has_moving_static_navigation_obstacles(&self) -> bool {
         self.moving_static_navigation_obstacles
     }
@@ -3014,6 +3022,7 @@ impl CombatWorld {
     /// One shared cache-validity contract for game orders, automatic chase,
     /// scripted queues and synchronous training route searches.
     pub fn static_navigation_needs_refresh(&self, runtime: &NavigationRuntime) -> bool {
+        runtime.world_recovery_generation() != self.navigation_recovery_generation ||
         runtime.world_static_revision() != Some(self.static_navigation_revision) ||
             self.moving_static_navigation_obstacles &&
                 runtime.world_static_epoch() != Some(self.navigation_geometry_epoch)
@@ -4094,7 +4103,8 @@ impl CombatWorld {
         static_changed: bool,
         collision_asteroids_enabled: bool,
     ) -> Result<(Option<NavigationRasterCounts>, NavigationRasterCounts), CombatWorldError> {
-        let static_counts = if static_changed {
+        let restored = runtime.synchronize_world_recovery_generation(self.navigation_recovery_generation);
+        let static_counts = if static_changed || restored {
             Some(runtime.refresh_world_static(
                 self.static_navigation_revision, self.navigation_geometry_epoch,
                 self.static_navigation_obstacles(),

@@ -1976,6 +1976,7 @@ impl NativeLevelCommandContext for NativePolicyOnlyMetadata {
         counts.completed += step.completed as u64;
         counts.requeued += step.requeued as u64;
         counts.stale_static_results_requeued += step.stale_static_results_requeued as u64;
+        counts.pre_restore_results_discarded += step.pre_restore_results_discarded as u64;
         counts.animated_static_overlap_launches += step.animated_static_overlap_launches as u64;
         counts.redirected += step.redirected as u64;
         counts.discarded += step.discarded as u64;

@@ -48,6 +48,7 @@ pub struct NavigationSchedulerStep {
     pub applied: usize,
     pub requeued: usize,
     pub stale_static_results_requeued: usize,
+    pub pre_restore_results_discarded: usize,
     /// Jobs launched with updated animated terrain while an older search ran.
     pub animated_static_overlap_launches: usize,
     pub redirected: usize,
@@ -87,10 +88,17 @@ struct Reply {
     search_elapsed: Duration,
 }
 
+#[derive(Clone, Copy)]
+struct RunningJob {
+    request: NavigationRequest,
+    static_revision: u64,
+    recovery_generation: u64,
+}
+
 struct Worker {
     sender: mpsc::SyncSender<Command>,
     thread: Option<JoinHandle<()>>,
-    running: Option<(NavigationRequest, u64)>,
+    running: Option<RunningJob>,
     alive: bool,
 }
 
@@ -101,7 +109,7 @@ pub struct NavigationScheduler {
     clearance_snapshot: Option<Arc<NavigationSearchSnapshot>>,
     snapshot_frame: Option<(u64, u64)>,
     snapshot_moving_asteroids_present: Option<bool>,
-    static_geometry_revision: Option<u64>,
+    snapshot_static_identity: Option<(u64, u64)>,
     pending_static_rebuild: bool,
 }
 
@@ -121,7 +129,7 @@ impl NavigationScheduler {
             clearance_snapshot: None,
             snapshot_frame: None,
             snapshot_moving_asteroids_present: None,
-            static_geometry_revision: None,
+            snapshot_static_identity: None,
             pending_static_rebuild: true,
         };
         for index in 0..worker_count {
@@ -184,14 +192,23 @@ impl NavigationScheduler {
             };
             let worker = self.workers.get_mut(reply.worker_index)
                 .ok_or(NavigationSchedulerError::WorkerProtocol)?;
-            let Some((running, static_revision)) = worker.running else {
+            let Some(running) = worker.running else {
                 return Err(NavigationSchedulerError::WorkerProtocol);
             };
-            if running != reply.request {
+            if running.request != reply.request {
                 return Err(NavigationSchedulerError::WorkerProtocol);
             }
             worker.running = None;
-            let static_geometry_current = static_revision == world.static_navigation_revision();
+            if running.recovery_generation != world.navigation_recovery_generation() {
+                // The restored world can contain the same request identity.
+                // Retire only this worker's slot and leave the restored owner alone.
+                if matches!(&reply.outcome, Outcome::Panicked) {
+                    worker.alive = false;
+                }
+                step.pre_restore_results_discarded += 1;
+                continue;
+            }
+            let static_geometry_current = running.static_revision == world.static_navigation_revision();
             step.completed += 1;
             step.search_work.merge(reply.work);
             step.search_elapsed += reply.search_elapsed;
@@ -252,7 +269,9 @@ impl NavigationScheduler {
         let snapshot_frame = (fixed_frame, geometry_epoch);
         let animated_static_changed = world.has_moving_static_navigation_obstacles() &&
             self.snapshot_frame.is_none_or(|(_, epoch)| epoch != geometry_epoch);
-        if self.static_geometry_revision != Some(static_geometry_revision) ||
+        let recovery_generation = world.navigation_recovery_generation();
+        let static_identity = (static_geometry_revision, recovery_generation);
+        if self.snapshot_static_identity != Some(static_identity) ||
             static_geometry_dirty && (!animated_static_changed ||
                 runtime.world_static_revision() != Some(static_geometry_revision))
         {
@@ -271,15 +290,20 @@ impl NavigationScheduler {
                 if worker.alive &&
                     worker.thread.as_ref().is_some_and(|t| t.is_finished()) {
                     worker.alive = false;
-                    if let Some((request, _)) = worker.running.take() {
-                        world.abandon_path_job(request);
-                        return Err(NavigationSchedulerError::WorkerUnavailable);
+                    if let Some(running) = worker.running.take() {
+                        if running.recovery_generation == recovery_generation {
+                            world.abandon_path_job(running.request);
+                            return Err(NavigationSchedulerError::WorkerUnavailable);
+                        }
+                        step.pre_restore_results_discarded += 1;
                     }
                 }
             }
         }
 
-        if self.pending_static_rebuild && self.busy_workers() > 0 {
+        if self.pending_static_rebuild && self.workers.iter().any(|worker|
+            worker.running.is_some_and(|job| job.recovery_generation == recovery_generation))
+        {
             step.busy_workers = self.busy_workers();
             step.waiting_for_static_rebuild = true;
             return Ok(step);
@@ -324,7 +348,7 @@ impl NavigationScheduler {
             self.snapshot_frame = Some(snapshot_frame);
             self.snapshot_moving_asteroids_present = Some(moving_asteroids_present);
             self.pending_static_rebuild = false;
-            self.static_geometry_revision = Some(static_geometry_revision);
+            self.snapshot_static_identity = Some(static_identity);
             step.clearance_refreshed = true;
         }
         let snapshot = self.clearance_snapshot.as_ref()
@@ -345,7 +369,7 @@ impl NavigationScheduler {
                 world.abandon_path_job(request);
                 return Err(NavigationSchedulerError::WorkerUnavailable);
             }
-            worker.running = Some((request, static_revision));
+            worker.running = Some(RunningJob { request, static_revision, recovery_generation });
             step.launched += 1;
             step.animated_static_overlap_launches += usize::from(overlapping_pose_update);
         }
