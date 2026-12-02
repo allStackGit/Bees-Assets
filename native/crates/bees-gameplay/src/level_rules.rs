@@ -215,6 +215,21 @@ impl NativePlayerControlGauges {
 /// Queue sizes are derived at status sampling; aggregate fast-path counters
 /// measure avoided scans without per-tick logs, a duplicate roster or a
 /// second reinforcement scheduler.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NativeReinforcementRouteMeasurements {
+    pub examined: u64,
+    pub rerouted: u64,
+    pub inside_fallbacks: u64,
+}
+
+impl NativeReinforcementRouteMeasurements {
+    fn merge(&mut self, other: Self) {
+        self.examined += other.examined;
+        self.rerouted += other.rerouted;
+        self.inside_fallbacks += other.inside_fallbacks;
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct NativeReinforcementGauges {
     pub pending_waves: usize,
@@ -234,6 +249,8 @@ pub struct NativeReinforcementGauges {
     pub idle_ticks_skipped: u64,
     /// Fixed ticks where a scheduled time or real source event merited a scan.
     pub wakeup_scans: u64,
+    /// Obstacle-bearing Titania II deployment route checks this episode.
+    pub routes: NativeReinforcementRouteMeasurements,
 }
 
 impl NativeReinforcementGauges {
@@ -250,6 +267,7 @@ impl NativeReinforcementGauges {
         self.waiting_for_mining_asteroid_depletion += other.waiting_for_mining_asteroid_depletion;
         self.idle_ticks_skipped += other.idle_ticks_skipped;
         self.wakeup_scans += other.wakeup_scans;
+        self.routes.merge(other.routes);
     }
 }
 

@@ -120,6 +120,17 @@ impl NavigationRuntime {
         self.world_static_revision = None;
         &mut self.clearance
     }
+    /// Query the current static component cache in world coordinates.
+    pub fn are_statically_connected(
+        &mut self, start: Vec2, destination: Vec2, clearance: i32,
+    ) -> bool {
+        self.clearance.are_statically_connected(
+            self.map_frame.world_to_level(start),
+            self.map_frame.world_to_level(destination),
+            clearance,
+        )
+    }
+
     pub fn static_obstacles_present(&self) -> Option<bool> {
         self.static_obstacles_present
     }

@@ -240,6 +240,7 @@ pub struct NativePolicyOnlyMetadata {
     pub(crate) reinforcement_wakeup: crate::reinforcements::ReinforcementWakeup,
     pub(crate) reinforcement_idle_ticks_skipped: u64,
     pub(crate) reinforcement_wakeup_scans: u64,
+    pub(crate) reinforcement_routes: bees_gameplay::level_rules::NativeReinforcementRouteMeasurements,
     scripted_queues: Vec<scripted::NativeScriptedQueueState>,
     scripted_members: Vec<bees_sim::squad_movement::SquadFormationMember>,
     scripted_friendlies: Vec<bees_gameplay::commands::NativeFriendlySquad>,
@@ -452,6 +453,8 @@ pub struct NativePolicySourceLedgerCheckpoint {
     navigation_search_measurements: bees_sim::navigation_search::NavigationSearchWork,
     reinforcement_idle_ticks_skipped: u64,
     reinforcement_wakeup_scans: u64,
+    #[serde(default)]
+    reinforcement_routes: bees_gameplay::level_rules::NativeReinforcementRouteMeasurements,
     remaining_reinforcements: Vec<crate::reinforcements::ReinforcementWaveIdentity>,
 }
 
@@ -491,6 +494,7 @@ pub struct NativePolicySourceLedgerPrepared {
     navigation_search_measurements: bees_sim::navigation_search::NavigationSearchWork,
     reinforcement_idle_ticks_skipped: u64,
     reinforcement_wakeup_scans: u64,
+    reinforcement_routes: bees_gameplay::level_rules::NativeReinforcementRouteMeasurements,
     reinforcement_drop_count: usize,
 }
 
@@ -550,6 +554,7 @@ impl NativePolicyOnlyMetadata {
             navigation_search_measurements: self.navigation.search_measurements(),
             reinforcement_idle_ticks_skipped: self.reinforcement_idle_ticks_skipped,
             reinforcement_wakeup_scans: self.reinforcement_wakeup_scans,
+            reinforcement_routes: self.reinforcement_routes,
             remaining_reinforcements: self.reinforcements.iter()
                 .map(|wave| wave.identity()).collect(),
         }
@@ -728,6 +733,7 @@ impl NativePolicyOnlyMetadata {
             navigation_search_measurements: saved.navigation_search_measurements,
             reinforcement_idle_ticks_skipped: saved.reinforcement_idle_ticks_skipped,
             reinforcement_wakeup_scans: saved.reinforcement_wakeup_scans,
+            reinforcement_routes: saved.reinforcement_routes,
             reinforcement_drop_count,
         })
     }
@@ -768,6 +774,7 @@ impl NativePolicyOnlyMetadata {
         );
         self.reinforcement_idle_ticks_skipped = staged.reinforcement_idle_ticks_skipped;
         self.reinforcement_wakeup_scans = staged.reinforcement_wakeup_scans;
+        self.reinforcement_routes = staged.reinforcement_routes;
         for _ in 0..staged.reinforcement_drop_count {
             self.reinforcements.pop_front();
         }
@@ -997,6 +1004,7 @@ impl NativePolicyOnlyMetadata {
             reinforcement_wakeup: crate::reinforcements::ReinforcementWakeup::default(),
             reinforcement_idle_ticks_skipped: 0,
             reinforcement_wakeup_scans: 0,
+            reinforcement_routes: Default::default(),
             scripted_queues: Vec::new(),
             scripted_members: Vec::new(),
             scripted_friendlies: Vec::new(),
@@ -1661,6 +1669,7 @@ impl NativeLevelCommandContext for NativePolicyOnlyMetadata {
                 .filter(|wave| wave.scheduled_tick().is_some()).count(),
             idle_ticks_skipped: self.reinforcement_idle_ticks_skipped,
             wakeup_scans: self.reinforcement_wakeup_scans,
+            routes: self.reinforcement_routes,
         }
     }
 

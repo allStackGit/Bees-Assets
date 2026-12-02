@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use bees_hivemind::session::SquadLifetime;
 use bees_gameplay::level_events::NativeLevelEventProcessor;
-use bees_gameplay::campaign_dialogue::CampaignDialogueSpec;
+use bees_gameplay::campaign_dialogue::{CampaignDialogueSpec, TITANIA_II_CENTER};
 use bees_gameplay::level_host::NativeLevelActivationContext;
 use bees_gameplay::level_rules::NativeLevelStepError;
 use bees_gameplay::player_inputs::NativeLevelPlayerContext;
@@ -65,6 +65,8 @@ pub(crate) struct ReinforcementWaveIdentity {
 pub(crate) struct ReinforcementWave {
     due: ReinforcementDue,
     entry: Option<Vec2>,
+    /// Derived from the authored mission on every construction and restore.
+    repair_titania_entry: bool,
     squads: Vec<NativeAuthoredSquad>,
     ships: Vec<NativeAuthoredShip>,
     /// Actual model-controlled ships, whether or not MA-POCA is enabled.
@@ -833,7 +835,11 @@ impl<A> NativeAuthoredLevel<NativePolicyOnlyMetadata, A> {
             // physical point order; use Unity's epsilon-aware equality.
             let entry = plan.entry.filter(|point| !point.unity_equal(Vec2::ZERO));
             waves.push(ReinforcementWave {
-                due, entry, squads: Vec::new(), ships: Vec::new(),
+                due, entry,
+                repair_titania_entry: matches!(self.campaign_dialogue,
+                    Some(CampaignDialogueSpec::TitaniaBeenoculars { .. })) &&
+                    self.metadata.player_formation_options().has_obstacles,
+                squads: Vec::new(), ships: Vec::new(),
                 policy_agents: 0, group_agents: Vec::new(),
             });
         }
@@ -1127,6 +1133,86 @@ impl<A> NativeAuthoredLevel<NativePolicyOnlyMetadata, A> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum TitaniaLaneKind {
+    Requested,
+    Alternate,
+    Inside,
+}
+
+fn titania_offscreen_spawn(entry: Vec2, bounds: bees_sim::collision::Aabb) -> Vec2 {
+    let left = (entry.x - bounds.min.x).abs();
+    let right = (bounds.max.x - entry.x).abs();
+    let bottom = (entry.y - bounds.min.y).abs();
+    let top = (bounds.max.y - entry.y).abs();
+    let nearest = left.min(right).min(bottom).min(top);
+    if nearest == left {
+        Vec2::new(bounds.min.x - 80.0, entry.y)
+    } else if nearest == right {
+        Vec2::new(bounds.max.x + 80.0, entry.y)
+    } else if nearest == bottom {
+        Vec2::new(entry.x, bounds.min.y - 80.0)
+    } else {
+        Vec2::new(entry.x, bounds.max.y + 80.0)
+    }
+}
+
+fn titania_reinforcement_lane(
+    navigation: &mut bees_sim::navigation_runtime::NavigationRuntime,
+    world: &CombatWorld,
+    options: bees_sim::squad_movement::SquadFormationOptions,
+    requested: Vec2,
+) -> (Vec2, Vec2, TitaniaLaneKind) {
+    use bees_sim::navigation_search::MINIMUM_CLEARANCE;
+    let bounds = options.map_bounds;
+    let frame = navigation.map_frame();
+    let center = options.force_bounds(TITANIA_II_CENTER);
+    let mut usable = |entry| {
+        options.force_bounds(entry) == entry &&
+            navigation.clearance().can_occupy_cell(frame.world_to_level(entry), MINIMUM_CLEARANCE) &&
+            navigation.are_statically_connected(entry, center, MINIMUM_CLEARANCE)
+    };
+    if usable(requested) {
+        return (titania_offscreen_spawn(requested, bounds), requested, TitaniaLaneKind::Requested);
+    }
+
+    let mut best: Option<(f32, Vec2)> = None;
+    let mut consider = |entry| {
+        if !usable(entry) || world.render_obstacles().any(|(obstacle, body)|
+            body.layer == 19 && obstacle.live() && body.primary_overlaps_circle(entry, 18.0)) {
+            return;
+        }
+        let distance = (entry - requested).length_squared();
+        if best.is_none_or(|(previous, _)| distance < previous) {
+            best = Some((distance, entry));
+        }
+    };
+    let mut x = bounds.min.x + 28.0;
+    while x <= bounds.max.x - 28.0 {
+        consider(Vec2::new(x, bounds.min.y + 32.0));
+        consider(Vec2::new(x, bounds.max.y - 32.0));
+        x += 20.0;
+    }
+    let mut y = bounds.min.y + 28.0;
+    while y <= bounds.max.y - 28.0 {
+        consider(Vec2::new(bounds.min.x + 32.0, y));
+        consider(Vec2::new(bounds.max.x - 32.0, y));
+        y += 20.0;
+    }
+    if let Some((_, entry)) = best {
+        return (titania_offscreen_spawn(entry, bounds), entry, TitaniaLaneKind::Alternate);
+    }
+
+    let fallback = options.force_bounds(TITANIA_II_CENTER + Vec2::new(0.0, -60.0));
+    let spawn = navigation.clearance().nearest_walkable_destination(
+        frame.world_to_level(fallback), MINIMUM_CLEARANCE,
+    ).map(|point| frame.level_to_world(point))
+        .filter(|&point| navigation.are_statically_connected(
+            options.force_bounds(point), center, MINIMUM_CLEARANCE))
+        .unwrap_or(TITANIA_II_CENTER);
+    (spawn, spawn, TitaniaLaneKind::Inside)
+}
+
 impl NativePolicyOnlyMetadata {
     pub(crate) fn activate_reinforcements(
         &mut self, world: &mut CombatWorld, events: &mut NativeLevelEventProcessor, tick: u64,
@@ -1155,23 +1241,45 @@ impl NativePolicyOnlyMetadata {
             // Source order is retained for waves released by the same
             // mission event. A later timed wave need not wait for an
             // unrelated earlier dialogue-triggered reinforcement.
-            let wave = self.reinforcements.remove(index).expect("due wave");
+            let mut wave = self.reinforcements.remove(index).expect("due wave");
             changed = true;
             let (ships, squads) = (wave.ships.len(), wave.squads.len());
             let invalid = |error| NativeLevelStepError::Reinforcements(error);
+            let options = self.player_formation_options();
+            if wave.entry.is_some() && options.has_obstacles && !navigation_refreshed {
+                let static_changed = world.static_navigation_needs_refresh(&self.navigation);
+                world.refresh_world_navigation(
+                    &mut self.navigation, static_changed, self.activate_collision_asteroids,
+                ).map_err(|error| invalid(format!("Reinforcement navigation: {error:?}")))?;
+                navigation_refreshed = true;
+            }
+            if let Some(requested) = wave.entry.filter(|_| wave.repair_titania_entry) {
+                let (spawn, entry, kind) = titania_reinforcement_lane(
+                    &mut self.navigation, world, options, requested,
+                );
+                let formations: Vec<_> = wave.squads.iter().collect();
+                let ships_by_id: HashMap<_, _> = wave.ships.iter()
+                    .map(|ship| (ship.entity_id, ship)).collect();
+                let positions = match kind {
+                    TitaniaLaneKind::Inside =>
+                        plan_reinforcement_wave(&formations, &ships_by_id, spawn, self),
+                    _ => plan_offscreen_reinforcement(&formations, &ships_by_id, spawn, self),
+                }.map_err(|error| invalid(error.into()))?;
+                for ship in &mut wave.ships {
+                    ship.motion.position = *positions.get(&ship.entity_id)
+                        .ok_or_else(|| invalid("Missing repaired reinforcement position".into()))?;
+                }
+                wave.entry = Some(entry);
+                self.reinforcement_routes.examined += 1;
+                self.reinforcement_routes.rerouted += u64::from(matches!(kind, TitaniaLaneKind::Alternate));
+                self.reinforcement_routes.inside_fallbacks += u64::from(matches!(kind, TitaniaLaneKind::Inside));
+            }
             let mut attachments = Vec::new();
             for ship in wave.ships {
                 attachments.extend(spawn_authored_ship(&self.ship_catalog, world, ship, true)
                     .map_err(|error| invalid(format!("{error:?}")))?);
             }
             install_ship_attachments(world, attachments).map_err(|error| invalid(format!("{error:?}")))?;
-            let options = self.player_formation_options();
-            if wave.entry.is_some() && options.has_obstacles && !navigation_refreshed {
-                world.refresh_world_navigation(
-                    &mut self.navigation, true, self.activate_collision_asteroids,
-                ).map_err(|error| invalid(format!("Reinforcement navigation: {error:?}")))?;
-                navigation_refreshed = true;
-            }
             for squad in wave.squads {
                 if let Some(entry) = wave.entry {
                     let members = squad.members.iter().map(|&ship_id| {
