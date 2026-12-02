@@ -2534,15 +2534,17 @@ impl CombatWorld {
         {
             return Err(CombatWorldError::InvalidRecoveryCheckpoint);
         }
-        let positions = physics.ships().iter()
-            .filter(|ship| ship.active)
-            .map(|ship| (ship.id, ship.motion.position))
-            .collect::<HashMap<_, _>>();
+        let level_geometry = snapshot.level_geometry;
+        let recovered_body = |ship_id| {
+            let &index = ship_by_id.get(&ship_id)?;
+            let body = &physics.ships()[index];
+            body.active.then_some(body)
+        };
         let mut navigation = NavigationRequests::new();
         let movement = &mut snapshot.movement;
         navigation.restore_checkpoint_with_point_orders(
             snapshot.navigation.take().ok_or(CombatWorldError::InvalidRecoveryCheckpoint)?,
-            |ship_id| positions.get(&ship_id).copied(),
+            |ship_id| recovered_body(ship_id).map(|body| Self::navigation_start_position(body, level_geometry)),
             |request| {
                 let Some(mut order) = movement.point_orders_latest.get(&request.ship_id).copied()
                     else { return false; };
@@ -2551,8 +2553,9 @@ impl CombatWorld {
                 } else {
                     order.bounded_destination()
                 };
-                if !positions.contains_key(&request.ship_id) ||
-                    destination != request.destination || order.ship_clearance != request.ship_clearance {
+                if recovered_body(request.ship_id).is_none() ||
+                    !request.matches_destination(destination, order.ship_clearance)
+                {
                     return false;
                 }
                 // A newer order deferred by a charge still takes priority.
@@ -3844,6 +3847,18 @@ impl CombatWorld {
         Ok(())
     }
 
+    fn navigation_start_position(body: &ShipBody, geometry: Option<NativeLevelGeometry>) -> Vec2 {
+        let position = body.motion.position;
+        if body.has_latched_target_bounds {
+            if let Some(geometry) = geometry.filter(|geometry| geometry.has_obstacles) {
+                // Source MoveToPoint clamps the start even if a ship that
+                // previously entered the map has since drifted out.
+                return geometry.force_bounds(position);
+            }
+        }
+        position
+    }
+
     /// World-owned source of truth for an active ship's pathfinding job.
     /// The caller decides whether direct movement is obstructed; this does
     /// not infer a substitute Unity GetObstacleInPath raycast.
@@ -3864,14 +3879,7 @@ impl CombatWorld {
         if body.is_policy_controlled && !body.user_controlled {
             return Err(CombatWorldError::UnsupportedPolicyActions);
         }
-        let mut position = body.position;
-        if self.physics.ships()[index].has_latched_target_bounds {
-            if let Some(geometry) = self.level_geometry.filter(|geometry| geometry.has_obstacles) {
-                // Source MoveToPoint uses ForceBounds(_startPosition) even
-                // after a previously entered ship has left the map again.
-                position = geometry.force_bounds(position);
-            }
-        }
+        let position = Self::navigation_start_position(&self.physics.ships()[index], self.level_geometry);
         let continues_retry = self.latest_game_point_orders.get(&ship_id)
             .is_some_and(|&order| order.ship_clearance == ship_clearance &&
                 self.ship_bounded_destination(ship_id, order) == destination);
@@ -3999,7 +4007,7 @@ impl CombatWorld {
         }
         let motion = &self.physics.ships()[index].motion;
         let policy_owned = motion.is_policy_controlled && !motion.user_controlled;
-        let position = motion.position;
+        let position = Self::navigation_start_position(&self.physics.ships()[index], self.level_geometry);
         if policy_owned {
             // The worker has already returned. Release its slot and any
             // deferred gameplay path so a later ownership switch can

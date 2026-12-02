@@ -206,24 +206,20 @@ impl NavigationRequests {
         let mut recovered = Vec::new();
         for (&ship_id, owner) in &mut owners {
             if let Some(running) = owner.running.take() {
-                let latest = owner.deferred.take()
+                owner.waiting = owner.deferred.take()
                     .filter(|&deferred| !restore_point_order(deferred))
                     .or_else(|| (running.request_id == owner.request_id).then_some(running));
-                if let Some(mut job) = latest {
-                    job.start = ship_position(ship_id)
-                        .filter(|position| position.is_finite())
-                        .ok_or(NavigationRequestError::InvalidRequest)?;
-                    owner.waiting = Some(job);
-                    recovered.push((job.request_id, ship_id, owner.lifecycle_id));
-                }
             }
             owner.queued = claimed.contains(&ship_id);
-            if owner.waiting.is_some() && !owner.queued {
-                recovered.push((
-                    owner.waiting.expect("present").request_id,
-                    ship_id,
-                    owner.lifecycle_id,
-                ));
+            if let Some(job) = owner.waiting.as_mut() {
+                // Physics can carry a ship away from the queued start
+                // while the search is waiting for its original worker.
+                job.start = ship_position(ship_id)
+                    .filter(|position| position.is_finite())
+                    .ok_or(NavigationRequestError::InvalidRequest)?;
+                if !owner.queued {
+                    recovered.push((job.request_id, ship_id, owner.lifecycle_id));
+                }
             }
         }
         recovered.sort_unstable();
