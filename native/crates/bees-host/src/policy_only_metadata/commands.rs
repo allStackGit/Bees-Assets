@@ -335,6 +335,7 @@ impl NativePolicyOnlyMetadata {
                 enemy_owner, weapons: &bomb_weapons, enemies: &bomb_enemies,
                 is_carrier_squad,
             });
+            self.clear_guard_speed_match(owner, events.commands()).map_err(&err)?;
             let activation = events.activate_local_command(
                 completed_tick, world, &self.navigation, random,
                 order, &[], source.settings, NativeLocalCommandSource::Player,

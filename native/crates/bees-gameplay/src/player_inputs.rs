@@ -117,6 +117,18 @@ pub trait NativeLevelPlayerContext: NativeLevelActivationContext + NativePlayerA
         -> Result<(), GameCommandError>;
     fn set_player_matched_speed(&mut self, owner: SquadLifetime, speed: Option<f32>)
         -> Result<(), GameCommandError>;
+    /// Source FinalizeUserCommand unmatches a squad before replacing Guard.
+    /// The command director restores each member's authored speed.
+    fn clear_guard_speed_match(
+        &mut self, owner: SquadLifetime,
+        commands: &crate::commands::NativeSquadCommandDirector,
+    ) -> Result<(), GameCommandError> {
+        if commands.current_kind(owner) == Some(bees_hivemind::dispatch::LocalCommandKind::Guard) &&
+            self.player_matched_speed(owner).is_some() {
+            self.set_player_matched_speed(owner, None)?;
+        }
+        Ok(())
+    }
     fn set_player_cease_fire(&mut self, owner: SquadLifetime, enabled: bool)
         -> Result<(), GameCommandError>;
     /// Current source Squad.GetShootingStrategy and loaded command settings.
@@ -942,10 +954,16 @@ impl<'a> NativePlayerCommandPlan<'a> {
             if !has_miner {
                 if let Some(destination) = world.state.combat.mining_asteroid_position(asteroid_id) {
                     return Ok(Self { execution: NativePlayerCommandExecution::Move {
-                        plan: NativePlayerMovePlan { authority, input: NativePlayerMove {
-                            world_id: input.world_id, episode_revision: input.episode_revision,
-                            selected_ship: input.selected_ship, destination,
-                        } }, asteroid_id } });
+                        plan: NativePlayerMovePlan {
+                            authority,
+                            ground_order: false,
+                            input: NativePlayerMove {
+                                world_id: input.world_id, episode_revision: input.episode_revision,
+                                selected_ship: input.selected_ship, destination,
+                            },
+                        },
+                        asteroid_id,
+                    } });
                 }
             }
         }
@@ -1108,6 +1126,8 @@ impl<'a> NativePlayerSupportCommandPlan<'a> {
             };
             state.metadata.cancel_player_scripted_queue(owner)
                 .map_err(NativePlayerInputError::Source)?;
+            state.metadata.clear_guard_speed_match(owner, state.events.commands())
+                .map_err(NativePlayerInputError::Source)?;
             let asteroids = state.metadata.collision_asteroids_enabled();
             let navigation = state.metadata.navigation_mut();
             state.combat.refresh_world_navigation(navigation, true, asteroids)
@@ -1257,6 +1277,9 @@ impl NativePlayerSquadPlan {
 pub struct NativePlayerMovePlan {
     input: NativePlayerMove,
     authority: NativePlayerSquadPlan,
+    /// Lock On excludes ground clicks. UserMining's move fallback is
+    /// an explicit support order and uses ordinary player permissions.
+    ground_order: bool,
 }
 
 impl NativePlayerMovePlan {
@@ -1265,17 +1288,23 @@ impl NativePlayerMovePlan {
     pub fn prepare<M: NativeLevelPlayerContext, A>(
         world: &World<NativeLevelState<M, A>>, input: NativePlayerMove,
     ) -> Result<Self, NativePlayerInputError> {
+        Self::prepare_order(world, input, true)
+    }
+
+    fn prepare_order<M: NativeLevelPlayerContext, A>(
+        world: &World<NativeLevelState<M, A>>, input: NativePlayerMove, ground_order: bool,
+    ) -> Result<Self, NativePlayerInputError> {
         if !input.destination.is_finite() {
             return Err(NativePlayerInputError::InvalidDestination);
         }
         let authority = NativePlayerSquadPlan::prepare(world, input.world_id,
             input.episode_revision, input.selected_ship)?;
-        if world.state.metadata.player_permissions(authority.owner)
+        if ground_order && world.state.metadata.player_permissions(authority.owner)
             .is_some_and(|permission| permission.locked_on)
         {
             return Err(NativePlayerInputError::NotControllable);
         }
-        Ok(Self { input, authority })
+        Ok(Self { input, authority, ground_order })
     }
 
     pub fn execute<M: NativeLevelPlayerContext, A>(
@@ -1283,13 +1312,15 @@ impl NativePlayerMovePlan {
     ) -> Result<bool, NativePlayerInputError> {
         // Reject tokens retained across ticks, resets, membership/permission
         // edits or pooled identities before any gameplay mutation.
-        let current = Self::prepare(world, self.input)?;
+        let current = Self::prepare_order(world, self.input, self.ground_order)?;
         if current.authority != self.authority {
             return Err(NativePlayerInputError::StaleWorld);
         }
         let state = &mut world.state;
         let result = (|| {
             state.metadata.cancel_player_scripted_queue(self.authority.owner)
+                .map_err(NativePlayerInputError::Source)?;
+            state.metadata.clear_guard_speed_match(self.authority.owner, state.events.commands())
                 .map_err(NativePlayerInputError::Source)?;
             state.events.finalize_local_command(self.authority.tick, &mut state.combat, self.authority.owner)
                 .map_err(NativePlayerInputError::Finalization)?;
