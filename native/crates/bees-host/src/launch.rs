@@ -2196,7 +2196,7 @@ const USAGE: &str = "Usage: bees [play|run|serve] <run.json> [--output-dir <new-
        bees status <catalog.json> --output-dir <battle-runs>
        bees campaign <catalog.json> --output-dir <battle-runs> --mission <mission-id>
        bees campaign <catalog.json> --output-dir <battle-runs> --all
-       bees campaign <catalog.json> --output-dir <battle-runs> --mission <mission-id> --serve
+       bees campaign <catalog.json> --output-dir <battle-runs> --mission <mission-id> --serve [--prepare-deployment]
        bees replay-campaign <campaign-replay-setup.json> --output-dir <new-dir> --replay-inputs <player-inputs.jsonl>
        bees import-unity-controls <user-settings.json> [--output-dir <library-saves>]
        bees import-unity-progress <user-progress.json> --output-dir <library-saves>
@@ -3539,9 +3539,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             Some(flag) if flag == "--serve" => true,
             _ => return Err(invalid(USAGE).into()),
         };
+        let prepare_deployment = match args.next() {
+            None => false,
+            Some(flag) if serve && flag == "--prepare-deployment" => true,
+            _ => return Err(invalid(USAGE).into()),
+        };
         if args.next().is_some() { return Err(invalid(USAGE).into()); }
         return run_campaign_mission(&catalog_path, &output,
-            &mission_id.to_string_lossy(), serve);
+            &mission_id.to_string_lossy(), serve, prepare_deployment);
     }
     if first == "serve-receipts" {
         let game_root = career_saves::resolve_requested_output(
@@ -4522,15 +4527,37 @@ fn ensure_no_interrupted_campaign_edit(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum CatalogBattleMode {
+    Headless,
+    #[cfg(feature = "client")]
+    Local,
+    #[cfg(feature = "client")]
+    HostedPreparation,
+}
+
+impl CatalogBattleMode {
+    fn opens_battle_window(self) -> bool {
+        match self {
+            Self::Headless => false,
+            #[cfg(feature = "client")]
+            Self::Local => true,
+            #[cfg(feature = "client")]
+            Self::HostedPreparation => false,
+        }
+    }
+}
+
 fn launch_catalog_battle(
     catalog: &battle_catalog::BattleCatalog,
     entry: &battle_catalog::BattleEntry,
     catalog_root: &Path,
     output_root: &Path,
     next_number: &mut u64,
-    interactive: bool,
+    mode: CatalogBattleMode,
     fish_tank_target: Option<FishTankLibraryTarget<'_>>,
 ) -> Result<Option<PathBuf>, Box<dyn Error>> {
+    let interactive = mode.opens_battle_window();
     let _writer = battle_catalog::CampaignWriterLease::acquire(output_root)?;
     // Reconstruct progress after obtaining exclusive ownership so a menu
     // cannot launch a stale roster if another client edited the account.
@@ -4748,8 +4775,10 @@ fn launch_catalog_battle(
             victory_squads: &grant_squads,
         });
     #[cfg(feature = "client")]
-    let deployment = if let Some(owner) = mission.filter(|_| interactive &&
-        entry.mission.as_ref().is_some_and(|item| item.preparation.is_some()))
+    let deployment = if let Some(owner) = mission.filter(|_| {
+        matches!(mode, CatalogBattleMode::Local | CatalogBattleMode::HostedPreparation) &&
+            entry.mission.as_ref().is_some_and(|item| item.preparation.is_some())
+    })
     {
         match choose_campaign_deployment(&config, entry.title.trim(), &progress, owner)? {
             CampaignDeploymentChoice::Authored => None,
@@ -6683,7 +6712,7 @@ fn run_all_campaign_missions(
             )).into());
         }
         let run = launch_catalog_battle(
-            &catalog, entry, root, output_root, &mut number, false, None,
+            &catalog, entry, root, output_root, &mut number, CatalogBattleMode::Headless, None,
         )?.ok_or_else(|| invalid("headless campaign deployment was cancelled"))?;
         let summary: Value = serde_json::from_slice(
             &fs::read(run.join("rollout-summary.json"))?,
@@ -6745,7 +6774,16 @@ fn print_campaign_batch_progress(
 
 fn run_campaign_mission(
     catalog_path: &Path, output_root: &Path, mission_id: &str, serve: bool,
+    prepare_deployment: bool,
 ) -> Result<(), Box<dyn Error>> {
+    let mode = if prepare_deployment {
+        #[cfg(feature = "client")]
+        { CatalogBattleMode::HostedPreparation }
+        #[cfg(not(feature = "client"))]
+        return Err(invalid("--prepare-deployment requires a build with the client feature").into());
+    } else {
+        CatalogBattleMode::Headless
+    };
     let catalog_path = catalog_path.canonicalize()?;
     let catalog: battle_catalog::BattleCatalog =
         serde_json::from_slice(&fs::read(&catalog_path)?)?;
@@ -6772,7 +6810,7 @@ fn run_campaign_mission(
 
     let mut number = 0_u64;
     launch_catalog_battle(&catalog, entry, root,
-        output_root, &mut number, false, None).map(|_| ())
+        output_root, &mut number, mode, None).map(|_| ())
 }
 
 /// Offer original editable FleetShips from the selected upcoming routes,
@@ -9362,11 +9400,11 @@ fn run_library_host(settings: &NativeSavedHost, save_root: &Path,
     } else { None };
     let mut launch = std::process::Command::new(env::current_exe()?);
     if let Some((catalog, career_root, mission_id)) = campaign {
-        // campaign --serve enforces its own single-Level/model requirements,
-        // reloads the ledger under the writer lease and publishes receipts.
+        // The child prepares the deployment under the same career lease it
+        // holds through the battle, then starts its headless LAN runtime.
         launch.arg("campaign").arg(catalog)
             .arg("--output-dir").arg(career_root)
-            .arg("--mission").arg(mission_id).arg("--serve");
+            .arg("--mission").arg(mission_id).arg("--serve").arg("--prepare-deployment");
     } else {
         let (source, output) = if let Some((source, output)) = generated_recovery {
             println!("{}", json!({
@@ -11179,7 +11217,7 @@ fn run_campaign_game_menu(
             let prior_challenge_complete = progress.completed("challenge-09");
             let was_complete = progress.completed(&pending);
             let result = launch_catalog_battle(
-                &catalog, entry, root, output_root, &mut number, true, fish_tank_target,
+                &catalog, entry, root, output_root, &mut number, CatalogBattleMode::Local, fish_tank_target,
             );
             progress = catalog.load_progress(output_root)?;
             launch_failed = result.is_err();
@@ -11920,7 +11958,7 @@ fn run_campaign_game_menu(
         let prior_challenge_complete = progress.completed("challenge-09");
         let was_complete = entry.mission.as_ref().is_some_and(|mission| progress.completed(&mission.id));
         let result = launch_catalog_battle(
-            &catalog, entry, root, output_root, &mut number, true, fish_tank_target,
+            &catalog, entry, root, output_root, &mut number, CatalogBattleMode::Local, fish_tank_target,
         );
         if entry.mission.is_some() { progress = catalog.load_progress(output_root)?; }
         launch_failed = result.is_err();
