@@ -357,7 +357,6 @@ pub struct NativeBombingRun {
     fast_poll: bool,
     timer_loops: u64,
     has_contact_bombers: bool,
-    only_strikers: bool,
     strikers: Vec<StrikerRunState>,
     /// Reused for strategy-specific sorting on rare lost-target polls.
     ranked_enemies: Vec<NativeEnemyTargetStats>,
@@ -379,7 +378,6 @@ impl NativeBombingRun {
         is_carrier_squad: bool,
     ) -> Result<Option<Self>, GameCommandError> {
         let mut has_contact_bombers = false;
-        let mut only_strikers = true;
         let mut strikers = Vec::new();
         if weapons.len() != squad.members.len() {
             return Err(GameCommandError::InvalidSquad);
@@ -394,7 +392,6 @@ impl NativeBombingRun {
             // timer. Fail before obtaining any Bomb.TargetShip leases if
             // the authored movement profile or control ownership is absent.
             world.validate_ship_game_order(member.ship_id)?;
-            only_strikers &= ship.ship_type == 19;
             has_contact_bombers |= matches!(ship.ship_type, 19 | 22);
             if ship.ship_type == 19 {
                 if world.game_striker_bomb_ready(member.ship_id).is_none() {
@@ -431,7 +428,6 @@ impl NativeBombingRun {
             fast_poll: false,
             timer_loops: 0,
             has_contact_bombers,
-            only_strikers,
             strikers,
             ranked_enemies: Vec::new(),
         }))
@@ -565,14 +561,20 @@ impl NativeBombingRun {
         // A recycled enemy squad number cannot complete an unrelated run.
         self.target.validate(owner, enemy_owner)?;
         let command_outcome_id = selection.server_outcome();
-        if !enemy_alive && !self.only_strikers {
-            return Ok(Some(CommandFinishCause::BombingRunCompleted));
-        }
-        self.timer_loops = self.timer_loops.saturating_add(1);
         if !enemy_alive {
+            // EndBombingRun checks the current squad composition. A mixed
+            // squad may have lost every non-Striker since activation.
+            if self.members.iter().any(|member|
+                world.ship(member.ship_id).is_some_and(|ship|
+                    !ship.vitals.is_dead() && ship.ship_type != 19)
+            ) {
+                return Ok(Some(CommandFinishCause::BombingRunCompleted));
+            }
             for state in &mut self.strikers {
                 state.completed = true;
             }
+        } else {
+            self.timer_loops = self.timer_loops.saturating_add(1);
         }
         let mut any_near = false;
         let mut all_near = true;
@@ -682,18 +684,24 @@ impl NativeBombingRun {
         if self.all_live_ships_finished(world) {
             return Ok(Some(CommandFinishCause::BombingRunCompleted));
         }
+        if !enemy_alive {
+            return Ok(None);
+        }
         let close_to_targets = any_near && all_near;
         if !self.fast_poll && close_to_targets {
             timer.reuse(0.25, true, false);
             self.fast_poll = true;
         } else if self.fast_poll && self.timer_loops % 4 == 0 {
-            let all_bombed = self.strikers.iter().all(|s| s.completed) &&
+            let all_bombed = self.strikers.iter().all(|state|
+                state.completed || world.ship(state.ship_id)
+                    .is_none_or(|ship| ship.vitals.is_dead())
+            ) &&
                 self.members.iter().all(|member|
                     world.ship(member.ship_id).is_none_or(|ship|
                         ship.vitals.is_dead() || ship.ship_type != 22
                     )
                 );
-            if all_bombed || !close_to_targets || !enemy_alive {
+            if all_bombed || !close_to_targets {
                 timer.reuse(2.0, true, false);
                 self.fast_poll = false;
             }
