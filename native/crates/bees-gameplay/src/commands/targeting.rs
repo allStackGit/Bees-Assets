@@ -15,7 +15,7 @@ use bees_sim::simulation::RandomStream;
 use bees_sim::squad_movement::{SquadFormationMember, SquadFormationOptions};
 
 use crate::squads::NativeSquadRoster;
-use super::GameCommandError;
+use super::{point_move_completion, CommandFinishCause, GameCommandError};
 
 pub use bees_sim::targeting::NativeEnemyTargetStats;
 
@@ -396,6 +396,26 @@ impl NativeAttackTarget {
     }
 
     pub(super) fn owner(&self) -> SquadLifetime { self.lifetime }
+
+    pub(super) fn poll_maneuver(
+        &self, world: &CombatWorld, roster: &NativeSquadRoster,
+        owner: SquadLifetime, members: &[SquadFormationMember],
+        order_rejected: bool, arrived: CommandFinishCause,
+    ) -> Result<Option<CommandFinishCause>, GameCommandError> {
+        self.validate(owner, self.lifetime)?;
+        let squad = roster.get(owner).filter(|squad| !squad.members.is_empty())
+            .ok_or(GameCommandError::InvalidSquad)?;
+        let Some(enemy) = roster.get(self.lifetime) else {
+            return Ok(Some(CommandFinishCause::EnemySquadGone));
+        };
+        if enemy.side == squad.side || enemy.members.is_empty() {
+            return Err(GameCommandError::InvalidEnemy);
+        }
+        Ok(point_move_completion(
+            world, members.iter().map(|member| member.ship_id),
+            order_rejected, arrived,
+        ))
+    }
 
     pub(super) fn validate(
         &self, owner: SquadLifetime, enemy_owner: SquadLifetime,

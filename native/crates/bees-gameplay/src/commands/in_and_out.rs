@@ -15,7 +15,7 @@ use bees_sim::squad_movement::{
 use crate::squads::NativeSquadRoster;
 use super::targeting::{NativeAttackTarget, NativeTargetApproach};
 use super::{
-    choose_random_coordinate, point_move_completion, CommandFinishCause, GameCommandError,
+    choose_random_coordinate, CommandFinishCause, GameCommandError,
     NativeSquadOrder, NativeSwipeCommandSnapshot,
 };
 
@@ -74,11 +74,20 @@ impl InAndOutRun {
         self.target.owner()
     }
 
-    pub(super) fn needs_target_candidates(&self) -> bool {
-        !self.reached_enemy
+    pub(super) fn is_finishing_maneuver(&self) -> bool {
+        self.reached_enemy
     }
 
-    pub(super) fn on_poll(
+    pub(super) fn poll_maneuver(
+        &self, world: &CombatWorld, roster: &NativeSquadRoster, owner: SquadLifetime,
+    ) -> Result<Option<CommandFinishCause>, GameCommandError> {
+        self.target.poll_maneuver(
+            world, roster, owner, &self.members, self.return_order_rejected,
+            CommandFinishCause::ReturnedToStart,
+        )
+    }
+
+    pub(super) fn poll_approach(
         &mut self,
         world: &mut CombatWorld,
         navigation: &NavigationRuntime,
@@ -96,31 +105,24 @@ impl InAndOutRun {
         }
         self.target.validate(owner, snapshot.enemy_owner)?;
 
-        if !self.reached_enemy {
-            if !snapshot.every_member_has_target_in_range {
-                if !self.approach.issue_tracked_approach(
-                    world, roster, random, &self.members, self.formation,
-                    selection, snapshot.enemy_owner, snapshot.squad_center,
-                    &snapshot.candidates,
-                )? {
-                    return Ok(Some(CommandFinishCause::NoEnemyTargets));
-                }
-            } else {
-                self.reached_enemy = true;
-                // Command.SetAndMove records the requested ReturnPoint.
-                // Squad.Move may adjust individual navigation destinations,
-                // but does not rewrite Command.GetDestination.
-                self.return_order_rejected = issue_squad_move(
-                    world, navigation, &self.members,
-                    self.return_point, self.formation,
-                )?.is_none();
+        if !snapshot.every_member_has_target_in_range {
+            if !self.approach.issue_tracked_approach(
+                world, roster, random, &self.members, self.formation,
+                selection, snapshot.enemy_owner, snapshot.squad_center,
+                &snapshot.candidates,
+            )? {
+                return Ok(Some(CommandFinishCause::NoEnemyTargets));
             }
-            return Ok(None);
+        } else {
+            self.reached_enemy = true;
+            // Command.SetAndMove records the requested ReturnPoint.
+            // Squad.Move may adjust individual navigation destinations,
+            // but does not rewrite Command.GetDestination.
+            self.return_order_rejected = issue_squad_move(
+                world, navigation, &self.members,
+                self.return_point, self.formation,
+            )?.is_none();
         }
-
-        Ok(point_move_completion(
-            world, self.members.iter().map(|member| member.ship_id),
-            self.return_order_rejected, CommandFinishCause::ReturnedToStart,
-        ))
+        Ok(None)
     }
 }

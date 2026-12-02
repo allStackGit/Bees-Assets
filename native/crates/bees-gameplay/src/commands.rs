@@ -489,6 +489,9 @@ pub struct CommandMeasurements {
     pub guard_speed_changes: u64,
     #[serde(default)]
     pub movement_routes_unavailable: u64,
+    /// Swipe and In And Out movement polls that bypass live weapon queries.
+    #[serde(default)]
+    pub attack_maneuver_movement_polls: u64,
     /// Authoritative Aggressive Level snapshots requested, including
     /// per-ship coroutine resumes. A reused due-timer snapshot counts once.
     pub aggressive_snapshot_requests: u64,
@@ -2204,14 +2207,19 @@ impl NativeSquadCommandDirector {
                     if let Some(due) = timer.begin_update(dt) {
                         self.measurements.command_timer_callbacks += 1;
                         let roster = roster.ok_or(GameCommandError::MissingCombatSnapshot)?;
-                        let snapshot = swipe_snapshot(
-                            owner, swipe.enemy_owner(), world,
-                            swipe.needs_target_candidates(),
-                        )?;
-                        completed = swipe.on_poll(
-                            world, navigation, roster, random, owner,
-                            &command.selection, snapshot,
-                        )?;
+                        completed = if swipe.is_finishing_maneuver() {
+                            self.measurements.attack_maneuver_movement_polls += 1;
+                            swipe.poll_maneuver(world, roster, owner)?
+                        } else {
+                            let snapshot = swipe_snapshot(
+                                owner, swipe.enemy_owner(), world,
+                                swipe.needs_target_candidates(),
+                            )?;
+                            swipe.poll_approach(
+                                world, navigation, roster, random, owner,
+                                &command.selection, snapshot,
+                            )?
+                        };
                         timer.finish_update(due);
                     }
                 }
@@ -2235,14 +2243,19 @@ impl NativeSquadCommandDirector {
                     if let Some(due) = timer.begin_update(dt) {
                         self.measurements.command_timer_callbacks += 1;
                         let roster = roster.ok_or(GameCommandError::MissingCombatSnapshot)?;
-                        let snapshot = swipe_snapshot(
-                            owner, in_and_out.enemy_owner(), world,
-                            in_and_out.needs_target_candidates(),
-                        )?;
-                        completed = in_and_out.on_poll(
-                            world, navigation, roster, random, owner,
-                            &command.selection, snapshot,
-                        )?;
+                        completed = if in_and_out.is_finishing_maneuver() {
+                            self.measurements.attack_maneuver_movement_polls += 1;
+                            in_and_out.poll_maneuver(world, roster, owner)?
+                        } else {
+                            let snapshot = swipe_snapshot(
+                                owner, in_and_out.enemy_owner(), world,
+                                true,
+                            )?;
+                            in_and_out.poll_approach(
+                                world, navigation, roster, random, owner,
+                                &command.selection, snapshot,
+                            )?
+                        };
                         timer.finish_update(due);
                     }
                 }

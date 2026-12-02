@@ -18,7 +18,7 @@ use bees_sim::squad_movement::{
 use crate::squads::NativeSquadRoster;
 use super::targeting::{NativeAttackTarget, NativeTargetApproach};
 use super::{
-    assemble_circle_snapshot_from_live_weapons, point_move_completion,
+    assemble_circle_snapshot_from_live_weapons,
     CommandFinishCause, GameCommandError,
     NativeEnemyTargetStats, NativeSquadOrder,
 };
@@ -135,7 +135,20 @@ impl SwipeRun {
         !self.reached_enemy
     }
 
-    pub(super) fn on_poll(
+    pub(super) fn is_finishing_maneuver(&self) -> bool {
+        self.swipe_destination != Vec2::ZERO
+    }
+
+    pub(super) fn poll_maneuver(
+        &self, world: &CombatWorld, roster: &NativeSquadRoster, owner: SquadLifetime,
+    ) -> Result<Option<CommandFinishCause>, GameCommandError> {
+        self.target.poll_maneuver(
+            world, roster, owner, &self.members, self.swipe_order_rejected,
+            CommandFinishCause::SwipeFinished,
+        )
+    }
+
+    pub(super) fn poll_approach(
         &mut self,
         world: &mut CombatWorld,
         navigation: &NavigationRuntime,
@@ -164,34 +177,27 @@ impl SwipeRun {
             return Ok(None);
         }
 
-        if self.swipe_destination == Vec2::ZERO {
-            self.reached_enemy = true;
-            let delta = snapshot.squad_center - snapshot.enemy_center;
-            let mut angle = delta.x.atan2(delta.y);
-            if self.kind == LocalCommandKind::RightSwipe {
-                angle += FRAC_PI_4;
-                if angle > PI { angle -= 2.0 * PI; }
-            } else {
-                angle -= FRAC_PI_4;
-                if angle < -PI { angle += 2.0 * PI; }
-            }
-            let distance = (snapshot.enemy_max_range * 2.0)
-                .max(snapshot.own_max_range - 2.0);
-            let circle_angle = -angle - FRAC_PI_2;
-            let destination = snapshot.enemy_center + Vec2::new(
-                circle_angle.cos() * distance,
-                circle_angle.sin() * distance,
-            );
-            self.swipe_order_rejected = issue_squad_move(
-                world, navigation, &self.members, destination, self.formation,
-            )?.is_none();
-            self.swipe_destination = destination;
-            return Ok(None);
+        self.reached_enemy = true;
+        let delta = snapshot.squad_center - snapshot.enemy_center;
+        let mut angle = delta.x.atan2(delta.y);
+        if self.kind == LocalCommandKind::RightSwipe {
+            angle += FRAC_PI_4;
+            if angle > PI { angle -= 2.0 * PI; }
+        } else {
+            angle -= FRAC_PI_4;
+            if angle < -PI { angle += 2.0 * PI; }
         }
-
-        Ok(point_move_completion(
-            world, self.members.iter().map(|member| member.ship_id),
-            self.swipe_order_rejected, CommandFinishCause::SwipeFinished,
-        ))
+        let distance = (snapshot.enemy_max_range * 2.0)
+            .max(snapshot.own_max_range - 2.0);
+        let circle_angle = -angle - FRAC_PI_2;
+        let destination = snapshot.enemy_center + Vec2::new(
+            circle_angle.cos() * distance,
+            circle_angle.sin() * distance,
+        );
+        self.swipe_order_rejected = issue_squad_move(
+            world, navigation, &self.members, destination, self.formation,
+        )?.is_none();
+        self.swipe_destination = destination;
+        Ok(None)
     }
 }
