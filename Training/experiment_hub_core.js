@@ -2082,9 +2082,33 @@ function allocationBlockReason(machines,job,preferredMachineId=null) {
     if(!candidates.length)
         return preferredMachineId?'The selected worker is offline or unavailable.'
             :'No worker is connected.';
-    if(job.project_id==='bees_native'&&
-        !candidates.some(machine=>supportsJobRuntime(machine,job)))
-        return 'No connected Linux worker has the frozen Bees Unity executable and MA-POCA trainer hashes.';
+    if(job.project_id==='bees_native') {
+        const current=candidates.filter(machine=>!machine.software_update_blocked);
+        if(!current.length)return 'Connected workers are awaiting software activation.';
+        const adapters=current.filter(machine=>machine.agent_platform==='linux'&&
+            machine.installed_projects?.includes('bees_native'));
+        if(!adapters.length)return 'No connected Linux worker advertises the Bees learner adapter.';
+        const compatible=adapters.filter(machine=>supportsJobRuntime(machine,job));
+        if(!compatible.length) {
+            const frozen=job.frozen_parameters||{};
+            return adapters.map(machine=>{
+                const pinned=machine.design_catalog?.bees_native||{};
+                const mismatches=['worker_sha256','worker_payload_sha256','trainer_sha256','runtime_version']
+                    .filter(key=>!frozen[key]||pinned[key]!==frozen[key]);
+                if(pinned.activation_status&&pinned.activation_status!=='active')
+                    mismatches.push('release activation '+pinned.activation_status);
+                if(!beesTrainerSettings.supports(pinned,frozen.hyperparameters||{}))
+                    mismatches.push('trainer protocol or hyperparameters');
+                if((frozen.wan_actors||0)>0)for(const key of ['wan_release_sha256','wan_key_fingerprint'])
+                    if(!frozen[key]||pinned[key]!==frozen[key])mismatches.push(key);
+                return machine.id+': incompatible '+(mismatches.join(', ')||'frozen runtime');
+            }).join('; ');
+        }
+        const evaluated=compatible.filter(machine=>supportsEvaluation(machine.evaluation_suites,job));
+        if(!evaluated.length)return 'No compatible Bees worker advertises all required evaluation suites.';
+        if(!evaluated.some(machine=>supportsDesign(machine.design_catalog,job.project_id,job.frozen_parameters)))
+            return 'No compatible Bees worker approves the frozen Design overrides.';
+    }
     if(job.project_id==='tinybrains'&&
         !candidates.some(machine=>supportsTinyBrainsProfile(machine,job)))
         return 'No eligible worker approves this TinyBrains profile, GPU mode, checkpoint import and update count.';
