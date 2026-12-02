@@ -10101,7 +10101,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 (j.claimed
                     ?('Hub claim on '+(j.machine_name||j.machine_id)+
                         ' · '+(j.receipt_fresh?'agent receipt fresh':'receipt unverified'))
-                    :j.capacity_fits?(j.machine_name+' (hypothetical placement)'):'No capacity fit')+
+                    :j.capacity_fits?(j.machine_name+' (hypothetical placement)'):
+                        'No capacity fit: '+(j.reason||'No eligible placement'))+
                 ' · Waiting for trusted adapter; no execution'
             ).join('\n')||'No pending jobs for this project.');
         }catch(e){feedback('hub-job-plan',e.message);}
