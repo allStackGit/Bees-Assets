@@ -2336,7 +2336,7 @@ impl OwnedFreeplayFleet {
                     Some(bees_host::presentation::FreeplaySquadRow {
                         item_id: ship.id,
                         label: format!("{}  |  {cost} TSV", fleet.hull_title(ship.id, &kind.name)),
-                        supply: 1, deployed: false,
+                        supply: 1, deployed: false, required: false,
                     })
                 }).collect::<Vec<_>>();
             let available = format!("  [{} deployable reserve hulls]", reserves.len());
@@ -3596,7 +3596,7 @@ fn pick_starting_fleet(
         let name = squad.name.as_deref().filter(|name| !name.trim().is_empty())
             .map_or_else(|| format!("{class} squad"), str::to_owned);
         FreeplaySquadRow {
-            item_id: index as i64 + 1, supply: *cost, deployed,
+            item_id: index as i64 + 1, supply: *cost, deployed, required: false,
             label: format!("{name}  |  {} ships  |  {cost} TSV", squad.ships.len()),
         }
     }).collect::<Vec<_>>();

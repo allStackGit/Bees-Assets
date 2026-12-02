@@ -605,6 +605,7 @@ pub struct FreeplaySquadRow {
     pub label: String,
     pub supply: u64,
     pub deployed: bool,
+    pub required: bool,
 }
 
 /// Select a saved fleet in one window. The caller owns the authoritative
@@ -618,11 +619,11 @@ pub fn choose_freeplay_squads(
 
 pub fn choose_campaign_squads(
     mission: &str, squads: &mut [FreeplaySquadRow], fixed_supply: u64,
-    has_fixed_fleet: bool, cap: Option<u64>,
+    cap: Option<u64>,
     preflight: impl FnMut(&[i64]) -> Result<(), String>,
 ) -> Result<Option<Vec<i64>>, minifb::Error> {
     choose_fleet_items(
-        mission, squads, fixed_supply, cap, FleetPicker::Campaign { has_fixed_fleet }, preflight,
+        mission, squads, fixed_supply, cap, FleetPicker::Campaign, preflight,
     )
 }
 
@@ -632,21 +633,21 @@ pub fn choose_freeplay_reserve(
     choose_fleet_items(faction, ships, 0, Some(max as u64), FleetPicker::Reserve, |_| Ok(()))
 }
 
-enum FleetPicker { Freeplay, Campaign { has_fixed_fleet: bool }, Reserve }
+enum FleetPicker { Freeplay, Campaign, Reserve }
 
 fn choose_fleet_items(
     subtitle: &str, squads: &mut [FreeplaySquadRow], fixed_supply: u64, cap: Option<u64>,
     picker: FleetPicker, mut preflight: impl FnMut(&[i64]) -> Result<(), String>,
 ) -> Result<Option<Vec<i64>>, minifb::Error> {
     if squads.is_empty() { return Ok(None); }
-    let campaign = matches!(picker, FleetPicker::Campaign { .. });
-    let allow_fixed_only = matches!(picker, FleetPicker::Campaign { has_fixed_fleet: true });
+    let campaign = matches!(picker, FleetPicker::Campaign);
+    let allow_fixed_only = campaign && squads.iter().any(|squad| squad.required);
     let (window_title, heading, units, action, selected_label) = match picker {
         FleetPicker::Reserve =>
             ("Bees | Reserve Hulls", "CHOOSE RESERVE HULLS", "hulls", "F: use selected hulls", "SELECTED"),
         FleetPicker::Freeplay =>
             ("Bees | Saved Level Squads", "CHOOSE DEPLOYED SQUADS", "TSV", "F: apply squads", "DEPLOY"),
-        FleetPicker::Campaign { .. } =>
+        FleetPicker::Campaign =>
             ("Bees | Campaign Deployment", "CHOOSE DEPLOYED SQUADS", "TSV", "F: launch mission", "DEPLOY"),
     };
     let mut window = Window::new(window_title, WIDTH, HEIGHT, WindowOptions {
@@ -684,16 +685,24 @@ fn choose_fleet_items(
                 window.is_key_pressed(Key::Enter, KeyRepeat::No)).then_some(selected));
         if let Some(index) = toggle {
             selected = index;
-            squads[index].deployed = !squads[index].deployed;
-            feedback = None;
+            if squads[index].required {
+                feedback = Some("This squad is required for the mission".to_owned());
+            } else {
+                squads[index].deployed = !squads[index].deployed;
+                feedback = None;
+            }
         }
-        let selected_supply = squads.iter().filter(|squad| squad.deployed)
+        let optional = |squad: &&FreeplaySquadRow| squad.deployed && !squad.required;
+        let selected_supply = squads.iter().filter(optional)
             .map(|squad| squad.supply).fold(0_u64, u64::saturating_add);
         let used = fixed_supply.saturating_add(selected_supply);
-        let can_start = (selected_supply > 0 || allow_fixed_only) &&
+        let has_selection = if campaign { allow_fixed_only || squads.iter().any(|squad|
+            squad.deployed && !squad.required)
+        } else { selected_supply > 0 };
+        let can_start = has_selection &&
             cap.is_none_or(|cap| used <= cap);
         if can_start && (activated == Some(squads.len()) || window.is_key_pressed(Key::F, KeyRepeat::No)) {
-            let deployment = squads.iter().filter(|squad| squad.deployed)
+            let deployment = squads.iter().filter(optional)
                 .map(|squad| squad.item_id).collect::<Vec<_>>();
             match preflight(&deployment) {
                 Ok(()) => return Ok(Some(deployment)),
@@ -719,7 +728,8 @@ fn choose_fleet_items(
                 }
             }
             text::draw_at(&mut pixels, WIDTH, 65, top + 6, text::fit(&squad.label, WIDTH - 250), 1, TEXT);
-            let state = if squad.deployed { selected_label } else { "RESERVE" };
+            let state = if squad.required { "REQUIRED" }
+                else if squad.deployed { selected_label } else { "RESERVE" };
             text::draw_at(&mut pixels, WIDTH, WIDTH - 160, top + 6, state, 1,
                 if squad.deployed { [117, 219, 171] } else { MUTED });
         }

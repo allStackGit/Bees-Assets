@@ -5129,28 +5129,49 @@ fn choose_campaign_deployment(
         return Ok(CampaignDeploymentChoice::Authored);
     }
     let deployed_supply = deployed_saved_squad_supply(&source, mission.player_side)?;
-    let supply_by_hull: HashMap<_, _> = source.entities.iter().filter_map(|entity| match entity {
+    let living: HashMap<_, _> = source.entities.iter().filter_map(|entity| match entity {
         NativeAuthoredEntity::Ship(ship) if !ship.vitals.is_dead() =>
-            Some((ship.entity_id, ship.vitals.max_tsv() as u64)),
+            Some((ship.entity_id, ship)),
         _ => None,
     }).collect();
-    let mut rows: Vec<_> = candidates.iter().map(|squad| {
-        let id = squad.saved_squad_id.expect("reservable squad has a SavedSquad identity");
-        let supply = squad.members.iter().filter_map(|id| supply_by_hull.get(id)).copied().sum();
-        FreeplaySquadRow {
-            item_id: id, label: format!("{}   {supply} TSV", progress.squad_label(id)),
-            supply, deployed: true,
+    let selectable: HashSet<_> = candidates.iter().map(|squad| squad.item_id).collect();
+    let mut rows = Vec::new();
+    for squad in &source.source_squads {
+        if squad.side != mission.player_side || !squad.player_permissions.user_controlled ||
+            squad.is_carrier_squad == Some(true)
+        {
+            continue;
         }
-    }).collect();
-    let optional_supply = rows.iter().map(|row| row.supply).sum::<u64>();
+        let members = squad.members.iter().filter_map(|id| living.get(id));
+        let member_count = members.clone().count();
+        if member_count == 0 { continue; }
+        let supply = if squad.saved_squad_id.is_some() {
+            // The aggregate was validated above against the same living SavedSquad hulls.
+            members.map(|ship| ship.vitals.max_tsv() as u64).fold(0, u64::saturating_add)
+        } else { 0 };
+        let name = squad.saved_squad_id.map_or_else(
+            || squad.hotkey_number.map_or_else(|| "Story squad".to_owned(),
+                |number| format!("Story squad {number}")),
+            |id| progress.squad_label(id),
+        );
+        let label = if squad.saved_squad_id.is_some() {
+            format!("{name}  |  {member_count} ships  |  {supply} TSV")
+        } else {
+            format!("{name}  |  {member_count} ships")
+        };
+        rows.push(FreeplaySquadRow {
+            item_id: squad.saved_squad_id.unwrap_or(squad.item_id),
+            label,
+            supply,
+            deployed: true,
+            required: !selectable.contains(&squad.item_id),
+        });
+    }
+    let optional_supply = rows.iter().filter(|row| !row.required).map(|row| row.supply)
+        .fold(0, u64::saturating_add);
     let fixed_supply = deployed_supply
         .checked_sub(optional_supply).ok_or_else(|| invalid("campaign supply counts overlap"))?;
-    let has_fixed_fleet = source.source_squads.iter().any(|squad|
-        squad.side == mission.player_side && squad.player_permissions.user_controlled &&
-        squad.is_carrier_squad != Some(true) &&
-        !candidates.iter().any(|candidate| candidate.item_id == squad.item_id) &&
-        squad.members.iter().any(|id| supply_by_hull.contains_key(id)));
-    let selection = choose_campaign_squads(title, &mut rows, fixed_supply, has_fixed_fleet,
+    let selection = choose_campaign_squads(title, &mut rows, fixed_supply,
         level.supply_capacity.map(|cap| cap.max_tsv), |selected| {
             let mut proposed = source.clone();
             proposed.select_campaign_squads(mission.player_side, selected, &required.squads, &required.ships)
@@ -6776,13 +6797,12 @@ fn run_campaign_mission(
     catalog_path: &Path, output_root: &Path, mission_id: &str, serve: bool,
     prepare_deployment: bool,
 ) -> Result<(), Box<dyn Error>> {
-    let mode = if prepare_deployment {
+    let mode = match prepare_deployment {
+        false => CatalogBattleMode::Headless,
         #[cfg(feature = "client")]
-        { CatalogBattleMode::HostedPreparation }
+        true => CatalogBattleMode::HostedPreparation,
         #[cfg(not(feature = "client"))]
-        return Err(invalid("--prepare-deployment requires a build with the client feature").into());
-    } else {
-        CatalogBattleMode::Headless
+        true => return Err(invalid("--prepare-deployment requires a build with the client feature").into()),
     };
     let catalog_path = catalog_path.canonicalize()?;
     let catalog: battle_catalog::BattleCatalog =
@@ -7873,6 +7893,7 @@ fn edit_saved_freeplay_roster(
             FreeplaySquadRow {
                 item_id: if imported { -squad.item_id } else { squad.item_id },
                 supply,
+                required: false,
                 deployed: if imported {
                     replace_fleet_source || previous_donor.is_some_and(|plan| plan.squads.contains(&squad.item_id))
                 } else {

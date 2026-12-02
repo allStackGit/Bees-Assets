@@ -2222,11 +2222,16 @@ impl NativePhysicalScene {
                 Self::authored_carrier_parent(ship),
             _ => None,
         }).collect();
+        let living: HashSet<_> = self.entities.iter().filter_map(|entity| match entity {
+            NativeAuthoredEntity::Ship(ship) if ship.side == side && !ship.vitals.is_dead() =>
+                Some(ship.entity_id),
+            _ => None,
+        }).collect();
         self.source_squads.iter().filter(|squad|
             squad.side == side && squad.player_permissions.user_controlled &&
             squad.is_carrier_squad != Some(true) &&
             squad.saved_squad_id.is_some_and(|id| id > 0) &&
-            !squad.members.is_empty() &&
+            squad.members.iter().any(|id| living.contains(id)) &&
             squad.members.iter().all(|id|
                 !required.contains(id) && !required_carriers.contains(id) &&
                 self.fleet.get(*id).is_some_and(|ship| ship.has_persistent_fleet_value))
