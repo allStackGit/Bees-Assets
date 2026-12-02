@@ -24,6 +24,7 @@ import yaml
 from tensorboard.backend.event_processing.event_file_loader import EventFileLoader
 from bees_unity_port_reservation import reserve_base_port
 from bees_unity_worker_runtime import StagedUnityPlayer, clone_or_copy
+from bees_hub_episode_metrics import EpisodeMetrics
 
 HUB_NATIVE_JOB_PROTOCOL = 3
 GAME_IDENTITY_VERSION = 2
@@ -460,6 +461,7 @@ class EventProgress:
         self.root,self.job_id=root,job_id
         self.lineage_root_id=lineage_root_id
         self.loaders={}
+        self.episode_metrics=EpisodeMetrics(root / "training-episodes")
         self.steps=initial_step
         self.initial_step=initial_step
         self.values={}
@@ -549,6 +551,7 @@ class EventProgress:
                 self.last_step=self.steps
                 self.last_at=current
         metrics=dict(self.values)
+        metrics.update(self.episode_metrics.refresh())
         if self.live_sample_at is not None:
             metrics["learner_progress_age_seconds"]={
                 "value":max(0,current-self.live_sample_at),"unit":"seconds"}
@@ -957,7 +960,10 @@ def main():
     ]
     child_env = os.environ.copy()
     from bees_hub_live_metrics import ROOT_ENV, JOB_ENV
-    child_env.update({ROOT_ENV: str(root), JOB_ENV: job["job_id"]})
+    episode_root = root / "training-episodes"
+    episode_root.mkdir(mode=0o700, exist_ok=True)
+    child_env.update({ROOT_ENV: str(root), JOB_ENV: job["job_id"],
+                      "BEES_TRAINING_LOG_DIR": str(episode_root)})
     if native_wan:
         build, trainer_hash, runtime = (
             job["wan_release_sha256"], job["trainer_sha256"], job["runtime_version"]
