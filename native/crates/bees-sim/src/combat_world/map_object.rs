@@ -181,6 +181,28 @@ impl CombatWorld {
         Ok(())
     }
 
+    /// MapObject.OnTriggerEnter2D runs directly when the physics contact
+    /// arrives. Other obstacle contacts still belong to Projectile.FixedUpdate.
+    pub(super) fn dispatch_projectile_obstacle_entries(&mut self) -> Result<u64, CombatWorldError> {
+        if self.map_objects.is_empty() {
+            self.pending_obstacle_contacts.extend_from_slice(self.physics.obstacle_trigger_entries());
+            return Ok(0);
+        }
+        let mut map_object_impacts = 0;
+        for index in 0..self.physics.obstacle_trigger_entries().len() {
+            let contact = self.physics.obstacle_trigger_entries()[index];
+            let Some(&obstacle) = self.obstacle_by_id.get(&contact.obstacle_id) else { continue };
+            if self.obstacles[obstacle].kind == ObstacleKind::MapObject {
+                let previous_events = self.events.len();
+                self.resolve_obstacle_contact(contact)?;
+                map_object_impacts += u64::from(self.events.len() != previous_events);
+            } else {
+                self.pending_obstacle_contacts.push(contact);
+            }
+        }
+        Ok(map_object_impacts)
+    }
+
     /// An actual physics contact with a registered MapObject. We deliberately
     /// do not dispatch this through StaticObstacleImpact: unlike an ordinary
     /// wall, MapObject is destructible and calls projectile KillSequence.

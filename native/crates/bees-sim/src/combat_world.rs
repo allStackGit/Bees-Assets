@@ -6376,6 +6376,7 @@ impl CombatWorld {
         let weapon_range_counts = self.refresh_weapon_range_contacts(collision_matrix);
         self.refresh_special_weapon_contacts(collision_matrix);
         self.update_policy_projectile_near_passes(dt);
+        let map_object_impacts = self.dispatch_projectile_obstacle_entries()?;
         // Source MapBorder.OnTriggerEnter2D can end Barge.ChargeForward
         // immediately. Reuse the physics ship/obstacle entry stream before
         // accepting any later enemy-hull contacts in this fixed step.
@@ -6400,8 +6401,6 @@ impl CombatWorld {
         // proximity check has rearmed its authored bomb state.
         self.advance_policy_striker_reloads(dt);
         self.advance_game_striker_reloads(dt);
-        self.pending_obstacle_contacts
-            .extend_from_slice(self.physics.obstacle_trigger_entries());
         self.process_map_border_contacts();
         let asteroid_avoidance_orders = self.process_asteroid_ship_contacts()?;
         self.process_asteroid_hull_contacts();
@@ -6439,6 +6438,7 @@ impl CombatWorld {
             game_pursuits_in_range,
             asteroid_avoidance_orders,
             asteroid_avoidance_refreshes,
+            map_object_impacts,
             superseded_game_path_retries,
             // Exact current empty holders, not a guessed CPU or GPU gain.
             // Both weapon advancement and range refresh bypass these IDs.
