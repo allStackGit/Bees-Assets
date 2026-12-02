@@ -69,6 +69,8 @@ internal static class RlOneVsOneCombatTelemetry
         internal readonly long[][] RequestedBearingCounts = { new long[PolicyBearingSectorCount], new long[PolicyBearingSectorCount] };
         internal readonly double[][] TargetSectorErrorDegrees = { new double[PolicyBearingSectorCount], new double[PolicyBearingSectorCount] };
         internal readonly long[][] TargetSectorWithin15 = { new long[PolicyBearingSectorCount], new long[PolicyBearingSectorCount] };
+        internal readonly long[] ShotDistanceSamples = new long[2];
+        internal readonly double[] ShotDistanceSum = new double[2];
         internal readonly float[] FirstFireDistance = { -1f, -1f };
         internal readonly float[] FirstHitDistance = { -1f, -1f };
         internal readonly HashSet<long>[] EnemyHitProjectiles =
@@ -262,6 +264,13 @@ internal static class RlOneVsOneCombatTelemetry
                 }
             }
         }
+        // Measure the enemy distance along the actual firing direction, not
+        // the potentially different policy-requested aim point.
+        if (TryFindBestAimedEnemy(state, ship.Side, origin, turret.TargetPoint, out float shotDistance, out _))
+        {
+            state.ShotDistanceSamples[sideIndex]++;
+            state.ShotDistanceSum[sideIndex] += shotDistance;
+        }
         if (TryFindBestAimedEnemy(state, ship.Side, origin, turret.RlTargetPoint, out float distance, out float errorDegrees))
         {
             if (state.FirstFireDistance[sideIndex] < 0f)
@@ -407,6 +416,8 @@ internal static class RlOneVsOneCombatTelemetry
             ["samples"] = state.AimSamples[sideIndex],
             ["error_sum_deg"] = state.AimErrorDegrees[sideIndex],
             ["within_5deg"] = state.AccurateAimSamples[sideIndex],
+            ["shot_distance_samples"] = state.ShotDistanceSamples[sideIndex],
+            ["shot_distance_sum"] = state.ShotDistanceSum[sideIndex],
             ["first_fire_distance"] = state.FirstFireDistance[sideIndex] < 0f
                 ? (object)null : state.FirstFireDistance[sideIndex],
             ["first_hit_distance"] = state.FirstHitDistance[sideIndex] < 0f
