@@ -565,6 +565,16 @@ impl CombatWorld {
         Ok(count)
     }
 
+    /// Drop saved point-fire targets without a recovered player gesture.
+    pub fn clear_unheld_game_manual_fire(&mut self, held: &std::collections::HashSet<i64>) {
+        for (&id, weapons) in &mut self.ship_weapons {
+            if held.contains(&id) { continue; }
+            for mount in weapons.turrets.iter_mut().flatten() {
+                mount.manual_target = None;
+            }
+        }
+    }
+
     /// Borrow the actual firing flag shared by ordinary and policy ships.
     /// Rendering and player UI never maintain a second cease-fire state.
     pub fn ship_cease_fire(&self, ship_id: i64) -> Option<bool> {
@@ -866,7 +876,11 @@ impl CombatWorld {
             if let Some(inputs) = inputs {
                 for (slot, mount) in runtime.turrets.iter_mut().enumerate() {
                     let Some(mount) = mount else { continue };
-                    mount.automatic.get_or_insert_with(|| Box::new(Default::default())).command_changed(inputs.command_key);
+                    let targeting = mount.automatic.get_or_insert_with(|| Box::new(Default::default()));
+                    targeting.command_changed(inputs.command_key);
+                    if bombard_point.is_some() {
+                        targeting.target_asteroid = None;
+                    }
                     if runtime.cease_fire || mount.manual_target.or(bombard_point).is_some() { continue; }
                     self.restore_automatic_beam_target(mount);
                     let range = mount.world_range(pose, initial_heading, runtime.last_hull_rotation)?;
@@ -1036,7 +1050,9 @@ impl CombatWorld {
                         if automatic && !attempting { mount.automatic_state_mut().target = None; }
                         fire
                     };
-                    if automatic { self.refresh_automatic_asteroid_target(ship_id, mount); }
+                    if automatic && bombard_point.is_none() {
+                        self.refresh_automatic_asteroid_target(ship_id, mount);
+                    }
                     if fire {
                         self.record_combat_activity(ship_id);
                         if automatic && manual_point.is_none() {

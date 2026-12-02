@@ -564,6 +564,10 @@ pub trait NativeLevelCommandContext {
         &mut self, _world: &mut CombatWorld, _events: &mut NativeLevelEventProcessor, _tick: u64,
     ) -> Result<(), NativeLevelStepError> { Ok(()) }
 
+    /// Legacy saves represented this script action as a Hold plus latched
+    /// manual turret aim. Supply its authored target during host recovery.
+    fn restored_scripted_bombardments(&self, _visit: &mut dyn FnMut(SquadLifetime, i64)) {}
+
     /// Current source squad strategy and native command identity. A Level with
     /// authored automatic weapons must provide these genuine values.
     fn automatic_weapon_inputs(&self, _ship_id: i64, _roster: &NativeSquadRoster,
@@ -1372,6 +1376,21 @@ impl<M, A> NativeLevelState<M, A> {
         let staged = self.prepare_recovery_owners(checkpoint, completed_ticks)?;
         self.commit_recovery_owners(staged);
         Ok(())
+    }
+
+    pub fn restore_scripted_weapon_authority(&mut self)
+    where M: NativeLevelCommandContext,
+    {
+        let commands = self.events.commands_mut();
+        self.metadata.restored_scripted_bombardments(&mut |owner, target_id| {
+            commands.restore_legacy_bombardment(owner, target_id);
+        });
+        // All player point fire is owned by an active held-fire gesture.
+        // Older scripted point fire bypassed that owner and could remain
+        // latched even after the script had advanced or been superseded.
+        let held: std::collections::HashSet<_> = self.held_fire_ships.values()
+            .flatten().copied().collect();
+        self.combat.clear_unheld_game_manual_fire(&held);
     }
 
     /// Cumulative path jobs delivered in this episode, including genuine

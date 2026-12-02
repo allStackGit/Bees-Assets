@@ -957,6 +957,21 @@ impl NativeSquadCommandDirector {
         })
     }
 
+    pub fn scripted_bombardment_target(&self, owner: SquadLifetime) -> Option<i64> {
+        self.active.get(&owner)?.bombard_map_object
+    }
+
+    pub(crate) fn restore_legacy_bombardment(&mut self, owner: SquadLifetime, target_id: i64) {
+        if let Some(command) = self.active.get_mut(&owner).filter(|command|
+            target_id > 0 && command.bombard_map_object.is_none() &&
+            command.selection.kind() == LocalCommandKind::Hold &&
+            matches!(command.selection.origin(), NativeCommandOrigin::Local(identity)
+                if identity.source == NativeLocalCommandSource::Scripted))
+        {
+            command.bombard_map_object = Some(target_id);
+        }
+    }
+
     pub fn preferred_weapon_enemy(&self, owner: SquadLifetime) -> Option<SquadLifetime> {
         self.active.get(&owner)?.preferred_weapon_enemy
     }

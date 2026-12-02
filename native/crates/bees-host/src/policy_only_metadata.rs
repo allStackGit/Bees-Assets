@@ -1900,6 +1900,14 @@ impl NativeLevelCommandContext for NativePolicyOnlyMetadata {
         self.live_aggressive_snapshot(world, roster, owner, enemy, phase)
     }
 
+    fn restored_scripted_bombardments(&self, visit: &mut dyn FnMut(SquadLifetime, i64)) {
+        for queue in &self.scripted_queues {
+            if let Some(target) = queue.previous_bombardment_target() {
+                visit(queue.owner, target);
+            }
+        }
+    }
+
     fn automatic_weapon_inputs(&self, ship_id: i64,
         roster: &bees_gameplay::squads::NativeSquadRoster,
         commands: &bees_gameplay::commands::NativeSquadCommandDirector,

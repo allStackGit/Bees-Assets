@@ -185,6 +185,10 @@ pub fn gameplay_world_sha256(
         } else { hash.update([0_u8]); }
         maybe_owner(&mut hash, commands.selected_enemy(key));
         maybe_owner(&mut hash, commands.current_kind_and_guarded_target(key).1);
+        if let Some(target) = commands.scripted_bombardment_target(key) {
+            hash.update(b"BOMBARD");
+            number(&mut hash, target);
+        }
         if let Some(outcome) = commands.current_server_outcome(key) {
             hash.update([1_u8]);
             number(&mut hash, outcome);

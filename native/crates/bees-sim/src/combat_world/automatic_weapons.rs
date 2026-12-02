@@ -46,7 +46,7 @@ pub struct NativeAutomaticTurretStatus<'a> {
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct AutomaticTurret {
     pub(super) target: Option<i64>,
-    target_asteroid: Option<i64>,
+    pub(super) target_asteroid: Option<i64>,
     queue: Vec<i64>,
     cached_range: Option<u64>,
     cached_strategy: u8,

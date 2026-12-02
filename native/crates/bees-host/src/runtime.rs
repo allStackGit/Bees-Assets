@@ -605,6 +605,7 @@ where
                 .expect("validated registered world index");
             world.state.commit_recovery_owners(level);
             world.state.metadata.commit_metadata_recovery(metadata);
+            world.state.restore_scripted_weapon_authority();
             if let Some(dialogue) = world.state.campaign_dialogue.as_ref() {
                 world.state.metadata.sync_campaign_player_permissions(
                     dialogue, world.state.events.roster(),

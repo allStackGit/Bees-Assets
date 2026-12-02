@@ -324,6 +324,14 @@ impl NativeScriptedQueueState {
         self.ready_tick < u64::MAX
     }
 
+    pub(super) fn previous_bombardment_target(&self) -> Option<i64> {
+        let previous = self.orders.get(self.cursor.checked_sub(1)?)?;
+        match previous {
+            NativeScriptedOrder::BombardMapObject { target_map_object_id } => Some(*target_map_object_id),
+            _ => None,
+        }
+    }
+
     pub(super) fn restore_target_owners(&mut self, authored: &Self) -> bool {
         if self.orders != authored.orders {
             return false;
