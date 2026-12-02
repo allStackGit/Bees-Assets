@@ -200,7 +200,7 @@ namespace Assets.Scripts.Entities.Ships
             ShipExplosion.SetActive(true);
             if (Level.Stage.ActivateAudio && HasShipExplosionSoundEffect)
             {
-                ShipExplosionSoundEffect.Play();
+                Level.Stage.Audio.PlayShipExplosion(ShipExplosionSoundEffect);
             }
             if (HasRemainsShip)
             {

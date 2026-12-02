@@ -137,6 +137,8 @@ namespace Assets.Scripts.Entities
         {
             if (!IsDead)
             {
+                IsDead = true;
+                if (Collider != null) Collider.enabled = false;
                 Explosion = (RocketExplosion)Level.Stage.Pool.GetProjectileFromPool(ConfigData.ProjectileTypes.FireTankExplosion);
                 Explosion.transform.parent = Level.Map.Transform;
                 Explosion.Setup(Level, LastHitProjectile.Weapon, LastHitProjectile.Shooter, null, transform.localPosition, 0, 0, Power);
@@ -153,7 +155,6 @@ namespace Assets.Scripts.Entities
                     explosionAudio.Play();
                 }
 
-                IsDead = true;
                 Level?.State?.ForgetHiveMindMapObject(this);
 
                 if (TargetObstacle != null)

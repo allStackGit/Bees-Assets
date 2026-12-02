@@ -644,7 +644,9 @@ namespace Assets.Scripts.Levels
 
         private void SetSquadsToMine(MiningAsteroid asteroid)
         {
-            Level.State.GetSelectedSquads().ForEach(squad => squad.UserMining(asteroid));
+            Vector2 destination = Stage.Camera.ScreenToWorldPoint(Input.mousePosition);
+            destination -= Level.GetPosition();
+            Level.State.GetSelectedSquads().ForEach(squad => squad.UserMining(asteroid, destination));
         }
 
         private void SetSquadsToFullRetreat(WarpGate warpGate)

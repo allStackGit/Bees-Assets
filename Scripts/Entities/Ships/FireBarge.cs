@@ -79,7 +79,7 @@ namespace Assets.Scripts.Entities.Ships
                 if (Level.Stage.ActivateAudio)
                 {
                     ExplosionSound = Explosion.GetComponent<AudioSource>();
-                    ExplosionSound.Play();
+                    Level.Stage.Audio.PlayShipExplosion(ExplosionSound);
                 }
                 Explosion.Setup(Level, Bomb, this, null, GetPosition(), 0, 0, Bomb.Power);
                 Level.State.FireBargeExplosions.Add(Explosion);

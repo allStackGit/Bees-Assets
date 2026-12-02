@@ -422,18 +422,18 @@ namespace Assets.Scripts.Levels
             }
         }
 
-        public void UserMining(MiningAsteroid miningAsteroid)
+        public void UserMining(MiningAsteroid miningAsteroid, Vector2? destination = null)
         {
             if (!CanAcceptUserInput) return;
             if (HasMiningShips)
             {
                 MakeUserCommand(ConfigData.CommandTypes.Mining, null);
-                ((Mining)GetCommand()).Execute(GetShootingStrategy(), Level.State.AddUserCommand(), 0, miningAsteroid);
+                ((Mining)GetCommand()).Execute(GetShootingStrategy(), Level.State.AddUserCommand(), 0, miningAsteroid, destination);
             }
             else
             {
                 FinalizeUserCommand();
-                Move(miningAsteroid.GetPosition());
+                Move(destination ?? miningAsteroid.GetPosition());
             }
         }
 

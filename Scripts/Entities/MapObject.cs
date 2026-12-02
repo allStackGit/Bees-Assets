@@ -49,23 +49,22 @@ public class MapObject : MonoBehaviour
 
     public void OnTriggerEnter2D(Collider2D collider)
     {
-        // Only care about projectile collisions here
-        GameObject colliding = collider.gameObject;
-        if (colliding.CompareTag("Projectile"))
-        {
-            LastHitProjectile = colliding.GetComponent<Projectile>();
-            // Subtract projectile power from health
-            Health -= LastHitProjectile.Power;
-            OnHealthChanged();
+        if (IsDead || !collider.CompareTag("Projectile")) return;
 
-            // If health is depleted, kill the object
-            if (Health <= 0)
-            {
-                Kill();
-            }
-            // Destroy the projectile (run its kill sequence so explosions play)
-            LastHitProjectile.KillSequence();
-        }
+        Projectile projectile = collider.GetComponent<Projectile>();
+        if (projectile == null || projectile.IsDead || projectile.Shooter == null ||
+            projectile.Level != Level) return;
+
+        // A blast is persistent, including when it overlaps another explosive map object.
+        // Consume ordinary shots, but never terminate an explosion on first contact.
+        RocketExplosion explosion = projectile as RocketExplosion;
+        if (explosion != null && !explosion.TryHitMapObject(this)) return;
+
+        LastHitProjectile = projectile;
+        Health -= projectile.Power;
+        OnHealthChanged();
+        if (Health <= 0) Kill();
+        if (explosion == null && !projectile.IsDead) projectile.KillSequence();
     }
 
     public virtual void Kill()

@@ -16,7 +16,7 @@ namespace Assets.Scripts.Levels.Commands
         public List<Ship> ShipsCurrentlyMining = new List<Ship>();
         private Vector2 _miningDestinationOffset;
 
-        public void Execute(ConfigData.ShootingStrategyTypes shootingStrategy, long commandOutcomeId, long shootingStrategyOutcomeId, MiningAsteroid asteroid)
+        public void Execute(ConfigData.ShootingStrategyTypes shootingStrategy, long commandOutcomeId, long shootingStrategyOutcomeId, MiningAsteroid asteroid, Vector2? destination = null)
         {
             if (asteroid == null)
             {
@@ -53,7 +53,9 @@ namespace Assets.Scripts.Levels.Commands
                 Vector2 halfExtents = TargetAstroid.Collider.bounds.extents;
                 spreadRadius = Mathf.Clamp(Mathf.Min(halfExtents.x, halfExtents.y) * 0.3f, 3f, 12f);
             }
-            _miningDestinationOffset = UnityEngine.Random.insideUnitCircle * spreadRadius;
+            _miningDestinationOffset = destination.HasValue
+                ? destination.Value - asteroid.GetPosition()
+                : UnityEngine.Random.insideUnitCircle * spreadRadius;
 
             base.Execute(shootingStrategy, commandOutcomeId, shootingStrategyOutcomeId, true);
             PrepareDamageToSendEntries(1);

@@ -28,7 +28,7 @@ namespace Assets.Scripts.Entities.Ships
             gameObject.SetActive(true);
             if (Ship.Stage.ActivateAudio && Ship.HasShipExplosionSoundEffect)
             {
-                SoundEffect.Play();
+                Ship.Stage.Audio.PlayShipExplosion(SoundEffect);
             }
         }
         public virtual void Kill()

@@ -8,6 +8,19 @@ namespace Assets.Scripts
 {
     public class AudioController : MonoBehaviour
     {
+        private const int MaxConcurrentShipExplosions = 3;
+        private readonly List<AudioSource> _playingShipExplosions = new List<AudioSource>();
+
+        public void PlayShipExplosion(AudioSource source)
+        {
+            if (source == null || source.clip == null) return;
+            _playingShipExplosions.RemoveAll(playing => playing == null || !playing.isPlaying);
+            if (_playingShipExplosions.Contains(source) ||
+                _playingShipExplosions.Count >= MaxConcurrentShipExplosions) return;
+            source.Play();
+            _playingShipExplosions.Add(source);
+        }
+
         public AudioSource PlutoIntro;
         public AudioSource NeptuneIntro;
         public AudioSource UranusIntro;

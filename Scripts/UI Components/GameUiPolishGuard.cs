@@ -194,8 +194,17 @@ namespace Assets.Scripts.UIComponents
             }
             if (_menus.ShipsLostText != null)
             {
-                _menus.ShipsLostText.text = BuildShipsLostText(state);
-                _menus.ShipsLostText.textWrappingMode = TextWrappingModes.Normal;
+                TMP_Text lost = _menus.ShipsLostText;
+                lost.richText = true;
+                lost.text = BuildShipsLostText(state);
+                lost.textWrappingMode = TextWrappingModes.Normal;
+                if (_menus.ShipsDestroyedText != null)
+                {
+                    lost.alignment = _menus.ShipsDestroyedText.alignment;
+                }
+                RectTransform rect = lost.rectTransform;
+                float height = lost.GetPreferredValues(lost.text, Mathf.Max(1f, rect.rect.width), 0f).y;
+                rect.SetSizeWithCurrentAnchors(RectTransform.Axis.Vertical, Mathf.Ceil(height));
             }
         }
 
@@ -211,7 +220,7 @@ namespace Assets.Scripts.UIComponents
             losses.Sort((left, right) => string.CompareOrdinal(Nicify(left.Key.ToString()), Nicify(right.Key.ToString())));
 
             StringBuilder text = new StringBuilder();
-            text.Append("Ships Lost: ").Append(state.PlayerShipsLost).Append(" (");
+            text.Append("Ships Lost: ").Append(state.PlayerShipsLost).Append("\n<size=85%>");
             for (int i = 0; i < losses.Count; i++)
             {
                 if (i > 0)
@@ -220,7 +229,7 @@ namespace Assets.Scripts.UIComponents
                 }
                 text.Append(Nicify(losses[i].Key.ToString())).Append(" x").Append(losses[i].Value);
             }
-            text.Append(')');
+            text.Append("</size>");
             return text.ToString();
         }
 

@@ -11,13 +11,20 @@ namespace Assets.Scripts.Entities.Projectiles
         public bool IsHarmless;
         public HashSet<Ship> _shipsHit = new HashSet<Ship>(ReferenceIdentityComparer<Ship>.Instance);
         private readonly HashSet<Obstacle> _obstaclesHit = new HashSet<Obstacle>(ReferenceIdentityComparer<Obstacle>.Instance);
+        private readonly HashSet<MapObject> _mapObjectsHit = new HashSet<MapObject>(ReferenceIdentityComparer<MapObject>.Instance);
         public CircleCollider2D CircleCollider;
+
+        public bool TryHitMapObject(MapObject target)
+        {
+            return !IsDead && !IsHarmless && target != null && !target.IsDead && _mapObjectsHit.Add(target);
+        }
 
         public override void ClearData()
         {
             base.ClearData();
             _shipsHit.Clear();
             _obstaclesHit.Clear();
+            _mapObjectsHit.Clear();
             IsHarmless = false;
         }
 
