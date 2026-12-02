@@ -187,10 +187,10 @@ struct Peer {
     // same source view. Only the byte cursor belongs to this TCP seat.
     outgoing: Arc<[u8]>,
     written: usize,
-    writing_state: bool,
+    writing_state: Option<SnapshotCues>,
     reliable: VecDeque<Vec<u8>>,
     reliable_bytes: usize,
-    newest_state: Option<Arc<[u8]>>,
+    newest_state: Option<QueuedSnapshot>,
     // Ordered input receipts may be resolved later than later requests
     // because successful gameplay commands require a durable World checkpoint.
     // Hold each result behind its preceding unresolved input on THIS peer.
@@ -207,11 +207,28 @@ struct Peer {
     heartbeat_enabled: bool,
 }
 
+struct SnapshotCues {
+    episode: (u64, u64),
+    events: Arc<[Value]>,
+}
+
+struct QueuedSnapshot {
+    line: Arc<[u8]>,
+    cues: SnapshotCues,
+}
+
 impl Peer {
     fn snapshot_backlogged(&self, tick: u64) -> bool {
-        self.writing_state && self.written > 0 &&
+        self.writing_state.is_some() && self.written > 0 &&
             self.newest_state.is_some() &&
             tick % CONGESTED_STATE_EVERY_TICKS != 0
+    }
+
+    fn replaceable_snapshot_cues(&self, episode: (u64, u64)) -> Option<&Arc<[Value]>> {
+        let outgoing = self.writing_state.as_ref().filter(|_| self.written == 0);
+        outgoing.or_else(|| self.newest_state.as_ref().map(|state| &state.cues))
+            .filter(|cues| cues.episode == episode && !cues.events.is_empty())
+            .map(|cues| &cues.events)
     }
 
     fn begin_input(&mut self, request_id: u64) -> bool {
@@ -256,15 +273,15 @@ impl Peer {
         // already written part of a JSON line, it MUST finish that line
         // before sending any other payload. Otherwise the next flush may
         // start with the oldest reliable frame, without mixing framing.
-        if self.writing_state && self.written == 0 {
+        if self.written == 0 && self.writing_state.is_some() {
             // Keep the most recent unsent state for AFTER reliable replies.
             // A later snapshot may still replace it without touching TCP
             // framing or postponing a terminal receipt.
-            let preempted = std::mem::take(&mut self.outgoing);
+            let line = std::mem::take(&mut self.outgoing);
+            let cues = self.writing_state.take().expect("unsent state owns its cues");
             if self.newest_state.is_none() {
-                self.newest_state = Some(preempted);
+                self.newest_state = Some(QueuedSnapshot { line, cues });
             }
-            self.writing_state = false;
         }
         Ok(())
     }
@@ -272,15 +289,16 @@ impl Peer {
     /// State is lossy presentation data. Preserve the current partially
     /// transmitted line (TCP framing), but replace any *unsent* old state
     /// with the latest tick. Reply messages never participate in coalescing.
-    fn enqueue_state(&mut self, state: Arc<[u8]>) -> bool {
+    fn enqueue_state(&mut self, state: QueuedSnapshot) -> bool {
         // State is already newline-delimited and bounded by the producing
         // side/privilege cache. No full-frame copy is required per peer.
-        if state.len() > MAX_PENDING {
+        if state.line.len() > MAX_PENDING {
             self.closed = true;
             return false;
         }
-        if self.writing_state && self.written == 0 {
-            self.outgoing = state;
+        if self.writing_state.is_some() && self.written == 0 {
+            self.outgoing = state.line;
+            self.writing_state = Some(state.cues);
             return true;
         }
         self.newest_state.replace(state).is_some()
@@ -302,13 +320,13 @@ impl Peer {
             if self.written == self.outgoing.len() {
                 self.outgoing = Arc::default();
                 self.written = 0;
-                self.writing_state = false;
+                self.writing_state = None;
                 if let Some(message) = self.reliable.pop_front() {
                     self.reliable_bytes -= message.len();
                     self.outgoing = Arc::from(message);
                 } else if let Some(state) = self.newest_state.take() {
-                    self.outgoing = state;
-                    self.writing_state = true;
+                    self.outgoing = state.line;
+                    self.writing_state = Some(state.cues);
                 } else {
                     if self.close_after_flush &&
                         !self.socket.has_pending_output() {
@@ -323,7 +341,7 @@ impl Peer {
                 Ok(n) => {
                     self.written += n;
                     budget -= n;
-                    if self.writing_state { bytes += n as u64; }
+                    if self.writing_state.is_some() { bytes += n as u64; }
                 }
                 Err(ref error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 Err(ref error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -479,6 +497,10 @@ pub struct RemotePlayMeasurements {
     pub state_frames: u64,
     pub state_bytes: u64,
     pub states_superseded: u64,
+    #[serde(default)]
+    pub snapshot_cue_carries: u64,
+    #[serde(default)]
+    pub snapshot_cue_carry_drops: u64,
     /// Congested clients already had a complete unsent state behind a partial
     /// TCP frame; skipped redundant projections while preserving key updates.
     #[serde(default)]
@@ -1313,7 +1335,7 @@ impl NativeRemotePlay {
                 compressed_world_state: false,
                 last_request_id: 0, incoming: Vec::new(),
                 weapon_overlay: None, inspect_requests: VecDeque::new(),
-                outgoing: Arc::default(), written: 0, writing_state: false,
+                outgoing: Arc::default(), written: 0, writing_state: None,
                 reliable: VecDeque::new(), reliable_bytes: 0,
                 newest_state: None, input_replies: VecDeque::new(),
                 archived_terminal: false, close_after_flush: false,
@@ -2397,7 +2419,9 @@ impl NativeRemotePlay {
         self.force_initial_state = false;
         // Audio is lossy presentation; authoritative orders and replies keep
         // their existing reliable, bounded channel.
-        let pending_audio = std::mem::take(&mut self.pending_audio);
+        let pending_audio: HashMap<_, Arc<[Value]>> = std::mem::take(&mut self.pending_audio)
+            .into_iter().map(|(side, cues)| (side, cues.into())).collect();
+        let empty_cues: Arc<[Value]> = Arc::default();
         let music_location = self.music_location;
         let map_background = self.map_background;
         let camera_zoom = self.camera_zoom;
@@ -2473,6 +2497,7 @@ impl NativeRemotePlay {
         // but never inherit the authenticated commander's private match
         // score, campaign dialogue, or surrender capability. A player seat
         // cannot be upgraded by requesting the observer snapshot.
+        let mut projections = HashMap::<(i32, bool), Value>::new();
         let mut snapshots = HashMap::<(i32, bool), Vec<u8>>::new();
         // The codec sees only the already fog-filtered side/privilege JSON.
         // Cache its optional compressed form once per unique authorized
@@ -2483,11 +2508,11 @@ impl NativeRemotePlay {
         let mut shared_frames = HashMap::<(i32, bool, bool), Arc<[u8]>>::new();
         let measurements = &mut self.measurements;
         for peer in &mut self.peers {
-            let Some(side) = peer.side else { continue };
+            let Some(side) = peer.side.filter(|_| !peer.closed) else { continue };
             let spectator = peer.spectator;
             if spectator && !force_view &&
                 view.tick % SPECTATOR_IDLE_STATE_EVERY_TICKS != 0 &&
-                pending_audio.get(&side).is_none_or(|sounds| sounds.is_empty())
+                pending_audio.get(&side).is_none_or(|cues| cues.is_empty())
             {
                 // A spectator cannot issue orders, and an unchanged view
                 // need not be encoded every commander's presentation tick.
@@ -2533,7 +2558,7 @@ impl NativeRemotePlay {
             // refreshes that queued frame; first joins, terminal outcomes,
             // briefing/lobby transitions and audible events remain immediate.
             if !force_view && peer.snapshot_backlogged(view.tick) &&
-                pending_audio.get(&side).is_none_or(Vec::is_empty)
+                pending_audio.get(&side).is_none_or(|cues| cues.is_empty())
             {
                 measurements.congested_snapshots_deferred += 1;
                 continue;
@@ -2544,12 +2569,12 @@ impl NativeRemotePlay {
                 // vision from being omitted above.
                 continue;
             }
-            let encoded = snapshots.entry((side, spectator)).or_insert_with(|| {
+            let current_cues = pending_audio.get(&side).unwrap_or(&empty_cues);
+            let state = projections.entry((side, spectator)).or_insert_with(|| {
                 let started = Instant::now();
-                let cues = pending_audio.get(&side).map(Vec::as_slice).unwrap_or(&[]);
                 let mut state = current_state(
                     view, bounds, side, music_location, map_background, camera_zoom,
-                    camera_edge_scrolling, cues,
+                    camera_edge_scrolling, current_cues.as_ref(),
                     vision.get(&side).expect("authenticated side has sight"),
                     briefing_paused,
                     !spectator && requires_briefing_ack &&
@@ -2602,44 +2627,51 @@ impl NativeRemotePlay {
                         }
                     }
                 }
-                let payload = serde_json::to_vec(&state).unwrap_or_default();
                 measurements.snapshot_projection_wall_seconds +=
                     started.elapsed().as_secs_f64();
-                measurements.snapshot_unique_encoded_bytes += payload.len() as u64;
-                payload
+                state
             });
-            let encoded = encoded.as_slice();
-            let payload = if peer.compressed_world_state {
-                compressed.entry((side, spectator)).or_insert_with(|| {
-                    let started = Instant::now();
-                    let value = crate::remote_state_codec::compress_world_state(encoded);
-                    measurements.compressed_state_encoding_wall_seconds +=
-                        started.elapsed().as_secs_f64();
-                    value
-                }).as_deref().unwrap_or(encoded)
+            let (line, events) = if let Some(earlier) = peer.replaceable_snapshot_cues(episode) {
+                let dropped = (earlier.len() + current_cues.len()).saturating_sub(MAX_PENDING_AUDIO_EVENTS);
+                measurements.snapshot_cue_carries += earlier.len().saturating_sub(dropped) as u64;
+                measurements.snapshot_cue_carry_drops += dropped as u64;
+                let events: Arc<[Value]> = if current_cues.is_empty() {
+                    Arc::clone(earlier)
+                } else {
+                    earlier.iter().chain(current_cues.iter())
+                        .skip(dropped).cloned().collect::<Vec<_>>().into()
+                };
+                // Only a congested peer needs a distinct encoding. The
+                // shared projection owns the same side/fog filter either way.
+                let original = std::mem::replace(&mut state["audio_events"], Value::Array(events.to_vec()));
+                let encoded = encode_snapshot(state, measurements);
+                state["audio_events"] = original;
+                let compressed = peer.compressed_world_state
+                    .then(|| compress_snapshot(&encoded, measurements)).flatten();
+                let payload = compressed.as_deref().unwrap_or(&encoded);
+                count_snapshot_compression(payload, &encoded, measurements);
+                (snapshot_line(payload), events)
             } else {
-                encoded
+                let encoded = snapshots.entry((side, spectator))
+                    .or_insert_with(|| encode_snapshot(state, measurements)).as_slice();
+                let payload = if peer.compressed_world_state {
+                    compressed.entry((side, spectator)).or_insert_with(||
+                        compress_snapshot(encoded, measurements)
+                    ).as_deref().unwrap_or(encoded)
+                } else {
+                    encoded
+                };
+                count_snapshot_compression(payload, encoded, measurements);
+                let key = (side, spectator, payload.len() != encoded.len());
+                if shared_frames.contains_key(&key) {
+                    measurements.snapshot_shared_frame_reuses += 1;
+                    measurements.snapshot_shared_payload_bytes_avoided += payload.len() as u64 + 1;
+                }
+                let line = shared_frames.entry(key).or_insert_with(|| snapshot_line(payload));
+                (Arc::clone(line), Arc::clone(current_cues))
             };
             let socket_started = Instant::now();
-            if payload.len() != encoded.len() {
-                measurements.compressed_state_frames_queued += 1;
-                measurements.compressed_state_raw_bytes_queued += encoded.len() as u64;
-                measurements.compressed_state_wire_bytes_queued += payload.len() as u64;
-            }
-            let compressed_on_wire = payload.len() != encoded.len();
-            let key = (side, spectator, compressed_on_wire);
-            if shared_frames.contains_key(&key) {
-                measurements.snapshot_shared_frame_reuses += 1;
-                measurements.snapshot_shared_payload_bytes_avoided +=
-                    payload.len() as u64 + 1;
-            }
-            let frame = shared_frames.entry(key).or_insert_with(|| {
-                let mut bytes = Vec::with_capacity(payload.len() + 1);
-                bytes.extend_from_slice(payload);
-                bytes.push(b'\n');
-                Arc::<[u8]>::from(bytes)
-            });
-            if peer.enqueue_state(Arc::clone(frame)) {
+            if peer.enqueue_state(QueuedSnapshot { line, cues: SnapshotCues { episode, events } }) {
                 measurements.states_superseded += 1;
             }
             if !peer.closed {
@@ -3394,6 +3426,35 @@ fn source_codex_entry(
             "tsv": tsv, "max_tsv": max_tsv,
         })),
     })
+}
+
+fn encode_snapshot(state: &Value, measurements: &mut RemotePlayMeasurements) -> Vec<u8> {
+    let started = Instant::now();
+    let encoded = serde_json::to_vec(state).unwrap_or_default();
+    measurements.snapshot_projection_wall_seconds += started.elapsed().as_secs_f64();
+    measurements.snapshot_unique_encoded_bytes += encoded.len() as u64;
+    encoded
+}
+
+fn compress_snapshot(encoded: &[u8], measurements: &mut RemotePlayMeasurements) -> Option<Vec<u8>> {
+    let started = Instant::now();
+    let compressed = crate::remote_state_codec::compress_world_state(encoded);
+    measurements.compressed_state_encoding_wall_seconds += started.elapsed().as_secs_f64();
+    compressed
+}
+
+fn count_snapshot_compression(payload: &[u8], raw: &[u8], measurements: &mut RemotePlayMeasurements) {
+    if payload.len() == raw.len() { return; }
+    measurements.compressed_state_frames_queued += 1;
+    measurements.compressed_state_raw_bytes_queued += raw.len() as u64;
+    measurements.compressed_state_wire_bytes_queued += payload.len() as u64;
+}
+
+fn snapshot_line(payload: &[u8]) -> Arc<[u8]> {
+    let mut bytes = Vec::with_capacity(payload.len() + 1);
+    bytes.extend_from_slice(payload);
+    bytes.push(b'\n');
+    bytes.into()
 }
 
 fn current_state(
