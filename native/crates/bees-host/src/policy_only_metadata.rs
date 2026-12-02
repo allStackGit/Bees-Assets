@@ -1901,9 +1901,10 @@ impl NativeLevelCommandContext for NativePolicyOnlyMetadata {
     }
 
     fn aggressive_command_snapshot(&self, world: &mut CombatWorld, roster: &NativeSquadRoster,
-        owner: SquadLifetime, enemy: SquadLifetime, need_all: bool,
+        owner: SquadLifetime, enemy: SquadLifetime,
+        phase: bees_gameplay::commands::NativeAggressiveSnapshotPhase,
     ) -> Result<bees_gameplay::commands::NativeAggressiveCommandSnapshot, GameCommandError> {
-        self.live_aggressive_snapshot(world, roster, owner, enemy, need_all)
+        self.live_aggressive_snapshot(world, roster, owner, enemy, phase)
     }
 
     fn automatic_weapon_inputs(&self, ship_id: i64,

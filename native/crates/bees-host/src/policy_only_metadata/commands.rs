@@ -2,7 +2,7 @@
 
 use super::*;
 use bees_gameplay::{commands::{NativeEnemySquad, NativeCircleCommandSnapshot,
-    NativeSwipeCommandSnapshot, NativeAggressiveCommandSnapshot,
+    NativeSwipeCommandSnapshot, NativeAggressiveCommandSnapshot, NativeAggressiveSnapshotPhase,
     assemble_circle_snapshot_from_live_weapons, assemble_aggressive_snapshot_from_live_weapons},
     squad_geometry::live_squad_bounds_from_catalog};
 
@@ -129,11 +129,18 @@ impl NativePolicyOnlyMetadata {
         let mut candidates = Vec::new();
         let enemy_max_range = if common.enemy_alive {
             if need_candidates {
-                for &id in &roster.get(enemy).expect("live exact enemy").members {
-                    candidates.push(world.weapon_target_rank_stats(id)?);
+                let members = &roster.get(enemy).expect("live exact enemy").members;
+                candidates.reserve(members.len());
+                let mut range = 0.0_f32;
+                for &id in members {
+                    let stats = world.weapon_target_rank_stats(id)?;
+                    range = range.max(stats.max_range as f32);
+                    candidates.push(stats);
                 }
+                range
+            } else {
+                self.squad_range(world, roster, enemy)?
             }
-            self.squad_range(world, roster, enemy)?
         } else { 0.0 };
         Ok(NativeSwipeCommandSnapshot {
             enemy_owner: enemy, enemy_alive: common.enemy_alive,
@@ -145,13 +152,35 @@ impl NativePolicyOnlyMetadata {
     }
 
     pub(super) fn live_aggressive_snapshot(&self, world: &mut CombatWorld, roster: &NativeSquadRoster,
-        owner: SquadLifetime, enemy: SquadLifetime, need_all: bool,
+        owner: SquadLifetime, enemy: SquadLifetime, phase: NativeAggressiveSnapshotPhase,
     ) -> Result<NativeAggressiveCommandSnapshot, GameCommandError> {
-        let attack = self.live_swipe_snapshot(world, roster, owner, enemy, true)?;
-        let defenseless = if attack.enemy_alive && need_all {
-            Some(roster.get(enemy).expect("live exact enemy").members.iter().try_fold(true, |value, &id|
-                Ok::<_, GameCommandError>(value && world.weapon_target_rank_stats(id)?.firepower == 0.0))?)
-        } else { None };
+        let attack = if phase == NativeAggressiveSnapshotPhase::Pursuit {
+            let own = roster.get(owner).ok_or(GameCommandError::InvalidSquad)?;
+            if owner.level_id != enemy.level_id || own.members.is_empty() {
+                return Err(GameCommandError::InvalidSquad);
+            }
+            let target = roster.get(enemy);
+            let (squad_center, candidates) = if let Some(target) = target {
+                if own.side == target.side || target.members.is_empty() {
+                    return Err(GameCommandError::InvalidEnemy);
+                }
+                let candidates = target.members.iter().map(|&id| world.weapon_target_rank_stats(id))
+                    .collect::<Result<Vec<_>, _>>()?;
+                (self.command_center(world, roster, owner)?, candidates)
+            } else {
+                (Vec2::ZERO, Vec::new())
+            };
+            NativeSwipeCommandSnapshot {
+                enemy_owner: enemy, enemy_alive: target.is_some(), squad_center,
+                enemy_center: Vec2::ZERO, own_max_range: 0.0, enemy_max_range: 0.0,
+                every_member_has_target_in_range: false, candidates,
+            }
+        } else {
+            self.live_swipe_snapshot(world, roster, owner, enemy, true)?
+        };
+        let need_all = phase == NativeAggressiveSnapshotPhase::Hold;
+        let defenseless = (attack.enemy_alive && need_all && attack.every_member_has_target_in_range)
+            .then(|| attack.candidates.iter().all(|stats| stats.firepower == 0.0));
         assemble_aggressive_snapshot_from_live_weapons(world, roster, owner, attack, need_all, defenseless,
             |world, own, enemy| self.source_ship_valid_target(world, own, enemy))
     }

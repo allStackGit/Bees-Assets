@@ -25,6 +25,14 @@ use super::{
 const CLOSE_POLL_SECONDS: f32 = 0.25;
 const HOLD_RANGE_THRESHOLD: f32 = 45.0;
 
+/// Data needed by the current Aggressive command callback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeAggressiveSnapshotPhase {
+    Approach,
+    Hold,
+    Pursuit,
+}
+
 /// Source's live range predicates and enemy composition at an Aggressive
 /// command callback. Range must come from actual Weapon.IsShipValidTarget
 /// behavior, not squad-center radius approximations. Candidate ranking
@@ -81,6 +89,14 @@ pub fn assemble_aggressive_snapshot_from_live_weapons(
     if own.side == enemy.side || own.members.is_empty() ||
         enemy.members.is_empty() {
         return Err(GameCommandError::InvalidEnemy);
+    }
+    // If any own ship has no eligible target, it cannot have all targets.
+    if !attack.every_member_has_target_in_range {
+        return Ok(NativeAggressiveCommandSnapshot {
+            attack,
+            every_member_has_all_targets_in_range: Some(false),
+            all_enemies_defenseless: None,
+        });
     }
     let mut every_member_has_all_targets_in_range = true;
     'own_ships: for &own_id in &own.members {

@@ -63,7 +63,8 @@ pub use self::bombing::{
 };
 use self::bombing::defenseless_carrier_strikers;
 pub use self::aggressive::{
-    NativeAggressiveCommandSnapshot, assemble_aggressive_snapshot_from_live_weapons,
+    NativeAggressiveCommandSnapshot, NativeAggressiveSnapshotPhase,
+    assemble_aggressive_snapshot_from_live_weapons,
 };
 use self::aggressive::AggressiveRun;
 pub use self::targeting::{
@@ -495,6 +496,9 @@ pub struct CommandMeasurements {
     /// Authoritative Aggressive Level snapshots requested, including
     /// per-ship coroutine resumes. A reused due-timer snapshot counts once.
     pub aggressive_snapshot_requests: u64,
+    /// Coroutine-only snapshots that require no squad weapon-range queries.
+    #[serde(default)]
+    pub aggressive_pursuit_snapshot_requests: u64,
     /// Subset requiring Unity's all-own/all-enemy weapon range predicate.
     /// This is only requested for due position-hold timer callbacks.
     pub aggressive_all_target_snapshot_requests: u64,
@@ -2013,7 +2017,7 @@ impl NativeSquadCommandDirector {
             SquadLifetime, SquadLifetime, &mut CombatWorld, bool,
         ) -> Result<NativeSwipeCommandSnapshot, GameCommandError>,
         aggressive_snapshot: impl FnMut(
-            SquadLifetime, SquadLifetime, &mut CombatWorld, bool,
+            SquadLifetime, SquadLifetime, &mut CombatWorld, NativeAggressiveSnapshotPhase,
         ) -> Result<NativeAggressiveCommandSnapshot, GameCommandError>,
         finished: &mut Vec<FinishedNativeCommand>,
     ) -> Result<(), GameCommandError> {
@@ -2044,7 +2048,7 @@ impl NativeSquadCommandDirector {
             SquadLifetime, SquadLifetime, &mut CombatWorld, bool,
         ) -> Result<NativeSwipeCommandSnapshot, GameCommandError>,
         mut aggressive_snapshot: impl FnMut(
-            SquadLifetime, SquadLifetime, &mut CombatWorld, bool,
+            SquadLifetime, SquadLifetime, &mut CombatWorld, NativeAggressiveSnapshotPhase,
         ) -> Result<NativeAggressiveCommandSnapshot, GameCommandError>,
         mut bombing_snapshot: impl FnMut(
             SquadLifetime, SquadLifetime, &CombatWorld, bool,
@@ -2081,7 +2085,7 @@ impl NativeSquadCommandDirector {
             SquadLifetime, SquadLifetime, &mut CombatWorld, bool,
         ) -> Result<NativeSwipeCommandSnapshot, GameCommandError>,
         mut aggressive_snapshot: impl FnMut(
-            SquadLifetime, SquadLifetime, &mut CombatWorld, bool,
+            SquadLifetime, SquadLifetime, &mut CombatWorld, NativeAggressiveSnapshotPhase,
         ) -> Result<NativeAggressiveCommandSnapshot, GameCommandError>,
         mut bombing_snapshot: impl FnMut(
             SquadLifetime, SquadLifetime, &CombatWorld, bool,
@@ -2289,8 +2293,13 @@ impl NativeSquadCommandDirector {
                         self.measurements.aggressive_snapshot_requests += 1;
                         self.measurements.aggressive_all_target_snapshot_requests +=
                             u64::from(need_all);
+                        let phase = if need_all {
+                            NativeAggressiveSnapshotPhase::Hold
+                        } else {
+                            NativeAggressiveSnapshotPhase::Approach
+                        };
                         let snapshot = aggressive_snapshot(
-                            owner, aggressive.enemy_owner(), world, need_all,
+                            owner, aggressive.enemy_owner(), world, phase,
                         )?;
                         completed = aggressive.on_poll(
                             world, navigation, timer, owner, &snapshot,
@@ -2306,8 +2315,10 @@ impl NativeSquadCommandDirector {
                             Some(snapshot) => snapshot,
                             None => {
                                 self.measurements.aggressive_snapshot_requests += 1;
+                                self.measurements.aggressive_pursuit_snapshot_requests += 1;
                                 aggressive_snapshot(
-                                    owner, aggressive.enemy_owner(), world, false,
+                                    owner, aggressive.enemy_owner(), world,
+                                    NativeAggressiveSnapshotPhase::Pursuit,
                                 )?
                             }
                         })

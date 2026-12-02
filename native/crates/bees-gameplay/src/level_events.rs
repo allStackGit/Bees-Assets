@@ -23,7 +23,7 @@ use crate::command_credit::{
 };
 use crate::commands::{
     CommandFinishCause, CommandMeasurements, FinishedNativeCommand,
-    GameCommandError, NativeAggressiveCommandSnapshot,
+    GameCommandError, NativeAggressiveCommandSnapshot, NativeAggressiveSnapshotPhase,
     NativeCircleCommandSnapshot, NativeBombingTimerSnapshot,
     NativeChargeTimerSnapshot,
     NativeBombWeapon, NativeBombingActivation, NativeEnemyTargetStats,
@@ -1763,7 +1763,7 @@ impl NativeLevelEventProcessor {
             SquadLifetime, SquadLifetime, &mut CombatWorld, &NativeSquadRoster, bool,
         ) -> Result<NativeSwipeCommandSnapshot, GameCommandError>,
         aggressive_snapshot: impl FnMut(
-            SquadLifetime, SquadLifetime, &mut CombatWorld, &NativeSquadRoster, bool,
+            SquadLifetime, SquadLifetime, &mut CombatWorld, &NativeSquadRoster, NativeAggressiveSnapshotPhase,
         ) -> Result<NativeAggressiveCommandSnapshot, GameCommandError>,
     ) -> Result<(), NativeLevelEventError> {
         self.advance_timed_commands_with_bombing(
@@ -1791,7 +1791,7 @@ impl NativeLevelEventProcessor {
             SquadLifetime, SquadLifetime, &mut CombatWorld, &NativeSquadRoster, bool,
         ) -> Result<NativeSwipeCommandSnapshot, GameCommandError>,
         aggressive_snapshot: impl FnMut(
-            SquadLifetime, SquadLifetime, &mut CombatWorld, &NativeSquadRoster, bool,
+            SquadLifetime, SquadLifetime, &mut CombatWorld, &NativeSquadRoster, NativeAggressiveSnapshotPhase,
         ) -> Result<NativeAggressiveCommandSnapshot, GameCommandError>,
         bombing_snapshot: impl FnMut(
             SquadLifetime, SquadLifetime, &CombatWorld, &NativeSquadRoster, bool,
@@ -1826,7 +1826,7 @@ impl NativeLevelEventProcessor {
             SquadLifetime, SquadLifetime, &mut CombatWorld, &NativeSquadRoster, bool,
         ) -> Result<NativeSwipeCommandSnapshot, GameCommandError>,
         aggressive_snapshot: impl FnMut(
-            SquadLifetime, SquadLifetime, &mut CombatWorld, &NativeSquadRoster, bool,
+            SquadLifetime, SquadLifetime, &mut CombatWorld, &NativeSquadRoster, NativeAggressiveSnapshotPhase,
         ) -> Result<NativeAggressiveCommandSnapshot, GameCommandError>,
         bombing_snapshot: impl FnMut(
             SquadLifetime, SquadLifetime, &CombatWorld, &NativeSquadRoster, bool,

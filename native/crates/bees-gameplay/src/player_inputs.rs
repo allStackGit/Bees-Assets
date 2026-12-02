@@ -1071,7 +1071,8 @@ impl<'a> NativePlayerSupportCommandPlan<'a> {
                     bombing = Some((carrier, weapons, enemies));
                 } else {
                     world.state.metadata.aggressive_command_snapshot(&mut world.state.combat, roster,
-                        authority.owner, target, false).map_err(NativePlayerInputError::Source)?;
+                        authority.owner, target, crate::commands::NativeAggressiveSnapshotPhase::Approach)
+                        .map_err(NativePlayerInputError::Source)?;
                 }
             }
             // Explicit Circle/Swipe/InAndOut commands do not silently

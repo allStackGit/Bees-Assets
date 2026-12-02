@@ -31,7 +31,7 @@ use bees_sim::telemetry::StepCounts;
 
 use crate::campaign_dialogue::{CampaignDialogueCheckpoint, CampaignDialogueRestoreError};
 use crate::commands::{
-    GameCommandError, NativeAggressiveCommandSnapshot,
+    GameCommandError, NativeAggressiveCommandSnapshot, NativeAggressiveSnapshotPhase,
     NativeCircleCommandSnapshot, NativeBombingTimerSnapshot,
     NativeChargeTimerSnapshot,
     NativeFriendlySquad, NativeSwipeCommandSnapshot,
@@ -625,7 +625,7 @@ pub trait NativeLevelCommandContext {
     /// and ship composition data fails closed.
     fn aggressive_command_snapshot(
         &self, _world: &mut CombatWorld, _roster: &NativeSquadRoster, _owner: SquadLifetime,
-        _enemy_owner: SquadLifetime, _need_all_target_range: bool,
+        _enemy_owner: SquadLifetime, _phase: NativeAggressiveSnapshotPhase,
     ) -> Result<NativeAggressiveCommandSnapshot, GameCommandError> {
         Err(GameCommandError::MissingCombatSnapshot)
     }
@@ -1984,9 +1984,9 @@ where
                         combat, roster, owner, enemy_id, need_candidates,
                     )
                 },
-                |owner, enemy_id, combat, roster, need_all| {
+                |owner, enemy_id, combat, roster, phase| {
                     metadata.aggressive_command_snapshot(
-                        combat, roster, owner, enemy_id, need_all,
+                        combat, roster, owner, enemy_id, phase,
                     )
                 },
                 |owner, enemy_id, combat, roster, need_retarget| {
