@@ -4025,6 +4025,12 @@ impl CombatWorld {
         Ok(Some(self.complete_path_job(job, path)?))
     }
 
+    /// Without configured Level geometry, formation orders supply their own
+    /// obstacle setting. Allow clearance refresh in those worlds as well.
+    pub fn uses_obstacle_navigation(&self) -> bool {
+        self.level_geometry.is_none_or(|geometry| geometry.has_obstacles)
+    }
+
     /// The reusable, Level-owned navigation workspace reads actual live
     /// obstacles rather than keeping an independent entity list. Call with
     /// static_changed=true after static obstacles are added, moved or

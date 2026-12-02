@@ -202,6 +202,10 @@ impl AggressiveRun {
         self.comfortably_in_range
     }
 
+    pub(super) fn may_take_position(&self) -> bool {
+        self.comfortably_in_range && !self.has_taken_position
+    }
+
     /// Unity Aggressive.Timer, including the strict transition from a
     /// 3-second recurring command timer to a quarter-second poll.
     pub(super) fn on_poll(

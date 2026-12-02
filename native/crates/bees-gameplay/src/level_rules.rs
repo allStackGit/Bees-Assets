@@ -1024,7 +1024,7 @@ impl NativeDecisionCadence {
     }
 }
 
-/// Actual Level-provided friendly command input work. Counts remain cheap
+/// Actual Level-provided command input work. Counts remain cheap
 /// even when timing samples are disabled for maximum training throughput.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1033,6 +1033,9 @@ pub struct NativeCommandInputMeasurements {
     pub friendly_snapshots: u64,
     /// Number of friendly squad entries returned in those snapshots.
     pub friendly_entries_supplied: u64,
+    /// Fixed steps that requested clearance for a due formation command.
+    #[serde(default)]
+    pub formation_clearance_refreshes: u64,
     /// Authored contact projections are requested only when an active
     /// BombingRun has a live, ready Striker or Yellow Jacket with a target.
     pub bomber_contact_snapshots: u64,
@@ -1949,6 +1952,18 @@ where
             );
         }
         if state.events.has_active_commands() && !state.events.completed() {
+            // Formation clearance is needed before destination planning,
+            // even when no ship has submitted a pathfinding job yet.
+            if state.combat.uses_obstacle_navigation() &&
+                state.events.commands().needs_live_formation_clearance_on_update(dt_seconds)
+            {
+                let asteroids = state.metadata.collision_asteroids_enabled();
+                let navigation = state.metadata.navigation_mut();
+                let static_changed = state.combat.static_navigation_needs_refresh(navigation);
+                state.combat.refresh_world_navigation(navigation, static_changed, asteroids)?;
+                state.command_input_measurements.formation_clearance_refreshes += 1;
+            }
+
             // Only tracked-friendly commands read this geometry; collecting
             // every squad on each fixed step for Mining, Heal, Scouting,
             // FullRetreat or idle Hold would waste large-battle work.

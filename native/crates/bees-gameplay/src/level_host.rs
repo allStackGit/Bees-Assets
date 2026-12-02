@@ -354,6 +354,17 @@ where
         |id| metadata.current_path_clearance(id),
         &mut scratch.members,
     ).map_err(&fail)?;
+    // These strategies can plan a formation during receipt activation,
+    // before the next fixed-step navigation pump sees any queued work.
+    if details.formation.has_obstacles && matches!(resolved.local_command,
+        LocalCommandKind::Scouting | LocalCommandKind::MoveToRandom | LocalCommandKind::Retreat)
+    {
+        let asteroids = metadata.collision_asteroids_enabled();
+        let navigation = metadata.navigation_mut();
+        let static_changed = world.state.combat.static_navigation_needs_refresh(navigation);
+        world.state.combat.refresh_world_navigation(navigation, static_changed, asteroids)
+            .map_err(|error| fail(error.into()))?;
+    }
     let navigation = metadata.navigation();
     if needs_bomb {
         world.state.events.apply_strategy_receipt_with_bombing(

@@ -1026,6 +1026,19 @@ impl NativeSquadCommandDirector {
         )
     }
 
+    /// A due movement callback may plan a formation before any path job exists.
+    pub(crate) fn needs_live_formation_clearance_on_update(&self, dt: f32) -> bool {
+        self.active.values().any(|command|
+            command.command_poll.as_ref().is_some_and(|timer| timer.will_fire(dt)) &&
+            (command.patrol.is_some() || command.following.is_some() ||
+                command.circle.is_some() || command.mining.is_some() ||
+                command.scouting.is_some() ||
+                command.swipe.as_ref().is_some_and(|run| !run.is_finishing_maneuver()) ||
+                command.in_and_out.as_ref().is_some_and(|run| !run.is_finishing_maneuver()) ||
+                command.aggressive.as_ref().is_some_and(AggressiveRun::may_take_position))
+        )
+    }
+
     /// Invoke before the Level's squad-death event pass. FullRetreat's
     /// source Striker/Drone TSV adjustment is earned only when the physical
     /// warp actually occurs, not when a timer queues the attempt.
