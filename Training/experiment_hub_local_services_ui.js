@@ -25,6 +25,7 @@
     const remoteRows=$('hub-remote-evaluator-rows');
     const remoteMessage=$('hub-remote-evaluator-message');
     let state=null,busy=false;
+    const selectedProject=()=>document.documentElement.dataset.hubSelectedProject||$('hub-project')?.value;
     const label=(name,service)=>{
         if(!service)return name+': unknown';
         if(!service.managed)return name+': '+(service.reason||'not managed');
@@ -238,7 +239,7 @@
                 .filter(Boolean).join('; ')||'Local evaluation services are unavailable.';
             return;
         }
-        for(const item of info.entries||[]) {
+        for(const item of (info.entries||[]).filter(item=>item.project===selectedProject())) {
             const line=document.createElement('div');
             line.className='hub-controls';
             const title=document.createElement('strong');
@@ -304,7 +305,7 @@
                 if(queue)evaluatorRows.append(queue);
             }
         }
-        if(info.retired_entries?.length) {
+        if(selectedProject()==='tinybrains'&&info.retired_entries?.length) {
             const restore=document.createElement('details');
             restore.open=evaluatorRows.dataset.restoreOpen==='true';
             restore.addEventListener('toggle',()=>{evaluatorRows.dataset.restoreOpen=String(restore.open);});
@@ -364,7 +365,7 @@
                     controls.append(review);
                 }
                 remoteRows.append(controls);
-                for(const project of machine.installed_projects||[]) {
+                for(const project of (machine.installed_projects||[]).filter(id=>id===selectedProject())) {
                     const previous=actions.filter(item=>
                         item.machine_id===machine.id&&
                         item.unit==='@setup:'+project).at(-1);
@@ -394,7 +395,7 @@
                     remoteRows.append(line);
                 }
             }
-            for(const service of machine.services||[]) {
+            for(const service of (machine.services||[]).filter(service=>service.project===selectedProject())) {
                 const line=document.createElement('div');
                 line.className='hub-controls';
                 const prior=actions.filter(item=>
@@ -658,6 +659,7 @@
     if(evaluatorHistory)evaluatorHistory.addEventListener('click',()=>manageEvaluator('freeze-history'));
     if(courierSetup)courierSetup.addEventListener('click',()=>manageEvaluator('setup',undefined,'courier'));
     refresh.addEventListener('click',update);
+    $('hub-project')?.addEventListener('change',()=>{if(!busy)update();});
     // The coordinator may accept its first agent capability heartbeat after
     // this panel renders (or after the 3s/9s restart checks). Reconcile the
     // observed readiness without requiring a manual browser refresh.
