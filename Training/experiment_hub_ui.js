@@ -644,7 +644,7 @@ function hubMetricDescription(name,units=[]) {
         const side=name.startsWith('bee_')?'Bee':'Human';
         const meaning=name.slice(side.length+1);
         const definitions={win_rate:'wins divided by all completed episodes',hit_rate:'projectile hits divided by shots fired when this is a bounded fraction',hits_per_shot:'hits per firing action; may exceed one in legacy splash-damage data',miss_rate:'missed projectiles divided by completed projectiles',near_miss_rate:'projectiles passing within two units of an enemy without hitting, divided by completed projectiles',mean_shot_distance:'mean distance to the best-aligned live enemy along the actual launch direction, in Unity units',mean_first_fire_distance:'mean first firing distance among episodes with a measured first shot',mean_first_hit_distance:'mean distance at first enemy damage among episodes with a measured hit',mean_aim_error_deg:'mean requested aiming error in degrees, weighted by aim samples',aim_within_5_rate:'fraction of sampled requested aim directions within five degrees of a live enemy',turret_alignment_rate:'fraction of sampled launches whose actual direction is within five degrees of the requested aim direction'};
-        return side+': '+definitions[meaning]+'. Training episode telemetry, not independent evaluation.';
+        return side+': '+definitions[meaning]+'. Derived from non-overlapping Hub observation intervals, not independent evaluation.';
     }
     if(/^eval_[a-z][a-z0-9_]{0,11}_[a-f0-9]{12}_(?:[a-f0-9]{8}|unverifi)$/.test(name)||
         /^eval_[a-z][a-z0-9_]{0,20}_[a-f0-9]{12}$/.test(name))
@@ -3569,6 +3569,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         breakBefore:p.break_before,steps:p.steps_completed,
                         axis:hubComparisonAxisValue(p,xKey),
                         measurement:p.metrics?.[metricKey]||null,
+                        weight:p.metric_weights?.[metricKey]||null,
                         evaluation:p.evaluation_identity||null,
                     })),
                 })),
@@ -3643,6 +3644,19 @@ document.addEventListener('DOMContentLoaded', () => {
         const allSeries=runs.map(run=>({
             ...run,valid:hubComparisonPoints(run),
         }));
+        // A Bees interval ratio/mean is a quotient of additive observations.
+        // Never give a tiny interval the same weight as thousands of games.
+        const weightedSample=point=>point.metric_weights?.[genericKey]||null;
+        const weighted=allSeries.some(run=>run.valid.some(point=>weightedSample(point)));
+        const meanFor=points=>{
+            const valid=points.filter(usable);
+            if(weighted) {
+                const pairs=valid.map(weightedSample).filter(v=>v&&v.denominator>0);
+                if(!pairs.length||pairs.length!==valid.length)return null;
+                return pairs.reduce((sum,v)=>sum+v.numerator,0)/pairs.reduce((sum,v)=>sum+v.denominator,0);
+            }
+            return valid.length?valid.reduce((sum,p)=>sum+hubMetricValue(p,key),0)/valid.length:null;
+        };
         const visible=run=>comparisonChartRunVisibility.get(
             project+'|'+key+'|'+run.job.id)!==false;
         const series=allSeries.filter(visible);
@@ -3660,8 +3674,7 @@ document.addEventListener('DOMContentLoaded', () => {
             swatch.style.borderColor=run.color;
             const unit=units[0]||'';
             const samples=run.valid.filter(usable).map(p=>hubMetricValue(p,key));
-            const mean=samples.length
-                ?samples.reduce((sum,value)=>sum+value,0)/samples.length:null;
+            const mean=meanFor(run.valid);
             const formatted=value=>unit==='ratio'
                 ?(value*100).toFixed(2)+'%'
                 :Number(value).toLocaleString(undefined,{maximumFractionDigits:2})+
@@ -3675,7 +3688,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         .map(point=>hubEvaluationRuntimeLabel(displayIdentity.runtimeShas,
                             point.evaluation_identity?.runtime_sha256)))].join(', '):''):'')+
                 (showAverage&&mean!==null?' · mean '+formatted(mean):'')+
-                (showRolling?' · rolling up to '+rollingSamples+' samples':'')));
+                (showRolling?' · '+(weighted?'sample-weighted ':'')+'rolling up to '+rollingSamples+' intervals':'')));
             checkbox.addEventListener('change',()=>{
                 comparisonChartRunVisibility.set(
                     project+'|'+key+'|'+run.job.id,checkbox.checked);
@@ -3746,9 +3759,7 @@ document.addEventListener('DOMContentLoaded', () => {
         // individual samples cannot obscure selected means.
         const overlays=[];
         for(const run of series) {
-            const sampled=run.valid.filter(usable).map(p=>hubMetricValue(p,key));
-            const mean=sampled.length
-                ?sampled.reduce((sum,value)=>sum+value,0)/sampled.length:null;
+            const mean=meanFor(run.valid);
             if(showAverage&&mean!==null)
                 overlays.push({tag:'line',attrs:{
                     x1:bounds.left,y1:y(mean),x2:bounds.right,y2:y(mean),
@@ -3757,7 +3768,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const rollingByPoint=new Map();
             stats.set(run,{mean,rollingByPoint});
             if(showRolling) {
-                let samples=[],sum=0,part=[],lastStep=null,lastAxis=null;
+                let samples=[],sum=0,denominatorSum=0,part=[],lastStep=null,lastAxis=null;
                 const flush=()=>{
                     if(discreteEvaluation&&part.length) {
                         // Evaluation rolling values exist only at measured
@@ -3785,7 +3796,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     part=[];
                 };
                 const reset=()=>{
-                    flush();samples=[];sum=0;lastStep=null;
+                    flush();samples=[];sum=0;denominatorSum=0;lastStep=null;
                     lastAxis=null;
                 };
                 for(const point of run.valid) {
@@ -3806,15 +3817,19 @@ document.addEventListener('DOMContentLoaded', () => {
                     // only invalid metrics, explicit segment breaks and
                     // non-increasing progress are discontinuities.
                     const value=hubMetricValue(point,key);
-                    samples.push(value);
-                    sum+=value;
-                    if(samples.length>rollingSamples)
-                        sum-=samples.shift();
+                    const weight=weighted?weightedSample(point):{numerator:value,denominator:1};
+                    if(!weight||!(weight.denominator>0)){reset();continue;}
+                    samples.push(weight);
+                    sum+=weight.numerator;denominatorSum+=weight.denominator;
+                    if(samples.length>rollingSamples) {
+                        const removed=samples.shift();
+                        sum-=removed.numerator;denominatorSum-=removed.denominator;
+                    }
                     // The first valid pair starts the rolling curve.
                     // While fewer than N samples exist, use the available
                     // consecutive samples and display their actual count.
                     if(samples.length>=2) {
-                        const rollingValue=sum/samples.length;
+                        const rollingValue=sum/denominatorSum;
                         rollingByPoint.set(point,{
                             value:rollingValue,count:samples.length,
                         });
@@ -5396,9 +5411,7 @@ document.addEventListener('DOMContentLoaded', () => {
             // Compact Monitor summaries should show the trainer's recorded
             // learning outcomes as well as steps; timing-only summaries
             // can misleadingly look like missing learning telemetry.
-            const beesPreferred=['group_bee_win_rate','group_human_win_rate',
-                'group_bee_hit_rate','group_human_hit_rate','group_reporting_workers',
-                'bee_win_rate','human_win_rate','bee_hit_rate','human_hit_rate','timeout_rate'];
+            const beesPreferred=['bee_win_rate','human_win_rate','bee_hit_rate','human_hit_rate','timeout_rate'];
             const preferred=[...(['bees_native','bees_rollout'].includes(job.project_id)?beesPreferred:[]),'selection_candidate_survival_score',
                 'selection_incumbent_survival_score','selection_champion_promoted',
                 'training_completed_matches','training_win_rate',
@@ -5912,12 +5925,8 @@ document.addEventListener('DOMContentLoaded', () => {
             'active_training_time','job_cpu_cores','host_cpu_busy_pct',
         ],
         bees_native:[
-            'group_reporting_workers','group_expected_workers',
-            'group_bee_win_rate','group_human_win_rate','group_draw_rate','group_timeout_rate',
-            'group_bee_hit_rate','group_human_hit_rate','group_bee_mean_shot_distance','group_human_mean_shot_distance',
-            'group_bee_mean_aim_error_deg','group_human_mean_aim_error_deg','group_training_completed_episodes',
             'bee_win_rate','human_win_rate','draw_rate','timeout_rate',
-            'bee_hit_rate','human_hit_rate','bee_hits_per_shot','human_hits_per_shot',
+            'bee_hit_rate','human_hit_rate',
             'bee_mean_shot_distance','human_mean_shot_distance','mean_episode_duration_seconds',
             'bee_mean_aim_error_deg','human_mean_aim_error_deg','training_completed_episodes',
             'mean_reward','mean_group_reward','mean_episode_steps',
@@ -6294,7 +6303,6 @@ document.addEventListener('DOMContentLoaded', () => {
             const catalog=entry.metric_catalog||{};
             const add=group=>{for(const name of catalog[group]||[])available.add(name);};
             add('base');
-            if(project==='bees_native'&&(params.wan_actors||0)>0)add('remote_rollouts');
             if(project==='courier') {
                 const defaults=Object.fromEntries(entry.fields.map(field=>[
                     field.key,field.default,
