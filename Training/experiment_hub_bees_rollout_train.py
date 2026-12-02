@@ -312,7 +312,7 @@ def main(argv=None) -> int:
         # Observational only: a telemetry error must not stop simulation.
         while True:
             try:
-                metrics = episode_metrics.refresh()
+                metrics = episode_metrics.refresh(drain=telemetry_stop.is_set())
                 if metrics:
                     report = {
                         "schema_version": 1, "source": "hub-metrics-v1",
@@ -327,8 +327,9 @@ def main(argv=None) -> int:
                     os.replace(temp, root / "progress.json")
             except (OSError, ValueError, RuntimeError) as error:
                 print("[Bees actor telemetry] " + str(error), file=sys.stderr, flush=True)
-            if telemetry_stop.wait(5):
+            if telemetry_stop.is_set():
                 return
+            telemetry_stop.wait(5)
 
     try:
         player = StagedUnityPlayer(Path(job["game_binary"]), root)
