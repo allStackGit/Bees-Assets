@@ -43,7 +43,6 @@ impl FullRetreatRun {
     ) -> Result<Option<Self>, GameCommandError> {
         let mut side = None;
         let mut members = Vec::new();
-        let mut participants = Vec::new();
         let mut unique = HashSet::with_capacity(squad.members.len());
         for &member in squad.members {
             if !unique.insert(member.ship_id) {
@@ -67,10 +66,9 @@ impl FullRetreatRun {
             if member.mobile {
                 world.validate_ship_game_order(member.ship_id)?;
             }
-            participants.push(member.ship_id);
             members.push(member);
         }
-        if participants.is_empty() { return Ok(None); }
+        if members.is_empty() { return Ok(None); }
         let side = side.ok_or(GameCommandError::InvalidSquad)?;
         let mut closest = None;
         let mut best_distance = f32::INFINITY;
@@ -86,6 +84,13 @@ impl FullRetreatRun {
             }
         }
         let Some(gate_id) = closest else { return Ok(None); };
+        // Stationary ships can take the gate only if they have already
+        // entered its collider. Do not hold the gate open waiting for them.
+        members.retain(|member| member.mobile ||
+            world.game_warp_participant_waiting(member.ship_id, gate_id) ||
+            world.game_ship_touches_warp_gate(member.ship_id, gate_id));
+        let participants: Vec<_> = members.iter().map(|member| member.ship_id).collect();
+        if participants.is_empty() { return Ok(None); }
         for &id in &participants {
             if let Some(held) = world.game_warp_participant_gate(id) {
                 if previous.is_none_or(|prior|
@@ -101,6 +106,8 @@ impl FullRetreatRun {
                 world.game_warp_participant_waiting(id, gate_id) ||
                 world.game_ship_touches_warp_gate(id, gate_id)));
         }
+        unique.clear();
+        unique.extend(participants.iter().copied());
         let waiting_arrivals = previous.filter(|prior| prior.gate_id == gate_id)
             .and_then(|prior| prior.waiting_arrivals.as_ref())
             .map(|waiting| waiting.iter().copied().filter(|id|
@@ -192,6 +199,17 @@ impl FullRetreatRun {
                 position + Vec2::new(offset, offset)
             });
             if !member.mobile { continue; }
+            // If an offset route exhausted all retries, use the gate center
+            // before abandoning travel. Remembered world orders distinguish
+            // failed routes to this gate from earlier, unrelated commands.
+            let fallback = initial_arrivals.is_none() &&
+                !world.game_warp_participant_waiting(id, self.gate_id) &&
+                world.ship_game_route_unavailable(id) &&
+                (1..6).any(|offset| {
+                    let diagonal = Vec2::new(offset as f32, offset as f32);
+                    world.ship_game_route_unavailable_at(id, position + diagonal)
+                });
+            let destination = if fallback { position } else { destination };
             world.move_ship_to_tracked_point(id, GamePointOrder {
                 destination,
                 ship_clearance: member.clearance,
@@ -204,6 +222,29 @@ impl FullRetreatRun {
             ))?;
         }
         Ok(())
+    }
+
+    fn release_blocked_travellers(&mut self, world: &mut CombatWorld, position: Vec2) -> u64 {
+        let mut blocked = 0;
+        for member in &self.members {
+            let id = member.ship_id;
+            if world.game_warp_participant_gate(id) != Some(self.gate_id) ||
+                world.game_warp_participant_waiting(id, self.gate_id) ||
+                world.game_warp_participant_committed(id, self.gate_id)
+            {
+                continue;
+            }
+            // Old saves can still contain a stationary traveller.
+            if !member.mobile || world.ship_game_route_unavailable_at(id, position) {
+                world.release_game_warp_participant(id);
+                blocked += 1;
+            }
+        }
+        if blocked != 0 {
+            self.participants.retain(|&id|
+                world.game_warp_participant_gate(id) == Some(self.gate_id));
+        }
+        blocked
     }
 
     /// Called before the roster retires any squad on ShipDied. Only a
@@ -250,10 +291,10 @@ impl FullRetreatRun {
         &mut self, world: &mut CombatWorld,
         random: &mut RandomStream,
         command_poll: &mut Option<ScaledTimer>, timeout: &mut Option<ScaledTimer>, dt: f32,
-    ) -> Result<(Option<CommandFinishCause>, u64), GameCommandError> {
-        if world.game_warp_gate_position(self.gate_id).is_none() {
-            return Ok((Some(CommandFinishCause::WarpGateDestroyed), 0));
-        }
+    ) -> Result<(Option<CommandFinishCause>, u64, u64), GameCommandError> {
+        let Some(gate_position) = world.game_warp_gate_position(self.gate_id) else {
+            return Ok((Some(CommandFinishCause::WarpGateDestroyed), 0, 0));
+        };
         let mut callbacks = 0;
         let gate_id = self.gate_id;
         let prior_participants = self.participants.len();
@@ -270,7 +311,7 @@ impl FullRetreatRun {
             }
         }
         if self.participants.is_empty() {
-            return Ok((Some(CommandFinishCause::AllWarpParticipantsGone), 0));
+            return Ok((Some(CommandFinishCause::AllWarpParticipantsGone), 0, 0));
         }
         // Unity WarpGate.OnTriggerEnter2D calls QueueShipForWarp,
         // which immediately calls WaitToWarp. An arrival after the gate
@@ -283,7 +324,7 @@ impl FullRetreatRun {
         if contact_flush && self.complete_waiting_arrivals(world)? {
             self.warp_poll.cancel();
             if self.all_departures_committed(world) {
-                return Ok((None, callbacks));
+                return Ok((None, callbacks, 0));
             }
         }
 
@@ -291,7 +332,7 @@ impl FullRetreatRun {
         // registered Timeout before WaitToWarp, expiry stops the order
         // before its readiness poll. Movement is registered after both.
         if !self.wait_precedes_timeout && timeout_due(timeout, dt) {
-            return Ok((Some(CommandFinishCause::Timeout), callbacks));
+            return Ok((Some(CommandFinishCause::Timeout), callbacks, 0));
         }
         if !contact_flush {
             if let Some(due) = self.warp_poll.begin_update(dt) {
@@ -302,22 +343,27 @@ impl FullRetreatRun {
                 if flushed {
                     self.warp_poll.cancel();
                     if self.all_departures_committed(world) {
-                        return Ok((None, callbacks));
+                        return Ok((None, callbacks, 0));
                     }
                 }
             }
         }
         if self.wait_precedes_timeout && timeout_due(timeout, dt) {
-            return Ok((Some(CommandFinishCause::Timeout), callbacks));
+            return Ok((Some(CommandFinishCause::Timeout), callbacks, 0));
         }
+        let mut blocked = 0;
         if let Some(due) = command_poll.as_mut()
             .and_then(|timer| timer.begin_update(dt)) {
             callbacks += 1;
+            blocked = self.release_blocked_travellers(world, gate_position);
+            if self.participants.is_empty() {
+                return Ok((Some(CommandFinishCause::MovementRouteUnavailable), callbacks, blocked));
+            }
             self.move_to_gate(world, random, None)?;
             command_poll.as_mut().expect("active FullRetreat command timer")
                 .finish_update(due);
         }
-        Ok((None, callbacks))
+        Ok((None, callbacks, blocked))
     }
 
     fn all_departures_committed(&self, world: &CombatWorld) -> bool {

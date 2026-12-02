@@ -530,6 +530,9 @@ pub struct CommandMeasurements {
     pub scouting_beacons_dropped: u64,
     pub scouting_first_sightings: u64,
     pub full_retreat_warps: u64,
+    /// Travellers released because they could not reach the gate center.
+    #[serde(default)]
+    pub full_retreat_routes_unavailable: u64,
     #[serde(default)]
     pub full_retreat_deferred_completions: u64,
     /// Current lifecycle-owned commands requiring fresh friendly geometry.
@@ -2129,9 +2132,10 @@ impl NativeSquadCommandDirector {
         let mut asteroid_depleted_by_command = false;
         for (&owner, command) in self.active.iter_mut() {
             if let Some(retreat) = command.full_retreat.as_mut() {
-                let (finished, callbacks) = retreat.advance(
+                let (finished, callbacks, blocked) = retreat.advance(
                     world, random, &mut command.command_poll, &mut command.timeout, dt,
                 )?;
+                self.measurements.full_retreat_routes_unavailable += blocked;
                 self.measurements.command_timer_callbacks += callbacks;
                 self.measurements.timeout_callbacks += u64::from(finished == Some(CommandFinishCause::Timeout));
                 if let Some(cause) = finished {
