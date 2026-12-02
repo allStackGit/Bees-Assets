@@ -3440,15 +3440,21 @@ impl CombatWorld {
         if !self.physics.ships()[index].motion.mobile {
             return Ok(GamePointOrderResult::Unchanged);
         }
-        if self.navigation_requests.is_pathfinding(ship_id) {
-            // Unity does not raycast while an active worker owns the
-            // request. Changed destinations are deferred until it settles.
-            let disposition = self.request_ship_path(
-                ship_id, destination, order.ship_clearance,
-                order.newly_found_obstacle,
-            )?;
-            self.latest_game_point_orders.insert(ship_id, order);
-            return Ok(GamePointOrderResult::Searching(disposition));
+        let active_path = self.navigation_requests.active_destination(ship_id);
+        if let Some((active_destination, worker_running)) = active_path {
+            if !order.newly_found_obstacle && destination == active_destination {
+                return Ok(GamePointOrderResult::Searching(NavigationRequestDisposition::Unchanged));
+            }
+            if worker_running {
+                // The obsolete worker must finish before a new route can
+                // start. A queued job can be replaced immediately below.
+                let disposition = self.request_ship_path(
+                    ship_id, destination, order.ship_clearance,
+                    order.newly_found_obstacle,
+                )?;
+                self.latest_game_point_orders.insert(ship_id, order);
+                return Ok(GamePointOrderResult::Searching(disposition));
+            }
         }
 
         let origin = self.physics.ships()[index].motion.position;
@@ -3461,6 +3467,10 @@ impl CombatWorld {
             let target = self.physics.ships()[index].motion.target_coordinates;
             if !order.newly_found_obstacle &&
                 (destination - target).length_squared() < 1.5 * 1.5 {
+                if active_path.is_some() {
+                    self.navigation_requests.invalidate(ship_id)?;
+                    self.latest_game_point_orders.insert(ship_id, order);
+                }
                 return Ok(GamePointOrderResult::Unchanged);
             }
             if order.newly_found_obstacle ||

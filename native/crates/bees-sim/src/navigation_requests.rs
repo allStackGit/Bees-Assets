@@ -68,9 +68,13 @@ struct ShipPathOwner {
 
 // A claimed but now-invalid running job is deliberately not an active
 // pathfinding owner: it cannot suppress the policy ship's movement.
+fn current_path(owner: &ShipPathOwner) -> Option<NavigationRequest> {
+    owner.waiting.or(owner.deferred)
+        .or_else(|| owner.running.filter(|job| job.request_id == owner.request_id))
+}
+
 fn has_current_path(owner: &ShipPathOwner) -> bool {
-    owner.waiting.is_some() || owner.deferred.is_some() ||
-        owner.running.is_some_and(|job| job.request_id == owner.request_id)
+    current_path(owner).is_some()
 }
 
 /// All authoritative ship/path identity and source FIFO state at a fixed
@@ -321,6 +325,11 @@ impl NavigationRequests {
         self.ships.get(&ship_id).is_some_and(has_current_path)
     }
 
+    pub(crate) fn active_destination(&self, ship_id: i64) -> Option<(Vec2, bool)> {
+        let owner = self.ships.get(&ship_id)?;
+        Some((current_path(owner)?.destination, owner.running.is_some()))
+    }
+
     pub fn lifecycle_id(&self, ship_id: i64) -> Option<u64> {
         self.ships.get(&ship_id).map(|owner| owner.lifecycle_id)
     }
@@ -344,9 +353,7 @@ impl NavigationRequests {
         }
         let owner = self.ships.get(&ship_id)
             .ok_or(NavigationRequestError::UnknownShip)?;
-        let existing_destination = owner.deferred.or(owner.waiting)
-            .or_else(|| owner.running.filter(|job| job.request_id == owner.request_id))
-            .map(|job| job.destination);
+        let existing_destination = current_path(owner).map(|job| job.destination);
         if existing_destination == Some(destination) && !newly_found_obstacle {
             return Ok(NavigationRequestDisposition::Unchanged);
         }
