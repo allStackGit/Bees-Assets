@@ -6031,24 +6031,28 @@ pub(super) fn append_fleet_career(
     lines: &mut Vec<String>, career: &crate::fleet_inventory::NativeFleetCareerStats,
     miner: bool,
 ) {
+    use crate::fleet_inventory::NativeFleetRankMetric as Metric;
+    let rank = |metric| career.rank(metric).map_or_else(String::new, |rank| format!(" (#{rank})"));
     lines.push(career.name.as_ref().map_or_else(
         || format!("FleetShip #{}", career.fleet_ship_id),
         |name| format!("{name}  |  FleetShip #{}", career.fleet_ship_id),
     ));
     if let (Some(fought), Some(won)) = (career.battles_fought, career.battles_won) {
-        lines.push(format!("Career: {fought} battles | {won} wins"));
+        lines.push(format!("Career: {fought} battles | {won} wins{}", rank(Metric::Record)));
     }
     if let Some(combat) = &career.combat {
         let kills = combat.source_kills.map_or_else(|| "unavailable".to_owned(), |count| count.to_string());
-        lines.push(format!("Career: {} shots | {kills} kills", combat.observed_turret_shots));
-        lines.push(format!("Career damage: {} dealt | {} received (TSV)",
-            combat.enemy_tsv_damage_done, combat.tsv_damage_received));
+        lines.push(format!("Career: {} shots{} | {kills} kills{}",
+            combat.observed_turret_shots, rank(Metric::Shots), rank(Metric::Kills)));
+        lines.push(format!("Career damage: {} dealt{} | {} received{} (TSV)",
+            combat.enemy_tsv_damage_done, rank(Metric::DamageDone),
+            combat.tsv_damage_received, rank(Metric::DamageReceived)));
     } else {
         lines.push("Career combat history incomplete".to_owned());
     }
     if miner {
         if let Some(minerals) = career.minerals_mined {
-            lines.push(format!("Career minerals mined: {minerals}"));
+            lines.push(format!("Career minerals mined: {minerals}{}", rank(Metric::Minerals)));
         }
     }
 }

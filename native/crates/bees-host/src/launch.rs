@@ -4799,7 +4799,19 @@ fn launch_catalog_battle(
     let codex_known = catalog.codex_known_types(&progress);
     let fleet_inspection = entry.mission.as_ref()
         .filter(|_| interactive || env::var_os("BEES_NATIVE_REMOTE_LISTEN").is_some())
-        .map(|mission| progress.fleet_inspection_history(mission.player_side));
+        .map(|mission| {
+            let start = Instant::now();
+            let source = authored_fleet_for_battle_rankings(catalog, catalog_root, &progress, mission.player_side);
+            let history = progress.fleet_inspection_history(mission.player_side, source.as_deref());
+            println!("{}", json!({
+                "kind": "native_campaign_fleet_inspection_prepared",
+                "mission_id": mission.id,
+                "career_hulls": history.ships.len(),
+                "rank_source_available": source.is_some(),
+                "wall_seconds": start.elapsed().as_secs_f64(),
+            }));
+            history
+        });
     let mission = catalog.campaign_id.as_deref().zip(entry.mission.as_ref())
         .map(|(campaign_id, mission)| CampaignMission {
             fish_tank_target,
@@ -7054,6 +7066,50 @@ struct AuthoredMenuFleet {
     tactics: Vec<(i32, i64)>,
     reservable: HashSet<(i32, u8)>,
     failed_scenes: usize,
+}
+
+/// Ranking only needs the original ownership of the selected routes, before
+/// optional squads are parked. The editor's alternate-route compatibility,
+/// purchases and placement checks are independent of this read-only scan.
+fn authored_fleet_for_battle_rankings(
+    catalog: &battle_catalog::BattleCatalog, root: &Path,
+    progress: &battle_catalog::CampaignProgress<'_>, side: i32,
+) -> Option<Vec<(i32, i64, i64, u8)>> {
+    let has_upcoming = catalog.battles.iter().filter_map(|entry| entry.mission.as_ref())
+        .any(|mission| mission.player_side == side && !progress.completed(&mission.id));
+    let mut paths = HashSet::new();
+    let mut inventory = BTreeMap::new();
+    for entry in &catalog.battles {
+        let Some(mission) = &entry.mission else { continue; };
+        if mission.player_side != side || (has_upcoming && progress.completed(&mission.id)) {
+            continue;
+        }
+        let path = resolve(root, entry.config_for(progress)).canonicalize().ok()?;
+        if !paths.insert(path.clone()) { continue; }
+        let scene = load_native_fleet_edit_scene(&path).ok()?;
+        let squads = scene.source_squads.iter().filter(|squad|
+            squad.side == side && squad.player_permissions.user_controlled
+        ).filter_map(|squad| Some((squad.saved_squad_id?, &squad.members)));
+        let owner_by_entity: HashMap<_, _> = squads.flat_map(|(id, ships)|
+            ships.iter().map(move |&ship| (ship, id))
+        ).collect();
+        for entity in &scene.entities {
+            let NativeAuthoredEntity::Ship(ship) = entity else { continue; };
+            let Some(&saved_squad) = owner_by_entity.get(&ship.entity_id) else { continue; };
+            let Some(id) = ship.fleet_ship_id.filter(|&id| id > 0) else { continue; };
+            if ship.side != side || ship.vitals.is_dead() ||
+                !scene.fleet.get(ship.entity_id).is_some_and(|row| row.has_persistent_fleet_value)
+            {
+                continue;
+            }
+            if progress.known_fleet_ship_type(id).is_some_and(|kind| kind != ship.ship_type) {
+                return None;
+            }
+            let previous = inventory.entry(id).or_insert((side, id, saved_squad, ship.ship_type));
+            if previous.3 != ship.ship_type { return None; }
+        }
+    }
+    Some(inventory.into_values().collect())
 }
 
 fn authored_menu_fleet(

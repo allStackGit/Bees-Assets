@@ -76,6 +76,23 @@ pub struct NativeFleetCareerStats {
     pub battles_won: Option<u64>,
     pub combat: Option<NativeFleetCombatStats>,
     pub minerals_mined: Option<u64>,
+    #[serde(default)]
+    pub ranks: [Option<u64>; 6],
+}
+
+#[derive(Clone, Copy)]
+pub enum NativeFleetRankMetric { Shots, DamageDone, DamageReceived, Kills, Record, Minerals }
+
+impl NativeFleetRankMetric {
+    pub const ALL: [Self; 6] = [
+        Self::Shots, Self::DamageDone, Self::DamageReceived, Self::Kills, Self::Record, Self::Minerals,
+    ];
+}
+
+impl NativeFleetCareerStats {
+    pub fn rank(&self, metric: NativeFleetRankMetric) -> Option<u64> {
+        self.ranks[metric as usize]
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -99,6 +116,7 @@ impl NativeFleetCareerHistory {
                 source_kills: Some(0), ..NativeFleetCombatStats::default()
             }),
             minerals_mined: self.complete.then_some(0),
+            ranks: [None; 6],
         }
     }
 }

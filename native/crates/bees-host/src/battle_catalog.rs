@@ -10,7 +10,9 @@ use bees_host::unity_scene_snapshot::{NativePurchasedShip, NativeCreatedSquad, N
 use serde_json::{json, Value};
 
 use super::{invalid, CampaignOutcome, CampaignFleetShipOutcome};
-use bees_host::fleet_inventory::{NativeFleetCareerHistory, NativeFleetCombatStats, NativePlayerMatchCounts};
+use bees_host::fleet_inventory::{
+    NativeFleetCareerHistory, NativeFleetCombatStats, NativeFleetRankMetric, NativePlayerMatchCounts,
+};
 
 /// Exclusive campaign owner for the native menu, headless missions and
 /// all fleet edits. A stable OS lock survives as a pathname, but ownership
@@ -616,6 +618,17 @@ struct FleetProgress {
     imported_kill_breakdown_missing: bool,
 }
 
+enum FleetRanking {
+    Incomplete(i32),
+    Ranked {
+        side: i32,
+        id: i64,
+        rank: u64,
+        score: (u64, u64),
+        battles_fought: u64,
+    },
+}
+
 #[derive(Default)]
 struct SquadProgress {
     side: i32,
@@ -644,7 +657,9 @@ struct MissionProgress {
 }
 
 impl CampaignProgress<'_> {
-    pub(super) fn fleet_inspection_history(&self, side: i32) -> NativeFleetCareerHistory {
+    pub(super) fn fleet_inspection_history(
+        &self, side: i32, source: Option<&[(i32, i64, i64, u8)]>,
+    ) -> NativeFleetCareerHistory {
         let mut history = NativeFleetCareerHistory {
             complete: self.battles_without_fleet_data == 0,
             ships: Default::default(),
@@ -666,6 +681,17 @@ impl CampaignProgress<'_> {
             let mut career = history.new_ship(id);
             career.name = Some(name.clone());
             history.ships.insert(id, career);
+        }
+        if let Some(source) = source.filter(|_| history.complete) {
+            for (metric, standings) in self.fleet_rankings(source).into_iter().enumerate() {
+                for entry in standings {
+                    if let FleetRanking::Ranked { side: owner, id, rank, .. } = entry {
+                        if owner != side { continue; }
+                        let fresh = history.new_ship(id);
+                        history.ships.entry(id).or_insert(fresh).ranks[metric] = Some(rank);
+                    }
+                }
+            }
         }
         history
     }
@@ -1238,6 +1264,26 @@ impl CampaignProgress<'_> {
     pub fn fleet_ranking_rows_with_source(
         &self, source: &[(i32, i64, i64, u8)],
     ) -> [Vec<String>; 6] {
+        let mut rankings = self.fleet_rankings(source).into_iter();
+        NativeFleetRankMetric::ALL.map(|metric| {
+            rankings.next().expect("one standing list per fleet rank metric")
+                .into_iter().map(|entry| match entry {
+                    FleetRanking::Incomplete(side) => format!("Side {side}: incomplete historical FleetShip records"),
+                    FleetRanking::Ranked { side, id, rank, score, battles_fought } => {
+                        let label = self.fleet_ship_name(id)
+                            .map(|name| format!(" ({name})")).unwrap_or_default();
+                        let amount = if matches!(metric, NativeFleetRankMetric::Record) {
+                            let percent = score.0 as f64 / score.1 as f64 * 100.0;
+                            format!("W{}/{battles_fought} ({percent:.1}%)", score.0)
+                        } else { score.0.to_string() };
+                        format!("S{side}  Rank {rank}  FleetShip #{id}{label}  {amount}")
+                    }
+                }).collect()
+        })
+    }
+
+    fn fleet_rankings(&self, source: &[(i32, i64, i64, u8)]) -> [Vec<FleetRanking>; 6] {
+        use NativeFleetRankMetric as Metric;
         #[derive(Clone, Copy)]
         struct Candidate<'a> {
             id: i64,
@@ -1265,16 +1311,16 @@ impl CampaignProgress<'_> {
                 .or_else(|| imported.get(&id).copied())?;
             matches!(side, 1 | 2).then_some(Candidate { id, side, record })
         }).collect::<Vec<_>>();
-        let score = |entry: &Candidate<'_>, metric: usize| -> (u64, u64) {
+        let score = |entry: &Candidate<'_>, metric: Metric| -> (u64, u64) {
             let record = entry.record;
             match metric {
-                0 => (record.map_or(0, |item| item.combat.observed_turret_shots), 1),
-                1 => (record.map_or(0, |item| item.combat.enemy_tsv_damage_done), 1),
-                2 => (record.map_or(0, |item| item.combat.tsv_damage_received), 1),
-                3 => (record.and_then(|item| item.combat.source_kills).unwrap_or(0), 1),
-                4 => record.filter(|item| item.battles_fought > 0)
+                Metric::Shots => (record.map_or(0, |item| item.combat.observed_turret_shots), 1),
+                Metric::DamageDone => (record.map_or(0, |item| item.combat.enemy_tsv_damage_done), 1),
+                Metric::DamageReceived => (record.map_or(0, |item| item.combat.tsv_damage_received), 1),
+                Metric::Kills => (record.and_then(|item| item.combat.source_kills).unwrap_or(0), 1),
+                Metric::Record => record.filter(|item| item.battles_fought > 0)
                     .map_or((0, 1), |item| (item.battles_won, item.battles_fought)),
-                _ => (record.map_or(0, |item| item.minerals_mined), 1),
+                Metric::Minerals => (record.map_or(0, |item| item.minerals_mined), 1),
             }
         };
         let compare = |a: (u64, u64), b: (u64, u64)| ->
@@ -1282,16 +1328,16 @@ impl CampaignProgress<'_> {
             (u128::from(a.0) * u128::from(b.1))
                 .cmp(&(u128::from(b.0) * u128::from(a.1)))
         };
-        std::array::from_fn(|metric| {
+        Metric::ALL.map(|metric| {
             // Source ranks each faction separately. A missing earlier
             // combat receipt for Bees cannot invalidate an otherwise
             // complete Humans leaderboard (or vice versa).
             let incomplete = [1, 2].map(|side| {
                 self.battles_without_fleet_data > 0 ||
-                (metric <= 3 && candidates.iter().any(|ship|
+                (!matches!(metric, Metric::Record | Metric::Minerals) && candidates.iter().any(|ship|
                     ship.side == side && ship.record.is_some_and(|record|
                         !record.combat_history_complete ||
-                        (metric == 3 && record.combat.source_kills.is_none())
+                        (matches!(metric, Metric::Kills) && record.combat.source_kills.is_none())
                     )))
             });
             let mut ranked = candidates.clone();
@@ -1310,10 +1356,7 @@ impl CampaignProgress<'_> {
                 let index = (candidate.side - 1) as usize;
                 if incomplete[index] {
                     if !incomplete_announced[index] {
-                        rows.push(format!(
-                            "Side {}: incomplete historical FleetShip records",
-                            candidate.side,
-                        ));
+                        rows.push(FleetRanking::Incomplete(candidate.side));
                         incomplete_announced[index] = true;
                     }
                     continue;
@@ -1325,17 +1368,10 @@ impl CampaignProgress<'_> {
                 } else if compare(value, previous_score) != std::cmp::Ordering::Equal {
                     rank = members_in_side + 1;
                 }
-                let label = self.fleet_ship_name(candidate.id)
-                    .map(|name| format!(" ({name})")).unwrap_or_default();
-                let amount = if metric == 4 {
-                    let percent = value.0 as f64 / value.1 as f64 * 100.0;
-                    format!("W{}/{} ({percent:.1}%)", value.0,
-                        candidate.record.map_or(0, |item| item.battles_fought))
-                } else { value.0.to_string() };
-                rows.push(format!(
-                    "S{}  Rank {}  FleetShip #{}{}  {}",
-                    candidate.side, rank, candidate.id, label, amount,
-                ));
+                rows.push(FleetRanking::Ranked {
+                    side: candidate.side, id: candidate.id, rank, score: value,
+                    battles_fought: candidate.record.map_or(0, |item| item.battles_fought),
+                });
                 previous_side = candidate.side;
                 previous_score = value;
                 members_in_side += 1;

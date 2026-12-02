@@ -1460,7 +1460,7 @@ impl PeerClient {
                     let career = if processed && !message["career"].is_null() {
                         let career: crate::fleet_inventory::NativeFleetCareerStats =
                             serde_json::from_value(message["career"].clone())?;
-                        if career.fleet_ship_id <= 0 ||
+                        if career.fleet_ship_id <= 0 || career.ranks.contains(&Some(0)) ||
                             career.battles_won.zip(career.battles_fought)
                                 .is_some_and(|(won, fought)| won > fought)
                         {
