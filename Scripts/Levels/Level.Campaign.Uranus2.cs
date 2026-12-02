@@ -199,33 +199,33 @@ namespace Assets.Scripts.Levels
                     {
                         WinningSide = ConfigData.Configuration.UserSide;
                         CloseLevel();
-                        Stage.CutsceneManager.PlaySingleDialogueLine(Stage.CutsceneManager.Uranus_OnTheDefensive[17]);
-                        QueueUranus2FinalDialogue();
+                        PlayUranus2FinalDialogue(17);
                     },
                     "Level 10 Bees defeated"));
             });
             AddTimer(wave6);
 
-            NextTriggers.Add(new Trigger(
+            _campaignRetreatCompletion = new Trigger(
                 () => State.IsSideKilled(ConfigData.Configuration.UserSide),
                 () =>
                 {
                     WinningSide = ConfigData.Configuration.AISide;
                     CloseLevel();
                     CancelUranus2Waves(wave1, wave2, wave3, wave4, wave5, wave6);
-                    Stage.CutsceneManager.PlaySingleDialogueLine(
-                        Stage.CutsceneManager.Uranus_OnTheDefensive[_lastShipRetreated ? 17 : 13]);
-                    QueueUranus2FinalDialogue();
+                    PlayUranus2FinalDialogue(_lastShipRetreated ? 17 : 13);
                 },
-                "Level 10 Player defeated or retreated"));
+                "Level 10 Player defeated or retreated");
+            NextTriggers.Add(_campaignRetreatCompletion);
         }
 
-        private void QueueUranus2FinalDialogue()
+        private void PlayUranus2FinalDialogue(int openingLine)
         {
-            NextTriggers.Add(new Trigger(
-                () => Stage.CutsceneManager.HitDialogueBreak,
-                () => Stage.CutsceneManager.PlayDialogueSection(Stage.CutsceneManager.Uranus_OnTheDefensive.GetRange(14, 3), true),
-                "Level 10 Ended dialogue"));
+            // CloseLevel has already stopped the gameplay trigger timer. Keep the
+            // entire terminal conversation in its own dialogue queue instead of
+            // waiting for a mission trigger that can no longer execute.
+            var lines = new List<DialogueLine> { Stage.CutsceneManager.Uranus_OnTheDefensive[openingLine] };
+            lines.AddRange(Stage.CutsceneManager.Uranus_OnTheDefensive.GetRange(14, 3));
+            Stage.CutsceneManager.PlayDialogueSection(lines, true);
         }
 
         private void CancelUranus2Waves(params ScaledTimer[] waves)

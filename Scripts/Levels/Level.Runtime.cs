@@ -70,6 +70,8 @@ namespace Assets.Scripts.Levels
         private readonly List<ScaledTimer> _loopTimers = new List<ScaledTimer>();
         void Update()
         {
+            if (!Stage.IsTraining && !State.GameOver && !IsCampaignPresentationEnding)
+                CheckCompletedCampaignRetreat();
             if (State.GameOver && !State.LevelEnded)
             {
                 LevelOver();

@@ -278,7 +278,18 @@ namespace Assets.Scripts.Scenes
                     AutomaticReconnectTimer.Update();
                 }
 
-                if (ConfigData.Socket.HasClosed && IsSocketManager)
+                // Once the campaign battlefield is closed, its final dialogue and
+                // summary no longer require an open gameplay connection. Continue
+                // reconnecting and flushing queued profile saves in the background.
+                bool endingCampaign = this is Stage endingStage &&
+                    endingStage.PrimaryLevel != null && endingStage.PrimaryLevel.IsCampaignPresentationEnding;
+                if (endingCampaign && IsSocketManager && NetworkDisconnection.IsOpen)
+                {
+                    NetworkDisconnection.Hide();
+                    if (_pausedForNetworkDisconnect) ((Stage)this).PrimaryLevel.UnPause();
+                    _pausedForNetworkDisconnect = false;
+                }
+                if (ConfigData.Socket.HasClosed && IsSocketManager && !endingCampaign)
                 {
                     //Debug.Log($"Updating the AutoReconnect Timer. {AutomaticReconnectTimer.Elapsed} seconds have elapsed");
 

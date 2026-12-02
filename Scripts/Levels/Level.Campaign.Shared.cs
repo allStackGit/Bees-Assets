@@ -21,6 +21,22 @@ namespace Assets.Scripts.Levels
         /// </summary>
         private int _questPoints;
         private bool _lastShipRetreated;
+        private Trigger _campaignRetreatCompletion;
+        public bool IsCampaignPresentationEnding { get; private set; }
+
+        private void CheckCompletedCampaignRetreat()
+        {
+            // The last ship can leave during physics, just before a disconnect pauses
+            // the ordinary mission timer loop. Finish this committed retreat on the
+            // main thread without advancing any unrelated wave or gameplay timers.
+            Trigger completion = _campaignRetreatCompletion;
+            if (completion == null || completion.HasBeenTriggered ||
+                !_lastShipRetreated || !completion.Conditional()) return;
+            _campaignRetreatCompletion = null;
+            Triggers.Remove(completion);
+            NextTriggers.Remove(completion);
+            completion.Action();
+        }
         private bool _hasSeenCarrierIntroIfNeeded;
 
         private void SetTriggers()
@@ -99,6 +115,8 @@ namespace Assets.Scripts.Levels
 
         public void CloseLevel()
         {
+            _campaignRetreatCompletion = null;
+            IsCampaignPresentationEnding = ConfigData.CurrentGameMode == ConfigData.GameModes.Campaign;
             State.CaptureEliminationState();
             Pause();
             CancelTimer(_egg);

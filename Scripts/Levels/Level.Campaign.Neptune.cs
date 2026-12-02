@@ -279,7 +279,7 @@ namespace Assets.Scripts.Levels
                     Stage.CutsceneManager.PlaySingleDialogueLine(Stage.CutsceneManager.Neptune_OfProduction[16], true);
                 },
                 "Level 5 Player losing dialogue"));
-            NextTriggers.Add(new Trigger(
+            _campaignRetreatCompletion = new Trigger(
                 () => State.IsSideKilled(ConfigData.Configuration.UserSide) && _lastShipRetreated,
                 () =>
                 {
@@ -287,7 +287,8 @@ namespace Assets.Scripts.Levels
                     CancelNeptune2Waves(wave1, wave2, wave3, wave4, wave5);
                     Stage.CutsceneManager.PlaySingleDialogueLine(Stage.CutsceneManager.Neptune_OfProduction[17], true);
                 },
-                "Level 5 Player retreating dialogue"));
+                "Level 5 Player retreating dialogue");
+            NextTriggers.Add(_campaignRetreatCompletion);
         }
 
         private List<SavedSquad> BuildNeptune2LateWave(int waveCount)

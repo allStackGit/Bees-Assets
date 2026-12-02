@@ -75,6 +75,9 @@ namespace Assets.Scripts.Levels
         public void SetupLevel()
         {
             StartTime = Time.realtimeSinceStartup;
+            _campaignRetreatCompletion = null;
+            _lastShipRetreated = false;
+            IsCampaignPresentationEnding = false;
             bool isDedicatedRlTraining = global::RlOneVsOneTrainingBootstrap.IsActiveFor(Stage);
             // A headless obstacle-free RL arena keeps the same map prefab, parent and
             // authored borders across episodes. Reuse its active instance instead of
