@@ -6,6 +6,7 @@ const fs=require('node:fs');
 const path=require('node:path');
 const crypto=require('node:crypto');
 const {spawnSync}=require('node:child_process');
+const {validateProgress}=require('./experiment_hub_progress');
 const {prepare: prepareImmutableRuntime,fileHash}=
     require('./experiment_hub_bees_immutable_runtime');
 const {privateKey,brokerPort,identity}=require('./experiment_hub_bees_wan_identity');
@@ -266,6 +267,27 @@ function createBeesRolloutAdapter({
                 flag:'wx',mode:0o600,
             });
             return ['-B',runtime.runner,'--job',frozen];
+        },
+        readProgress(context) {
+            if(context?.project_id!=='bees_rollout'||!UUID.test(String(context.job_id||'')))
+                throw Error('Invalid Bees remote progress identity.');
+            const filename=path.join(artifacts,context.job_id,'progress.json');
+            if(!fs.existsSync(filename))return null;
+            if(fs.realpathSync(filename)!==filename)
+                throw Error('Bees remote progress path is redirected.');
+            const fd=fs.openSync(filename,'r');
+            try {
+                const stat=fs.fstatSync(fd);
+                if(!stat.isFile()||stat.size<1||stat.size>32768)
+                    throw Error('Invalid Bees remote progress size.');
+                const bytes=Buffer.alloc(stat.size);
+                if(fs.readSync(fd,bytes,0,bytes.length,0)!==bytes.length)
+                    throw Error('Bees remote progress changed during reading.');
+                const value=validateProgress(JSON.parse(bytes.toString('utf8')),'bees_rollout');
+                if(value.experiment_id!==context.job_id||value.segment_id!=='simulation')
+                    throw Error('Bees remote progress identity changed.');
+                return value;
+            }finally {fs.closeSync(fd);}
         },
         artifact_export_dir(jobId) {
             if(!UUID.test(String(jobId||'')))throw Error('Invalid Bees remote job ID.');
