@@ -360,6 +360,7 @@ namespace Assets.Scripts.Levels
             _placedFormationSlots.Clear();
             _shouldChase = false;
             Destination = Vector2.zero;
+            _formationForward = Vector2.up;
             IsDead = false;
             CurrentSpeed = 0;
             CommandQueueEmptyAction = null;

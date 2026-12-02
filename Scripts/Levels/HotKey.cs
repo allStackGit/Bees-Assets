@@ -67,7 +67,7 @@ namespace Assets.Scripts.Levels
             MakeKeyString();
         }
 
-        private static bool IsEditingTextField()
+        internal static bool IsEditingTextField()
         {
             EventSystem eventSystem = EventSystem.current;
             if (eventSystem == null || eventSystem.currentSelectedGameObject == null)

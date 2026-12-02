@@ -123,7 +123,7 @@ namespace Assets.Scripts.Levels
                     case "Select Entire Fleet":
                         hotKey.SetAction(() => Level.State.SelectSquads(
                             Level.State.GetSquadsBySide(ConfigData.Configuration.UserSide)
-                                .Where(squad => squad != null && squad.CanBeSelected()).ToList()));
+                                .Where(squad => squad != null && squad.IsUserControlled && squad.CanAcceptUserInput).ToList()));
                         break;
                     case "Increase Game Speed":
                         hotKey.SetAction(() => Stage.Menus.StepGameSpeed(1));
@@ -169,16 +169,11 @@ namespace Assets.Scripts.Levels
                         hotKey.SetAction(() => Stage.Menus.ToggleMiniMapDisplay());
                         break;
                     case "Move Camera Up":
-                        hotKey.SetAction(() => ScrollUp());
-                        break;
                     case "Move Camera Right":
-                        hotKey.SetAction(() => ScrollRight());
-                        break;
                     case "Move Camera Down":
-                        hotKey.SetAction(() => ScrollDown());
-                        break;
                     case "Move Camera Left":
-                        hotKey.SetAction(() => ScrollLeft());
+                        // Camera chords are evaluated together, below, rather than as
+                        // mutually exclusive gameplay commands.
                         break;
                 }
             });
@@ -466,6 +461,7 @@ namespace Assets.Scripts.Levels
             _checkActions_mouseScrollSpeed = Stage.ScrollSpeed * 20 * Time.deltaTime;
             foreach (HotKey hotKey in _hotKeys)
             {
+                if (IsCameraHotKey(hotKey)) continue;
                 if (hotKey.Name == "Open Menu" || !Level.State.IsPaused)
                     hotKey.CheckInput();
                 else if (hotKey.CheckInputRelease())
@@ -475,6 +471,7 @@ namespace Assets.Scripts.Levels
 
             if (!Level.State.IsPaused)
             {
+                MoveCameraWithHotKeys();
                 CheckClickCollision();
 
                 if (_selectingGuardTarget && _rightMouseButtonUp)
@@ -518,6 +515,41 @@ namespace Assets.Scripts.Levels
                     else if (_mouseAtBottomEdge) ScrollDown(_checkActions_mouseScrollSpeed);
                 }
             }
+        }
+
+        private static bool IsCameraHotKey(HotKey key) =>
+            key.Name == "Move Camera Up" || key.Name == "Move Camera Down" ||
+            key.Name == "Move Camera Left" || key.Name == "Move Camera Right";
+
+        private void MoveCameraWithHotKeys()
+        {
+            if (HotKey.IsEditingTextField() || !Input.anyKey || !Application.isFocused) return;
+            List<KeyCode> pressed = Utilities.GetAllKeys();
+            if (pressed.Count == 0) return;
+
+            // Combine every complete camera chord, but reject unmatched keys. Thus
+            // W+A pans diagonally without turning Shift+W into a camera command.
+            var consumed = new HashSet<KeyCode>();
+            Vector2 direction = Vector2.zero;
+            foreach (HotKey key in _hotKeys)
+            {
+                if (!IsCameraHotKey(key) || key.Keys.Count == 0 ||
+                    !key.Keys.All(pressed.Contains)) continue;
+                consumed.UnionWith(key.Keys);
+                switch (key.Name)
+                {
+                    case "Move Camera Up": direction.y += 1; break;
+                    case "Move Camera Down": direction.y -= 1; break;
+                    case "Move Camera Left": direction.x -= 1; break;
+                    case "Move Camera Right": direction.x += 1; break;
+                }
+            }
+            if (direction == Vector2.zero || !pressed.All(consumed.Contains)) return;
+            // Preserve the previous approximately 50 Hz keyboard-scroll rate,
+            // independent of the number of pressed directions or render rate.
+            Vector2 delta = direction.normalized * (Stage.ScrollSpeed * 50f * Time.unscaledDeltaTime);
+            Stage.Camera.transform.position += new Vector3(delta.x, delta.y, 0);
+            MaintainScrollBoundary();
         }
 
         public Vector2 GetMousePosition() => _mousePosition;
@@ -629,16 +661,50 @@ namespace Assets.Scripts.Levels
         private void MoveSquads(Vector2 targetPosition)
         {
             _moveSquads_selectedSquads = Level.State.GetSelectedSquads().Where(s => !s.IsLockedOn && s.CanAcceptUserInput).ToList();
-            if (_moveSquads_selectedSquads.Count > 0)
+            if (_moveSquads_selectedSquads.Count == 0) return;
+            _moveSquads_localized = targetPosition - Level.GetPosition();
+            Vector2 center = Vector2.zero;
+            foreach (Squad squad in _moveSquads_selectedSquads) center += squad.GetPosition();
+            center /= _moveSquads_selectedSquads.Count;
+            Vector2 travel = _moveSquads_localized - center;
+            Vector2 lateral = travel.sqrMagnitude > 0.01f
+                ? new Vector2(travel.y, -travel.x).normalized : Vector2.right;
+            Vector2 target = Level.ForceBounds(_moveSquads_localized);
+            // At a map edge, arrange the group along the edge. In particular,
+            // a retreat-zone click must not spread squads back into the map.
+            float edge = 25f;
+            if (target.x <= Level.MinX + edge || target.x >= Level.MaxX - edge)
+                lateral = Vector2.up;
+            else if (target.y <= Level.MinY + edge || target.y >= Level.MaxY - edge)
+                lateral = Vector2.right;
+
+            var ordered = _moveSquads_selectedSquads
+                .OrderBy(s => Vector2.Dot(s.GetPosition(), lateral)).ThenBy(s => s.ItemId).ToList();
+            var radii = ordered.Select(s => s.GetFormationRadius()).ToArray();
+            float length = radii.Sum(r => r * 2f) + Mathf.Max(0, ordered.Count - 1) * 2f;
+            float cursor = -length * .5f;
+            // Translate and, only if the map cannot accommodate the full line,
+            // compress the entire set of centres instead of clamping each to
+            // the same boundary point.
+            Vector2 first = lateral * (-length * .5f + radii[0]);
+            Vector2 last = lateral * (length * .5f - radii[radii.Length - 1]);
+            Vector2 low = Vector2.Min(first, last);
+            Vector2 high = Vector2.Max(first, last);
+            float scale = 1f;
+            if (high.x - low.x > 0f) scale = Mathf.Min(scale, (Level.MaxX - Level.MinX) / (high.x - low.x));
+            if (high.y - low.y > 0f) scale = Mathf.Min(scale, (Level.MaxY - Level.MinY) / (high.y - low.y));
+            scale = Mathf.Clamp01(scale);
+            target.x = Mathf.Clamp(target.x, Level.MinX - low.x * scale, Level.MaxX - high.x * scale);
+            target.y = Mathf.Clamp(target.y, Level.MinY - low.y * scale, Level.MaxY - high.y * scale);
+
+            for (int i = 0; i < ordered.Count; i++)
             {
-                _moveSquads_localized = targetPosition - Level.GetPosition();
-                Level.RecordSimulationInput("user-move", $"{string.Join(",", _moveSquads_selectedSquads.Select(squad => squad.ItemId))}|{_moveSquads_localized.x:R}|{_moveSquads_localized.y:R}");
-            }
-            for (_moveSquads_i = 0; _moveSquads_i < _moveSquads_selectedSquads.Count; _moveSquads_i++)
-            {
-                _moveSquads_localized = targetPosition - Level.GetPosition();
-                _moveSquads_selectedSquads[_moveSquads_i].FinalizeUserCommand();
-                _moveSquads_selectedSquads[_moveSquads_i].Move(_moveSquads_localized);
+                Squad squad = ordered[i];
+                Vector2 destination = Level.ForceBounds(target + lateral * ((cursor + radii[i]) * scale));
+                cursor += radii[i] * 2f + 2f;
+                Level.RecordSimulationInput("user-move", $"{squad.ItemId}|{destination.x:R}|{destination.y:R}");
+                squad.FinalizeUserCommand();
+                squad.Move(destination);
             }
         }
 

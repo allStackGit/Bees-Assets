@@ -8,6 +8,29 @@ namespace Assets.Scripts.Levels
     {
         private const int FormationCompressionSteps = 20;
         private Vector2 _center;
+        // Formation offsets remain in the authored frame, with +Y forward.
+        // Keep the heading across repeated command updates and pooled lifecycles.
+        private Vector2 _formationForward = Vector2.up;
+
+        private Vector2 RotateFormationOffset(Vector2 offset)
+        {
+            Vector2 right = new Vector2(_formationForward.y, -_formationForward.x);
+            return right * offset.x + _formationForward * offset.y;
+        }
+
+        private Vector2 ToFormationOffset(Vector2 offset)
+        {
+            Vector2 right = new Vector2(_formationForward.y, -_formationForward.x);
+            return new Vector2(Vector2.Dot(offset, right), Vector2.Dot(offset, _formationForward));
+        }
+
+        public float GetFormationRadius()
+        {
+            float radius = 1f;
+            foreach (Ship ship in GetShips())
+                radius = Mathf.Max(radius, ship.OffsetFromCenter.magnitude + ship.GetSize().magnitude * .5f);
+            return radius;
+        }
         private bool _preserveAuthoredOffsetsOnNextSetOffsets;
         private readonly List<Ship> _mobileShipsForMovement = new List<Ship>();
 
@@ -24,7 +47,7 @@ namespace Assets.Scripts.Levels
             _tempShips = GetShips();
             foreach (Ship ship in _tempShips)
             {
-                ship.OffsetFromCenter = new Vector2(ship.GetX() - _center.x, ship.GetY() - _center.y);
+                ship.OffsetFromCenter = ToFormationOffset(new Vector2(ship.GetX() - _center.x, ship.GetY() - _center.y));
             }
         }
 
@@ -174,6 +197,14 @@ namespace Assets.Scripts.Levels
             }
 
             Vector2 formationCenter = Level.ForceBounds(destination);
+            Vector2 previousForward = _formationForward;
+            Vector2 travel = formationCenter - GetCenterPoint();
+            // Near arrival a tiny tracked-target update must not reverse or spin
+            // the formation just because its center has overshot by a few units.
+            float headingThreshold = Mathf.Max(2f, GetFormationRadius() * .25f);
+            if ((formationCenter - Destination).sqrMagnitude > 0.01f &&
+                travel.sqrMagnitude > headingThreshold * headingThreshold)
+                _formationForward = travel.normalized;
             float formationCompression = 1f;
 
             if (Level.HasObstacles && _mobileShipsForMovement.Count > 0 &&
@@ -182,6 +213,7 @@ namespace Assets.Scripts.Levels
                 if (!Level.Pathfinder.TryFindNearestValidDestination(formationCenter, largestClearance, out formationCenter) ||
                     !TryGetFormationCompression(formationCenter, _mobileShipsForMovement, out formationCompression))
                 {
+                    _formationForward = previousForward;
                     return;
                 }
             }
@@ -189,7 +221,7 @@ namespace Assets.Scripts.Levels
             for (int i = 0; i < _mobileShipsForMovement.Count; i++)
             {
                 Ship ship = _mobileShipsForMovement[i];
-                Vector2 shipDestination = Level.ForceBounds(formationCenter + (ship.OffsetFromCenter * formationCompression));
+                Vector2 shipDestination = Level.ForceBounds(formationCenter + RotateFormationOffset(ship.OffsetFromCenter * formationCompression));
                 if (trackedDestination)
                 {
                     ship.MoveToTrackedPoint(shipDestination);
@@ -211,7 +243,7 @@ namespace Assets.Scripts.Levels
                 for (int shipIndex = 0; shipIndex < ships.Count; shipIndex++)
                 {
                     Ship ship = ships[shipIndex];
-                    Vector2 candidate = Level.ForceBounds(formationCenter + (ship.OffsetFromCenter * candidateCompression));
+                    Vector2 candidate = Level.ForceBounds(formationCenter + RotateFormationOffset(ship.OffsetFromCenter * candidateCompression));
                     if (!Level.Pathfinder.CanOccupyDestination(candidate, ship.GetClearance()))
                     {
                         allDestinationsValid = false;
