@@ -14,6 +14,9 @@ pub(super) struct HealRun {
     pending: VecDeque<i64>,
     /// Exactly the ships holding CombatWorld reservations.
     assigned: HashMap<i64, i64>,
+    /// Exhausted routes are excluded for the remainder of this command.
+    #[serde(default)]
+    blocked_hives: HashSet<(i64, i64)>,
     /// Previously owned by the same squad command during replacement.
     /// Failed activation may not steal that command's Beehive slots.
     borrowed_at_start: HashSet<i64>,
@@ -93,6 +96,7 @@ impl HealRun {
             hives: hives.into_iter().map(|(id, _)| id).collect(),
             pending: candidates.into_iter().map(|(id, _)| id).collect(),
             assigned: HashMap::new(),
+            blocked_hives: HashSet::new(),
             borrowed_at_start: HashSet::new(),
             waiting: Vec::new(),
             healing: Vec::new(),
@@ -108,7 +112,8 @@ impl HealRun {
             // its existing slot while this replacement is validated.
             run.pending.retain(|&id| {
                 if let Some(&hive) = previous.assigned.get(&id).filter(|&&hive|
-                    seen.contains(&hive) && world.reserved_healing_beehive(id) == Some(hive)) {
+                    seen.contains(&hive) && world.reserved_healing_beehive(id) == Some(hive) &&
+                    (run.members[&id].mobile || world.ship_touches_beehive_healing_zone(id, hive))) {
                     run.assigned.insert(id, hive);
                     run.borrowed_at_start.insert(id);
                     run.waiting.push(id);
@@ -138,9 +143,16 @@ impl HealRun {
     fn assign_slots(&mut self, world: &mut CombatWorld)
         -> Result<(), GameCommandError>
     {
+        let members = &self.members;
+        let blocked_hives = &self.blocked_hives;
+        let can_use_hive = |world: &CombatWorld, id, hive| {
+            id != hive && ((members.get(&id).is_some_and(|member| member.mobile) &&
+                !blocked_hives.contains(&(id, hive))) ||
+                world.ship_touches_beehive_healing_zone(id, hive))
+        };
         self.pending.retain(|&id|
             !self.assigned.contains_key(&id) &&
-            self.hives.iter().any(|&hive| hive != id) &&
+            self.hives.iter().any(|&hive| can_use_hive(world, id, hive)) &&
             world.ship(id).is_some_and(|ship|
                 !ship.vitals.is_dead() && ship.vitals.health() < ship.vitals.max_health()));
         for &hive in &self.hives {
@@ -150,7 +162,7 @@ impl HealRun {
                 let id = self.pending[index];
                 // A reservation owned by a different command can block
                 // this ship without blocking everyone behind it.
-                if id == hive || world.reserved_healing_beehive(id).is_some() {
+                if !can_use_hive(world, id, hive) || world.reserved_healing_beehive(id).is_some() {
                     index += 1;
                     continue;
                 }
@@ -207,6 +219,32 @@ impl HealRun {
                 self.cleanup_scratch.push((id, false));
             }
         }
+        self.release_unavailable_assignments(world);
+    }
+
+    pub(super) fn blocked_route_count(&self) -> u64 {
+        self.blocked_hives.len() as u64
+    }
+
+    fn release_blocked_routes(&mut self, world: &mut CombatWorld) {
+        self.cleanup_scratch.clear();
+        for &id in &self.waiting {
+            let hive = self.assigned[&id];
+            // Arrival registration already ran. An immobile ship restored
+            // outside its assigned zone cannot travel to claim this slot.
+            if !self.members[&id].mobile {
+                self.cleanup_scratch.push((id, true));
+            } else if world.ship_body(hive).is_some_and(|body|
+                world.ship_game_route_unavailable_at(id, body.motion.position))
+            {
+                self.blocked_hives.insert((id, hive));
+                self.cleanup_scratch.push((id, true));
+            }
+        }
+        self.release_unavailable_assignments(world);
+    }
+
+    fn release_unavailable_assignments(&mut self, world: &mut CombatWorld) {
         self.released_scratch.clear();
         for &(id, requeue) in &self.cleanup_scratch {
             if let Some(hive) = self.assigned.remove(&id) {
@@ -340,6 +378,7 @@ impl HealRun {
             if self.hives.is_empty() {
                 return Ok((Some(CommandFinishCause::HealingBeehivesDestroyed), callbacks));
             }
+            self.release_blocked_routes(world);
             self.move_waiting(world)?;
             self.assign_slots(world)?;
             command_poll.as_mut().expect("poll timer exists").finish_update(due);

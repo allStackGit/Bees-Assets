@@ -3919,6 +3919,15 @@ impl CombatWorld {
         self.game_ship_steering.get(&ship_id).is_some_and(|steering| steering.route_unavailable())
     }
 
+    /// A moving target can leave the destination of an exhausted route.
+    pub fn ship_game_route_unavailable_at(&self, ship_id: i64, destination: Vec2) -> bool {
+        self.ship_game_route_unavailable(ship_id) &&
+            !self.ship_has_pending_game_destination(ship_id) &&
+            self.latest_game_point_orders.get(&ship_id).is_some_and(|&order|
+                self.ship_bounded_destination(ship_id, order) ==
+                self.ship_bounded_destination(ship_id, GamePointOrder { destination, ..order }))
+    }
+
     pub fn claim_next_path_job(&mut self) -> Option<NavigationRequest> {
         self.navigation_requests.next()
     }

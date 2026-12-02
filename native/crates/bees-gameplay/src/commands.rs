@@ -523,6 +523,9 @@ pub struct CommandMeasurements {
     pub healing_actions: u64,
     #[serde(default)]
     pub healing_reservations_reused: u64,
+    /// Distinct ship-to-Beehive routes that exhausted retries during Heal.
+    #[serde(default)]
+    pub healing_blocked_routes_released: u64,
     pub healing_tsv: u64,
     pub scouting_beacons_dropped: u64,
     pub scouting_first_sightings: u64,
@@ -2170,6 +2173,7 @@ impl NativeSquadCommandDirector {
             }
             if let Some(heal) = command.heal.as_mut() {
                 let before_tsv = heal.earned_tsv;
+                let before_blocked_routes = heal.blocked_route_count();
                 let before_events = world.events().len();
                 let (mut finished, callbacks) = heal.advance(
                     world, &mut command.command_poll, dt,
@@ -2177,6 +2181,8 @@ impl NativeSquadCommandDirector {
                 self.measurements.command_timer_callbacks += callbacks;
                 let healed = heal.earned_tsv.saturating_sub(before_tsv);
                 self.measurements.healing_tsv += healed as u64;
+                self.measurements.healing_blocked_routes_released +=
+                    heal.blocked_route_count() - before_blocked_routes;
                 self.measurements.healing_actions += world.events()[before_events..]
                     .iter().filter(|event| matches!(
                         event, bees_sim::combat_world::CombatEvent::CapabilityHealed { .. }
