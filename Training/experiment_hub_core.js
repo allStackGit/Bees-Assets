@@ -20,7 +20,7 @@ const {EvaluationHistory}=require('./experiment_hub_evaluation_history');
 const {validateCatalog,supportsDesign}=require('./experiment_hub_design_fields');
 const {validateEnvironmentArgs}=require('./experiment_hub_bees_environment');
 const beesTrainerSettings=require('./experiment_hub_bees_hyperparameters');
-const {gameplayMetrics,withoutRaw,pooledGameplayMetrics,intervalMetrics}=require('./experiment_hub_bees_gameplay_metrics');
+const {gameplayMetrics,withoutRaw,withoutGameplay,pooledGameplayMetrics}=require('./experiment_hub_bees_gameplay_metrics');
 const {ObservationArchive}=require('./experiment_hub_observations');
 const {ThroughputHistory}=require('./experiment_hub_throughput');
 function supportsJobRuntime(machine,job) {
@@ -2768,7 +2768,19 @@ class ExperimentHub {
             const age=observedAt-Date.parse(observed?.at||'');
             const live=observed&&machine?.status==='connected'&&
                 age>=0&&age<AGENT_HEARTBEAT_TTL_MS?observed:null;
-            return {...job,live_execution:live};
+            if(!['bees_native','bees_rollout'].includes(job.project_id))
+                return {...job,live_execution:live};
+            // Raw sufficient statistics are internal to the history and
+            // source archives, not user-facing progress or selectable metrics.
+            const {bees_gameplay,...displayLive}=live||{};
+            let final=job.final_progress;
+            if(final) {
+                const latest=this.progressHistory.latestBees(job.id);
+                const matched=latest?.source_modified_at===final.source_modified_at;
+                final={...final,metrics:matched?latest.metrics:withoutGameplay(final.metrics),
+                    ...(matched&&latest.metric_weights?{metric_weights:latest.metric_weights}:{})};
+            }
+            return {...job,final_progress:final,live_execution:live?displayLive:null};
         });
         snapshot.reservations = snapshot.reservations.map(lease => ({
             ...lease,
@@ -6828,7 +6840,7 @@ class ExperimentHub {
                             const telemetry=this.executionTelemetry.get(actor.id);
                             if(!actor.dispatch_id||telemetry?.dispatch_id!==actor.dispatch_id||
                                 !telemetry.bees_gameplay)continue;
-                            const age=received-Date.parse(telemetry.at);
+                            const age=received-telemetry.bees_gameplay.received_ms;
                             if(age>=0&&age<AGENT_HEARTBEAT_TTL_MS&&
                                 ['running','stop_requested','finished','stopped'].includes(telemetry.state))
                                 sources.push({id:actor.dispatch_id,metrics:telemetry.bees_gameplay.metrics});
@@ -6863,17 +6875,20 @@ class ExperimentHub {
                 process_tasks:item.process_tasks??null,
                 progress:progressAccepted?(()=>{
                     if(!['bees_native','bees_rollout'].includes(job.project_id))return chartProgress;
-                    const raw=gameplayMetrics(chartProgress.metrics);
-                    const prior=previousTelemetry?.bees_chart_raw||null;
-                    const measured=intervalMetrics(raw,prior);
-                    return {...chartProgress,metrics:{...withoutRaw(chartProgress.metrics),...measured.metrics}};
+                    const latest=this.progressHistory.latestBees(job.id);
+                    return {...chartProgress,metrics:latest?.metrics||withoutGameplay(chartProgress.metrics),
+                        ...(latest?.metric_weights?{metric_weights:latest.metric_weights}:{})};
                 })():previousProgress,
-                ...(['bees_native','bees_rollout'].includes(job.project_id)&&progressAccepted?
-                    {bees_chart_raw:gameplayMetrics(chartProgress.metrics).bees_raw_epoch?
-                        gameplayMetrics(chartProgress.metrics):previousTelemetry?.bees_chart_raw}:{}),
-                ...(['bees_native','bees_rollout'].includes(job.project_id)&&progress?
-                    {bees_gameplay:{source_modified_at:progress.source_modified_at,
-                        metrics:gameplayMetrics(progress.metrics)}}:{}),
+                ...(['bees_native','bees_rollout'].includes(job.project_id)?(()=>{
+                    const prior=previousTelemetry?.dispatch_id===item.dispatch_id?
+                        previousTelemetry.bees_gameplay:null;
+                    const raw=gameplayMetrics(progress?.metrics);
+                    if(raw.bees_raw_epoch&&(!prior||
+                        Date.parse(progress.source_modified_at)>Date.parse(prior.source_modified_at)))
+                        return {bees_gameplay:{source_modified_at:progress.source_modified_at,
+                            received_ms:received,metrics:raw}};
+                    return prior?{bees_gameplay:prior}:{};
+                })():{}),
                 progress_issue:item.progress_issue||null,
                 evaluation:evaluation||previousTelemetry?.evaluation||null,
                 evaluation_issue:evaluationIssue,
