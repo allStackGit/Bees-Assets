@@ -60,6 +60,8 @@ pub struct GameShipSteering {
     target_direction: Option<f32>,
     deferred_direct_destination: Option<Vec2>,
     path_failures: u8,
+    #[serde(default)]
+    route_unavailable: bool,
     failed_path_retry_timer: Option<ScaledTimer>,
     /// One-second tracked A* repath gate, using the same scaled fixed step.
     tracked_replan_wait_seconds: f32,
@@ -85,6 +87,8 @@ impl GameShipSteering {
         self.next_waypoints.iter().all(|point| point.is_finite()) &&
         self.target_direction.is_none_or(|angle| angle.is_finite()) &&
         self.deferred_direct_destination.is_none_or(|point| point.is_finite()) &&
+        self.path_failures <= 5 &&
+        (!self.route_unavailable || self.failed_path_retry_timer.is_none()) &&
         self.failed_path_retry_timer.is_none_or(|timer| timer.valid_recovery()) &&
         self.tracked_replan_wait_seconds.is_finite() &&
         self.tracked_replan_wait_seconds >= 0.0 &&
@@ -99,7 +103,7 @@ impl GameShipSteering {
             is_following_path: false, remaining_egress_waypoints: 0,
             next_waypoints: VecDeque::new(), target_direction: None,
             deferred_direct_destination: None,
-            path_failures: 0, failed_path_retry_timer: None,
+            path_failures: 0, route_unavailable: false, failed_path_retry_timer: None,
             tracked_replan_wait_seconds: 0.0,
             velocity_speed: None, movement_flare_bank: None,
             _legacy_pursuit_speeds: serde::de::IgnoredAny,
@@ -157,7 +161,7 @@ impl GameShipSteering {
         self.target_direction = None;
         self.deferred_direct_destination = None;
         self.failed_path_retry_timer = None;
-        self.path_failures = 0;
+        self.clear_path_failure_history();
         motion.target_coordinates = destination;
         motion.has_target_coordinates = true;
         true
@@ -185,6 +189,7 @@ impl GameShipSteering {
         self.final_destination = None;
         self.deferred_direct_destination = None;
         self.failed_path_retry_timer = None;
+        self.clear_path_failure_history();
         self.remaining_egress_waypoints = 0;
         self.is_following_path = false;
         self.clear_tracked_replan();
@@ -205,8 +210,11 @@ impl GameShipSteering {
     /// policy. Clear only orders issued through this gameplay route
     /// controller, not arbitrary RL movement/target state.
     pub fn has_game_order(&self) -> bool {
+        self.target_direction.is_some() || self.has_point_order()
+    }
+
+    pub(crate) fn has_point_order(&self) -> bool {
         self.final_destination.is_some() ||
-            self.target_direction.is_some() ||
             self.deferred_direct_destination.is_some() ||
             self.is_following_path ||
             self.failed_path_retry_timer.is_some() ||
@@ -248,7 +256,7 @@ impl GameShipSteering {
         self.target_direction = None;
         self.deferred_direct_destination = None;
         self.failed_path_retry_timer = None;
-        self.path_failures = 0;
+        self.clear_path_failure_history();
         self.skip_close_waypoints(motion.position);
         self.advance_waypoint(motion);
         true
@@ -257,14 +265,27 @@ impl GameShipSteering {
     /// Unity MergePathfindingPaths retries failed routes at most five
     /// times, separated by two seconds of ScaledTimer simulation time.
     pub fn failed_path(&mut self, motion: &mut ShipMotion) -> bool {
+        let prior_failures = self.path_failures;
         self.stop(motion);
-        if self.path_failures >= 5 {
-            self.path_failures = 0;
+        if prior_failures >= 5 {
+            self.route_unavailable = true;
             return false;
         }
-        self.path_failures += 1;
+        self.path_failures = prior_failures + 1;
         self.failed_path_retry_timer = Some(ScaledTimer::new(2.0, false, false));
         true
+    }
+
+    pub(crate) fn mark_route_unavailable(&mut self, motion: &mut ShipMotion) {
+        self.stop(motion);
+        self.route_unavailable = true;
+    }
+
+    pub(crate) fn route_unavailable(&self) -> bool { self.route_unavailable }
+
+    pub(crate) fn clear_path_failure_history(&mut self) {
+        self.path_failures = 0;
+        self.route_unavailable = false;
     }
 
     /// Returns true once on strict elapsed >2s; the Level re-runs

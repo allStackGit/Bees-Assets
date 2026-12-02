@@ -3496,13 +3496,9 @@ impl CombatWorld {
             } else { order.position_in_bounds(origin) }
         } else { false };
         if in_bounds {
-            let target = self.physics.ships()[index].motion.target_coordinates;
-            if !order.newly_found_obstacle &&
-                (destination - target).length_squared() < 1.5 * 1.5 {
-                if active_path.is_some() {
-                    self.navigation_requests.invalidate(ship_id)?;
-                    self.latest_game_point_orders.insert(ship_id, order);
-                }
+            let motion = &self.physics.ships()[index].motion;
+            if !order.newly_found_obstacle && motion.has_target_coordinates &&
+                (destination - motion.target_coordinates).length_squared() < 1.5 * 1.5 {
                 return Ok(GamePointOrderResult::Unchanged);
             }
             if order.newly_found_obstacle ||
@@ -3827,16 +3823,21 @@ impl CombatWorld {
                 position = geometry.force_bounds(position);
             }
         }
+        let continues_retry = self.latest_game_point_orders.get(&ship_id)
+            .is_some_and(|&order| self.ship_bounded_destination(ship_id, order) == destination);
         let disposition = self.navigation_requests.request(
             ship_id, position, destination, ship_clearance,
             newly_found_obstacle,
         )?;
-        if matches!(disposition,
-            NavigationRequestDisposition::Queued |
-            NavigationRequestDisposition::UpdatedQueued
-        ) {
+        if disposition != NavigationRequestDisposition::Unchanged {
             if let Some(steering) = self.game_ship_steering.get_mut(&ship_id) {
-                steering.await_path(&mut self.physics.ships_mut()[index].motion);
+                if !continues_retry || steering.route_unavailable() {
+                    steering.clear_path_failure_history();
+                }
+                if matches!(disposition, NavigationRequestDisposition::Queued |
+                    NavigationRequestDisposition::UpdatedQueued) {
+                    steering.await_path(&mut self.physics.ships_mut()[index].motion);
+                }
             }
         }
         Ok(disposition)
@@ -3877,11 +3878,20 @@ impl CombatWorld {
     /// either state as pending movement so mission scripts cannot
     /// prematurely overwrite a reinforcement's real entry order.
     pub fn ship_has_pending_game_movement(&self, ship_id: i64) -> bool {
-        self.navigation_requests.is_pathfinding(ship_id) ||
+        self.ship_has_pending_game_destination(ship_id) || self.game_ship_steering.get(&ship_id)
+            .is_some_and(|steering| steering.has_direction_order())
+    }
+
+    pub fn ship_has_pending_game_destination(&self, ship_id: i64) -> bool {
+        self.pending_game_point_orders.contains_key(&ship_id) ||
+            self.navigation_requests.is_pathfinding(ship_id) ||
             self.game_ship_steering.get(&ship_id)
-                .is_some_and(|steering| steering.has_game_order()) ||
-            self.ship_body(ship_id)
-                .is_some_and(|body| body.motion.has_target_coordinates)
+                .is_some_and(|steering| steering.has_point_order()) ||
+            self.ship_body(ship_id).is_some_and(|body| body.motion.has_target_coordinates)
+    }
+
+    pub fn ship_game_route_unavailable(&self, ship_id: i64) -> bool {
+        self.game_ship_steering.get(&ship_id).is_some_and(|steering| steering.route_unavailable())
     }
 
     pub fn claim_next_path_job(&mut self) -> Option<NavigationRequest> {
@@ -3972,7 +3982,7 @@ impl CombatWorld {
                     if may_retry {
                         steering.failed_path(motion);
                     } else {
-                        steering.stop(motion);
+                        steering.mark_route_unavailable(motion);
                     }
                 }
             }

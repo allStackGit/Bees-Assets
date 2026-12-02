@@ -2015,7 +2015,7 @@ where
                                 matches!(order.selection.origin(), NativeCommandOrigin::Local(identity)
                                     if identity.source == NativeLocalCommandSource::Scripted) &&
                                 matches!(order.cause, CommandFinishCause::ReachedSpecifiedDestination |
-                                    CommandFinishCause::Timeout))
+                                    CommandFinishCause::MovementRouteUnavailable | CommandFinishCause::Timeout))
                             .map(|order| (scout, order.cause))
                     });
                 match withdrawal_finished {

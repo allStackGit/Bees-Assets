@@ -294,6 +294,7 @@ pub enum CommandFinishCause {
     ReachedRandomDestination,
     ReachedSpecifiedDestination,
     ReachedRetreatDestination,
+    MovementRouteUnavailable,
     AlreadySafe,
     FriendlyGone,
     GuardTargetGone,
@@ -462,6 +463,7 @@ struct ActiveNativeCommand {
     /// Authoritative game-owned member snapshot at command issue.
     /// The Level must retire/reissue on squad composition changes.
     member_ids: Vec<i64>,
+    movement_route_unavailable: bool,
 }
 
 impl ActiveNativeCommand {
@@ -485,6 +487,8 @@ pub struct CommandMeasurements {
     /// Successful Guard writes to the source squad's CurrentSpeed.
     #[serde(default)]
     pub guard_speed_changes: u64,
+    #[serde(default)]
+    pub movement_routes_unavailable: u64,
     /// Authoritative Aggressive Level snapshots requested, including
     /// per-ship coroutine resumes. A reused due-timer snapshot counts once.
     pub aggressive_snapshot_requests: u64,
@@ -559,6 +563,8 @@ struct ActiveCommandCheckpoint {
     scouting: Option<ScoutingRun>,
     full_retreat: Option<FullRetreatRun>,
     member_ids: Vec<i64>,
+    #[serde(default)]
+    movement_route_unavailable: bool,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -605,6 +611,7 @@ impl ActiveCommandCheckpoint {
             scouting: command.scouting.clone(),
             full_retreat: command.full_retreat.clone(),
             member_ids: command.member_ids.clone(),
+            movement_route_unavailable: command.movement_route_unavailable,
         }
     }
 
@@ -685,6 +692,7 @@ impl ActiveCommandCheckpoint {
             scouting: self.scouting,
             full_retreat: self.full_retreat,
             member_ids: self.member_ids,
+            movement_route_unavailable: self.movement_route_unavailable,
         };
         Ok((owner, command))
     }
@@ -1874,6 +1882,8 @@ impl NativeSquadCommandDirector {
             scouting,
             full_retreat,
             member_ids: squad.members.iter().map(|m| m.ship_id).collect(),
+            movement_route_unavailable: !issued_move && matches!(selection.local_command,
+                LocalCommandKind::MoveToPoint | LocalCommandKind::MoveToRandom | LocalCommandKind::Retreat),
             selection,
         };
         // Guard's SetFinalize sets the outgoing squad's CurrentSpeed to MaxSpeed.
@@ -2486,17 +2496,10 @@ impl NativeSquadCommandDirector {
                             finished_by_poll = true;
                         }
                     } else {
-                        // Unity Ship.HasReachedDestination means exactly
-                        // !HasTargetCoordinates (not "velocity nearly zero").
-                        let all_arrived = command.member_ids.iter().all(|id| {
-                            world.ship_body(*id).is_some_and(|ship| ship.active &&
-                                if command.selection.local_command == LocalCommandKind::MoveToPoint {
-                                    !world.ship_has_pending_game_movement(*id)
-                                } else {
-                                    !ship.motion.has_target_coordinates
-                                })
-                        });
-                        if all_arrived {
+                        let orders_finished = command.movement_route_unavailable ||
+                            command.member_ids.iter().all(|&id|
+                                !world.ship_has_pending_game_destination(id));
+                        if orders_finished {
                             if let Some(route) = command.patrol.as_mut() {
                                 // Rotate before moving, matching Unity Patrol.
                                 // A blocked formation still advances the route.
@@ -2507,7 +2510,12 @@ impl NativeSquadCommandDirector {
                                 )?;
                                 route.current = next;
                             } else {
+                                let route_unavailable = command.movement_route_unavailable ||
+                                    command.member_ids.iter().any(|&id|
+                                        world.ship_game_route_unavailable(id));
+                                self.measurements.movement_routes_unavailable += u64::from(route_unavailable);
                                 let cause = match command.selection.local_command {
+                                    _ if route_unavailable => CommandFinishCause::MovementRouteUnavailable,
                                     LocalCommandKind::Retreat =>
                                         CommandFinishCause::ReachedRetreatDestination,
                                     LocalCommandKind::MoveToPoint =>
