@@ -648,7 +648,8 @@ impl ActiveCommandCheckpoint {
             (self.mining.is_some() && kind != LocalCommandKind::Mining) ||
             (self.heal.is_some() && kind != LocalCommandKind::Heal) ||
             (self.scouting.is_some() && kind != LocalCommandKind::Scouting) ||
-            (self.full_retreat.is_some() && kind != LocalCommandKind::FullRetreat)
+            self.full_retreat.as_ref().is_some_and(|run|
+                kind != LocalCommandKind::FullRetreat || !run.valid_recovery())
         {
             return Err(GameCommandError::InvalidCombatSnapshot);
         }

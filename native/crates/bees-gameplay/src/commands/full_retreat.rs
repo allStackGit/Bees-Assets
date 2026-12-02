@@ -21,6 +21,10 @@ pub(super) struct FullRetreatRun {
     /// Preserves source squad registration order; a ship remains listed
     /// until the next authoritative fixed tick actually retires it.
     participants: Vec<i64>,
+    /// Arrival order is local to each command even when several squads
+    /// use the same gate. Older checkpoints only stored the contact set.
+    #[serde(default)]
+    waiting_arrivals: Option<Vec<i64>>,
     warp_poll: ScaledTimer,
     /// Warp event settlement is idempotent across delivery boundaries.
     accounted_warps: HashSet<i64>,
@@ -95,8 +99,14 @@ impl FullRetreatRun {
                 world.game_warp_participant_waiting(id, gate_id) ||
                 world.game_ship_touches_warp_gate(id, gate_id)));
         }
-        let run = Self {
+        let waiting_arrivals = previous.filter(|prior| prior.gate_id == gate_id)
+            .and_then(|prior| prior.waiting_arrivals.as_ref())
+            .map(|waiting| waiting.iter().copied().filter(|id|
+                unique.contains(id) && world.game_warp_participant_waiting(*id, gate_id)
+            ).collect());
+        let mut run = Self {
             gate_id, members, formation: squad.formation, participants,
+            waiting_arrivals,
             warp_poll: ScaledTimer::new(WAIT_FOR_WARP_SECONDS, true, false),
             accounted_warps: HashSet::new(), earned_tsv: 0,
         };
@@ -106,13 +116,51 @@ impl FullRetreatRun {
         run.move_to_gate(world, random, Some(&immediate))?;
         world.register_game_warp_participants(&run.participants, gate_id,
             previous.map(|prior| prior.gate_id))?;
-        for &id in &run.participants {
-            world.queue_game_warp_contact(id, gate_id);
-            if ready {
-                world.complete_game_warp(id, gate_id)?;
-            }
+        run.collect_arrivals(world);
+        if ready && run.complete_waiting_arrivals(world)? {
+            run.warp_poll.cancel();
         }
         Ok(Some(run))
+    }
+
+    pub(super) fn valid_recovery(&self) -> bool {
+        let participants: HashSet<_> = self.participants.iter().copied().collect();
+        self.gate_id > 0 && self.formation.valid() && self.warp_poll.valid_recovery() &&
+            participants.len() == self.participants.len() &&
+            participants.iter().all(|&id| id > 0 && id != self.gate_id) &&
+            self.waiting_arrivals.as_ref().is_none_or(|waiting| {
+                let mut unique = HashSet::with_capacity(waiting.len());
+                waiting.iter().all(|&id| participants.contains(&id) && unique.insert(id))
+            })
+    }
+
+    fn collect_arrivals(&mut self, world: &mut CombatWorld) -> bool {
+        let gate_id = self.gate_id;
+        let waiting = self.waiting_arrivals.get_or_insert_with(|| {
+            self.participants.iter().copied().filter(|&id|
+                world.game_warp_participant_waiting(id, gate_id) &&
+                !world.game_warp_participant_committed(id, gate_id)
+            ).collect()
+        });
+        let previous_len = waiting.len();
+        for &id in &self.participants {
+            if world.queue_game_warp_contact(id, gate_id) {
+                waiting.push(id);
+            }
+        }
+        waiting.len() != previous_len
+    }
+
+    fn complete_waiting_arrivals(&mut self, world: &mut CombatWorld)
+        -> Result<bool, GameCommandError>
+    {
+        let mut committed = false;
+        if let Some(waiting) = self.waiting_arrivals.as_mut() {
+            for id in waiting.drain(..) {
+                committed |= world.complete_game_warp(id, self.gate_id)?;
+            }
+        }
+        Ok(committed)
     }
 
     fn move_to_gate(
@@ -202,12 +250,19 @@ impl FullRetreatRun {
         }
         let mut callbacks = 0;
         let gate_id = self.gate_id;
+        let prior_participants = self.participants.len();
         self.participants.retain(|&id| {
             let alive = world.ship(id)
                 .is_some_and(|ship| !ship.vitals.is_dead());
-            if !alive { world.release_game_warp_participant(id); }
-            alive && world.game_warp_participant_gate(id) == Some(gate_id)
+            let held = world.game_warp_participant_gate(id) == Some(gate_id);
+            if !alive && held { world.release_game_warp_participant(id); }
+            alive && held
         });
+        if self.participants.len() != prior_participants {
+            if let Some(waiting) = self.waiting_arrivals.as_mut() {
+                waiting.retain(|&id| world.game_warp_participant_gate(id) == Some(gate_id));
+            }
+        }
         if self.participants.is_empty() {
             return Ok((Some(CommandFinishCause::AllWarpParticipantsGone), 0));
         }
@@ -217,29 +272,15 @@ impl FullRetreatRun {
         // CombatWorld commits the resulting retirement on its next fixed
         // step so ship/reward/event ownership remains in one place.
         // Earlier waiting ships still use the recurring readiness poll.
-        let ready = world.game_warp_gate_ready(self.gate_id);
-        let mut new_contact = false;
-        for &id in &self.participants {
-            // Always queue every ship. Short-circuiting after the first
-            // ready-gate arrival leaves other simultaneous entrants absent
-            // from Unity's waiting group and delays their warp a full tick.
-            new_contact |= world.queue_game_warp_contact(id, self.gate_id);
-        }
-        let arrived_at_ready_gate = ready && new_contact;
-        if arrived_at_ready_gate {
-            // WaitToWarp flushes the command's ENTIRE waiting list when
-            // any new contact arrives at an already-open gate, including
-            // ships that were waiting before the animation completed.
-            for &id in &self.participants {
-                world.complete_game_warp(id, self.gate_id)?;
+        let new_contact = self.collect_arrivals(world);
+        if new_contact && world.game_warp_gate_ready(gate_id) {
+            if self.complete_waiting_arrivals(world)? {
+                self.warp_poll.cancel();
             }
-        }
-        if let Some(due) = self.warp_poll.begin_update(dt) {
+        } else if let Some(due) = self.warp_poll.begin_update(dt) {
             callbacks += 1;
-            if world.game_warp_gate_ready(self.gate_id) {
-                for &id in &self.participants {
-                    world.complete_game_warp(id, self.gate_id)?;
-                }
+            if world.game_warp_gate_ready(gate_id) && self.complete_waiting_arrivals(world)? {
+                self.warp_poll.cancel();
             }
             self.warp_poll.finish_update(due);
         }

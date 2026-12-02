@@ -255,14 +255,13 @@ impl CombatWorld {
     }
 
     /// Applies only source-authorized returns at the earliest ordinary
-    /// fixed-step event boundary. Stable IDs make simultaneous gate
-    /// callbacks deterministic across parallel headless worlds.
+    /// fixed-step event boundary. Preserve the order in which command
+    /// callbacks accepted departures, including each group's arrival order.
     pub(super) fn apply_pending_game_warps(
         &mut self,
     ) -> Result<(), CombatWorldError> {
-        self.pending_game_warps.sort_unstable();
-        for i in 0..self.pending_game_warps.len() {
-            let (ship_id, gate_id) = self.pending_game_warps[i];
+        let mut pending = std::mem::take(&mut self.pending_game_warps);
+        for &(ship_id, gate_id) in &pending {
             if self.game_warp_participant_gate(ship_id) != Some(gate_id) ||
                 !self.game_warp_gate_ready(gate_id) ||
                 !self.game_warp_gate_sessions.get(&gate_id)
@@ -273,7 +272,9 @@ impl CombatWorld {
             if ship.vitals.is_dead() { continue; }
             self.end_kill_warp_ship(ship_id, gate_id)?;
         }
-        self.pending_game_warps.clear();
+        pending.clear();
+        pending.append(&mut self.pending_game_warps);
+        self.pending_game_warps = pending;
         Ok(())
     }
 
@@ -287,7 +288,9 @@ impl CombatWorld {
             self.game_warp_gate_sessions.get_mut(&gate_id) {
             session.participants.remove(&ship_id);
             session.waiting.remove(&ship_id);
-            session.committed.remove(&ship_id);
+            if session.committed.remove(&ship_id) {
+                self.pending_game_warps.retain(|&pair| pair != (ship_id, gate_id));
+            }
             session.participants.is_empty()
         } else { false };
         if empty {
@@ -299,6 +302,7 @@ impl CombatWorld {
     /// Gate death is rare; ordinary reservations use O(1) release.
     pub(super) fn retire_game_warp_gate(&mut self, gate_id: i64) {
         if let Some(session) = self.game_warp_gate_sessions.remove(&gate_id) {
+            self.pending_game_warps.retain(|&(_, gate)| gate != gate_id);
             for ship_id in session.participants {
                 self.game_warp_gate_by_ship.remove(&ship_id);
             }
