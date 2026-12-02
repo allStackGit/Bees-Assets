@@ -336,6 +336,11 @@ namespace Assets.Scripts
             }
         }
 
+        public void RemoveSquads(IEnumerable<SavedSquad> squads)
+        {
+            _savedSquadsData.RemoveSquadsFromList(squads);
+        }
+
         public SavedSquad BuildNewSquad(string name, int side, ConfigData.ShipTypes shipType, int shipCount)
         {
 

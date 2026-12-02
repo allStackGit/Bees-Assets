@@ -76,6 +76,31 @@ namespace Assets.Scripts.UIComponents
             }
         }
 
+        public void RestoreSavedSquad(SavedSquad squad)
+        {
+            _workspace.RefreshVisualFit();
+            List<SquadShip> ships = squad.GetSquadShips().ToList();
+            // Saved offsets are relative to the formation center. Center the working
+            // copy in the current logical workspace instead of restoring old viewport coordinates.
+            // Do not revalidate saved ships as new drops: that can silently remove ships.
+            Vector2 origin = _workspace.FormationOriginWorldOffset;
+            squad.StartingPosition = origin;
+            foreach (SquadShip ship in ships)
+            {
+                ship.SetOffset(origin + ship.Offset);
+                FleetShip fleetShip = ship.GetFleetShip();
+                MakeDragIcon(fleetShip);
+                _currentDragIcon.SetWorkspaceOffset(ship.Offset);
+                _currentDragIcon.GetIcon().SetActive(true);
+                _currentDragIcon.SetColor(squad.Color);
+                if (fleetShip.IsDead)
+                    _currentDragIcon.SetDeadShipBox(MakeDeadShipBox(fleetShip));
+                _scene.UpdateShipCounter(fleetShip.Type);
+            }
+            ResetDrag();
+            RefreshWorkspacePresentation();
+        }
+
         public void PullNewDragIcon(ConfigData.ShipTypes shipType)
         {
             FleetShip fleetShip = ConfigData.CurrentShips.GetFirstAvailableShipOfType(shipType);

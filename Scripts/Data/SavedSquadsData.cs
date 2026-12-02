@@ -79,38 +79,26 @@ namespace Assets.Scripts.Data
 
         public void RemoveSquadFromList(SavedSquad squad)
         {
-            if (squad == null)
+            if (squad != null) RemoveSquadsFromList(new[] { squad });
+        }
+
+        public void RemoveSquadsFromList(IEnumerable<SavedSquad> squads)
+        {
+            var keys = new HashSet<(long, int)>(squads.Where(s => s != null).Select(s => (s.Id, s.Side)));
+            List<SavedSquad> removed = _savedSquadsList.Where(s => keys.Contains((s.Id, s.Side))).ToList();
+            // Remove the full batch first so released ships cannot refill a squad
+            // which is also being deleted.
+            _savedSquadsList.RemoveAll(s => keys.Contains((s.Id, s.Side)));
+            foreach (SavedSquad storedSquad in removed)
             {
-                return;
-            }
-
-            SavedSquad storedSquad = _savedSquadsList.FirstOrDefault(candidate =>
-                candidate.Id == squad.Id && candidate.Side == squad.Side);
-            if (storedSquad == null)
-            {
-                return;
-            }
-
-            // A deleted player-created squad is a source of replacement ships before it is a
-            // source of free-fleet ships. Existing squads retain dead SquadShip entries as casualty
-            // slots, so fill matching slots first while preserving their authored formation offsets.
-            // Negative-ID setup/encounter squads are deliberately excluded from this behavior.
-            bool refillCasualtySlots = storedSquad.Id >= 0 && storedSquad.HasBeenSavedToStorage;
-            List<FleetShip> releasedShips = storedSquad.GetSquadShips()
-                .Select(squadShip => squadShip.GetFleetShip())
-                .Where(fleetShip => fleetShip != null)
-                .ToList();
-
-            _savedSquadsList.Remove(storedSquad);
-
-            foreach (FleetShip releasedShip in releasedShips)
-            {
-                if (refillCasualtySlots && releasedShip.IsShipAlive() &&
-                    TryFillCasualtySlot(releasedShip, storedSquad.Side))
+                bool refillCasualtySlots = storedSquad.Id >= 0 && storedSquad.HasBeenSavedToStorage;
+                foreach (FleetShip releasedShip in storedSquad.GetSquadShips()
+                    .Select(s => s.GetFleetShip()).Where(ship => ship != null))
                 {
-                    continue;
+                    if (refillCasualtySlots && releasedShip.IsShipAlive() &&
+                        TryFillCasualtySlot(releasedShip, storedSquad.Side)) continue;
+                    releasedShip.DoesBelongToSavedSquad = false;
                 }
-                releasedShip.DoesBelongToSavedSquad = false;
             }
         }
 

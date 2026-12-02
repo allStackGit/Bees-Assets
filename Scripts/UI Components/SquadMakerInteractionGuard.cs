@@ -510,7 +510,10 @@ namespace Assets.Scripts.UIComponents
 
         private bool IsModalOpen()
         {
-            return (_squadMaker.LoadSquadConfirmation != null && _squadMaker.LoadSquadConfirmation.IsOpen) ||
+            return (_squadMaker.BulkDeleteSquadsConfirmation != null && _squadMaker.BulkDeleteSquadsConfirmation.IsOpen) ||
+                (_squadMaker.BulkDeleteUnsavedAlert != null && _squadMaker.BulkDeleteUnsavedAlert.IsOpen) ||
+                (_squadMaker.DeleteSquadConfirmation != null && _squadMaker.DeleteSquadConfirmation.IsOpen) ||
+                (_squadMaker.LoadSquadConfirmation != null && _squadMaker.LoadSquadConfirmation.IsOpen) ||
                 (_squadMaker.ChooseSquadConfirmation != null && _squadMaker.ChooseSquadConfirmation.IsOpen) ||
                 (_squadMaker.UnchooseSquadConfirmation != null && _squadMaker.UnchooseSquadConfirmation.IsOpen);
         }

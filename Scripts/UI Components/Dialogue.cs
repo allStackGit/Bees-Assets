@@ -85,7 +85,7 @@ namespace Assets.Scripts.UI_Components
             Button button = buttonObject.GetComponent<Button>();
             button.onClick.AddListener(delegate ()
             {
-                if (action != null && action.Method.Name == "DeleteCurrentSquad")
+                if (action != null && (action.Method.Name == "DeleteCurrentSquad" || action.Method.Name == "DeleteSelectedSavedSquads"))
                 {
                     UIAudioController.Instance?.PlayDeleteSquadSound();
                 }

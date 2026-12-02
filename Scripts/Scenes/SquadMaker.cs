@@ -123,6 +123,10 @@ namespace Assets.Scripts.Scenes
         private Dictionary<ConfigData.ShipTypes, List<Sprite>> _shipRemainsSprites = new Dictionary<ConfigData.ShipTypes, List<Sprite>>();
         private Dropper _dropper;
         private List<GameObject> _deadShipBoxes = new List<GameObject>();
+        private readonly HashSet<long> _selectedSavedSquadIds = new HashSet<long>();
+        private long? _savedSquadSelectionAnchor;
+        private List<SavedSquad> _pendingBulkDeletion = new List<SavedSquad>();
+        public Dialogue BulkDeleteSquadsConfirmation, BulkDeleteUnsavedAlert;
         private List<SavedSquad> _chosenSquads = new List<SavedSquad>();
         private List<ConfigData.ShipTypes> _shipTypes = new List<ConfigData.ShipTypes>();
         private SavedSquad _currentSquad = null;
@@ -258,6 +262,12 @@ namespace Assets.Scripts.Scenes
             // Make Dialogues
             DeleteSquadConfirmation = new Dialogue(DialoguePrefab, ConfigData.Configuration.AreYouSure, ConfigData.Configuration.DeleteSquadConfirmation,
                 new List<string>() { ConfigData.Configuration.Yes, ConfigData.Configuration.No }, new List<UnityAction>() { DeleteCurrentSquad });
+
+            BulkDeleteSquadsConfirmation = new Dialogue(DialoguePrefab, ConfigData.Configuration.AreYouSure, "",
+                new List<string>() { ConfigData.Configuration.Yes, ConfigData.Configuration.No },
+                new List<UnityAction>() { DeleteSelectedSavedSquads });
+            BulkDeleteUnsavedAlert = new Alert(DialoguePrefab, "Unsaved changes",
+                "Save or clear the squad in the editor before deleting selected squads.", ConfigData.Configuration.OK);
 
             ClearSquadConfirmation = new Dialogue(DialoguePrefab, ConfigData.Configuration.AreYouSure, ConfigData.Configuration.ClearSquadConfirmation,
                 new List<string>() { ConfigData.Configuration.Yes, ConfigData.Configuration.No }, new List<UnityAction>() { ClearChanges });
@@ -786,7 +796,26 @@ namespace Assets.Scripts.Scenes
         // Dialogues
         public void ConfirmDeleteSquad()
         {
+            if (BulkDeleteSquadsConfirmation.IsOpen || BulkDeleteUnsavedAlert.IsOpen ||
+                DeleteSquadConfirmation.IsOpen || ClearSquadConfirmation.IsOpen ||
+                LoadSquadConfirmation.IsOpen || ChooseSquadConfirmation.IsOpen ||
+                UnchooseSquadConfirmation.IsOpen) return;
             UIAudioController.Instance.PlayButtonSound();
+            List<SavedSquad> selected = GetVisibleSavedSquads()
+                .Where(squad => _selectedSavedSquadIds.Contains(squad.Id)).ToList();
+            if (selected.Count > 0)
+            {
+                if (HasCurrentSquad && _currentSquad.HasChanged)
+                {
+                    BulkDeleteUnsavedAlert.Show();
+                    return;
+                }
+                _pendingBulkDeletion = selected;
+                BulkDeleteSquadsConfirmation.SetExplanation(
+                    $"Delete {selected.Count} selected saved squad(s)? Surviving ships will be reassigned or returned to the fleet.");
+                BulkDeleteSquadsConfirmation.Show();
+                return;
+            }
             if (_currentSquad != null)
             {
                 if (_currentSquad.HasBeenSavedToStorage)
@@ -825,6 +854,39 @@ namespace Assets.Scripts.Scenes
                 return;
             }
 
+            bool ctrl = Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl);
+            bool shift = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift);
+            if (ctrl || shift)
+            {
+                CancelInvoke(nameof(ResetSingleClick));
+                _singleClick = _doubleClick = false;
+                _squadToLoad = _squadToChoose = null;
+                if (shift)
+                {
+                    List<SavedSquad> visible = GetVisibleSavedSquads();
+                    int start = visible.FindIndex(s => s.Id == _savedSquadSelectionAnchor);
+                    int end = visible.FindIndex(s => s.Id == squad.Id);
+                    if (end >= 0)
+                    {
+                        if (start < 0) start = end;
+                        if (!ctrl) _selectedSavedSquadIds.Clear();
+                        for (int i = Math.Min(start, end); i <= Math.Max(start, end); i++)
+                            _selectedSavedSquadIds.Add(visible[i].Id);
+                    }
+                    if (!_savedSquadSelectionAnchor.HasValue) _savedSquadSelectionAnchor = squad.Id;
+                }
+                else
+                {
+                    if (!_selectedSavedSquadIds.Add(squad.Id)) _selectedSavedSquadIds.Remove(squad.Id);
+                    _savedSquadSelectionAnchor = squad.Id;
+                }
+                RefreshSavedSquadSelection();
+                return;
+            }
+            _selectedSavedSquadIds.Clear();
+            _savedSquadSelectionAnchor = squad.Id;
+            RefreshSavedSquadSelection();
+
             _squadToLoad = squad;
             _squadToChoose = squad;
             if (_singleClick) // already has clicked
@@ -842,6 +904,51 @@ namespace Assets.Scripts.Scenes
             }
 
         }
+        private List<SavedSquad> GetVisibleSavedSquads()
+        {
+            List<SavedSquad> result = new List<SavedSquad>();
+            foreach (Transform row in SavedSquadList.transform)
+            {
+                if (row.gameObject.activeSelf && row.name.StartsWith("Saved Squad - ", StringComparison.Ordinal) &&
+                    TryGetSavedSquadFromLabel(row.gameObject, out SavedSquad squad))
+                    result.Add(squad);
+            }
+            return result;
+        }
+
+        private void RefreshSavedSquadSelection()
+        {
+            foreach (Transform row in SavedSquadList.transform)
+            {
+                if (!row.gameObject.activeSelf || !row.name.StartsWith("Saved Squad - ", StringComparison.Ordinal) ||
+                    !TryGetSavedSquadFromLabel(row.gameObject, out SavedSquad squad)) continue;
+                TMP_Text label = row.Find("Squad Name")?.GetComponent<TMP_Text>();
+                if (label != null)
+                    label.text = (_selectedSavedSquadIds.Contains(squad.Id) ? "[Selected] " : "") + squad.Name;
+            }
+        }
+
+        private void DeleteSelectedSavedSquads()
+        {
+            if (HasCurrentSquad && _currentSquad.HasChanged) return;
+            HashSet<long> pending = new HashSet<long>(_pendingBulkDeletion.Select(s => s.Id));
+            List<SavedSquad> selected = GetVisibleSavedSquads().Where(s => pending.Contains(s.Id)).ToList();
+            _pendingBulkDeletion.Clear();
+            if (selected.Count == 0) return;
+
+            if (HasCurrentSquad) ClearUnsavedSquad();
+            ConfigData.CurrentShips.RemoveSquads(selected);
+            foreach (SavedSquad squad in selected) RemoveSavedSquadFromList(squad);
+            _selectedSavedSquadIds.Clear();
+            _savedSquadSelectionAnchor = null;
+            ConfigData.CurrentShips.SaveSquadData();
+            ConfigData.CurrentShips.SaveFleetData();
+            foreach (ConfigData.ShipTypes type in _shipTypes) UpdateShipCounter(type);
+            ColorSavedSquadsByShipsAlive();
+            RefreshSavedSquadSelection();
+            UpdateChosenSquadsSupplyLabel();
+        }
+
         public void ResetSingleClick()
         {
             if (!_doubleClick) // has not double clicked and opened the load squad label
@@ -1133,7 +1240,14 @@ namespace Assets.Scripts.Scenes
         }
         private void RemoveSavedSquadFromList(SavedSquad savedSquad)
         {
-            Destroy(GameObject.Find($"Saved Squad - {savedSquad.Name} #{savedSquad.Id}"));
+            _selectedSavedSquadIds.Remove(savedSquad.Id);
+            if (_savedSquadSelectionAnchor == savedSquad.Id) _savedSquadSelectionAnchor = null;
+            GameObject row = GameObject.Find($"Saved Squad - {savedSquad.Name} #{savedSquad.Id}");
+            if (row != null)
+            {
+                row.SetActive(false);
+                Destroy(row);
+            }
         }
         private void RemoveChosenSquadFromList(SavedSquad squad)
         {
@@ -1489,28 +1603,7 @@ namespace Assets.Scripts.Scenes
 
             // close the color picker if active
             CloseColorPicker();
-            // make and position all the drag icons
-            _currentSquad.GetSquadShips().ForEach((ship) =>
-            {
-                ship.SetOffset(_currentSquad.StartingPosition + ship.Offset);
-                //Debug.Log($"Set offset for {ship.GetFleetShip().Name}: {ship.Offset}");
-
-            });
-            Dropper dropper = GetDropper();
-            _currentSquad.GetSquadShips().ToList().ForEach((ship) =>
-            {
-                //Vector2 placementPosition = Utilities.WorldUnitsToScreenPixels(new Vector2(squad.StartingPosition.x + ship.Offset.x, squad.StartingPosition.y + ship.Offset.y), Camera);
-                Vector2 placementPosition = Camera.WorldToScreenPoint(ship.Offset + ConfigData.StartingPositionOffset);
-                //Vector2 placementPosition = Camera.WorldToScreenPoint(ship.Offset);
-
-                //ship.SetOffset(offsetPosition);
-                Debug.Log($"Starting Position for {ship.GetFleetShip().Name}: {_currentSquad.StartingPosition}, Offset position: {ship.Offset}, Placement position: {placementPosition}");
-                dropper.MakeDragIcon(ship.GetFleetShip());
-                dropper.SetupActiveDragging(placementPosition, true);
-                DragIcon dragIcon = dropper.GetCurrentDragIcon();
-                dragIcon.SetColor(_currentSquad.Color);
-                dragIcon.Reposition(placementPosition, ship);
-            });
+            GetDropper().RestoreSavedSquad(_currentSquad);
             if (HasActionBox)
             {
                 ActionBox.SetupForSquad();
