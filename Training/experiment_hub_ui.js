@@ -1375,8 +1375,42 @@ document.addEventListener('DOMContentLoaded', () => {
         if(parsed&&typeof parsed==='object'&&!Array.isArray(parsed))savedView=parsed;
     }catch {}
     const tabs=['design','evaluations','train','monitor','compare','machines'];
-    let project=typeof savedView.project==='string'?
-        savedView.project:document.documentElement.dataset.hubDefaultProject||'bees';
+    // Native Hub project navigation is about experiments, not execution adapters.
+    // Keep the frozen project IDs for API calls, leases and historical records.
+    const standalone=Boolean(document.documentElement.dataset.hubDefaultProject);
+    const roleParents=new Map([
+        ['tinybrains_rollout','tinybrains'],
+        ['courier_lineage','courier'],
+        ['bees_rollout','bees_native'],
+    ]);
+    const roleLabels=new Map([
+        ['tinybrains_rollout','Rollout collector'],
+        ['courier_lineage','Remote PPO lineage'],
+        ['bees_rollout','Simulation actor'],
+    ]);
+    function primaryProject(id) {
+        if(standalone&&id==='bees')return 'bees_native';
+        return roleParents.get(id)||id;
+    }
+    function isExperimentProject(id) {
+        return !roleParents.has(id)&&!(standalone&&id==='bees');
+    }
+    function projectOptions() {
+        return (state?.projects||[]).filter(p=>isExperimentProject(p.id));
+    }
+    function projectName(id) {
+        const parent=primaryProject(id);
+        if(parent==='bees_native')return 'Bees';
+        if(parent==='tinybrains')return 'TinyBrains';
+        if(parent==='courier')return 'Courier';
+        return state?.projects?.find(p=>p.id===parent)?.name||parent;
+    }
+    function projectJobLabel(job) {
+        const role=roleLabels.get(job.project_id);
+        return hubJobLabel(job)+(role?' · '+role:'');
+    }
+    let project=primaryProject(typeof savedView.project==='string'?
+        savedView.project:document.documentElement.dataset.hubDefaultProject||'bees');
     let tab=tabs.includes(savedView.tab)?savedView.tab:'monitor';
     let state=null,editing=null,designSaving=false,draftId=null;
     // Restore a saved editor identity after an explicit Hub reload. Never
@@ -1592,11 +1626,11 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     function renderPipelineStages() {
         const rows=[...$('hub-pipeline-rows').children];
-        const checkpointPipeline=['tinybrains','courier'].includes(project)&&
+        const checkpointPipeline=['tinybrains','courier','bees_native'].includes(project)&&
             $('hub-pipeline-kind').value==='continuation';
         const configs=(state?.configurations||[]).filter(c=>
             checkpointPipeline?c.project_id===project:
-                !['bees','ants'].includes(c.project_id));
+                isExperimentProject(c.project_id)&&!['bees','ants'].includes(c.project_id));
         const relationship=$('hub-pipeline-kind').value;
         const sameSelection=pipelineStageProject===project&&
             pipelineStageKind===relationship;
@@ -1610,7 +1644,7 @@ document.addEventListener('DOMContentLoaded', () => {
             else label.insertBefore(document.createTextNode(caption),select);
             const old=select.value;
             refreshSelectOptions(select,configs.map(c=>new Option(
-                (checkpointPipeline?'':c.project_id+' · ')+
+                (checkpointPipeline?'':projectName(c.project_id)+' · ')+
                     c.name+' · revision '+c.revision,c.id)));
             const suggested=configs.find(c=>c.project_id===project);
             if(sameSelection&&configs.some(c=>c.id===old))
@@ -1834,7 +1868,7 @@ document.addEventListener('DOMContentLoaded', () => {
     function renderResourceBundleMembers() {
         const rows=[...$('hub-resource-bundle-rows').children];
         const configs=(state?.configurations||[]).filter(c=>
-            !['bees','ants','tinybrains_rollout'].includes(c.project_id));
+            isExperimentProject(c.project_id)&&!['bees','ants'].includes(c.project_id));
         const machines=state?.machines||[];
         for(const [i,row] of rows.entries()) {
             const captions=row.querySelectorAll('.hub-bundle-caption');
@@ -1844,7 +1878,7 @@ document.addEventListener('DOMContentLoaded', () => {
             captions[0].textContent='Member '+(i+1)+' saved configuration';
             captions[1].textContent='Machine';
             refreshSelectOptions(config,configs.map(c=>new Option(
-                c.project_id+' · '+c.name+' · revision '+c.revision,c.id)));
+                projectName(c.project_id)+' · '+c.name+' · revision '+c.revision,c.id)));
             if(configs.some(c=>c.id===oldConfig))config.value=oldConfig;
             else {
                 const own=configs.find(c=>c.project_id===project);
@@ -6345,10 +6379,13 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     function display() {
         if(!state)return;
-        const current=project;
+        const current=primaryProject(project);
+        const projects=projectOptions();
         refreshSelectOptions($('hub-project'),
-            state.projects.map(p=>new Option(p.name,p.id)));
-        project=state.projects.some(p=>p.id===current)?current:'bees';
+            projects.map(p=>new Option(projectName(p.id),p.id)));
+        const fallback=primaryProject(document.documentElement.dataset.hubDefaultProject||'bees');
+        project=projects.some(p=>p.id===current)?current:
+            projects.some(p=>p.id===fallback)?fallback:projects[0]?.id||fallback;
         $('hub-project').value=project;
         renderJobMetricSelection();
         $('hub-copy-bees-form').hidden=project!=='bees';
@@ -6360,7 +6397,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const configs=state.configurations.filter(c=>c.project_id===project);
         for(const c of configs.slice().reverse()) {
             const tr=document.createElement('tr');
-            cell(tr,c.name);cell(tr,project);cell(tr,c.revision);
+            cell(tr,c.name);cell(tr,projectName(project));cell(tr,c.revision);
             cell(tr,c.updated_at?.replace('T',' ').slice(0,19)||'');
             const actions=cell(tr,'');
             $('hub-config-rows').append(tr);
@@ -6560,7 +6597,7 @@ document.addEventListener('DOMContentLoaded', () => {
             j.project_id==='ants').map(j=>j.id));
         const sequenceParents=trialBatch?[]:checkpointPipeline?availableParents:
             (state.jobs||[]).filter(j=>{
-                if(['bees','ants'].includes(j.project_id)||
+                if(!isExperimentProject(j.project_id)||['bees','ants'].includes(j.project_id)||
                     retiredParents.has(j.after_job_id)||successors.has(j.id))
                     return false;
                 const queued=['waiting_adapter','waiting_predecessor',
@@ -6573,7 +6610,7 @@ document.addEventListener('DOMContentLoaded', () => {
             new Option(checkpointPipeline?'New experiment (no predecessor)':
                 'New independent sequence (no predecessor)',''),
             ...sequenceParents.map(j=>new Option(
-                (checkpointPipeline?'':j.project_id+' · ')+
+                (checkpointPipeline?'':projectName(j.project_id)+' · ')+
                     j.configuration_name+' · '+j.status+' · '+j.id.slice(-8),
                 j.id))]);
         if(sequenceParents.some(j=>j.id===formerPipelineParent))
@@ -6599,9 +6636,10 @@ document.addEventListener('DOMContentLoaded', () => {
         if(state.machines.some(m=>m.id===previousMachine&&m.status==='connected'))
             $('hub-job-machine').value=previousMachine;
         renderDistributedGroup();
-        const records=(state.jobs||[]).filter(j=>j.project_id===project);
+        const records=(state.jobs||[]).filter(j=>j.project_id===project||
+            roleParents.get(j.project_id)===project);
         $('hub-job-allocate-all').disabled=['bees','ants'].includes(project)||
-            !records.some(j=>j.status==='waiting_adapter'&&!j.lease_id);
+            !records.some(j=>j.project_id===project&&j.status==='waiting_adapter'&&!j.lease_id);
         $('hub-global-allocate').disabled=!(state.jobs||[]).some(j=>
             j.adapter==='unconfigured'&&j.status==='waiting_adapter'&&!j.lease_id);
         const automation=state.automation||{enabled:false,machine_ids:[]};
@@ -6662,7 +6700,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const displayedTrialBatches=new Set();
         for(const j of hubVisibleJobs(records,50)) {
             const tr=document.createElement('tr');
-            cell(tr,hubJobLabel(j)+trialBatchLabel(j));
+            cell(tr,projectJobLabel(j)+trialBatchLabel(j));
             cell(tr,j.configuration_revision);
             const provenanceLease=state.reservations.find(l=>l.id===j.lease_id);
             const linked=provenanceLease&&
@@ -7192,7 +7230,7 @@ document.addEventListener('DOMContentLoaded', () => {
             }
             const actions=cell(tr,'');
             if(['waiting_adapter','waiting_predecessor'].includes(j.status)&&!j.dispatch_id&&
-                j.adapter==='unconfigured'&&!['bees','ants','tinybrains_rollout','courier_lineage'].includes(j.project_id))
+                j.adapter==='unconfigured'&&isExperimentProject(j.project_id)&&!['bees','ants'].includes(j.project_id))
                 actions.append(button('Edit',()=>editQueuedJob(j)));
             if(['tinybrains','courier'].includes(j.project_id))
                 actions.append(button('Duplicate job',async()=>{
@@ -7678,7 +7716,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 ['tinybrains_rollout','courier_lineage'].includes(worker.project_id)&&
                 worker.frozen_parameters?.learner_job_id===j.id);
             if(j.adapter==='unconfigured'&&
-                !['tinybrains_rollout','courier_lineage'].includes(j.project_id)&&
+                !roleParents.has(j.project_id)&&
                 [j,...groupForDeletion].every(item=>
                     ['cancelled','finished','failed','stopped'].includes(item.status)&&
                     (!item.dispatch_id||Boolean(item.capacity_released_at)))) {
@@ -7759,7 +7797,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const tr=document.createElement('tr');
             const live=j.live_execution;
             const progress=live?.progress||j.final_progress;
-            cell(tr,hubJobLabel(j)+
+            cell(tr,projectJobLabel(j)+
                 trialBatchLabel(j)+
                 (j.continuation_of_job_id?' · continuation':''));
             cell(tr,(j.status==='waiting_predecessor'
@@ -8220,9 +8258,10 @@ document.addEventListener('DOMContentLoaded', () => {
             readiness.append(line);
         }
         const selectedProject=$('hub-lease-project').value;
-        refreshSelectOptions($('hub-lease-project'), [...state.projects.map(p=>
-            new Option(p.name,p.id))]);
-        $('hub-lease-project').value=state.projects.some(p=>p.id===selectedProject)
+        const leaseProjects=projectOptions();
+        refreshSelectOptions($('hub-lease-project'), leaseProjects.map(p=>
+            new Option(projectName(p.id),p.id)));
+        $('hub-lease-project').value=leaseProjects.some(p=>p.id===selectedProject)
             ?selectedProject:project;
         const selectedMachine=$('hub-lease-machine').value;
         const machines=state.machines.filter(m=>m.status==='connected');
@@ -8285,7 +8324,11 @@ document.addEventListener('DOMContentLoaded', () => {
                 const initial=!initialDesignLoaded;
                 if(initial) {
                     initialDesignLoaded=true;
-                    if(!state.projects.some(item=>item.id===project))project='bees';
+                    const projects=projectOptions();
+                    const fallback=primaryProject(document.documentElement.dataset.hubDefaultProject||'bees');
+                    if(!projects.some(item=>item.id===project))
+                        project=projects.some(item=>item.id===fallback)?fallback:
+                            projects[0]?.id||fallback;
                 }
                 // The initial HTML contains an empty JSON placeholder. Populate
                 // it from the connected trusted adapter, including its digest,
@@ -8997,7 +9040,8 @@ document.addEventListener('DOMContentLoaded', () => {
             if(rows.length<2||rows.length>16)
                 throw Error('Select 2–16 members.');
             const members=rows.map(row=>{
-                const cfg=state.configurations.find(c=>c.id===
+                const cfg=state.configurations.find(c=>isExperimentProject(c.project_id)&&
+                    !['bees','ants'].includes(c.project_id)&&c.id===
                     row.querySelector('.hub-bundle-config').value);
                 const machine=row.querySelector('.hub-bundle-machine').value;
                 if(!cfg||!machine)throw Error('Select a saved configuration and qualified machine for every member.');
@@ -9032,7 +9076,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 $('hub-pipeline-kind').value==='continuation';
             const trialBatch=$('hub-pipeline-kind').value==='batch';
             const configs=state.configurations.filter(c=>checkpointPipeline
-                ?c.project_id===project:!['bees','ants'].includes(c.project_id));
+                ?c.project_id===project:isExperimentProject(c.project_id)&&
+                    !['bees','ants'].includes(c.project_id));
             const rows=[...$('hub-pipeline-rows').children];
             if(rows.length<2||rows.length>16)
                 throw Error('Choose 2–16 jobs for this sequence.');
@@ -9989,7 +10034,8 @@ document.addEventListener('DOMContentLoaded', () => {
             const r=await fetch('/api/hub/jobs/plan',{cache:'no-store'});
             const data=await r.json();
             if(!r.ok)throw Error(data.error||'Job preview unavailable.');
-            const selected=(data.jobs||[]).filter(j=>j.project_id===project);
+            const selected=(data.jobs||[]).filter(j=>j.project_id===project||
+                roleParents.get(j.project_id)===project);
             feedback('hub-job-plan',selected.map(j=>
                 j.configuration_name+': '+
                 (j.claimed
