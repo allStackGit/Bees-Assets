@@ -5,6 +5,7 @@ formation, cross-machine aggregation, and all statistical analysis.
 """
 import json
 import math
+import os
 import secrets
 from pathlib import Path
 
@@ -24,6 +25,55 @@ class EpisodeMetrics:
         self.total = 0
         self.epoch = secrets.randbits(39)
         self.totals = {}
+        self.state_file = root / "episode-counters-state.json"
+        self.dirty = False
+        # The job's private source journal survives reader restarts. Keep the
+        # cursor and additive totals in one atomic commit, before reporting.
+        # A damaged journal must not trigger a silent rescan of old episodes.
+        self.loaded = False
+
+    def load(self):
+        if self.loaded:
+            return
+        if self.state_file.exists() or self.state_file.is_symlink():
+            if self.state_file.is_symlink() or self.state_file.stat().st_size > 8 * 1024 * 1024:
+                raise ValueError("Unsafe episode counter journal")
+            state = json.loads(self.state_file.read_text(encoding="utf-8"))
+            if state.get("version") != 1 or count(state.get("epoch")) is None or count(state.get("total")) is None:
+                raise ValueError("Invalid episode counter journal")
+            positions = state.get("positions")
+            totals = state.get("totals")
+            if not isinstance(positions, dict) or not isinstance(totals, dict):
+                raise ValueError("Invalid episode counter journal")
+            if any(Path(name).name != name or not name.startswith("BeesEpisode-")
+                   or not name.endswith(".jsonl") or count(offset) is None
+                   for name, offset in positions.items()):
+                raise ValueError("Invalid episode counter cursor")
+            if any(not isinstance(value, dict) or value.get("unit") not in ("count", "scalar", "seconds")
+                   or number(value.get("value")) is None
+                   or (value["unit"] == "count" and count(value["value"]) is None)
+                   for value in totals.values()):
+                raise ValueError("Invalid episode counter totals")
+            self.epoch = state["epoch"]
+            self.total = state["total"]
+            self.positions = positions
+            self.totals = totals
+        else:
+            self.dirty = True
+        self.loaded = True
+
+    def persist(self):
+        if not self.dirty:
+            return
+        self.root.mkdir(parents=True, exist_ok=True)
+        pending = self.state_file.with_suffix(".tmp")
+        with pending.open("w", encoding="utf-8") as handle:
+            json.dump({"version": 1, "epoch": self.epoch, "total": self.total,
+                       "positions": self.positions, "totals": self.totals}, handle, allow_nan=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(pending, self.state_file)
+        self.dirty = False
 
     def add(self, key, value, unit="count"):
         if value is None:
@@ -39,7 +89,6 @@ class EpisodeMetrics:
         if outcome not in ("bee", "human", "draw", "timeout") or duration is None:
             return
         self.total += 1
-        self.add("episodes", 1)
         self.add("duration_sum", duration, "seconds")
         for kind in ("bee", "human", "draw", "timeout"):
             self.add(kind + ("_wins" if kind in ("bee", "human") else "_count"), int(outcome == kind))
@@ -86,7 +135,8 @@ class EpisodeMetrics:
                         add(field + "_sum", value, "scalar")
                         add(field + "_samples", 1)
 
-    def refresh(self):
+    def refresh(self, drain=False):
+        self.load()
         # Per-process/session filenames are immutable except for appends.
         # Do not reset the cursor and recount a truncated source file.
         for path in sorted(self.root.glob("BeesEpisode-*.jsonl")):
@@ -94,12 +144,12 @@ class EpisodeMetrics:
                 continue
             try:
                 with path.open("rb") as handle:
-                    offset = self.positions.get(path, 0)
+                    offset = self.positions.get(path.name, 0)
                     handle.seek(0, 2)
                     if handle.tell() < offset:
                         continue
                     handle.seek(offset)
-                    end = offset + 2 * 1024 * 1024
+                    end = float("inf") if drain else offset + 2 * 1024 * 1024
                     while handle.tell() < end:
                         before = handle.tell()
                         line = handle.readline(1024 * 1024 + 1)
@@ -117,9 +167,11 @@ class EpisodeMetrics:
                                 self.consume(json.loads(line))
                             except (ValueError, TypeError, UnicodeError):
                                 pass
-                        self.positions[path] = handle.tell()
+                        self.positions[path.name] = handle.tell()
+                        self.dirty = True
             except OSError:
                 continue
+        self.persist()
         # An empty but healthy source is distinguishable from no report.
         return {"bees_raw_epoch": {"value": self.epoch, "unit": "count"},
                 "bees_raw_episodes": {"value": self.total, "unit": "count"},
