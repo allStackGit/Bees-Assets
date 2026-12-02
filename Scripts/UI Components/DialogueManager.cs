@@ -40,6 +40,11 @@ public class DialogueManager : MonoBehaviour
     private DialogueLine _currentLine;
     private bool _isLastDialogue;
     private bool _isAdvancingDialogue;
+    private bool _mouseRevealRequested;
+    private bool _mouseAdvanceReady;
+
+    public bool IsDialogueVisible => isActiveAndEnabled &&
+        DialogueBox != null && DialogueBox.activeInHierarchy;
     private bool _playIntercomWhenPresented;
     private bool _presentationConfigured;
     private TMP_Text _continuePromptLabel;
@@ -118,6 +123,7 @@ public class DialogueManager : MonoBehaviour
             _continuePromptLabel = existing.GetComponent<TMP_Text>();
             if (_continuePromptLabel != null)
             {
+                _continuePromptLabel.text = "Click or press Space to continue";
                 _continuePromptLabel.gameObject.SetActive(false);
             }
             return;
@@ -138,7 +144,7 @@ public class DialogueManager : MonoBehaviour
         labelRect.sizeDelta = new Vector2(150f, Mathf.Max(18f, spaceRect.rect.height));
 
         TextMeshProUGUI label = labelObject.GetComponent<TextMeshProUGUI>();
-        label.text = "Press space bar to continue";
+        label.text = "Click or press Space to continue";
         label.font = DialogueText != null ? DialogueText.font : null;
         label.fontSize = ContinuePromptFontSize;
         label.alignment = TextAlignmentOptions.MidlineRight;
@@ -150,11 +156,47 @@ public class DialogueManager : MonoBehaviour
 
     public void Update()
     {
-        if (_currentLine != null && _currentLine.IsOver && Input.GetKey(KeyCode.Space))
+        if (_currentLine == null || !IsDialogueVisible) return;
+
+        if (_currentLine.IsOver && Input.GetKey(KeyCode.Space))
         {
             SpacebarImage.sprite = PressedSpacebar;
             DisplayNextLineWithDelay(.5f);
         }
+
+        if (!Input.GetMouseButtonUp(0) || _isAdvancingDialogue ||
+            IsClickOwnedByAnotherControl()) return;
+
+        if (_mouseAdvanceReady || (_currentLine.IsOver &&
+            _currentLine.Type == DialogueLine.DialogueType.Pause))
+        {
+            GoToNextLine();
+        }
+        else
+        {
+            // Latch the click until the typewriter coroutine can consume it.
+            // A click that reveals text cannot also advance the line.
+            _mouseRevealRequested = true;
+        }
+    }
+
+    private bool IsClickOwnedByAnotherControl()
+    {
+        UnityEngine.EventSystems.EventSystem events = UnityEngine.EventSystems.EventSystem.current;
+        if (events == null) return false;
+        var pointer = new PointerEventData(events) { position = Input.mousePosition };
+        var hits = new List<RaycastResult>();
+        events.RaycastAll(pointer, hits);
+        foreach (RaycastResult hit in hits)
+        {
+            if (!(hit.module is GraphicRaycaster)) continue;
+            Transform target = hit.gameObject.transform;
+            // Let the existing continue-button event own its own click.
+            if (ContinueButton != null && target.IsChildOf(ContinueButton.transform))
+                return true;
+            return !target.IsChildOf(DialogueBox.transform);
+        }
+        return false;
     }
 
     public void StartDialogue(List<DialogueLine> lines, bool isLastDialogue)
@@ -253,6 +295,8 @@ public class DialogueManager : MonoBehaviour
             _currentLine.IsOver = false;
         }
         _currentLine = dialogueLines.Dequeue();
+        _mouseRevealRequested = false;
+        _mouseAdvanceReady = false;
         _showContinueInstructionForCurrentLine = ShouldShowContinueInstruction(_currentLine);
         if (_showContinueInstructionForCurrentLine)
         {
@@ -444,6 +488,13 @@ public class DialogueManager : MonoBehaviour
                 break;
             }
 
+            if (_mouseRevealRequested)
+            {
+                _mouseRevealRequested = false;
+                SetPortrait(line.PortraitA);
+                break;
+            }
+
             DialogueText.maxVisibleCharacters = characterIndex + 1;
             if (characterIndex == visibleCharacterCount - 1 || line.Type != DialogueLine.DialogueType.Speaking)
             {
@@ -478,6 +529,8 @@ public class DialogueManager : MonoBehaviour
             DialogueText.maxVisibleCharacters = int.MaxValue;
         }
 
+        _mouseRevealRequested = false;
+        _mouseAdvanceReady = true;
         if (line.Type == DialogueLine.DialogueType.Pause)
         {
             if (Input.GetKey(KeyCode.Space))
@@ -523,6 +576,7 @@ public class DialogueManager : MonoBehaviour
     }
     public void GoToNextLine()
     {
+        if (!IsDialogueVisible || _currentLine == null || !_currentLine.IsOver) return;
         SpacebarImage.sprite = PressedSpacebar;
         EventSystem.GetComponent<UnityEngine.EventSystems.EventSystem>().SetSelectedGameObject(null);
         DisplayNextLineWithDelay(.5f);

@@ -182,9 +182,14 @@ namespace UIComponents
             // DialogueManager owns Space while dialogue is on screen. Once the intro has ended and
             // its normal Continue button is visible, a fresh Space press should activate that same
             // button instead of forcing the player to switch back to the mouse.
+            bool backgroundClick = Input.GetMouseButtonUp(0) &&
+                (UnityEngine.EventSystems.EventSystem.current == null ||
+                 !UnityEngine.EventSystems.EventSystem.current.IsPointerOverGameObject());
             if (ContinueButton != null && ContinueButton.activeInHierarchy &&
                 ContinueButtonAction != null && ContinueButtonAction.interactable &&
-                Input.GetKeyDown(KeyCode.Space))
+                (CutsceneManager.DialogueManager == null ||
+                 !CutsceneManager.DialogueManager.IsDialogueVisible) &&
+                (Input.GetKeyDown(KeyCode.Space) || backgroundClick))
             {
                 ContinueButtonAction.onClick.Invoke();
             }
