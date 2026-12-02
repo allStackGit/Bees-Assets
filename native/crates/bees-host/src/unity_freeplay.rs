@@ -2390,7 +2390,12 @@ impl OwnedFreeplayFleet {
                         .ok_or_else(|| invalid("selected FreePlay hull is no longer in reserve"))?;
                     ships.push(ship);
                 }
-                let squad = reserve_squad_formation(side, id, name, &ships, &catalog)?;
+                let mut squad = reserve_squad_formation(side, id, name, &ships, &catalog)?;
+                let Some(slots) = choose_freeplay_formation(
+                    squad.name.as_deref().expect("new FreePlay squad has a name"),
+                    &squad, &fleet.lost_hulls, &catalog,
+                )? else { continue; };
+                apply_freeplay_formation(&mut squad, &slots)?;
                 FreeplaySquadEdit::Create { squad }
             } else if choice == 1 {
                 let Some(edit) = fleet.choose_career_record(side as i32 + 1, &progress, &catalog)?
@@ -2448,8 +2453,8 @@ impl OwnedFreeplayFleet {
                     BattleMenuRow { title: "Set squad tactics and color", status: "", unlocked: true },
                     BattleMenuRow { title: "Edit formation", status: "", unlocked: true },
                     BattleMenuRow { title: "Add reserve hull", status: "", unlocked: !additions.is_empty() },
-                    BattleMenuRow { title: "Remove hull from squad", status: "",
-                        unlocked: !living.is_empty() && squad.ships.len() > 1 },
+                    BattleMenuRow { title: "Remove hull or vacant slot", status: "",
+                        unlocked: squad.ships.len() > 1 },
                     BattleMenuRow {
                         title: "Duplicate squad",
                         status: if duplicate.is_some() { "" } else { "  [Needs matching reserve hulls]" },
@@ -2474,6 +2479,7 @@ impl OwnedFreeplayFleet {
                     Some(2) => {
                         let Some(slots) = choose_freeplay_formation(name, squad, &fleet.lost_hulls, &catalog)?
                             else { continue; };
+                        if slots.is_empty() { continue; }
                         FreeplaySquadEdit::Formation { id: *id, slots }
                     }
                     Some(3) => {
@@ -2493,14 +2499,16 @@ impl OwnedFreeplayFleet {
                         FreeplaySquadEdit::AddReserve { id: *id, source_id: row.item_id, placement }
                     }
                     Some(4) => {
-                        let titles = living.iter().map(|ship| format!("{}  #{}", ship.ship_type,
-                            ship.fleet_id.expect("living FreePlay hull has an ID"))).collect::<Vec<_>>();
-                        let rows = titles.iter().map(|title| BattleMenuRow {
-                            title, status: "", unlocked: true,
+                        let slots = squad.ships.iter().filter_map(|ship| {
+                            let id = ship.fleet_id?;
+                            Some((id, fleet.hull_title(id, &ship.ship_type), fleet.lost_hulls.contains(&id)))
                         }).collect::<Vec<_>>();
-                        let Some(index) = select_library_list("Remove Hull From Squad", &rows, &mut 0, false)?
+                        let rows = slots.iter().map(|(_, title, vacant)| BattleMenuRow {
+                            title, status: if *vacant { "  [Vacant slot]" } else { "  [Returns to reserve]" }, unlocked: true,
+                        }).collect::<Vec<_>>();
+                        let Some(index) = select_library_list("Remove Formation Slot", &rows, &mut 0, false)?
                             else { continue; };
-                        let source_id = living[index].fleet_id.expect("living FreePlay hull has an ID");
+                        let source_id = slots[index].0;
                         FreeplaySquadEdit::RemoveHull { id: *id, source_id }
                     }
                     Some(5) => {
@@ -3002,23 +3010,7 @@ impl OwnedFreeplayFleet {
             FreeplaySquadEdit::Formation { id, slots } => {
                 let squad = self.squads.iter_mut().find(|squad| squad.id == Some(*id))
                     .ok_or_else(|| invalid("FreePlay squad formation no longer exists"))?;
-                let mut offsets = HashMap::new();
-                for slot in slots {
-                    let [x, y] = slot.offset;
-                    if [x, y].iter().any(|value| !(-4096.0..=4096.0).contains(value)) ||
-                        offsets.insert(slot.source_id, Point { x, y }).is_some()
-                    {
-                        return Err(invalid("invalid or duplicate FreePlay formation slot"));
-                    }
-                }
-                for ship in &mut squad.ships {
-                    if let Some(offset) = ship.fleet_id.and_then(|id| offsets.remove(&id)) {
-                        ship.offset = Some(offset);
-                    }
-                }
-                if !offsets.is_empty() {
-                    return Err(invalid("FreePlay formation references a hull outside its squad"));
-                }
+                apply_freeplay_formation(squad, slots)?;
             }
             FreeplaySquadEdit::AddReserve { id, source_id, placement } => {
                 let squad = self.squads.iter_mut().find(|squad| squad.id == Some(*id))
@@ -3056,13 +3048,13 @@ impl OwnedFreeplayFleet {
             FreeplaySquadEdit::RemoveHull { id, source_id } => {
                 let squad = self.squads.iter_mut().find(|squad| squad.id == Some(*id))
                     .ok_or_else(|| invalid("FreePlay squad releasing a hull no longer exists"))?;
-                if squad.ships.len() <= 1 || self.lost_hulls.contains(source_id) {
-                    return Err(invalid("cannot remove a vacant slot or the final slot of a FreePlay squad"));
+                if squad.ships.len() <= 1 {
+                    return Err(invalid("cannot remove the final slot of a FreePlay squad"));
                 }
                 let index = squad.ships.iter().position(|ship| ship.fleet_id == Some(*source_id))
                     .ok_or_else(|| invalid("FreePlay hull is outside its squad"))?;
                 let ship = squad.ships.remove(index);
-                if !self.squads.iter().flat_map(|squad| &squad.ships)
+                if !self.lost_hulls.contains(source_id) && !self.squads.iter().flat_map(|squad| &squad.ships)
                     .any(|ship| ship.fleet_id == Some(*source_id))
                 {
                     self.reserve.push(release_freeplay_hull(*source_id, &ship.ship_type, catalog)?);
@@ -3604,7 +3596,27 @@ fn choose_freeplay_formation(
         (ship.offset.unwrap_or_default().coordinates() != slot.offset)
             .then_some(super::OwnedFreeplayReserveSlot { source_id, offset: slot.offset })
     }).collect::<Vec<_>>();
-    Ok((!changed.is_empty()).then_some(changed))
+    Ok(Some(changed))
+}
+
+fn apply_freeplay_formation(squad: &mut SourceSquad, slots: &[super::OwnedFreeplayReserveSlot]) -> io::Result<()> {
+    let positions = squad.ships.iter().enumerate().filter_map(|(index, ship)|
+        ship.fleet_id.map(|id| (id, index))).collect::<HashMap<_, _>>();
+    let mut changes = HashMap::with_capacity(slots.len());
+    for slot in slots {
+        let [x, y] = slot.offset;
+        let index = *positions.get(&slot.source_id)
+            .ok_or_else(|| invalid("FreePlay formation references a hull outside its squad"))?;
+        if [x, y].iter().any(|value| !(-4096.0..=4096.0).contains(value)) ||
+            changes.insert(index, Point { x, y }).is_some()
+        {
+            return Err(invalid("invalid or duplicate FreePlay formation slot"));
+        }
+    }
+    for (index, offset) in changes {
+        squad.ships[index].offset = Some(offset);
+    }
+    Ok(())
 }
 
 fn freeplay_formation_slot(
