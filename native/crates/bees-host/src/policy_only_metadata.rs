@@ -204,7 +204,7 @@ pub struct NativePolicyOnlyMetadata {
     /// Original ore capacity from the frozen starting scene. A depleted
     /// asteroid slot can be reused without changing the mission meter.
     pub(crate) campaign_mining_capacity: Option<u64>,
-    pluto_finale_positions: HashMap<i64, Vec2>,
+    pluto_finale_positions: Option<HashMap<i64, Vec2>>,
     /// Original Pluto II tutorial temporarily locks squad inputs, not
     /// squad ownership or physical movement. These source lifetimes are
     /// rebuilt from the authored scene and never replace the player ledger.
@@ -451,6 +451,11 @@ pub struct NativePolicySourceLedgerCheckpoint {
     /// cue. Restore the live authority, not only the initial scene flag.
     #[serde(default)]
     hivemind_active: Option<bool>,
+    /// Older checkpoints reconstruct the presentation once from the saved scene.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pluto_finale_positions: Option<HashMap<i64, Vec2>>,
+    #[serde(default)]
+    queen_controller_measurements: NativeQueenControllerMeasurements,
     exploration: BTreeMap<i32, TeamExplorationGrid>,
     scripted_queues: Vec<scripted::NativeScriptedQueueState>,
     scripted_counts: NativeScriptedQueueMeasurements,
@@ -493,6 +498,8 @@ pub struct NativePolicySourceLedgerPrepared {
     player: NativeSourcePlayerInputs,
     hivemind_active: Option<bool>,
     hivemind_squads: HashMap<SquadLifetime, bees_gameplay::level_host::NativeHiveMindSquadSource>,
+    pluto_finale_positions: Option<HashMap<i64, Vec2>>,
+    queen_controller_measurements: NativeQueenControllerMeasurements,
     exploration: BTreeMap<i32, TeamExplorationGrid>,
     scripted_queues: Vec<scripted::NativeScriptedQueueState>,
     scripted_counts: NativeScriptedQueueMeasurements,
@@ -551,6 +558,8 @@ impl NativePolicyOnlyMetadata {
             next_dynamic_group_agent_id: self.next_dynamic_group_agent_id,
             player: NativePlayerSourceCheckpoint::capture(&self.player, &self.hivemind_squads),
             hivemind_active: self.hivemind_active,
+            pluto_finale_positions: self.pluto_finale_positions.clone(),
+            queen_controller_measurements: self.queen_controller_measurements,
             exploration: self.sides.iter().map(|(&side, value)|
                 (side, value.exploration.clone())
             ).collect(),
@@ -728,6 +737,8 @@ impl NativePolicyOnlyMetadata {
             player,
             hivemind_active,
             hivemind_squads,
+            pluto_finale_positions: saved.pluto_finale_positions,
+            queen_controller_measurements: saved.queen_controller_measurements,
             exploration: saved.exploration,
             scripted_queues: saved.scripted_queues,
             scripted_counts: saved.scripted_counts,
@@ -759,6 +770,8 @@ impl NativePolicyOnlyMetadata {
         self.player = staged.player;
         self.hivemind_active = staged.hivemind_active;
         self.hivemind_squads = staged.hivemind_squads;
+        self.pluto_finale_positions = staged.pluto_finale_positions;
+        self.queen_controller_measurements = staged.queen_controller_measurements;
         for (side, saved) in staged.exploration {
             self.sides.get_mut(&side)
                 .expect("validated authored side").exploration = saved;
@@ -996,7 +1009,7 @@ impl NativePolicyOnlyMetadata {
             navigation_worker_counts: NativeNavigationWorkerMeasurements::default(),
             activate_collision_asteroids, fleet,
             campaign_codex: None, campaign_mining_capacity: None,
-            pluto_finale_positions: HashMap::new(),
+            pluto_finale_positions: None,
             pluto_tutorial_locked: Vec::new(), ship_catalog,
             authored_ships, effective_vision,
             source_static_discovery_values,
@@ -1407,8 +1420,11 @@ impl NativeLevelRewardMetadata for NativePolicyOnlyMetadata {
     fn stage_pluto_finale(
         &mut self, world: &CombatWorld, roster: &NativeSquadRoster, bee_side: i32,
     ) {
-        self.pluto_finale_positions =
-            crate::reinforcements::plan_pluto_finale_positions(self, world, roster, bee_side);
+        if self.pluto_finale_positions.is_none() {
+            self.pluto_finale_positions = Some(
+                crate::reinforcements::plan_pluto_finale_positions(self, world, roster, bee_side),
+            );
+        }
     }
 
     fn observe_fleet_combat_tick(&mut self, world: &CombatWorld) {
@@ -2172,7 +2188,7 @@ impl NativePlayerAuthority for NativePolicyOnlyMetadata {
     }
 
     fn pluto_finale_ship_position(&self, ship_id: i64) -> Option<Vec2> {
-        self.pluto_finale_positions.get(&ship_id).copied()
+        self.pluto_finale_positions.as_ref()?.get(&ship_id).copied()
     }
 
     fn player_fog_vision_radius(&self, ship_id: i64) -> Option<f32> {
@@ -2325,6 +2341,19 @@ impl crate::runtime::NativeHostRecoverableMetadata for NativePolicyOnlyMetadata 
         use bees_sim::combat_world::CombatRecoveryView;
         let combat = level.staged_combat();
         let roster = level.staged_roster();
+        if let Some(positions) = &prepared.pluto_finale_positions {
+            let Some(dialogue) = level.staged_dialogue().filter(|dialogue|
+                dialogue.current().1 == bees_gameplay::campaign_dialogue::CampaignCue::PlutoAnomalyVictory
+            ) else {
+                return Err("native finale placement has no recovered Pluto victory");
+            };
+            let bee_side = 3 - dialogue.player_side();
+            if positions.iter().any(|(&id, point)|
+                !point.is_finite() || !combat.ship(id).is_some_and(|ship| ship.side == bee_side)
+            ) {
+                return Err("native finale placement does not match recovered ships");
+            }
+        }
         let mut deferred_squads = HashSet::new();
         let mut pending = prepared.remaining_reinforcements.iter().peekable();
         for wave in &self.authored_reinforcements {

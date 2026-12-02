@@ -1209,6 +1209,10 @@ impl NativeLevelRecoveryPrepared {
     pub fn staged_roster(&self) -> &crate::squads::NativeSquadRoster {
         &self.events.roster
     }
+
+    pub fn staged_dialogue(&self) -> Option<&crate::campaign_dialogue::CampaignDialogue> {
+        self.dialogue.as_ref()
+    }
 }
 
 pub struct NativeLevelState<M, A> {
