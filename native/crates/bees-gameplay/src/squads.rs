@@ -762,7 +762,9 @@ pub fn reconcile_retired_squad(
     };
     // A dead Level retires its local execution immediately; the network
     // session belongs to the shared connection, not the Level or world.
-    commands.retire_squad(world, squad)
+    let finished = commands.retire_squad(world, squad)?;
+    commands.supersede_squad_speed_change(squad);
+    Ok(finished)
 }
 
 /// A native fixed step must project the one CombatWorld event stream into

@@ -1558,6 +1558,12 @@ impl NativeLevelCommandContext for NativePolicyOnlyMetadata {
         world.prepare_game_match_speeds(settings);
     }
 
+    fn set_command_squad_speed(&mut self, owner: SquadLifetime, speed: f32) {
+        if let Some(current) = self.player.matching_speeds.get_mut(&owner) {
+            *current = speed;
+        }
+    }
+
     fn pluto_scout_moved_from_start(&self, world: &CombatWorld, scout_id: i64, side: i32) -> bool {
         let Some(start) = self.source_faction_start(side) else { return false };
         world.ship_body(scout_id).is_some_and(|body| body.active &&

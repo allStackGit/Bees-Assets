@@ -22,6 +22,7 @@ pub struct NativeHostGauges {
     pub worlds_failed: usize,
     pub ships_living: usize,
     pub commands_active: usize,
+    pub guard_speed_changes: u64,
     /// Source-authored mission queue state from the same gameplay Level.
     pub scripted_queues: bees_gameplay::level_rules::NativeScriptedQueueMeasurements,
     /// Episode-local live roster and VisionCache observations. Candidate
@@ -87,6 +88,7 @@ impl From<&NativeRuntimeStatus> for NativeHostGauges {
             worlds_failed: value.failed_worlds,
             ships_living: value.living_ships,
             commands_active: value.active_commands,
+            guard_speed_changes: value.guard_speed_changes,
             scripted_queues: value.scripted_queues,
             observation_candidates: value.observation_candidates,
             spatial_grid_active_buckets: value.spatial_grid_active_buckets,

@@ -433,6 +433,9 @@ pub trait NativeLevelCommandContext {
         &self, _world: &mut CombatWorld, _roster: &NativeSquadRoster,
     ) {}
 
+    /// SetSquadSpeed also updates the speed used while MatchSpeed is enabled.
+    fn set_command_squad_speed(&mut self, _owner: SquadLifetime, _speed: f32) {}
+
     /// Authored Ship.MaxRange before the source's integer division by two.
     fn pursuit_weapon_range(&self, _ship_id: i64) -> Option<f32> { None }
 
@@ -1205,6 +1208,16 @@ impl<M, A> NativeLevelState<M, A> {
     /// One fixed-tick snapshot of combat and source Level owners. The
     /// outer host must also commit World RNG, source metadata and model
     /// state at the same episode clock before execution can resume.
+    fn apply_command_squad_speeds(&mut self)
+    where M: NativeLevelCommandContext
+    {
+        for (owner, speed) in self.events.commands_mut().take_squad_speed_changes() {
+            if self.events.roster().get(owner).is_some() {
+                self.metadata.set_command_squad_speed(owner, speed);
+            }
+        }
+    }
+
     pub fn recovery_owners_checkpoint(&self) -> NativeLevelRecoveryOwnersCheckpoint {
         NativeLevelRecoveryOwnersCheckpoint {
             schema_version: 4,
@@ -1605,6 +1618,7 @@ where
         );
         targets.sort_unstable_by_key(|&(ship, _, _)| ship);
         state.combat.prepare_game_pursuits(targets)?;
+        state.apply_command_squad_speeds();
         state.metadata.prepare_player_match_speeds(
             &mut state.combat, state.events.roster(),
         );
@@ -2041,6 +2055,7 @@ where
                 completed_tick, dt_seconds,
             )?;
         }
+        state.apply_command_squad_speeds();
         // The observation history is part of the same World lifetime:
         // sample after physical movement and combat events, never via
         // an unrelated UI or inference tick. Fixed-step failures are

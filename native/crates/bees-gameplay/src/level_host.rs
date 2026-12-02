@@ -512,6 +512,8 @@ pub struct NativeRuntimeStatus {
     pub failed_worlds: usize,
     pub living_ships: usize,
     pub active_commands: usize,
+    /// Successful Guard speed writes across the current episodes.
+    pub guard_speed_changes: u64,
     /// Current sum of occupied grid cells and retained bucket pools across
     /// all worlds; one shared physical grid per world, never per agent.
     pub spatial_grid_active_buckets: usize,
@@ -1398,6 +1400,7 @@ impl NativeLevelBatchDriver {
             failed_worlds: 0,
             living_ships: 0,
             active_commands: 0,
+            guard_speed_changes: 0,
             spatial_grid_active_buckets: 0,
             spatial_grid_retained_buckets: 0,
             special_scout_beacons_spawned: 0,
@@ -1451,6 +1454,7 @@ impl NativeLevelBatchDriver {
                 });
             }
             let events = &world.state.events;
+            status.guard_speed_changes += events.commands().measurements().guard_speed_changes;
             status.observation_candidates.merge(
                 slot.perception.candidate_measurements(),
             );

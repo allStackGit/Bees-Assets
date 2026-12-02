@@ -16078,6 +16078,7 @@ fn run_battle(
         "navigation_current_episodes": status.navigation_workers,
         "navigation_raster_work_current_episodes": status.navigation_rasters,
         "scripted_command_work_current_episodes": status.scripted_queues,
+        "guard_speed_changes_current_episodes": status.guard_speed_changes,
         "scripted_command_plan": {
             "worlds_with_orders": config.levels.iter()
                 .filter(|level| !level.scripted_queues.is_empty()).count(),

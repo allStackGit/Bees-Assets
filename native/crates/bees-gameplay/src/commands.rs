@@ -482,6 +482,9 @@ pub struct CommandMeasurements {
     pub commands_examined: u64,
     pub command_timer_callbacks: u64,
     pub timeout_callbacks: u64,
+    /// Successful Guard writes to the source squad's CurrentSpeed.
+    #[serde(default)]
+    pub guard_speed_changes: u64,
     /// Authoritative Aggressive Level snapshots requested, including
     /// per-ship coroutine resumes. A reused due-timer snapshot counts once.
     pub aggressive_snapshot_requests: u64,
@@ -559,6 +562,8 @@ struct ActiveCommandCheckpoint {
 pub struct NativeCommandDirectorCheckpoint {
     schema_version: u32,
     active: Vec<ActiveCommandCheckpoint>,
+    #[serde(default)]
+    pending_squad_speeds: Vec<(SquadLifetime, f32)>,
     measurements: CommandMeasurements,
 }
 
@@ -675,6 +680,9 @@ pub struct NativeSquadCommandDirector {
     /// Sorted by (level, squad, lifecycle), matching the deterministic
     /// native ordering while avoiding a per-frame key sort.
     active: BTreeMap<SquadLifetime, ActiveNativeCommand>,
+    /// SetSquadSpeed writes ship speeds immediately. Level consumes the
+    /// last squad-level speed write at its next ownership boundary.
+    pending_squad_speeds: BTreeMap<SquadLifetime, f32>,
     measurements: CommandMeasurements,
     /// Reused callback completions for timer-driven command updates.
     completed_scratch: Vec<(SquadLifetime, CommandFinishCause)>,
@@ -692,6 +700,8 @@ impl NativeSquadCommandDirector {
             active: self.active.iter().map(|(&owner, command)|
                 ActiveCommandCheckpoint::capture(owner, command),
             ).collect(),
+            pending_squad_speeds: self.pending_squad_speeds.iter()
+                .map(|(&owner, &speed)| (owner, speed)).collect(),
             measurements: self.measurements,
         }
     }
@@ -725,8 +735,16 @@ impl NativeSquadCommandDirector {
             checkpoint.measurements.peak_active < active.len() {
             return Err(GameCommandError::InvalidCombatSnapshot);
         }
+        let mut pending_squad_speeds = BTreeMap::new();
+        for (owner, speed) in checkpoint.pending_squad_speeds {
+            if roster.get(owner).is_none() || !speed.is_finite() || speed < 0.0 ||
+                pending_squad_speeds.insert(owner, speed).is_some() {
+                return Err(GameCommandError::InvalidCombatSnapshot);
+            }
+        }
         Ok(Self {
             active,
+            pending_squad_speeds,
             measurements: checkpoint.measurements,
             completed_scratch: Vec::new(),
         })
@@ -743,6 +761,14 @@ impl NativeSquadCommandDirector {
     }
 
     pub fn active_count(&self) -> usize { self.active.len() }
+
+    pub(crate) fn take_squad_speed_changes(&mut self) -> BTreeMap<SquadLifetime, f32> {
+        std::mem::take(&mut self.pending_squad_speeds)
+    }
+
+    pub(crate) fn supersede_squad_speed_change(&mut self, owner: SquadLifetime) {
+        self.pending_squad_speeds.remove(&owner);
+    }
 
     /// Observations use the true MiningAsteroid.SquadsMining cardinality:
     /// count unique live command-owning squads already enrolled by an
@@ -1799,13 +1825,16 @@ impl NativeSquadCommandDirector {
             member_ids: squad.members.iter().map(|m| m.ship_id).collect(),
             selection,
         };
-        // Guard's SetFinalize resets every live ship to its authored speed.
+        // Guard's SetFinalize sets the outgoing squad's CurrentSpeed to MaxSpeed.
         // Do this after successful activation, before replacing the prior
         // owner, so a failed new order retains its previous reservations.
         if let Some(previous_guard) = self.active.get(&squad.owner)
             .and_then(|prior| prior.following.as_ref())
             .filter(|follow| follow.guard_slot.is_some()) {
-            restore_guard_speed(world, previous_guard)?;
+            if let Some(speed) = restore_guard_speed(world, previous_guard)? {
+                self.pending_squad_speeds.insert(squad.owner, speed);
+                self.measurements.guard_speed_changes += 1;
+            }
         }
         // Unity SetFinalize releases old Heal reservations on command
         // replacement. Preserve shared slots already claimed by a new
@@ -2406,6 +2435,8 @@ impl NativeSquadCommandDirector {
                                         world, &follow.members,
                                         friend.slowest_ship_speed,
                                     )?;
+                                    self.pending_squad_speeds.insert(owner, friend.slowest_ship_speed);
+                                    self.measurements.guard_speed_changes += 1;
                                 }
                             } else {
                                 issue_squad_tracked_move(
@@ -2483,7 +2514,10 @@ impl NativeSquadCommandDirector {
             if let Some(guard) = self.active.get(&owner)
                 .and_then(|active| active.following.as_ref())
                 .filter(|follow| follow.guard_slot.is_some()) {
-                restore_guard_speed(world, guard)?;
+                if let Some(speed) = restore_guard_speed(world, guard)? {
+                    self.pending_squad_speeds.insert(owner, speed);
+                    self.measurements.guard_speed_changes += 1;
+                }
             }
             // A navigation cleanup failure must not orphan the original
             // command OutcomeIds. Keep it active until all fallible
@@ -2530,6 +2564,7 @@ impl NativeSquadCommandDirector {
         &mut self,
     ) -> impl Iterator<Item = (SquadLifetime, NativeCommandSelection)> {
         let active = std::mem::take(&mut self.active);
+        self.pending_squad_speeds.clear();
         self.measurements.aborted += active.len() as u64;
         self.measurements.active_following = 0;
         self.measurements.active_full_retreat = 0;
@@ -2562,7 +2597,10 @@ impl NativeSquadCommandDirector {
         if let Some(guard) = self.active.get(&owner)
             .and_then(|active| active.following.as_ref())
             .filter(|follow| follow.guard_slot.is_some()) {
-            restore_guard_speed(world, guard)?;
+            if let Some(speed) = restore_guard_speed(world, guard)? {
+                self.pending_squad_speeds.insert(owner, speed);
+                self.measurements.guard_speed_changes += 1;
+            }
         }
         if let Some(charge) = self.active.get(&owner)
             .and_then(|active| active.charge.as_ref()) {
@@ -2609,7 +2647,7 @@ impl NativeSquadCommandDirector {
 fn restore_guard_speed(
     world: &mut CombatWorld,
     guard: &FollowingFriendly,
-) -> Result<(), GameCommandError> {
+) -> Result<Option<f32>, GameCommandError> {
     let mut live = Vec::new();
     let mut fastest = 0.0_f32;
     for &member in &guard.members {
@@ -2627,10 +2665,11 @@ fn restore_guard_speed(
             }
         }
     }
-    if !live.is_empty() {
-        set_squad_game_speed(world, &live, fastest)?;
+    if live.is_empty() {
+        return Ok(None);
     }
-    Ok(())
+    set_squad_game_speed(world, &live, fastest)?;
+    Ok(Some(fastest))
 }
 
 /// A missing or duplicated current squad must not be treated as a new

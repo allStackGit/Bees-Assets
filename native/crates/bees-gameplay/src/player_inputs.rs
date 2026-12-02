@@ -512,6 +512,7 @@ impl NativePlayerMatchSpeedPlan {
             world.state.events.fail_player_input();
             return Err(NativePlayerInputError::Source(error));
         }
+        world.state.events.commands_mut().supersede_squad_speed_change(self.owner);
         Ok(self.members.len())
     }
 }
