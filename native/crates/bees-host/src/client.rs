@@ -225,6 +225,12 @@ struct NativeHotseat {
     active: i32,
 }
 
+struct FleetCareerInspection {
+    target: (WorldId, u64, i64, i32),
+    tick: u64,
+    career: Option<crate::fleet_inventory::NativeFleetCareerStats>,
+}
+
 pub struct NativeClient {
     window: Window,
     renderer: NativeSoftwareRenderer,
@@ -258,8 +264,10 @@ pub struct NativeClient {
     hovered_ship: Option<i64>,
     hover_started: Instant,
     hover_sampled: Instant,
+    fleet_career_inspection: Option<FleetCareerInspection>,
     pub ship_inspection_frames: u64,
     pub ship_inspection_queries: u64,
+    pub fleet_career_inspection_samples: u64,
     // Window titles are OS messages, not part of a physical simulation
     // step. Refresh their optional diagnostics at human-readable cadence.
     last_title_update: Option<Instant>,
@@ -462,7 +470,9 @@ impl NativeClient {
             codex_open: false,
             codex_selected: 18,
             hovered_ship: None, hover_started: now, hover_sampled: now,
+            fleet_career_inspection: None,
             ship_inspection_frames: 0, ship_inspection_queries: 0,
+            fleet_career_inspection_samples: 0,
             last_title_update: None,
             performance: NativeLivePerformance::new(now),
             source_edge_scrolling: false,
@@ -2564,7 +2574,30 @@ impl NativeClient {
         }
         if inspecting && now.duration_since(self.hover_started) >= Duration::from_secs(1) {
             if let Some(ship_id) = self.hovered_ship {
-                if self.renderer.draw_ship_inspection(&view, ship_id) {
+                let owned_side = view.player_authority.player_viewer_side().filter(|&side|
+                    view.campaign_fleet_careers.is_some() &&
+                    view.combat.ship(ship_id).is_some_and(|ship|
+                        ship.side == side && !ship.vitals.is_dead()) &&
+                    view.combat.ship_body(ship_id).is_some_and(|body| body.active) &&
+                    view.roster.owning_squad(ship_id)
+                        .is_some_and(|owner| view.player_authority.player_owns_squad(owner, side))
+                );
+                let career = if let Some(side) = owned_side {
+                    let target = (view.world_id, view.episode_revision, ship_id, side);
+                    let refresh = view.fixed_step_seconds.recip().ceil().max(1.0) as u64;
+                    if self.fleet_career_inspection.as_ref().is_none_or(|sample|
+                        sample.target != target || view.tick < sample.tick ||
+                        view.tick >= sample.tick.saturating_add(refresh))
+                    {
+                        let career = view.inspect_campaign_fleet_ship(side, ship_id);
+                        self.fleet_career_inspection = Some(FleetCareerInspection {
+                            target, tick: view.tick, career,
+                        });
+                        self.fleet_career_inspection_samples += 1;
+                    }
+                    self.fleet_career_inspection.as_ref().and_then(|sample| sample.career.as_ref())
+                } else { None };
+                if self.renderer.draw_ship_inspection(&view, ship_id, career) {
                     self.ship_inspection_frames += 1;
                 }
             }

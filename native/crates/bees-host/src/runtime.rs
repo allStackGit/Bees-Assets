@@ -353,7 +353,7 @@ pub struct NativeHostRuntime<M, A, B, S> {
     connection: DurableHiveMindConnection,
     sink: S,
     sampler: NativeStatusSampler,
-    campaign_fleet_careers: Option<std::collections::HashMap<i64, crate::fleet_inventory::NativeFleetCareerStats>>,
+    campaign_fleet_careers: Option<crate::fleet_inventory::NativeCampaignFleetStandings>,
 }
 
 /// Hot policy changes are separate from PPO hyperparameter changes. A
@@ -2020,7 +2020,7 @@ where
     }
 
     pub fn set_campaign_fleet_careers(
-        &mut self, careers: Option<std::collections::HashMap<i64, crate::fleet_inventory::NativeFleetCareerStats>>,
+        &mut self, careers: Option<crate::fleet_inventory::NativeCampaignFleetStandings>,
     ) {
         self.campaign_fleet_careers = careers;
     }

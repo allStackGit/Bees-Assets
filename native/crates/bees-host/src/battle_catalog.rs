@@ -1323,11 +1323,7 @@ impl CampaignProgress<'_> {
                 Metric::Minerals => (record.map_or(0, |item| item.minerals_mined), 1),
             }
         };
-        let compare = |a: (u64, u64), b: (u64, u64)| ->
-            std::cmp::Ordering {
-            (u128::from(a.0) * u128::from(b.1))
-                .cmp(&(u128::from(b.0) * u128::from(a.1)))
-        };
+        let compare = Metric::compare;
         Metric::ALL.map(|metric| {
             // Source ranks each faction separately. A missing earlier
             // combat receipt for Bees cannot invalidate an otherwise

@@ -2148,6 +2148,10 @@ impl NativeLevelActivationContext for NativePolicyOnlyMetadata {
 }
 
 impl NativePlayerAuthority for NativePolicyOnlyMetadata {
+    fn player_fleet_ship_was_killed(&self, ship_id: i64) -> bool {
+        self.fleet.was_killed(ship_id)
+    }
+
     fn player_ship_battle_statistics(&self, ship_id: i64)
         -> Option<bees_gameplay::player_inputs::NativeShipBattleStatistics>
     {

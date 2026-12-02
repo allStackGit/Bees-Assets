@@ -5343,6 +5343,7 @@ impl NativeSoftwareRenderer {
     #[cfg(feature = "client")]
     pub fn draw_ship_inspection(
         &mut self, view: &NativeRenderWorldView<'_>, ship_id: i64,
+        career: Option<&crate::fleet_inventory::NativeFleetCareerStats>,
     ) -> bool {
         if self.width < 440 || self.height < 300 { return false; }
         let Some(ship) = view.combat.ship(ship_id)
@@ -5386,7 +5387,7 @@ impl NativeSoftwareRenderer {
             if view.roster.owning_squad(ship_id).is_some_and(|owner|
                 view.player_authority.player_owns_squad(owner, ship.side))
             {
-                if let Some(career) = view.campaign_fleet_careers.and_then(|fleet| fleet.get(&ship_id)) {
+                if let Some(career) = career {
                     append_fleet_career(&mut lines, career, matches!(ship.ship_type, 4 | 9));
                 }
             }

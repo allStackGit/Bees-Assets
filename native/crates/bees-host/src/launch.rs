@@ -22,7 +22,9 @@ use bees_host::runtime::{NativeHostRuntime, NativeHostSocketEvent};
 use bees_host::checkpoint_file::{NativeHostCheckpointFile, persist_new_json};
 use bees_host::source_command_scheduler::{NativeSourceCommandScheduler, NativeSourceCommandSchedulerCheckpoint};
 use bees_host::policy_only_metadata::NativePolicyOnlyMetadata;
-use bees_host::fleet_inventory::{NativeFleetCareerHistory, NativeFleetCombatStats};
+use bees_host::fleet_inventory::{
+    NativeCampaignFleetStandings, NativeFleetCareerHistory, NativeFleetCombatStats,
+};
 use bees_host::notification_file::{DurableDiagnosticNotifications, EpisodeEvaluationContext, NativeDiagnosticMeasurements, recover_command_outcomes};
 use bees_host::policy_process::{PolicyProcessError, ResidentPolicyProcess};
 use bees_host::policy_action_trace::{PolicyActionPlayback, PolicyActionRecorder};
@@ -13886,15 +13888,16 @@ fn run_battle(
     let remote_camera_zoom = source_levels[0].camera_zoom;
     let remote_edge_scrolling = source_levels[0].camera_edge_scrolling;
     let fleet_careers = mission.and_then(|owner| {
-        let history = owner.fleet_inspection?;
+        let history = owner.fleet_inspection?.clone();
         let source = &source_levels[0];
-        Some(source.entities.iter().filter_map(|entity| match entity {
+        let identities = source.entities.iter().filter_map(|entity| match entity {
             NativeAuthoredEntity::Ship(ship) if ship.side == owner.player_side &&
                 source.fleet.get(ship.entity_id).is_some_and(|entry| entry.has_persistent_fleet_value) =>
                 ship.fleet_ship_id.filter(|id| *id > 0)
-                    .map(|id| (ship.entity_id, history.for_ship(id))),
+                    .map(|id| (ship.entity_id, id)),
             _ => None,
-        }).collect())
+        }).collect();
+        Some(NativeCampaignFleetStandings::new(owner.player_side, history, identities))
     });
     #[cfg(feature = "client")]
     let client_zoom_limits: Vec<_> =
@@ -16853,6 +16856,7 @@ fn run_battle(
             "rendered_frames": client.rendered_frames,
             "ship_inspection_frames": client.ship_inspection_frames,
             "ship_inspection_queries": client.ship_inspection_queries,
+            "fleet_career_inspection_samples": client.fleet_career_inspection_samples,
             "hotseat_switches": client.hotseat_switches,
             "hotseat_final_side": client.hotseat_side(),
             "audio": client.audio_measurements(),

@@ -316,7 +316,7 @@ pub struct NativeRenderWorldView<'a> {
     pub campaign_score: Option<(i32, i64)>,
     /// Original progression rights, borrowed from the live source Level.
     pub campaign_codex: Option<(i32, &'a [bool; bees_sim::ship_assets::SHIP_TYPE_COUNT])>,
-    pub(crate) campaign_fleet_careers: Option<&'a std::collections::HashMap<i64, crate::fleet_inventory::NativeFleetCareerStats>>,
+    pub(crate) campaign_fleet_careers: Option<&'a crate::fleet_inventory::NativeCampaignFleetStandings>,
     /// Source GameState summary (ships lost, safely returned, credited
     /// kills); owned by the same checkpoint as live physical combat.
     pub player_match_counts: Option<(u64, u64, u64)>,
@@ -354,6 +354,12 @@ pub struct NativeRenderWorldView<'a> {
 }
 
 impl<'a> NativeRenderWorldView<'a> {
+    pub(crate) fn inspect_campaign_fleet_ship(
+        &self, side: i32, ship_id: i64,
+    ) -> Option<crate::fleet_inventory::NativeFleetCareerStats> {
+        self.campaign_fleet_careers?.inspect(side, ship_id, self.player_authority)
+    }
+
     pub(crate) fn beam_color(&self, shooter_id: i64) -> Option<[u8; 3]> {
         let owner = self.roster.owning_squad(shooter_id)?;
         self.player_authority.player_squad_color_rgb(owner)

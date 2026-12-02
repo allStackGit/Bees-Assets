@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use bees_gameplay::level_rules::NativeLevelRewardMetadata;
+use bees_gameplay::player_inputs::{NativePlayerAuthority, NativeShipBattleStatistics};
 use bees_sim::rl_shaping::DamageRewardMetadata;
 use bees_sim::combat_world::{CombatEvent, CombatWorld};
 use bees_sim::ship_assets::{BEACON_TYPE, HUMAN_TARGET_TYPE, SHIP_TYPE_COUNT};
@@ -65,8 +66,9 @@ pub struct NativeFleetCombatStats {
     pub queen_minions_spawned: u64,
 }
 
-/// Committed career values at battle start. A partial historical ledger
-/// can still identify a hull without presenting its missing totals as zero.
+/// FleetShip career projection. Saved starts hold committed values. A live
+/// inspection can add the current battle's observed combat counters to a copy.
+/// Partial historical ledgers never report missing totals as zero.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeFleetCareerStats {
@@ -87,11 +89,45 @@ impl NativeFleetRankMetric {
     pub const ALL: [Self; 6] = [
         Self::Shots, Self::DamageDone, Self::DamageReceived, Self::Kills, Self::Record, Self::Minerals,
     ];
+
+    pub fn compare(a: (u64, u64), b: (u64, u64)) -> std::cmp::Ordering {
+        (u128::from(a.0) * u128::from(b.1)).cmp(&(u128::from(b.0) * u128::from(a.1)))
+    }
 }
 
 impl NativeFleetCareerStats {
     pub fn rank(&self, metric: NativeFleetRankMetric) -> Option<u64> {
         self.ranks[metric as usize]
+    }
+
+    fn rank_score(&self, metric: NativeFleetRankMetric, live: Option<NativeShipBattleStatistics>)
+        -> Option<(u64, u64)>
+    {
+        use NativeFleetRankMetric as Metric;
+        Some(match metric {
+            Metric::Shots => (self.combat?.observed_turret_shots
+                .saturating_add(live.map_or(0, |stat| stat.observed_turret_shots)), 1),
+            Metric::DamageDone => (self.combat?.enemy_tsv_damage_done
+                .saturating_add(live.map_or(0, |stat| stat.enemy_tsv_damage_done)), 1),
+            Metric::DamageReceived => (self.combat?.tsv_damage_received
+                .saturating_add(live.map_or(0, |stat| stat.tsv_damage_received)), 1),
+            Metric::Kills => (self.combat?.source_kills?
+                .saturating_add(match live { Some(stat) => stat.source_kills?, None => 0 }), 1),
+            Metric::Record => (self.battles_won?, self.battles_fought?.max(1)),
+            // The source ranks banked minerals only. A miner's unbanked
+            // cargo is shown separately and can still be lost on its death.
+            Metric::Minerals => (self.minerals_mined?, 1),
+        })
+    }
+
+    fn add_live_combat(&mut self, live: NativeShipBattleStatistics) {
+        if let Some(combat) = &mut self.combat {
+            combat.observed_turret_shots = combat.observed_turret_shots.saturating_add(live.observed_turret_shots);
+            combat.enemy_tsv_damage_done = combat.enemy_tsv_damage_done.saturating_add(live.enemy_tsv_damage_done);
+            combat.tsv_damage_received = combat.tsv_damage_received.saturating_add(live.tsv_damage_received);
+            combat.source_kills = combat.source_kills.zip(live.source_kills)
+                .map(|(past, current)| past.saturating_add(current));
+        }
     }
 }
 
@@ -118,6 +154,54 @@ impl NativeFleetCareerHistory {
             minerals_mined: self.complete.then_some(0),
             ranks: [None; 6],
         }
+    }
+}
+
+/// View-only battle binding. Reserve hulls stay in the comparison set;
+/// physical deaths use the same inventory as the eventual campaign receipt.
+pub struct NativeCampaignFleetStandings {
+    side: i32,
+    history: NativeFleetCareerHistory,
+    by_entity: HashMap<i64, i64>,
+    by_fleet: HashMap<i64, i64>,
+}
+
+impl NativeCampaignFleetStandings {
+    pub fn new(side: i32, history: NativeFleetCareerHistory, by_entity: HashMap<i64, i64>) -> Self {
+        let by_fleet = by_entity.iter().map(|(&entity, &fleet)| (fleet, entity)).collect();
+        Self { side, history, by_entity, by_fleet }
+    }
+
+    pub fn inspect(
+        &self, side: i32, entity: i64, world: &dyn NativePlayerAuthority,
+    ) -> Option<NativeFleetCareerStats> {
+        if side != self.side || world.player_fleet_ship_was_killed(entity) { return None; }
+        let fleet_id = *self.by_entity.get(&entity)?;
+        let mut career = self.history.for_ship(fleet_id);
+        let live = world.player_ship_battle_statistics(entity);
+        let mut ranks = NativeFleetRankMetric::ALL.map(|metric|
+            career.rank(metric).and_then(|_| career.rank_score(metric, live)).map(|score| (score, 1_u64))
+        );
+        if ranks.iter().any(Option::is_some) {
+            for (&peer_id, peer) in &self.history.ships {
+                if peer_id == fleet_id || peer.ranks.iter().all(Option::is_none) { continue; }
+                let peer_entity = self.by_fleet.get(&peer_id).copied();
+                if peer_entity.is_some_and(|id| world.player_fleet_ship_was_killed(id)) { continue; }
+                let peer_live = peer_entity.and_then(|id| world.player_ship_battle_statistics(id));
+                for metric in NativeFleetRankMetric::ALL {
+                    let index = metric as usize;
+                    if let Some((score, rank)) = ranks[index] {
+                        ranks[index] = peer.rank(metric)
+                            .and_then(|_| peer.rank_score(metric, peer_live))
+                            .map(|other| (score, rank + u64::from(
+                                NativeFleetRankMetric::compare(other, score).is_gt())));
+                    }
+                }
+            }
+        }
+        career.ranks = ranks.map(|item| item.map(|(_, rank)| rank));
+        if let Some(live) = live { career.add_live_combat(live); }
+        Some(career)
     }
 }
 

@@ -544,6 +544,8 @@ pub struct RemotePlayMeasurements {
     #[serde(default)]
     pub ship_inspection_replies: u64,
     #[serde(default)]
+    pub fleet_career_inspection_samples: u64,
+    #[serde(default)]
     pub weapon_overlay_geometry_queries: u64,
     #[serde(default)]
     pub weapon_overlay_visible_contacts: u64,
@@ -2507,6 +2509,9 @@ impl NativeRemotePlay {
         // The actual newline-terminated frame is allocated only once for
         // each side/privilege/codec combination, regardless of peers.
         let mut shared_frames = HashMap::<(i32, bool, bool), Arc<[u8]>>::new();
+        // Cooperative commanders inspecting the same active hull share its
+        // read-only ranking sample within this presentation boundary.
+        let mut career_samples = HashMap::new();
         let measurements = &mut self.measurements;
         for peer in &mut self.peers {
             let Some(side) = peer.side.filter(|_| !peer.closed) else { continue };
@@ -2537,7 +2542,11 @@ impl NativeRemotePlay {
                 ).flatten();
                 let minerals = stats.and_then(|item| item.minerals_mined_this_level);
                 let career = if permitted {
-                    view.campaign_fleet_careers.and_then(|fleet| fleet.get(&ship_id))
+                    career_samples.entry((side, ship_id)).or_insert_with(|| {
+                        let career = view.inspect_campaign_fleet_ship(side, ship_id);
+                        measurements.fleet_career_inspection_samples += u64::from(career.is_some());
+                        career
+                    }).as_ref()
                 } else { None };
                 let in_combat = permitted.then(||
                     view.combat.ship_in_combat(ship_id)

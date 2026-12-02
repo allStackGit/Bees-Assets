@@ -55,6 +55,8 @@ pub trait NativePlayerAuthority {
     /// Never infer missing career records from a visible physical hull.
     fn player_ship_battle_statistics(&self, _ship_id: i64)
         -> Option<NativeShipBattleStatistics> { None }
+    /// Permanent FleetShip loss, excluding successful retreat and extraction.
+    fn player_fleet_ship_was_killed(&self, _ship_id: i64) -> bool { false }
     /// Actual Level.HasObstacles; None means range/line inspection is unavailable.
     fn weapon_obstacles_enabled(&self) -> Option<bool> { None }
     fn player_permissions(&self, owner: SquadLifetime) -> Option<NativePlayerPermissions>;
