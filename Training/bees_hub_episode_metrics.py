@@ -39,7 +39,7 @@ class EpisodeMetrics:
             if self.state_file.is_symlink() or self.state_file.stat().st_size > 8 * 1024 * 1024:
                 raise ValueError("Unsafe episode counter journal")
             state = json.loads(self.state_file.read_text(encoding="utf-8"))
-            if state.get("version") != 1 or count(state.get("epoch")) is None or count(state.get("total")) is None:
+            if not isinstance(state, dict) or state.get("version") != 1 or count(state.get("epoch")) is None or count(state.get("total")) is None:
                 raise ValueError("Invalid episode counter journal")
             positions = state.get("positions")
             totals = state.get("totals")
@@ -103,7 +103,9 @@ class EpisodeMetrics:
             def pair(values, field, samples, name, unit="count"):
                 numerator = (count if unit == "count" else number)(values.get(field))
                 denominator = count(values.get(samples))
-                if numerator is not None and denominator is not None:
+                if (numerator is not None and denominator is not None and
+                        (denominator > 0 or numerator == 0) and
+                        (unit != "count" or numerator <= denominator)):
                     add(name + "_sum", numerator, unit)
                     add(name + "_samples", denominator)
 
@@ -172,7 +174,10 @@ class EpisodeMetrics:
             except OSError:
                 continue
         self.persist()
-        # An empty but healthy source is distinguishable from no report.
+        # No completed record means no evidence, not a measured zero (logging
+        # could be disabled). Require real records from every source.
+        if not self.total:
+            return {}
         return {"bees_raw_epoch": {"value": self.epoch, "unit": "count"},
                 "bees_raw_episodes": {"value": self.total, "unit": "count"},
                 **{"bees_raw_" + key: value for key, value in self.totals.items()}}
