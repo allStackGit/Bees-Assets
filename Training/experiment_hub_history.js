@@ -5,6 +5,7 @@
 const fs=require('node:fs');
 const crypto=require('node:crypto');
 const {validateProgress}=require('./experiment_hub_progress');
+const {chartGameplayPoints}=require('./experiment_hub_bees_gameplay_metrics');
 const MAX_FILE_BYTES=128*1024*1024;
 const MAX_JOBS=256;
 const MAX_POINTS=256;
@@ -207,7 +208,8 @@ class ProgressHistory {
             samples:[...this.byJob].filter(([id,e])=>
                 e.project_id===projectId&&known.has(id))
                 .map(([jobId,e])=>({
-                    job_id:jobId,points:e.points.map(p=>({...p})),
+                    job_id:jobId,points:['bees_native','bees_rollout'].includes(e.project_id)
+                        ?chartGameplayPoints(e.points):e.points.map(p=>({...p})),
                 })),
         };
     }
