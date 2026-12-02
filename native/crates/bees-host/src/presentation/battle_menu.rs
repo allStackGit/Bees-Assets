@@ -613,10 +613,11 @@ pub struct FreeplaySquadRow {
 /// Select a saved fleet in one window. The caller owns the authoritative
 /// preflight and writes the chosen deployment only after it passes.
 pub fn choose_freeplay_squads(
-    level_name: &str, squads: &mut [FreeplaySquadRow], fixed_supply: u64, cap: Option<u64>,
+    level_name: &str, squads: &mut [FreeplaySquadRow], formations: &[Vec<FreeplayFormationSlot>],
+    fixed_supply: u64, cap: Option<u64>,
     preflight: impl FnMut(&[i64]) -> Result<(), String>,
 ) -> Result<Option<Vec<i64>>, minifb::Error> {
-    choose_fleet_items(level_name, squads, fixed_supply, cap, FleetPicker::Freeplay, preflight)
+    choose_fleet_items(level_name, squads, fixed_supply, cap, FleetPicker::Freeplay(formations), preflight)
 }
 
 pub fn choose_campaign_squads(
@@ -637,7 +638,9 @@ pub fn choose_freeplay_reserve(
 }
 
 #[derive(Clone, Copy)]
-enum FleetPicker<'a> { Freeplay, Campaign(&'a [Vec<FreeplayFormationSlot>]), Reserve }
+enum FleetPicker<'a> {
+    Freeplay(&'a [Vec<FreeplayFormationSlot>]), Campaign(&'a [Vec<FreeplayFormationSlot>]), Reserve,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FleetPickerHit { Toggle(usize), Inspect(usize), Launch }
@@ -647,13 +650,18 @@ fn choose_fleet_items(
     picker: FleetPicker<'_>, mut preflight: impl FnMut(&[i64]) -> Result<(), String>,
 ) -> Result<Option<Vec<i64>>, minifb::Error> {
     if squads.is_empty() { return Ok(None); }
-    let formations = match picker { FleetPicker::Campaign(formations) => Some(formations), _ => None };
-    let campaign = formations.is_some();
+    let formations = match picker {
+        FleetPicker::Freeplay(formations) | FleetPicker::Campaign(formations) => formations,
+        FleetPicker::Reserve => &[],
+    };
+    let formation_at = |index: usize| formations.get(index).filter(|items| !items.is_empty());
+    let can_inspect = formations.iter().any(|items| !items.is_empty());
+    let campaign = matches!(picker, FleetPicker::Campaign(_));
     let allow_fixed_only = campaign && squads.iter().any(|squad| squad.required);
     let (window_title, heading, units, action, selected_label) = match picker {
         FleetPicker::Reserve =>
             ("Bees | Reserve Hulls", "CHOOSE RESERVE HULLS", "hulls", "F: use selected hulls", "SELECTED"),
-        FleetPicker::Freeplay =>
+        FleetPicker::Freeplay(_) =>
             ("Bees | Saved Level Squads", "CHOOSE DEPLOYED SQUADS", "TSV", "F: apply squads", "DEPLOY"),
         FleetPicker::Campaign(_) =>
             ("Bees | Campaign Deployment", "CHOOSE DEPLOYED SQUADS", "TSV", "F: launch mission", "DEPLOY"),
@@ -682,7 +690,7 @@ fn choose_fleet_items(
             if !(LIST_TOP..LIST_TOP + ROW_HEIGHT * PAGE_SIZE).contains(&y) { return None; }
             let index = first + (y - LIST_TOP) / ROW_HEIGHT;
             (index < squads.len()).then(|| {
-                if campaign && INSPECT_COLUMN.contains(&x) { FleetPickerHit::Inspect(index) }
+                if formation_at(index).is_some() && INSPECT_COLUMN.contains(&x) { FleetPickerHit::Inspect(index) }
                 else { FleetPickerHit::Toggle(index) }
             })
         });
@@ -699,9 +707,7 @@ fn choose_fleet_items(
             _ => window.is_key_pressed(Key::I, KeyRepeat::No).then_some(selected),
         };
         if let Some(index) = inspect {
-            if let Some(formation) = formations.and_then(|items| items.get(index))
-                .filter(|items| !items.is_empty())
-            {
+            if let Some(formation) = formation_at(index) {
                 selected = index;
                 let mut preview = formation.to_vec();
                 show_formation(&mut window, &mut pixels, &squads[selected].label, &mut preview, false)?;
@@ -760,9 +766,9 @@ fn choose_fleet_items(
                     pixels[y * WIDTH + 52..y * WIDTH + WIDTH - 52].fill(0x20354e);
                 }
             }
-            let label_width = if campaign { 425 } else { WIDTH - 250 };
+            let label_width = if can_inspect { 425 } else { WIDTH - 250 };
             text::draw_at(&mut pixels, WIDTH, 65, top + 6, text::fit(&squad.label, label_width), 1, TEXT);
-            if campaign {
+            if formation_at(index).is_some() {
                 text::draw_at(&mut pixels, WIDTH, 510, top + 6, "Inspect", 1,
                     if over_inspect { TEXT } else { MUTED });
             }
@@ -777,7 +783,7 @@ fn choose_fleet_items(
         }
         text::draw_centered(&mut pixels, WIDTH, START_TOP + 3,
             action, 1, if can_start { TEXT } else { MUTED });
-        let hint = feedback.as_deref().unwrap_or(if campaign {
+        let hint = feedback.as_deref().unwrap_or(if can_inspect {
             "Space: toggle deployment   I: inspect squad   Esc: cancel"
         } else { "Click or press Space to toggle   Esc: cancel" });
         text::draw_centered(&mut pixels, WIDTH, HEIGHT - 32,

@@ -2413,7 +2413,7 @@ impl OwnedFreeplayFleet {
                 );
             } else if choice == 3 {
                 let copies = practice_squads.into_iter().map(|(squad, cost)| (squad.clone(), cost)).collect();
-                if let Some(variant) = prepare_squad_practice(side, copies, sources, originals)?
+                if let Some(variant) = prepare_squad_practice(side, copies, sources, originals, &catalog)?
                 {
                     super::run_squad_practice(save_root, variant)?;
                 }
@@ -3098,7 +3098,7 @@ impl OwnedFreeplayFleet {
     ) -> Result<Option<SavedOpposition>, Box<dyn Error>> {
         let candidates = self.saved_opposition_candidates(side, stock, queen, catalog)
             .map(|(squad, cost)| (squad.clone(), cost)).collect::<Vec<_>>();
-        let Some(mut selection) = pick_starting_fleet("Opposing squad copies", candidates, None)?
+        let Some(mut selection) = pick_starting_fleet("Opposing squad copies", candidates, None, catalog)?
             else { return Ok(None); };
         // Squad Maker's ConvertToUnsavedSquad restores every template slot
         // with a fresh combatant. Partially vacant squads may still be copied.
@@ -3149,7 +3149,7 @@ impl OwnedFreeplayFleet {
                 candidates.push((squad, unit * ids.len() as u64));
             }
         }
-        Ok(pick_starting_fleet(title, candidates, cap)?
+        Ok(pick_starting_fleet(title, candidates, cap, catalog)?
             .map(|mut fleet| {
                 fleet.tracking_baseline = Some(baseline);
                 fleet.fleet_inspection = Some(self.career_inspection(side as i32 + 1, progress, catalog));
@@ -3229,12 +3229,13 @@ pub(super) fn prepare_campaign_practice(
         select_library_list("No saved squads available for practice", &rows, &mut 0, false)?;
         return Ok(None);
     }
-    prepare_squad_practice(faction, candidates, sources, originals)
+    prepare_squad_practice(faction, candidates, sources, originals, &catalog)
 }
 
 fn prepare_squad_practice(
     side: usize, mut candidates: Vec<(SourceSquad, u64)>, sources: &super::OriginalGameSources,
     originals: OriginalSourceFiles<'_>,
+    catalog: &bees_sim::ship_assets::ShipAssetCatalog,
 ) -> Result<Option<SavedFreeplayVariant>, Box<dyn Error>> {
     use bees_host::presentation::{BattleMenuRow, select_library_list};
 
@@ -3242,7 +3243,7 @@ fn prepare_squad_practice(
         squad.id = None;
         for ship in &mut squad.ships { ship.fleet_id = None; }
     }
-    let Some(fleet) = pick_starting_fleet("Choose practice squads", candidates, None)? else {
+    let Some(fleet) = pick_starting_fleet("Choose practice squads", candidates, None, catalog)? else {
         return Ok(None);
     };
     let maps = source_maps()?;
@@ -3533,21 +3534,12 @@ fn choose_freeplay_formation(
     name: &str, squad: &SourceSquad, lost: &HashSet<i64>,
     catalog: &bees_sim::ship_assets::ShipAssetCatalog,
 ) -> Result<Option<Vec<super::OwnedFreeplayReserveSlot>>, Box<dyn Error>> {
-    use bees_host::presentation::{edit_freeplay_formation, FreeplayFormationSlot};
+    use bees_host::presentation::edit_freeplay_formation;
 
     let mut slots = squad.ships.iter().map(|ship| {
-        let kind = catalog.ships().iter().find(|kind| kind.name == ship.ship_type)
-            .ok_or_else(|| invalid("FreePlay formation has an unknown hull class"))?;
-        let footprint = catalog.sprite_size(kind.ship_type)
-            .ok_or_else(|| invalid("FreePlay formation hull has no sprite size"))?;
-        let id = ship.fleet_id.ok_or_else(|| invalid("FreePlay formation slot has no hull ID"))?;
-        Ok(FreeplayFormationSlot {
-            hull: format!("{}  #{id}", ship.ship_type),
-            ship_type: kind.ship_type,
-            offset: ship.offset.unwrap_or_default().coordinates(),
-            footprint: [footprint.x, footprint.y],
-            vacant: is_freeplay_casualty(ship, lost),
-        })
+        if ship.fleet_id.is_none() { return Err(invalid("FreePlay formation slot has no hull ID")); }
+        freeplay_formation_slot(ship, catalog, is_freeplay_casualty(ship, lost))
+            .ok_or_else(|| invalid("FreePlay formation hull has no sprite size"))
     }).collect::<io::Result<Vec<_>>>()?;
     if !edit_freeplay_formation(name, &mut slots)? { return Ok(None); }
     let changed = squad.ships.iter().zip(slots).filter_map(|(ship, slot)| {
@@ -3556,6 +3548,18 @@ fn choose_freeplay_formation(
             .then_some(super::OwnedFreeplayReserveSlot { source_id, offset: slot.offset })
     }).collect::<Vec<_>>();
     Ok((!changed.is_empty()).then_some(changed))
+}
+
+fn freeplay_formation_slot(
+    ship: &SourceShip, catalog: &bees_sim::ship_assets::ShipAssetCatalog, vacant: bool,
+) -> Option<bees_host::presentation::FreeplayFormationSlot> {
+    let ship_type = catalog.ships().iter().find(|kind| kind.name == ship.ship_type)?.ship_type;
+    let footprint = catalog.sprite_size(ship_type)?;
+    let hull = ship.fleet_id.map_or_else(|| ship.ship_type.clone(), |id| format!("{}  #{id}", ship.ship_type));
+    Some(bees_host::presentation::FreeplayFormationSlot {
+        hull, ship_type, offset: ship.offset.unwrap_or_default().coordinates(),
+        footprint: [footprint.x, footprint.y], vacant,
+    })
 }
 
 fn release_freeplay_hull(
@@ -3760,7 +3764,7 @@ impl StockStartingSettings {
                 available -= count;
             }
         }
-        pick_starting_fleet("Original starting fleet", candidates, Some(cap))
+        pick_starting_fleet("Original starting fleet", candidates, Some(cap), catalog)
     }
 
     pub(super) fn supply_capacity(&self, side: usize) -> i32 {
@@ -3770,6 +3774,7 @@ impl StockStartingSettings {
 
 fn pick_starting_fleet(
     title: &str, candidates: Vec<(SourceSquad, u64)>, cap: Option<i32>,
+    catalog: &bees_sim::ship_assets::ShipAssetCatalog,
 ) -> Result<Option<StartingFleet>, Box<dyn Error>> {
     use bees_host::presentation::{choose_freeplay_squads, FreeplaySquadRow};
 
@@ -3794,7 +3799,10 @@ fn pick_starting_fleet(
     if rows.is_empty() {
         return Err(invalid("this faction has no deployable original FreePlay squads").into());
     }
-    let Some(picked) = choose_freeplay_squads(title, &mut rows, 0, cap_value, |ids| {
+    let formations = candidates.iter().map(|(squad, _)| squad.ships.iter()
+        .map(|ship| freeplay_formation_slot(ship, catalog, false))
+        .collect::<Option<Vec<_>>>().unwrap_or_default()).collect::<Vec<_>>();
+    let Some(picked) = choose_freeplay_squads(title, &mut rows, &formations, 0, cap_value, |ids| {
         let mut members = HashSet::new();
         for id in ids {
             for member in candidates[*id as usize - 1].0.ships.iter().filter_map(|ship| ship.fleet_id) {

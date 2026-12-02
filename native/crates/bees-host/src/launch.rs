@@ -8140,7 +8140,8 @@ fn edit_saved_freeplay_roster(
     slot: FreeplayFleetSlot, side: i32, replace_fleet_source: bool, title: &str,
     fleets: &[&recorded_library::RecordedBattle],
 ) -> Result<bool, Box<dyn Error>> {
-    use bees_host::presentation::{choose_freeplay_squads, select_library, BattleMenuRow, FreeplaySquadRow};
+    use bees_host::presentation::{choose_freeplay_squads, select_library, BattleMenuRow,
+        FreeplayFormationSlot, FreeplaySquadRow};
     let level: LevelConfig = serde_json::from_value(draft.run["levels"][0].clone())?;
     let opposing = slot == FreeplayFleetSlot::Opponent;
     let previous = slot.deployment(&level);
@@ -8218,7 +8219,7 @@ fn edit_saved_freeplay_roster(
             let supply = living.iter().map(|ship| u64::try_from(ship.vitals.max_tsv()).unwrap_or(0))
                 .fold(0_u64, u64::saturating_add);
             let origin = if imported { "Other fleet" } else { "Saved level" };
-            FreeplaySquadRow {
+            let row = FreeplaySquadRow {
                 item_id: if imported { -squad.item_id } else { squad.item_id },
                 supply,
                 required: false,
@@ -8228,16 +8229,29 @@ fn edit_saved_freeplay_roster(
                     !replace_fleet_source && chosen.contains(&squad.item_id)
                 },
                 label: format!("{origin}  |  {name} squad {number}  |  {} ships  |  {supply} TSV", living.len()),
-            }
-        }).collect::<Vec<_>>()
+            };
+            let formation = living.iter().map(|ship| {
+                let kind = ship_catalog.by_type(ship.ship_type)?;
+                let position = fleet.authored_formation_offset(ship.entity_id)?;
+                let footprint = ship_catalog.sprite_size(ship.ship_type)?;
+                let hull = ship.fleet_ship_id.map_or_else(|| kind.name.clone(),
+                    |id| format!("{}  #{id}", kind.name));
+                Some(FreeplayFormationSlot {
+                    hull, ship_type: ship.ship_type, offset: [position.x, position.y],
+                    footprint: [footprint.x, footprint.y], vacant: false,
+                })
+            }).collect::<Option<Vec<_>>>().unwrap_or_default();
+            (row, formation)
+        }).unzip::<_, _, Vec<_>, Vec<_>>()
     };
-    let mut squads = rows_for(scene, false);
+    let (mut squads, mut formations) = rows_for(scene, false);
     if let Some((_, _, fleet)) = &borrowed {
-        let imported = rows_for(fleet, true);
+        let (imported, imported_formations) = rows_for(fleet, true);
         if imported.is_empty() {
             return Err(invalid("selected fleet has no player squads for the saved map's faction").into());
         }
         squads.extend(imported);
+        formations.extend(imported_formations);
     }
     let base_ship_ids = candidates.iter().flat_map(|squad| squad.members.iter().copied())
         .collect::<HashSet<_>>();
@@ -8269,7 +8283,7 @@ fn edit_saved_freeplay_roster(
         FreeplayDeployment { side, squads, donor }
     };
     let mut highest_squad = 0;
-    let picked = choose_freeplay_squads(title, &mut squads, fixed_supply, cap, |picked| {
+    let picked = choose_freeplay_squads(title, &mut squads, &formations, fixed_supply, cap, |picked| {
         let deployment = make_deployment(picked);
         let mut selected_scene = (*scene).clone();
         let plans = FreeplayFleetSlot::ALL.map(|candidate| {
