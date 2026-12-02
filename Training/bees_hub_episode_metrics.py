@@ -10,7 +10,7 @@ from pathlib import Path
 
 
 def number(value):
-    return value if type(value) in (int, float) and math.isfinite(value) and value >= 0 else None
+    return value if type(value) in (int, float) and 0 <= value <= 10**12 and math.isfinite(value) else None
 
 
 def count(value):
@@ -29,7 +29,9 @@ class EpisodeMetrics:
         # Separate file per Unity process/session, including rotated segments.
         # Never ingest evaluation logs or logs from a previous job.
         fresh = []
+        total = 0
         paths = sorted(self.root.glob("BeesEpisode-*.jsonl"))
+        self.positions = {path: offset for path, offset in self.positions.items() if path in paths}
         for path in paths:
             if path.is_symlink() or not path.is_file():
                 continue
@@ -62,12 +64,16 @@ class EpisodeMetrics:
                                         and record.get("outcome") in ("bee", "human", "draw", "timeout")
                                         and number(record.get("duration_s")) is not None):
                                     fresh.append(record)
+                                    total += 1
+                                    if len(fresh) >= 2 * self.window:
+                                        fresh.sort(key=lambda item: str(item.get("utc", "")))
+                                        fresh = fresh[-self.window:]
                             except (ValueError, TypeError, UnicodeError):
                                 pass
                     self.positions[path] = handle.tell()
             except OSError:
                 continue
-        self.total += len(fresh)
+        self.total += total
         # Unity emits UTC timestamps. Merge concurrent workers by completion time.
         if fresh:
             ordered = sorted([*self.episodes, *fresh],
