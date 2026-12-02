@@ -20,6 +20,7 @@ const {EvaluationHistory}=require('./experiment_hub_evaluation_history');
 const {validateCatalog,supportsDesign}=require('./experiment_hub_design_fields');
 const {validateEnvironmentArgs}=require('./experiment_hub_bees_environment');
 const beesTrainerSettings=require('./experiment_hub_bees_hyperparameters');
+const {gameplayMetrics,pooledGameplayMetrics}=require('./experiment_hub_bees_gameplay_metrics');
 const {ObservationArchive}=require('./experiment_hub_observations');
 const {ThroughputHistory}=require('./experiment_hub_throughput');
 function supportsJobRuntime(machine,job) {
@@ -6788,6 +6789,30 @@ class ExperimentHub {
                 // been constructed. Missing/host-wide device data never
                 // becomes invented trainer-level GPU utilization.
                 chartProgress=this.bottleneckEvidence.enrich(job,progress,observed);
+                // The learner's own progress remains authoritative. Pooled WAN
+                // game measurements are additional observations, never receipts.
+                if(chartProgress&&job.project_id==='bees_native'&&
+                    Number.isSafeInteger(job.frozen_parameters?.wan_actors)&&
+                    job.frozen_parameters.wan_actors>0&&job.resource_bundle) {
+                    const actors=this.state.jobs.filter(actor=>
+                        actor.project_id==='bees_rollout'&&
+                        actor.resource_bundle?.id===job.resource_bundle.id&&
+                        actor.frozen_parameters?.learner_job_id===job.id&&
+                        actor.status!=='cancelled');
+                    const snapshots=[gameplayMetrics(progress?.metrics)];
+                    for(const actor of actors) {
+                        const telemetry=this.executionTelemetry.get(actor.id);
+                        if(telemetry?.dispatch_id!==actor.dispatch_id||
+                            !telemetry?.bees_gameplay)continue;
+                        const age=received-Date.parse(telemetry.bees_gameplay.source_modified_at);
+                        const receiptAge=received-Date.parse(telemetry.at);
+                        if(age>=-5000&&age<AGENT_HEARTBEAT_TTL_MS&&receiptAge>=0&&
+                            receiptAge<AGENT_HEARTBEAT_TTL_MS)
+                            snapshots.push(telemetry.bees_gameplay.metrics);
+                    }
+                    const pooled=pooledGameplayMetrics(snapshots,job.frozen_parameters.wan_actors+1);
+                    chartProgress={...chartProgress,metrics:{...chartProgress.metrics,...pooled}};
+                }
                 // Archive validated source and host measurements before the
                 // bounded chart selector/coalescer discards sampling detail.
                 // This archive is observational and cannot gate training.
@@ -6840,6 +6865,9 @@ class ExperimentHub {
                 resource_usage:resources,
                 process_tasks:item.process_tasks??null,
                 progress:progressAccepted?chartProgress:previousProgress,
+                ...(['bees_native','bees_rollout'].includes(job.project_id)&&progress?
+                    {bees_gameplay:{source_modified_at:progress.source_modified_at,
+                        metrics:gameplayMetrics(progress.metrics)}}:{}),
                 progress_issue:item.progress_issue||null,
                 evaluation:evaluation||previousTelemetry?.evaluation||null,
                 evaluation_issue:evaluationIssue,
