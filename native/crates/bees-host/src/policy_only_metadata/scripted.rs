@@ -329,6 +329,15 @@ impl NativeScriptedQueueState {
 }
 
 impl NativePolicyOnlyMetadata {
+    pub(crate) fn record_reinforcement_entry_rejected(&mut self, owner: SquadLifetime) {
+        if let Some(queue) = self.scripted_queues.iter_mut()
+            .find(|queue| queue.owner == owner && queue.wait_for_entry) {
+            queue.claimed = true;
+            queue.wait_for_entry = false;
+            self.scripted_counts.entry_routes_unavailable += 1;
+        }
+    }
+
     /// Authenticate the whole plan before entering scene construction.
     /// Only initially deployed squads are eligible. Deferred reinforcements
     /// must be enrolled after their actual source deployment, not assigned
@@ -754,17 +763,26 @@ impl NativePolicyOnlyMetadata {
                 let squad = events.roster().get(owner)
                     .ok_or(NativeLevelEventError::Commands(GameCommandError::InvalidSquad))?;
                 let mut pending = false;
+                let mut unavailable = false;
                 for &ship_id in &squad.members {
                     if world.ship_body(ship_id).is_none() {
                         return Err(NativeLevelEventError::Commands(
                             GameCommandError::InvalidSquad,
                         ));
                     }
-                    pending |= world.ship_has_pending_game_movement(ship_id);
+                    pending |= world.ship_has_pending_game_destination(ship_id);
+                    unavailable |= world.ship_game_route_unavailable(ship_id);
                 }
                 if pending {
                     index += 1;
                     continue;
+                }
+                // Source point-command finalization releases the next
+                // script even if the completed entry was unreachable.
+                if unavailable {
+                    self.scripted_counts.entry_routes_unavailable += 1;
+                } else {
+                    self.scripted_counts.entry_arrivals += 1;
                 }
                 self.scripted_queues[index].wait_for_entry = false;
             }

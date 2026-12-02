@@ -1297,9 +1297,12 @@ impl NativePolicyOnlyMetadata {
                         // destination. This is not a failed reinforcement:
                         // the physical squad remains spawned at its authentic
                         // position and can receive later commands normally.
-                        let _ = issue_squad_move(
+                        let entry_move = issue_squad_move(
                             world, &self.navigation, &members, entry, options,
                         ).map_err(|error| invalid(format!("{error:?}")))?;
+                        if entry_move.is_none() {
+                            self.record_reinforcement_entry_rejected(squad.owner);
+                        }
                     }
                 }
                 squad.register(world, events.roster_mut()).map_err(|error| invalid(format!("{error:?}")))?;

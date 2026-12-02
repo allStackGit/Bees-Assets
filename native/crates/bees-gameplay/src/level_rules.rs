@@ -355,6 +355,10 @@ pub struct NativeScriptedQueueMeasurements {
     pub dynamic_order_retries: u64,
     /// Authenticated source command had no current actionable target.
     pub orders_skipped_unavailable: u64,
+    #[serde(default)]
+    pub entry_arrivals: u64,
+    #[serde(default)]
+    pub entry_routes_unavailable: u64,
     pub queues_completed: u64,
     pub queues_cancelled: u64,
     pub queues_repeated: u64,
@@ -395,6 +399,8 @@ impl NativeScriptedQueueMeasurements {
         self.bombard_map_object_commands_started += other.bombard_map_object_commands_started;
         self.dynamic_order_retries += other.dynamic_order_retries;
         self.orders_skipped_unavailable += other.orders_skipped_unavailable;
+        self.entry_arrivals += other.entry_arrivals;
+        self.entry_routes_unavailable += other.entry_routes_unavailable;
         self.queues_completed += other.queues_completed;
         self.queues_cancelled += other.queues_cancelled;
         self.queues_repeated += other.queues_repeated;
