@@ -235,7 +235,9 @@ pub struct NativePolicyOnlyMetadata {
     queen_templates: HashMap<i64, Arc<NativeQueenTemplate>>,
     pub queen_controller_measurements: NativeQueenControllerMeasurements,
     player: NativeSourcePlayerInputs,
-    pub(crate) reinforcements: std::collections::VecDeque<crate::reinforcements::ReinforcementWave>,
+    /// Original wave data remains available after deployment for save recovery.
+    pub(crate) authored_reinforcements: Vec<Arc<crate::reinforcements::ReinforcementWave>>,
+    pub(crate) reinforcements: std::collections::VecDeque<Arc<crate::reinforcements::ReinforcementWave>>,
     /// Cached wakeup predicate for the same queue; no second mission clock.
     pub(crate) reinforcement_wakeup: crate::reinforcements::ReinforcementWakeup,
     pub(crate) reinforcement_idle_ticks_skipped: u64,
@@ -495,7 +497,7 @@ pub struct NativePolicySourceLedgerPrepared {
     reinforcement_idle_ticks_skipped: u64,
     reinforcement_wakeup_scans: u64,
     reinforcement_routes: bees_gameplay::level_rules::NativeReinforcementRouteMeasurements,
-    reinforcement_drop_count: usize,
+    remaining_reinforcements: std::collections::VecDeque<Arc<crate::reinforcements::ReinforcementWave>>,
 }
 
 impl NativePolicyOnlyMetadata {
@@ -662,18 +664,21 @@ impl NativePolicyOnlyMetadata {
             (!saved.scripted_queues.is_empty() && saved.scripted_retry_ticks == 0) {
             return Err(Error::InvalidTimer);
         }
-        // The constructed scene still owns the immutable deferred
-        // wave definitions. A recovered queue can only be a suffix of
-        // that authored sequence: consumed waves are not spawned again.
-        if saved.remaining_reinforcements.len() > self.reinforcements.len() {
-            return Err(Error::InvalidReinforcementQueue);
+        // A timed wave can deploy before an earlier event-gated wave.
+        // The saved pending definitions must be an ordered subsequence of
+        // the original mission, independent of this host's current queue.
+        let mut expected = saved.remaining_reinforcements.iter().peekable();
+        let mut remaining_reinforcements = std::collections::VecDeque::new();
+        let mut pluto_combat_released = false;
+        for wave in &self.authored_reinforcements {
+            if expected.peek().is_some_and(|&identity| wave.identity() == *identity) {
+                remaining_reinforcements.push_back(Arc::clone(wave));
+                expected.next();
+            } else {
+                pluto_combat_released |= wave.is_pluto_combat_wave();
+            }
         }
-        let reinforcement_drop_count = self.reinforcements.len() -
-            saved.remaining_reinforcements.len();
-        if self.reinforcements.iter().skip(reinforcement_drop_count)
-            .map(|wave| wave.identity())
-            .ne(saved.remaining_reinforcements.iter().cloned())
-        {
+        if expected.next().is_some() {
             return Err(Error::InvalidReinforcementQueue);
         }
         // The source queue is authoritative evidence for the original
@@ -688,15 +693,10 @@ impl NativePolicyOnlyMetadata {
             }
             self.hivemind_active
         } else {
-            let released = self.reinforcements.iter()
-                .take(reinforcement_drop_count)
-                .any(|wave| wave.is_pluto_combat_wave());
-            if self.hivemind_active != Some(false) ||
-                saved.hivemind_active.is_some_and(|active| active != released)
-            {
+            if saved.hivemind_active.is_some_and(|active| active != pluto_combat_released) {
                 return Err(Error::InvalidReinforcementQueue);
             }
-            Some(released)
+            Some(pluto_combat_released)
         };
         let fleet = self.fleet.prepare_restore(saved.fleet).map_err(Error::Fleet)?;
         if saved.authored_ships.keys().any(|id| fleet.get(*id).is_none()) {
@@ -727,7 +727,7 @@ impl NativePolicyOnlyMetadata {
             reinforcement_idle_ticks_skipped: saved.reinforcement_idle_ticks_skipped,
             reinforcement_wakeup_scans: saved.reinforcement_wakeup_scans,
             reinforcement_routes: saved.reinforcement_routes,
-            reinforcement_drop_count,
+            remaining_reinforcements,
         })
     }
 
@@ -768,9 +768,7 @@ impl NativePolicyOnlyMetadata {
         self.reinforcement_idle_ticks_skipped = staged.reinforcement_idle_ticks_skipped;
         self.reinforcement_wakeup_scans = staged.reinforcement_wakeup_scans;
         self.reinforcement_routes = staged.reinforcement_routes;
-        for _ in 0..staged.reinforcement_drop_count {
-            self.reinforcements.pop_front();
-        }
+        self.reinforcements = staged.remaining_reinforcements;
         self.reinforcement_wakeup =
             crate::reinforcements::ReinforcementWakeup::from_waves(&self.reinforcements);
     }
@@ -993,6 +991,7 @@ impl NativePolicyOnlyMetadata {
             queen_templates: HashMap::new(),
             queen_controller_measurements: NativeQueenControllerMeasurements::default(),
             player,
+            authored_reinforcements: Vec::new(),
             reinforcements: std::collections::VecDeque::new(),
             reinforcement_wakeup: crate::reinforcements::ReinforcementWakeup::default(),
             reinforcement_idle_ticks_skipped: 0,
@@ -2302,6 +2301,16 @@ impl crate::runtime::NativeHostRecoverableMetadata for NativePolicyOnlyMetadata 
         prepared: &Self::Prepared,
         combat: &dyn bees_sim::combat_world::CombatRecoveryView,
     ) -> Result<(), &'static str> {
+        let mut pending = prepared.remaining_reinforcements.iter().peekable();
+        for wave in &self.authored_reinforcements {
+            let awaits_deployment = pending.peek().is_some_and(|next| Arc::ptr_eq(wave, next));
+            if !wave.matches_recovered_ships(combat, awaits_deployment) {
+                return Err("native reinforcement queue disagrees with recovered ship ownership");
+            }
+            if awaits_deployment {
+                pending.next();
+            }
+        }
         // Originally imported policy participants may be deferred. Only
         // source-created children, not-yet-retired dynamic controllers,
         // and dynamically added physical metadata must be in this saved

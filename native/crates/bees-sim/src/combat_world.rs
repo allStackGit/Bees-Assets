@@ -1313,6 +1313,8 @@ pub trait CombatRecoveryView {
     fn ship_body(&self, id: i64) -> Option<&ShipBody>;
     fn total_living_ships(&self) -> usize;
     fn has_committed_game_warp(&self, ship_id: i64, gate_id: i64) -> bool;
+    fn has_reserved_ship(&self, id: i64, side: i32) -> bool;
+
 }
 
 impl CombatRecoveryView for CombatWorldRecoveryPrepared {
@@ -1326,12 +1328,20 @@ impl CombatRecoveryView for CombatWorldRecoveryPrepared {
 
     fn total_living_ships(&self) -> usize { self.live_ship_total }
 
+    fn has_reserved_ship(&self, id: i64, side: i32) -> bool {
+        self.snapshot.reserved_ship_ids.get(&side).is_some_and(|ids| ids.contains(&id))
+    }
+
     fn has_committed_game_warp(&self, ship_id: i64, gate_id: i64) -> bool {
         self.snapshot.game_specials.pending_warps.contains(&(ship_id, gate_id))
     }
 }
 
 impl CombatRecoveryView for CombatWorld {
+    fn has_reserved_ship(&self, id: i64, side: i32) -> bool {
+        self.reserved_ship_ids.get(&side).is_some_and(|ids| ids.contains(&id))
+    }
+
     fn ship(&self, id: i64) -> Option<&CombatShip> {
         CombatWorld::ship(self, id)
     }

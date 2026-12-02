@@ -175,6 +175,7 @@ impl NativeAuthoredEntity {
     }
 }
 
+#[derive(Clone)]
 pub struct NativeAuthoredSquad {
     pub command_bans: Option<Vec<bees_hivemind::dispatch::LocalCommandKind>>,
     pub hotkey_number: Option<u32>,

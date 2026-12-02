@@ -1,6 +1,7 @@
 //! Deferred deployment of authored squads and physical policy agents into a live Level.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use bees_hivemind::session::SquadLifetime;
 use bees_gameplay::level_events::NativeLevelEventProcessor;
@@ -8,7 +9,7 @@ use bees_gameplay::campaign_dialogue::{CampaignDialogueSpec, TITANIA_II_CENTER};
 use bees_gameplay::level_host::NativeLevelActivationContext;
 use bees_gameplay::level_rules::NativeLevelStepError;
 use bees_gameplay::player_inputs::NativeLevelPlayerContext;
-use bees_sim::{combat_world::CombatWorld, geometry::Vec2, squad_movement::{
+use bees_sim::{combat_world::{CombatRecoveryView, CombatWorld}, geometry::Vec2, squad_movement::{
     SquadFormationMember, authored_placement_offset, issue_squad_move,
 }};
 
@@ -62,6 +63,7 @@ pub(crate) struct ReinforcementWaveIdentity {
     group_agents: Vec<(i64, i32, u64)>,
 }
 
+#[derive(Clone)]
 pub(crate) struct ReinforcementWave {
     due: ReinforcementDue,
     entry: Option<Vec2>,
@@ -92,7 +94,7 @@ pub(crate) struct ReinforcementWakeup {
 }
 
 impl ReinforcementWakeup {
-    pub(crate) fn from_waves(waves: &VecDeque<ReinforcementWave>) -> Self {
+    pub(crate) fn from_waves(waves: &VecDeque<Arc<ReinforcementWave>>) -> Self {
         let mut state = Self::default();
         for wave in waves {
             match wave.due {
@@ -155,9 +157,7 @@ impl ReinforcementWave {
         self.squads.iter().any(|squad| squad.owner == owner)
     }
 
-    /// True only for Pluto II's actual deferred combat deployment. The
-    /// checkpoint stores the remaining queue, so its consumed prefix is
-    /// evidence that the original tutorial released the Bee wave.
+    /// The exact deferred combat wave that releases Pluto II's HiveMind.
     pub(crate) fn is_pluto_combat_wave(&self) -> bool {
         matches!(self.due, ReinforcementDue::Event(
             NativeMissionEvent::CampaignCue(
@@ -179,6 +179,20 @@ impl ReinforcementWave {
             policy_agents: self.policy_agents,
             group_agents: self.group_agents.clone(),
         }
+    }
+
+    pub(crate) fn matches_recovered_ships(
+        &self, combat: &dyn CombatRecoveryView, pending: bool,
+    ) -> bool {
+        self.ships.iter().all(|source| {
+            let reserved = combat.has_reserved_ship(source.entity_id, source.side);
+            if pending {
+                reserved && combat.ship(source.entity_id).is_none()
+            } else {
+                !reserved && combat.ship(source.entity_id).is_some_and(|ship|
+                    ship.side == source.side && ship.ship_type == source.ship_type)
+            }
+        })
     }
 
     pub(crate) fn scheduled_tick(&self) -> Option<u64> {
@@ -1130,7 +1144,8 @@ impl<A> NativeAuthoredLevel<NativePolicyOnlyMetadata, A> {
         for wave in &mut waves {
             wave.ships.sort_unstable_by_key(|ship| ship.entity_id);
         }
-        self.metadata.reinforcements = VecDeque::from(waves);
+        self.metadata.authored_reinforcements = waves.into_iter().map(Arc::new).collect();
+        self.metadata.reinforcements = self.metadata.authored_reinforcements.iter().cloned().collect();
         self.metadata.reinforcement_wakeup =
             ReinforcementWakeup::from_waves(&self.metadata.reinforcements);
         Ok(())
@@ -1245,7 +1260,7 @@ impl NativePolicyOnlyMetadata {
             // Source order is retained for waves released by the same
             // mission event. A later timed wave need not wait for an
             // unrelated earlier dialogue-triggered reinforcement.
-            let mut wave = self.reinforcements.remove(index).expect("due wave");
+            let mut wave = self.reinforcements.remove(index).expect("due wave").as_ref().clone();
             changed = true;
             let (ships, squads) = (wave.ships.len(), wave.squads.len());
             let invalid = |error| NativeLevelStepError::Reinforcements(error);
