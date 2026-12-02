@@ -2205,6 +2205,63 @@ impl NativePhysicalScene {
              self.active_policy_ship_ids.is_empty())
     }
 
+    /// Offer only real SavedSquads that may be left out of this battle.
+    /// A source-owned Carrier squad cannot be separated from its deck.
+    pub fn campaign_reservable_squads(
+        &self, side: i32, required_squads: &HashSet<i64>, required_ships: &HashSet<i64>,
+    ) -> Vec<&NativeSourceSquad> {
+        if !self.allows_campaign_fleet_edit(side) { return Vec::new(); }
+        let mut required = required_ships.clone();
+        for squad in &self.source_squads {
+            if required_squads.contains(&squad.item_id) {
+                required.extend(squad.members.iter().copied());
+            }
+        }
+        let required_carriers: HashSet<_> = self.entities.iter().filter_map(|entity| match entity {
+            NativeAuthoredEntity::Ship(ship) if required.contains(&ship.entity_id) =>
+                Self::authored_carrier_parent(ship),
+            _ => None,
+        }).collect();
+        self.source_squads.iter().filter(|squad|
+            squad.side == side && squad.player_permissions.user_controlled &&
+            squad.is_carrier_squad != Some(true) &&
+            squad.saved_squad_id.is_some_and(|id| id > 0) &&
+            !squad.members.is_empty() &&
+            squad.members.iter().all(|id|
+                !required.contains(id) && !required_carriers.contains(id) &&
+                self.fleet.get(*id).is_some_and(|ship| ship.has_persistent_fleet_value))
+        ).collect()
+    }
+
+    /// Omit unselected squads from this World only. The account's saved
+    /// squads, hull assignments and purchased reserve stay outside the scene.
+    pub fn select_campaign_squads(
+        &mut self, side: i32, selected: &[i64],
+        required_squads: &HashSet<i64>, required_ships: &HashSet<i64>,
+    ) -> Result<usize, NativeSnapshotError> {
+        let candidates = self.campaign_reservable_squads(side, required_squads, required_ships);
+        let eligible: HashSet<_> = candidates.iter().filter_map(|squad| squad.saved_squad_id).collect();
+        let chosen: HashSet<_> = selected.iter().copied().collect();
+        let invalid = NativeSnapshotError::InvalidNativeLayout;
+        if eligible.is_empty() || eligible.len() != candidates.len() ||
+            chosen.len() != selected.len() || !chosen.is_subset(&eligible)
+        {
+            return Err(invalid("invalid SavedSquad selection for this campaign battle"));
+        }
+        let parked_hulls: HashSet<_> = candidates.iter().filter(|squad|
+            squad.saved_squad_id.is_some_and(|id| !chosen.contains(&id)))
+            .flat_map(|squad| squad.members.iter().copied()).collect();
+        let parked_fleet = self.entities.iter().filter_map(|entity| match entity {
+            NativeAuthoredEntity::Ship(ship) if parked_hulls.contains(&ship.entity_id) =>
+                ship.fleet_ship_id,
+            _ => None,
+        }).collect::<HashSet<_>>();
+        if parked_hulls.len() != parked_fleet.len() {
+            return Err(invalid("reserved campaign hulls must have distinct FleetShip identities"));
+        }
+        self.omit_campaign_fleet_ships(side, &parked_fleet, true)
+    }
+
     /// Materialize newly owned, initially empty SavedSquads before applying
     /// roster edits and purchases. Their runtime Stage ItemIds are
     /// reallocated separately in every Level; SavedSquad IDs remain stable.
@@ -3708,7 +3765,7 @@ impl NativePhysicalScene {
     pub fn omit_killed_fleet_ships(
         &mut self, player_side: i32, lost_fleet_ids: &HashSet<i64>,
     ) -> Result<usize, NativeSnapshotError> {
-        self.omit_killed_campaign_fleet_ships(player_side, lost_fleet_ids, true)
+        self.omit_campaign_fleet_ships(player_side, lost_fleet_ids, true)
     }
 
     /// Restore historical enemy FleetShip casualties before building the
@@ -3727,14 +3784,14 @@ impl NativePhysicalScene {
                 "native campaign enemy attrition requires a source-owned non-policy game",
             ));
         }
-        self.omit_killed_campaign_fleet_ships(enemy_side, lost_fleet_ids, false)
+        self.omit_campaign_fleet_ships(enemy_side, lost_fleet_ids, false)
     }
 
-    fn omit_killed_campaign_fleet_ships(
-        &mut self, player_side: i32, lost_fleet_ids: &HashSet<i64>,
+    fn omit_campaign_fleet_ships(
+        &mut self, player_side: i32, omitted_fleet_ids: &HashSet<i64>,
         requires_player_survivors: bool,
     ) -> Result<usize, NativeSnapshotError> {
-        if lost_fleet_ids.is_empty() {
+        if omitted_fleet_ids.is_empty() {
             return Ok(0);
         }
         let invalid = NativeSnapshotError::InvalidNativeLayout;
@@ -3743,7 +3800,7 @@ impl NativePhysicalScene {
         }
         let mut removed: HashSet<i64> = self.entities.iter().filter_map(|entity| match entity {
             NativeAuthoredEntity::Ship(ship) if ship.side == player_side &&
-                ship.fleet_ship_id.is_some_and(|id| lost_fleet_ids.contains(&id)) &&
+                ship.fleet_ship_id.is_some_and(|id| omitted_fleet_ids.contains(&id)) &&
                 self.fleet.get(ship.entity_id)
                     .is_some_and(|value| value.has_persistent_fleet_value) =>
                 Some(ship.entity_id),

@@ -184,7 +184,7 @@ impl NativeScriptedOrder {
         )
     }
 
-    fn target_squad(&self) -> Option<(i64, bool)> {
+    pub fn target_squad(&self) -> Option<(i64, bool)> {
         match *self {
             Self::Aggressive { enemy_squad_item_id } |
             Self::TargetEnemy { enemy_squad_item_id } |

@@ -613,24 +613,41 @@ pub fn choose_freeplay_squads(
     level_name: &str, squads: &mut [FreeplaySquadRow], fixed_supply: u64, cap: Option<u64>,
     preflight: impl FnMut(&[i64]) -> Result<(), String>,
 ) -> Result<Option<Vec<i64>>, minifb::Error> {
-    choose_freeplay_items(level_name, squads, fixed_supply, cap, false, preflight)
+    choose_fleet_items(level_name, squads, fixed_supply, cap, FleetPicker::Freeplay, preflight)
+}
+
+pub fn choose_campaign_squads(
+    mission: &str, squads: &mut [FreeplaySquadRow], fixed_supply: u64,
+    has_fixed_fleet: bool, cap: Option<u64>,
+    preflight: impl FnMut(&[i64]) -> Result<(), String>,
+) -> Result<Option<Vec<i64>>, minifb::Error> {
+    choose_fleet_items(
+        mission, squads, fixed_supply, cap, FleetPicker::Campaign { has_fixed_fleet }, preflight,
+    )
 }
 
 pub fn choose_freeplay_reserve(
     faction: &str, ships: &mut [FreeplaySquadRow], max: usize,
 ) -> Result<Option<Vec<i64>>, minifb::Error> {
-    choose_freeplay_items(faction, ships, 0, Some(max as u64), true, |_| Ok(()))
+    choose_fleet_items(faction, ships, 0, Some(max as u64), FleetPicker::Reserve, |_| Ok(()))
 }
 
-fn choose_freeplay_items(
+enum FleetPicker { Freeplay, Campaign { has_fixed_fleet: bool }, Reserve }
+
+fn choose_fleet_items(
     subtitle: &str, squads: &mut [FreeplaySquadRow], fixed_supply: u64, cap: Option<u64>,
-    reserve_picker: bool, mut preflight: impl FnMut(&[i64]) -> Result<(), String>,
+    picker: FleetPicker, mut preflight: impl FnMut(&[i64]) -> Result<(), String>,
 ) -> Result<Option<Vec<i64>>, minifb::Error> {
     if squads.is_empty() { return Ok(None); }
-    let (window_title, heading, units, action, selected_label) = if reserve_picker {
-        ("Bees | Reserve Hulls", "CHOOSE RESERVE HULLS", "hulls", "F: use selected hulls", "SELECTED")
-    } else {
-        ("Bees | Saved Level Squads", "CHOOSE DEPLOYED SQUADS", "TSV", "F: apply squads", "DEPLOY")
+    let campaign = matches!(picker, FleetPicker::Campaign { .. });
+    let allow_fixed_only = matches!(picker, FleetPicker::Campaign { has_fixed_fleet: true });
+    let (window_title, heading, units, action, selected_label) = match picker {
+        FleetPicker::Reserve =>
+            ("Bees | Reserve Hulls", "CHOOSE RESERVE HULLS", "hulls", "F: use selected hulls", "SELECTED"),
+        FleetPicker::Freeplay =>
+            ("Bees | Saved Level Squads", "CHOOSE DEPLOYED SQUADS", "TSV", "F: apply squads", "DEPLOY"),
+        FleetPicker::Campaign { .. } =>
+            ("Bees | Campaign Deployment", "CHOOSE DEPLOYED SQUADS", "TSV", "F: launch mission", "DEPLOY"),
     };
     let mut window = Window::new(window_title, WIDTH, HEIGHT, WindowOptions {
         resize: true, scale_mode: ScaleMode::AspectRatioStretch, ..WindowOptions::default()
@@ -673,7 +690,8 @@ fn choose_freeplay_items(
         let selected_supply = squads.iter().filter(|squad| squad.deployed)
             .map(|squad| squad.supply).fold(0_u64, u64::saturating_add);
         let used = fixed_supply.saturating_add(selected_supply);
-        let can_start = selected_supply > 0 && cap.is_none_or(|cap| used <= cap);
+        let can_start = (selected_supply > 0 || allow_fixed_only) &&
+            cap.is_none_or(|cap| used <= cap);
         if can_start && (activated == Some(squads.len()) || window.is_key_pressed(Key::F, KeyRepeat::No)) {
             let deployment = squads.iter().filter(|squad| squad.deployed)
                 .map(|squad| squad.item_id).collect::<Vec<_>>();
@@ -685,8 +703,11 @@ fn choose_freeplay_items(
         pixels.fill(0x080e19);
         text::draw_centered(&mut pixels, WIDTH, 20, heading, 1, TEXT);
         text::draw_centered(&mut pixels, WIDTH, 52, text::fit(subtitle, WIDTH - 120), 1, MUTED);
-        let supply = cap.map_or_else(|| format!("{used} {units} selected"),
+        let mut supply = cap.map_or_else(|| format!("{used} {units} selected"),
             |cap| format!("{used}/{cap} {units} selected"));
+        if campaign && fixed_supply > 0 {
+            supply.push_str(&format!("  ({fixed_supply} required)"));
+        }
         text::draw_centered(&mut pixels, WIDTH, 83, &supply, 1,
             if can_start { [117, 219, 171] } else { [255, 172, 146] });
         for (offset, squad) in squads.iter().skip(first).take(PAGE_SIZE).enumerate() {
@@ -708,7 +729,9 @@ fn choose_freeplay_items(
         }
         text::draw_centered(&mut pixels, WIDTH, START_TOP + 3,
             action, 1, if can_start { TEXT } else { MUTED });
-        let hint = feedback.as_deref().unwrap_or("Click or press Space to toggle   Esc: cancel");
+        let hint = feedback.as_deref().unwrap_or(if campaign {
+            "Click or Space: toggle squad for this mission   Esc: cancel"
+        } else { "Click or press Space to toggle   Esc: cancel" });
         text::draw_centered(&mut pixels, WIDTH, HEIGHT - 32,
             text::fit(hint, WIDTH - 104), 1, MUTED);
         window.update_with_buffer(&pixels, WIDTH, HEIGHT)?;

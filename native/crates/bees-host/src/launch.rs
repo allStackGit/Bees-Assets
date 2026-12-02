@@ -722,6 +722,17 @@ fn validate_source_supply_capacity(
         }
         return Ok(used);
     }
+    let used = deployed_saved_squad_supply(source, capacity.player_side)?;
+    if used > capacity.max_tsv {
+        return Err(invalid(format!(
+            "deployed player supply {used} exceeds authored cap {}; leave excess squads out of the deployment or move hulls to Reserve before launching",
+            capacity.max_tsv,
+        )));
+    }
+    Ok(used)
+}
+
+fn deployed_saved_squad_supply(source: &NativePhysicalScene, side: i32) -> io::Result<u64> {
     let ships = source.entities.iter().filter_map(|entity| match entity {
         NativeAuthoredEntity::Ship(ship) => Some((ship.entity_id, ship)),
         _ => None,
@@ -729,7 +740,7 @@ fn validate_source_supply_capacity(
     let mut selected_fleet_ids = HashSet::new();
     let mut used = 0_u64;
     for squad in source.source_squads.iter().filter(|squad|
-        squad.side == capacity.player_side &&
+        squad.side == side &&
         squad.player_permissions.user_controlled &&
         squad.saved_squad_id.is_some()
     ) {
@@ -748,12 +759,6 @@ fn validate_source_supply_capacity(
                     .ok_or_else(|| invalid("source deployed supply overflow"))?;
             }
         }
-    }
-    if used > capacity.max_tsv {
-        return Err(invalid(format!(
-            "deployed player supply {used} exceeds authored cap {}; move excess FleetShips to Reserve in fleet transfer before launching",
-            capacity.max_tsv,
-        )));
     }
     Ok(used)
 }
@@ -1510,6 +1515,7 @@ fn replay_world_checkpoint(host: &RolloutHost, index: usize, round: u64) -> Valu
 
 fn gameplay_config_sha256(
     config: &RunConfig, assets: &NativeSceneAssets, interactive: bool,
+    campaign_deployment: Option<&[i64]>,
 ) -> String {
     let hivemind = config.hivemind.as_ref().map(|network| json!({
         "endpoint": network.endpoint,
@@ -1540,6 +1546,9 @@ fn gameplay_config_sha256(
         level.freeplay_deployment.as_ref().map(|deployment| (level.world_id, deployment)))
         .collect::<Vec<_>>();
     if !deployments.is_empty() { inputs["freeplay_deployment"] = json!(deployments); }
+    if let Some(squads) = campaign_deployment {
+        inputs["campaign_deployed_squads"] = json!(squads);
+    }
     let opponents = config.levels.iter().filter_map(|level|
         level.freeplay_opponent_deployment.as_ref().map(|deployment| (level.world_id, deployment)))
         .collect::<Vec<_>>();
@@ -2250,6 +2259,7 @@ struct CampaignMission<'a> {
     campaign_id: &'a str,
     mission_id: &'a str,
     player_side: i32,
+    deployed_squads: Option<&'a [i64]>,
     /// Source-authorized original Codex classes at this battle's start.
     codex_known: Option<&'a [u8]>,
     /// Frozen source character-contact state at battle start. None means
@@ -2308,6 +2318,8 @@ struct CampaignReplaySetup {
     mission_id: String,
     player_side: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    deployed_squads: Option<Vec<i64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     codex_known: Option<Vec<u8>>,
     #[serde(default)]
     met_scientists: Option<bool>,
@@ -2364,6 +2376,7 @@ impl CampaignReplaySetup {
             campaign_id: mission.campaign_id.to_owned(),
             mission_id: mission.mission_id.to_owned(),
             player_side: mission.player_side,
+            deployed_squads: mission.deployed_squads.map(<[i64]>::to_vec),
             codex_known: mission.codex_known.map(<[u8]>::to_vec),
             met_scientists: mission.met_scientists,
             record_fleet_stats: mission.record_fleet_stats,
@@ -2441,6 +2454,7 @@ impl CampaignReplaySetup {
             campaign_id: &self.campaign_id,
             mission_id: &self.mission_id,
             player_side: self.player_side,
+            deployed_squads: self.deployed_squads.as_deref(),
             codex_known: self.codex_known.as_deref(),
             met_scientists: self.met_scientists,
             record_fleet_stats: self.record_fleet_stats,
@@ -4516,7 +4530,7 @@ fn launch_catalog_battle(
     next_number: &mut u64,
     interactive: bool,
     fish_tank_target: Option<FishTankLibraryTarget<'_>>,
-) -> Result<PathBuf, Box<dyn Error>> {
+) -> Result<Option<PathBuf>, Box<dyn Error>> {
     let _writer = battle_catalog::CampaignWriterLease::acquire(output_root)?;
     // Reconstruct progress after obtaining exclusive ownership so a menu
     // cannot launch a stale roster if another client edited the account.
@@ -4595,7 +4609,7 @@ fn launch_catalog_battle(
             mission.fish_tank_target = fish_tank_target;
             run_session(&prior.source_config, interactive, interactive,
                 Some(output.clone()), None, None, Some(mission))?;
-            return Ok(output);
+            return Ok(Some(output));
         }
     }
     // Unlocks apply to a new World only. An interrupted World was
@@ -4629,7 +4643,7 @@ fn launch_catalog_battle(
             }));
             run_session(&start.source_config, interactive, interactive,
                 Some(output.clone()), None, None, None)?;
-            return Ok(output);
+            return Ok(Some(output));
         }
     }
     let enemy_lost = entry.mission.as_ref()
@@ -4710,6 +4724,7 @@ fn launch_catalog_battle(
         .map(|(campaign_id, mission)| CampaignMission {
             fish_tank_target,
             campaign_id, mission_id: &mission.id, player_side: mission.player_side,
+            deployed_squads: None,
             codex_known: codex_known.as_deref(),
             met_scientists: mission.met_scientists_after.as_deref()
                 .map(|earlier| progress.completed(earlier)),
@@ -4732,6 +4747,21 @@ fn launch_catalog_battle(
             victory_grants: &grants,
             victory_squads: &grant_squads,
         });
+    #[cfg(feature = "client")]
+    let deployment = if let Some(owner) = mission.filter(|_| interactive &&
+        entry.mission.as_ref().is_some_and(|item| item.preparation.is_some()))
+    {
+        match choose_campaign_deployment(&config, entry.title.trim(), &progress, owner)? {
+            CampaignDeploymentChoice::Authored => None,
+            CampaignDeploymentChoice::Selected(squads) => Some(squads),
+            CampaignDeploymentChoice::Cancelled => return Ok(None),
+        }
+    } else { None };
+    #[cfg(feature = "client")]
+    let mission = mission.map(|mut mission| {
+        mission.deployed_squads = deployment.as_deref();
+        mission
+    });
     // The original career snapshot is already needed for replay. Reuse
     // that SAME frozen input projection for live campaign continuation,
     // rather than rebuilding purchases/grants from a changed save ledger.
@@ -4739,7 +4769,8 @@ fn launch_catalog_battle(
         let run_config: RunConfig = serde_json::from_slice(&fs::read(&config)?)?;
         let replayable = run_config.navigation_workers.is_none() &&
             run_config.model_updates.is_empty();
-        run_config.host_recovery_checkpoint.is_some() ||
+        mission.is_some_and(|owner| owner.deployed_squads.is_some()) ||
+            run_config.host_recovery_checkpoint.is_some() ||
             replayable && (interactive ||
                 env::var_os("BEES_NATIVE_REMOTE_LISTEN").is_some())
     } else { false };
@@ -4782,7 +4813,7 @@ fn launch_catalog_battle(
         fs::File::open(path.parent().expect("campaign battle parent"))?.sync_all()?;
     }
     run_session(&config, interactive, interactive, Some(output.clone()), None, None, mission)?;
-    Ok(output)
+    Ok(Some(output))
 }
 
 /// Allocate one-time victory rewards from the SAME native scene prototypes,
@@ -4918,6 +4949,191 @@ fn load_native_fleet_edit_scene_with_level(run_path: &Path)
     }
 
     Ok((source, run.levels.into_iter().next().expect("one authored campaign level")))
+}
+
+#[derive(Default)]
+struct CampaignDeploymentRequirements {
+    squads: HashSet<i64>,
+    ships: HashSet<i64>,
+}
+
+impl CampaignDeploymentRequirements {
+    fn from_level(level: &LevelConfig, source: &NativePhysicalScene) -> Self {
+        use bees_gameplay::campaign_dialogue::CampaignDialogueSpec as Dialogue;
+        use bees_host::{NativeReinforcementActivation as Wave,
+            policy_only_metadata::{NativeScriptedActivation as Activation, NativeScriptedOrder as Order}};
+        let mut required = Self::default();
+        let embedded = source.native_mission();
+        required.ships.extend(level.survival.map(|o| o.protected_ship_id));
+        required.ships.extend(level.escort.map(|o| o.escorted_ship_id));
+        required.ships.extend(level.target_ship.map(|o| o.target_ship_id));
+        for dialogue in level.campaign_dialogue.into_iter().chain(embedded.and_then(|m| m.campaign_dialogue)) {
+            match dialogue {
+                Dialogue::PlutoAnomaly { scout_id, honeybee_id, gunship_id, .. } =>
+                    required.ships.extend([scout_id, honeybee_id, gunship_id]),
+                Dialogue::PlutoReinforcements { player_side, .. } => {
+                    // The original Scout tutorial has a fixed four-squad player roster.
+                    required.squads.extend(source.source_squads.iter()
+                        .filter(|squad| squad.side == player_side &&
+                            squad.player_permissions.user_controlled)
+                        .map(|squad| squad.item_id));
+                }
+                Dialogue::PlutoEvacuation { protected_ship_id, .. } => { required.ships.insert(protected_ship_id); }
+                Dialogue::UranusOffensive { bumblebee_id, .. } => { required.ships.insert(bumblebee_id); }
+                Dialogue::UranusNewThreat { barges, .. } => required.ships.extend(barges),
+                _ => {},
+            }
+        }
+        for wave in &level.reinforcements {
+            required.squads.extend(wave.squad_item_ids.iter().copied());
+            required.ships.extend([wave.on_ship_destroyed, wave.on_ship_damaged,
+                wave.on_ship_extracted, wave.on_ship_warped].into_iter().flatten());
+        }
+        for queue in &level.scripted_queues {
+            required.squads.insert(queue.squad_item_id);
+            match queue.activation {
+                ScriptedActivationConfig::OnShipDestroyed { ship_id } |
+                ScriptedActivationConfig::OnShipDamaged { ship_id } |
+                ScriptedActivationConfig::OnShipExtracted { ship_id } |
+                ScriptedActivationConfig::OnShipWarped { ship_id } => { required.ships.insert(ship_id); }
+                _ => {},
+            }
+            use ScriptedOrderConfig as Config;
+            for order in &queue.orders {
+                match order {
+                    Config::Aggressive { enemy_squad_item_id } |
+                    Config::TargetEnemy { enemy_squad_item_id } |
+                    Config::Retreat { enemy_squad_item_id } |
+                    Config::CircleSquad { enemy_squad_item_id } |
+                    Config::RightSwipe { enemy_squad_item_id } |
+                    Config::LeftSwipe { enemy_squad_item_id } |
+                    Config::InAndOut { enemy_squad_item_id } |
+                    Config::BombingRun { enemy_squad_item_id } |
+                    Config::Charge { enemy_squad_item_id } |
+                    Config::Guard { friendly_squad_item_id: enemy_squad_item_id } => {
+                        required.squads.insert(*enemy_squad_item_id);
+                    }
+                    Config::Heal { beehive_ids } => required.ships.extend(beehive_ids.iter().copied()),
+                    Config::FullRetreat { warp_gate_id } => { required.ships.insert(*warp_gate_id); }
+                    _ => {},
+                }
+            }
+        }
+        if let Some(mission) = embedded {
+            required.ships.extend(mission.survival.map(|o| o.protected_ship_id));
+            required.ships.extend(mission.escort.map(|o| o.escorted_ship_id));
+            required.ships.extend(mission.target_ship.map(|o| o.target_ship_id));
+            for wave in &mission.reinforcements {
+                required.squads.extend(wave.squad_item_ids.iter().copied());
+                match wave.activation {
+                    Wave::OnShipDestroyed(id) | Wave::OnShipDamaged(id) |
+                    Wave::OnShipExtracted(id) | Wave::OnShipWarped(id) => { required.ships.insert(id); }
+                    _ => {},
+                }
+            }
+            for queue in &mission.scripted_queues {
+                required.squads.insert(queue.squad_item_id);
+                match queue.activation {
+                    Activation::OnShipDestroyed(id) | Activation::OnShipDamaged(id) |
+                    Activation::OnShipExtracted(id) | Activation::OnShipWarped(id) => {
+                        required.ships.insert(id);
+                    }
+                    _ => {},
+                }
+                required.squads.extend(queue.orders.iter()
+                    .filter_map(|order| order.target_squad().map(|(id, _)| id)));
+                for order in &queue.orders {
+                    match order {
+                        Order::Heal { beehive_ids } => required.ships.extend(beehive_ids.iter().copied()),
+                        Order::FullRetreat { warp_gate_id } => { required.ships.insert(*warp_gate_id); }
+                        _ => {},
+                    }
+                }
+            }
+        }
+        required
+    }
+}
+
+fn compose_campaign_player_fleet(
+    source: &mut NativePhysicalScene, template: &NativePhysicalScene, mission: CampaignMission<'_>,
+) -> Result<(usize, usize, usize), Box<dyn Error>> {
+    let empty = HashSet::new();
+    let casualties = mission.lost_fleet_ids.unwrap_or(&empty);
+    source.install_created_squads(mission.player_side, mission.created_squads.unwrap_or(&[]))
+        .map_err(|error| contextual("saved native campaign squads", error))?;
+    source.apply_saved_squad_tactics(mission.player_side, mission.tactics.unwrap_or(&[]))
+        .map_err(|error| contextual("restored SavedSquad tactics", error))?;
+    let reassigned = source.apply_authored_fleet_roster(
+        template, mission.player_side, mission.authored_roster.unwrap_or(&[]), casualties,
+    ).map_err(|error| contextual("saved authored FleetShip roster", error))?;
+    let purchased = source.install_purchased_ships(
+        template, mission.player_side, mission.purchased_ships.unwrap_or(&[]), casualties,
+    ).map_err(|error| contextual("purchased campaign ships", error))?;
+    let lost = source.omit_killed_fleet_ships(mission.player_side, casualties)
+        .map_err(|error| contextual("saved campaign fleet", error))?;
+    Ok((reassigned, purchased, lost))
+}
+
+#[cfg(feature = "client")]
+enum CampaignDeploymentChoice {
+    Authored,
+    Selected(Vec<i64>),
+    Cancelled,
+}
+
+#[cfg(feature = "client")]
+fn choose_campaign_deployment(
+    config: &Path, title: &str, progress: &battle_catalog::CampaignProgress<'_>,
+    mission: CampaignMission<'_>,
+) -> Result<CampaignDeploymentChoice, Box<dyn Error>> {
+    use bees_host::presentation::{choose_campaign_squads, FreeplaySquadRow};
+    let (template, level) = load_native_fleet_edit_scene_with_level(config)?;
+    let mut source = template.clone();
+    compose_campaign_player_fleet(&mut source, &template, mission)?;
+    let required = CampaignDeploymentRequirements::from_level(&level, &source);
+    let candidates = source.campaign_reservable_squads(mission.player_side, &required.squads, &required.ships);
+    if candidates.is_empty() { return Ok(CampaignDeploymentChoice::Authored); }
+    if level.supply_capacity.is_some_and(|cap| cap.player_side != mission.player_side ||
+        matches!(cap.basis, SupplyCapacityBasis::StartingFleet))
+    {
+        return Ok(CampaignDeploymentChoice::Authored);
+    }
+    let deployed_supply = deployed_saved_squad_supply(&source, mission.player_side)?;
+    let supply_by_hull: HashMap<_, _> = source.entities.iter().filter_map(|entity| match entity {
+        NativeAuthoredEntity::Ship(ship) if !ship.vitals.is_dead() =>
+            Some((ship.entity_id, ship.vitals.max_tsv() as u64)),
+        _ => None,
+    }).collect();
+    let mut rows: Vec<_> = candidates.iter().map(|squad| {
+        let id = squad.saved_squad_id.expect("reservable squad has a SavedSquad identity");
+        let supply = squad.members.iter().filter_map(|id| supply_by_hull.get(id)).copied().sum();
+        FreeplaySquadRow {
+            item_id: id, label: format!("{}   {supply} TSV", progress.squad_label(id)),
+            supply, deployed: true,
+        }
+    }).collect();
+    let optional_supply = rows.iter().map(|row| row.supply).sum::<u64>();
+    let fixed_supply = deployed_supply
+        .checked_sub(optional_supply).ok_or_else(|| invalid("campaign supply counts overlap"))?;
+    let has_fixed_fleet = source.source_squads.iter().any(|squad|
+        squad.side == mission.player_side && squad.player_permissions.user_controlled &&
+        squad.is_carrier_squad != Some(true) &&
+        !candidates.iter().any(|candidate| candidate.item_id == squad.item_id) &&
+        squad.members.iter().any(|id| supply_by_hull.contains_key(id)));
+    let selection = choose_campaign_squads(title, &mut rows, fixed_supply, has_fixed_fleet,
+        level.supply_capacity.map(|cap| cap.max_tsv), |selected| {
+            let mut proposed = source.clone();
+            proposed.select_campaign_squads(mission.player_side, selected, &required.squads, &required.ships)
+                .map_err(|error| format!("Could not deploy those squads: {error:?}"))?;
+            proposed.validate_campaign_deployment(mission.player_side)
+                .map_err(|_| "Choose a surviving player squad".to_owned())?;
+            if let Some(capacity) = level.supply_capacity {
+                validate_source_supply_capacity(&proposed, capacity).map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        })?;
+    Ok(selection.map_or(CampaignDeploymentChoice::Cancelled, CampaignDeploymentChoice::Selected))
 }
 
 /// Reconcile only the player's actual free Carrier dependents with the
@@ -6468,7 +6684,7 @@ fn run_all_campaign_missions(
         }
         let run = launch_catalog_battle(
             &catalog, entry, root, output_root, &mut number, false, None,
-        )?;
+        )?.ok_or_else(|| invalid("headless campaign deployment was cancelled"))?;
         let summary: Value = serde_json::from_slice(
             &fs::read(run.join("rollout-summary.json"))?,
         )?;
@@ -10967,7 +11183,7 @@ fn run_campaign_game_menu(
             );
             progress = catalog.load_progress(output_root)?;
             launch_failed = result.is_err();
-            if result.is_ok() {
+            if matches!(&result, Ok(Some(_))) {
                 show_new_campaign_debrief(
                     entry.title.trim(), &pending, prior_matches, &progress,
                 )?;
@@ -11708,7 +11924,7 @@ fn run_campaign_game_menu(
         );
         if entry.mission.is_some() { progress = catalog.load_progress(output_root)?; }
         launch_failed = result.is_err();
-        if result.is_ok() {
+        if matches!(&result, Ok(Some(_))) {
             if let Some(mission) = &entry.mission {
                 show_new_campaign_debrief(
                     entry.title.trim(), &mission.id, prior_matches, &progress,
@@ -12223,23 +12439,11 @@ fn run_battle(
         for squad in &template.source_squads {
             highest_authored_squad_item_id = highest_authored_squad_item_id.max(squad.item_id);
         }
-        if let Some(created) = mission.and_then(|mission| mission.created_squads) {
-            source.install_created_squads(
-                mission.expect("campaign squad creation owner").player_side, created,
-            ).map_err(|error| contextual("saved native campaign squads", error))?;
-        }
-        if let Some(tactics) = mission.and_then(|mission| mission.tactics) {
-            source.apply_saved_squad_tactics(
-                mission.expect("campaign tactics owner").player_side, tactics,
-            ).map_err(|error| contextual("restored SavedSquad tactics", error))?;
-        }
-        if let Some(assignments) = mission.and_then(|mission| mission.authored_roster) {
-            let empty_casualties = HashSet::new();
-            let reassigned = source.apply_authored_fleet_roster(
-                template.as_ref(), mission.expect("authored campaign owner").player_side,
-                assignments, mission.and_then(|mission| mission.lost_fleet_ids)
-                    .unwrap_or(&empty_casualties),
-            ).map_err(|error| contextual("saved authored FleetShip roster", error))?;
+        let mut restored_casualties = 0_usize;
+        if let Some(mission) = mission {
+            let (reassigned, installed, removed) =
+                compose_campaign_player_fleet(&mut source, template.as_ref(), mission)?;
+            restored_casualties = removed;
             if reassigned != 0 {
                 println!("{}", json!({
                     "kind": "native_campaign_authored_roster_restored",
@@ -12247,15 +12451,6 @@ fn run_battle(
                     "original_hulls_reassigned_or_reserved": reassigned,
                 }));
             }
-        }
-        if let Some(purchased) = mission.and_then(|mission| mission.purchased_ships) {
-            let empty_casualties = HashSet::new();
-            let installed = source.install_purchased_ships(
-                template.as_ref(),
-                mission.expect("campaign purchase owner").player_side, purchased,
-                mission.and_then(|mission| mission.lost_fleet_ids)
-                    .unwrap_or(&empty_casualties),
-            ).map_err(|error| contextual("purchased campaign ships", error))?;
             if installed != 0 {
                 println!("{}", json!({
                     "kind": "native_campaign_purchased_ships_installed",
@@ -12263,18 +12458,23 @@ fn run_battle(
                     "purchased_hulls_installed": installed,
                 }));
             }
-        }
-        let mut restored_casualties = 0_usize;
-        if let Some(dead_ids) = mission.and_then(|mission| mission.lost_fleet_ids) {
-            let removed = source.omit_killed_fleet_ships(
-                mission.expect("campaign owner").player_side, dead_ids,
-            ).map_err(|error| contextual("saved campaign fleet", error))?;
-            restored_casualties += removed;
             if removed != 0 {
                 println!("{}", json!({
                     "kind": "native_campaign_fleet_restored",
                     "level_id": level.level_id,
                     "permanently_lost_ships_omitted": removed,
+                }));
+            }
+            if let Some(squads) = mission.deployed_squads {
+                let required = CampaignDeploymentRequirements::from_level(level, &source);
+                let parked = source.select_campaign_squads(
+                    mission.player_side, squads, &required.squads, &required.ships,
+                ).map_err(|error| contextual("saved campaign battle deployment", error))?;
+                println!("{}", json!({
+                    "kind": "native_campaign_squad_deployment",
+                    "level_id": level.level_id,
+                    "selected_saved_squads": squads,
+                    "reserve_hulls_omitted": parked,
                 }));
             }
         }
@@ -13405,6 +13605,7 @@ fn run_battle(
     let gameplay_digest = gameplay_config_sha256(
         &config, &assets,
         play || view || remote_step_interval.is_some() || replay_inputs.is_some(),
+        mission.and_then(|owner| owner.deployed_squads),
     );
     let config_digest = format!("{:x}", Sha256::digest(&config_bytes));
     #[cfg(feature = "client")]
