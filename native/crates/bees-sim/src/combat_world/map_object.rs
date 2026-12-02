@@ -62,6 +62,15 @@ impl CombatWorld {
         Ok(())
     }
 
+    /// Aim at the current authored collider, which can be offset from
+    /// the object transform or move while the command is active.
+    pub fn map_object_aim_point(&self, entity_id: i64) -> Option<Vec2> {
+        self.map_object(entity_id).filter(|object| object.health > 0)?;
+        let body = self.obstacle_body(entity_id).filter(|body| body.active)?;
+        Some(body.primary_bounds().map_or(body.pose.position, |bounds|
+            (bounds.min + bounds.max) * 0.5))
+    }
+
     /// Idempotently remove one MapObject from all authoritative game and
     /// faction-vision registries. The dense obstacle slot is retained for
     /// reuse; the monotonic runtime entity ID is never recycled.

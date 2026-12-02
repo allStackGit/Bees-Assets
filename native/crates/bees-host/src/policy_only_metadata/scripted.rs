@@ -123,7 +123,9 @@ impl NativeScriptedOrder {
             },
             Self::Patrol { top_left, bottom_right } =>
                 NativeLocalCommandAction::Patrol { top_left, bottom_right },
-            Self::Hold | Self::BombardMapObject { .. } => NativeLocalCommandAction::Hold,
+            Self::Hold => NativeLocalCommandAction::Hold,
+            Self::BombardMapObject { target_map_object_id } =>
+                NativeLocalCommandAction::BombardMapObject { target_id: *target_map_object_id },
             Self::ClosestFriendly => NativeLocalCommandAction::ClosestFriendly,
             Self::Scouting { .. } => NativeLocalCommandAction::Scouting,
             Self::Mining { asteroid_id } =>
@@ -840,30 +842,14 @@ impl NativePolicyOnlyMetadata {
             let order = self.scripted_queues[index].orders[
                 self.scripted_queues[index].cursor
             ].clone();
-            // The target is the current live collider, not a copied scene
-            // waypoint. A stale object never leaves a point-fire order
-            // targeting an unrelated new obstacle ID.
-            let bombard_point = if let NativeScriptedOrder::BombardMapObject {
-                target_map_object_id
-            } = &order {
-                if world.map_object(*target_map_object_id).is_none() {
+            if let NativeScriptedOrder::BombardMapObject { target_map_object_id } = &order {
+                if world.map_object_aim_point(*target_map_object_id).is_none() {
                     self.scripted_queues[index].cursor += 1;
                     self.scripted_counts.orders_skipped_target_gone += 1;
                     index += 1;
                     continue;
                 }
-                let body = world.obstacle_body(*target_map_object_id)
-                    .filter(|body| body.active)
-                    .ok_or(NativeLevelEventError::Commands(
-                        GameCommandError::MissingCombatSnapshot,
-                    ))?;
-                // Source MapObject colliders may have an authored local
-                // offset. Aim at the actual current collider rather than
-                // at the containing entity's Transform origin.
-                Some(body.primary_bounds().map_or(body.pose.position, |bounds|
-                    (bounds.min + bounds.max) * 0.5
-                ))
-            } else { None };
+            }
             let source = *self.player.commands.get(&owner)
                 .ok_or(NativeLevelEventError::Commands(GameCommandError::MissingCombatSnapshot))?;
             // Every prepared target is re-resolved against the current
@@ -1022,17 +1008,6 @@ impl NativePolicyOnlyMetadata {
                     max_sight: *max_sight, human_side: *human_side,
                 })
             } else { None };
-            if bombard_point.is_some() {
-                // Validate EVERY member before the Hold command claims its
-                // squad. Gameplay's standard point-fire API rejects policy
-                // weapons and dead actors, with no second firing engine.
-                for &ship_id in &squad.members {
-                    world.validate_game_manual_fire(ship_id, bombard_point)
-                        .map_err(|error| NativeLevelEventError::Commands(
-                            GameCommandError::World(error),
-                        ))?;
-                }
-            }
             let order_view = native_squad_order_from_catalog(
                 world, squad, &self.ship_catalog, formation, enemy, scouting,
                 |id| self.player.ships.get(&id).map(|source| source.offset),
@@ -1084,18 +1059,6 @@ impl NativePolicyOnlyMetadata {
             )?;
             match result {
                 Activation::Applied { .. } => {
-                    if let Some(point) = bombard_point {
-                        // The standard physical turret owner uses the same
-                        // manual target as a human holding J. The scripted
-                        // Hold command keeps the squad in place while
-                        // firing; a real terminal outcome freezes combat.
-                        for member in &self.scripted_members {
-                            world.set_game_manual_fire(member.ship_id, Some(point))
-                                .map_err(|error| NativeLevelEventError::Commands(
-                                    GameCommandError::World(error),
-                                ))?;
-                        }
-                    }
                     self.scripted_queues[index].cursor += 1;
                     self.scripted_counts.commands_started += 1;
                     match order {

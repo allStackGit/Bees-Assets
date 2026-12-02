@@ -304,6 +304,7 @@ pub enum CommandFinishCause {
     /// Unity BombingRun.EndBombingRun reports a completed run when its
     /// current enemy is gone; it is not a failed attack-target selection.
     BombingRunCompleted,
+    BombardmentTargetGone,
     ChargeCompleted,
     NoEnemyTargets,
     SwipeFinished,
@@ -444,6 +445,7 @@ struct ActiveNativeCommand {
     targeting: Option<ValidatedTargetingSelection>,
     selected_enemy: Option<SquadLifetime>,
     preferred_weapon_enemy: Option<SquadLifetime>,
+    bombard_map_object: Option<i64>,
     selection: NativeCommandSelection,
     // Retreat has no time limit while moving; other commands may have
     // their own one-shot timeout or delayed finalization timer.
@@ -507,6 +509,8 @@ pub struct CommandMeasurements {
     pub aggressive_pursuit_cursor_adjustments: u64,
     /// Successful authored Fire Barge proximity snapshots on due timers.
     pub bombing_snapshot_requests: u64,
+    #[serde(default)]
+    pub bombardment_targets_removed: u64,
     /// Total (ship,target) trigger pairs supplied by those snapshots.
     /// No raw per-tick contacts or additional histories are retained.
     pub bombing_proximity_pairs: u64,
@@ -563,6 +567,8 @@ struct ActiveCommandCheckpoint {
     targeting: Option<(u8, i64)>,
     selected_enemy: Option<SquadLifetime>,
     preferred_weapon_enemy: Option<SquadLifetime>,
+    #[serde(default)]
+    bombard_map_object: Option<i64>,
     selection: NativeCommandSelectionCheckpoint,
     timeout: Option<ScaledTimer>,
     command_poll: Option<ScaledTimer>,
@@ -611,6 +617,7 @@ impl ActiveCommandCheckpoint {
                 (target.strategy.id, target.outcome_id)),
             selected_enemy: command.selected_enemy,
             preferred_weapon_enemy: command.preferred_weapon_enemy,
+            bombard_map_object: command.bombard_map_object,
             selection: command.selection.checkpoint(),
             timeout: command.timeout,
             command_poll: command.command_poll,
@@ -670,6 +677,14 @@ impl ActiveCommandCheckpoint {
         let kind = selection.kind();
         // A restored command may retain historical dead ship identities,
         // but it cannot execute the controller for another command kind.
+        if self.bombard_map_object.is_some_and(|id| id <= 0 ||
+            kind != LocalCommandKind::Hold || !matches!(selection.origin(),
+                NativeCommandOrigin::Local(identity)
+                    if identity.source == NativeLocalCommandSource::Scripted
+            ))
+        {
+            return Err(GameCommandError::InvalidCombatSnapshot);
+        }
         if (self.patrol.is_some() && kind != LocalCommandKind::Patrol) ||
             (self.following.is_some() && !matches!(kind,
                 LocalCommandKind::ClosestFriendly | LocalCommandKind::Guard)) ||
@@ -692,6 +707,7 @@ impl ActiveCommandCheckpoint {
             targeting,
             selected_enemy: self.selected_enemy,
             preferred_weapon_enemy: self.preferred_weapon_enemy,
+            bombard_map_object: self.bombard_map_object,
             selection,
             timeout: self.timeout,
             command_poll: self.command_poll,
@@ -927,7 +943,8 @@ impl NativeSquadCommandDirector {
     pub fn automatic_weapon_input(&self, owner: SquadLifetime)
         -> Option<bees_sim::combat_world::NativeAutomaticWeaponInputs>
     {
-        let selection = &self.active.get(&owner)?.selection;
+        let active = self.active.get(&owner)?;
+        let selection = &active.selection;
         let key = match selection.origin() {
             NativeCommandOrigin::HiveMind(value) => (0, value.command_outcome_id as u64),
             NativeCommandOrigin::Local(value) => (match value.source {
@@ -936,6 +953,7 @@ impl NativeSquadCommandDirector {
         };
         Some(bees_sim::combat_world::NativeAutomaticWeaponInputs {
             strategy_id: selection.shooting().id, has_command: true, command_key: Some(key),
+            bombard_map_object: active.bombard_map_object,
         })
     }
 
@@ -1448,6 +1466,19 @@ impl NativeSquadCommandDirector {
             return Err(GameCommandError::InvalidSettings);
         }
 
+        let bombard_map_object = match local {
+            Some(NativeLocalCommandAction::BombardMapObject { target_id }) => {
+                let Some(point) = world.map_object_aim_point(target_id) else {
+                    self.measurements.unavailable += 1;
+                    return Ok(Activation::Unavailable(selection));
+                };
+                for member in squad.members {
+                    world.validate_game_manual_fire(member.ship_id, Some(point))?;
+                }
+                Some(target_id)
+            }
+            _ => None,
+        };
         let mut patrol = None;
         let mut following = None;
         let mut circle = None;
@@ -1867,6 +1898,7 @@ impl NativeSquadCommandDirector {
         let mut active = ActiveNativeCommand {
             targeting: squad.targeting.map(|choice| choice.selection),
             selected_enemy: squad.enemy.map(|enemy| enemy.owner),
+            bombard_map_object,
             preferred_weapon_enemy: if matches!(selection.kind(), LocalCommandKind::Aggressive |
                 LocalCommandKind::BombingRun | LocalCommandKind::Charge | LocalCommandKind::CircleSquad |
                 LocalCommandKind::RightSwipe | LocalCommandKind::LeftSwipe | LocalCommandKind::InAndOut) {
@@ -2131,6 +2163,11 @@ impl NativeSquadCommandDirector {
         self.measurements.commands_examined += self.active.len() as u64;
         let mut asteroid_depleted_by_command = false;
         for (&owner, command) in self.active.iter_mut() {
+            if command.bombard_map_object.is_some_and(|id| world.map_object_aim_point(id).is_none()) {
+                self.measurements.bombardment_targets_removed += 1;
+                self.completed_scratch.push((owner, CommandFinishCause::BombardmentTargetGone));
+                continue;
+            }
             if let Some(retreat) = command.full_retreat.as_mut() {
                 let (finished, callbacks, blocked) = retreat.advance(
                     world, random, &mut command.command_poll, &mut command.timeout, dt,

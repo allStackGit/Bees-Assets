@@ -1909,6 +1909,7 @@ impl NativeLevelCommandContext for NativePolicyOnlyMetadata {
         let source = self.player.commands.get(&owner).ok_or(CombatWorldError::MissingAutomaticTargetingInputs)?;
         Ok(Some(bees_sim::combat_world::NativeAutomaticWeaponInputs {
             strategy_id: source.shooting.id, has_command: false, command_key: None,
+            bombard_map_object: None,
         }))
     }
 

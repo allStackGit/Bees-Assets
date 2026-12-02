@@ -858,6 +858,8 @@ impl CombatWorld {
                 if !(1..=40).contains(&value.strategy_id) { return Err(CombatWorldError::InvalidAutomaticTargeting); }
                 Some(value)
             } else { None };
+            let bombard_point = inputs.and_then(|inputs| inputs.bombard_map_object)
+                .and_then(|id| self.map_object_aim_point(id));
             let mut automatic_points = [None; 5];
             let mut aiming_at_asteroid = [false; 5];
             let mut has_valid_targets = [false; 5];
@@ -865,7 +867,7 @@ impl CombatWorld {
                 for (slot, mount) in runtime.turrets.iter_mut().enumerate() {
                     let Some(mount) = mount else { continue };
                     mount.automatic.get_or_insert_with(|| Box::new(Default::default())).command_changed(inputs.command_key);
-                    if runtime.cease_fire || mount.manual_target.is_some() { continue; }
+                    if runtime.cease_fire || mount.manual_target.or(bombard_point).is_some() { continue; }
                     self.restore_automatic_beam_target(mount);
                     let range = mount.world_range(pose, initial_heading, runtime.last_hull_rotation)?;
                     automatic_points[slot] = self.automatic_aim_point(ship_id, mount, &runtime.range_contacts[slot], range)?;
@@ -891,7 +893,7 @@ impl CombatWorld {
                     if !matches!(mount.spec.fire_pattern, NativeFirePattern::FullShipTurret) {
                         continue;
                     }
-                    let Some(target) = mount.manual_target.or(automatic_points[slot]) else { continue };
+                    let Some(target) = mount.manual_target.or(bombard_point).or(automatic_points[slot]) else { continue };
                     let position = mount.position(pose, heading);
                     let desired = heading_towards(target - position);
                     if moving {
@@ -912,17 +914,18 @@ impl CombatWorld {
             runtime.last_hull_rotation = heading;
             for (slot, turret) in runtime.turrets.iter_mut().enumerate() {
                 let Some(mount) = turret else { continue };
+                let manual_point = mount.manual_target.or(bombard_point);
                 let position = mount.position(pose, heading);
                 mount.state.apply_hull_turn(hull_delta);
                 if !policy_controlled && !runtime.cease_fire {
                     match mount.spec.fire_pattern {
                         NativeFirePattern::LaserBuilder => {
-                            if let Some(target) = mount.manual_target.or(automatic_points[slot]) {
+                            if let Some(target) = manual_point.or(automatic_points[slot]) {
                                 mount.state.target_world = target;
                                 mount.state.is_aligned_with_target = true;
                                 // Source automatic Leaf clips start in SetTargetShip,
                                 // not from Aim after a previous clip has completed.
-                                if mount.manual_target.is_some() || aiming_at_asteroid[slot] {
+                                if manual_point.is_some() || aiming_at_asteroid[slot] {
                                     mount.charge_elapsed_seconds.get_or_insert(0.0);
                                 }
                             } else {
@@ -933,7 +936,7 @@ impl CombatWorld {
                             }
                         },
                         NativeFirePattern::FullShipTurret => {
-                            if let Some(target) = mount.manual_target.or(automatic_points[slot]) {
+                            if let Some(target) = manual_point.or(automatic_points[slot]) {
                                 mount.state.target_world = target;
                             }
                             mount.state.is_aligned_with_target = full_alignment[slot];
@@ -943,7 +946,7 @@ impl CombatWorld {
                             }
                         },
                         _ => {
-                            if let Some(target) = mount.manual_target.or(automatic_points[slot]) {
+                            if let Some(target) = manual_point.or(automatic_points[slot]) {
                                 mount.state.target_world = target;
                                 mount.state.aim_at_point(position, dt);
                             } else if mount.active_beam_projectile_id.is_none() {
@@ -985,7 +988,7 @@ impl CombatWorld {
                     }
                 }
                 if !policy_controlled && !runtime.cease_fire && matches!(mount.spec.weapon_type, 7 | 8) {
-                    let has_target = mount.manual_target.is_some() ||
+                    let has_target = manual_point.is_some() ||
                         mount.automatic.as_ref().is_some_and(|automatic| automatic.target.is_some());
                     mount.update_eye_pupil(has_target);
                 }
@@ -1003,13 +1006,13 @@ impl CombatWorld {
                         launch_now = !runtime.cease_fire && if policy_controlled {
                             mount.state.is_rl_controlled
                         } else {
-                            (mount.manual_target.is_some() || automatic_points[slot].is_some()) && mount.state.is_aligned_with_target
+                            (manual_point.is_some() || automatic_points[slot].is_some()) && mount.state.is_aligned_with_target
                         };
                     } else {
                         mount.charge_elapsed_seconds = Some(next);
                     }
                 }
-                if launch_now && automatic && mount.manual_target.is_none() {
+                if launch_now && automatic && manual_point.is_none() {
                     target_ship_at_launch = mount.automatic_state().target;
                 }
                 if let Some(due) = mount.timer.begin_update(dt) {
@@ -1019,7 +1022,7 @@ impl CombatWorld {
                     };
                     let fire = if policy_controlled {
                         mount.state.targeting_timer_pass(may_fire, runtime.cease_fire)
-                    } else if automatic && mount.manual_target.is_none() {
+                    } else if automatic && manual_point.is_none() {
                         let range = mount.world_range(pose, heading, runtime.last_hull_rotation)?;
                         self.automatic_targeting_pass(ship_id, mount, &runtime.range_contacts[slot], range,
                             inputs.expect("authored automatic input"), runtime.cease_fire, body_user_controlled,
@@ -1029,14 +1032,14 @@ impl CombatWorld {
                     } else {
                         let attempting = (mount.state.ready_to_fire && mount.state.is_aligned_with_target) ||
                             mount.state.targeting_passes + 1 == 3;
-                        let fire = mount.state.manual_targeting_timer_pass(mount.manual_target.is_some(), runtime.cease_fire);
+                        let fire = mount.state.manual_targeting_timer_pass(manual_point.is_some(), runtime.cease_fire);
                         if automatic && !attempting { mount.automatic_state_mut().target = None; }
                         fire
                     };
                     if automatic { self.refresh_automatic_asteroid_target(ship_id, mount); }
                     if fire {
                         self.record_combat_activity(ship_id);
-                        if automatic && mount.manual_target.is_none() {
+                        if automatic && manual_point.is_none() {
                             target_ship_at_launch = mount.automatic_state().target;
                             if let Some(target) = target_ship_at_launch { self.record_combat_activity(target); }
                         }
@@ -1082,7 +1085,7 @@ impl CombatWorld {
                     if command_outcome_id.is_some_and(|id| id <= 0) {
                         return Err(CombatWorldError::InvalidCommandAttribution);
                     }
-                    let target_ship = if mount.manual_target.is_some() { None } else { target_ship_at_launch };
+                    let target_ship = if manual_point.is_some() { None } else { target_ship_at_launch };
                     let barrels = if matches!(mount.spec.fire_pattern, NativeFirePattern::DualCannon { .. }) { 2 } else { 1 };
                     let base = next_scheduled_id;
                     next_scheduled_id = next_scheduled_id.checked_add(barrels)
@@ -1094,7 +1097,7 @@ impl CombatWorld {
                                 mount.spec.power / barrels as i32)?;
                         }
                     }
-                    if automatic && mount.manual_target.is_some() { mount.automatic_state_mut().target = None; }
+                    if automatic && manual_point.is_some() { mount.automatic_state_mut().target = None; }
                     self.pending_turret_shots.push(PendingTurretShot {
                         automatic_targeted: target_ship.is_some() || aiming_at_asteroid[slot],
                         projectile_base_id: base,

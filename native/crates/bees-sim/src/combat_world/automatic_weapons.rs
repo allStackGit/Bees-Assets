@@ -12,6 +12,8 @@ pub struct NativeAutomaticWeaponInputs {
     pub has_command: bool,
     /// Real command origin + sequence/outcome, used only for ClearTargets.
     pub command_key: Option<(u8, u64)>,
+    /// Live MapObject selected by an active scripted bombardment.
+    pub bombard_map_object: Option<i64>,
 }
 
 /// Borrowed Level authority: implementations inspect the ONE canonical roster
