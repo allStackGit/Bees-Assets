@@ -1975,6 +1975,7 @@ impl NativeLevelCommandContext for NativePolicyOnlyMetadata {
         counts.launched += step.launched as u64;
         counts.completed += step.completed as u64;
         counts.requeued += step.requeued as u64;
+        counts.stale_static_results_requeued += step.stale_static_results_requeued as u64;
         counts.redirected += step.redirected as u64;
         counts.discarded += step.discarded as u64;
         counts.clearance_refreshes += u64::from(step.clearance_refreshed);

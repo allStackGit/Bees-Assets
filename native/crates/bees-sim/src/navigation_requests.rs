@@ -336,6 +336,11 @@ impl NavigationRequests {
         Some((current_path(owner)?, owner.running.is_some()))
     }
 
+    pub(crate) fn running_request_is_current(&self, job: NavigationRequest) -> bool {
+        self.ships.get(&job.ship_id).is_some_and(|owner|
+            owner.running == Some(job) && owner.request_id == job.request_id)
+    }
+
     pub fn lifecycle_id(&self, ship_id: i64) -> Option<u64> {
         self.ships.get(&ship_id).map(|owner| owner.lifecycle_id)
     }

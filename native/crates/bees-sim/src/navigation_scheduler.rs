@@ -47,6 +47,7 @@ pub struct NavigationSchedulerStep {
     pub completed: usize,
     pub applied: usize,
     pub requeued: usize,
+    pub stale_static_results_requeued: usize,
     pub redirected: usize,
     pub discarded: usize,
     pub busy_workers: usize,
@@ -87,7 +88,7 @@ struct Reply {
 struct Worker {
     sender: mpsc::SyncSender<Command>,
     thread: Option<JoinHandle<()>>,
-    running: Option<NavigationRequest>,
+    running: Option<(NavigationRequest, u64)>,
     alive: bool,
 }
 
@@ -181,19 +182,28 @@ impl NavigationScheduler {
             };
             let worker = self.workers.get_mut(reply.worker_index)
                 .ok_or(NavigationSchedulerError::WorkerProtocol)?;
-            if worker.running != Some(reply.request) {
+            let Some((running, static_revision)) = worker.running else {
+                return Err(NavigationSchedulerError::WorkerProtocol);
+            };
+            if running != reply.request {
                 return Err(NavigationSchedulerError::WorkerProtocol);
             }
             worker.running = None;
+            let static_geometry_current = static_revision == world.static_navigation_revision();
             step.completed += 1;
             step.search_work.merge(reply.work);
             step.search_elapsed += reply.search_elapsed;
             step.longest_search = step.longest_search.max(reply.search_elapsed);
             match reply.outcome {
                 Outcome::Completed(Ok(path)) => {
-                    match world.complete_path_job(reply.request, path)? {
+                    match world.complete_path_job_with_static_validity(
+                        reply.request, path, static_geometry_current,
+                    )? {
                         NavigationCompletion::Accepted { .. } => step.applied += 1,
-                        NavigationCompletion::Requeued { .. } => step.requeued += 1,
+                        NavigationCompletion::Requeued { .. } => {
+                            step.requeued += 1;
+                            step.stale_static_results_requeued += usize::from(!static_geometry_current);
+                        }
                         NavigationCompletion::Redirected => step.redirected += 1,
                         NavigationCompletion::Discarded => step.discarded += 1,
                     }
@@ -261,7 +271,7 @@ impl NavigationScheduler {
                 if worker.alive &&
                     worker.thread.as_ref().is_some_and(|t| t.is_finished()) {
                     worker.alive = false;
-                    if let Some(request) = worker.running.take() {
+                    if let Some((request, _)) = worker.running.take() {
                         world.abandon_path_job(request);
                         return Err(NavigationSchedulerError::WorkerUnavailable);
                     }
@@ -319,6 +329,7 @@ impl NavigationScheduler {
         let snapshot = self.clearance_snapshot.as_ref()
             .expect("snapshot created when workers can launch");
         let frame = runtime.map_frame();
+        let static_revision = world.static_navigation_revision();
         for worker in &mut self.workers {
             if !worker.alive || worker.running.is_some() { continue; }
             let Some(request) = world.claim_next_path_job() else { break };
@@ -332,7 +343,7 @@ impl NavigationScheduler {
                 world.abandon_path_job(request);
                 return Err(NavigationSchedulerError::WorkerUnavailable);
             }
-            worker.running = Some(request);
+            worker.running = Some((request, static_revision));
             step.launched += 1;
         }
         step.busy_workers = self.busy_workers();

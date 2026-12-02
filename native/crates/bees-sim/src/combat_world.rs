@@ -3970,6 +3970,15 @@ impl CombatWorld {
         job: NavigationRequest,
         path: Option<crate::navigation_search::NavigationPath>,
     ) -> Result<NavigationCompletion, CombatWorldError> {
+        self.complete_path_job_with_static_validity(job, path, true)
+    }
+
+    pub(crate) fn complete_path_job_with_static_validity(
+        &mut self,
+        job: NavigationRequest,
+        path: Option<crate::navigation_search::NavigationPath>,
+        static_geometry_current: bool,
+    ) -> Result<NavigationCompletion, CombatWorldError> {
         let Some(&index) = self.ship_by_id.get(&job.ship_id) else {
             self.navigation_requests.retire_ship(job.ship_id);
             return Ok(NavigationCompletion::Discarded);
@@ -4011,6 +4020,13 @@ impl CombatWorld {
                     _ => NavigationCompletion::Redirected,
                 });
             }
+        }
+        if !static_geometry_current && self.navigation_requests.running_request_is_current(job) {
+            // Use the ordinary deferred continuation. This retains queue
+            // and lifecycle accounting and does not spend a failure retry.
+            self.navigation_requests.request(
+                job.ship_id, position, job.destination, job.ship_clearance, true,
+            )?;
         }
         let completion = self.navigation_requests.complete(job, path, position)?;
         if let NavigationCompletion::Accepted { path, .. } = &completion {
