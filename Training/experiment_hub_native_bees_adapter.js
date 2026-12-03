@@ -1134,7 +1134,8 @@ function createNativeBeesAdapter({
         ...['native_continual_session.py', 'native_continual_release.py', 'native_deployed_game.py',
             'evaluate_native_champion.py', 'evaluate_policy.py', 'train_policy_session.py',
             'native_session_selection.py', 'native_game_registration.py', 'native_curriculum.py',
-            'package_policy_manifest.py', 'native_bundle_receiver.py', 'transfer_policy_inputs.py']
+            'package_policy_manifest.py', 'policy_runtime_sources.json', 'native_bundle_receiver.py',
+            'transfer_policy_inputs.py']
             .map(name => trustedFile(path.resolve(__dirname, '../native/tools', name))),
         ...['bees_continual_learning.py', 'bees_continual_deployment.py', 'bees_continual_bootstrap.py',
             'bees_continual_behavior_sanity.py', 'bees_continual_historical.py']

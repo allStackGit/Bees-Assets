@@ -241,6 +241,7 @@ DEPLOYED_GAME_SOURCES = (
     "native/tools/native_session_selection.py",
     "native/tools/native_curriculum.py",
     "native/tools/package_policy_manifest.py",
+    "native/tools/policy_runtime_sources.json",
 )
 
 
@@ -1450,7 +1451,8 @@ def main() -> None:
         # these tools does not introduce Python into native game execution.
         tools_dir = staging / "native/tools"
         tools_dir.mkdir(parents=True, exist_ok=True)
-        for name in ("package-native-game.py", "package_policy_manifest.py", "native_release_stock.py"):
+        for name in ("package-native-game.py", "package_policy_manifest.py", "native_release_stock.py",
+                     "policy_runtime_sources.json"):
             shutil.copy2(ROOT / "native/tools" / name, tools_dir / name)
         # Remote controllers are optional Python/Tk tools. The canonical
         # simulation core stays Rust-native; trained policy inference

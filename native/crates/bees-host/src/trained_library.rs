@@ -117,7 +117,9 @@ fn rebase_source_files(run: &mut Value, original_run: &Path) -> io::Result<()> {
     if let Some(python) = run.get("python").and_then(Value::as_str).map(str::to_owned) {
         let path = Path::new(&python);
         if path.is_absolute() || path.components().count() > 1 {
-            run["python"] = json!(resolve(&python)?);
+            // Python uses the invocation path to find a virtual environment.
+            // Resolving that symlink can silently select the system runtime.
+            run["python"] = json!(super::resolve(root, path));
         }
     }
     for level in run["levels"].as_array_mut()
@@ -265,6 +267,35 @@ impl PinnedTrainedGame {
         Ok(())
     }
 
+    fn archive_policy_runtime(run: &mut Value, parent: &Path, uses_mlagents: bool)
+        -> Result<usize, Box<dyn Error>>
+    {
+        let worker = Path::new(text_field(run, "policy_worker")?);
+        let relative = Path::new(super::ARCHIVED_POLICY_WORKER);
+        if !worker.ends_with(relative) {
+            // Manually registered custom workers keep their original runtime.
+            return Ok(0);
+        }
+        let root = worker.ancestors().nth(relative.components().count())
+            .ok_or_else(|| invalid("trained policy worker has no runtime root"))?;
+        let mut hashes = std::collections::BTreeMap::new();
+        for relative in super::policy_runtime_sources(uses_mlagents)? {
+            let source = root.join(&relative).canonicalize()?;
+            if !source.starts_with(root) || !source.is_file() {
+                return Err(invalid("trained policy runtime source escaped its worker root").into());
+            }
+            let bytes = fs::read(&source)?;
+            let target = super::replay_asset_path(parent, &relative, true)?
+                .ok_or_else(|| invalid("trained policy runtime archive path is unsafe"))?;
+            bees_host::checkpoint_file::persist_new_bytes(&target, &bytes)
+                .map_err(|error| super::contextual("archive trained policy runtime", error))?;
+            hashes.insert(relative, format!("{:x}", Sha256::digest(&bytes)));
+        }
+        run["policy_worker"] = json!(super::ARCHIVED_POLICY_WORKER);
+        run["policy_runtime_sha256"] = serde_json::to_value(&hashes)?;
+        Ok(hashes.len())
+    }
+
     fn archive_policy(&self, run: &mut Value, parent: &Path) -> Result<(), Box<dyn Error>> {
         let started = std::time::Instant::now();
         let bytes = fs::read(&self.manifest)?;
@@ -275,6 +306,7 @@ impl PinnedTrainedGame {
         let root = self.manifest.parent().ok_or_else(|| invalid("trained manifest has no directory"))?;
         let models = manifest["models"].as_array_mut().filter(|models| !models.is_empty())
             .ok_or_else(|| invalid("trained manifest has no model slots"))?;
+        let uses_mlagents = models.iter().any(|model| model["backend"] == "mlagents");
         let mut copied = HashSet::new();
         for model in models {
             let digest = text_field(model, "sha256")?;
@@ -293,8 +325,10 @@ impl PinnedTrainedGame {
         super::persist_new_json(&parent.join(name), &manifest)
             .map_err(|error| super::contextual("archive trained model manifest", error))?;
         run["model_manifest"] = json!(name);
+        let runtime_files = Self::archive_policy_runtime(run, parent, uses_mlagents)?;
         println!("{}", json!({
             "kind": "native_trained_policy_archived", "checkpoint_files": copied.len(),
+            "runtime_files": runtime_files,
             "source_manifest_sha256": self.manifest_sha256,
             "copy_wall_seconds": started.elapsed().as_secs_f64(),
         }));

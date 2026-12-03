@@ -845,6 +845,8 @@ struct RunConfig {
     fragment_spawn: FragmentConfig,
     python: Option<PathBuf>,
     policy_worker: Option<PathBuf>,
+    #[serde(default)]
+    policy_runtime_sha256: BTreeMap<PathBuf, String>,
     model_manifest: Option<PathBuf>,
     connection_checkpoint: PathBuf,
     /// Exact World/Level/model/journal/launcher continuation transaction.
@@ -1076,6 +1078,38 @@ fn resolve_interpreter(root: &Path, path: &Path) -> PathBuf {
     } else {
         resolve(root, path)
     }
+}
+
+const ARCHIVED_POLICY_WORKER: &str = "native/tools/policy_worker.py";
+
+fn policy_runtime_sources(uses_mlagents: bool) -> io::Result<Vec<PathBuf>> {
+    #[derive(Deserialize)]
+    struct Sources { worker: Vec<PathBuf>, mlagents: Vec<PathBuf> }
+    let mut sources: Sources = serde_json::from_str(include_str!("../../../tools/policy_runtime_sources.json"))?;
+    if uses_mlagents { sources.worker.append(&mut sources.mlagents); }
+    Ok(sources.worker)
+}
+
+fn verify_archived_policy_runtime(root: &Path, config: &RunConfig, uses_mlagents: bool) -> io::Result<()> {
+    if config.policy_runtime_sha256.is_empty() { return Ok(()); }
+    let sources = policy_runtime_sources(uses_mlagents)?;
+    if config.policy_worker.as_deref() != Some(Path::new(ARCHIVED_POLICY_WORKER)) ||
+        sources.len() != config.policy_runtime_sha256.len()
+    {
+        return Err(invalid("archived policy runtime does not match its worker inventory"));
+    }
+    for relative in sources {
+        let expected = config.policy_runtime_sha256.get(&relative)
+            .ok_or_else(|| invalid("archived policy runtime lacks a required source"))?;
+        let path = replay_asset_path(root, &relative, false)?
+            .ok_or_else(|| invalid("archived policy runtime path is unsafe"))?;
+        if !fs::symlink_metadata(&path)?.file_type().is_file() ||
+            format!("{:x}", Sha256::digest(fs::read(&path)?)) != *expected
+        {
+            return Err(invalid(format!("archived policy runtime source changed: {}", relative.display())));
+        }
+    }
+    Ok(())
 }
 
 fn vec2(coordinates: [f32; 2]) -> Vec2 {
@@ -12927,10 +12961,20 @@ fn run_battle(
                     .ok_or_else(|| invalid("manifest model slot is not uint32"))?;
                 declared.insert(slot);
             }
-            Some((resolve_interpreter(root, python), resolve(root, worker), manifest_path,
+            let uses_mlagents = manifest["models"].as_array().is_some_and(|models|
+                models.iter().any(|model| model["backend"] == "mlagents"));
+            verify_archived_policy_runtime(root, &config, uses_mlagents)?;
+            let mut interpreter = resolve_interpreter(root, python);
+            if !config.policy_runtime_sha256.is_empty() &&
+                (interpreter.is_absolute() || interpreter.to_str().is_some_and(|path| path.contains(['/', '\\']))) &&
+                !interpreter.is_file()
+            {
+                interpreter = resolve_interpreter(root, Path::new("auto"));
+            }
+            Some((interpreter, resolve(root, worker), manifest_path,
                 format!("{:x}", Sha256::digest(bytes))))
         }
-        (None, None, None) if config.model_updates.is_empty() => None,
+        (None, None, None) if config.model_updates.is_empty() && config.policy_runtime_sha256.is_empty() => None,
         _ => return Err(invalid("policy runs require python, policy_worker, and model_manifest").into()),
     };
 

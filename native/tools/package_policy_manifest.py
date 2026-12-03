@@ -16,19 +16,9 @@ from pathlib import Path
 # contain the actual import closure of the resident inference worker.
 # Keep the inventory in this standard-library-only package module so the
 # receiving release verifier can check it without importing the learner.
-POLICY_WORKER_SOURCES = (
-    "native/tools/policy_worker.py",
-    "native/tools/native_gpu_allocation.py",
-    "native/tools/native_training_artifacts.py",
-)
-MLAGENTS_ACTOR_SOURCES = (
-    "Training/bees_mlagents_ppo_compat.py",
-    "Training/bees_mlagents_structured_policy.py",
-    "Training/bees_mlagents_factorized_poca.py",
-    "Training/bees_learner_stall_diagnostics.py",
-    "Training/bees_log_categories.py",
-    "Training/bees_process_safety.py",
-)
+_RUNTIME_SOURCES = json.loads(Path(__file__).with_name("policy_runtime_sources.json").read_text(encoding="utf-8"))
+POLICY_WORKER_SOURCES = tuple(_RUNTIME_SOURCES["worker"])
+MLAGENTS_ACTOR_SOURCES = tuple(_RUNTIME_SOURCES["mlagents"])
 
 
 def digest_file(path):
