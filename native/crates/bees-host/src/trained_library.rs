@@ -520,12 +520,26 @@ impl PinnedTrainedGame {
             ship["user_controlled"] = Value::Bool(is_human);
         }
         let mut human_squads = HashSet::new();
-        for squad in scene["squads"].as_array_mut().ok_or_else(||
-            invalid("trained challenge scene has no squads"))? {
+        let squads = scene["squads"].as_array_mut().ok_or_else(||
+            invalid("trained challenge scene has no squads"))?;
+        let numberable = |squad: &Value| squad["side"].as_i64() == Some(i64::from(human_side)) &&
+            squad["is_carrier_squad"] != true;
+        // Training removes shortcuts when it gives both sides to policies.
+        // Restore source-order shortcuts for normal squads when taking over.
+        let number_squads = squads.iter().filter(|squad| numberable(squad))
+            .all(|squad| squad["hotkey_number"].is_null());
+        let total = u32::try_from(squads.iter().filter(|squad| numberable(squad)).count())?;
+        let mut number = 0;
+        for squad in squads {
             let is_human = squad["side"].as_i64() == Some(i64::from(human_side));
             squad["user_controlled"] = Value::Bool(is_human);
             squad["can_accept_input"] = Value::Bool(is_human);
             if is_human {
+                if number_squads && numberable(squad) {
+                    number += 1;
+                    squad["hotkey_number"] = json!(number);
+                    squad["original_squad_count"] = json!(total);
+                }
                 let id = squad["item_id"].as_i64()
                     .ok_or_else(|| invalid("trained challenge player squad has no ID"))?;
                 human_squads.insert(id);

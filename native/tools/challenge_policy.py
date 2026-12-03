@@ -176,6 +176,14 @@ def challenge(
         else:
             squad.pop("hotkey_number", None)
             squad.pop("original_squad_count", None)
+    player_shortcuts = [
+        squad for squad in scene["squads"]
+        if squad["side"] == player_side and squad.get("is_carrier_squad") is not True
+    ]
+    if all(squad.get("hotkey_number") is None for squad in player_shortcuts):
+        for number, squad in enumerate(player_shortcuts, 1):
+            squad["hotkey_number"] = number
+            squad["original_squad_count"] = len(player_shortcuts)
     # A human must never compete with the scripted AI command director.
     player_squads = {
         squad["item_id"] for squad in scene["squads"]
