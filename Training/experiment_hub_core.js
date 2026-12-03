@@ -4,7 +4,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const {request: resourceRequest,matchingLeaseBudget,placements: resourcePlacements,
+const {request: resourceRequest,matchingLeaseBudget,remaining: remainingResources,placements: resourcePlacements,
     placementAlternatives, startHeadroom,observedLoadPreference,
     gpuReservationPreference,approvedEndpointSubset} =
     require('./experiment_hub_resources');
@@ -7449,7 +7449,62 @@ class ExperimentHub {
     // own only Unity simulation and inference, never PPO or checkpoints.
     queueBeesDistributedGroup(value) {
         const next=copy(this.state);
-        const {bundleId,jobs,leases}=this.queueBeesDistributedGroupIn(next,value,this.snapshot());
+        const snapshot=this.snapshot();
+        if(value?.auto_cpu_actors===true) {
+            if(value.confirm_queue!==true||Object.keys(value).some(key=>
+                !['confirm_queue','learner','auto_cpu_actors'].includes(key)))
+                throw Error('Confirm the automatic CPU actor reservation.');
+            const selected=next.configurations.find(row=>row.id===value.learner?.configuration_id);
+            const parameters=selected?.parameters;
+            const owner=snapshot.machines.find(machine=>machine.id===value.learner?.machine_id);
+            if(selected?.project_id!=='bees_native'||!owner||
+                !Number.isSafeInteger(parameters?.wan_actors)||parameters.wan_actors<1||
+                parameters.wan_actors>8)
+                throw Error('Select an enrolled Bees WAN learner configuration and machine.');
+            const choices=[];
+            for(const machine of snapshot.machines) {
+                const pin=machine.design_catalog?.bees_rollout;
+                if(machine.id===owner.id||machine.status!=='connected'||
+                    !['linux','win32'].includes(machine.agent_platform)||
+                    machine.local_executor_enabled!==true||machine.native_preflight_passed!==true||
+                    machine.software_update_blocked===true||
+                    !machine.installed_projects?.includes('bees_rollout')||
+                    !pin||(pin.activation_status&&pin.activation_status!=='active')||
+                    ['wan_release_sha256','trainer_sha256','runtime_version','wan_key_fingerprint']
+                        .some(key=>pin[key]!==parameters[key])||
+                    pin.wan_forward_managed===true&&pin.wan_target_machine_id!==owner.id||
+                    snapshot.jobs.some(job=>job.project_id==='bees_rollout'&&
+                        job.assigned_machine_id===machine.id&&(!job.capacity_released_at||
+                            !['finished','stopped','failed','cancelled'].includes(job.status))))
+                    continue;
+                if(machine.agent_platform==='linux'&&(
+                    machine.execution_capabilities?.cgroup_v2_detected!==true||
+                    !['cpu','memory'].every(cap=>machine.execution_capabilities.cgroup_controllers?.includes(cap))))
+                    continue;
+                const capacity=remainingResources(machine,snapshot.reservations);
+                const ram=Math.min(capacity.ram_mb,
+                    Number.isSafeInteger(machine.reported_available_ram_mb)
+                        ?machine.reported_available_ram_mb:capacity.ram_mb);
+                // Start conservatively: a CPU actor receives two GiB per
+                // environment plus two GiB for Python and policy state.
+                // The existing reservation path checks the actual lease again.
+                const envs=Math.min(64,capacity.cpus,Math.floor((ram-2048)/2048));
+                if(envs<1)continue;
+                const resources={cpus:envs,ram_mb:2048+2048*envs,gpu_count:0};
+                const placement=resourcePlacements([machine],snapshot.reservations,resources)[0];
+                if(!placement?.capacity_fits||placement.observed_headroom_block)continue;
+                const busy=placement.observed_host_cpu_busy_pct??0;
+                choices.push({score:envs*(1-busy/100),
+                    actor:{machine_id:machine.id,resources,envs,device:'cpu'}});
+            }
+            choices.sort((a,b)=>b.score-a.score||b.actor.envs-a.actor.envs||
+                a.actor.machine_id.localeCompare(b.actor.machine_id));
+            if(choices.length<parameters.wan_actors)
+                throw Error('Insufficient compatible idle machines for the saved WAN actor count.');
+            value={confirm_queue:true,learner:value.learner,
+                actors:choices.slice(0,parameters.wan_actors).map(choice=>choice.actor)};
+        }
+        const {bundleId,jobs,leases}=this.queueBeesDistributedGroupIn(next,value,snapshot);
         this.commit(next);
         return {
             bundle_id:bundleId,

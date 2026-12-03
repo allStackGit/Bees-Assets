@@ -1790,12 +1790,34 @@ document.addEventListener('DOMContentLoaded', () => {
             '<label>Learner exclusive GPUs <select id="hub-bees-wan-learner-gpus"><option value="0">CPU</option><option value="1" selected>1 GPU</option></select></label></div>'+
             '<div id="hub-bees-wan-actors"></div>'+
             '<div class="hub-controls"><button type="button" id="hub-bees-wan-add">Add remote actor</button>'+
-            '<button type="button" id="hub-bees-wan-reserve">Reserve Bees WAN group</button></div>'+
+            '<button type="button" id="hub-bees-wan-reserve">Reserve Bees WAN group</button>'+
+            '<button type="button" id="hub-bees-wan-auto">Auto-reserve CPU actors</button></div>'+
             '<p id="hub-bees-wan-result" class="hub-notice" role="status"></p>';
         $('hub-resource-bundle-rows').parentElement.insertAdjacentElement('beforebegin',panel);
         $('hub-bees-wan-add').addEventListener('click',()=>{
             addBeesWanActor();
             renderBeesWanGroup();
+        });
+        $('hub-bees-wan-auto').addEventListener('click',async()=>{
+            try {
+                const config=state.configurations.find(c=>c.id===$('hub-bees-wan-config').value);
+                const machine_id=$('hub-bees-wan-learner').value;
+                if(!config||!machine_id)throw Error('Select a saved WAN learner and machine.');
+                if(!confirm('Automatically select and reserve '+config.parameters.wan_actors+
+                    ' compatible CPU actor machines using their available resources? No jobs will start.'))return;
+                const result=await action('hub/distributed/bees',{
+                    confirm_queue:true,auto_cpu_actors:true,
+                    learner:{configuration_id:config.id,expected_revision:config.revision,machine_id,
+                        resources:{cpus:Number($('hub-bees-wan-learner-cpus').value),
+                            ram_mb:Number($('hub-bees-wan-learner-ram').value),
+                            gpu_count:Number($('hub-bees-wan-learner-gpus').value)}},
+                });
+                feedback('hub-bees-wan-result','Automatically reserved '+result.members.length+
+                    ' native jobs. Review the resource bundle before Start.');
+                await reload();
+            }catch(error){
+                feedback('hub-bees-wan-result',String(error.message||error));
+            }
         });
         $('hub-bees-wan-config').addEventListener('change',renderBeesWanGroup);
         $('hub-bees-wan-learner').addEventListener('change',renderBeesWanGroup);
@@ -1928,6 +1950,7 @@ document.addEventListener('DOMContentLoaded', () => {
             $('hub-bees-wan-actors').children.length>=8;
         $('hub-bees-wan-reserve').disabled=
             !config||!learner.value||!actors.length;
+        $('hub-bees-wan-auto').disabled=!config||!learner.value||actors.length<config.parameters.wan_actors;
     }
     function addResourceBundleMember() {
         const container=$('hub-resource-bundle-rows');
