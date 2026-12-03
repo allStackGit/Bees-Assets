@@ -313,7 +313,8 @@ impl FleetBaseline {
             self.assignments.iter().any(|plan|
                 !assigned.insert(plan.fleet_id) || !live_ships.contains(&plan.fleet_id) ||
                 plan.source_squad <= 0 || plan.source_squad == plan.target_squad ||
-                !squads.contains(&plan.target_squad)) ||
+                plan.target_squad < 0 ||
+                (plan.target_squad != 0 && !squads.contains(&plan.target_squad))) ||
             self.created_squad_ids.iter().any(|id| !created.insert(*id) || !squads.contains(id)) ||
             self.owned_hulls.iter().any(|hull|
                 assigned.contains(&hull.fleet_id) || !owned.insert(hull.fleet_id) ||
@@ -345,15 +346,16 @@ impl FleetBaseline {
         if fleet.len() > MAX_RECORDS || squads.len() > MAX_RECORDS {
             return Err(invalid("Unity fleet history exceeds the supported roster size").into());
         }
-        squads.retain(|squad| squad.side == side);
-        let initial_squads = squads.len();
         let mut memberships = HashMap::<i64, Option<i64>>::new();
         for squad in &squads {
             for ship in &squad.ships {
+                let owner = (squad.side == side && squad.id > 0).then_some(squad.id);
                 memberships.entry(ship.fleet_id)
-                    .and_modify(|target| *target = None).or_insert(Some(squad.id));
+                    .and_modify(|target| *target = None).or_insert(owner);
             }
         }
+        squads.retain(|squad| squad.side == side);
+        let initial_squads = squads.len();
         let variant_paths = catalog.battles.iter()
             .filter(|battle| battle.mission.is_some()).flat_map(|battle| battle.configurations())
             .map(|config| resolve(root, config)).collect::<HashSet<_>>();
@@ -400,8 +402,11 @@ impl FleetBaseline {
                 let mut offsets = HashMap::new();
                 for entity_id in &squad.members {
                     let Some(&(fleet_id, kind)) = ships.get(entity_id) else { continue; };
-                    let needs_move = memberships.get(&fleet_id).copied().flatten()
-                        .is_some_and(|target| target != id);
+                    let destination = match memberships.get(&fleet_id) {
+                        Some(target) => *target,
+                        None => restore_owned.then_some(0),
+                    };
+                    let needs_move = destination.is_some_and(|target| target != id);
                     let movable = !needs_move || scene.can_reassign_authored_ship(side, *entity_id);
                     let proof = source_fleet.entry(fleet_id).or_insert(ShipProof {
                         ship_type: kind, source_squad: id, consistent_owner: true, movable,
@@ -450,7 +455,18 @@ impl FleetBaseline {
         let mut saved = Vec::new();
         let mut unmatched_placements = 0;
         let mut restored_slots = 0;
-        let mut assignments = Vec::new();
+        // Unity derives reserve ownership from absence in every SavedSquad.
+        // A dead hull or an ambiguous membership never implies free reserve.
+        let mut assignments = if restore_owned {
+            fleet.iter().filter(|ship| ship.dead == 0 && !memberships.contains_key(&ship.id))
+                .filter_map(|ship| {
+                    let source = source_fleet.get(&ship.id).filter(|proof|
+                        proof.movable && proof.consistent_owner && proof.source_squad > 0)?;
+                    Some(ImportedAssignment {
+                        fleet_id: ship.id, source_squad: source.source_squad, target_squad: 0,
+                    })
+                }).collect::<Vec<_>>()
+        } else { Vec::new() };
         let mut created_squad_ids = Vec::new();
         for squad in squads {
             if reserved_squads.contains(&squad.id) && !claimed_squads.contains(&squad.id) {
@@ -546,6 +562,8 @@ impl FleetBaseline {
             "unmatched_placements": unmatched_placements,
             "restored_absolute_slots": restored_slots,
             "matched_reassignments": baseline.assignments.len(),
+            "restored_authored_hulls_in_reserve": baseline.assignments.iter()
+                .filter(|plan| plan.target_squad == 0).count(),
             "restored_owned_hulls": baseline.owned_hulls.len(),
             "restored_custom_squads": baseline.created_squad_ids.len(),
             "restored_owned_hulls_in_reserve": baseline.owned_hulls.iter()
