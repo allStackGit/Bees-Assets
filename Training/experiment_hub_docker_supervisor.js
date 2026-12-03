@@ -484,9 +484,12 @@ class DockerSupervisor {
         let remains=true;
         try{remains=(await this.inspect(probeName))!==null;}catch{}
         if(!remains)fs.unlinkSync(this.probeFile);
-        if(error||remains)
-            throw Error('Docker GPU proof failed or requires cleanup: '+
-                String(error?.message||probeName).slice(0,130));
+        if(error||remains) {
+            const detail=String(error?.stderr||'').trim().split(/\r?\n/).filter(Boolean).at(-1)||
+                error?.message||probeName;
+            throw Error((remains?'Docker GPU proof cleanup unconfirmed: ':'Docker GPU proof failed: ')+
+                String(detail).trim().slice(0,150));
+        }
     }
     async start(job,lease) {
         if(!this.qualifiedAt||this.gpuProbeCleanupPending())

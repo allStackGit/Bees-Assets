@@ -7113,7 +7113,10 @@ document.addEventListener('DOMContentLoaded', () => {
             if(proof&&j.status==='waiting_adapter') {
                 const probeStatus=document.createElement('div');
                 probeStatus.className='hub-secondary';
-                const description=gpuProof.replace(/^ · /,'');
+                const description=machine?.design_catalog?.bees_native?.docker_gpu_start===true&&
+                    j.project_id==='bees_native'&&proof.status==='rejected'&&!proof.cleanup_required
+                    ?'Previous GPU probe rejected (Docker will verify again at Start)'
+                    :gpuProof.replace(/^ · /,'');
                 probeStatus.textContent=description+
                     (proof.status==='requested'&&!proof.automation_paused
                         ?proof.first_offered_at?' · Awaiting worker result':' · Awaiting worker dispatch'
