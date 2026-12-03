@@ -161,7 +161,11 @@ function createBeesRolloutAdapter({
             ...(fs.readFileSync(runtime.runner,'utf8').includes('from bees_hub_episode_metrics import EpisodeMetrics')&&
                 fs.existsSync(path.join(path.dirname(runtime.runner),'bees_hub_episode_metrics.py'))&&
                 fs.readFileSync(path.join(path.dirname(runtime.runner),'bees_hub_episode_metrics.py'),'utf8').includes('bees_raw_epoch')?
-                {metric_catalog:{base:[...GAMEPLAY_METRICS]}}:{}),
+                {metric_catalog:{base:[...GAMEPLAY_METRICS,
+                    'actor_consumed_steps','actor_consumed_steps_per_second',
+                    'actor_accepted_steps','actor_accepted_steps_per_second',
+                    'actor_active_environments','actor_target_environments',
+                    'actor_adaptive_memory_bytes']}}:{}),
             worker_sha256:approved.worker_sha256,
             worker_payload_sha256:approved.worker_payload_sha256,
             wan_release_sha256:approved.wan_release_sha256,
