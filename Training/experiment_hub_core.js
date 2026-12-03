@@ -46,6 +46,8 @@ function supportsJobRuntime(machine,job) {
                 Boolean(job.lease_id))&&
             machine?.installed_projects?.includes('bees_native')&&
             beesTrainerSettings.supports(pinned,job.frozen_parameters?.hyperparameters||{})&&
+            (!(job.frozen_parameters?.local_collectors>0)&&job.frozen_parameters?.inference_device!=='cpu'||
+                pinned?.fields?.some(field=>field.key==='local_collectors'))&&
             pinned?.worker_sha256===job.frozen_parameters?.worker_sha256&&
             pinned?.trainer_sha256===job.frozen_parameters?.trainer_sha256&&
             pinned?.runtime_version===job.frozen_parameters?.runtime_version&&
@@ -587,7 +589,7 @@ function validateBeesNativeDefinition(projectId,parameters,resources=null) {
         'environment_args','worker_sha256','trainer_sha256','runtime_version',
         'evaluation_profile','evaluation_matches','evaluation_seed','evaluation_definition','batch_inference','checkpoint_interval',
         'wan_actors','wan_key_fingerprint','worker_payload_sha256',
-        'wan_release_sha256']);
+        'wan_release_sha256','local_collectors','inference_device','max_policy_lag']);
     if(!object(parameters)||Object.keys(parameters).some(key=>!keys.has(key))||
         !SHA256.test(String(parameters.worker_sha256||''))||
         !SHA256.test(String(parameters.worker_payload_sha256||''))||
@@ -596,13 +598,23 @@ function validateBeesNativeDefinition(projectId,parameters,resources=null) {
         !Number.isSafeInteger(parameters.max_steps)||
         parameters.max_steps<1000||parameters.max_steps>100000000000||
         !Number.isSafeInteger(parameters.envs)||
-        parameters.envs<1||parameters.envs>64||
+        parameters.envs<0||parameters.envs>512||
         !Number.isSafeInteger(parameters.seed)||
         parameters.seed<0||parameters.seed>2147483647||
         !['cpu','cuda'].includes(parameters.device))
-        throw Error('Bees native jobs require the complete Unity worker content and MA-POCA trainer pins, 1,000–100 billion steps, 1–64 environments, a seed and a CPU/ROCm device. Re-save an older Design using its current approved build.');
+        throw Error('Bees native jobs require the complete Unity worker content and MA-POCA trainer pins, 1,000–100 billion steps, automatic or explicit environments, a seed and a CPU/ROCm device. Re-save an older Design using its current approved build.');
+    const local=parameters.local_collectors??0;
+    const inference=parameters.inference_device??(local?'cpu':'learner');
+    const lag=parameters.max_policy_lag??1;
+    if(!Number.isSafeInteger(local)||local<0||local>8||
+        parameters.envs>64*Math.max(1,local)||
+        (parameters.envs>0&&parameters.envs<local)||
+        !['learner','cpu'].includes(inference)||
+        !Number.isSafeInteger(lag)||lag<1||lag>32||
+        (!local&&inference==='cpu'&&parameters.batch_inference===false))
+        throw Error('Bees collectors need 0–8 isolated actors, at most 64 environments per actor, valid inference placement and policy lag 1–32.');
     const actors=parameters.wan_actors??0;
-    if(!Number.isSafeInteger(actors)||actors<0||actors>8||
+    if(!Number.isSafeInteger(actors)||actors<0||actors>8||actors+local>12||
         actors>0&&(!SHA256.test(String(parameters.wan_key_fingerprint||''))||
             !SHA256.test(String(parameters.worker_payload_sha256||''))||
             !SHA256.test(String(parameters.wan_release_sha256||'')))||
@@ -627,7 +639,7 @@ function validateBeesNativeDefinition(projectId,parameters,resources=null) {
     validateBeesEvaluation(parameters);
     beesTrainerSettings.validate(parameters.hyperparameters??{});
     if(resources!==null) {
-        if(parameters.envs>resources.cpus||
+        if((!local&&parameters.envs>resources.cpus)||local>resources.cpus||
             (parameters.device==='cuda'
                 ?resources.gpu_count!==1||resources.gpu_mode!=='exclusive'
                 :resources.gpu_count!==0))
@@ -8962,6 +8974,11 @@ class ExperimentHub {
             frozen.training_stage='full_multiplayer';
         requireCourierTrainingPin(project.id,frozen);
         const resources = resourceRequest(value.resources);
+        if(project.id==='bees_native'&&frozen.envs===0) {
+            // Freeze an explicit initial population from this job's actual
+            // resource claim, not the historical eight-environment default.
+            frozen.envs=Math.min(resources.cpus,64*Math.max(1,frozen.local_collectors??0));
+        }
         validateBeesNativeDefinition(project.id,frozen,resources);
         validateBeesFinalEvaluation(project.id,frozen,selected);
         if(project.id==='bees_native'&&frozen.wan_actors>0&&

@@ -45,7 +45,8 @@ class EpisodeMetrics:
             totals = state.get("totals")
             if not isinstance(positions, dict) or not isinstance(totals, dict):
                 raise ValueError("Invalid episode counter journal")
-            if any(Path(name).name != name or not name.startswith("BeesEpisode-")
+            if any(Path(name).is_absolute() or ".." in Path(name).parts or
+                   not Path(name).name.startswith("BeesEpisode-")
                    or not name.endswith(".jsonl") or count(offset) is None
                    for name, offset in positions.items()):
                 raise ValueError("Invalid episode counter cursor")
@@ -141,12 +142,13 @@ class EpisodeMetrics:
         self.load()
         # Per-process/session filenames are immutable except for appends.
         # Do not reset the cursor and recount a truncated source file.
-        for path in sorted(self.root.glob("BeesEpisode-*.jsonl")):
-            if path.is_symlink() or not path.is_file():
+        for path in sorted(self.root.rglob("BeesEpisode-*.jsonl")):
+            if path.is_symlink() or not path.is_file() or path.resolve() != path.absolute():
                 continue
             try:
+                source = path.relative_to(self.root).as_posix()
                 with path.open("rb") as handle:
-                    offset = self.positions.get(path.name, 0)
+                    offset = self.positions.get(source, 0)
                     handle.seek(0, 2)
                     if handle.tell() < offset:
                         continue
@@ -169,7 +171,7 @@ class EpisodeMetrics:
                                 self.consume(json.loads(line))
                             except (ValueError, TypeError, UnicodeError):
                                 pass
-                        self.positions[path.name] = handle.tell()
+                        self.positions[source] = handle.tell()
                         self.dirty = True
             except OSError:
                 continue

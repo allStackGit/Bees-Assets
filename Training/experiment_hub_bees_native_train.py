@@ -12,6 +12,8 @@ import hashlib
 import json
 import math
 import os
+import secrets
+import tempfile
 import shutil
 from pathlib import Path
 import signal
@@ -28,6 +30,7 @@ from bees_hub_episode_metrics import EpisodeMetrics
 
 HUB_NATIVE_JOB_PROTOCOL = 3
 EXTERNAL_CHECKPOINT_EVALUATION = True
+LOCAL_COLLECTOR_PIPELINE = True
 GAME_IDENTITY_VERSION = 2
 MAX_EVENT_FILES = 64
 MAX_METRIC_BYTES = 32768
@@ -142,7 +145,8 @@ def inspect_job(filename: Path) -> dict:
     wan_keys = {"wan_actors", "wan_broker_port", "wan_key_file",
                 "wan_key_fingerprint", "wan_release_sha256"}
     optional_keys = {"checkpoint_interval", "evaluation_schedule", "evaluation_seed", "evaluation_definition", "evaluation_outcomes_only",
-                     "game_payload_sha256", "game_identity_version"}
+                     "game_payload_sha256", "game_identity_version", "local_collectors",
+                     "inference_device", "max_policy_lag", "cpu_quota"}
     actual_keys = set(job) - optional_keys if isinstance(job, dict) else set()
     if not isinstance(job, dict) or (
         job.get("schema_version") == 1 and actual_keys != keys
@@ -184,9 +188,23 @@ def inspect_job(filename: Path) -> dict:
         raise ValueError("Independent Bees jobs must start their own checkpoint lineage.")
     if filename.parent != Path(job["output_root"]):
         raise ValueError("Job directory does not match its frozen output root.")
-    if not 1 <= job["num_envs"] <= 64 or not 1 <= job["max_steps"] <= 100000000000 or (
+    local_collectors = job.get("local_collectors", 0)
+    inference_device = job.get("inference_device", "learner")
+    policy_lag = job.get("max_policy_lag", 1)
+    cpu_quota = job.get("cpu_quota")
+    if (type(local_collectors) is not int or not 0 <= local_collectors <= 8
+        or local_collectors + job.get("wan_actors", 0) > 12
+        or inference_device not in ("learner", "cpu")
+        or type(policy_lag) is not int or not 1 <= policy_lag <= 32
+        or ("cpu_quota" in job and (type(cpu_quota) is not int or cpu_quota < 1))
+        or (local_collectors and (cpu_quota is None or local_collectors > cpu_quota))
+        or (not local_collectors and inference_device == "cpu" and not job["batch_inference"])):
+        raise ValueError("Invalid frozen Bees collector pipeline.")
+    if (type(job["num_envs"]) is not int or
+        not max(1, local_collectors) <= job["num_envs"] <= 64 * max(1, local_collectors)
+        or not 1 <= job["max_steps"] <= 100000000000 or (
         not isinstance(job["seed"], int) or job["seed"] < 0 or job["seed"] > 2147483647
-    ):
+    )):
         raise ValueError("Invalid Bees training budget.")
     if job["device"] not in ("cpu","cuda"):
         raise ValueError("Unknown Bees learner device.")
@@ -414,6 +432,8 @@ def freeze_trainer(job: dict, root: Path) -> Path:
         raise ValueError("Only the existing Bees MA-POCA learner is supported.")
     content["torch_settings"]["device"]=job["device"]
     behavior["max_steps"]=job["max_steps"]
+    if job.get("local_collectors", 0):
+        behavior["threaded"] = True
     if "checkpoint_interval" in job:
         behavior["checkpoint_interval"]=job["checkpoint_interval"]
     frozen=job["hyperparameters"]
@@ -993,27 +1013,47 @@ def main():
         if type(initial_step) is not int or initial_step<0 or initial_step>=job["max_steps"]:
             raise ValueError("Continuation maximum steps must exceed its verified parent checkpoint.")
     trainer=freeze_trainer(job,root)
-    port,port_lock=reserve_base_port(root,job["job_id"],job["num_envs"])
+    collectors = job.get("local_collectors", 0)
     native_wan = job["schema_version"] == 3
+    actor_pipeline = collectors > 0
+    broker_enabled = native_wan or actor_pipeline
+    port,port_lock=reserve_base_port(root,job["job_id"],1 if actor_pipeline else job["num_envs"])
+    broker_port = job["wan_broker_port"] if native_wan else port + 2
+    auth_owner = None
+    key_file = job.get("wan_key_file")
+    if actor_pipeline and not native_wan:
+        # No enrolled WAN credentials are needed for a private local broker.
+        # Keep its token outside the exported job artifact directory.
+        auth_owner = tempfile.TemporaryDirectory(prefix=".bees-local-auth-", dir=root.parent)
+        key_path = Path(auth_owner.name) / "token"
+        with key_path.open("x", encoding="ascii") as handle:
+            os.chmod(key_path, 0o600)
+            handle.write(secrets.token_hex(32) + "\n")
+        key_file = str(key_path)
+    actor_slots = job.get("wan_actors", 0) + collectors
     training_script = (Path(job["training_script"]).with_name(
         "bees_elastic_wan_mlagents_learn.py"
-    ) if native_wan else Path(job["training_script"]))
-    if native_wan and not training_script.is_file():
+    ) if broker_enabled else Path(job["training_script"]))
+    if broker_enabled and not training_script.is_file():
         raise ValueError("Frozen Bees runtime lacks the elastic WAN learner.")
     command=[
         sys.executable,"-B",str(training_script),str(trainer),
         "--env="+job["game_binary"],
         "--run-id="+job["lineage_root_id"],
         "--results-dir="+str(root/"results"),
-        "--num-envs="+str(job["num_envs"]),
+        "--num-envs="+str(1 if actor_pipeline else job["num_envs"]),
         "--base-port="+str(port),
         "--seed="+str(job["seed"]),
         "--no-graphics","--resume" if resume else "--force",
         *(["--bees-batch-inference"] if job["batch_inference"] else []),
-        *(["--bees-wan-actors",str(job["wan_actors"]),
-            "--bees-wan-min-actors",str(job["wan_actors"]),
-            "--bees-wan-broker-port",str(job["wan_broker_port"]),
-            "--bees-wan-auth-token-file",job["wan_key_file"]] if native_wan else []),
+        *(["--bees-wan-actors",str(actor_slots),
+            "--bees-wan-min-actors",str(actor_slots),
+            "--bees-wan-broker-port",str(broker_port),
+            "--bees-wan-auth-token-file",key_file] if broker_enabled else []),
+        *(["--bees-zero-local","--bees-threaded",
+            "--bees-max-policy-lag",str(job.get("max_policy_lag",1))] if actor_pipeline else []),
+        *(["--bees-cpu-inference"] if not actor_pipeline and
+            job.get("inference_device")=="cpu" else []),
         *(["--env-args",*job["environment_args"]] if job["environment_args"] else []),
     ]
     child_env = os.environ.copy()
@@ -1022,9 +1062,10 @@ def main():
     episode_root.mkdir(mode=0o700, exist_ok=True)
     child_env.update({ROOT_ENV: str(root), JOB_ENV: job["job_id"],
                       "BEES_TRAINING_LOG_DIR": str(episode_root)})
-    if native_wan:
+    if broker_enabled:
         build, trainer_hash, runtime = (
-            job["wan_release_sha256"], job["trainer_sha256"], job["runtime_version"]
+            job.get("wan_release_sha256", job.get("game_payload_sha256", job["game_sha256"])),
+            job["trainer_sha256"], job["runtime_version"]
         )
         child_env.update({
             "BEES_HUB_WAN_STATUS_PATH": str(root/"wan-status.json"),
@@ -1035,7 +1076,7 @@ def main():
                 ("bees-native-wan-v1:" + build + ":" + trainer_hash +
                  ":" + runtime).encode("ascii")
             ).hexdigest(),
-            "BEES_TRAINING_ENVIRONMENT_ID": job["wan_release_sha256"],
+            "BEES_TRAINING_ENVIRONMENT_ID": build,
         })
     # A locally scheduled external evaluator has its own Hub reservation.
     # Older/nonlocal adapters can still execute their frozen inline schedules.
@@ -1150,10 +1191,75 @@ def main():
             poll_evaluation(False)
 
     child=None
+    local_workers=[]
     stopped=False
     target_stop_sha=None
     ignore_stop_marker=False
     stop_file=root/"stop.request"
+
+    def close_local_workers():
+        # Stop all collectors together before releasing any private player
+        # or communicator reservation. The learner remains the sole owner
+        # of checkpoints and optimizer state.
+        for process, _, _ in local_workers:
+            if process is not None and process.poll() is None:
+                process.send_signal(signal.SIGINT)
+        for process, staged, reservation in local_workers:
+            try:
+                if process is not None and process.poll() is None:
+                    try:
+                        process.wait(timeout=20)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(process.pid, signal.SIGKILL)
+                        process.wait(timeout=10)
+            finally:
+                try:
+                    staged.close()
+                finally:
+                    reservation.close()
+        local_workers.clear()
+
+    def launch_local_workers():
+        if not actor_pipeline:
+            return
+        actor_script=training_script.with_name("bees_elastic_wan_actor_worker.py")
+        if not actor_script.is_file():
+            raise ValueError("Frozen Bees runtime lacks the isolated actor.")
+        cpu_budget=job["cpu_quota"]
+        actor_device=job["device"] if job.get("inference_device")=="learner" else "cpu"
+        threads=max(1,cpu_budget//(2*collectors)) if actor_device=="cpu" else 1
+        per,remainder=divmod(job["num_envs"],collectors)
+        for index in range(collectors):
+            envs=per+int(index<remainder)
+            actor_port,reservation=reserve_base_port(root,job["job_id"]+f"-local-{index}",envs)
+            staged=StagedUnityPlayer(Path(job["game_binary"]),root)
+            local_workers.append((None,staged,reservation))
+            binary=staged.start(job.get("game_payload_sha256"))
+            if stopped or observe_stop_marker():
+                return
+            actor_env=child_env.copy()
+            for key in (ROOT_ENV,JOB_ENV,"BEES_HUB_CHECKPOINT_EVALUATION",
+                        "BEES_HUB_WAN_STATUS_PATH","BEES_HUB_WAN_JOB_ID"):
+                actor_env.pop(key,None)
+            actor_root=episode_root/f"collector-{index}"
+            actor_root.mkdir(mode=0o700)
+            actor_env.update({
+                "BEES_TRAINING_LOG_DIR":str(actor_root),
+                "BEES_TRAINING_STOP_FILE":str(stop_file),
+                "BEES_TRAINING_THROUGHPUT_FILE":str(root/f"collector-{index}-throughput.json"),
+                "OMP_NUM_THREADS":str(threads),"MKL_NUM_THREADS":str(threads),
+                "OPENBLAS_NUM_THREADS":str(threads),
+            })
+            actor_command=[sys.executable,"-B",str(actor_script),
+                "--actor-key",job["job_id"]+f"-local-{index}",
+                "--envs",str(envs),"--broker-host","127.0.0.1",
+                "--broker-port",str(broker_port),"--auth-token-file",key_file,
+                "--env",str(binary),"--local-base-port",str(actor_port),
+                "--torch-device",actor_device,"--torch-threads",str(threads)]
+            process=subprocess.Popen(actor_command,cwd=str(training_script.parent),
+                                     env=actor_env,start_new_session=True)
+            local_workers[-1]=(process,staged,reservation)
+            print(f"[Bees Hub collector] {index+1}/{collectors} envs={envs} inference={actor_device} threads={threads}",flush=True)
 
     def evaluation_stop_identity():
         if schedule is None:
@@ -1242,6 +1348,8 @@ def main():
         progress.first=progress.last_at=time.monotonic()
         child=subprocess.Popen(command,cwd=str(Path(job["training_script"]).parent.parent),
                                env=child_env,start_new_session=True)
+        if not stopped:
+            launch_local_workers()
         # Also close the narrow signal race between the prelaunch check and
         # assignment of the newly spawned child process.
         if stopped and child.poll() is None:
@@ -1250,6 +1358,10 @@ def main():
         while child.poll() is None:
             if not stopped:
                 observe_stop_marker()
+                if not stopped:
+                    for process, _, _ in local_workers:
+                        if process is not None and process.poll() is not None:
+                            raise RuntimeError("Isolated Bees collector exited before the learner: "+str(process.returncode))
             poll_evaluation(not stopped)
             try:
                 progress.poll()
@@ -1261,6 +1373,7 @@ def main():
             else:
                 telemetry_error = False
             time.sleep(5)
+        close_local_workers()
         progress.training_finished_at=time.monotonic()
         try:
             progress.poll()
@@ -1454,13 +1567,18 @@ def main():
                     child.kill()
                     child.wait(timeout=10)
         try:
-            close_evaluation()
+            close_local_workers()
         finally:
             try:
-                if player is not None:
-                    player.close()
+                close_evaluation()
             finally:
-                port_lock.close()
+                try:
+                    if player is not None:
+                        player.close()
+                finally:
+                    port_lock.close()
+                    if auth_owner is not None:
+                        auth_owner.cleanup()
 
 if __name__=="__main__":
     try:
