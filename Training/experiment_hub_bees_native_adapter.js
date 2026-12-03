@@ -177,6 +177,10 @@ const METRICS=Object.freeze(['training_steps','training_steps_this_job','elapsed
     'wan_active_actors','wan_active_environments',
     'wan_remote_steps_per_second','wan_trainer_steps_per_second',
     'wan_trajectory_queue_batches','wan_backpressure_last_minute',
+    'shared_inference_batches','shared_inference_requests','shared_inference_agents',
+    'shared_inference_forward_seconds','shared_inference_policy_loads',
+    'shared_inference_active_policy_versions','shared_inference_clients',
+    'shared_inference_sample_age_seconds',
     ...[1,2,3,4,5,6].flatMap(players=>[
         'evaluation_score_rate_'+players+'p',
         'evaluation_timeout_rate_'+players+'p',
