@@ -59,6 +59,81 @@ LOCAL_INFERENCE_ENV = "BEES_LOCAL_INFERENCE_DIRECTORY"
 
 
 
+class LocalInferencePool:
+    """Keep the dedicated GPU ready; borrow learner GPU only when admitted.
+
+    A collector owns one in-flight request. An overflow refusal happens before
+    execution, so fallback cannot duplicate or relabel a sampled action.
+    """
+
+    def __init__(self, directory: Path):
+        self.primary = LocalInferenceClient(directory)
+        secondary = os.environ.get("BEES_LOCAL_INFERENCE_OVERFLOW")
+        self.secondary = LocalInferenceClient(Path(secondary)) if secondary else None
+        control = os.environ.get("BEES_LOCAL_INFERENCE_ROUTE")
+        self.control = Path(control) if control else None
+        self.index = int(os.environ.get("BEES_LOCAL_INFERENCE_COLLECTOR_INDEX", "0"))
+        self.routes = {}
+        self.secondary_keys = {}
+        self.next_read = 0.0
+        self.enabled = False
+
+    def _eligible(self):
+        if self.secondary is None or self.control is None:
+            return False
+        now = time.monotonic()
+        if now >= self.next_read:
+            self.next_read = now + 0.25
+            try:
+                self.enabled = self.index < int(self.control.read_text().strip())
+            except (OSError, ValueError):
+                self.enabled = False
+            if not self.enabled and self.secondary_keys:
+                for behavior in list(self.secondary_keys):
+                    self.secondary.request("unregister", behavior)
+                self.secondary_keys.clear()
+        return self.enabled
+
+    def request(self, *message):
+        command = message[0]
+        if command == "register":
+            result = self.primary.request(*message)
+            key = message[1]
+            # The portable snapshot is immutable and only the newest version
+            # for each behavior is retained by this CPU-only collector.
+            self.routes[key[1]] = message
+            return result
+        if command == "unregister":
+            behavior = message[1]
+            self.routes.pop(behavior, None)
+            if behavior in self.secondary_keys:
+                self.secondary.request(*message)
+                self.secondary_keys.pop(behavior, None)
+            return self.primary.request(*message)
+        if command == "infer" and self._eligible():
+            key = message[1]
+            behavior = key[1]
+            if self.secondary_keys.get(behavior) != key:
+                registration = self.routes.get(behavior)
+                if registration is None or registration[1] != key:
+                    raise RuntimeError("Overflow inference lacks the exact policy snapshot.")
+                if self.secondary.request(*registration):
+                    self.secondary_keys[behavior] = key
+            if self.secondary_keys.get(behavior) == key:
+                result = self.secondary.request(*message)
+                if result is not None:
+                    return result
+        return self.primary.request(*message)
+
+    def close(self):
+        try:
+            self.primary.close()
+        finally:
+            if self.secondary is not None:
+                self.secondary.close()
+            self.routes.clear()
+
+
 class LocalInferenceClient:
     """Private job-local IPC; each collector has one synchronous outstanding call."""
 
@@ -179,6 +254,7 @@ def run_local_inference_owner(directory: Path) -> int:
     """
     from multiprocessing.connection import Listener
     from mlagents.torch_utils import torch, set_torch_config
+    from bees_hub_live_metrics import try_overflow_gpu
 
     torch.set_num_threads(1)
     if torch.get_num_interop_threads() != 1:
@@ -186,6 +262,13 @@ def run_local_inference_owner(directory: Path) -> int:
     if not torch.cuda.is_available():
         raise RuntimeError("Shared local GPU inference requires its leased CUDA/ROCm device.")
     torch.set_default_device("cuda")
+    overflow = bool(os.environ.get("BEES_INFERENCE_GPU_LOCK"))
+    if overflow:
+        # Cap this independent allocator before any model is constructed.
+        fraction = float(os.environ["BEES_INFERENCE_GPU_MEMORY_FRACTION"])
+        if not 0 < fraction <= 0.15:
+            raise RuntimeError("Invalid learner GPU overflow allocation limit.")
+        torch.cuda.set_per_process_memory_fraction(fraction, 0)
     pending = queue.Queue(maxsize=32)
     policies = {}
     references = {}
@@ -194,6 +277,7 @@ def run_local_inference_owner(directory: Path) -> int:
     batches = agents = requests = 0
     inference_seconds = 0.0
     total_batches = total_agents = total_requests = total_loads = 0
+    total_refusals = 0
     total_inference_seconds = 0.0
     recent_forward_seconds = 0.004
     metrics_path = os.environ.get("BEES_LOCAL_INFERENCE_METRICS_PATH")
@@ -236,9 +320,15 @@ def run_local_inference_owner(directory: Path) -> int:
 
     def collect_unused():
         used = {key for mapping in references.values() for key in mapping.values()}
+        removed = False
         for key in list(policies):
             if key not in used:
                 del policies[key]
+                removed = True
+        if overflow and removed:
+            # Release unused cached allocator blocks to the learner. This
+            # does not launch a model forward on the borrowed device.
+            torch.cuda.empty_cache()
 
     def respond(result, value=None, error=None):
         result.put((error is None, value if error is None else str(error)[:1000]))
@@ -249,6 +339,7 @@ def run_local_inference_owner(directory: Path) -> int:
             "batches": total_batches, "requests": total_requests, "agents": total_agents,
             "forward_seconds": total_inference_seconds, "policy_loads": total_loads,
             "active_policy_versions": len(policies), "clients": len(references),
+            "refusals": total_refusals,
         }
 
     threading.Thread(target=accept, daemon=True, name="bees-local-inference-listener").start()
@@ -286,34 +377,47 @@ def run_local_inference_owner(directory: Path) -> int:
                     if command == "register":
                         _, key, spec, options, seed, payload = message
                         if key not in policies:
-                            options.torch_settings.device = "cuda"
-                            if not configured:
-                                set_torch_config(options.torch_settings)
-                                torch.set_default_device("cuda")
-                                configured = True
-                            policy = _build_template_policy(key[1], spec, options, seed)
-                            if policy.use_recurrent:
-                                raise RuntimeError("Shared local inference requires feed-forward policies.")
-                            if payload.get("kind") == "frozen_onnx":
-                                from bees_continual_historical import _build_frozen_onnx_policy
-                                model = payload["model_bytes"]
-                                sha = payload["model_sha256"]
-                                if hashlib.sha256(model).hexdigest() != sha:
-                                    raise RuntimeError("Shared frozen opponent model identity differs.")
-                                model_path = directory / (sha + ".onnx")
-                                model_path.write_bytes(model)
+                            with try_overflow_gpu() as admitted:
+                                if not admitted:
+                                    total_refusals += 1
+                                    respond(result, False)
+                                    continue
                                 try:
-                                    policy = _build_frozen_onnx_policy(policy, model_path, payload["provider"])
-                                finally:
-                                    model_path.unlink(missing_ok=True)
-                            else:
-                                policy.load_weights(payload["weights"])
-                                policy.set_step(payload["step"])
-                            policies[key] = policy
-                            total_loads += 1
+                                    options.torch_settings.device = "cuda"
+                                    if not configured:
+                                        set_torch_config(options.torch_settings)
+                                        torch.set_default_device("cuda")
+                                        configured = True
+                                    policy = _build_template_policy(key[1], spec, options, seed)
+                                    if policy.use_recurrent:
+                                        raise RuntimeError("Shared local inference requires feed-forward policies.")
+                                    if payload.get("kind") == "frozen_onnx":
+                                        from bees_continual_historical import _build_frozen_onnx_policy
+                                        model = payload["model_bytes"]
+                                        sha = payload["model_sha256"]
+                                        if hashlib.sha256(model).hexdigest() != sha:
+                                            raise RuntimeError("Shared frozen opponent model identity differs.")
+                                        model_path = directory / (sha + ".onnx")
+                                        model_path.write_bytes(model)
+                                        try:
+                                            policy = _build_frozen_onnx_policy(policy, model_path, payload["provider"])
+                                        finally:
+                                            model_path.unlink(missing_ok=True)
+                                    else:
+                                        policy.load_weights(payload["weights"])
+                                        policy.set_step(payload["step"])
+                                    policies[key] = policy
+                                    total_loads += 1
+                                except torch.cuda.OutOfMemoryError:
+                                    if not overflow:
+                                        raise
+                                    total_refusals += 1
+                                    torch.cuda.empty_cache()
+                                    respond(result, False)
+                                    continue
                         references.setdefault(owner, {})[key[1]] = key
                         collect_unused()
-                        respond(result)
+                        respond(result, True)
                     elif command == "unregister":
                         _, behavior = message
                         references.get(owner, {}).pop(behavior, None)
@@ -333,35 +437,41 @@ def run_local_inference_owner(directory: Path) -> int:
 
             for key, group in grouped.items():
                 try:
-                    policy = policies[key]
-                    # A request contains only feed-forward observations. IDs
-                    # are used for output ordering, not recurrent state.
-                    combined = _merge_local_decisions(group, policy.behavior_spec.action_spec)
-                    ids = [agent for _, local_ids, _ in group for agent in local_ids]
-                    started = time.perf_counter()
-                    with torch.inference_mode():
-                        if getattr(policy, "bees_batch_inference_safe", False):
-                            info = policy.get_action(combined, 0)
-                            output = {**info.outputs, "action": info.action, "env_action": info.env_action}
-                        else:
-                            output = policy.evaluate(combined, ids)
-                    duration = time.perf_counter() - started
-                    inference_seconds += duration
-                    total_inference_seconds += duration
-                    recent_forward_seconds = 0.9 * recent_forward_seconds + 0.1 * duration
-                    batches += 1
-                    total_batches += 1
-                    requests += len(group)
-                    total_requests += len(group)
-                    agents += len(combined)
-                    total_agents += len(combined)
-                    offset = 0
-                    replies = []
-                    for steps, _, result in group:
-                        end = offset + len(steps)
-                        replies.append((result, {name: _slice_local_inference(value, offset, end)
-                                                 for name, value in output.items()}))
-                        offset = end
+                    with try_overflow_gpu() as admitted:
+                        if not admitted:
+                            total_refusals += len(group)
+                            for _, _, result in group:
+                                respond(result, None)
+                            continue
+                        policy = policies[key]
+                        # A request contains only feed-forward observations. IDs
+                        # are used for output ordering, not recurrent state.
+                        combined = _merge_local_decisions(group, policy.behavior_spec.action_spec)
+                        ids = [agent for _, local_ids, _ in group for agent in local_ids]
+                        started = time.perf_counter()
+                        with torch.inference_mode():
+                            if getattr(policy, "bees_batch_inference_safe", False):
+                                info = policy.get_action(combined, 0)
+                                output = {**info.outputs, "action": info.action, "env_action": info.env_action}
+                            else:
+                                output = policy.evaluate(combined, ids)
+                        duration = time.perf_counter() - started
+                        inference_seconds += duration
+                        total_inference_seconds += duration
+                        recent_forward_seconds = 0.9 * recent_forward_seconds + 0.1 * duration
+                        batches += 1
+                        total_batches += 1
+                        requests += len(group)
+                        total_requests += len(group)
+                        agents += len(combined)
+                        total_agents += len(combined)
+                        offset = 0
+                        replies = []
+                        for steps, _, result in group:
+                            end = offset + len(steps)
+                            replies.append((result, {name: _slice_local_inference(value, offset, end)
+                                                     for name, value in output.items()}))
+                            offset = end
                 except Exception as exc:
                     for _, _, result in group:
                         respond(result, error=exc)
@@ -1799,7 +1909,7 @@ class ActorSession:
         if inference_directory:
             if torch.device(actor_device).type != "cpu":
                 raise RuntimeError("Shared local GPU collectors must not own CUDA contexts.")
-            self._local_inference = LocalInferenceClient(Path(inference_directory))
+            self._local_inference = LocalInferencePool(Path(inference_directory))
         self._ensure_unity_timer_directory()
         factory = learn.create_environment_factory(
             options.env_settings.env_path,
