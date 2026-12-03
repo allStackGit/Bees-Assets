@@ -383,6 +383,10 @@ def main():
     if not 1 <= args.clients <= 8 or not all(1 <= n <= 128 for n in args.batch_sizes) or not 1 <= args.iterations <= 10000:
         parser.error("Invalid qualification population.")
     limit_threads()
+    for key in tuple(os.environ):
+        if key.startswith(("BEES_HUB_", "BEES_TRAINING_", "BEES_LOCAL_INFERENCE_",
+                           "BEES_LEARNER_GPU_", "BEES_INFERENCE_GPU_", "BEES_CAPACITY_TRIAL_")):
+            os.environ.pop(key)
     import yaml
     from mlagents.trainers.settings import RunOptions
     from mlagents.plugins.trainer_type import register_trainer_plugins
@@ -390,12 +394,13 @@ def main():
 
     register_trainer_plugins()
     job = json.loads(args.job.read_text(encoding="utf-8"))
-    config = yaml.safe_load(Path(job["trainer_source"]).read_text(encoding="utf-8"))
-    options = RunOptions.from_dict(config)
-    torch = configure_torch(options, "cpu")
+    from experiment_hub_bees_native_train import freeze_trainer
     with tempfile.TemporaryDirectory(prefix="bees-qualification-") as temporary:
         root = Path(temporary).resolve() / "job"
         root.mkdir(mode=0o700)
+        config = yaml.safe_load(freeze_trainer(job, root).read_text(encoding="utf-8"))
+        options = RunOptions.from_dict(config)
+        torch = configure_torch(options, "cpu")
         for population in args.simulation_populations:
             result = simulation_run(root, job, options, population, args.simulation_seconds)
             print(json.dumps({"component": "simulation", **result}), flush=True)
