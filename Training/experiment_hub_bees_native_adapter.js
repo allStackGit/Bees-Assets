@@ -362,7 +362,10 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             job.game_identity_version===2&&
                 job.game_payload_sha256!==context.frozen_parameters?.worker_payload_sha256||
             (job.evaluation_seed??job.seed)!==
-                (context.frozen_parameters?.evaluation_seed??context.frozen_parameters?.seed))
+                (context.frozen_parameters?.evaluation_seed??context.frozen_parameters?.seed)||
+            job.evaluation_matches!==(context.frozen_parameters?.evaluation_matches??8)||
+            (job.evaluation_profile==='design-v1'&&JSON.stringify(validateDefinition(job))!==
+                JSON.stringify(validateDefinition(context.frozen_parameters))))
             throw Error('Bees evaluation suite differs from its frozen job.');
         const definition=JSON.stringify({
             suite_id:suite,profile:job.evaluation_profile,
@@ -516,10 +519,14 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                 evaluated_at:fs.statSync(summary).mtime.toISOString(),
                 ...(Number.isSafeInteger(data.steps_completed)?
                     {steps_completed:data.steps_completed}:{}),
-                metrics:{
+                metrics:job.evaluation_outcomes_only===true?{
                     loss_count:{value:totals.losses,unit:'count'},
                     draw_count:{value:totals.draws-totals.timeouts,unit:'count'},
                     timeout_count:{value:totals.timeouts,unit:'count'},
+                }:{
+                    score_rate:{value:(totals.wins+0.5*(totals.draws-totals.timeouts))/totals.matches,unit:'ratio'},
+                    timeout_rate:{value:totals.timeouts/totals.matches,unit:'ratio'},
+                    draw_count:{value:totals.draws,unit:'count'},
                 },
             };
         },
@@ -660,6 +667,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                     wan_key_file:key.path,
                     wan_key_fingerprint:key.fingerprint}:{}),
                 evaluation_profile:frozen.profile,
+                ...(designEvaluation?{evaluation_outcomes_only:true}:{}),
                 ...(frozen.evaluationDefinition?{evaluation_definition:frozen.evaluationDefinition}:{}),
                 evaluation_matches:frozen.matches,
                 evaluation_seed:frozen.evaluationSeed,
@@ -792,9 +800,14 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                             value:score(item),unit:'ratio',
                         };
                     }
-                    value.source_modified_at=fs.statSync(summary).mtime.toISOString();
-                    // Outcome evidence is archived through readEvaluation, not duplicated in training curves.
-                    if(!designEvaluation)value.metrics={...value.metrics,...measured};
+                    // New jobs archive outcomes only through readEvaluation.
+                    const input=path.join(root,'job.json');
+                    if(fs.realpathSync(input)!==input||fs.statSync(input).size>65536)
+                        throw Error('Frozen Bees job is unavailable.');
+                    if(JSON.parse(fs.readFileSync(input,'utf8')).evaluation_outcomes_only!==true) {
+                        value.source_modified_at=fs.statSync(summary).mtime.toISOString();
+                        value.metrics={...value.metrics,...measured};
+                    }
                 }catch(error) {
                     if(error.code!=='ENOENT')throw error;
                 }
