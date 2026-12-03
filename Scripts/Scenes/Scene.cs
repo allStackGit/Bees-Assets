@@ -73,6 +73,9 @@ namespace Assets.Scripts.Scenes
             {
                 if (ConfigData.TryLoadPackagedTrainingSettings())
                 {
+                    // Initialize the shared request stopwatch and inert socket
+                    // before gameplay starts; never connect a packaged player.
+                    ConfigData.Socket.DisableForDedicatedTraining();
                     _dedicatedTrainingSocketDisabled = true;
                     return;
                 }
