@@ -48,6 +48,7 @@ class ElasticActorSession(worker.ActorSession):
         self._registered_env_count = int(self.env_count)
         self._downscale_registration_pending = False
         self._pending_scale_up = None
+        self._pending_retirement = None
 
     def _throughput_extra_metrics(self) -> Mapping[str, object]:
         failure = self._resize_failure
@@ -364,7 +365,10 @@ class ElasticActorSession(worker.ActorSession):
         try:
             self._cancel_pending_scale_up()
         finally:
-            super().close()
+            try:
+                self._poll_retirement(force=True)
+            finally:
+                super().close()
 
     def _scale_up_one(self, requested_target: int) -> bool:
         from mlagents.trainers.env_manager import EnvironmentStep
@@ -468,8 +472,23 @@ class ElasticActorSession(worker.ActorSession):
             self._record_resize_failure(int(requested_target), exc)
             return False
 
+    def _poll_retirement(self, *, force=False) -> bool:
+        pending = self._pending_retirement
+        if pending is None:
+            return True
+        target = pending["worker"]
+        if (not force and target.process.is_alive() and
+                time.monotonic() < pending["deadline"]):
+            return False
+        # The removed worker no longer receives steps. Reclaim its process,
+        # detached player and queued notifications before reusing its port.
+        self._retire_unmanaged_scale_up_worker(target, pending["id"])
+        self.manager._bees_resize_candidate_id = None
+        self._pending_retirement = None
+        return True
+
     def _scale_down_one(self) -> bool:
-        if self.env_count <= 1:
+        if self.env_count <= 1 or self._pending_retirement is not None:
             return False
         manager = self.manager
         local_worker_id = len(manager.env_workers) - 1
@@ -478,14 +497,26 @@ class ElasticActorSession(worker.ActorSession):
             return False
 
         previous_count = int(self.env_count)
+        target.request_close()
         self._cleanup_worker_agent_state(self.worker_offset + local_worker_id)
-        self._close_tail_worker()
+        # Remove the inactive tail from scheduling immediately. Its old
+        # broker range stays valid until every already queued trajectory
+        # referencing it has completed its upload.
+        manager._bees_resize_candidate_id = local_worker_id
+        manager.env_workers.pop()
+        manager.recent_restart_timestamps.pop()
+        manager.restart_counts.pop()
+        manager.workers_alive = max(0, int(manager.workers_alive) - 1)
+        self._pending_retirement = {
+            "worker": target, "id": local_worker_id,
+            "deadline": time.monotonic() + WORKER_CLOSE_SECONDS,
+        }
         self.env_count = previous_count - 1
         self._downscale_registration_pending = True
         self._write_throughput_metrics(force=True)
         print(
-            f"[Bees WAN actor] retired Unity environment {previous_count}->{self.env_count} "
-            "locally; central capacity remains unchanged until pending uploads drain.",
+            f"[Bees WAN actor] retiring Unity environment {previous_count}->{self.env_count}; "
+            "remaining environments continue collecting.",
             flush=True,
         )
         return True
@@ -493,12 +524,10 @@ class ElasticActorSession(worker.ActorSession):
     def _finish_pending_downscale_registration(self) -> bool:
         if not self._downscale_registration_pending:
             return True
-        if not self._upload_queue.empty() or not self._upload_idle.is_set():
-            # Once the requested local count is reached, ordinary rollout remains paused.
-            # The pre-downscale upload set is therefore finite and can drain while Exeter
-            # still authorizes the old worker range for every already-produced trajectory.
-            self._report_runtime_progress()
-            self._write_throughput_metrics()
+        if self._pending_retirement is not None or self._has_pending_worker_uploads(
+                self.worker_offset + self.env_count):
+            # Only uploads referencing the retired range delay registration.
+            # Retained workers are free to continue simulation and uploads.
             return False
         if not self._register_current_capacity():
             return False
@@ -507,7 +536,7 @@ class ElasticActorSession(worker.ActorSession):
         self._write_throughput_metrics(force=True)
         print(
             f"[Bees WAN actor] registered reduced capacity at {self.env_count} envs "
-            "after pending uploads drained.",
+            "after retired-worker uploads drained.",
             flush=True,
         )
         return True
@@ -518,39 +547,23 @@ class ElasticActorSession(worker.ActorSession):
         desired = self._desired_env_count()
         if self._pending_scale_up is not None and desired <= self.env_count:
             self._cancel_pending_scale_up()
+        if not self._poll_retirement():
+            return False
         if self._resize_failed_target is not None:
             if desired != self._resize_failed_target:
                 self._clear_resize_failure()
             else:
-                # A genuine worker-retirement failure rejects this target. If earlier tail
-                # workers were already retired, finish committing that smaller live capacity.
-                if (
-                    self._downscale_registration_pending
-                    and not self._finish_pending_downscale_registration()
-                ):
-                    return True
+                self._finish_pending_downscale_registration()
                 return False
 
         if desired < self.env_count:
             try:
-                if self._scale_down_one():
-                    # Reconcile again before ordinary rollout. If the next tail worker still has
-                    # an in-flight step, one rollout pass will finish it before retirement.
-                    return True
+                self._scale_down_one()
             except Exception as exc:
-                # A failed single-worker retirement must not take down the whole WAN actor.
-                # Any earlier successful retirements remain valid and are registered after
-                # their finite pre-downscale upload backlog drains.
                 self._record_resize_failure(desired, exc)
-                return bool(self._downscale_registration_pending)
             return False
-
-        if (
-            self._downscale_registration_pending
-            and not self._finish_pending_downscale_registration()
-        ):
-            return True
-
+        if not self._finish_pending_downscale_registration():
+            return False
         if desired > self.env_count:
             self._scale_up_one(desired)
         return False
