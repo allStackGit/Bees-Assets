@@ -656,6 +656,52 @@ class EventProgress:
                     if measured is None or measured["value"]<0:
                         raise ValueError("Invalid WAN broker measurement: "+source)
                     metrics[name]=measured
+        # Export original source measurements; each collector's window
+        # remains distinct, so the Hub need not infer bottlenecks from GPU busy.
+        inference=self._live_sample("inference-live")
+        if inference is not None:
+            metrics["shared_inference_sample_age_seconds"]={
+                "value":max(0,current-inference["sampled_monotonic"]),"unit":"seconds"}
+            for source,unit in (
+                ("batches","count"),("requests","count"),("agents","count"),
+                ("forward_seconds","seconds"),("policy_loads","count"),
+                ("active_policy_versions","count"),("clients","count"),
+            ):
+                value=inference.get(source)
+                if type(value) in (int,float) and 0<=value<=1e12 and (unit!="count" or type(value) is int):
+                    metrics["shared_inference_"+source]={"value":value,"unit":unit}
+        for index in range(8):
+            filename=self.root/f"collector-{index}-throughput.json"
+            try:
+                if (filename.is_symlink() or not filename.is_file() or
+                        filename.stat().st_size>262144 or time.time()-filename.stat().st_mtime>30):
+                    continue
+                collector=json.loads(filename.read_text(encoding="utf-8"))
+                profile=collector.get("rollout_profile",{})
+                if not isinstance(profile,dict):
+                    continue
+                for source,unit in (
+                    ("env_count","count"),("accepted_steps_total","count"),
+                    ("learner_consumed_steps_total","count"),("upload_pending_batches","count"),
+                    ("upload_inflight_requests","count"),
+                ):
+                    value=collector.get(source)
+                    if type(value) is int and 0<=value<=1e12:
+                        metrics[f"collector_{index}_{source}"]={"value":value,"unit":unit}
+                for source,unit in (
+                    ("window_seconds","seconds"),("inference_batches_count","count"),
+                    ("inference_agents_total","count"),("inference_batch_max_agents","count"),
+                    ("policy_inference_seconds","seconds"),("policy_forward_seconds","seconds"),
+                    ("policy_inference_prepare_seconds","seconds"),
+                    ("unity_wait_first_seconds","seconds"),("trajectory_processing_seconds","seconds"),
+                    ("upload_queue_wait_seconds","seconds"),("upload_http_seconds","seconds"),
+                    ("actor_threads","count"),
+                ):
+                    value=profile.get(source)
+                    if type(value) in (int,float) and 0<=value<=1e12 and (unit!="count" or type(value) is int):
+                        metrics[f"collector_{index}_profile_{source}"]={"value":value,"unit":unit}
+            except (OSError,ValueError,TypeError,AttributeError):
+                continue
         metrics["elapsed_training_seconds"]={"value":elapsed,"unit":"seconds"}
         metrics["training_steps"]={"value":self.steps,"unit":"count"}
         metrics["training_steps_this_job"]={"value":max(0,self.steps-self.initial_step),"unit":"count"}
@@ -1316,8 +1362,8 @@ def main():
         cpu_budget=job["cpu_quota"]
         nonlocal inference_owner, inference_directory
         actor_device=job["device"] if job.get("inference_device") in ("learner","separate") else "cpu"
-        shared_gpu = actor_device == "cuda"
-        threads=1 if shared_gpu else min(64,max(1,cpu_budget//(2*collectors)))
+        shared_gpu = actor_device == "cuda" and collectors > 1
+        threads=1 if actor_device=="cuda" else min(64,max(1,cpu_budget//(2*collectors)))
         if shared_gpu:
             # Only this process receives the local inference GPU. The actor
             # processes keep CPU-only templates and independent Unity managers.
@@ -1327,7 +1373,8 @@ def main():
             owner_env=child_env.copy()
             owner_env.update(collector_gpu_env)
             owner_env.update({"OMP_NUM_THREADS":"1","MKL_NUM_THREADS":"1",
-                              "OPENBLAS_NUM_THREADS":"1","BEES_HUB_EVAL_THREADS":"1"})
+                              "OPENBLAS_NUM_THREADS":"1","BEES_HUB_EVAL_THREADS":"1",
+                              "BEES_LOCAL_INFERENCE_METRICS_PATH":str(root/"inference-live.json")})
             inference_owner=subprocess.Popen([sys.executable,"-B",
                 str(training_script.with_name("bees_wan_actor_worker.py")),
                 "--local-inference-owner",str(directory)],env=owner_env,
@@ -1353,6 +1400,8 @@ def main():
             if actor_device == "cpu":
                 actor_env.update({"HIP_VISIBLE_DEVICES":"","CUDA_VISIBLE_DEVICES":"",
                                   "ROCR_VISIBLE_DEVICES":""})
+            elif collector_gpu_env:
+                actor_env.update(collector_gpu_env)
             if shared_gpu:
                 actor_env["BEES_LOCAL_INFERENCE_DIRECTORY"]=str(directory)
             for key in (ROOT_ENV,JOB_ENV,"BEES_HUB_CHECKPOINT_EVALUATION",
