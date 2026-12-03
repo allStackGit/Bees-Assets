@@ -956,6 +956,9 @@ def _install_fast_env_manager(stage_profiler=None):
                 # by the elastic actor, never normal manager restart logic.
                 return False
             if step.cmd == EnvironmentCommand.ENV_EXITED:
+                reconcile = getattr(self, "_bees_before_worker_restart", None)
+                if reconcile is not None:
+                    reconcile()
                 self._restart_failed_workers(step)
                 worker_steps.clear()
                 step_workers.clear()
