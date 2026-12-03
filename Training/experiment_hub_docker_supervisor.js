@@ -300,9 +300,9 @@ class DockerSupervisor {
             '--cpus='+invocation.cpus,
             '--memory='+invocation.ram_mb+'m',
             '--memory-swap='+invocation.ram_mb+'m',
-            // TinyBrains' persistent native engine pools and PyTorch both own threads.
-            // Give its learners a bounded task envelope above the old 512 ceiling.
-            '--pids-limit='+(['tinybrains','bees_native'].includes(record.project_id)?1024:512),
+            // A Unity player owns many native engine threads in addition to
+            // Python workers, OpenMP pools and the checkpoint evaluator.
+            '--pids-limit='+(record.pids_limit??(record.project_id==='tinybrains'?1024:512)),
             '--network='+(record.network_mode||'none'),'--restart=no',
             '--read-only','--cap-drop=ALL','--security-opt=no-new-privileges',
             // Full ROCm training may need substantial LLVM compilation scratch.
@@ -313,7 +313,7 @@ class DockerSupervisor {
         for(const m of d.mounts)
             args.push('--mount=type=bind,source='+m.host+',target='+m.target+
                 (m.readonly?',readonly':''));
-        for(const [key,value] of Object.entries(d.env))
+        for(const [key,value] of Object.entries(record.env))
             args.push('--env='+key+'='+value);
         if(plan){
             args.push('--device=/dev/kfd:/dev/kfd:rwm');
@@ -339,6 +339,7 @@ class DockerSupervisor {
             doc.HostConfig?.NanoCpus!==record.cpus*1000000000||
             doc.HostConfig?.Memory!==record.ram_mb*1048576||
             doc.HostConfig?.MemorySwap!==record.ram_mb*1048576||
+            (record.pids_limit!==undefined&&doc.HostConfig?.PidsLimit!==record.pids_limit)||
             doc.HostConfig?.NetworkMode!==(record.network_mode||'none')||
             doc.HostConfig?.ReadonlyRootfs!==true||
             doc.HostConfig?.Privileged!==false||
@@ -559,6 +560,14 @@ class DockerSupervisor {
                     throw Error('Local cooperative GPU commitments exceed PCI-device capacity.');
             }
         }
+        const bees=job.project_id==='bees_native';
+        // validateLocalInput has already validated the local Unity environment
+        // count against the CPU lease. CPU quota limits CPU time, not the
+        // number of threads, nor the host CPU count reported by libraries.
+        const envs=bees?job.frozen_parameters.envs:0;
+        const threadBudget=bees?String(Math.max(1,invocation.cpus-envs)):null;
+        const env=bees?{...d.env,OMP_NUM_THREADS:threadBudget,
+            MKL_NUM_THREADS:threadBudget,OPENBLAS_NUM_THREADS:threadBudget}:d.env;
         const record={
             job_id:job.id,lease_id:lease.id,project_id:job.project_id,
             artifact_lineage_root_id:job.artifact_lineage_root_id||job.id,
@@ -571,7 +580,8 @@ class DockerSupervisor {
             // WAN learners retain their existing explicitly approved host mode.
             network_mode:remoteNetwork?'host':job.project_id==='bees_native'?'bridge':'none',
             mounts:d.mounts.map(m=>[m.host,m.target,m.readonly]),
-            user:d.uid+':'+d.gid,env:d.env,
+            user:d.uid+':'+d.gid,env,
+            ...(bees?{pids_limit:Math.max(4096,1024+256*envs)}:{}),
             command:[invocation.executable,...invocation.args],
             ...(plan?{
                 ...(plan.selected.length===1
