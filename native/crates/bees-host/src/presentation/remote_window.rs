@@ -221,6 +221,7 @@ struct WireCounts {
     minimap_toggle_clicks: u64,
     retreat_button_clicks: u64,
     speed_button_clicks: u64,
+    held_fire_release_requests: u64,
     /// Frames in which the actual window edge moved the presentation camera.
     camera_edge_pan_frames: u64,
     keyboard_camera_pan_frames: u64,
@@ -1892,6 +1893,18 @@ impl PeerClient {
         Ok(())
     }
 
+    fn release_held_fire(&mut self) -> Result<(), Box<dyn Error>> {
+        if let Err(error) = self.held_fire(&[], "End", None) {
+            // The host's disconnect cleanup is the fallback when a bounded
+            // outgoing queue cannot accept the release.
+            let _ = self.socket.shutdown(std::net::Shutdown::Both);
+            self.connected = false;
+            return Err(error);
+        }
+        self.metrics.held_fire_release_requests += 1;
+        Ok(())
+    }
+
     fn flush(&mut self) -> io::Result<()> {
         let mut budget = 64 * 1024;
         while budget > 0 && self.connected {
@@ -2488,14 +2501,10 @@ fn remote_tactical_action(
     // currently selected squads. An eliminated squad or new terminal
     // snapshot may clear selection before the player releases J/X.
     if action==HudAction::StopFire && *held_fire_active {
-        if let Err(error)=peer.held_fire(selected,"End",None) {
-            let _=peer.socket.shutdown(std::net::Shutdown::Both);
-            peer.connected=false;
-            return Err(error);
-        }
+        let released = peer.release_held_fire();
         *held_fire_active=false;
         *held_fire_target=None;
-        return Ok(());
+        return released;
     }
     if peer.input_suppressed {
         return Err(invalid("orders unavailable during briefing or after battle").into());
@@ -2545,12 +2554,9 @@ fn remote_tactical_action(
             // Do not leave an active hold-to-fire lease behind while the
             // local presentation focuses the strategy picker.
             if *held_fire_active {
-                if let Err(error)=peer.held_fire(selected,"End",None) {
-                    let _=peer.socket.shutdown(std::net::Shutdown::Both);
-                    peer.connected=false;
-                    return Err(error);
-                }
+                let released = peer.release_held_fire();
                 *held_fire_active=false;*held_fire_target=None;
+                released?;
             }
             *shooting_focus=first_selected(peer.state.as_ref(),selected)
                 .and_then(|s|s["shooting"].as_u64())
@@ -4267,9 +4273,7 @@ pub fn connect_remote_with_trust(
                 mode=None;patrol_start=None;drag_start=None;right_press=None;
             } else if escape {
                 if held_fire_active {
-                    if let Err(error)=peer.held_fire(&selected,"End",None) {
-                        let _=peer.socket.shutdown(std::net::Shutdown::Both);
-                        peer.connected=false;
+                    if let Err(error)=peer.release_held_fire() {
                         peer.notice=error.to_string();
                     }
                     held_fire_active=false;held_fire_target=None;
@@ -4834,14 +4838,10 @@ pub fn connect_remote_with_trust(
         }
         if peer.input_suppressed {
             // A completed battle has no further physical input boundary,
-            // whereas a story briefing pauses only this commander's UI.
-            // Release an existing held-fire lease during a briefing using
-            // the original authenticated End input; never send Aim from a
-            // terminal overlay over a stale World snapshot.
-            if briefing&&!terminal&&held_fire_active {
-                if let Err(error)=peer.held_fire(&selected,"End",None) {
-                    let _=peer.socket.shutdown(std::net::Shutdown::Both);
-                    peer.connected=false;
+            // but any other input hold must explicitly release the peer's
+            // existing lease before the battle advances again.
+            if !terminal && held_fire_active {
+                if let Err(error)=peer.release_held_fire() {
                     peer.notice=error.to_string();
                 }
             }
@@ -5234,12 +5234,7 @@ pub fn connect_remote_with_trust(
                     }
                 },
                 (true,false,_) => {
-                    if let Err(error)=peer.held_fire(&selected,"End",None) {
-                        // If a bounded outgoing queue cannot transmit End,
-                        // close the socket to trigger the host's authoritative
-                        // disconnect release. Never leave a stale fire lock.
-                        let _=peer.socket.shutdown(std::net::Shutdown::Both);
-                        peer.connected=false;
+                    if let Err(error)=peer.release_held_fire() {
                         peer.notice=error.to_string();
                     }
                     held_fire_active=false;held_fire_target=None;
@@ -6310,6 +6305,7 @@ pub fn connect_remote_with_trust(
         "minimap_toggle_clicks":peer.metrics.minimap_toggle_clicks,
         "retreat_button_clicks":peer.metrics.retreat_button_clicks,
         "speed_button_clicks":peer.metrics.speed_button_clicks,
+        "held_fire_release_requests":peer.metrics.held_fire_release_requests,
         "camera_edge_pan_frames":peer.metrics.camera_edge_pan_frames,
         "keyboard_camera_pan_frames":peer.metrics.keyboard_camera_pan_frames,
         "spectator_follow_frames":peer.metrics.spectator_follow_frames,

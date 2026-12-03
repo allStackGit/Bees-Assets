@@ -420,6 +420,7 @@ pub struct NativeClient {
     pub minimap_toggle_clicks: u64,
     pub retreat_button_clicks: u64,
     pub speed_button_clicks: u64,
+    pub held_fire_interruption_releases: u64,
     pub camera_pan_frames: u64,
     pub spectator_follow_frames: u64,
     pub campaign_camera_follow_frames: u64,
@@ -560,6 +561,7 @@ impl NativeClient {
             campaign_mining_progress_draws: 0,
             minimap_camera_moves: 0, minimap_toggle_clicks: 0, retreat_button_clicks: 0,
             speed_button_clicks: 0,
+            held_fire_interruption_releases: 0,
             camera_pan_frames: 0, campaign_camera_follow_frames: 0,
             spectator_follow_frames: 0,
             scout_alarm_frames: 0, pluto_finale_camera_frames: 0,
@@ -898,6 +900,26 @@ impl NativeClient {
         result
     }
 
+    fn release_held_fire(&mut self, view: &NativeRenderWorldView<'_>) -> Option<NativeClientAction> {
+        if self.selection_owner != Some((view.world_id, view.episode_revision)) ||
+            view.terminal_result.is_some()
+        {
+            self.held_fire_target = None;
+            return None;
+        }
+        self.held_fire_target.take()?;
+        self.held_fire_interruption_releases += 1;
+        Some(NativeClientAction::Input {
+            action: NativePlayerInput::HeldFire(NativePlayerHeldFire {
+                world_id: view.world_id,
+                episode_revision: view.episode_revision,
+                controller_id: 0,
+                action: NativeHeldFireAction::End,
+            }),
+            step: false,
+        })
+    }
+
     fn poll_frame(
         &mut self, view: NativeRenderWorldView<'_>, bounds: Aabb, world_count: usize,
         fixed_dt: Duration, cursor_drawn: &mut bool,
@@ -939,7 +961,7 @@ impl NativeClient {
             // A minimized window has no drawable surface.
             self.window.update();
             self.previous_frame = Instant::now();
-            return Ok(NativeClientAction::Wait);
+            return Ok(self.release_held_fire(&view).unwrap_or(NativeClientAction::Wait));
         }
         let spectator = self.fish_tank_series.is_some() &&
             view.player_authority.player_viewer_side().is_none();
@@ -1092,17 +1114,7 @@ impl NativeClient {
                 self.shooting_press = None;
                 // A held manual-fire gesture belongs to the game host;
                 // never freeze the window while leaving those weapons aimed.
-                if self.held_fire_target.take().is_some() {
-                    return Ok(NativeClientAction::Input {
-                        action: NativePlayerInput::HeldFire(NativePlayerHeldFire {
-                            world_id: view.world_id,
-                            episode_revision: view.episode_revision,
-                            controller_id: 0,
-                            action: NativeHeldFireAction::End,
-                        }),
-                        step: false,
-                    });
-                }
+                if let Some(release) = self.release_held_fire(&view) { return Ok(release); }
             }
         }
         // The original Settings menu is a client-only modal. A rebind
@@ -1548,6 +1560,9 @@ impl NativeClient {
         let briefing = view.active_campaign_briefing().is_some() &&
             (!dialogue_for_viewer || !self.campaign_briefing_completed(&view));
         if view.terminal_result.is_some() { self.held_fire_target = None; }
+        if briefing {
+            if let Some(release) = self.release_held_fire(&view) { return Ok(release); }
+        }
         let retreat_side = if !self.playback && !self.show_controls_help && !self.battle_menu_open &&
             !self.controls_open && !self.codex_open && !briefing && self.held_fire_target.is_none() &&
             !self.renderer.show_shooting_menu
@@ -2156,7 +2171,9 @@ impl NativeClient {
                     NativeHeldFireAction::Begin { squads: self.renderer.selection.squads().to_vec(), target }
                 })
             } else { None }
-        } else { None };
+        } else {
+            self.held_fire_target.take().map(|_| NativeHeldFireAction::End)
+        };
         let point_fire_available = self.held_fire_target.is_none() && held_fire.is_none();
         if accepts_orders {
             for (key_action, button, mode, prompt) in [

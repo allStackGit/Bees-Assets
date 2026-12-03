@@ -17136,6 +17136,7 @@ fn run_battle(
             "minimap_toggle_clicks": client.minimap_toggle_clicks,
             "retreat_button_clicks": client.retreat_button_clicks,
             "speed_button_clicks": client.speed_button_clicks,
+            "held_fire_interruption_releases": client.held_fire_interruption_releases,
             "camera_pan_frames": client.camera_pan_frames,
             "spectator_follow_frames": client.spectator_follow_frames,
             "campaign_camera_follow_frames": client.campaign_camera_follow_frames,
