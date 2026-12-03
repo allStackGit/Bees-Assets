@@ -11,18 +11,6 @@ pub(super) fn terrain_color(mining: bool) -> u32 {
     if mining { 0xffd57a } else { 0x8195a9 }
 }
 
-/// A toggle click belongs to the same control on press and release.
-#[cfg(feature = "client")]
-pub(crate) fn minimap_toggle_clicked(pressed: &mut bool, hovered: bool,
-    left_down: bool, left_was_down: bool,
-) -> bool {
-    if !left_down {
-        return std::mem::take(pressed) && left_was_down && hovered;
-    }
-    if !left_was_down { *pressed = hovered; }
-    false
-}
-
 #[derive(Clone, Copy, Debug)]
 pub(super) struct MiniMapLayout {
     pub left: usize,

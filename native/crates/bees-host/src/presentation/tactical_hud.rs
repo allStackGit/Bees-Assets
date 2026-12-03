@@ -246,16 +246,44 @@ pub(super) fn draw_pluto_shield_bar(
     true
 }
 
+/// A HUD click belongs to the same control on press and release.
+#[cfg(feature = "client")]
+pub(crate) fn hud_button_clicked(pressed: &mut bool, hovered: bool,
+    left_down: bool, left_was_down: bool,
+) -> bool {
+    if !left_down {
+        return std::mem::take(pressed) && left_was_down && hovered;
+    }
+    if !left_was_down { *pressed = hovered; }
+    false
+}
+
 /// Source Neptune II and Uranus II have a campaign-level Retreat
 /// button distinct from the squad's WarpGate "RETREAT" command. Keep one
 /// shared hit/paint rectangle for local and authenticated LAN clients;
 /// never interpret a click as a command in a spectator or inactive World.
-pub fn retreat_button_rect(width: usize, height: usize) -> Option<HudRect> {
-    if width < 760 || height < 420 { return None; }
+#[cfg(feature = "client")]
+pub(crate) fn retreat_button_rect(width: usize, height: usize, top: usize) -> Option<HudRect> {
+    if width < 760 || height < 420 || top + 27 > height { return None; }
     let right = width.saturating_sub(20);
     let left = right.saturating_sub(210);
-    let top = 54;
     Some(HudRect { left, top, right, bottom: top + 27 })
+}
+
+#[cfg(feature = "client")]
+pub(crate) fn draw_retreat_button(pixels: &mut [u32], stride: usize, rect: HudRect, hovered: bool) {
+    let edge = if hovered { 0xffd382 } else { 0xa27638 };
+    for y in rect.top..rect.bottom {
+        let row = &mut pixels[y * stride + rect.left..y * stride + rect.right];
+        row.fill(edge);
+        if y != rect.top && y + 1 != rect.bottom {
+            let end = row.len() - 1;
+            row[1..end].fill(0x382d27);
+        }
+    }
+    let label = "Open retreat corridor (F3)";
+    let x = rect.left + (rect.right - rect.left - super::text::width(label, 1)) / 2;
+    super::text::draw_at(pixels, stride, x, rect.top + 10, label, 1, [255, 228, 181]);
 }
 
 /// Keep the strip out of the lower-left minimap and lower-right special

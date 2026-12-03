@@ -19,8 +19,6 @@ pub(crate) mod fog_visibility;
 pub(crate) use software::{has_rocket_flare_art, weapon_mount_poses};
 mod selection;
 mod minimap;
-#[cfg(feature = "client")]
-pub(crate) use minimap::minimap_toggle_clicked;
 mod tactical_hud;
 mod text;
 // Authored mission dialogue also belongs to the headless remote host;
@@ -68,7 +66,8 @@ pub use software::{NativeCamera, NativeSoftwareRenderer, NativeRenderCounts};
 pub(crate) use software::projectile_splash;
 pub use selection::{NativeSquadSelection, NativeSupportMode};
 pub use tactical_hud::HudAction;
-pub(crate) use tactical_hud::retreat_button_rect;
+#[cfg(feature = "client")]
+pub(crate) use tactical_hud::{hud_button_clicked, retreat_button_rect};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FishTankScore {
@@ -576,6 +575,14 @@ impl<'a> NativeRenderWorldView<'a> {
                 self.roster.get(owner).is_some_and(|squad| squad.side == side &&
                     self.player_authority.player_permissions(owner)
                         .is_some_and(|p| p.user_controlled && p.can_accept_input)))
+    }
+
+    pub(crate) fn can_activate_retreat(&self, side: i32) -> bool {
+        self.terminal_result.is_none() && self.combat.retreat_activation_available(side) &&
+            self.roster.active_lifetimes().any(|owner|
+                self.roster.get(owner).is_some_and(|squad| squad.side == side &&
+                    self.player_authority.player_permissions(owner)
+                        .is_some_and(|permission| permission.user_controlled && permission.can_accept_input)))
     }
 
     pub fn is_local_player_squad(&self, owner: SquadLifetime) -> bool {

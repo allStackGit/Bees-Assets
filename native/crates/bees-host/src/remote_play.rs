@@ -3802,7 +3802,7 @@ fn current_state(
         "briefing_paused": briefing_paused,
         "can_surrender": !spectator && view.can_surrender(side),
         "can_activate_retreat":
-            !spectator && view.combat.retreat_activation_available(side),
+            !spectator && view.can_activate_retreat(side),
         // Only authenticated side-owned vision and its authored fading
         // masks are sent. The remote window reuses the native pixel stencil
         // instead of revealing old sprites outside the current host sight.

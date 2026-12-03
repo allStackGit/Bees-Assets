@@ -28,9 +28,9 @@ use super::{battlefield_selection_dragged, BattlefieldRightPress, NativeCamera, 
     NativeControls, text};
 use super::codex::{native_codex, codex_lines};
 use super::fog_visibility::FogVisibility;
-use super::minimap::{minimap_toggle_clicked, MiniMapLayout};
+use super::minimap::MiniMapLayout;
 use super::software::{append_fleet_career, draw_manual_fire_cursor, draw_movement_marker, RemoteShipArt};
-use super::tactical_hud::{HudAction, HudRect, ACTIONS, CONTEXT_ATTACK_RADIUS_SQUARED,
+use super::tactical_hud::{hud_button_clicked, retreat_button_rect, draw_retreat_button, HudAction, HudRect, ACTIONS, CONTEXT_ATTACK_RADIUS_SQUARED,
     DESTINATION_MARKER_RADIUS_PIXELS, OBSTACLE_TARGET_TOLERANCE_PIXELS, battle_marker_color, shooting_hit, shooting_rect};
 use bees_hivemind::protocol::SHOOTING_STRATEGIES;
 use crate::game_audio::NativeGameAudio;
@@ -218,6 +218,7 @@ struct WireCounts {
     minimap_objective_markers: u64,
     minimap_camera_moves: u64,
     minimap_toggle_clicks: u64,
+    retreat_button_clicks: u64,
     /// Frames in which the actual window edge moved the presentation camera.
     camera_edge_pan_frames: u64,
     keyboard_camera_pan_frames: u64,
@@ -3320,7 +3321,7 @@ fn draw(pixels: &mut [u32], state: Option<&Value>, camera: Option<NativeCamera>,
                 let owner = objective.get("exiting_side")
                     .and_then(Value::as_i64) == Some(i64::from(side));
                 let label = if owner {
-                    "Mine, defend, then press F3 to open the retreat corridor"
+                    "Mine and defend until you are ready to withdraw"
                 } else {
                     "Prevent the enemy fleet from opening its retreat corridor"
                 };
@@ -3904,6 +3905,7 @@ pub fn connect_remote_with_trust(
     let mut right_press: Option<BattlefieldRightPress> = None;
     let mut minimap_dragging=false;
     let mut minimap_toggle_press=false;
+    let mut retreat_button_press=false;
     // Pure local presentation preference, never sent to the host.
     let mut show_minimap=true;
     // Explicit local override; otherwise use source Stage/user preference.
@@ -4463,6 +4465,7 @@ pub fn connect_remote_with_trust(
             hud_press=None;squad_tab_press=None;shooting_press=None;
             shooting_menu=false;
             last_middle=None;minimap_dragging=false;minimap_toggle_press=false;
+            retreat_button_press=false;
             camera=None;
             hovered_ship=None;
             hover_started=now;
@@ -4641,6 +4644,7 @@ pub fn connect_remote_with_trust(
                     drag_start=None;
                     minimap_dragging=false;
                     minimap_toggle_press=false;
+                    retreat_button_press=false;
                     right_press=None;
                     last_selection_press=None;double_left_press=false;
                     hud_press=None;squad_tab_press=None;shooting_press=None;
@@ -4765,28 +4769,6 @@ pub fn connect_remote_with_trust(
         }
         if lobby_waiting { peer.metrics.lobby_wait_frames+=1; }
         if reconnect_waiting { peer.metrics.reconnect_wait_frames+=1; }
-        if !peer.input_suppressed && !held_fire_active &&
-            peer.connected && peer.authenticated && window.is_active() &&
-            window.is_key_pressed(Key::F3, KeyRepeat::No)
-        {
-            if let Some(state) = peer.state.as_ref() {
-                if state["can_activate_retreat"] == true {
-                    let action = json!({
-                        "kind": "activate_retreat",
-                        "input": {
-                            "world_id": state["world_id"],
-                            "episode_revision": state["episode_revision"],
-                            "side": expected_side,
-                        },
-                    });
-                    if let Err(error) = peer.send_action(
-                        action, "Retreat activation submitted".into(),
-                    ) {
-                        peer.notice = error.to_string();
-                    }
-                }
-            }
-        }
         if let Some(owner) = surrender_confirmation.as_ref() {
             if surrender_owner.as_ref() != Some(owner) ||
                 window.is_key_pressed(Key::N,KeyRepeat::No) {
@@ -4808,6 +4790,32 @@ pub fn connect_remote_with_trust(
             surrender_confirmation=surrender_owner;
         }
         peer.input_suppressed |= surrender_confirmation.is_some();
+        let retreat_state = peer.state.as_ref().filter(|state|
+            !peer.input_suppressed && !held_fire_active && !shooting_menu &&
+            peer.connected && peer.authenticated && state["can_activate_retreat"] == true);
+        let retreat_button = retreat_state.and_then(|_| retreat_button_rect(FIELD, HEIGHT, 182));
+        let pointer_over_retreat = retreat_button.is_some_and(|rect|
+            super::virtual_window_mouse(&window, WIDTH, HEIGHT)
+                .is_some_and(|(x, y)| rect.contains(x, y)));
+        let retreat_hovered = window.is_active() && pointer_over_retreat;
+        if retreat_button.is_none() || !window.is_active() { retreat_button_press = false; }
+        let clicked_retreat = hud_button_clicked(&mut retreat_button_press, retreat_hovered,
+            window.get_mouse_down(MouseButton::Left), last_left);
+        if let Some(state) = retreat_state.filter(|_| window.is_active() &&
+            (clicked_retreat || window.is_key_pressed(Key::F3, KeyRepeat::No)))
+        {
+            let action = json!({"kind": "activate_retreat", "input": {
+                "world_id": state["world_id"], "episode_revision": state["episode_revision"],
+                "side": expected_side,
+            }});
+            if clicked_retreat {
+                peer.metrics.retreat_button_clicks += 1;
+                audio.click_ui();
+            }
+            if let Err(error) = peer.send_action(action, "Retreat activation submitted".into()) {
+                peer.notice = error.to_string();
+            }
+        }
         if peer.input_suppressed {
             // A completed battle has no further physical input boundary,
             // whereas a story briefing pauses only this commander's UI.
@@ -5039,14 +5047,15 @@ pub fn connect_remote_with_trust(
             let left = window.get_mouse_down(MouseButton::Left);
             let can_toggle_map = window.is_active() && !shooting_menu && !held_fire_active;
             minimap_toggle_hovered = can_toggle_map && pointer_over_map_toggle;
+            let pointer_over_battle_button = pointer_over_map_toggle || pointer_over_retreat;
             if !can_toggle_map { minimap_toggle_press = false; }
-            if minimap_toggle_clicked(&mut minimap_toggle_press, minimap_toggle_hovered, left, last_left) {
+            if hud_button_clicked(&mut minimap_toggle_press, minimap_toggle_hovered, left, last_left) {
                 show_minimap = !show_minimap;
                 minimap_dragging = false;
                 peer.metrics.minimap_toggle_clicks += 1;
                 audio.click_ui();
             }
-            if pointer_over_map_toggle && left && !last_left {
+            if pointer_over_battle_button && left && !last_left {
                 drag_start = None;
                 patrol_start = None;
                 last_selection_press = None;
@@ -5055,7 +5064,7 @@ pub fn connect_remote_with_trust(
             let minimap = map_layout.filter(|_| show_minimap);
             let authored_edge=peer.state.as_ref().and_then(|state|
                 state["camera_edge_scrolling"].as_bool()).unwrap_or(false);
-            if controls.edge_scrolling(authored_edge) && window.is_active() && !pointer_over_map_toggle &&
+            if controls.edge_scrolling(authored_edge) && window.is_active() && !pointer_over_battle_button &&
                 !shooting_menu && !held_fire_active && !show_codex &&
                 !show_campaign_rewards
             {
@@ -5081,7 +5090,7 @@ pub fn connect_remote_with_trust(
             // Shift+wheel pans horizontally and Ctrl+wheel vertically,
             // matching the local native camera. Unmodified wheel zooms
             // at the pointer or centers on the real host-derived minimap.
-            if let Some((horizontal,vertical))=window.get_scroll_wheel().filter(|_| !pointer_over_map_toggle) {
+            if let Some((horizontal,vertical))=window.get_scroll_wheel().filter(|_| !pointer_over_battle_button) {
                 // Wheel over the roster scrolls actual squad rows instead
                 // of zooming the unrelated battlefield camera.
                 if mouse.is_some_and(|(x,y)|
@@ -5173,7 +5182,7 @@ pub fn connect_remote_with_trust(
                 camera=Some(cam);
             } else {
             let within=mouse.and_then(|(x,y)| {
-                (!pointer_over_map_toggle && x>=0.0 && x<FIELD as f32 && y>=0.0 && y<HEIGHT as f32 &&
+                (!pointer_over_battle_button && x>=0.0 && x<FIELD as f32 && y>=0.0 && y<HEIGHT as f32 &&
                     !minimap.is_some_and(|layout| layout.world_at(x, y).is_some()))
                     .then_some((x, y))
             });
@@ -5228,11 +5237,11 @@ pub fn connect_remote_with_trust(
             let battlefield_input = window.is_active() && !peer.input_suppressed && !held_fire_active;
             if left && !last_left && window.is_active() {
                 drag_start=None;patrol_start=None;
-                hud_press = mouse.filter(|_| !peer.spectator && !opening_hud_locked && !pointer_over_map_toggle)
+                hud_press = mouse.filter(|_| !peer.spectator && !opening_hud_locked && !pointer_over_battle_button)
                     .and_then(|(x, y)| remote_tactical_hit(
                         x, y, selection_has_beacon_enabled_scout(peer.state.as_ref(), &selected),
                     ));
-                squad_tab_press=if hud_press.is_none() && !peer.spectator && !pointer_over_map_toggle {
+                squad_tab_press=if hud_press.is_none() && !peer.spectator && !pointer_over_battle_button {
                     peer.state.as_ref().and_then(|state|
                         mouse.and_then(|(x,y)|remote_squad_tab_hit(state,x,y,squad_list_offset)))
                 }else{None};
@@ -5440,9 +5449,9 @@ pub fn connect_remote_with_trust(
             // A minimap press sends one move immediately. Only a press
             // that began on the battlefield can become a drag or context click.
             let battlefield_point = mouse.filter(|&(x, y)|
-                !pointer_over_map_toggle && minimap_point.is_none() && x >= 0.0 && x < FIELD as f32 &&
+                !pointer_over_battle_button && minimap_point.is_none() && x >= 0.0 && x < FIELD as f32 &&
                 y >= 0.0 && y < HEIGHT as f32);
-            if battlefield_input && right && !last_right && !pointer_over_map_toggle {
+            if battlefield_input && right && !last_right && !pointer_over_battle_button {
                 if mode == Some(TargetMode::Guard) && battlefield_point.is_some() && !selected.is_empty() {
                     right_press = Some(BattlefieldRightPress::GuardTarget);
                 } else if mode.is_some() {
@@ -5655,6 +5664,9 @@ pub fn connect_remote_with_trust(
         if let Some(layout) = minimap_toggle {
             layout.draw_toggle(&mut pixels, WIDTH, show_minimap, minimap_toggle_hovered);
         }
+        if let Some(rect) = retreat_button.filter(|_| !shooting_menu) {
+            draw_retreat_button(&mut pixels, WIDTH, rect, retreat_hovered);
+        }
         if let (Some(state), Some(cam)) = (peer.state.as_ref(), camera) {
             let scope = (state["world_id"].as_u64().unwrap_or(0),
                 state["episode_revision"].as_u64().unwrap_or(0));
@@ -5712,6 +5724,7 @@ pub fn connect_remote_with_trust(
                 super::virtual_window_mouse(&window, WIDTH, HEIGHT).and_then(|(x,y)| {
                     if x<0.0||y<0.0||x>=FIELD as f32||y>=HEIGHT as f32 ||
                         minimap_toggle.is_some_and(|layout| layout.toggle_rect().contains(x, y)) ||
+                        retreat_button.is_some_and(|rect| rect.contains(x, y)) ||
                         (minimap_visible && bounds(state)
                             .and_then(|map|MiniMapLayout::top_right(FIELD,HEIGHT,map))
                             .is_some_and(|map|map.world_at(x,y).is_some())) {
@@ -6278,6 +6291,7 @@ pub fn connect_remote_with_trust(
         "minimap_objective_markers":peer.metrics.minimap_objective_markers,
         "minimap_camera_moves":peer.metrics.minimap_camera_moves,
         "minimap_toggle_clicks":peer.metrics.minimap_toggle_clicks,
+        "retreat_button_clicks":peer.metrics.retreat_button_clicks,
         "camera_edge_pan_frames":peer.metrics.camera_edge_pan_frames,
         "keyboard_camera_pan_frames":peer.metrics.keyboard_camera_pan_frames,
         "spectator_follow_frames":peer.metrics.spectator_follow_frames,

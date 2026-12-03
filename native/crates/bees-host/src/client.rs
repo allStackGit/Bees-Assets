@@ -340,6 +340,7 @@ pub struct NativeClient {
     /// UI-only minimap drag. Never emits a gameplay/world input.
     minimap_dragging: bool,
     minimap_toggle_press: bool,
+    retreat_button_press: bool,
     /// Clicks execute on release over the same button. Crossing its edge
     /// cancels; a HUD press never begins a gameplay selection drag.
     hud_press: Option<HudAction>,
@@ -416,6 +417,7 @@ pub struct NativeClient {
     pub campaign_mining_progress_draws: u64,
     pub minimap_camera_moves: u64,
     pub minimap_toggle_clicks: u64,
+    pub retreat_button_clicks: u64,
     pub camera_pan_frames: u64,
     pub spectator_follow_frames: u64,
     pub campaign_camera_follow_frames: u64,
@@ -512,6 +514,7 @@ impl NativeClient {
             manual_fire_cursor_drawn: false,
             range_overlay_pinned: false,
             selection_drag: None, minimap_dragging: false, minimap_toggle_press: false,
+            retreat_button_press: false,
             hud_press: None, squad_tab_press: None, shooting_press: None,
             shooting_focus: 1, support_mode: None,
             rendered_frames: 0, hotseat_switches: 0,
@@ -554,7 +557,7 @@ impl NativeClient {
             striker_carried_bomb_draws: 0,
             scout_beacon_charge_bar_draws: 0,
             campaign_mining_progress_draws: 0,
-            minimap_camera_moves: 0, minimap_toggle_clicks: 0,
+            minimap_camera_moves: 0, minimap_toggle_clicks: 0, retreat_button_clicks: 0,
             camera_pan_frames: 0, campaign_camera_follow_frames: 0,
             spectator_follow_frames: 0,
             scout_alarm_frames: 0, pluto_finale_camera_frames: 0,
@@ -909,6 +912,7 @@ impl NativeClient {
             self.middle_drag_last = None;
             self.minimap_dragging = false;
             self.minimap_toggle_press = false;
+            self.retreat_button_press = false;
             self.hud_press = None;
             self.squad_tab_press = None;
             self.shooting_press = None;
@@ -1300,6 +1304,7 @@ impl NativeClient {
             self.selection_drag = None;
             self.minimap_dragging = false;
             self.minimap_toggle_press = false;
+            self.retreat_button_press = false;
             self.hud_press = None;
             self.squad_tab_press = None;
             self.shooting_press = None;
@@ -1529,22 +1534,39 @@ impl NativeClient {
         let briefing = view.active_campaign_briefing().is_some() &&
             (!dialogue_for_viewer || !self.campaign_briefing_completed(&view));
         if view.terminal_result.is_some() { self.held_fire_target = None; }
-        if !self.playback && !self.show_controls_help && !briefing &&
-            self.held_fire_target.is_none() && view.terminal_result.is_none() &&
-            self.window.is_active() && self.window.is_key_pressed(Key::F3, KeyRepeat::No)
+        let retreat_side = if !self.playback && !self.show_controls_help && !self.battle_menu_open &&
+            !self.controls_open && !self.codex_open && !briefing && self.held_fire_target.is_none() &&
+            !self.renderer.show_shooting_menu
         {
-            if let Some(side) = view.player_authority.player_viewer_side() {
-                if view.combat.retreat_activation_available(side) {
-                    return Ok(NativeClientAction::Input {
-                        action: NativePlayerInput::ActivateRetreat {
-                            world_id: view.world_id,
-                            episode_revision: view.episode_revision,
-                            side,
-                        },
-                        step: false,
-                    });
-                }
+            view.player_authority.player_viewer_side().filter(|&side| view.can_activate_retreat(side))
+        } else { None };
+        let retreat_button = retreat_side.and_then(|_| {
+            let (width, height) = self.renderer.size();
+            crate::presentation::retreat_button_rect(width, height, 54)
+        });
+        let pointer_over_retreat = retreat_button.is_some_and(|rect|
+            self.window.get_mouse_pos(MouseMode::Discard).is_some_and(|(x, y)| rect.contains(x, y)));
+        let retreat_hovered = self.window.is_active() && pointer_over_retreat;
+        let retreat_left_down = self.window.get_mouse_down(MouseButton::Left);
+        if retreat_button.is_none() || !self.window.is_active() { self.retreat_button_press = false; }
+        let clicked_retreat = crate::presentation::hud_button_clicked(&mut self.retreat_button_press,
+            retreat_hovered, retreat_left_down, self.left_was_down);
+        if let Some(side) = retreat_side.filter(|_| self.window.is_active() &&
+            (clicked_retreat || self.window.is_key_pressed(Key::F3, KeyRepeat::No)))
+        {
+            if clicked_retreat {
+                self.left_was_down = false;
+                self.retreat_button_clicks += 1;
+                self.audio.click_ui();
             }
+            return Ok(NativeClientAction::Input {
+                action: NativePlayerInput::ActivateRetreat {
+                    world_id: view.world_id,
+                    episode_revision: view.episode_revision,
+                    side,
+                },
+                step: false,
+            });
         }
         if !self.playback && !self.show_controls_help && !briefing &&
             self.held_fire_target.is_none() && view.terminal_result.is_none() &&
@@ -1654,6 +1676,7 @@ impl NativeClient {
                 self.support_mode = None;
                 self.right_press = None;
                 self.minimap_toggle_press = false;
+                self.retreat_button_press = false;
                 self.hud_press = None;
                 self.squad_tab_press = None;
                 self.shooting_press = None;
@@ -1748,8 +1771,9 @@ impl NativeClient {
             !self.battle_menu_open && !self.codex_open && !briefing && !self.dialogue_visible &&
             self.held_fire_target.is_none() && !self.renderer.show_shooting_menu;
         self.renderer.minimap_toggle_hovered = can_toggle_map && map_toggle_hovered;
+        let pointer_over_battle_button = map_toggle_hovered || pointer_over_retreat;
         if !can_toggle_map { self.minimap_toggle_press = false; }
-        if crate::presentation::minimap_toggle_clicked(&mut self.minimap_toggle_press,
+        if crate::presentation::hud_button_clicked(&mut self.minimap_toggle_press,
             self.renderer.minimap_toggle_hovered, left_down, self.left_was_down)
         {
             self.renderer.show_minimap = !self.renderer.show_minimap;
@@ -1757,7 +1781,7 @@ impl NativeClient {
             self.minimap_toggle_clicks += 1;
             self.audio.click_ui();
         }
-        if map_toggle_hovered && left_down && !self.left_was_down {
+        if pointer_over_battle_button && left_down && !self.left_was_down {
             self.selection_drag = None;
             self.renderer.selection_box = None;
             self.last_left_press = None;
@@ -1781,7 +1805,7 @@ impl NativeClient {
             self.middle_drag_last = None;
         }
         if self.controls.edge_scrolling(self.source_edge_scrolling) && self.window.is_active() &&
-            !camera_grab && !self.renderer.show_shooting_menu && !map_toggle_hovered {
+            !camera_grab && !self.renderer.show_shooting_menu && !pointer_over_battle_button {
             if let Some((x, y)) = mouse.filter(|&(x, y)|
                 self.renderer.minimap_world_at(bounds, x, y).is_none()) {
                 // Unity's left/right and top/bottom edge pan, adapted to
@@ -1802,7 +1826,7 @@ impl NativeClient {
         // Source Shift+wheel pans horizontally and Control+wheel vertically,
         // rather than zooming. Native mouse drivers may also provide a
         // genuine horizontal wheel axis; use the same camera owner.
-        if let Some((horizontal, vertical)) = self.window.get_scroll_wheel().filter(|_| !map_toggle_hovered) {
+        if let Some((horizontal, vertical)) = self.window.get_scroll_wheel().filter(|_| !pointer_over_battle_button) {
             // Scroll the same live squad tabs used by pointer selection.
             // Do not change the physical camera or carry a pressed squad
             // across a viewport change.
@@ -1886,7 +1910,7 @@ impl NativeClient {
         } else if now.duration_since(self.hover_sampled) >= Duration::from_millis(100) {
             self.hover_sampled = now;
             let picked = mouse.and_then(|(x, y)| {
-                if map_toggle_hovered || self.renderer.minimap_world_at(bounds, x, y).is_some() ||
+                if pointer_over_battle_button || self.renderer.minimap_world_at(bounds, x, y).is_some() ||
                     self.renderer.tactical_action_at(&view, x, y).is_some() ||
                     self.renderer.squad_tab_at(&view, x, y).is_some() {
                     None
@@ -1975,10 +1999,10 @@ impl NativeClient {
             self.hud_press = None;
             self.squad_tab_press = None;
         } else if left_down && !self.left_was_down {
-            self.hud_press = mouse.filter(|_| !map_toggle_hovered).and_then(|(x, y)|
+            self.hud_press = mouse.filter(|_| !pointer_over_battle_button).and_then(|(x, y)|
                 self.renderer.tactical_action_at(&view, x, y));
             self.squad_tab_press = if self.hud_press.is_none() {
-                mouse.filter(|_| !map_toggle_hovered).and_then(|(x, y)| self.renderer.squad_tab_at(&view, x, y))
+                mouse.filter(|_| !pointer_over_battle_button).and_then(|(x, y)| self.renderer.squad_tab_at(&view, x, y))
             } else { None };
             if self.hud_press.is_some() || self.squad_tab_press.is_some() {
                 self.selection_drag = None;
@@ -2081,7 +2105,7 @@ impl NativeClient {
         let stop_fire = clicked_hud == Some(HudAction::StopFire) ||
             self.controls.pressed(&self.window,"Stop Fire",KeyRepeat::No);
         let held_fire = if accepts_orders {
-            let cursor = mouse.filter(|_| !map_toggle_hovered)
+            let cursor = mouse.filter(|_| !pointer_over_battle_button)
                 .map(|(x, y)| self.renderer.camera.screen_to_world(x, y, width, height));
             if let Some(previous) = self.held_fire_target {
                 if !pointer_active ||
@@ -2158,14 +2182,14 @@ impl NativeClient {
         let right_pressed = right_down && !self.right_was_down;
         let right_released = !right_down && self.right_was_down;
         let guard_mode = Some(NativeTargetMode::Support(NativeSupportMode::Guard));
-        let guard_targeting = accepts_orders && !map_toggle_hovered && self.support_mode == guard_mode && mouse.is_some_and(|(x, y)|
+        let guard_targeting = accepts_orders && !pointer_over_battle_button && self.support_mode == guard_mode && mouse.is_some_and(|(x, y)|
             self.renderer.minimap_world_at(bounds, x, y).is_none());
-        let cancel_support = right_pressed && pointer_active && !map_toggle_hovered && self.support_mode.is_some() && !guard_targeting;
+        let cancel_support = right_pressed && pointer_active && !pointer_over_battle_button && self.support_mode.is_some() && !guard_targeting;
         if !pointer_active || !accepts_orders {
             self.right_press = None;
         } else if right_pressed {
             self.right_press = mouse
-                .filter(|&(x, y)| !map_toggle_hovered && !cancel_support &&
+                .filter(|&(x, y)| !pointer_over_battle_button && !cancel_support &&
                     !self.renderer.selection.squads().is_empty() &&
                     self.renderer.minimap_world_at(bounds, x, y).is_none())
                 .map(|(x, y)| if guard_targeting { BattlefieldRightPress::GuardTarget } else {
@@ -2363,7 +2387,7 @@ impl NativeClient {
                 }
             }
         }
-        if spectator && pointer_active && !map_toggle_hovered && !self.show_controls_help && !self.controls_open &&
+        if spectator && pointer_active && !pointer_over_battle_button && !self.show_controls_help && !self.controls_open &&
             !self.battle_menu_open && !self.codex_open && !camera_grab && !self.minimap_dragging
         {
             if left_down && !self.left_was_down {
@@ -2380,7 +2404,7 @@ impl NativeClient {
         } else {
             self.spectator_press = None;
         }
-        if !spectator && !cancel_support && !self.minimap_dragging && !map_toggle_hovered &&
+        if !spectator && !cancel_support && !self.minimap_dragging && !pointer_over_battle_button &&
             self.hud_press.is_none() && self.squad_tab_press.is_none() &&
             !menu_was_open &&
             left_down && !self.left_was_down {
@@ -2393,7 +2417,7 @@ impl NativeClient {
             self.selection_drag = mouse.map(|(x, y)| (
                 self.renderer.camera.screen_to_world(x, y, width, height), Vec2::new(x, y)));
         }
-        if !spectator && !cancel_support && !self.minimap_dragging && !map_toggle_hovered &&
+        if !spectator && !cancel_support && !self.minimap_dragging && !pointer_over_battle_button &&
             self.hud_press.is_none() && clicked_hud.is_none() &&
             self.squad_tab_press.is_none() && clicked_tab.is_none() &&
             !menu_was_open {
@@ -2475,7 +2499,7 @@ impl NativeClient {
             lock_on_input.is_none() && chase_input.is_none() &&
             support_command.is_none() && manual_fire.is_none() &&
             cease_fire_input.is_none() && accepts_orders {
-            mouse.filter(|_| !map_toggle_hovered && !self.renderer.selection.squads().is_empty()).and_then(|(x, y)| {
+            mouse.filter(|_| !pointer_over_battle_button && !self.renderer.selection.squads().is_empty()).and_then(|(x, y)| {
                 let destination = if let Some(point) = self.renderer.minimap_world_at(bounds, x, y) {
                     // The source minimap issues one ground order at mouse-down.
                     if !right_pressed || !pointer_active || cancel_support { return None; }
@@ -2579,6 +2603,9 @@ impl NativeClient {
         self.renderer.pluto_control_tip_focus = dialogue.and_then(|(cue, _, _)|
             crate::presentation::campaign_dialogue::pluto_control_tip_focus(cue, self.dialogue_line));
         let counts = self.renderer.render(&view, self.bounds);
+        if let Some(button) = retreat_button.filter(|_| !self.renderer.show_shooting_menu) {
+            self.renderer.draw_campaign_retreat_button(button, retreat_hovered);
+        }
         if let Some((total, finished, score)) = self.fish_tank_series {
             let total = u64::from(total);
             self.renderer.draw_fish_tank_score(

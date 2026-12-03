@@ -2114,6 +2114,11 @@ impl NativeSoftwareRenderer {
     pub fn pixels(&self) -> &[u32] { &self.pixels }
 
     #[cfg(feature = "client")]
+    pub(crate) fn draw_campaign_retreat_button(&mut self, rect: tactical_hud::HudRect, hovered: bool) {
+        tactical_hud::draw_retreat_button(&mut self.pixels, self.width, rect, hovered);
+    }
+
+    #[cfg(feature = "client")]
     pub(crate) fn draw_manual_fire_cursor(&mut self, x: f32, y: f32) -> bool {
         draw_manual_fire_cursor(&mut self.pixels, self.width, self.height, x, y)
     }
@@ -3959,7 +3964,7 @@ impl NativeSoftwareRenderer {
             text::draw_centered(&mut self.pixels, self.width, 8, &label, 1, [239, 247, 255]);
         } else if let Some(retreat_side) = view.combat.pending_player_retreat_side() {
             let label = if view.player_authority.player_viewer_side() == Some(retreat_side) {
-                "Mine, defend, then press F3 to open your fleet retreat corridor"
+                "Mine and defend until you are ready to withdraw"
             } else {
                 "Stop the enemy fleet before it can open a retreat corridor"
             };
