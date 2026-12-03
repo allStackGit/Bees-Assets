@@ -215,23 +215,6 @@ impl NativeShipExplosionSound {
     }
 }
 
-/// Presentation-only FogOfWarVision death mask shared by local and remote
-/// viewers. It never affects combat visibility, decisions or simulation.
-#[derive(Clone, Copy)]
-pub(crate) struct NativeFogFade {
-    pub position: Vec2,
-    pub radius: f32,
-    pub born_tick: u64,
-}
-
-impl NativeFogFade {
-    pub fn current_radius(self, tick: u64, dt: f32) -> f32 {
-        let elapsed = tick.saturating_sub(self.born_tick) as f32 * dt;
-        let phases = (elapsed / 0.1).floor().max(0.0);
-        self.radius * 0.8f32.powf(phases)
-    }
-}
-
 /// Source Weapon.Create chooses one clip from each two-sample weapon
 /// family ONCE for the mounted weapon, never on every fired projectile.
 /// Native clients make that presentation-only choice reproducibly from

@@ -1,6 +1,109 @@
 use std::collections::HashMap;
 
+use bees_gameplay::player_inputs::NativePlayerAuthority;
+use bees_gameplay::squads::NativeSquadRoster;
+use bees_sim::combat_world::{CombatEvent, CombatWorld};
 use bees_sim::geometry::Vec2;
+
+const FIRE_BARGE_SHIP_TYPE: u8 = 10;
+
+/// Borrow a sight radius only from a living source already selected by the
+/// caller's combat iterator and owned by the viewing faction.
+pub(crate) fn player_fog_source_radius(roster: &NativeSquadRoster,
+    authority: &dyn NativePlayerAuthority, side: i32, ship_id: i64,
+) -> Option<f32> {
+    let owner = roster.owning_squad(ship_id)?;
+    if roster.get(owner)?.side != side || !authority.player_permissions(owner)?.user_controlled {
+        return None;
+    }
+    authority.player_fog_vision_radius(ship_id)
+        .filter(|radius| radius.is_finite() && *radius > 0.0)
+}
+
+#[derive(Clone, Copy)]
+struct LiveSight {
+    position: Vec2,
+    radius: f32,
+    ship_type: u8,
+}
+
+struct FadingSight {
+    position: Vec2,
+    radius: f32,
+    death_tick: u64,
+    hold_seconds: f32,
+}
+
+impl FadingSight {
+    fn radius_at(&self, tick: u64, dt: f32) -> Option<f32> {
+        let elapsed = tick.saturating_sub(self.death_tick) as f64 * f64::from(dt);
+        // The authored fixed step is a float. Keep a nominal tenth-second
+        // boundary on its intended tick when that step rounds down.
+        let intervals = ((elapsed - f64::from(self.hold_seconds)) * 10.0 + 1e-5)
+            .floor().max(0.0) as f32;
+        let radius = self.radius * 0.8_f32.powf(intervals);
+        (intervals == 0.0 || radius >= 1.5).then_some(radius)
+    }
+}
+
+/// Transient sight for one viewer in one episode. The caller supplies only
+/// that viewer's live sources. Only physical combat deaths leave a mask.
+#[derive(Default)]
+pub(crate) struct FogSight {
+    live: HashMap<i64, LiveSight>,
+    fades: Vec<FadingSight>,
+}
+
+impl FogSight {
+    pub fn clear(&mut self) {
+        self.live.clear();
+        self.fades.clear();
+    }
+
+    pub fn advance(&mut self, tick: u64, dt: f32, combat: &CombatWorld,
+        mut radius_for_ship: impl FnMut(i64) -> Option<f32>,
+    ) {
+        for event in combat.events() {
+            let CombatEvent::ShipDied { victim_id, end_kill, .. } = event else { continue };
+            let Some(source) = self.live.remove(victim_id) else { continue };
+            if !*end_kill {
+                let position = combat.ship_body(*victim_id).map(|body| body.motion.position)
+                    .filter(|position| position.is_finite()).unwrap_or(source.position);
+                self.fades.push(FadingSight {
+                    position,
+                    radius: source.radius,
+                    death_tick: tick,
+                    hold_seconds: if source.ship_type == FIRE_BARGE_SHIP_TYPE { 3.0 } else { 0.0 },
+                });
+            }
+        }
+        // A roster or ownership change alone cannot leave a fading mask.
+        self.live.clear();
+        for (ship, body) in combat.render_ships() {
+            let Some(radius) = radius_for_ship(ship.entity_id) else { continue };
+            if !body.motion.position.is_finite() { continue; }
+            self.live.insert(ship.entity_id, LiveSight {
+                position: body.motion.position,
+                radius,
+                ship_type: ship.ship_type,
+            });
+        }
+        self.fades.retain(|fade| fade.radius_at(tick, dt).is_some());
+    }
+
+    pub fn live_count(&self) -> usize { self.live.len() }
+
+    pub fn fading_count(&self) -> usize { self.fades.len() }
+
+    pub fn fading_circles(&self, tick: u64, dt: f32) -> impl Iterator<Item = (Vec2, f32)> + '_ {
+        self.fades.iter().filter_map(move |fade| Some((fade.position, fade.radius_at(tick, dt)?)))
+    }
+
+    pub fn circles(&self, tick: u64, dt: f32) -> impl Iterator<Item = (Vec2, f32)> + '_ {
+        self.live.values().map(|source| (source.position, source.radius))
+            .chain(self.fading_circles(tick, dt))
+    }
+}
 
 /// Index the exact live and fading sight circles in world coordinates.
 /// The camera and source roster are owned by the caller.

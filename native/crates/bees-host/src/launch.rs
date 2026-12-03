@@ -15722,9 +15722,11 @@ fn run_battle(
                 if let Some(client) = client.as_mut() {
                     let selected_world = client.selected_world();
                     host.run_window_observing(count, delivery, |simulation| {
-                        if let Some(world) = simulation.world(selected_world) {
+                        if let (Some(world), Some(fixed_step_seconds)) = (
+                            simulation.world(selected_world), simulation.world_fixed_step_seconds(selected_world),
+                        ) {
                             client.observe_playable_tick(
-                                world.id, world.episode_revision(), world.tick(),
+                                world.id, world.episode_revision(), world.tick(), fixed_step_seconds,
                                 &world.state.combat, world.state.events.roster(),
                                 &world.state.metadata,
                             );

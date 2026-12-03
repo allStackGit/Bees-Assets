@@ -36,7 +36,8 @@ use sha2::{Digest, Sha256};
 use crate::notification_file::NativeDiagnosticMeasurements;
 use crate::player_trace::NativePlayerInput;
 use crate::remote_tls::{server_tls_from_environment, RemoteSocket};
-use crate::presentation::{NativeFogFade, NativeRenderWorldView};
+use crate::presentation::fog_visibility::{player_fog_source_radius, FogSight, FogVisibility};
+use crate::presentation::NativeRenderWorldView;
 use crate::unity_scene_snapshot::{NativeMusicLocation, NativeMapBackdrop};
 
 // Four normal commanders retain their original capacity even when
@@ -2912,82 +2913,42 @@ fn constant_time_matches(expected: &[u8], actual: &[u8]) -> bool {
     difference == 0
 }
 
-/// The local native renderer and LAN host consume the same shrinking sight
-/// mask after a player-owned ship dies. Only the host determines which live
-/// combat entities fall inside these masks; clients cannot revive old intel.
-#[derive(Clone, Copy)]
-struct RemoteFogLive {
-    position: Vec2,
-    radius: f32,
-    seen_tick: u64,
-}
-
 #[derive(Default)]
-struct RemoteFogSight {
-    live: HashMap<i64, RemoteFogLive>,
-    fades: Vec<NativeFogFade>,
-}
+struct RemoteFogSight(FogSight);
 
 impl RemoteFogSight {
-    /// Advance source sight and death fades on EVERY physics tick, including
-    /// ticks which have no network/audio output. Building query indexes is
-    /// independent and only necessary when a caller will actually query.
+    /// Advance the faction's sight on every physical tick. The spatial
+    /// index is built only when a snapshot, command or audio cue needs it.
     fn advance(&mut self, view: &NativeRenderWorldView<'_>, side: i32,
-               measurements: &mut RemotePlayMeasurements) {
+        measurements: &mut RemotePlayMeasurements,
+    ) {
         if !view.player_authority.player_fog_of_war_enabled() {
-            self.live.clear();
-            self.fades.clear();
+            self.0.clear();
             return;
         }
-        for (ship, body) in view.combat.render_ships() {
-            let Some(owner) = view.roster.owning_squad(ship.entity_id) else { continue };
-            if !owns_player_side(view, owner, side) { continue; }
-            let Some(radius) = view.player_authority.player_fog_vision_radius(ship.entity_id)
-                .filter(|radius| *radius > 0.0 && radius.is_finite()) else { continue };
-            if !body.motion.position.is_finite() { continue; }
-            self.live.insert(ship.entity_id, RemoteFogLive {
-                position: body.motion.position, radius, seen_tick: view.tick,
-            });
-        }
-        // Exactly as the local viewer: ordinary disappearance grants no
-        // extra sight. A dead original source leaves a shrinking mask only.
-        self.live.retain(|&id, last| {
-            if last.seen_tick == view.tick { return true; }
-            if view.combat.ship(id).is_some_and(|ship| ship.vitals.is_dead()) {
-                self.fades.push(NativeFogFade {
-                    position: last.position, radius: last.radius,
-                    born_tick: view.tick,
-                });
-            }
-            false
-        });
-        self.fades.retain(|fade|
-            fade.current_radius(view.tick, view.fixed_step_seconds) >= 1.5);
-        measurements.fog_fading_source_ticks += self.fades.len() as u64;
-        measurements.fog_fading_sources_peak =
-            measurements.fog_fading_sources_peak.max(self.fades.len());
+        self.0.advance(view.tick, view.fixed_step_seconds, view.combat, |ship_id|
+            player_fog_source_radius(view.roster, view.player_authority, side, ship_id));
+        let fading = self.0.fading_count();
+        measurements.fog_fading_source_ticks += fading as u64;
+        measurements.fog_fading_sources_peak = measurements.fog_fading_sources_peak.max(fading);
     }
 
-    /// Build one exact indexed view after the current tick's lifecycle
-    /// reconciliation. It is shared by audio and snapshots on that tick.
     fn sources(&self, view: &NativeRenderWorldView<'_>,
-               measurements: &mut RemotePlayMeasurements) -> RemoteFogSources {
-        let mut circles = Vec::with_capacity(self.live.len() + self.fades.len());
-        circles.extend(self.live.values().map(|s| (s.position, s.radius)));
-        circles.extend(self.fades.iter().map(|s|
-            (s.position, s.current_radius(view.tick, view.fixed_step_seconds))));
+        measurements: &mut RemotePlayMeasurements,
+    ) -> RemoteFogSources {
+        let circles = self.0.circles(view.tick, view.fixed_step_seconds).collect();
         RemoteFogSources::new(circles, measurements)
     }
 }
 
 /// The host checks immutable world-space fog before projecting a snapshot.
 #[derive(Default)]
-struct RemoteFogSources(crate::presentation::fog_visibility::FogVisibility);
+struct RemoteFogSources(FogVisibility);
 
 impl RemoteFogSources {
     fn new(sources: Vec<(Vec2, f32)>, stats: &mut RemotePlayMeasurements) -> Self {
         let started = Instant::now();
-        let visibility = crate::presentation::fog_visibility::FogVisibility::new(sources);
+        let visibility = FogVisibility::new(sources);
         stats.fog_visibility_sources_indexed += visibility.indexed_sources();
         stats.fog_query_views_built += 1;
         stats.fog_query_view_build_wall_seconds += started.elapsed().as_secs_f64();

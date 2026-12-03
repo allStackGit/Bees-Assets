@@ -13,10 +13,10 @@ use bees_sim::geometry::Vec2;
 use bees_sim::physics::ShipShape;
 use bees_sim::simulation::{RandomStream, WorldId};
 use crate::unity_scene_snapshot::NativeMapBackdrop;
-use super::{NativeFogFade, NativeRenderWorldView, NativeSquadSelection,
+use super::{NativeRenderWorldView, NativeSquadSelection,
     battle_outcome_label, battle_outcome_reason, text};
 use super::minimap::MiniMapLayout;
-use super::fog_visibility::FogVisibility;
+use super::fog_visibility::{player_fog_source_radius, FogSight, FogVisibility};
 use super::tactical_hud;
 
 #[derive(Clone, Copy, Debug)]
@@ -238,19 +238,16 @@ pub struct NativeSoftwareRenderer {
     fog_override_off: bool,
     /// UI lifecycle only: Unity FogOfWarVision remains after a ship death,
     /// shrinking its mask by 0.8 every 0.1 simulation seconds.
-    fog_context: Option<(WorldId, u64, Option<i32>)>,
+    fog_sight_frame: Option<FogVisibilityFrame>,
+    fog_sight: FogSight,
     fog_visibility: RefCell<Option<(FogVisibilityFrame, FogVisibility)>>,
     fog_visibility_measurements: Cell<FogVisibilityMeasurements>,
-    fog_render_pass: u64,
     /// Original Codex discoveries are presentation-only until a career
     /// receipt explicitly owns them. Never share one commander's sightings
     /// with another player or another world.
     codex_owner: Option<(WorldId, u64, i32)>,
     codex_seen: [bool; bees_sim::ship_assets::SHIP_TYPE_COUNT],
     codex_scan_tick: Option<u64>,
-    fog_live: HashMap<i64, FogLiveSource>,
-    fog_fades: Vec<NativeFogFade>,
-    pending_fog_fades: Vec<NativeFogFade>,
     pub camera: NativeCamera,
     /// Selection is scoped to a WorldId AND episode revision by the client.
     pub selected_ship: Option<i64>,
@@ -318,21 +315,25 @@ pub struct NativeSoftwareRenderer {
     tinted_beam_frames: HashMap<(usize, [u8; 3]), Arc<NativeSprite>>,
 }
 
-#[derive(Clone, Copy)]
-struct FogLiveSource {
-    position: Vec2,
-    radius: f32,
-    seen_pass: u64,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FogVisibilityFrame {
     context: (WorldId, u64, Option<i32>),
     tick: u64,
 }
 
+impl FogVisibilityFrame {
+    fn for_view(view: &NativeRenderWorldView<'_>) -> Self {
+        Self {
+            context: (view.world_id, view.episode_revision, view.player_authority.player_viewer_side()),
+            tick: view.tick,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default, serde::Serialize)]
 struct FogVisibilityMeasurements {
+    sight_updates: u64,
+    fading_source_updates: u64,
     views_built: u64,
     indexed_sources: u64,
     queries: u64,
@@ -1537,13 +1538,12 @@ impl NativeSoftwareRenderer {
             cached_map_background: Vec::new(),
             cached_map_key: None, last_drawn_map_key: None,
             fog_coverage: Vec::new(), fog_override_off: false,
-            fog_context: None, fog_visibility: RefCell::new(None),
-            fog_visibility_measurements: Cell::default(), fog_render_pass: 0,
+            fog_sight_frame: None, fog_sight: FogSight::default(),
+            fog_visibility: RefCell::new(None),
+            fog_visibility_measurements: Cell::default(),
             codex_owner: None,
             codex_seen: [false; bees_sim::ship_assets::SHIP_TYPE_COUNT],
             codex_scan_tick: None,
-            fog_live: HashMap::new(), fog_fades: Vec::new(),
-            pending_fog_fades: Vec::new(),
             camera: NativeCamera::fit(bounds, width, height), selected_ship: None,
             selection: NativeSquadSelection::default(),
             squad_tab_offset: 0,
@@ -1660,25 +1660,7 @@ impl NativeSoftwareRenderer {
                 }
                 continue;
             }
-            // Unity FogOfWarVision begins fading at the actual physical
-            // death tick, not at the next possibly delayed draw. A dead
-            // player sight source must not grant stale full-radius visibility
-            // during multiple catch-up ticks. Only an already displayed
-            // source in this exact viewer/world is eligible; a hidden enemy
-            // death cannot reveal anything to the local commander.
             if let bees_sim::combat_world::CombatEvent::ShipDied { victim_id, .. } = event {
-                if self.fog_context.is_some_and(|(id, revision_id, _)|
-                    id == world && revision_id == revision)
-                {
-                    if let Some(source) = self.fog_live.remove(victim_id) {
-                        let position = combat.ship_body(*victim_id)
-                            .map(|body| body.motion.position)
-                            .unwrap_or(source.position);
-                        self.fog_fades.push(NativeFogFade {
-                            position, radius: source.radius, born_tick: tick,
-                        });
-                    }
-                }
                 // Source Beehive.ClearData/Kill immediately retires its
                 // attached healing sprites even for a nonlethal EndKill.
                 if combat.ship(*victim_id).is_some_and(|ship|
@@ -1727,10 +1709,15 @@ impl NativeSoftwareRenderer {
     /// Preserve both the transient visual effects and their actual measured
     /// admissions when the client simulates without drawing this tick.
     pub(crate) fn capture_unrendered_combat_events(
-        &mut self, world: WorldId, revision: u64, tick: u64,
+        &mut self, world: WorldId, revision: u64, tick: u64, dt: f32,
         combat: &CombatWorld, roster: &NativeSquadRoster,
-        player_authority: &dyn NativePlayerAuthority,
+        player_authority: &dyn NativePlayerAuthority, viewer_side: Option<i32>,
     ) {
+        let frame = FogVisibilityFrame {
+            context: (world, revision, viewer_side),
+            tick,
+        };
+        self.advance_fog_sight(frame, dt, combat, roster, player_authority);
         if self.death_owner != Some((world, revision)) {
             self.pending_visual_event_counts = NativeRenderCounts::default();
         }
@@ -2134,9 +2121,7 @@ impl NativeSoftwareRenderer {
     pub fn toggle_freeplay_fog(&mut self) -> bool {
         self.fog_override_off=!self.fog_override_off;
         // No old fading sight discs may survive a display-mode change.
-        self.fog_live.clear();
-        self.fog_fades.clear();
-        self.fog_context=None;
+        self.clear_fog_sight();
         !self.fog_override_off
     }
 
@@ -2824,39 +2809,67 @@ impl NativeSoftwareRenderer {
         tactical_hud::shooting_hit(self.width, self.height, x, y)
     }
 
-    /// Reuse the player squad's actual current ownership, and the source
-    /// FogOfWarVision mask radius (half its 2x sight-range diameter). A policy-controlled or enemy hull can never
-    /// reveal the local player's map merely because its geometry is nearby.
-    fn fog_source_radius(view: &NativeRenderWorldView<'_>, ship_id: i64) -> Option<f32> {
-        let owner = view.roster.owning_squad(ship_id)?;
-        if !view.is_local_player_squad(owner) { return None; }
-        view.player_authority.player_fog_vision_radius(ship_id)
-            .filter(|radius| radius.is_finite() && *radius > 0.0)
+    fn clear_fog_sight(&mut self) {
+        self.fog_sight.clear();
+        self.fog_sight_frame = None;
+        self.fog_visibility.get_mut().take();
+    }
+
+    fn advance_fog_sight(&mut self, frame: FogVisibilityFrame, dt: f32,
+        combat: &CombatWorld, roster: &NativeSquadRoster, authority: &dyn NativePlayerAuthority,
+    ) {
+        if self.fog_override_off || !authority.player_fog_of_war_enabled() {
+            self.clear_fog_sight();
+            return;
+        }
+        if self.fog_sight_frame == Some(frame) { return; }
+        if self.fog_sight_frame.is_none_or(|previous|
+            previous.context != frame.context || frame.tick < previous.tick)
+        {
+            self.clear_fog_sight();
+        }
+        if let Some(side) = frame.context.2 {
+            self.fog_sight.advance(frame.tick, dt, combat, |ship_id|
+                player_fog_source_radius(roster, authority, side, ship_id));
+            let counts = self.fog_visibility_measurements.get_mut();
+            counts.sight_updates += 1;
+            counts.fading_source_updates += self.fog_sight.fading_count() as u64;
+        }
+        self.fog_sight_frame = Some(frame);
+        self.fog_visibility.get_mut().take();
+    }
+
+    fn displays_player_fog(&self, view: &NativeRenderWorldView<'_>) -> bool {
+        !self.fog_override_off && !self.pluto_finale_reveal &&
+            view.player_authority.player_fog_of_war_enabled()
     }
 
     /// UI-only hit testing must not choose a ship or obstacle hidden by
     /// the source fog mask. The world continues simulating every entity.
     fn fog_visible_at(&self, view: &NativeRenderWorldView<'_>, point: Vec2) -> bool {
-        if self.fog_override_off ||
-            !view.player_authority.player_fog_of_war_enabled() {return true;}
+        if !self.displays_player_fog(view) { return true; }
         if !point.is_finite() { return false; }
-        let frame = FogVisibilityFrame {
-            context: (view.world_id, view.episode_revision, view.player_authority.player_viewer_side()),
-            tick: view.tick,
-        };
+        let frame = FogVisibilityFrame::for_view(view);
         let mut cache = self.fog_visibility.borrow_mut();
         let mut counts = self.fog_visibility_measurements.get();
         if cache.as_ref().is_none_or(|(previous, _)| *previous != frame) {
             let started = std::time::Instant::now();
-            let mut circles = view.combat.render_ships().filter_map(|(ship, body)|
-                Self::fog_source_radius(view, ship.entity_id).map(|radius| (body.motion.position, radius)))
-                .collect::<Vec<_>>();
-            if self.fog_context == Some(frame.context) {
-                circles.extend(self.fog_fades.iter().filter_map(|fade| {
-                    let radius = fade.current_radius(view.tick, view.fixed_step_seconds);
-                    (radius >= 1.5).then_some((fade.position, radius))
-                }));
-            }
+            let circles = if self.fog_sight_frame == Some(frame) {
+                self.fog_sight.circles(view.tick, view.fixed_step_seconds).collect()
+            } else {
+                let mut circles = view.combat.render_ships().filter_map(|(ship, body)| {
+                    let radius = player_fog_source_radius(
+                        view.roster, view.player_authority, frame.context.2?, ship.entity_id,
+                    )?;
+                    Some((body.motion.position, radius))
+                }).collect::<Vec<_>>();
+                if self.fog_sight_frame.is_some_and(|previous|
+                    previous.context == frame.context && previous.tick <= frame.tick)
+                {
+                    circles.extend(self.fog_sight.fading_circles(view.tick, view.fixed_step_seconds));
+                }
+                circles
+            };
             let visibility = FogVisibility::new(circles);
             counts.views_built += 1;
             counts.indexed_sources += visibility.indexed_sources();
@@ -2932,68 +2945,14 @@ impl NativeSoftwareRenderer {
     fn apply_player_fog(&mut self, view: &NativeRenderWorldView<'_>,
         counts: &mut NativeRenderCounts,
     ) {
-        if self.fog_override_off || self.pluto_finale_reveal ||
-            !view.player_authority.player_fog_of_war_enabled() {
-            self.fog_live.clear();
-            self.fog_fades.clear();
-            self.fog_context = None;
-            self.fog_visibility.get_mut().take();
-            return;
-        }
-        // A viewer-side switch in the same Level/episode must not inherit
-        // another player's dying-ship reveal masks.
-        let context = (view.world_id, view.episode_revision,
-            view.player_authority.player_viewer_side());
-        if self.fog_context != Some(context) {
-            self.fog_live.clear();
-            self.fog_fades.clear();
-            self.fog_context = Some(context);
-            self.fog_visibility.get_mut().take();
-            self.fog_render_pass = 0;
-        }
-        self.fog_render_pass = self.fog_render_pass.wrapping_add(1);
-        if self.fog_render_pass == 0 {
-            self.fog_render_pass = 1;
-            self.fog_live.clear();
-        }
-
+        if !self.displays_player_fog(view) { return; }
         // Minimap visibility reuses this buffer after the main viewport,
         // including when one mask covers everything or none remains.
         self.fog_coverage.resize(self.pixels.len(), 0);
-        let mut full_viewport = false;
-        for (ship, body) in view.combat.render_ships() {
-            let Some(radius) = Self::fog_source_radius(view, ship.entity_id)
-                else { continue };
-            counts.fog_sources += 1;
-            self.fog_live.insert(ship.entity_id, FogLiveSource {
-                position: body.motion.position, radius,
-                seen_pass: self.fog_render_pass,
-            });
-            full_viewport |= self.fog_covers_viewport(body.motion.position, radius);
-        }
-        self.pending_fog_fades.clear();
-        let pass = self.fog_render_pass;
-        self.fog_live.retain(|&id, last| {
-            if last.seen_pass == pass { return true; }
-            if view.combat.ship(id).is_some_and(|ship| ship.vitals.is_dead()) {
-                self.pending_fog_fades.push(NativeFogFade {
-                    position: last.position, radius: last.radius,
-                    born_tick: view.tick,
-                });
-            }
-            false
-        });
-        if !self.pending_fog_fades.is_empty() {
-            self.fog_visibility.get_mut().take();
-            self.fog_fades.append(&mut self.pending_fog_fades);
-        }
-        self.fog_fades.retain(|fade|
-            fade.current_radius(view.tick, view.fixed_step_seconds) >= 1.5);
-        for fade in &self.fog_fades {
-            counts.fog_fading_sources += 1;
-            full_viewport |= self.fog_covers_viewport(fade.position,
-                fade.current_radius(view.tick, view.fixed_step_seconds));
-        }
+        counts.fog_sources = self.fog_sight.live_count();
+        counts.fog_fading_sources = self.fog_sight.fading_count();
+        let full_viewport = self.fog_sight.circles(view.tick, view.fixed_step_seconds)
+            .any(|(position, radius)| self.fog_covers_viewport(position, radius));
         if full_viewport {
             // Nothing is obscured; skip the O(screen pixels) fill, raster,
             // and masking pass entirely. Minimap visibility is still
@@ -3019,13 +2978,8 @@ impl NativeSoftwareRenderer {
         let camera = self.camera;
         let width = self.width;
         let height = self.height;
-        for source in self.fog_live.values() {
-            Self::reveal_fog_circle(stencil, camera, width, height,
-                source.position, source.radius);
-        }
-        for fade in &self.fog_fades {
-            Self::reveal_fog_circle(stencil, camera, width, height,
-                fade.position, fade.current_radius(view.tick, view.fixed_step_seconds));
+        for (position, radius) in self.fog_sight.circles(view.tick, view.fixed_step_seconds) {
+            Self::reveal_fog_circle(stencil, camera, width, height, position, radius);
         }
         let (textured, obscured) = obscure_fog_pixels(
             &mut self.pixels, Some(stencil), self.width, self.width, self.height,
@@ -3346,6 +3300,9 @@ impl NativeSoftwareRenderer {
     }
 
     pub fn render(&mut self, view: &NativeRenderWorldView<'_>, bounds: Aabb) -> NativeRenderCounts {
+        let fog_frame = FogVisibilityFrame::for_view(view);
+        self.advance_fog_sight(fog_frame, view.fixed_step_seconds, view.combat,
+            view.roster, view.player_authority);
         self.sync_opening_hud(view);
         self.selection.synchronize(view);
         let gunship_attack_prompt = view.player_authority.player_viewer_side()
@@ -4308,7 +4265,7 @@ impl NativeSoftwareRenderer {
     /// buffer, restricted to the small fixed minimap plot. This avoids
     /// O(player ships x enemy ships) queries for marker visibility, and
     /// allocates no second minimap visibility state.
-    fn stamp_minimap_fog(&mut self, layout: MiniMapLayout,
+    fn stamp_minimap_fog(coverage: &mut [u8], viewport_width: usize, layout: MiniMapLayout,
         position: Vec2, source_radius: f32,
     ) {
         if !position.is_finite() || source_radius <= 0.0 { return; }
@@ -4337,8 +4294,8 @@ impl NativeSoftwareRenderer {
             let right = (cx + width).floor()
                 .min(layout.plot_right.floor()) as usize;
             if left <= right {
-                let row = y * self.width;
-                self.fog_coverage[row + left..=row + right].fill(1);
+                let row = y * viewport_width;
+                coverage[row + left..=row + right].fill(1);
             }
         }
     }
@@ -4372,8 +4329,7 @@ impl NativeSoftwareRenderer {
         // main battlefield and this minimap. Otherwise the minimap could
         // reveal nothing after a resize because the hidden fog stencil was
         // no longer allocated when the override disabled the main mask.
-        let fog = !self.fog_override_off && !self.pluto_finale_reveal &&
-            view.player_authority.player_fog_of_war_enabled();
+        let fog = self.displays_player_fog(view);
         if fog {
             // The same allocation already holds the main-view fog stencil.
             // It has already been used for that viewport's pixel mask; only
@@ -4382,15 +4338,8 @@ impl NativeSoftwareRenderer {
                 let row = y * self.width;
                 self.fog_coverage[row + layout.left..row + layout.right].fill(0);
             }
-            for (ship, body) in view.combat.render_ships() {
-                let Some(radius) = Self::fog_source_radius(view, ship.entity_id)
-                    else { continue };
-                self.stamp_minimap_fog(layout, body.motion.position, radius);
-            }
-            for index in 0..self.fog_fades.len() {
-                let fade = self.fog_fades[index];
-                self.stamp_minimap_fog(layout, fade.position,
-                    fade.current_radius(view.tick, view.fixed_step_seconds));
+            for (position, radius) in self.fog_sight.circles(view.tick, view.fixed_step_seconds) {
+                Self::stamp_minimap_fog(&mut self.fog_coverage, self.width, layout, position, radius);
             }
         }
 
