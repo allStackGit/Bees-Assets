@@ -649,7 +649,7 @@ function resolveBeesResources(parameters,resources,history=[],machineId=null) {
     if(result.local_collectors===-1) {
         // Initial topology is deliberately conservative; the live scaler
         // measures whether more environments actually improve PPO throughput.
-        const maxActors=Math.min(8,12-(result.wan_actors??0),resources.cpus);
+        const maxActors=Math.min(8,resources.cpus);
         result.local_collectors=Math.max(1,Math.min(maxActors,
             Math.max(Math.ceil(resources.cpus/8),Math.ceil(result.envs/64)),
             result.envs||maxActors));
@@ -687,7 +687,7 @@ function validateBeesNativeDefinition(projectId,parameters,resources=null) {
         !['cpu','cuda'].includes(parameters.device))
         throw Error('Bees native jobs require the complete Unity worker content and MA-POCA trainer pins, 1,000–100 billion steps, automatic or explicit environments, a seed and a CPU/ROCm device. Re-save an older Design using its current approved build.');
     const local=parameters.local_collectors??0;
-    const maxEnvs=64*(local===-1?Math.min(8,12-(parameters.wan_actors??0)):Math.max(1,local));
+    const maxEnvs=64*(local===-1?8:Math.max(1,local));
     const inference=parameters.inference_device??(local?'cpu':'learner');
     const lag=parameters.max_policy_lag??1;
     if(parameters.auto_envs!==undefined&&(typeof parameters.auto_envs!=='boolean'||(parameters.auto_envs&&!local)))
@@ -701,13 +701,13 @@ function validateBeesNativeDefinition(projectId,parameters,resources=null) {
         (!local&&inference==='cpu'&&parameters.batch_inference===false))
         throw Error('Bees collectors need automatic (-1), inline (0) or 1–8 isolated actors, at most 64 environments per actor, valid inference placement and policy lag 1–32.');
     const actors=parameters.wan_actors??0;
-    if(!Number.isSafeInteger(actors)||actors<0||actors>8||actors+Math.max(0,local)>12||
+    if(!Number.isSafeInteger(actors)||actors<0||actors>64||actors+Math.max(0,local)>72||
         actors>0&&(!SHA256.test(String(parameters.wan_key_fingerprint||''))||
             !SHA256.test(String(parameters.worker_payload_sha256||''))||
             !SHA256.test(String(parameters.wan_release_sha256||'')))||
         actors===0&&parameters.wan_key_fingerprint!==undefined&&
             !SHA256.test(String(parameters.wan_key_fingerprint)))
-        throw Error('Bees WAN actors require a private key fingerprint and a frozen 1–8 machine capacity.');
+        throw Error('Bees WAN actors require a private key fingerprint and a frozen 1–64 machine capacity.');
     if(parameters.checkpoint_interval!==undefined&&
         (!Number.isSafeInteger(parameters.checkpoint_interval)||
          parameters.checkpoint_interval<1000||parameters.checkpoint_interval>100000000000))
@@ -1512,7 +1512,7 @@ function beesWanGroupBlock(snapshot,job) {
     const bundle=learner?.resource_bundle;
     const actors=learner?.frozen_parameters?.wan_actors;
     if(learner?.project_id!=='bees_native'||
-        !Number.isSafeInteger(actors)||actors<1||actors>8||
+        !Number.isSafeInteger(actors)||actors<1||actors>64||
         !bundle||bundle.index!==1||bundle.size!==actors+1||
         job.resource_bundle?.id!==bundle.id)
         return 'Bees WAN actors require an exact frozen learner-led resource bundle.';
@@ -2482,10 +2482,10 @@ function exactResourceBundle(snapshot,value,confirmation) {
     if(!object(value)||value[confirmation]!==true||
         !UUID.test(String(value.bundle_id||''))||
         !Array.isArray(value.expected_job_ids)||
-        value.expected_job_ids.length<2||value.expected_job_ids.length>16||
+        value.expected_job_ids.length<2||value.expected_job_ids.length>65||
         value.expected_job_ids.some(id=>!UUID.test(String(id)))||
         new Set(value.expected_job_ids).size!==value.expected_job_ids.length)
-        throw Error('Confirm the exact 2–16 resource-bundle members and operation.');
+        throw Error('Confirm the exact resource-bundle members (2–65) and operation.');
     const members=snapshot.jobs.filter(job=>job.resource_bundle?.id===value.bundle_id)
         .sort((a,b)=>a.resource_bundle.index-b.resource_bundle.index);
     if(members.length!==value.expected_job_ids.length||
@@ -7609,7 +7609,7 @@ class ExperimentHub {
             const owner=snapshot.machines.find(machine=>machine.id===value.learner?.machine_id);
             if(selected?.project_id!=='bees_native'||!owner||
                 !Number.isSafeInteger(parameters?.wan_actors)||parameters.wan_actors<1||
-                parameters.wan_actors>8)
+                parameters.wan_actors>64)
                 throw Error('Select an enrolled Bees WAN learner configuration and machine.');
             const choices=[];
             for(const machine of snapshot.machines) {
@@ -7717,7 +7717,7 @@ class ExperimentHub {
             ].includes(key))||
             !ID.test(String(value.learner.machine_id||''))||
             !Array.isArray(value.actors)||value.actors.length<1||
-            value.actors.length>8||
+            value.actors.length>64||
             value.actors.some(item=>!object(item)||Object.keys(item).some(key=>
                 !['machine_id','resources','envs','device','auto_envs'].includes(key))||
                 (item.auto_envs!==undefined&&typeof item.auto_envs!=='boolean')||
@@ -7726,7 +7726,7 @@ class ExperimentHub {
                 !['cpu','cuda'].includes(item.device))||
             new Set(value.actors.map(item=>item.machine_id)).size!==value.actors.length||
             value.actors.some(item=>item.machine_id===value.learner.machine_id))
-            throw Error('Bees WAN group needs one native learner and 1–8 separately leased remote machines.');
+            throw Error('Bees WAN group needs one native learner and 1–64 separately leased remote machines.');
         const machines=new Map(snapshot.machines.map(machine=>[machine.id,machine]));
         const owner=machines.get(value.learner.machine_id);
         const eligible=machine=>machine&&machine.status==='connected'&&
@@ -9295,7 +9295,7 @@ class ExperimentHub {
                 Object.keys(frozen).some(key=>!fields.includes(key))||
                 !UUID.test(String(frozen.learner_job_id||''))||
                 !UUID.test(String(frozen.lineage_root_id||''))||
-                !Number.isSafeInteger(frozen.slot)||frozen.slot<0||frozen.slot>7||
+                !Number.isSafeInteger(frozen.slot)||frozen.slot<0||frozen.slot>63||
                 !Number.isSafeInteger(frozen.envs)||frozen.envs<1||
                 frozen.envs>64||frozen.envs>resources.cpus||
                 !['cpu','cuda'].includes(frozen.device)||
@@ -9610,7 +9610,7 @@ class ExperimentHub {
         if(!object(value)||value.confirm_cancel!==true||
             !UUID.test(String(value.bundle_id||''))||
             !Array.isArray(value.expected_job_ids)||
-            value.expected_job_ids.length<1||value.expected_job_ids.length>16||
+            value.expected_job_ids.length<1||value.expected_job_ids.length>65||
             value.expected_job_ids.some(id=>!UUID.test(String(id)))||
             new Set(value.expected_job_ids).size!==value.expected_job_ids.length)
             throw Error('Confirm the exact resource bundle and outstanding member jobs.');
