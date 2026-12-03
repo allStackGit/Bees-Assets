@@ -220,6 +220,22 @@ fn source_formation_slots(
     Ok(slots)
 }
 
+pub(super) fn find_clear_formation_position(
+    preferred: Vec2, spacing: f32, max_rings: i32, clear: impl Fn(Vec2) -> bool,
+) -> Option<Vec2> {
+    if clear(preferred) { return Some(preferred); }
+    for ring in 1..=max_rings {
+        for y in -ring..=ring {
+            for x in -ring..=ring {
+                if x.abs().max(y.abs()) != ring { continue; }
+                let candidate = preferred + Vec2::new(x as f32, y as f32) * spacing;
+                if clear(candidate) { return Some(candidate); }
+            }
+        }
+    }
+    None
+}
+
 fn overlaps_formation_hull(left: Vec2, left_size: Vec2, right: Vec2, right_size: Vec2) -> bool {
     (left.x - right.x).abs() < left_size.x + right_size.x &&
         (left.y - right.y).abs() < left_size.y + right_size.y
@@ -228,7 +244,7 @@ fn overlaps_formation_hull(left: Vec2, left_size: Vec2, right: Vec2, right_size:
 impl NativePhysicalScene {
     fn clear_formation_shift(
         &self, squad: &HashMap<i64, Vec2>, placed: &HashMap<i64, Vec2>,
-        family_owners: &HashMap<i64, i64>,
+        family_owners: &HashMap<i64, i64>, obstacles: &[ObstacleBody],
     ) -> Option<Vec2> {
         let mut moving = Vec::with_capacity(squad.len());
         let mut occupied = Vec::new();
@@ -255,27 +271,16 @@ impl NativePhysicalScene {
         }
         let fits = |shift: Vec2| moving.iter().all(|&(_, original, destination, size)| {
             let candidate = destination + shift;
+            let terrain_clearance = size.length();
             self.campaign_position_allowed(original, candidate, size.x.max(size.y)) &&
                 occupied.iter().all(|&(peer, extent)|
-                    !overlaps_formation_hull(candidate, size, peer, extent))
+                    !overlaps_formation_hull(candidate, size, peer, extent)) &&
+                obstacles.iter().all(|obstacle|
+                    !obstacle.primary_overlaps_circle(candidate, terrain_clearance))
         });
-        if fits(Vec2::ZERO) {
-            return Some(Vec2::ZERO);
-        }
         let spacing = moving.iter().map(|&(_, _, _, size)| size.x.max(size.y))
             .fold(4.0_f32, f32::max).min(24.0);
-        for ring in 1_i32..=32 {
-            for x in -ring..=ring {
-                for y in -ring..=ring {
-                    if x.abs().max(y.abs()) != ring { continue; }
-                    let shift = Vec2::new(x as f32 * spacing, y as f32 * spacing);
-                    if fits(shift) {
-                        return Some(shift);
-                    }
-                }
-            }
-        }
-        None
+        find_clear_formation_position(Vec2::ZERO, spacing, 32, fits)
     }
 
     /// Reposition all selected SavedSquad hulls after purchases, original
@@ -284,7 +289,7 @@ impl NativePhysicalScene {
     /// any physical gameplay state. Each adjusted member gets a true new
     /// formation offset, used by both player and scripted movement.
     pub fn apply_campaign_formations(
-        &mut self, side: i32, settings: &[NativeSavedSquadTactics],
+        &mut self, side: i32, settings: &[NativeSavedSquadTactics], assets: &NativeSceneAssets,
     ) -> Result<usize, NativeSnapshotError> {
         let invalid = NativeSnapshotError::InvalidNativeLayout;
         if !matches!(side, 1 | 2) || !self.allows_campaign_fleet_edit(side) {
@@ -294,6 +299,11 @@ impl NativePhysicalScene {
         let mut offsets: HashMap<i64, Vec2> = HashMap::new();
         let mut family_owners = HashMap::new();
         let mut changed_squads = 0;
+        let obstacles = if settings.iter().any(|entry|
+            entry.formation.is_some_and(|form| form.seek_clear_deployment))
+        {
+            self.deployment_obstacles(assets)?
+        } else { Vec::new() };
         let mut ordered = settings.iter().collect::<Vec<_>>();
         ordered.sort_unstable_by_key(|entry| (
             entry.formation.is_some_and(|form| form.seek_clear_deployment), entry.saved_squad_id,
@@ -421,7 +431,7 @@ impl NativePhysicalScene {
                 if !authored || custom.is_some() { offsets.insert(id, offset); }
             }
             if formation.seek_clear_deployment {
-                let shift = self.clear_formation_shift(&squad_targets, &targets, &family_owners)
+                let shift = self.clear_formation_shift(&squad_targets, &targets, &family_owners, &obstacles)
                     .ok_or(invalid("no clear deployment space for the copied formation"))?;
                 for destination in squad_targets.values_mut() {
                     *destination += shift;

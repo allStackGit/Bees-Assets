@@ -2415,6 +2415,7 @@ impl NativePhysicalScene {
     /// Apply cease-fire to the actual ship state as well as squad metadata.
     pub fn finalize_campaign_squad_tactics(
         &mut self, player_side: i32, settings: &[NativeSavedSquadTactics],
+        assets: &NativeSceneAssets,
     ) -> Result<usize, NativeSnapshotError> {
         let invalid = NativeSnapshotError::InvalidNativeLayout;
         if !matches!(player_side, 1 | 2) ||
@@ -2545,7 +2546,7 @@ impl NativePhysicalScene {
         }
         // Source formations change physical placement and command offsets,
         // so the rendered and headless game receive precisely the same fleet.
-        let formed = self.apply_campaign_formations(player_side, settings)?;
+        let formed = self.apply_campaign_formations(player_side, settings, assets)?;
         Ok(updates.len() + formed)
     }
 
@@ -2676,17 +2677,7 @@ impl NativePhysicalScene {
             !occupied.iter().any(|&(other, extent)|
                 (pos - other).length_squared() < (half + extent).powi(2))
         });
-        if clear(preferred) { return Some(preferred); }
-        for ring in 1_i32..=48 {
-            for y in -ring..=ring {
-                for x in -ring..=ring {
-                    if x.abs().max(y.abs()) != ring { continue; }
-                    let center = preferred + Vec2::new(x as f32, y as f32) * 12.0;
-                    if clear(center) { return Some(center); }
-                }
-            }
-        }
-        None
+        saved_squad_formation::find_clear_formation_position(preferred, 12.0, 48, clear)
     }
 
     /// Materialize complete source squads on the destination Stage. The

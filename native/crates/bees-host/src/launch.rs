@@ -5001,14 +5001,14 @@ fn launch_catalog_battle(
     let deployment = match mode {
         CatalogBattleMode::Selected(selected) => {
             let owner = mission.ok_or_else(|| invalid("a deployment requires a campaign mission"))?;
-            let (source, level, required) = prepare_campaign_fleet(&config, owner)?;
-            validate_campaign_selection(source, &level, &required, owner, selected)?;
+            let (source, level, assets, required) = prepare_campaign_fleet(&config, owner)?;
+            validate_campaign_selection(source, &level, &assets, &required, owner, selected)?;
             Some(std::borrow::Cow::Borrowed(selected))
         }
         CatalogBattleMode::ListDeployment => {
             let owner = mission.ok_or_else(|| invalid("a deployment requires a campaign mission"))?;
-            let (source, level, required) = prepare_campaign_fleet(&config, owner)?;
-            let rows = campaign_deployment_rows(&source, &required, &progress, owner)?;
+            let (source, level, assets, required) = prepare_campaign_fleet(&config, owner)?;
+            let rows = campaign_deployment_rows(&source, &assets, &required, &progress, owner)?;
             println!("{}", json!({
                 "kind": "native_campaign_deployment_options",
                 "mission_id": owner.mission_id,
@@ -5176,11 +5176,11 @@ fn preflight_native_ship_purchase(
 /// campaign fleet editing that run_battle loads for gameplay. Shared by
 /// full fleet preflight and the read-only squad picker.
 fn load_native_fleet_edit_scene(run_path: &Path) -> Result<NativePhysicalScene, Box<dyn Error>> {
-    load_native_fleet_edit_scene_with_level(run_path).map(|(scene, _)| scene)
+    load_native_fleet_edit_source(run_path).map(|(scene, _, _)| scene)
 }
 
-fn load_native_fleet_edit_scene_with_level(run_path: &Path)
-    -> Result<(NativePhysicalScene, LevelConfig), Box<dyn Error>>
+fn load_native_fleet_edit_source(run_path: &Path)
+    -> Result<(NativePhysicalScene, LevelConfig, NativeSceneAssets), Box<dyn Error>>
 {
     let run: RunConfig = serde_json::from_slice(&fs::read(&run_path)?)?;
     if run.levels.len() != 1 || run.episodes_per_world != 1 {
@@ -5231,7 +5231,7 @@ fn load_native_fleet_edit_scene_with_level(run_path: &Path)
         ).map_err(|error| contextual("shop native Level layout", error))?;
     }
 
-    Ok((source, run.levels.into_iter().next().expect("one authored campaign level")))
+    Ok((source, run.levels.into_iter().next().expect("one authored campaign level"), assets))
 }
 
 #[derive(Default)]
@@ -5380,16 +5380,16 @@ fn compose_campaign_player_fleet(
 
 fn prepare_campaign_fleet(
     config: &Path, mission: CampaignMission<'_>,
-) -> Result<(NativePhysicalScene, LevelConfig, CampaignDeploymentRequirements), Box<dyn Error>> {
-    let (template, level) = load_native_fleet_edit_scene_with_level(config)?;
+) -> Result<(NativePhysicalScene, LevelConfig, NativeSceneAssets, CampaignDeploymentRequirements), Box<dyn Error>> {
+    let (template, level, assets) = load_native_fleet_edit_source(config)?;
     let mut source = template.clone();
     compose_campaign_player_fleet(&mut source, &template, mission.into())?;
     let required = CampaignDeploymentRequirements::from_level(&level, &source);
-    Ok((source, level, required))
+    Ok((source, level, assets, required))
 }
 
 fn validate_campaign_selection(
-    mut source: NativePhysicalScene, level: &LevelConfig,
+    mut source: NativePhysicalScene, level: &LevelConfig, assets: &NativeSceneAssets,
     required: &CampaignDeploymentRequirements, mission: CampaignMission<'_>, selected: &[i64],
 ) -> io::Result<()> {
     let side = mission.player_side;
@@ -5398,7 +5398,7 @@ fn validate_campaign_selection(
     source.validate_campaign_deployment(side)
         .map_err(|error| contextual("campaign battle deployment", error))?;
     project_campaign_enemy_losses(&mut source, mission)?;
-    source.finalize_campaign_squad_tactics(side, mission.tactics.unwrap_or(&[]))
+    source.finalize_campaign_squad_tactics(side, mission.tactics.unwrap_or(&[]), assets)
         .map_err(|error| contextual("campaign battle formation", error))?;
     if let Some(capacity) = level.supply_capacity {
         validate_source_supply_capacity(&source, capacity)?;
@@ -5447,7 +5447,7 @@ struct CampaignDeploymentHull {
 }
 
 fn campaign_deployment_rows(
-    source: &NativePhysicalScene, required: &CampaignDeploymentRequirements,
+    source: &NativePhysicalScene, assets: &NativeSceneAssets, required: &CampaignDeploymentRequirements,
     progress: &battle_catalog::CampaignProgress<'_>, mission: CampaignMission<'_>,
 ) -> io::Result<Vec<CampaignDeploymentRow>> {
     let side = mission.player_side;
@@ -5456,7 +5456,7 @@ fn campaign_deployment_rows(
     )).map(|settings| {
         let mut preview = source.clone();
         project_campaign_enemy_losses(&mut preview, mission)?;
-        preview.apply_campaign_formations(side, settings)
+        preview.apply_campaign_formations(side, settings, assets)
             .map_err(|error| contextual("campaign deployment formation", error))?;
         Ok::<_, io::Error>(preview)
     });
@@ -5529,13 +5529,13 @@ fn choose_campaign_deployment(
     mission: CampaignMission<'_>,
 ) -> Result<CampaignDeploymentChoice, Box<dyn Error>> {
     use bees_host::presentation::{choose_campaign_squads, FreeplayFormationSlot, FreeplaySquadRow};
-    let (source, level, required) = prepare_campaign_fleet(config, mission)?;
+    let (source, level, assets, required) = prepare_campaign_fleet(config, mission)?;
     if level.supply_capacity.is_some_and(|cap| cap.player_side != mission.player_side ||
         matches!(cap.basis, SupplyCapacityBasis::StartingFleet))
     {
         return Ok(CampaignDeploymentChoice::Authored);
     }
-    let roster = campaign_deployment_rows(&source, &required, progress, mission)?;
+    let roster = campaign_deployment_rows(&source, &assets, &required, progress, mission)?;
     if roster.iter().all(|row| row.required) { return Ok(CampaignDeploymentChoice::Authored); }
     let deployed_supply = deployed_saved_squad_supply(&source, mission.player_side)?;
     let (mut rows, formations): (Vec<_>, Vec<Vec<_>>) = roster.into_iter().map(|row| {
@@ -5571,7 +5571,7 @@ fn choose_campaign_deployment(
         .checked_sub(optional_supply).ok_or_else(|| invalid("campaign supply counts overlap"))?;
     let selection = choose_campaign_squads(title, &mut rows, &formations, fixed_supply,
         level.supply_capacity.map(|cap| cap.max_tsv), |selected| {
-            validate_campaign_selection(source.clone(), &level, &required, mission, selected)
+            validate_campaign_selection(source.clone(), &level, &assets, &required, mission, selected)
                 .map_err(|error| error.to_string())
         })?;
     Ok(selection.map_or(CampaignDeploymentChoice::Cancelled, CampaignDeploymentChoice::Selected))
@@ -5722,7 +5722,7 @@ fn preflight_native_fleet_edit_with_squads_and_tactics(
         } else { &no_casualties };
         for config in entry.configurations() {
             let run_path = resolve(root, config).canonicalize()?;
-            let (source_archetypes, mut level) = load_native_fleet_edit_scene_with_level(&run_path)?;
+            let (source_archetypes, mut level, assets) = load_native_fleet_edit_source(&run_path)?;
             // Source Neptune I awards Factory hulls directly to CurrentShips
             // without a SavedSquad. Check their true complete original
             // archetype and TSV in every playable mission configuration,
@@ -5761,7 +5761,7 @@ fn preflight_native_fleet_edit_with_squads_and_tactics(
             source.validate_campaign_deployment(side)
                 .map_err(|error| contextual("shop final campaign deployment", error))?;
             source.finalize_campaign_squad_tactics(
-                side, &projected_tactics,
+                side, &projected_tactics, &assets,
             ).map_err(|error| contextual("shop saved matching speed", error))?;
             reconcile_campaign_carrier_deployment(&mut level, &source_archetypes, &source, side)?;
             let persistent_count = |squad: &bees_host::unity_scene_snapshot::NativeSourceSquad|
@@ -6538,7 +6538,7 @@ fn run_duplicate_saved_squad(
     }
     let config = representative.or(fallback)
         .ok_or_else(|| invalid("campaign has no player-owned source Level"))?;
-    let archetypes = load_native_fleet_edit_scene(
+    let (archetypes, _, assets) = load_native_fleet_edit_source(
         &resolve(root, config).canonicalize()?)?;
     let new_id = highest.checked_add(1).filter(|&id| id < i64::MAX)
         .ok_or_else(|| invalid("SavedSquad IDs exhausted"))?;
@@ -6577,7 +6577,7 @@ fn run_duplicate_saved_squad(
     // Copy the same live Squad state that the next native battle will use,
     // not an unfinalized SavedSquad command-default snapshot.
     scene.finalize_campaign_squad_tactics(
-        side, &progress.tactics_for_side(side),
+        side, &progress.tactics_for_side(side), &assets,
     ).map_err(|e| contextual("template effective command settings", e))?;
     let squad = scene.source_squads.iter().find(|squad|
         squad.saved_squad_id == Some(template_id) && squad.side == side &&
@@ -6822,7 +6822,7 @@ fn run_retire_saved_squad(
         ).collect::<Vec<_>>();
         for config in battle.configurations() {
             let path = resolve(root, config).canonicalize()?;
-            let (original, mut level) = load_native_fleet_edit_scene_with_level(&path)?;
+            let (original, mut level, assets) = load_native_fleet_edit_source(&path)?;
             let mut scene = original.clone();
             // Match campaign game construction exactly, including purchased
             // Carrier dependents and durable original-squad reassignment.
@@ -6854,7 +6854,7 @@ fn run_retire_saved_squad(
             }
             scene.validate_campaign_deployment(side)
                 .map_err(|error| contextual("retired squad final deployment", error))?;
-            scene.finalize_campaign_squad_tactics(side, &tactics)
+            scene.finalize_campaign_squad_tactics(side, &tactics, &assets)
                 .map_err(|error| contextual("retired squad matching speed", error))?;
             reconcile_campaign_carrier_deployment(&mut level, &original, &scene, side)?;
             checked += 1;
@@ -7054,7 +7054,7 @@ fn run_set_saved_squad_tactics(
             .filter(|(id, _, _)| !lost.contains(id)).collect::<Vec<_>>();
         for config in battle.configurations() {
             let scene_path = resolve(root, config).canonicalize()?;
-            let (source_archetypes, mut level) = load_native_fleet_edit_scene_with_level(&scene_path)?;
+            let (source_archetypes, mut level, assets) = load_native_fleet_edit_source(&scene_path)?;
             let mut scene = source_archetypes.clone();
             // Use the exact order of run_battle: a changed SavedSquad
             // preference must be valid for the final route-specific fleet,
@@ -7073,7 +7073,7 @@ fn run_set_saved_squad_tactics(
                 .map_err(|error| contextual("tactics saved casualties preflight", error))?;
             scene.validate_campaign_deployment(entry.side)
                 .map_err(|error| contextual("tactics final campaign deployment", error))?;
-            scene.finalize_campaign_squad_tactics(entry.side, &effective)
+            scene.finalize_campaign_squad_tactics(entry.side, &effective, &assets)
                 .map_err(|error| contextual("tactics matching-speed preflight", error))?;
             if !requested_ids.is_empty() {
                 if let Some(squad) = scene.source_squads.iter().find(|squad|
@@ -11813,7 +11813,7 @@ fn run_campaign_practice(
             .ok_or_else(|| invalid("practice needs an unlocked campaign mission"))?;
         let side = mission.player_side;
         let config = resolve(root, entry.config_for(&progress));
-        let (template, _) = load_native_fleet_edit_scene_with_level(&config)?;
+        let (template, _, assets) = load_native_fleet_edit_source(&config)?;
         let mut source = template.clone();
         let casualties = mission.persist_fleet_losses.then(|| progress.lost_player_fleet_ids(side))
             .transpose()?;
@@ -11828,7 +11828,7 @@ fn run_campaign_practice(
             side, created: &created, tactics: &tactics, roster: &roster,
             purchases: &purchases, casualties: casualties.as_ref(),
         })?;
-        source.finalize_campaign_squad_tactics(side, &tactics)
+        source.finalize_campaign_squad_tactics(side, &tactics, &assets)
             .map_err(|error| contextual("campaign practice formation", error))?;
         unity_freeplay::prepare_campaign_practice(
             &source, side, &progress, access.stock, access.queen, access.originals,
@@ -13380,7 +13380,7 @@ fn run_battle(
         // ship move faster than the source's MatchSpeed permits.
         if let Some(mission) = mission {
             source.finalize_campaign_squad_tactics(
-                mission.player_side, mission.tactics.unwrap_or(&[]),
+                mission.player_side, mission.tactics.unwrap_or(&[]), &assets,
             ).map_err(|error| contextual("restored SavedSquad tactics", error))?;
             reconcile_campaign_carrier_deployment(
                 level, template.as_ref(), &source, mission.player_side,
