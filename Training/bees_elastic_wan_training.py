@@ -29,8 +29,8 @@ from bees_process_safety import write_managed_health
 from bees_log_categories import log_category
 
 
-MAX_REMOTE_ACTORS = 12
-MAX_BROKER_ACTORS = MAX_REMOTE_ACTORS + 1
+MAX_REMOTE_ACTORS = 64
+MAX_BROKER_ACTORS = MAX_REMOTE_ACTORS + 8
 MAX_ENVS_PER_ACTOR = 64
 DEFAULT_MAX_REMOTE_ACTORS = 12
 DEFAULT_MIN_REMOTE_ACTORS = 0
@@ -225,7 +225,7 @@ def extract_elastic_wan_options(argv: Sequence[str]) -> Tuple[List[str], Elastic
             WAN_MIN_ACTORS_FLAG,
             "min_actors",
             lambda value: _whole_number(
-                value, WAN_MIN_ACTORS_FLAG, minimum=0, maximum=MAX_REMOTE_ACTORS
+                value, WAN_MIN_ACTORS_FLAG, minimum=0, maximum=MAX_BROKER_ACTORS
             ),
         ),
         (
