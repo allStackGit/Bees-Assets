@@ -200,7 +200,7 @@ function createBeesRolloutAdapter({
                 !UUID.test(String(parameters.lineage_root_id||''))||
                 parameters.learner_job_id===context.job_id||
                 !Number.isSafeInteger(parameters.slot)||
-                parameters.slot<0||parameters.slot>7||
+                parameters.slot<0||parameters.slot>63||
                 !UUID.test(String(context.job_id||''))||
                 context.project_id!=='bees_rollout'||
                 !Number.isSafeInteger(parameters.envs)||parameters.envs<1||
