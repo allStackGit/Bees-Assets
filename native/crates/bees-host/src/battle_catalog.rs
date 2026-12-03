@@ -314,6 +314,10 @@ impl Mission {
         matches!(self.advance_on, AdvanceOn::Finished)
     }
 
+    fn completes_with(&self, victory: bool) -> bool {
+        victory || self.advances_on_finished()
+    }
+
     pub fn unlocked(&self, progress: &CampaignProgress<'_>) -> bool {
         self.requires.iter().all(|id| progress.completed(id)) &&
             (self.unlock_if_any.is_empty() ||
@@ -2761,7 +2765,10 @@ impl BattleCatalog {
             let supplied = outcomes.get(&level).copied();
             if supplied.is_some() { used_outcomes.insert(level); }
             let branches = !challenge && matches!(level, 4 | 9);
-            let outcome = if challenge || (branches && level + 1 == opening.next_level) {
+            let advanced_on_victory = challenge ||
+                if branches { level + 1 == opening.next_level }
+                else { !mission.advances_on_finished() };
+            let outcome = if advanced_on_victory {
                 if supplied == Some(Defeat) {
                     return Err(invalid(format!(
                         "a defeat at Unity level {level} cannot reach the saved level",
@@ -2775,15 +2782,15 @@ impl BattleCatalog {
 
             let victory = outcome == Some(Victory);
             progress.missions.insert(&mission.id, MissionProgress {
-                completed: true,
+                completed: mission.completes_with(victory),
                 attempted: true,
                 latest_victory: victory,
                 imported_ending: true,
                 imported_outcome_unknown: outcome.is_none(),
                 ever_victorious: victory,
-                // The imported fleet is the starting balance. Reopening a
-                // historical mission must not issue its one-time reward.
-                grants_claimed: true,
+                // The opening fleet already includes historical rewards.
+                // A known defeat leaves victory-only rewards available.
+                grants_claimed: outcome != Some(Defeat) || mission.grants_on_finished(),
                 ..MissionProgress::default()
             });
             if branches && outcome == Some(Defeat) {
@@ -2932,7 +2939,7 @@ impl BattleCatalog {
                 state.latest_minerals_received = if mission.bank_player_minerals {
                     campaign_banked_minerals
                 } else { Some(0) };
-                state.completed |= matches!(mission.advance_on, AdvanceOn::Finished) || state.latest_victory;
+                state.completed |= mission.completes_with(state.latest_victory);
                 if let Some(delta) = campaign_score_delta {
                     progress.campaign_score = progress.campaign_score
                         .checked_add(delta)

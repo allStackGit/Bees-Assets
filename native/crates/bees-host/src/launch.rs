@@ -11728,11 +11728,23 @@ fn run_menu(
 
 #[cfg(feature = "client")]
 fn campaign_menu_focus(catalog: &battle_catalog::BattleCatalog, progress: &battle_catalog::CampaignProgress<'_>) -> usize {
-    catalog.battles.iter().position(|entry| entry.mission.as_ref().is_some_and(|mission|
-        !progress.completed(&mission.id) && mission.unlocked(progress)
-    )).or_else(|| catalog.battles.iter().rposition(|entry| entry.mission.as_ref().is_some_and(|mission|
-        progress.completed(&mission.id) && mission.unlocked(progress)
-    ))).unwrap_or(0)
+    let playable = |entry: &battle_catalog::BattleEntry| {
+        entry.mission.as_ref().is_some_and(|mission| mission.unlocked(progress))
+    };
+    catalog.battles.iter().position(|entry| playable(entry) &&
+        entry.mission.as_ref().is_some_and(|mission| !progress.attempted(&mission.id)))
+        .or_else(|| catalog.battles.iter().rposition(playable))
+        .unwrap_or(0)
+}
+
+#[cfg(feature = "client")]
+fn campaign_menu_advanced(
+    catalog: &battle_catalog::BattleCatalog, mission_id: &str,
+    previous: &battle_catalog::CampaignProgress<'_>, current: &battle_catalog::CampaignProgress<'_>,
+) -> bool {
+    (!previous.completed(mission_id) && current.completed(mission_id)) ||
+        catalog.battles.iter().filter_map(|entry| entry.mission.as_ref())
+            .any(|mission| !mission.unlocked(previous) && mission.unlocked(current))
 }
 
 /// The local and hosted campaign launchers share the entire original
@@ -11780,7 +11792,7 @@ fn run_campaign_game_menu(
     // A victory route can change those source squads without creating any
     // new SavedSquad. Keep the parsed menu cache until either the player's
     // squad roster or the selected mission routes actually change.
-    let mut tactic_source_cache: Option<(Vec<(i32, i64)>, Vec<bool>, Vec<NativeSavedSquadTactics>)> = None;
+    let mut tactic_source_cache: Option<(Vec<(i32, i64)>, Vec<&Path>, Vec<NativeSavedSquadTactics>)> = None;
     loop {
         // The interrupted physical World owns the original HiveMind
         // requests, fleet inventory and frozen victory rewards. Offer one
@@ -11808,17 +11820,16 @@ fn run_campaign_game_menu(
             }
             let prior_matches = progress.career_match_results().played;
             let prior_challenge_complete = progress.completed("challenge-09");
-            let was_complete = progress.completed(&pending);
             let result = launch_catalog_battle(
                 &catalog, entry, root, output_root, &mut number, CatalogBattleMode::Local, fish_tank_target,
             );
-            progress = catalog.load_progress(output_root)?;
+            let previous = std::mem::replace(&mut progress, catalog.load_progress(output_root)?);
             launch_failed = result.is_err();
             if matches!(&result, Ok(Some(_))) {
                 show_new_campaign_debrief(
                     entry.title.trim(), &pending, prior_matches, &progress,
                 )?;
-                if !was_complete && progress.completed(&pending) {
+                if campaign_menu_advanced(&catalog, &pending, &previous, &progress) {
                     selected = campaign_menu_focus(&catalog, &progress);
                 }
                 if show_original_challenge_completion(
@@ -12194,10 +12205,8 @@ fn run_campaign_game_menu(
                 (side, squad.saved_squad_id))
         ).collect::<Vec<_>>();
         created_ids.sort_unstable();
-        let selected_routes = catalog.battles.iter().filter_map(|entry|
-            entry.mission.as_ref()?.on_victory.as_ref().map(|route|
-                progress.latest_victory(&route.mission))
-        ).collect::<Vec<_>>();
+        let selected_routes = catalog.battles.iter().filter(|entry| entry.mission.is_some())
+            .map(|entry| entry.config_for(&progress)).collect::<Vec<_>>();
         if tactic_source_cache.as_ref()
             .is_none_or(|(ids, routes, _)|
                 *ids != created_ids || *routes != selected_routes)
@@ -12563,18 +12572,19 @@ fn run_campaign_game_menu(
         }
         let prior_matches = progress.career_match_results().played;
         let prior_challenge_complete = progress.completed("challenge-09");
-        let was_complete = entry.mission.as_ref().is_some_and(|mission| progress.completed(&mission.id));
         let result = launch_catalog_battle(
             &catalog, entry, root, output_root, &mut number, CatalogBattleMode::Local, fish_tank_target,
         );
-        if entry.mission.is_some() { progress = catalog.load_progress(output_root)?; }
+        let previous = if entry.mission.is_some() {
+            Some(std::mem::replace(&mut progress, catalog.load_progress(output_root)?))
+        } else { None };
         launch_failed = result.is_err();
         if matches!(&result, Ok(Some(_))) {
-            if let Some(mission) = &entry.mission {
+            if let (Some(mission), Some(previous)) = (&entry.mission, &previous) {
                 show_new_campaign_debrief(
                     entry.title.trim(), &mission.id, prior_matches, &progress,
                 )?;
-                if !was_complete && progress.completed(&mission.id) {
+                if campaign_menu_advanced(&catalog, &mission.id, previous, &progress) {
                     selected = campaign_menu_focus(&catalog, &progress);
                 }
                 if show_original_challenge_completion(
