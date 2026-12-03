@@ -234,21 +234,28 @@ async function status(hub) {
             for(const target of hub.evaluationTargets('bees_native',localId,suite))
                 eligibleBeesJobs.add(target.job_id);
     }
-    const beesWork=beesJobs.filter(job=>eligibleBeesJobs.has(job.id)||
+    const beesLeases=snapshot.reservations.filter(lease=>lease.evaluator_owner==='bees-local'&&
+        lease.machine_id===localId&&['offered','acknowledged'].includes(lease.status));
+    const workJobs=beesJobs.filter(job=>eligibleBeesJobs.has(job.id)||
         job.bees_evaluation_work_pending||
         job.bees_evaluation_history_pending||job.bees_evaluation_failure_pending||
-        BUSY.has(job.status)||snapshot.reservations.some(lease=>
-            lease.evaluator_owner==='bees-local'&&lease.evaluator_job_id===job.id&&
-            ['offered','acknowledged'].includes(lease.status))).map(job=>{
-        const lease=snapshot.reservations.find(item=>item.evaluator_owner==='bees-local'&&
-            item.evaluator_job_id===job.id&&['offered','acknowledged'].includes(item.status));
+        job.bees_evaluation_paused||BUSY.has(job.status)||
+        beesLeases.some(lease=>lease.evaluator_job_id===job.id));
+    const inventory=await beesEvaluators.inventory(localId,workJobs,beesLeases);
+    const beesWork=beesJobs.filter(job=>workJobs.includes(job)||job.last_evaluation).map(job=>{
+        const lease=beesLeases.find(item=>item.evaluator_job_id===job.id);
         return {job_id:job.id,name:job.run_name||job.configuration_name||job.id,
-            status:job.status,eligible:eligibleBeesJobs.has(job.id),
+            machine_id:job.assigned_machine_id,status:job.status,eligible:eligibleBeesJobs.has(job.id),
+            paused:job.bees_evaluation_paused===true,
             checkpoint_work_pending:job.bees_evaluation_work_pending===true,
             history_pending:job.bees_evaluation_history_pending===true,
             failure_pending:job.bees_evaluation_failure_pending===true,
             issue:job.live_execution?.evaluation_issue||null,
-            ...(lease?{lease_id:lease.id,workers:lease.evaluator_workers,cpus:lease.resources.cpus}:{})};
+            latest_receipt:job.last_evaluation||null,
+            inventory:inventory[job.id]||null,
+            ...(lease?{lease_id:lease.id,workers:lease.evaluator_workers,cpus:lease.resources.cpus,
+                ram_mb:lease.resources.ram_mb,created_at:lease.created_at,
+                cancel_requested_at:lease.evaluator_cancel_requested_at||null}:{})};
     });
     const history=snapshot.evaluator_actions||[];
     const remoteActions=history.filter(action=>
@@ -266,6 +273,7 @@ async function status(hub) {
         agent_restart_scope:agentActivity.scope,
         evaluators:{available:tinybrains.available||courier.available||beesAvailable,
             bees_available:beesAvailable,bees_work:beesWork,
+            bees_control:snapshot.bees_evaluation_control||{},
             tinybrains_available:tinybrains.available,
             tinybrains_reason:tinybrains.reason||null,
             mini_candidates:tinybrains.mini_candidates||[],
@@ -364,6 +372,7 @@ async function evaluatorAction(hub,value) {
     // that project's local UI operations so overlapping requests cannot
     // interleave timer replacement and immutable suite publication.
     const project=value?.project??'tinybrains';
+    if(project==='bees_native')return hub.beesEvaluationControl(value);
     if(!['courier','tinybrains'].includes(project))
         reject('Unknown local evaluator project.',400);
     if(activeEvaluatorActions.has(project))
