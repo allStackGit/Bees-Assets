@@ -274,29 +274,417 @@ def ppo(root, options, behavior, spec, policy, records):
             "weights_saved": False}
 
 
+
+def gpu_selectors(job):
+    """Use the same physical ROCm identity verification as the native launcher."""
+    ids = job["expected_gpu_pci"]
+    ids = ids if isinstance(ids, list) else [ids]
+    if len(ids) not in (1, 2) or any(not isinstance(item, str) for item in ids):
+        raise ValueError("Live GPU qualification requires the frozen GPU PCI identity.")
+    verifier = Path(__file__).with_name("experiment_hub_tinybrains_rocm_verify.py")
+    env = os.environ.copy()
+
+    def probe(pcis, selector=None):
+        child_env = env.copy()
+        if selector:
+            child_env.pop("CUDA_VISIBLE_DEVICES", None)
+            child_env.update(selector)
+        result = subprocess.check_output([sys.executable, "-B", str(verifier), *pcis],
+                                         env=child_env, text=True, timeout=90)
+        record = json.loads(result.strip().splitlines()[-1])
+        observed = record.get("runtime_pci_ordinals", [])
+        if record.get("pci_addresses") != pcis or set(observed) != set(pcis):
+            raise RuntimeError("Qualification GPU visibility differs from the frozen PCI devices.")
+        return observed
+    observed = probe(ids)
+    selectors = []
+    for pci in ids:
+        selector = {"HIP_VISIBLE_DEVICES": str(observed.index(pci))}
+        if len(ids) == 1:
+            # The containing runtime may already restrict physical visibility.
+            selector = {}
+        probe([pci], selector)
+        selectors.append(selector)
+    return selectors
+
+
+def live_pipeline(root, job, options, behavior, specs, policies, records,
+                  populations, clients, seconds, selectors, disposable_ppo):
+    """Drive the actual actor/broker pipeline with fixed, untrained snapshots.
+
+    This measures real simulation and upload continuity without publishing an
+    optimizer update. Optional PPO uses a separate disposable policy instance.
+    """
+    from bees_elastic_wan_training import ElasticWanOptions
+    from bees_wan_actor_worker import BrokerClient, LocalInferenceClient, _build_template_policy
+    from bees_wan_actor_worker import _terminate_detached_actor_unity
+    from bees_wan_broker_process import IsolatedElasticWanBroker
+    from bees_unity_worker_runtime import StagedUnityPlayer
+    from bees_unity_port_reservation import reserve_base_port
+    from bees_process_safety import atomic_write_text
+    from mlagents.torch_utils import torch
+
+    if os.name != "posix":
+        raise RuntimeError("Live multi-collector qualification currently requires Linux.")
+    root = root / "live"
+    root.mkdir(mode=0o700)
+    run = str(uuid.uuid4())
+    digest = hashlib.sha256(run.encode()).hexdigest()
+    identity = {"BEES_TRAINING_BUILD_ID": digest, "BEES_TRAINING_RUN_ID": run,
+                "BEES_TRAINING_COMPATIBILITY_KEY": digest,
+                "BEES_TRAINING_ENVIRONMENT_ID": digest}
+    os.environ.update(identity)
+    options = copy.deepcopy(options)
+    options.checkpoint_settings.run_id = run
+    options.env_settings.seed = job["seed"]
+    options.env_settings.env_args = list(job["environment_args"])
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    secret = secrets.token_hex(32)
+    key = root / "token"
+    with key.open("x", encoding="ascii") as handle:
+        os.chmod(key, 0o600)
+        handle.write(secret + "\n")
+    broker = IsolatedElasticWanBroker(
+        ElasticWanOptions(max_actors=clients, min_actors=0, broker_port=port,
+                          worker_diagnostics=True),
+        options, secret, 0, threaded_mode=True, max_policy_lag=1)
+    processes = []
+    players = []
+    owners = []
+    targets = []
+    metrics = []
+    binaries = []
+    stop_file = root / "stop"
+    gpu_lock = root / "learner-gpu"
+    route = root / "route"
+    route.write_text("0\n", encoding="ascii")
+    drained = {}
+    drain_lock = threading.Lock()
+    drain_stop = threading.Event()
+    drain_error = []
+    drainer = None
+    monitor = BrokerClient("127.0.0.1", port, secret)
+    session = monitor.session()["session_id"]
+    control = broker.initialize_control({})
+    versions = {name: broker.publish_policy(name, policy)
+                for name, policy in policies.items()}
+    team = behavior.partition("?team=")[2]
+    if team in ("0", "1"):
+        broker.observe_learning_team(int(team))
+
+    def drain():
+        try:
+            while not drain_stop.is_set():
+                batches = broker.drain_current_batches(16)
+                if not batches:
+                    drain_stop.wait(0.002)
+                    continue
+                for batch in batches:
+                    if batch["policy_versions"] != versions or batch["control_epoch"] != control:
+                        raise RuntimeError("Fixed qualification cohort changed identity.")
+                    steps = sum(len(t.steps) for t in batch["trajectories"])
+                    if steps != batch["step_count"] or not broker.record_consumed_batch(batch):
+                        raise RuntimeError("Live qualification rejected an otherwise current batch.")
+                    broker.record_versioned_trajectory_consumed(batch["actor_id"], steps, 0)
+                    broker.record_ppo_trajectory_delivered(steps)
+                    with drain_lock:
+                        drained[batch["actor_id"]] = drained.get(batch["actor_id"], 0) + steps
+        except BaseException as exc:
+            drain_error.append(exc)
+
+    def health():
+        if drain_error:
+            raise RuntimeError("Live qualification drain failed") from drain_error[0]
+        if any(p.poll() is not None for p in processes + owners):
+            raise RuntimeError("A qualification actor or inference owner exited unexpectedly.")
+
+    def samples():
+        result = []
+        for filename in metrics:
+            try:
+                value = json.loads(filename.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return None
+            if value.get("env_resize_failed_target") is not None:
+                raise RuntimeError("Qualification actor rejected a resize: " +
+                                   str(value.get("env_resize_error")))
+            if type(value.get("completed_unity_steps_total")) is not int:
+                return None
+            result.append(value)
+        return result
+
+    def snapshot():
+        health()
+        rows = samples()
+        state = monitor.state(session, -1, -1, 0)
+        with drain_lock:
+            consumed = dict(drained)
+        return rows, state, consumed
+
+    def settled(expected, timeout=180):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            rows, state, _ = snapshot()
+            if rows and all(row["env_count"] == target and
+                            row["local_env_count"] == target and not row["resize_in_progress"] and
+                            row["completed_unity_steps_total"] > 0
+                            for row, target in zip(rows, expected)):
+                if state["remote_envs"] == sum(expected):
+                    return rows
+            time.sleep(0.1)
+        raise RuntimeError("Live qualification topology did not settle.")
+
+    def infer_stats():
+        values = []
+        for directory in owner_directories:
+            client = LocalInferenceClient(directory)
+            try:
+                values.append(client.request("stats"))
+            finally:
+                client.close()
+        return values
+
+    def phase(name, duration, work=None):
+        before, state_before, consumed_before = snapshot()
+        if before is None:
+            raise RuntimeError("Qualification actor telemetry unavailable.")
+        started = time.monotonic()
+        old_stats = infer_stats()
+        if work is not None:
+            result = work()
+        else:
+            result = None
+            deadline = started + duration
+            while time.monotonic() < deadline:
+                health()
+                time.sleep(min(0.25, max(0, deadline-time.monotonic())))
+        elapsed = time.monotonic()-started
+        after, state_after, consumed_after = snapshot()
+        new_stats = infer_stats()
+        if after is None or any(a["pid"] != b["pid"] or
+                a["completed_unity_steps_total"] < b["completed_unity_steps_total"]
+                for a,b in zip(after,before)):
+            raise RuntimeError("Qualification actor restarted during a measurement.")
+        steps = sum(consumed_after.values())-sum(consumed_before.values())
+        deltas = [a["completed_unity_steps_total"]-b["completed_unity_steps_total"]
+                  for a,b in zip(after,before)]
+        if steps <= 0 or min(deltas) <= 0:
+            raise RuntimeError("No sustained useful progress in qualification phase " + name)
+        report = {"component": "live_pipeline", "phase": name,
+                  "seconds": elapsed, "environments": state_after["remote_envs"],
+                  "consumed_experiences": steps, "experiences_per_second": steps/elapsed,
+                  "unity_completions_by_collector": deltas,
+                  "broker_backpressure": state_after["broker_backpressure_total"]-
+                                         state_before["broker_backpressure_total"],
+                  "inference": [{field: new[field]-old[field]
+                    for field in ("batches","requests","agents","forward_seconds","refusals","policy_loads")}
+                    for old,new in zip(old_stats,new_stats)]}
+        if result is not None:
+            report["disposable_ppo"] = result
+        print(json.dumps(report), flush=True)
+        return report
+
+    def resize(expected, desired):
+        # One collector at a time: prove another collector kept stepping while
+        # this one performed its real admission/retirement handshake.
+        for index, count in enumerate(desired):
+            if expected[index] == count:
+                continue
+            before = settled(expected)
+            started = time.monotonic()
+            atomic_write_text(targets[index], str(count)+"\n", encoding="ascii")
+            expected[index] = count
+            after = settled(expected)
+            deltas = [a["completed_unity_steps_total"]-b["completed_unity_steps_total"]
+                      for a,b in zip(after,before)]
+            if any(a["pid"] != b["pid"] or delta<0
+                   for a,b,delta in zip(after,before,deltas)):
+                raise RuntimeError("An actor restarted while resizing.")
+            print(json.dumps({"component":"live_resize", "collector":index,
+                "new_population":sum(expected),"seconds":time.monotonic()-started,
+                "unity_completions_by_collector":deltas,
+                "unaffected_progress_observed":any(delta>0 for i,delta in enumerate(deltas) if i!=index)}),
+                flush=True)
+
+    owner_directories = []
+    inherited = os.environ.copy()
+    inherited.pop("BEES_LEARNER_GPU_LOCK", None)
+
+    def start_owner(selector, borrowed=False):
+        directory = Path(tempfile.mkdtemp(prefix="bees-qual-gpu-", dir="/tmp"))
+        owner_directories.append(directory)
+        with (directory/"key").open("xb") as handle:
+            os.chmod(handle.name, 0o600)
+            handle.write(os.urandom(32))
+        child_env = inherited.copy()
+        child_env.pop("CUDA_VISIBLE_DEVICES", None)
+        # Parent may have selected the learner. Select the intended GPU
+        # explicitly using the ordinals verified before importing Torch.
+        child_env.update(selector)
+        if borrowed:
+            child_env.update({"BEES_INFERENCE_GPU_LOCK":str(gpu_lock),
+                              "BEES_INFERENCE_GPU_MEMORY_FRACTION":"0.10"})
+        process = subprocess.Popen([sys.executable,"-B",
+            str(Path(__file__).with_name("bees_wan_actor_worker.py")),
+            "--local-inference-owner",str(directory)],env=child_env,start_new_session=True)
+        owners.append(process)
+        deadline = time.monotonic()+90
+        while not (directory/"inference.sock").exists():
+            health()
+            if time.monotonic()>=deadline:
+                raise RuntimeError("Qualification inference owner did not start.")
+            time.sleep(0.1)
+        return directory
+
+    try:
+        if selectors:
+            primary = start_owner(selectors[-1])
+            overflow = start_owner(selectors[0], borrowed=True) if len(selectors)==2 else None
+        else:
+            primary = overflow = None
+        per, extra = divmod(populations[0], clients)
+        expected = [per+int(i<extra) for i in range(clients)]
+        for index, count in enumerate(expected):
+            actor_root = root / ("actor-"+str(index))
+            actor_root.mkdir(mode=0o700)
+            actor_port, lock = reserve_base_port(root, run+"-"+str(index),64)
+            player = StagedUnityPlayer(Path(job["game_binary"]), actor_root)
+            players.append((player,lock))
+            binary = player.start(job["game_payload_sha256"])
+            binaries.append((binary,actor_port))
+            target = actor_root/"target"
+            target.write_text(str(count)+"\n",encoding="ascii")
+            targets.append(target)
+            metric = actor_root/"throughput.json"
+            metrics.append(metric)
+            child_env = inherited.copy()
+            child_env.update({"BEES_TRAINING_LOG_DIR":str(actor_root),
+                "BEES_TRAINING_STOP_FILE":str(stop_file),
+                "BEES_TRAINING_THROUGHPUT_FILE":str(metric),
+                "BEES_TRAINING_WORKER_ENVS_FILE":str(target),
+                "HIP_VISIBLE_DEVICES":"","ROCR_VISIBLE_DEVICES":"","CUDA_VISIBLE_DEVICES":""})
+            if primary:
+                child_env["BEES_LOCAL_INFERENCE_DIRECTORY"]=str(primary)
+            if overflow:
+                child_env.update({"BEES_LOCAL_INFERENCE_OVERFLOW":str(overflow),
+                    "BEES_LOCAL_INFERENCE_ROUTE":str(route),
+                    "BEES_LOCAL_INFERENCE_COLLECTOR_INDEX":str(index)})
+            processes.append(subprocess.Popen([sys.executable,"-B",
+                str(Path(__file__).with_name("bees_elastic_wan_actor_worker.py")),
+                "--actor-key",run+"-"+str(index),"--envs",str(count),
+                "--broker-host","127.0.0.1","--broker-port",str(port),
+                "--auth-token-file",str(key),"--env",str(binary),
+                "--local-base-port",str(actor_port),"--torch-device","cpu",
+                "--torch-threads","1"],env=child_env,start_new_session=True))
+        drainer=threading.Thread(target=drain,daemon=True,name="qualification-consumer")
+        drainer.start()
+        settled(expected)
+        for population in populations:
+            per, extra = divmod(population,clients)
+            desired = [per+int(i<extra) for i in range(clients)]
+            resize(expected,desired)
+            phase("primary-only",seconds)
+            if overflow:
+                # Trial both device owners without changing the simulation topology.
+                atomic_write_text(route,str(max(1,clients//2))+"\n",encoding="ascii")
+                time.sleep(5)
+                phase("dual-inference",seconds)
+                if disposable_ppo:
+                    # PPO is run on the learner device, while collectors use
+                    # the identical shared-snapshot inference path.
+                    def update():
+                        policy=_build_template_policy(behavior,specs[behavior],options,42)
+                        policy.load_weights(policies[behavior].get_weights())
+                        work=root/("ppo-"+str(population))
+                        work.mkdir(mode=0o700)
+                        os.environ["BEES_LEARNER_GPU_LOCK"]=str(gpu_lock)
+                        try:
+                            return ppo(work,options,behavior,specs[behavior],policy,records)
+                        finally:
+                            os.environ.pop("BEES_LEARNER_GPU_LOCK",None)
+                    phase("dual-inference-with-disposable-ppo",0,work=update)
+                atomic_write_text(route,"0\n",encoding="ascii")
+                time.sleep(5)
+        # Exercise retirement even when the requested sweep was increasing.
+        per,extra=divmod(populations[0],clients)
+        resize(expected,[per+int(i<extra) for i in range(clients)])
+        phase("returned-to-initial-population",seconds)
+    finally:
+        stop_file.touch()
+        for process in processes:
+            try:
+                process.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+        drain_stop.set()
+        if drainer is not None:
+            drainer.join(timeout=10)
+        monitor.close()
+        try:
+            broker.close()
+        finally:
+            for process in owners:
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+            for binary,actor_port in binaries:
+                _terminate_detached_actor_unity(binary,actor_port,reason="live qualification",port_count=64)
+            for player,lock in players:
+                try:
+                    player.close()
+                finally:
+                    lock.close()
+            import shutil
+            for directory in owner_directories:
+                shutil.rmtree(directory,ignore_errors=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--job", type=Path, required=True)
     parser.add_argument("--capture-experiences", type=int, default=2048)
     parser.add_argument("--clients", type=int, default=4)
     parser.add_argument("--repeats", type=int, default=4)
+    parser.add_argument("--live-populations", type=int, nargs="+", default=[],
+                        help="Total environments per live fixed-policy qualification phase.")
+    parser.add_argument("--live-seconds", type=int, default=60)
     parser.add_argument("--disposable-ppo", action="store_true",
                         help="Execute one real update on throwaway weights, never save it.")
     args = parser.parse_args()
     if not 128<=args.capture_experiences<=65536 or not 1<=args.clients<=8 or not 1<=args.repeats<=32:
         parser.error("Invalid qualification sample size.")
+    if args.live_populations and (args.clients<2 or not all(args.clients<=n<=64*args.clients for n in args.live_populations)
+                                 or not 10<=args.live_seconds<=600):
+        parser.error("Invalid live qualification population or duration.")
     limit_threads()
     # Qualification must never publish into an inherited live job.
     for key in tuple(os.environ):
         if key.startswith(("BEES_HUB_", "BEES_TRAINING_", "BEES_LOCAL_INFERENCE_",
                            "BEES_LEARNER_GPU_", "BEES_INFERENCE_GPU_", "BEES_CAPACITY_TRIAL_")):
             os.environ.pop(key)
+    job = json.loads(args.job.read_text(encoding="utf-8"))
+    selectors = gpu_selectors(job) if args.live_populations and job["device"]=="cuda" else []
+    if args.disposable_ppo and job["device"]!="cuda":
+        parser.error("Disposable PPO qualification requires a GPU job.")
+    if selectors and args.disposable_ppo:
+        os.environ.pop("CUDA_VISIBLE_DEVICES",None)
+        os.environ.update(selectors[0])
     import yaml
     from mlagents.trainers.settings import RunOptions
     from mlagents.plugins.trainer_type import register_trainer_plugins
     from experiment_hub_bees_native_train import freeze_trainer
     register_trainer_plugins()
-    job = json.loads(args.job.read_text(encoding="utf-8"))
     with tempfile.TemporaryDirectory(prefix="bees-pipeline-qualification-") as directory:
         root = Path(directory).resolve()
         trainer_file = freeze_trainer(job, root)
@@ -306,7 +694,10 @@ def main():
         behavior, specs, policies, records = capture(root, job, options, args.capture_experiences)
         print(json.dumps(transport(options, behavior, specs[behavior], policies[behavior], records,
                                    args.clients, args.repeats)), flush=True)
-        if args.disposable_ppo:
+        if args.live_populations:
+            live_pipeline(root,job,options,behavior,specs,policies,records,
+                          args.live_populations,args.clients,args.live_seconds,selectors,args.disposable_ppo)
+        if args.disposable_ppo and len(selectors)!=2:
             print(json.dumps(ppo(root, options, behavior, specs[behavior], policies[behavior], records)), flush=True)
     return 0
 
