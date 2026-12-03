@@ -792,17 +792,12 @@ class ElasticActorSession(worker.ActorSession):
         # The next iteration fetches the now-current exact version cohort.
         if not super()._synchronize_state(require_policy=require_policy):
             return False
-        if self._capacity_registration_pending:
-            registered = self._register_current_capacity()
-            if registered and self._downscale_registration_pending:
-                self._downscale_registration_pending = False
-                self._report_env_count_changed()
-                self._write_throughput_metrics(force=True)
-                print(
-                    f"[Bees WAN actor] registered reduced capacity at {self.env_count} envs "
-                    "after central state resynchronization.",
-                    flush=True,
-                )
+        if self._downscale_registration_pending:
+            # Synchronization can race a retiring worker's last upload.
+            # Use the same range-drain gate as ordinary reconciliation.
+            self._finish_pending_downscale_registration()
+        elif self._capacity_registration_pending:
+            self._register_current_capacity()
         state = self.client.state(
             self.session_id,
             self.policy_epoch,
