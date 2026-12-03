@@ -10020,7 +10020,7 @@ fn choose_generated_freeplay(
         let (fleet, baseline, progress) = owned.take().ok_or_else(|| invalid("owned FreePlay roster is missing"))?;
         let squad_limit = starting.map_or(unity_freeplay::LEGACY_FREEPLAY_SQUAD_SIZE,
             unity_freeplay::StockStartingSettings::squad_limit);
-        let Some(fleet) = fleet.choose_fleet(baseline, &progress, side, supply, squad_limit, stock, queen, &catalog)?
+        let Some(fleet) = fleet.choose_fleet(Some((baseline, &progress)), side, supply, squad_limit, stock, queen, &catalog)?
             else { return Ok(None); };
         Some(fleet)
     } else if let Some(starting) = starting {
@@ -11240,7 +11240,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                 )
             })()
         } else if training_fleet {
-            fleet_training::choose_and_train(save_root, &saved_fleet_sources)
+            fleet_training::choose_and_train(save_root, &saved_fleet_sources, freeplay_access.as_ref())
         } else if inspecting_fleet_training {
             fleet_training::inspect_training_jobs(save_root)
         } else if benchmarking_fleet {

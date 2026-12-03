@@ -13,7 +13,7 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-use bees_host::presentation::{select_library, BattleMenuRow};
+use bees_host::presentation::{select_library, select_library_list, show_library_notice, BattleMenuRow};
 use bees_host::scene_builder::{NativeAuthoredEntity, NativeAuthoredShip};
 use bees_host::ship_specials::NativeAuthoredShipSpecial;
 use bees_host::unity_scene_snapshot::{NativeLevelLayout, NativePhysicalScene, NativeSourceSquad};
@@ -380,6 +380,7 @@ impl FrozenTrainingBattle {
     fn choose(
         save_root: &Path, level: &super::SavedFreeplayLevel,
         fleets: &[&super::recorded_library::RecordedBattle],
+        access: Option<&super::FreeplayRosterAccess<'_>>,
     ) -> Result<Option<Self>, Box<dyn Error>> {
         let source = super::verify_saved_freeplay_level(save_root, level)?;
         let bytes = fs::read(&source)?;
@@ -396,13 +397,48 @@ impl FrozenTrainingBattle {
             run: serde_json::from_slice(&bytes)?,
         };
         draft.detach_owned_fleet();
+        let mut owned_side = None;
+        if let Some(access) = access.filter(|access|
+            run.episodes_per_world == 1 && access.unlocked.iter().any(|&unlocked| unlocked))
+        {
+            let options = [
+                BattleMenuRow { title: "Use the saved fleets", status: "", unlocked: true },
+                BattleMenuRow { title: "Select from my Bee fleet", status: "", unlocked: access.unlocked[0] },
+                BattleMenuRow { title: "Select from my Human fleet", status: "", unlocked: access.unlocked[1] },
+            ];
+            let mut selected = 0;
+            loop {
+                let Some(choice) = select_library_list("Training fleets", &options, &mut selected, false)?
+                    else { return Ok(None); };
+                if choice == 0 { break; }
+                let side = choice as i32;
+                let prepared = {
+                    let root = save_root.join("battles").join(super::SAVED_FREEPLAY_ROSTER_GAME_ID);
+                    let _writer = super::battle_catalog::CampaignWriterLease::acquire(&root)?;
+                    super::unity_freeplay::choose_owned_training_deployment(&draft, access, side)?
+                };
+                match prepared {
+                    Some(super::SavedFreeplaySelection::Variant(rebuilt)) => {
+                        draft = rebuilt;
+                        owned_side = Some(side);
+                        break;
+                    }
+                    Some(super::SavedFreeplaySelection::Cancelled) => continue,
+                    _ => show_library_notice("No owned fleet can deploy", &[
+                        "Choose the saved fleets or try the other faction.".to_owned(),
+                    ])?,
+                }
+            }
+        }
         let Some(edited) = super::choose_freeplay_rosters(
             &mut draft, &level.name, fleets, super::FreeplayRosterUse::Training,
         )? else { return Ok(None); };
         let started = std::time::Instant::now();
+        let run: super::RunConfig = serde_json::from_value(draft.run.clone())?;
         freeze_freeplay_roster(&mut draft, &run)?;
         println!("{}", json!({
-            "kind": "native_training_freeplay_roster_frozen", "edited": edited,
+            "kind": "native_training_freeplay_roster_frozen", "edited": edited || owned_side.is_some(),
+            "owned_fleet_side": owned_side,
             "freeze_wall_seconds": started.elapsed().as_secs_f64(),
         }));
         let super::SavedFreeplayVariant { run: mut document, mut assets } = draft;
@@ -997,6 +1033,7 @@ fn new_training_job(save_root: &Path) -> io::Result<(PathBuf, String)> {
 /// the native window does not make the game a checkpoint writer or owner.
 pub(super) fn choose_and_train(
     save_root: &Path, fleets: &[&super::recorded_library::RecordedBattle],
+    access: Option<&super::FreeplayRosterAccess<'_>>,
 ) -> Result<(), Box<dyn Error>> {
     let mut battles = archived_battles(save_root)?;
     battles.extend(archived_freeplay(save_root)?);
@@ -1019,7 +1056,7 @@ pub(super) fn choose_and_train(
     let battle = &battles[index];
     let source_kind = battle.source_kind();
     let frozen = if let Some(level) = &battle.freeplay {
-        let Some(frozen) = FrozenTrainingBattle::choose(save_root, level, fleets)? else { return Ok(()); };
+        let Some(frozen) = FrozenTrainingBattle::choose(save_root, level, fleets, access)? else { return Ok(()); };
         Some(frozen)
     } else {
         None
