@@ -253,8 +253,6 @@ struct ShipProof {
 
 struct SquadProof {
     sightings: usize,
-    matching_settings: bool,
-    should_chase: bool,
     common_offsets: HashMap<i64, [f32; 2]>,
 }
 
@@ -455,12 +453,11 @@ impl FleetBaseline {
                     }
                 }
                 let proof = source_squads.entry(id).or_insert_with(|| SquadProof {
-                    sightings: 0, matching_settings: true, should_chase: squad.should_chase,
+                    sightings: 0,
                     common_offsets: offsets.clone(),
                 });
                 proof.sightings += 1;
                 proof.common_offsets.retain(|id, offset| offsets.get(id) == Some(&*offset));
-                proof.matching_settings &= proof.should_chase == squad.should_chase;
             }
         }
         let initial_ships = fleet.len();
@@ -542,9 +539,7 @@ impl FleetBaseline {
                     let stays_in_squad = owns_saved_slot && source.is_some_and(|source|
                         source.authored_at_destination && source.moving_from_squad.is_none() &&
                             source.movable && source.saved_slot_differs);
-                    if restore_owned && (placed_through_ownership || stays_in_squad) &&
-                        proof.is_none_or(|proof| proof.matching_settings)
-                    {
+                    if restore_owned && (placed_through_ownership || stays_in_squad) {
                         placements.push(NativeSavedShipPlacement {
                             fleet_ship_id: ship.fleet_id,
                             offset: [ship.offset.x, ship.offset.y],
@@ -569,14 +564,14 @@ impl FleetBaseline {
                 }
                 unmatched_placements += 1;
             }
-            let tactics = if deployable && proof.is_none_or(|proof| proof.matching_settings) {
+            let tactics = if deployable {
                 let registry = &bees_hivemind::protocol::SHOOTING_STRATEGIES;
                 let shooting_strategy_id = registry.iter().position(|name|
                     *name == squad.chosen_shooting_strategy.as_str())
                     .ok_or_else(|| invalid("unrecognized Unity saved shooting strategy"))? as u8 + 1;
                 Some(NativeSavedSquadTactics {
                     side, saved_squad_id: squad.id, shooting_strategy_id,
-                    should_chase: proof.is_some_and(|proof| proof.should_chase),
+                    should_chase: None,
                     cease_fire: squad.cease_fire,
                     match_speed: Some(squad.is_matching_speed), color_setting: Some(squad.color.setting()?),
                     formation: None, placements: (!placements.is_empty()).then_some(placements),

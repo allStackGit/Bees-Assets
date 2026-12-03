@@ -228,7 +228,7 @@ pub struct NativeTacticsMenuRow {
     pub side: i32,
     pub saved_squad_id: i64,
     pub shooting_strategy_id: u8,
-    pub should_chase: bool,
+    pub should_chase: Option<bool>,
     pub cease_fire: bool,
     pub match_speed: bool,
     pub color_setting: NativeSquadColorSetting,
@@ -246,7 +246,7 @@ pub enum NativeBattleMenuAction {
     NameSquad { side: i32, saved_squad_id: i64, name: String },
     NameFleetShip { side: i32, fleet_ship_id: i64, name: String },
     Tactics { side: i32, saved_squad_id: i64,
-        shooting_strategy_id: u8, should_chase: bool, cease_fire: bool,
+        shooting_strategy_id: u8, should_chase: Option<bool>, cease_fire: bool,
         match_speed: bool, color_setting: NativeSquadColorSetting,
         formation: NativeSavedSquadFormation,
         placements: Vec<NativeSavedShipPlacement> },
@@ -1220,7 +1220,7 @@ fn select_battle_inner(
     let mut show_tactics = false;
     let mut tactic_edit_index: Option<usize> = None;
     let mut tactic_strategy = 1_u8;
-    let mut tactic_chase = false;
+    let mut tactic_chase = None;
     let mut tactic_cease_fire = false;
     let mut tactic_match_speed = false;
     let mut tactic_color = NativeSquadColorSetting::Inherit;
@@ -1657,7 +1657,7 @@ fn select_battle_inner(
                 else if show_tactics { tactics_rows.len() }
                 else { shop_rows.len() };
             let choose = |index: usize, edit_index: Option<usize>,
-                          strategy: u8, chase: bool, cease_fire: bool,
+                          strategy: u8, chase: Option<bool>, cease_fire: bool,
                           match_speed: bool, color_setting: NativeSquadColorSetting,
                           formation: NativeSavedSquadFormation,
                           placements: &[NativeSavedShipPlacement]| {
@@ -1824,7 +1824,11 @@ fn select_battle_inner(
                         }
                     }
                     if !placing_ship && window.is_key_pressed(Key::C, KeyRepeat::No) {
-                        tactic_chase = !tactic_chase;
+                        tactic_chase = match tactic_chase {
+                            None => Some(true),
+                            Some(true) => Some(false),
+                            Some(false) => None,
+                        };
                     }
                     if !placing_ship && window.is_key_pressed(Key::V, KeyRepeat::No) {
                         tactic_cease_fire = !tactic_cease_fire;
@@ -2065,7 +2069,11 @@ fn select_battle_inner(
                         u16::from(formation.clockwise_quarters) * 90,
                         if formation.mirrored { " mirrored" } else { "" },
                         formation.translation[0], formation.translation[1],
-                        row.title, name, if chase { "on" } else { "off" },
+                        row.title, name, match chase {
+                            Some(true) => "on",
+                            Some(false) => "off",
+                            None => "mission default",
+                        },
                         if cease { "hold" } else { "auto" },
                         if match_speed { "matched" } else { "normal" }, color)
                 } else { String::new() };
@@ -2094,7 +2102,7 @@ fn select_battle_inner(
                 }, 1, MUTED);
             if show_tactics {
                 text::draw_centered(&mut pixels, WIDTH, 464,
-                    "C chase V fire M speed | R color H RGB | Enter saves the entire layout", 1, MUTED);
+                    "C cycle chase | V fire M speed | R color H RGB | Enter saves", 1, MUTED);
             }
             window.update_with_buffer(&pixels, WIDTH, HEIGHT)?;
             continue;

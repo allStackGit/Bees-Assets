@@ -2253,7 +2253,7 @@ const USAGE: &str = "Usage: bees [play|run|serve] <run.json> [--output-dir <new-
        bees squad-duplicate <catalog.json> --output-dir <battle-runs> --side <n> --template <saved-id>
        bees squad-delete <catalog.json> --output-dir <battle-runs> --side <n> --squad <saved-id>
        bees squad-name <catalog.json> --output-dir <battle-runs> --side <n> --squad <saved-id> --name <printable-name>
-       bees tactics <catalog.json> --output-dir <battle-runs> --side <n> --squad <saved-id> --shooting <1-40> --chase <true|false> --cease-fire <true|false> [--match-speed <true|false>] [--color <inherit|clear|RRGGBB>] [--formation <kind[:width[:rotation[:mirror[:dx:dy]]]]>] [--place-ship <fleet-id:x:y>]... [--clear-placements]
+       bees tactics <catalog.json> --output-dir <battle-runs> --side <n> --squad <saved-id> --shooting <1-40> --chase <true|false|inherit> --cease-fire <true|false> [--match-speed <true|false>] [--color <inherit|clear|RRGGBB>] [--formation <kind[:width[:rotation[:mirror[:dx:dy]]]]>] [--place-ship <fleet-id:x:y>]... [--clear-placements]
        Unity resume outcome files map zero-based Unity levels to "victory" or "defeat".
   play  Open the native battle window (requires the client feature)
   serve  Host headless authenticated multiplayer with deterministic input recording
@@ -3312,8 +3312,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         let shooting_strategy_id: u8 = args.next().ok_or_else(|| invalid(USAGE))?
             .to_string_lossy().parse()?;
         if args.next().is_none_or(|flag| flag != "--chase") { return Err(invalid(USAGE).into()); }
-        let should_chase: bool = args.next().ok_or_else(|| invalid(USAGE))?
-            .to_string_lossy().parse()?;
+        let chase = args.next().ok_or_else(|| invalid(USAGE))?;
+        let should_chase = match chase.to_string_lossy().as_ref() {
+            "inherit" => None,
+            value => Some(value.parse::<bool>()?),
+        };
         if args.next().is_none_or(|flag| flag != "--cease-fire") { return Err(invalid(USAGE).into()); }
         let cease_fire: bool = args.next().ok_or_else(|| invalid(USAGE))?
             .to_string_lossy().parse()?;
@@ -6611,7 +6614,7 @@ fn run_duplicate_saved_squad(
     let copied_tactics = vec![NativeSavedSquadTactics {
         side, saved_squad_id: new_id,
         shooting_strategy_id: squad.shooting.id,
-        should_chase: squad.should_chase,
+        should_chase: Some(squad.should_chase),
         cease_fire: squad.cease_fire.unwrap_or(false),
         match_speed: Some(squad.matching_speed.is_some()),
         color_setting: Some(match squad.custom_color_rgb {
@@ -12320,7 +12323,7 @@ fn run_campaign_game_menu(
                                 .or_insert(NativeSavedSquadTactics {
                                     side: squad.side, saved_squad_id: saved_id,
                                     shooting_strategy_id: squad.shooting.id,
-                                    should_chase: squad.should_chase, cease_fire,
+                                    should_chase: None, cease_fire,
                                     match_speed: Some(squad.matching_speed.is_some()),
                                     color_setting: None,
                                     formation: None,

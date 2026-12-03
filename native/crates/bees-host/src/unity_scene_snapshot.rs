@@ -1672,7 +1672,10 @@ pub struct NativeSavedSquadTactics {
     pub side: i32,
     pub saved_squad_id: i64,
     pub shooting_strategy_id: u8,
-    pub should_chase: bool,
+    /// A Unity SavedSquad does not persist its current Chase setting.
+    /// None keeps the current mission's authored command behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub should_chase: Option<bool>,
     pub cease_fire: bool,
     /// None in older campaign receipts preserves the authored starting
     /// speed state. Explicit true/false adopts the saved player preference.
@@ -2391,7 +2394,9 @@ impl NativePhysicalScene {
                 id: entry.shooting_strategy_id,
                 name: bees_hivemind::protocol::SHOOTING_STRATEGIES[index],
             };
-            squad.should_chase = entry.should_chase;
+            if let Some(should_chase) = entry.should_chase {
+                squad.should_chase = should_chase;
+            }
             squad.cease_fire = Some(entry.cease_fire);
             match entry.color_setting {
                 Some(NativeSquadColorSetting::Clear) =>
