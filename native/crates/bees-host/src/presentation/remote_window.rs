@@ -636,8 +636,11 @@ struct RemotePose {
 #[derive(Default)]
 struct RemoteVisual {
     previous: HashMap<(u8, i64), RemotePose>,
+    next_previous: HashMap<(u8, i64), RemotePose>,
     began: Option<Instant>,
     duration: Duration,
+    same_tick_snapshots: u64,
+    interpolation_rebases: u64,
     fog: OnceCell<FogVisibility>,
     fog_pointer_queries: Cell<u64>,
     fog_pointer_blocked: Cell<u64>,
@@ -647,36 +650,53 @@ struct RemoteVisual {
 impl RemoteVisual {
     fn snapshot(&mut self, previous: Option<&Value>, next: &Value) -> bool {
         self.fog.take();
-        self.previous.clear();
-        self.began = None;
-        let Some(previous) = previous else { return false };
-        if previous["world_id"] != next["world_id"] ||
-            previous["episode_revision"] != next["episode_revision"] {
+        let same_episode = previous.filter(|state| state["world_id"] == next["world_id"] &&
+            state["episode_revision"] == next["episode_revision"]);
+        let pair = same_episode.and_then(|state| {
+            let delta = next["tick"].as_u64()?.checked_sub(state["tick"].as_u64()?)?;
+            (delta <= 60).then_some((state, delta))
+        });
+        let Some((previous, delta)) = pair else {
+            self.previous.clear();
+            self.began = None;
+            return false;
+        };
+        if delta == 0 {
+            // Command and pause updates replace the displayed state but
+            // do not create a new physical interval or snap its poses.
+            self.same_tick_snapshots += 1;
             return false;
         }
-        let Some(from) = previous["tick"].as_u64() else { return false };
-        let Some(to) = next["tick"].as_u64() else { return false };
-        let Some(delta) = to.checked_sub(from).filter(|&ticks| ticks > 0 && ticks <= 60)
-        else { return false };
         let Some(dt) = next["fixed_step_seconds"].as_f64()
-            .filter(|dt| dt.is_finite() && *dt > 0.0) else { return false };
-        let seconds = (delta as f64 * dt).min(0.30);
-        if seconds < 0.005 || seconds > 0.30 { return false; }
-        self.duration = Duration::from_secs_f64(seconds);
+            .filter(|dt| dt.is_finite() && *dt > 0.0) else {
+                self.previous.clear();
+                self.began = None;
+                return false;
+            };
+        let speed = next["game_speed"].as_f64()
+            .filter(|speed| speed.is_finite() && *speed > 0.0).unwrap_or(1.0);
+        let began = Instant::now();
+        let fraction = self.fraction_at(began);
+        self.interpolation_rebases += u64::from(fraction < 1.0);
         for (kind, field) in [(0, "ships"), (1, "projectiles"), (2, "obstacles"),
             (3, "asteroid_pieces")] {
             for item in previous[field].as_array().into_iter().flatten() {
                 if let (Some(id), Some(position)) =
-                    (item["id"].as_i64(), position(item)) {
-                    self.previous.insert((kind, id), RemotePose {
+                    (item["id"].as_i64(), self.position(item, kind, fraction)) {
+                    let rotation = item["rotation"].as_f64().filter(|value| value.is_finite())
+                        .map(|_| self.heading_for(item, kind, fraction))
+                        .filter(|value| value.is_finite());
+                    self.next_previous.insert((kind, id), RemotePose {
                         position,
-                        rotation: item["rotation"].as_f64().map(|degrees| degrees as f32)
-                            .filter(|value| value.is_finite()),
+                        rotation,
                     });
                 }
             }
         }
-        self.began = Some(Instant::now());
+        std::mem::swap(&mut self.previous, &mut self.next_previous);
+        self.next_previous.clear();
+        self.duration = Duration::from_secs_f64((delta as f64 * dt / speed).clamp(0.005, 0.30));
+        self.began = Some(began);
         true
     }
 
@@ -704,8 +724,12 @@ impl RemoteVisual {
     }
 
     fn fraction(&self) -> f32 {
+        self.fraction_at(Instant::now())
+    }
+
+    fn fraction_at(&self, now: Instant) -> f32 {
         let Some(began) = self.began else { return 1.0 };
-        (began.elapsed().as_secs_f32() / self.duration.as_secs_f32())
+        (now.saturating_duration_since(began).as_secs_f32() / self.duration.as_secs_f32())
             .clamp(0.0, 1.0)
     }
 
@@ -6278,6 +6302,8 @@ pub fn connect_remote_with_trust(
             peer.metrics.frames_rendered as f64 / session_seconds
         } else { 0.0 },
         "snapshot_pairs_interpolated":peer.metrics.snapshot_pairs_interpolated,
+        "same_tick_snapshots":peer.visual.same_tick_snapshots,
+        "interpolation_rebases":peer.visual.interpolation_rebases,
         "interpolated_draw_frames":peer.metrics.interpolated_draw_frames,
         "ship_sprite_draws":peer.metrics.ship_sprite_draws,
         "ship_animated_sprite_draws":peer.metrics.ship_animated_sprite_draws,
