@@ -1779,7 +1779,7 @@ document.addEventListener('DOMContentLoaded', () => {
         panel.id='hub-bees-wan-group';
         panel.className='hub-standalone';
         panel.innerHTML='<h4>Bees Unity — distributed WAN training</h4>'+
-            '<p class="muted">Reserve one authoritative MA-POCA learner and 1–8 independently leased Linux Unity actors. '+
+            '<p class="muted">Reserve one authoritative MA-POCA learner and 1–64 independently leased Unity actors. '+
             'Actors can own a private Tailnet SSH forward when enrolled for it; otherwise install a private loopback forward before Start. '+
             'Reserving does not start any workload.</p>'+
             '<div class="hub-controls">'+
@@ -1879,7 +1879,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     function addBeesWanActor() {
         const parent=$('hub-bees-wan-actors');
-        if(parent.children.length>=8)return;
+        if(parent.children.length>=64)return;
         const row=document.createElement('div');
         row.className='hub-pipeline-stage';
         row.innerHTML='<label>Remote machine <select class="hub-bees-wan-machine"></select></label>'+
@@ -1908,7 +1908,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if(panel.hidden)return;
         const configs=(state?.configurations||[]).filter(c=>
             c.project_id==='bees_native'&&Number.isSafeInteger(c.parameters?.wan_actors)&&
-            c.parameters.wan_actors>=1&&c.parameters.wan_actors<=8);
+            c.parameters.wan_actors>=1&&c.parameters.wan_actors<=64);
         const selected=$('hub-bees-wan-config'),previous=selected.value;
         refreshSelectOptions(selected,configs.map(c=>
             new Option(c.name+' · '+c.parameters.wan_actors+' WAN actors',c.id)));
@@ -1949,7 +1949,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if(actors.some(machine=>machine.id===value))input.value=value;
         }
         $('hub-bees-wan-add').disabled=
-            $('hub-bees-wan-actors').children.length>=8;
+            $('hub-bees-wan-actors').children.length>=64;
         $('hub-bees-wan-reserve').disabled=
             !config||!learner.value||!actors.length;
         $('hub-bees-wan-auto').disabled=!config||!learner.value||actors.length<config.parameters.wan_actors;
