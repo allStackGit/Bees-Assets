@@ -1002,6 +1002,23 @@ def collect_benchmark(evaluation_root: Path, report_file: Path, job: dict,
         **results,
     }
 
+def leased_vram_ratio(pcis):
+    # Read physical-device counters rather than opening a HIP context in
+    # the supervisor. Each PCI ID has already been verified against the lease.
+    ratios = []
+    for pci in pcis:
+        device = Path("/sys/bus/pci/devices") / pci
+        try:
+            total = int((device / "mem_info_vram_total").read_text())
+            used = int((device / "mem_info_vram_used").read_text())
+        except (OSError, ValueError):
+            return None
+        if total <= 0 or not 0 <= used <= total:
+            return None
+        ratios.append(used / total)
+    return max(ratios, default=0.0)
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--job",required=True)
@@ -1010,9 +1027,11 @@ def main():
     job=inspect_job(Path(args.job).absolute())
     learner_gpu_env = {}
     collector_gpu_env = {}
+    leased_pcis = []
     if job["device"]=="cuda":
         expected = job["expected_gpu_pci"]
         ids = expected if isinstance(expected, list) else [expected]
+        leased_pcis = ids
         verifier = Path(job["training_script"]).with_name("experiment_hub_tinybrains_rocm_verify.py")
         def probe_gpu(pcis, selector=None):
             # Use a short-lived interpreter: the supervisor must not keep a
@@ -1231,7 +1250,8 @@ def main():
     adaptive_targets=[]
     adaptive_state={"baseline":None,"best_rate":None,"best_count":None,
                     "settled":False,"deadline":0.0,"last_resize":0.0,
-                    "memory_samples":{},"peak_ratio":0.0,"retry_at":0.0}
+                    "memory_samples":{},"peak_ratio":0.0,"peak_vram":0.0,
+                    "vram_warning":False,"retry_at":0.0}
     stopped=False
     target_stop_sha=None
     ignore_stop_marker=False
@@ -1341,6 +1361,15 @@ def main():
         except (OSError,ValueError,KeyError,StopIteration,ZeroDivisionError,RuntimeError):
             return
         count=sum(targets)
+        vram_ratio=leased_vram_ratio(leased_pcis)
+        if vram_ratio is None:
+            if not state["vram_warning"]:
+                print("[Bees adaptive collectors] GPU memory telemetry unavailable; "
+                      "automatic environment expansion paused.",file=sys.stderr,flush=True)
+                state["vram_warning"]=True
+        elif state["vram_warning"]:
+            state["vram_warning"]=False
+            print("[Bees adaptive collectors] GPU memory telemetry restored.",flush=True)
         stable=all(sample.get("env_count")==target for sample,target in zip(samples,targets))
         def set_count(total,reason):
             total=max(collectors,min(64*collectors,total))
@@ -1351,7 +1380,7 @@ def main():
                 tmp=path.with_suffix(".tmp")
                 tmp.write_text(str(per+int(index<extra))+"\n",encoding="ascii")
                 os.replace(tmp,path)
-            state.update(baseline=None,deadline=now+30,last_resize=now,peak_ratio=0.0)
+            state.update(baseline=None,deadline=now+30,last_resize=now,peak_ratio=0.0,peak_vram=0.0)
             print(f"[Bees adaptive collectors] {count}->{total} environments: {reason}",flush=True)
         # Do not wait for a measurement window while nearing the hard RAM
         # limit. Reconcile the actual actor counts before further expansion.
@@ -1359,13 +1388,22 @@ def main():
             set_count(max(collectors,count*3//4),"memory headroom")
             state.update(best_rate=None,best_count=None,settled=False)
             return
+        # Roll back a GPU-memory-heavy trial before waiting for its full
+        # throughput window. Do not repeatedly shrink a known baseline:
+        # resident model/allocator memory may not depend on environment count.
+        if (vram_ratio is not None and vram_ratio>=0.95 and
+            state["best_count"] is not None and state["best_count"]<count and
+            now-state["last_resize"]>=15):
+            state.update(settled=True,retry_at=now+600)
+            set_count(state["best_count"],"leased GPU memory headroom")
+            return
         if any(sample.get("env_resize_failed_target")==target for sample,target in zip(samples,targets)):
             state.update(settled=True,retry_at=now+600)
             if state["best_count"] is not None and state["best_count"]!=count:
                 set_count(state["best_count"],"actor rejected resize")
             return
         if not stable:
-            state.update(baseline=None,peak_ratio=0.0)
+            state.update(baseline=None,peak_ratio=0.0,peak_vram=0.0)
             return
         if now<state["deadline"]:
             return
@@ -1375,8 +1413,12 @@ def main():
             # Re-measure the current topology because model progress, remote
             # actor rates, and other resource demands can change.
             state.update(settled=False,best_rate=None,best_count=None,
-                         baseline=None,peak_ratio=0.0)
+                         baseline=None,peak_ratio=0.0,peak_vram=0.0)
+        if vram_ratio is None:
+            state.update(baseline=None,peak_ratio=0.0,peak_vram=0.0)
+            return
         state["peak_ratio"]=max(state["peak_ratio"],memory_ratio)
+        state["peak_vram"]=max(state["peak_vram"],vram_ratio)
         if state["baseline"] is None:
             state["baseline"]=(now,progress.steps,usage,updates,busy)
             return
@@ -1389,7 +1431,8 @@ def main():
         update_rate=(updates-start_updates)/elapsed
         optimizer_busy=max(0.0,(busy-start_busy)/elapsed)
         peak=state["peak_ratio"]
-        state.update(baseline=None,peak_ratio=0.0)
+        peak_vram=state["peak_vram"]
+        state.update(baseline=None,peak_ratio=0.0,peak_vram=0.0)
         if rate<=0 or utilization<0 or update_rate<0:
             return
         # Measure peak memory at each stable topology; estimate marginal RAM
@@ -1404,14 +1447,16 @@ def main():
         best=state["best_rate"]
         print(f"[Bees adaptive sample] envs={count} learner_sps={rate:.2f} "
               f"updates_per_hour={update_rate*3600:.2f} cpu={utilization:.1%} "
-              f"optimizer_busy={optimizer_busy:.1%} peak_ram={peak:.1%}",flush=True)
-        if best is not None and rate<best*1.05:
+              f"optimizer_busy={optimizer_busy:.1%} peak_ram={peak:.1%} "
+              f"peak_vram={peak_vram:.1%}",flush=True)
+        if best is not None and (rate<best*1.05 or peak_vram>=0.95):
             state.update(settled=True,retry_at=now+600)
-            set_count(state["best_count"],"additional environments did not improve learner throughput")
+            set_count(state["best_count"],"leased GPU memory headroom" if peak_vram>=0.95 else
+                      "additional environments did not improve learner throughput")
             return
         state.update(best_rate=rate,best_count=count)
         increment=min(max(collectors,count//4),room,64*collectors-count)
-        if increment<1 or peak>=0.75 or optimizer_busy>=0.95:
+        if increment<1 or peak>=0.75 or peak_vram>=0.90 or optimizer_busy>=0.95:
             state.update(settled=True,retry_at=now+600)
             return
         set_count(count+increment,"measured learner throughput and RAM headroom")
