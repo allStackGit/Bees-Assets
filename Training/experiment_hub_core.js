@@ -1080,8 +1080,11 @@ function finalEvaluationPending(snapshot,job,observedAt,history) {
 }
 function beesEvaluationArchivePending(job,observedAt) {
     if(job.project_id!=='bees_native'||
-        !(job.bees_evaluation_failure_pending===true||job.bees_evaluation_history_pending===true)||
         !['finished','stopped','failed'].includes(job.status))return false;
+    // Independent work is durable until the authenticated owner observes
+    // the queue and archive fully drained, regardless of its wall time.
+    if(job.bees_evaluation_work_pending===true)return true;
+    if(!(job.bees_evaluation_failure_pending===true||job.bees_evaluation_history_pending===true))return false;
     const at=Date.parse(job.capacity_released_at||job.execution_updated_at);
     return Number.isFinite(at)&&observedAt<at+FINAL_EVALUATION_GRACE_MS;
 }
@@ -3559,7 +3562,8 @@ class ExperimentHub {
             return job.project_id===projectId&&job.assigned_machine_id===machineId&&
                 evaluationRules(activeEvaluation(job)).some(rule=>rule.suite_id===suiteId)&&
                 UUID.test(job.dispatch_id||'')&&UUID.test(job.artifact_lineage_root_id||job.id)&&
-                (finalEvaluationPending(snapshot,job,observedAt,this.evaluationHistory)&&snapshot.reservations.some(lease=>
+                ((finalEvaluationPending(snapshot,job,observedAt,this.evaluationHistory)||
+                    beesEvaluationArchivePending(job,observedAt))&&snapshot.reservations.some(lease=>
                     lease.id===job.lease_id&&lease.job_id===job.id&&lease.machine_id===machineId&&
                     (lease.status==='released'&&lease.released_at||
                      lease.status==='acknowledged'&&verifiedTinyBrainsTerminal(job)))||
@@ -3727,6 +3731,44 @@ class ExperimentHub {
         lease.evaluator_owner='tinybrains-local';
         this.commit(next);
         return copy(lease);
+    }
+    // Local coordinator-owned CPU evaluator. The reservation is separate
+    // from the learner's job claim and survives coordinator restarts.
+    reserveBeesEvaluator(machineId,jobId,suiteId,caseCount,imageId) {
+        if(!UUID.test(String(jobId||''))||!ID.test(String(machineId||''))||
+            !ID.test(String(suiteId||''))||!Number.isSafeInteger(caseCount)||
+            caseCount<1||caseCount>48||!/^sha256:[a-f0-9]{64}$/.test(imageId||''))
+            throw Error('Invalid local Bees evaluator request.');
+        const next=copy(this.state);
+        if(next.reservations.some(lease=>lease.machine_id===machineId&&
+            lease.evaluator_owner==='bees-local'&&['offered','acknowledged'].includes(lease.status)))
+            return null;
+        const machine=this.snapshot().machines.find(m=>m.id===machineId);
+        const target=this.evaluationTargets('bees_native',machineId,suiteId)
+            .find(item=>item.job_id===jobId);
+        if(!target||machine?.agent_platform!=='linux'||machine.native_preflight_passed!==true||
+            this.softwareMaintenance||machine.software_update_blocked)return null;
+        for(let workers=Math.min(8,caseCount);workers>=1;workers--) {
+            const wanted=resourceRequest({cpus:workers*2,ram_mb:1024+3072*workers,gpu_count:0});
+            if(!resourcePlacements([machine],next.reservations,wanted)[0]?.capacity_fits)continue;
+            const lease=this.offerIn(next,'bees_native',machineId,wanted,null,machine);
+            Object.assign(lease,{evaluator_owner:'bees-local',evaluator_job_id:jobId,
+                evaluator_dispatch_id:target.dispatch_id,evaluator_suite_id:suiteId,
+                evaluator_workers:workers,evaluator_image_id:imageId});
+            this.commit(next);
+            return copy(lease);
+        }
+        return null;
+    }
+    releaseBeesEvaluator(machineId,leaseId) {
+        const next=copy(this.state);
+        const lease=next.reservations.find(item=>item.id===leaseId&&
+            item.machine_id===machineId&&item.evaluator_owner==='bees-local');
+        if(!lease||!['offered','acknowledged'].includes(lease.status))
+            throw Error('Independent Bees evaluator reservation identity differs.');
+        this.releaseIn(next,lease);
+        this.commit(next);
+        this.leaseReceipts.delete(lease.id);
     }
     requestLease(value) {
         if(!object(value)||value.confirm_request!==true||
@@ -5508,7 +5550,7 @@ class ExperimentHub {
             if(job.project_id==='bees_native'&&supportsEvaluation(evaluationSuites,job)&&
                 ['finished','stopped','failed'].includes(report.state)&&
                 (!['finished','stopped','failed'].includes(job.status)||job.status===report.state))
-                for(const field of ['bees_evaluation_failure_pending','bees_evaluation_history_pending'])
+                for(const field of ['bees_evaluation_failure_pending','bees_evaluation_history_pending','bees_evaluation_work_pending'])
                     if(typeof report[field]==='boolean'&&job[field]!==report[field]) {
                         job[field]=report[field];
                         changed=true;

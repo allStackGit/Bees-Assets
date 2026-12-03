@@ -10,7 +10,7 @@ const {spawnSync}=require('node:child_process');
 const {validateProgress}=require('./experiment_hub_progress');
 const {fields:environmentFields,validateEnvironmentArgs}=require('./experiment_hub_bees_environment');
 const trainerSettings=require('./experiment_hub_bees_hyperparameters');
-const {SUITES:BEES_FINAL_SUITES,validateDefinition,canonicalConditions,casesFor}=require('./experiment_hub_bees_evaluation');
+const {SUITES:BEES_FINAL_SUITES,validateDefinition,canonicalConditions,casesFor,hasPendingExternalEvaluation}=require('./experiment_hub_bees_evaluation');
 const {prepare: prepareImmutableRuntime}=require('./experiment_hub_bees_immutable_runtime');
 const {privateKey,brokerPort}=require('./experiment_hub_bees_wan_identity');
 const {unityWorkerTreeSha256,pinnedWorkerRelease}=
@@ -433,6 +433,10 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
         checkpoint_ready(context) {checkpoint(context);return true;},
         model_checkpoint_sha256(context) {return checkpoint(context).sha256;},
         evaluation_suites:Object.entries(BEES_FINAL_SUITES).filter(([key])=>key!=='design-v1'||designEvaluation).map(([,id])=>id),
+        readEvaluationBacklog(context) {
+            const {root,job}=evaluationJob(context);
+            return job.evaluation_schedule?.external===true?hasPendingExternalEvaluation(root):null;
+        },
         readBaselineCheckpoint(context) {
             const {root}=evaluationJob(context);
             const directory=path.join(root,'checkpoint-evaluations','baseline');
@@ -666,6 +670,14 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                     include_baseline:Boolean(monitor&&monitor.include_baseline!==false),
                     include_final:monitor?.include_final!==false,
                     cpu_threads:Math.max(1,Math.min(2,context.cpu_quota)),
+                    // Only the co-located Linux coordinator currently owns
+                    // independent evaluator capacity and frozen local artifacts.
+                    ...(docker&&frozen.wanActors===0&&
+                        fs.existsSync(path.join(path.dirname(worker),'bees-training-settings.json'))&&
+                        fs.readFileSync(runner,'utf8').includes('EXTERNAL_CHECKPOINT_EVALUATION = True')&&
+                        /^http:\/\/(?:127\.0\.0\.1|localhost):7149\/?$/.test(
+                            process.env.EXPERIMENT_HUB_URL||'http://127.0.0.1:7149')
+                        ?{external:true}:{}),
                     stop_on_regression:monitor?.regression_alert?.stop_on_regression===true,
                     stop_min_trials:stop?.min_trials??null,
                     stop_min_success_rate:stop?.min_success_rate??null,

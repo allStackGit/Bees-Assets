@@ -5939,7 +5939,7 @@ document.addEventListener('DOMContentLoaded', () => {
             available.size+' agent-advertised suite(s)'+
             (localPending?' · '+localPending+' saved locally and awaiting agent advertisement':'')+
             '. '+(project==='bees_native'
-                ?'Bees checkpoint benchmarks run inside the reserved native job using a separate Unity player. Select the matching scripted evaluation profile in Design. '
+                ?'Bees local independent benchmarks use separately reserved CPU capacity when supported by the frozen worker. Select the matching evaluation profile in Design. '
                 :running.length
                 ?'Observed evaluator services: '+running.slice(0,4).join('; ')+'. '
                 :'No active evaluator scheduler confirmed for this project. ')+

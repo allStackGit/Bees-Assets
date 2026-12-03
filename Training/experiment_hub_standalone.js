@@ -665,7 +665,8 @@ async function main(argv=process.argv.slice(2)) {
                 frontend.activationReason='Activation blocked by armed native queue automation; disarm or reconcile automation.';
                 return;
             }
-            if(independentEvaluatorActive()) {
+            if(hub.snapshot().reservations.some(lease=>lease.evaluator_owner==='bees-local'&&
+                ['offered','acknowledged'].includes(lease.status))||independentEvaluatorActive()) {
                 frontend.activationReason='Activation deferred while an independent evaluator service is executing (no training job is required).';
                 return;
             }

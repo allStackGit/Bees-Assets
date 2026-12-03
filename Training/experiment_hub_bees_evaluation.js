@@ -54,4 +54,29 @@ function casesFor(job) {
         [32,64,128,256].flatMap(s=>['pursuit','strafe'].map(o=>['p'+p+'_map'+s+'_'+o,o])));
     return [];
 }
-module.exports={SUITES,validateDefinition,canonicalConditions,casesFor};
+// Read-only work inventory shared by the local scheduler and authenticated
+// native owner reports. Do not hash large models merely to discover work.
+function hasPendingExternalEvaluation(root) {
+    const fs=require('node:fs'),path=require('node:path');
+    const checkpoint=path.join(root,'checkpoint-evaluations');
+    if(!fs.existsSync(checkpoint))return false;
+    if(fs.realpathSync(checkpoint)!==checkpoint||!fs.statSync(checkpoint).isDirectory())
+        throw Error('External Bees checkpoint directory is redirected.');
+    const pending=path.join(checkpoint,'pending');
+    if(fs.existsSync(pending))return true;
+    const queue=path.join(checkpoint,'queued');
+    if(fs.existsSync(queue)) {
+        if(fs.realpathSync(queue)!==queue||!fs.statSync(queue).isDirectory())
+            throw Error('External Bees evaluation queue is redirected.');
+        if(fs.readdirSync(queue).length)return true;
+    }
+    const final=path.join(checkpoint,'final-request.json');
+    if(!fs.existsSync(final)||fs.existsSync(path.join(root,'policy-candidate'))||
+        fs.existsSync(path.join(checkpoint,'candidate-export-error.json')))return false;
+    if(fs.realpathSync(final)!==final||!fs.statSync(final).isFile()||fs.statSync(final).size>4096)
+        throw Error('Invalid external Bees final request.');
+    const identity=JSON.parse(fs.readFileSync(final,'utf8'));
+    return SHA.test(String(identity.model_sha256||''))&&
+        fs.existsSync(path.join(checkpoint,'completed',identity.model_sha256,'summary.json'));
+}
+module.exports={SUITES,validateDefinition,canonicalConditions,casesFor,hasPendingExternalEvaluation};

@@ -529,6 +529,17 @@ class LocalExecution {
                     dispatch_id:order.dispatch_id,suite_id:rule.suite_id,
                 }));
                 report.bees_evaluation_history_pending=Boolean(receipt);
+                if(typeof localAdapter.readEvaluationBacklog==='function') {
+                    const pending=await localAdapter.readEvaluationBacklog(Object.freeze({
+                        job_id:job.id,project_id:job.project_id,
+                        artifact_lineage_root_id:job.artifact_lineage_root_id||job.id,
+                        continuation_of_job_id:job.continuation_of_job_id||null,
+                        frozen_parameters:job.frozen_parameters,dispatch_id:order.dispatch_id,
+                        suite_id:rule.suite_id,
+                    }));
+                    if(pending!==null)
+                        report.bees_evaluation_work_pending=Boolean(pending||receipt);
+                }
                 if(receipt)
                     report.bees_checkpoint_evaluation=evaluationEvidence(receipt,rule,order.dispatch_id);
             }catch(error) {
@@ -556,7 +567,11 @@ class LocalExecution {
             try {
                 const failure=await localAdapter.readEvaluationFailure(context);
                 report.bees_evaluation_failure_pending=Boolean(failure);
-                if(failure)report.evaluation_failures=[evaluationFailure(failure,context)];
+                if(failure) {
+                    report.evaluation_failures=[evaluationFailure(failure,context)];
+                    if(report.bees_evaluation_work_pending!==undefined)
+                        report.bees_evaluation_work_pending=true;
+                }
             }catch(error) {
                 report.bees_evaluation_failure_pending=true;
                 const issue=(rule.suite_id+': failure observation: '+

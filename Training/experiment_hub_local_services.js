@@ -11,6 +11,7 @@ const {execFile,spawn}=require('node:child_process');
 const {promisify}=require('node:util');
 const localEvaluators=require('./experiment_hub_local_evaluators');
 const courierEvaluators=require('./experiment_hub_local_courier_evaluators');
+const beesEvaluators=require('./experiment_hub_local_bees_evaluators');
 const run=promisify(execFile);
 const {activeEvaluation,evaluationRules}=require('./experiment_hub_evaluation');
 
@@ -281,6 +282,16 @@ async function ensureJobEvaluationSchedules(hub) {
     if(!machine)return;
     const snapshot=hub.snapshot();
     const host=snapshot.machines.find(m=>m.id===machine);
+    try {
+        const issues=await beesEvaluators.reconcile(hub,machine);
+        if(issues.length)automaticScheduleIssues.set('bees_native',issues);
+        else automaticScheduleIssues.delete('bees_native');
+    }catch(error) {
+        const issue=String(error.message||error).slice(0,220);
+        const previous=automaticScheduleIssues.get('bees_native')||[];
+        if(previous[0]!==issue)console.warn('[hub-evaluations] Bees independent scheduler: '+issue);
+        automaticScheduleIssues.set('bees_native',[issue]);
+    }
     if(host?.status!=='connected')return;
     for(const [project,manager] of [['tinybrains',localEvaluators],
         ['courier',courierEvaluators]]) {
