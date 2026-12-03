@@ -171,7 +171,9 @@ function validateLocalInput(job,lease,machineId,adapters,hostOs=os,gpuEnabled=fa
         (r.gpu_mode==='exclusive'&&lr.gpu_mode==='exclusive'||sharedGpu);
     const dual=r.gpu_count===2&&lr.gpu_count===2&&
         r.gpu_mode==='exclusive'&&lr.gpu_mode==='exclusive'&&
-        job.project_id==='tinybrains'&&job.frozen_parameters?.device==='dual'&&
+        (job.project_id==='tinybrains'&&job.frozen_parameters?.device==='dual'||
+         job.project_id==='bees_native'&&job.frozen_parameters?.device==='cuda'&&
+            job.frozen_parameters?.inference_device==='separate'&&job.frozen_parameters?.local_collectors>0)&&
         adapter.gpu_dual_execution==='split-ppo';
     const multi=r.gpu_count>=2&&r.gpu_count<=8&&
         lr.gpu_count===r.gpu_count&&

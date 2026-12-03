@@ -1787,7 +1787,7 @@ document.addEventListener('DOMContentLoaded', () => {
             '<label>Learner machine <select id="hub-bees-wan-learner"></select></label>'+
             '<label>Learner CPUs <input id="hub-bees-wan-learner-cpus" type="number" min="1" max="256" value="8"></label>'+
             '<label>Learner RAM (MiB) <input id="hub-bees-wan-learner-ram" type="number" min="128" value="16384"></label>'+
-            '<label>Learner exclusive GPUs <select id="hub-bees-wan-learner-gpus"><option value="0">CPU</option><option value="1" selected>1 GPU</option></select></label></div>'+
+            '<label>Learner exclusive GPUs <select id="hub-bees-wan-learner-gpus"><option value="0">CPU</option><option value="1" selected>1 GPU</option><option value="2">2 GPUs (separate inference)</option></select></label></div>'+
             '<div id="hub-bees-wan-actors"></div>'+
             '<div class="hub-controls"><button type="button" id="hub-bees-wan-add">Add remote actor</button>'+
             '<button type="button" id="hub-bees-wan-reserve">Reserve Bees WAN group</button>'+

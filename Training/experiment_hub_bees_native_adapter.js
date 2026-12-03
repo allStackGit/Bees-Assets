@@ -75,7 +75,8 @@ function normalize(parameters,context,approved) {
     if(typeof autoEnvs!=='boolean'||(autoEnvs&&!localCollectors))
         throw Error('Adaptive Bees environment scaling requires isolated collectors.');
     if(!Number.isSafeInteger(localCollectors)||localCollectors<0||localCollectors>8||
-        !['learner','cpu'].includes(inferenceDevice)||
+        !['learner','cpu','separate'].includes(inferenceDevice)||
+        (inferenceDevice==='separate'&&(!localCollectors||parameters.device!=='cuda'))||
         !Number.isSafeInteger(maxPolicyLag)||maxPolicyLag<1||maxPolicyLag>32||
         ((localCollectors>0||inferenceDevice==='cpu')&&!approved.local_collector_pipeline)||
         localCollectors>context.cpu_quota||envs<localCollectors||
@@ -87,11 +88,14 @@ function normalize(parameters,context,approved) {
         !Number.isSafeInteger(seed)||seed<0||seed>2147483647)
         throw Error('Bees native training needs 1,000–100 billion steps, a valid environment population and CPU lease, and a valid seed.');
     const device=parameters.device;
+    const separate=inferenceDevice==='separate';
+    const pair=context.gpu_pci_addresses;
+    const validPair=Array.isArray(pair)&&pair.length===2&&new Set(pair).size===2&&pair.every(p=>PCI.test(p));
     if(!['cpu','cuda'].includes(device)||
-        (device==='cuda'?!PCI.test(String(context.gpu_pci_address||''))||
-            Boolean(context.gpu_pci_addresses)||context.gpu_mode!=='exclusive':
-            Boolean(context.gpu_pci_address||context.gpu_pci_addresses)))
-        throw Error('Bees native device must match exactly one exclusive ROCm lease or a CPU-only allocation.');
+        (device==='cuda'?(separate?!validPair||Boolean(context.gpu_pci_address):
+            !PCI.test(String(context.gpu_pci_address||''))||Boolean(pair))||context.gpu_mode!=='exclusive':
+            Boolean(context.gpu_pci_address||pair)))
+        throw Error('Bees native device must match the exclusive single/split ROCm or CPU-only lease.');
     if(parameters.worker_sha256!==approved.worker_sha256||
         parameters.worker_payload_sha256!==approved.worker_payload_sha256||
         parameters.trainer_sha256!==approved.trainer_sha256||
@@ -422,6 +426,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
         executable:docker?'/opt/bees-venv/bin/python':python,
         cwd:docker?artifacts:project,stop_policy:'interrupt-main',
         ...(docker?{docker}:{}),
+        ...(localCollectorPipeline?{gpu_dual_execution:'split-ppo'}:{}),
         offline_training_settings:fs.existsSync(path.join(path.dirname(worker),'bees-training-settings.json')),
         checkpoint_stop_file(context) {
             return path.join(jobPath(artifacts,context),'stop.request');
@@ -437,7 +442,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                 {key:'local_collectors',label:'Isolated local collector processes (0 = inline)',
                     section:'environment',type:'integer',default:0,min:0,max:8},
                 {key:'inference_device',label:'Policy inference device',
-                    section:'training',type:'enum',default:'learner',options:['learner','cpu']},
+                    section:'training',type:'enum',default:'auto',options:['auto','learner','cpu','separate']},
                 {key:'max_policy_lag',label:'Maximum collector policy lag',
                     section:'training',type:'integer',default:1,min:1,max:32},
             ]:[])].map(field=>field.key==='evaluation_profile'&&designEvaluation
@@ -445,10 +450,13 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                 ?{...field,label:'Parallel Unity environments (0 = automatic)',min:0,max:512,default:0}:{...field}),
             metric_catalog:{base:[...METRICS,...(gameplay?GAMEPLAY_METRICS:[])]}}},
         gpu_verify_args(parameters,context) {
-            if(parameters?.device!=='cuda'||!PCI.test(String(context.gpu_pci_address||'')))
-                throw Error('Bees GPU qualification requires a pinned ROCm PCI identity.');
+            const ids=context.gpu_pci_addresses||[context.gpu_pci_address];
+            if(parameters?.device!=='cuda'||!Array.isArray(ids)||ids.length<1||ids.length>2||
+                new Set(ids).size!==ids.length||ids.some(p=>!PCI.test(String(p)))||
+                ids.length===2&&(!localCollectorPipeline||parameters.inference_device!=='separate'))
+                throw Error('Bees GPU qualification requires a pinned ROCm PCI set.');
             return ['-B',path.join(docker?pinned.root:__dirname,
-                'experiment_hub_tinybrains_rocm_verify.py'),context.gpu_pci_address];
+                'experiment_hub_tinybrains_rocm_verify.py'),...ids];
         },
         // Both training and Unity worker hashes are carried in every saved
         // configuration and remain independently verified at machine Start.
@@ -762,7 +770,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                 seed:frozen.seed,device:frozen.device,
                 hyperparameters:frozen.hyperparameters,
                 environment_args:frozen.environmentArgs,
-                expected_gpu_pci:context.gpu_pci_address??null,
+                expected_gpu_pci:context.gpu_pci_addresses??context.gpu_pci_address??null,
                 ...(wan?{wan_actors:frozen.wanActors,
                     wan_release_sha256:approved.wan_release_sha256,
                     wan_broker_port:port,

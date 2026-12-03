@@ -219,7 +219,8 @@ class LocalExecution {
                 const dual=count===2&&
                     dockerCapable(this.supervisor)&&
                     localAdapter?.gpu_dual_execution==='split-ppo'&&
-                    job.frozen_parameters?.device==='dual'&&
+                    (job.frozen_parameters?.device==='dual'||job.project_id==='bees_native'&&
+                        job.frozen_parameters?.inference_device==='separate'&&job.frozen_parameters?.local_collectors>0)&&
                     job.resources?.gpu_mode==='exclusive';
                 const multi=count>=2&&count<=8&&
                     job.resources?.gpu_mode==='exclusive'&&

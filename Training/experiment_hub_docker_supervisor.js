@@ -581,7 +581,7 @@ class DockerSupervisor {
                 bees&&!this.adapters[job.project_id].offline_training_settings?'bridge':'none',
             mounts:d.mounts.map(m=>[m.host,m.target,m.readonly]),
             user:d.uid+':'+d.gid,env,
-            ...(bees?{pids_limit:Math.max(4096,1024+256*envs)}:{}),
+            ...(bees?{pids_limit:Math.max(4096,1024+256*(job.frozen_parameters.auto_envs===true?64*(job.frozen_parameters.local_collectors||1):envs))}:{}),
             command:[invocation.executable,...invocation.args],
             ...(plan?{
                 ...(plan.selected.length===1

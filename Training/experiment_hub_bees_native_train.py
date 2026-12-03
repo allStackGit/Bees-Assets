@@ -196,7 +196,8 @@ def inspect_job(filename: Path) -> dict:
         raise ValueError("Adaptive environment scaling requires isolated local collectors.")
     if (type(local_collectors) is not int or not 0 <= local_collectors <= 8
         or local_collectors + job.get("wan_actors", 0) > 12
-        or inference_device not in ("learner", "cpu")
+        or inference_device not in ("learner", "cpu", "separate")
+        or (inference_device == "separate" and (not local_collectors or job["device"] != "cuda"))
         or type(policy_lag) is not int or not 1 <= policy_lag <= 32
         or ("cpu_quota" in job and (type(cpu_quota) is not int or cpu_quota < 1))
         or (local_collectors and (cpu_quota is None or local_collectors > cpu_quota))
@@ -305,12 +306,12 @@ def inspect_job(filename: Path) -> dict:
     verify_pinned_runtime(job)
     pci = job["expected_gpu_pci"]
     if job["device"] == "cuda":
-        if not isinstance(pci,str):
-            raise ValueError("ROCm GPU job requires the leased PCI identity.")
-        # Same exact PCI format as the Hub's kernel device filter.
         import re
-        if not re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]",pci):
-            raise ValueError("Invalid GPU PCI identity.")
+        ids = pci if isinstance(pci, list) else [pci]
+        if (len(ids) != (2 if inference_device == "separate" else 1)
+            or any(not isinstance(p, str) or not re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]",p) for p in ids)
+            or len(set(ids)) != len(ids)):
+            raise ValueError("Invalid frozen ROCm GPU PCI set.")
     elif pci is not None:
         raise ValueError("CPU-only job cannot request a GPU.")
     return job
@@ -1004,9 +1005,19 @@ def main():
     args=parser.parse_args()
     root=Path(args.job).absolute().parent
     job=inspect_job(Path(args.job).absolute())
+    learner_gpu_env = {}
+    collector_gpu_env = {}
     if job["device"]=="cuda":
-        from experiment_hub_tinybrains_rocm_verify import verify_runtime_device
-        verify_runtime_device(job["expected_gpu_pci"])
+        from experiment_hub_tinybrains_rocm_verify import verify_runtime_devices
+        expected = job["expected_gpu_pci"]
+        ids = expected if isinstance(expected, list) else [expected]
+        observed = verify_runtime_devices(ids)
+        if len(ids) == 2:
+            # The HIP enumeration can differ from Hub lease order. Select
+            # exactly the observed ordinal for each separate child process.
+            learner_gpu_env = {"HIP_VISIBLE_DEVICES": str(observed.index(ids[0]))}
+            collector_gpu_env = {"HIP_VISIBLE_DEVICES": str(observed.index(ids[1]))}
+            print(f"[Bees GPU split] PPO={ids[0]} inference={ids[1]}",flush=True)
     resume=stage_parent_checkpoint(root,job)
     initial_step=0
     if resume:
@@ -1059,6 +1070,9 @@ def main():
         *(["--env-args",*job["environment_args"]] if job["environment_args"] else []),
     ]
     child_env = os.environ.copy()
+    if learner_gpu_env:
+        child_env.pop('CUDA_VISIBLE_DEVICES', None)
+        child_env.update(learner_gpu_env)
     from bees_hub_live_metrics import ROOT_ENV, JOB_ENV
     episode_root = root / "training-episodes"
     episode_root.mkdir(mode=0o700, exist_ok=True)
@@ -1230,7 +1244,7 @@ def main():
         if not actor_script.is_file():
             raise ValueError("Frozen Bees runtime lacks the isolated actor.")
         cpu_budget=job["cpu_quota"]
-        actor_device=job["device"] if job.get("inference_device")=="learner" else "cpu"
+        actor_device=job["device"] if job.get("inference_device") in ("learner","separate") else "cpu"
         threads=min(64,max(1,cpu_budget//(2*collectors))) if actor_device=="cpu" else 1
         per,remainder=divmod(job["num_envs"],collectors)
         for index in range(collectors):
@@ -1242,6 +1256,8 @@ def main():
             if stopped or observe_stop_marker():
                 return
             actor_env=child_env.copy()
+            if collector_gpu_env:
+                actor_env.update(collector_gpu_env)
             for key in (ROOT_ENV,JOB_ENV,"BEES_HUB_CHECKPOINT_EVALUATION",
                         "BEES_HUB_WAN_STATUS_PATH","BEES_HUB_WAN_JOB_ID"):
                 actor_env.pop(key,None)

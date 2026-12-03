@@ -24,6 +24,16 @@ const beesTrainerSettings=require('./experiment_hub_bees_hyperparameters');
 const {gameplayMetrics,withoutRaw,withoutGameplay,pooledGameplayMetrics}=require('./experiment_hub_bees_gameplay_metrics');
 const {ObservationArchive}=require('./experiment_hub_observations');
 const {ThroughputHistory}=require('./experiment_hub_throughput');
+// A split Bees lease has exactly one optimizer device and one isolated
+// collector inference device. It is not data-parallel PPO.
+function beesSplitGpu(job,machine=null) {
+    return job?.project_id==='bees_native'&&job.frozen_parameters?.device==='cuda'&&
+        job.frozen_parameters?.inference_device==='separate'&&
+        job.frozen_parameters?.local_collectors>0&&job.resources?.gpu_count===2&&
+        job.resources.gpu_mode==='exclusive'&&(!machine||
+            machine.agent_platform==='linux'&&machine.design_catalog?.bees_native?.docker_gpu_start===true&&
+            machine.design_catalog.bees_native.fields?.some(f=>f.key==='inference_device'&&f.options?.includes('separate')));
+}
 function supportsJobRuntime(machine,job) {
     if(job?.project_id==='bees_rollout') {
         const approved=machine?.design_catalog?.bees_rollout;
@@ -48,6 +58,7 @@ function supportsJobRuntime(machine,job) {
             beesTrainerSettings.supports(pinned,job.frozen_parameters?.hyperparameters||{})&&
             (!(job.frozen_parameters?.local_collectors>0)&&job.frozen_parameters?.inference_device!=='cpu'||
                 pinned?.fields?.some(field=>field.key==='local_collectors'))&&
+            (job.frozen_parameters?.inference_device!=='separate'||beesSplitGpu(job,machine))&&
             pinned?.worker_sha256===job.frozen_parameters?.worker_sha256&&
             pinned?.trainer_sha256===job.frozen_parameters?.trainer_sha256&&
             pinned?.runtime_version===job.frozen_parameters?.runtime_version&&
@@ -611,7 +622,8 @@ function validateBeesNativeDefinition(projectId,parameters,resources=null) {
     if(!Number.isSafeInteger(local)||local<0||local>8||
         parameters.envs>64*Math.max(1,local)||
         (parameters.envs>0&&parameters.envs<local)||
-        !['learner','cpu'].includes(inference)||
+        !['learner','cpu','auto','separate'].includes(inference)||
+        (inference==='separate'&&(!local||parameters.device!=='cuda'))||
         !Number.isSafeInteger(lag)||lag<1||lag>32||
         (!local&&inference==='cpu'&&parameters.batch_inference===false))
         throw Error('Bees collectors need 0–8 isolated actors, at most 64 environments per actor, valid inference placement and policy lag 1–32.');
@@ -643,9 +655,9 @@ function validateBeesNativeDefinition(projectId,parameters,resources=null) {
     if(resources!==null) {
         if((!local&&parameters.envs>resources.cpus)||local>resources.cpus||
             (parameters.device==='cuda'
-                ?resources.gpu_count!==1||resources.gpu_mode!=='exclusive'
+                ?resources.gpu_count!==(inference==='separate'?2:1)||resources.gpu_mode!=='exclusive'
                 :resources.gpu_count!==0))
-            throw Error('Bees native environment count must fit the CPU claim, with exactly one exclusive GPU for ROCm or no GPU for CPU.');
+            throw Error('Bees native resources must fit the collector topology: one exclusive ROCm GPU, two for separate inference, or none for CPU.');
     }
 }
 // Intermediate and final Bees scripted benchmarks share one frozen suite.
@@ -801,7 +813,8 @@ function gpuStartBlock(job,lease,machine) {
         job.project_id==='courier'&&r.gpu_count>=2&&r.gpu_count<=8&&
         allocated.gpu_count===r.gpu_count&&
         r.gpu_mode==='exclusive'&&allocated.gpu_mode==='exclusive';
-    if(!(single||dual||multiTiny||multi)||allocated.gpus?.length!==r.gpu_count||
+    const beesDual=beesSplitGpu(job,machine)&&allocated.gpu_count===2&&allocated.gpu_mode==='exclusive';
+    if(!(single||dual||multiTiny||multi||beesDual)||allocated.gpus?.length!==r.gpu_count||
         (r.gpus?.length&&r.gpus.some((id,i)=>id!==allocated.gpus[i])))
         return 'Native GPU Start requires the exact approved PCI lease and project GPU execution mode.';
     if(!machine.gpu_projects?.includes(job.project_id))
@@ -868,7 +881,7 @@ function gpuProbeBlock(job,lease,machine) {
         !machine.gpu_projects?.includes(job.project_id)||
         !(count===1&&(job.resources.gpu_mode==='exclusive'||
             job.resources.gpu_mode==='shared'&&
-                machine.gpu_shared_projects?.includes(job.project_id))||dual||multiTiny||multi)||
+                machine.gpu_shared_projects?.includes(job.project_id))||dual||multiTiny||multi||beesSplitGpu(job,machine))||
         (job.resources.gpus?.length>0&&
             job.resources.gpus.some((id,i)=>id!==lease?.resources.gpus?.[i]))||
         lease.resources.gpu_mode!==job.resources.gpu_mode||
@@ -2234,7 +2247,7 @@ function allocationChoice(machines,reservations,job,preferredMachineId=null,
         const tinyMulti=r.gpu_count>=3&&r.gpu_count<=8&&
             r.gpu_mode==='exclusive'&&selected.project_id==='tinybrains'&&
             selected.frozen_parameters?.device==='multi';
-        if(r.ram_mb<128||(!cpuOnly&&!nativeGpu&&!dualGpu&&!courierMulti&&!tinyMulti))return fits;
+        if(r.ram_mb<128||(!cpuOnly&&!nativeGpu&&!dualGpu&&!courierMulti&&!tinyMulti&&!beesSplitGpu(selected)))return fits;
         const ready=new Set(eligible.filter(machine=>
             machine.local_executor_enabled===true&&machine.native_preflight_passed===true&&
             machine.installed_projects?.includes(selected.project_id)&&
@@ -2252,7 +2265,7 @@ function allocationChoice(machines,reservations,job,preferredMachineId=null,
                             tinyMulti&&machine.tinybrains_multi_gpu_profiles
                                 ?.includes(selected.frozen_parameters.profile))&&
                         (r.gpu_mode!=='shared'||machine.gpu_shared_projects?.includes(selected.project_id))
-                    :(courierMulti||
+                    :(beesSplitGpu(selected,machine)||courierMulti||
                         tinyMulti&&machine.tinybrains_multi_gpu_profiles
                             ?.includes(selected.frozen_parameters.profile)||
                         dualGpu&&machine.tinybrains_dual_gpu_profiles
@@ -3382,7 +3395,7 @@ class ExperimentHub {
                     (machine.agent_platform==='linux'
                         ?(job.resources.gpu_count>=2
                             ?job.resources.gpu_mode==='exclusive'&&(
-                                job.project_id==='courier'&&job.resources.gpu_count<=8||
+                                beesSplitGpu(job,machine)||job.project_id==='courier'&&job.resources.gpu_count<=8||
                                 job.project_id==='tinybrains'&&
                                     job.resources.gpu_count===2&&
                                     job.frozen_parameters?.device==='dual'&&
@@ -3459,7 +3472,7 @@ class ExperimentHub {
             }
             if(session.probe_exclusive_gpu) {
                 for(const job of pendingClaims) {
-                    if(!(job.resources.gpu_count===1||
+                    if(!(job.resources.gpu_count===1||beesSplitGpu(job)||
                             job.project_id==='tinybrains'&&
                                 job.resources.gpu_count>=2&&job.resources.gpu_count<=8||
                             job.project_id==='courier'&&
@@ -3493,7 +3506,7 @@ class ExperimentHub {
                 return !beesWanJob(job)&&!job.lease_id&&r.ram_mb>=128&&(
                     r.gpu_count===0&&!(r.gpus||[]).length||
                     session.claim_exclusive_gpu&&(
-                        r.gpu_count===1&&['exclusive','shared'].includes(r.gpu_mode)||
+                        r.gpu_count===1&&['exclusive','shared'].includes(r.gpu_mode)||beesSplitGpu(job)||
                         r.gpu_count===2&&r.gpu_mode==='exclusive'&&
                             job.project_id==='tinybrains'&&
                             job.frozen_parameters?.device==='dual'||
@@ -9037,6 +9050,9 @@ class ExperimentHub {
             frozen.envs=Math.min(resources.cpus,64*Math.max(1,frozen.local_collectors??0));
             if(frozen.local_collectors>0)frozen.auto_envs=true;
         }
+        if(project.id==='bees_native'&&frozen.inference_device==='auto')
+            frozen.inference_device=resources.gpu_count===2?'separate':
+                frozen.local_collectors>0?'cpu':'learner';
         validateBeesNativeDefinition(project.id,frozen,resources);
         validateBeesFinalEvaluation(project.id,frozen,selected);
         if(project.id==='bees_native'&&frozen.wan_actors>0&&
