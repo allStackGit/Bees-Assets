@@ -1035,7 +1035,9 @@ impl CombatWorldRecoveryPrepared {
     pub fn has_saved_point_fire(&self, ship_id: i64) -> bool {
         !self.snapshot.policy.controllers.contains_key(&ship_id) &&
             self.snapshot.weapons.get(&ship_id).is_some_and(|weapons|
-                weapons.turrets.iter().flatten().any(|mount| mount.manual_target.is_some()))
+                weapons.turrets.iter().flatten().any(|mount| mount.manual_target.is_some()) ||
+                weapons.manual_map_object.is_some_and(|target|
+                    self.snapshot.map_objects.get(&target).is_some_and(|object| object.health > 0)))
     }
 
     /// Bindings from the exact saved policy controllers, not the current

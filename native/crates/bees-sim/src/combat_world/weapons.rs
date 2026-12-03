@@ -234,12 +234,15 @@ pub(super) struct ShipWeapons {
     pub(super) turrets: [Option<MountedTurret>; 5],
     pub(super) last_hull_rotation: f32,
     pub(super) cease_fire: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) manual_map_object: Option<i64>,
     pub(super) range_contacts: [super::weapon_ranges::WeaponRangeContacts; 5],
 }
 
 impl ShipWeapons {
     pub(super) fn valid_recovery(&self, catalog: &ProjectileAssetCatalog) -> bool {
         self.last_hull_rotation.is_finite() &&
+            self.manual_map_object.is_none_or(|target| target > 0) &&
         self.range_contacts.iter().all(|contacts| contacts.valid_recovery()) &&
         self.turrets.iter().flatten().all(|mount|
             mount.spec.valid(catalog).is_ok() &&
@@ -255,6 +258,7 @@ impl ShipWeapons {
 
     pub(super) fn new(rotation: f32) -> Self {
         Self { turrets: std::array::from_fn(|_| None), last_hull_rotation: rotation, cease_fire: false,
+            manual_map_object: None,
             range_contacts: std::array::from_fn(|_| super::weapon_ranges::WeaponRangeContacts::default()) }
     }
 }
@@ -557,6 +561,7 @@ impl CombatWorld {
     {
         self.validate_game_manual_fire(ship_id, target)?;
         let Some(weapons) = self.ship_weapons.get_mut(&ship_id) else { return Ok(0) };
+        weapons.manual_map_object = None;
         let mut count = 0;
         for mount in weapons.turrets.iter_mut().flatten() {
             mount.manual_target = target;
@@ -565,10 +570,28 @@ impl CombatWorld {
         Ok(count)
     }
 
+    pub fn set_game_map_object_fire(&mut self, ship_id: i64, target_id: i64)
+        -> Result<usize, CombatWorldError>
+    {
+        if self.map_object_aim_point(target_id).is_none() {
+            return Err(CombatWorldError::UnknownObstacle);
+        }
+        let mounts = self.set_game_manual_fire(ship_id, None)?;
+        if mounts != 0 {
+            self.ship_weapons.get_mut(&ship_id).expect("counted installed mounts").manual_map_object = Some(target_id);
+        }
+        Ok(mounts)
+    }
+
+    pub fn game_map_object_fire_target(&self, ship_id: i64) -> Option<i64> {
+        self.ship_weapons.get(&ship_id)?.manual_map_object
+    }
+
     /// Revoke the previous player's target even if this hull has since
     /// changed controller or retired from the physical battle.
     pub fn clear_game_manual_fire(&mut self, ship_id: i64) {
         if let Some(weapons) = self.ship_weapons.get_mut(&ship_id) {
+            weapons.manual_map_object = None;
             for mount in weapons.turrets.iter_mut().flatten() {
                 mount.manual_target = None;
             }
@@ -579,6 +602,7 @@ impl CombatWorld {
     pub fn clear_unowned_game_manual_fire(&mut self, owned: &std::collections::HashSet<i64>) {
         for (&id, weapons) in &mut self.ship_weapons {
             if owned.contains(&id) { continue; }
+            weapons.manual_map_object = None;
             for mount in weapons.turrets.iter_mut().flatten() {
                 mount.manual_target = None;
             }
@@ -878,8 +902,9 @@ impl CombatWorld {
                 if !(1..=40).contains(&value.strategy_id) { return Err(CombatWorldError::InvalidAutomaticTargeting); }
                 Some(value)
             } else { None };
-            let bombard_point = inputs.and_then(|inputs| inputs.bombard_map_object)
-                .and_then(|id| self.map_object_aim_point(id));
+            let bombard_point = runtime.manual_map_object.and_then(|id| self.map_object_aim_point(id))
+                .or_else(|| inputs.and_then(|inputs| inputs.bombard_map_object)
+                    .and_then(|id| self.map_object_aim_point(id)));
             let mut automatic_points = [None; 5];
             let mut aiming_at_asteroid = [false; 5];
             let mut has_valid_targets = [false; 5];

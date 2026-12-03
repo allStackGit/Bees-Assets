@@ -3103,12 +3103,12 @@ impl NativeSoftwareRenderer {
     }
 
     /// A demolition objective is a real, destructible MapObject. Interpret
-    /// a right-click on its collider as the standard point-fire action,
+    /// a right-click on its collider as an order against that object,
     /// instead of ordering selected attackers to drive into its hitbox.
     /// Other objects and ground retain existing context-click behavior.
-    pub fn pick_demolition_fire_point(
+    pub fn pick_demolition_fire_target(
         &self, view: &NativeRenderWorldView<'_>, point: Vec2,
-    ) -> Option<Vec2> {
+    ) -> Option<i64> {
         let objective = view.demolition?;
         if !point.is_finite() || self.camera.pixels_per_unit <= 0.0 ||
             self.selection.squads().is_empty() ||
@@ -3131,8 +3131,7 @@ impl NativeSoftwareRenderer {
         {
             return None;
         }
-        let bounds = body.primary_bounds()?;
-        Some((bounds.min + bounds.max) * 0.5)
+        Some(id)
     }
 
     /// Source context clicks resolve the physical ship first. A miss can

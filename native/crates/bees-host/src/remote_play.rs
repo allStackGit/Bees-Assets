@@ -2240,8 +2240,22 @@ impl NativeRemotePlay {
         side: i32, action: &NativePlayerInput) -> bool
     {
         use bees_gameplay::player_inputs::NativePlayerSupportAction as Action;
-        let NativePlayerInput::Support(input) = action else { return true };
-        if matches!(&input.action, Action::Hold | Action::Patrol { .. }) { return true; }
+        let (support, demolition_center) = match action {
+            NativePlayerInput::Support(input) => {
+                if matches!(&input.action, Action::Hold | Action::Patrol { .. }) { return true; }
+                (Some(&input.action), None)
+            }
+            NativePlayerInput::Fire(input) if input.target_map_object_id.is_some() => {
+                let Some(objective) = view.demolition.filter(|objective|
+                    input.target_map_object_id == Some(objective.target_map_object_id) &&
+                    input.target.is_none() && side == objective.attacking_side)
+                else { return false };
+                let Some(body) = view.combat.obstacle_body(objective.target_map_object_id)
+                    .filter(|body| body.active) else { return false };
+                (None, Some(body.pose.position))
+            }
+            _ => return true,
+        };
         let fog = view.player_authority.player_fog_of_war_enabled();
         // Do not use fading sources from another World/episode.
         if fog && self.last_state != Some((view.world_id.0, view.episode_revision)) {
@@ -2255,6 +2269,10 @@ impl NativeRemotePlay {
             sight.advance(view, side, &mut self.measurements);
             Some(sight.sources(view, &mut self.measurements))
         } else { None };
+        if let Some(center) = demolition_center {
+            return sources.as_ref().is_none_or(|sight|
+                sight.covers(center, &mut self.measurements));
+        }
         let mut ship_visible = |id: i64, friendly: bool, ship_type: Option<u8>| {
             let Some(ship) = view.combat.ship(id) else { return false };
             let Some(body) = view.combat.ship_body(id) else { return false };
@@ -2268,7 +2286,7 @@ impl NativeRemotePlay {
             sources.as_ref().is_none_or(|sight|
                 sight.covers(body.motion.position, &mut self.measurements))
         };
-        match &input.action {
+        match support.expect("object-targeted fire handled above") {
             Action::Attack { target } | Action::Circle { target } |
             Action::RightSwipe { target } | Action::LeftSwipe { target } |
             Action::InAndOut { target } => view.roster.get(*target).is_some_and(|squad|
@@ -3809,6 +3827,7 @@ fn current_state(
         "can_surrender": !spectator && view.can_surrender(side),
         "can_activate_retreat":
             !spectator && view.can_activate_retreat(side),
+        "targeted_demolition_fire": true,
         // Only authenticated side-owned vision and its authored fading
         // masks are sent. The remote window reuses the native pixel stencil
         // instead of revealing old sprites outside the current host sight.

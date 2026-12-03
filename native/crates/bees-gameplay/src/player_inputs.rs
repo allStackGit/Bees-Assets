@@ -218,6 +218,10 @@ pub struct NativePlayerSquadFire {
     /// Manual point-fire, or None to release it. Does not replace movement or
     /// the squad's current command and never manufactures a policy decision.
     pub target: Option<Vec2>,
+    /// Identity for a demolition order. The host resolves the live
+    /// objective position and must not accept a supplied point as well.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_map_object_id: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -755,7 +759,13 @@ impl NativePlayerFirePlan {
     pub fn execute_as<M: NativeLevelPlayerContext, A>(self,
         world: &mut World<NativeLevelState<M, A>>, controller_id: u64,
     ) -> Result<usize, NativePlayerInputError> {
-        self.apply(world, false, controller_id)
+        self.apply(world, false, controller_id, None)
+    }
+
+    pub fn execute_map_object<M: NativeLevelPlayerContext, A>(self,
+        world: &mut World<NativeLevelState<M, A>>, controller_id: u64, target_id: i64,
+    ) -> Result<usize, NativePlayerInputError> {
+        self.apply(world, false, controller_id, Some(target_id))
     }
 
     /// Iteration is only used at player command boundaries when checking
@@ -768,12 +778,12 @@ impl NativePlayerFirePlan {
         self, world: &mut World<NativeLevelState<M, A>>, controller_id: u64,
     ) -> Result<usize, NativePlayerInputError>
     {
-        self.apply(world, true, controller_id)
+        self.apply(world, true, controller_id, None)
     }
 
     fn apply<M: NativeLevelPlayerContext, A>(
         self, world: &mut World<NativeLevelState<M, A>>, held: bool,
-        controller_id: u64,
+        controller_id: u64, target_map_object_id: Option<i64>,
     ) -> Result<usize, NativePlayerInputError>
     {
         let current = Self::prepare(world, self.world_id, self.episode_revision,
@@ -790,7 +800,10 @@ impl NativePlayerFirePlan {
                 {
                     state.combat.stop_ship_game_movement(member.ship_id)?;
                 }
-                state.combat.set_game_manual_fire(member.ship_id, self.target)
+                match target_map_object_id {
+                    Some(target) => state.combat.set_game_map_object_fire(member.ship_id, target),
+                    None => state.combat.set_game_manual_fire(member.ship_id, self.target),
+                }
             })();
             match result {
                 Ok(count) => {
@@ -808,7 +821,7 @@ impl NativePlayerFirePlan {
                             ships.retain(|&id| id != member.ship_id);
                             if ships.is_empty() { state.held_fire_ships.remove(&controller_id); }
                         }
-                        if self.target.is_some() && count > 0 {
+                        if count > 0 && (self.target.is_some() || target_map_object_id.is_some()) {
                             state.point_fire_ships.insert(member.ship_id);
                         } else {
                             state.point_fire_ships.remove(&member.ship_id);
@@ -897,7 +910,12 @@ impl<M: NativePlayerAuthority, A> NativeLevelState<M, A> {
         self.command_input_measurements.held_fire_claims_retired += retired;
         let prior = self.point_fire_ships.len();
         self.point_fire_ships.retain(|&ship_id| {
-            if player_fire_owner(combat, roster, authority, ship_id).is_some() { return true; }
+            if player_fire_owner(combat, roster, authority, ship_id).is_some() &&
+                combat.game_map_object_fire_target(ship_id)
+                    .is_none_or(|target| combat.map_object_aim_point(target).is_some())
+            {
+                return true;
+            }
             combat.clear_game_manual_fire(ship_id);
             false
         });

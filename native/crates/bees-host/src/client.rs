@@ -2259,7 +2259,8 @@ impl NativeClient {
             self.selection_drag = None;
             self.renderer.selection_box = None;
             Some(NativePlayerSquadFire { world_id: view.world_id, episode_revision: view.episode_revision,
-                squads: self.renderer.selection.squads().to_vec(), controller_id: 0, target: None })
+                squads: self.renderer.selection.squads().to_vec(), controller_id: 0, target: None,
+                target_map_object_id: None })
         } else { None };
         let firing_mode = if accepts_orders &&
             (clicked_hud == Some(HudAction::CeaseFire) ||
@@ -2487,7 +2488,7 @@ impl NativeClient {
                             manual_fire = Some(NativePlayerSquadFire { world_id: view.world_id,
                                 episode_revision: view.episode_revision,
                                 squads: self.renderer.selection.squads().to_vec(),
-                                controller_id: 0, target: Some(end) });
+                                controller_id: 0, target: Some(end), target_map_object_id: None });
                             self.support_mode = None;
                         } else if let NativeTargetMode::Support(mode) = mode {
                             if let Some(action) = self.renderer.pick_support_action(&view, mode, end, Some(start)) {
@@ -2574,13 +2575,14 @@ impl NativeClient {
                             support_command = self.renderer.selection.support_command(&view, action);
                             return None;
                         }
-                        if let Some(target) = self.renderer.pick_demolition_fire_point(&view, point) {
+                        if let Some(target) = self.renderer.pick_demolition_fire_target(&view, point) {
                             manual_fire = Some(NativePlayerSquadFire {
                                 world_id: view.world_id,
                                 episode_revision: view.episode_revision,
                                 squads: self.renderer.selection.squads().to_vec(),
                                 controller_id: 0,
-                                target: Some(target),
+                                target: None,
+                                target_map_object_id: Some(target),
                             });
                             self.input_feedback = "Bombardment: target selected";
                             return None;

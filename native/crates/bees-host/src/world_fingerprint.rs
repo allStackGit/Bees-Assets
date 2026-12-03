@@ -163,6 +163,13 @@ pub fn gameplay_world_sha256(
         hash.update(squad.side.to_le_bytes());
         hash.update((squad.members.len() as u64).to_le_bytes());
         for &ship_id in &squad.members { number(&mut hash, ship_id); }
+        for &ship_id in &squad.members {
+            if let Some(target) = combat.game_map_object_fire_target(ship_id) {
+                hash.update(b"PLAYER_DEMOLITION_FIRE");
+                number(&mut hash, ship_id);
+                number(&mut hash, target);
+            }
+        }
         maybe_owner(&mut hash, squad.mother_squad);
         match squad.source_hotkey_number {
             Some(number) => { hash.update([1_u8]); hash.update(number.to_le_bytes()); }

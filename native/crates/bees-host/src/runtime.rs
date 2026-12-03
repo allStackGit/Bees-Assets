@@ -1086,7 +1086,7 @@ where
             NativeHeldFireAction::Begin { squads, target } => {
                 let counts = self.apply_player_fire(&NativePlayerSquadFire {
                     world_id: input.world_id, episode_revision: input.episode_revision, squads,
-                    controller_id: input.controller_id, target: Some(target),
+                    controller_id: input.controller_id, target: Some(target), target_map_object_id: None,
                 }, true, input.controller_id)?;
                 return Ok(if counts.accepted_squads == 0 { "No selected weapons accepted held fire" }
                     else { "Manual fire active" });
@@ -1134,12 +1134,20 @@ where
         if input.target.is_some_and(|point| !point.is_finite()) {
             return Err(HostPlayerInputError::Gameplay(NativePlayerInputError::InvalidAction));
         }
+        let attacking_side = if let Some(target) = input.target_map_object_id {
+            let objective = world.state.events.demolition_status().filter(|objective|
+                !held && input.target.is_none() && objective.target_map_object_id == target &&
+                world.state.combat.map_object_aim_point(target).is_some())
+                .ok_or(HostPlayerInputError::Gameplay(NativePlayerInputError::InvalidAction))?;
+            Some(objective.attacking_side)
+        } else { None };
         let mut counts = NativePlayerCommandCounts::default();
         let mut plans = Vec::with_capacity(input.squads.len());
         let mut seen = std::collections::HashSet::with_capacity(input.squads.len());
         for &owner in &input.squads {
             if !seen.insert(owner) { continue; }
             let Some(selected_ship) = world.state.events.roster().get(owner)
+                .filter(|squad| attacking_side.is_none_or(|side| squad.side == side))
                 .and_then(|squad| squad.members.first()).copied() else {
                 counts.rejected_squads += 1;
                 continue;
@@ -1171,6 +1179,9 @@ where
         }
         for plan in plans {
             let result = if held { plan.begin_held_fire(world, controller_id) }
+                else if let Some(target) = input.target_map_object_id {
+                    plan.execute_map_object(world, controller_id, target)
+                }
                 else { plan.execute_as(world, controller_id) };
             if result.map_err(HostPlayerInputError::Gameplay)? > 0 {
                 counts.accepted_squads += 1;

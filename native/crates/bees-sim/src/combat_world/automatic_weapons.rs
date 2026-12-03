@@ -97,7 +97,9 @@ impl CombatWorld {
         let Some(owner) = self.ship_weapons.get(&ship_id) else { return Ok(None) };
         let Some(mount) = owner.turrets[slot].as_ref() else { return Ok(None) };
         let Some(automatic) = mount.automatic.as_deref() else { return Ok(None) };
-        let asteroid_aim_point = if owner.cease_fire || mount.manual_target.is_some() || automatic.target.is_some() {
+        let asteroid_aim_point = if owner.cease_fire || owner.manual_map_object.is_some() ||
+            mount.manual_target.is_some() || automatic.target.is_some()
+        {
             None
         } else {
             self.automatic_asteroid_aim_point(automatic)

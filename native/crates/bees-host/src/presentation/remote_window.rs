@@ -3681,18 +3681,21 @@ fn order_at(peer: &mut PeerClient, selected: &[i64], camera: NativeCamera,
             state["campaign_objective"]["attacking_side"].as_i64() ==
                 Some(i64::from(peer.side)) &&
             target["id"] == state["campaign_objective"]["target_map_object_id"] => {
-            // Only fog-visible physical target colliders arrive on the
-            // network. Use the authoritative bounds rather than trusting
-            // a guessed location or changing the regular point-fire API.
-            let points=target["collider_bounds"].as_array()
-                .filter(|points|points.len()==2)
-                .ok_or_else(||invalid("demolition target lacks verified collider bounds"))?;
-            let min=point_from_wire(&points[0])
-                .ok_or_else(||invalid("demolition target bounds are invalid"))?;
-            let max=point_from_wire(&points[1])
-                .ok_or_else(||invalid("demolition target bounds are invalid"))?;
-            let point=(min+max)*0.5;
-            ("fire",json!({"target":{"x":point.x,"y":point.y}}))
+            if state["targeted_demolition_fire"] == true {
+                ("fire", json!({"target_map_object_id": target["id"]}))
+            } else {
+                // Older hosts only accept coordinates. Use the bounds
+                // they supplied for this visible collider.
+                let points=target["collider_bounds"].as_array()
+                    .filter(|points|points.len()==2)
+                    .ok_or_else(||invalid("demolition target lacks verified collider bounds"))?;
+                let min=point_from_wire(&points[0])
+                    .ok_or_else(||invalid("demolition target bounds are invalid"))?;
+                let max=point_from_wire(&points[1])
+                    .ok_or_else(||invalid("demolition target bounds are invalid"))?;
+                let point=(min+max)*0.5;
+                ("fire",json!({"target":{"x":point.x,"y":point.y}}))
+            }
         }
         (Some(TargetMode::Heal),Some(("ship",target))) if target["friendly"]==true => {
             // Send the clicked identity only. The host owns live squad
