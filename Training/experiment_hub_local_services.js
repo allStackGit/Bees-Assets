@@ -222,6 +222,24 @@ async function status(hub) {
         issue:machine.evaluator_service_issue||null,
         services:(machine.evaluator_services||[]).map(entry=>({...entry})),
     }));
+    const beesJobs=snapshot.jobs.filter(job=>job.project_id==='bees_native'&&
+        job.assigned_machine_id===localId&&activeEvaluation(job)&&job.dispatch_id);
+    const beesAvailable=Boolean(localId&&snapshot.machines.some(machine=>
+        machine.id===localId&&machine.installed_projects?.includes('bees_native')));
+    const beesWork=beesJobs.filter(job=>job.bees_evaluation_work_pending||
+        job.bees_evaluation_history_pending||job.bees_evaluation_failure_pending||
+        BUSY.has(job.status)||snapshot.reservations.some(lease=>
+            lease.evaluator_owner==='bees-local'&&lease.evaluator_job_id===job.id&&
+            ['offered','acknowledged'].includes(lease.status))).map(job=>{
+        const lease=snapshot.reservations.find(item=>item.evaluator_owner==='bees-local'&&
+            item.evaluator_job_id===job.id&&['offered','acknowledged'].includes(item.status));
+        return {job_id:job.id,name:job.run_name||job.configuration_name||job.id,
+            status:job.status,checkpoint_work_pending:job.bees_evaluation_work_pending===true,
+            history_pending:job.bees_evaluation_history_pending===true,
+            failure_pending:job.bees_evaluation_failure_pending===true,
+            issue:job.live_execution?.evaluation_issue||null,
+            ...(lease?{lease_id:lease.id,workers:lease.evaluator_workers,cpus:lease.resources.cpus}:{})};
+    });
     const history=snapshot.evaluator_actions||[];
     const remoteActions=history.filter(action=>
         ['pending','dispatched','awaiting_restart','unverified'].includes(action.status)
@@ -236,7 +254,8 @@ async function status(hub) {
         remote_evaluators:{machines:remoteMachines,actions:remoteActions},
         agent_active_jobs:agentActivity.count,
         agent_restart_scope:agentActivity.scope,
-        evaluators:{available:tinybrains.available||courier.available,
+        evaluators:{available:tinybrains.available||courier.available||beesAvailable,
+            bees_available:beesAvailable,bees_work:beesWork,
             tinybrains_available:tinybrains.available,
             tinybrains_reason:tinybrains.reason||null,
             mini_candidates:tinybrains.mini_candidates||[],
@@ -279,8 +298,14 @@ const activeEvaluatorActions=new Set();
 const automaticScheduleIssues=new Map();
 async function ensureJobEvaluationSchedules(hub) {
     const machine=await enrolledLocalAgentMachine(hub);
-    if(!machine)return;
     const snapshot=hub.snapshot();
+    if(!machine) {
+        if(snapshot.jobs.some(job=>job.project_id==='bees_native'&&activeEvaluation(job)&&
+            (BUSY.has(job.status)||job.bees_evaluation_work_pending)))
+            automaticScheduleIssues.set('bees_native',['Independent Bees evaluator cannot identify the enrolled local agent service.']);
+        else automaticScheduleIssues.delete('bees_native');
+        return;
+    }
     const host=snapshot.machines.find(m=>m.id===machine);
     try {
         const issues=await beesEvaluators.reconcile(hub,machine);
