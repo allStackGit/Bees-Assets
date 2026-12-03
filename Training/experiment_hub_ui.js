@@ -6558,6 +6558,8 @@ document.addEventListener('DOMContentLoaded', () => {
                         choices.push(new Option(hubJobLabel(job)+' · checkpoint '+(step??'?')+' · '+sha.slice(0,8)+' · '+job.assigned_machine_id,JSON.stringify(pin)));
                     };
                     for(const job of state.jobs.filter(j=>j.project_id==='bees_native')) {
+                        const baseline=job.bees_baseline_checkpoint;
+                        if(baseline)add(job,baseline.checkpoint_sha256,baseline.steps_completed);
                         if(job.checkpoint_ready_verified||job.checkpoint_stop_verified)
                             add(job,job.checkpoint_model_sha256,job.final_progress?.steps_completed);
                         for(const receipt of data.evaluations?.find(item=>item.job_id===job.id)?.points||[])

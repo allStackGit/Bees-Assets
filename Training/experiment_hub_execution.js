@@ -365,6 +365,29 @@ class LocalExecution {
         const ownsArtifacts=owned&&owned.lease_id===lease.id&&owned.project_id===job.project_id&&
             (owned.artifact_lineage_root_id||owned.job_id)===
                 (job.artifact_lineage_root_id||job.id);
+        // The initialized model is an immutable artifact, not an evaluation
+        // score. Publish its identity even if benchmarking fails or is slow.
+        if(job.project_id==='bees_native'&&ownsArtifacts&&
+            !job.bees_baseline_checkpoint_known&&
+            ['running','stop_requested','finished','stopped','failed'].includes(state)&&
+            activeEvaluation(job)&&supportsEvaluation(this.evaluationSuites,job)&&
+            typeof localAdapter?.readBaselineCheckpoint==='function') {
+            const rule=evaluationRules(activeEvaluation(job))[0];
+            try {
+                const baseline=await localAdapter.readBaselineCheckpoint(Object.freeze({
+                    job_id:job.id,project_id:job.project_id,
+                    artifact_lineage_root_id:job.artifact_lineage_root_id||job.id,
+                    continuation_of_job_id:job.continuation_of_job_id||null,
+                    frozen_parameters:job.frozen_parameters,
+                    dispatch_id:order.dispatch_id,suite_id:rule.suite_id,
+                }));
+                if(baseline)report.bees_baseline_checkpoint=baseline;
+            }catch(error) {
+                // Baseline inspection must never invalidate native liveness.
+                console.warn('[hub-evaluations] Bees baseline checkpoint: '+
+                    String(error.message||error).slice(0,160));
+            }
+        }
         if(ownsArtifacts&&(state==='running'&&lease.status==='acknowledged'||
             (lease.status==='released'||lease.status==='acknowledged'&&
                 job.project_id==='tinybrains')&&

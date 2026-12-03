@@ -5454,6 +5454,23 @@ class ExperimentHub {
                 lease.machine_id!==machine.id||job.assigned_machine_id!==machine.id||
                 lease.project_id!==job.project_id)
                 throw Error('Native execution report does not match its job and machine.');
+            // An authenticated owner may pin the initialized model without
+            // claiming a successful evaluation or a resumable final checkpoint.
+            const baseline=report.bees_baseline_checkpoint;
+            if(job.project_id==='bees_native'&&activeEvaluation(job)&&
+                supportsEvaluation(evaluationSuites,job)&&!job.bees_baseline_checkpoint&&
+                ['running','stop_requested','finished','stopped','failed'].includes(report.state)&&
+                (['start_requested','launch_requested','running','stop_requested','unverified'].includes(job.status)&&
+                    lease.status==='acknowledged'||
+                    ['finished','stopped','failed'].includes(job.status)&&report.state===job.status&&
+                    (lease.status==='acknowledged'||lease.status==='released'&&job.capacity_released_at))&&
+                object(baseline)&&SHA256.test(String(baseline.checkpoint_sha256||''))&&
+                Number.isSafeInteger(baseline.steps_completed)&&baseline.steps_completed>=0&&
+                (job.continuation_of_job_id||baseline.steps_completed===0)) {
+                job.bees_baseline_checkpoint={checkpoint_sha256:baseline.checkpoint_sha256,
+                    steps_completed:baseline.steps_completed};
+                changed=true;
+            }
             // Terminal evaluation archives are observational only. Keep
             // draining both receipt streams without reopening native capacity.
             if(job.project_id==='bees_native'&&supportsEvaluation(evaluationSuites,job)&&
@@ -6027,6 +6044,7 @@ class ExperimentHub {
                     ...(job.evaluation_monitor?{evaluation_monitor:copy(job.evaluation_monitor)}:{}),
                     ...(job.project_id==='bees_native'&&activeEvaluation(job)?{
                         evaluation_archive_ack:job.bees_evaluation_archive_cursor||null,
+                        bees_baseline_checkpoint_known:Boolean(job.bees_baseline_checkpoint),
                         ...(['finished','stopped','failed'].includes(job.status)?{
                             bees_final_evaluation_needed:missingFinalEvaluationRules(job,true).length>0,
                         }:{}),
@@ -7048,7 +7066,9 @@ class ExperimentHub {
                     (job.checkpoint_ready_verified===true||job.checkpoint_stop_verified===true);
                 const evaluated=this.evaluationHistory.load(job.id,job.project_id).records.some(
                     row=>row.dispatch_id===job.dispatch_id&&row.checkpoint_sha256===opponent.model_sha256);
-                if(!final&&!evaluated)throw Error('Frozen Bees opponent has no verified checkpoint or evaluation receipt.');
+                const baseline=job.bees_baseline_checkpoint?.checkpoint_sha256===opponent.model_sha256;
+                if(!final&&!evaluated&&!baseline)
+                    throw Error('Frozen Bees opponent has no verified checkpoint or evaluation receipt.');
             }
         }
         const previous=value.id?this.state.configurations.find(c=>

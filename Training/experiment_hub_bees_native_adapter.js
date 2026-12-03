@@ -414,6 +414,25 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
         checkpoint_ready(context) {checkpoint(context);return true;},
         model_checkpoint_sha256(context) {return checkpoint(context).sha256;},
         evaluation_suites:Object.entries(BEES_FINAL_SUITES).filter(([key])=>key!=='design-v1'||designEvaluation).map(([,id])=>id),
+        readBaselineCheckpoint(context) {
+            const {root}=evaluationJob(context);
+            const directory=path.join(root,'checkpoint-evaluations','baseline');
+            if(!fs.existsSync(directory))return null;
+            if(fs.realpathSync(directory)!==directory||!fs.statSync(directory).isDirectory())
+                throw Error('Bees baseline checkpoint directory is redirected.');
+            const identity=path.join(directory,'snapshot.json'),model=path.join(directory,'model.onnx');
+            if(fs.realpathSync(identity)!==identity||!fs.statSync(identity).isFile()||
+                fs.statSync(identity).size>4096||fs.realpathSync(model)!==model||
+                !fs.statSync(model).isFile()||fs.statSync(model).size<1)
+                throw Error('Invalid Bees baseline checkpoint files.');
+            const snapshot=JSON.parse(fs.readFileSync(identity,'utf8'));
+            if(snapshot.schema_version!==1||!SHA.test(String(snapshot.model_sha256||''))||
+                !Number.isSafeInteger(snapshot.step)||snapshot.step<0||
+                (!context.continuation_of_job_id&&snapshot.step!==0)||
+                fileHash(model)!==snapshot.model_sha256)
+                throw Error('Bees baseline checkpoint identity changed.');
+            return {checkpoint_sha256:snapshot.model_sha256,steps_completed:snapshot.step};
+        },
         readEvaluation(context) {
             const {root,job,suite,definition,suiteHash}=evaluationJob(context);
             const complete=path.join(root,'checkpoint-evaluations','completed');

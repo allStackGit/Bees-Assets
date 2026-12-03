@@ -110,7 +110,13 @@ def install_checkpoint_publisher():
                 baseline_dir = root / "baseline"
                 if baseline_dir.exists():
                     raise RuntimeError("Starting checkpoint already exists.")
-                shutil.copytree(temporary, baseline_dir)
+                baseline_temporary = root / (".baseline-" + uuid.uuid4().hex)
+                try:
+                    shutil.copytree(temporary, baseline_temporary)
+                    baseline_temporary.rename(baseline_dir)
+                finally:
+                    if baseline_temporary.exists():
+                        shutil.rmtree(baseline_temporary)
             temporary.rename(pending)
             last_published = time.monotonic()
             print(f"[Bees Hub evaluation] Published {sha[:12]} at step {step}.", flush=True)
