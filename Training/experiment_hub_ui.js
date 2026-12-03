@@ -5669,7 +5669,13 @@ document.addEventListener('DOMContentLoaded', () => {
     // is allowed, but native Start still requires fresh agent approval.
     let savedLocalEvaluationSuites=new Map();
     let retiredLocalEvaluationSuites=new Set();
+    let beesEvaluationWork=new Map(),beesEvaluationStatusReceived=false;
+    let beesEvaluationMessage='',beesEvaluationBusy=false;
     document.addEventListener('hub-local-services-status',event=>{
+        beesEvaluationWork=new Map((event.detail?.evaluators?.bees_work||[])
+            .map(item=>[item.job_id,item]));
+        beesEvaluationStatusReceived=true;
+        if(project==='bees_native'&&state)renderBeesEvaluationManagement();
         retiredLocalEvaluationSuites=new Set(event.detail?.evaluators?.retired_suite_ids||[]);
         const library=event.detail?.evaluators?.custom_library;
         savedLocalEvaluationSuites=new Map(
@@ -6780,6 +6786,153 @@ document.addEventListener('DOMContentLoaded', () => {
             'Rebuild and activate the new Bees worker release to enable saved Design evaluations.';
     }
 
+    async function beesEvaluationAction(payload,confirmation) {
+        if(beesEvaluationBusy||confirmation&&!confirm(confirmation))return;
+        beesEvaluationBusy=true;beesEvaluationMessage='';
+        renderBeesEvaluationManagement();
+        try {
+            const response=await fetch('/api/hub/local-services/evaluators',{
+                method:'POST',headers:{'Content-Type':'application/json'},
+                body:JSON.stringify({project:'bees_native',confirm_action:true,...payload}),
+            });
+            const data=await response.json();
+            if(!response.ok)throw Error(data.error||'Evaluation management request failed.');
+            beesEvaluationMessage=payload.action==='cancel-current'
+                ?'Cancellation requested. Capacity stays reserved until verified container cleanup.'
+                :'Evaluation scheduling setting saved.';
+            await reload();
+        }catch(error){beesEvaluationMessage=String(error.message||error);}
+        finally{beesEvaluationBusy=false;renderBeesEvaluationManagement();}
+    }
+    function renderBeesEvaluationManagement() {
+        const mount=$('hub-bees-evaluation-management');
+        if(!mount||project!=='bees_native'||!state)return;
+        mount.replaceChildren();
+        const controls=state.bees_evaluation_control||{};
+        const heading=document.createElement('h4');
+        heading.textContent='Manage independent Bees evaluations';
+        mount.append(heading);
+        const actions=document.createElement('div');
+        actions.className='hub-controls';
+        const controlButton=(label,payload,confirmation)=>{
+            const element=button(label,()=>beesEvaluationAction(payload,confirmation));
+            element.disabled=beesEvaluationBusy;
+            return element;
+        };
+        const policy=controls.priority==='training'?'training':'evaluation';
+        const priority=document.createElement('select');
+        priority.setAttribute('aria-label','Bees evaluation scheduling priority');
+        priority.append(new Option('Evaluation: use remaining capacity','evaluation'),
+            new Option('Training: yield to placeable queued jobs','training'));
+        priority.value=policy;priority.disabled=beesEvaluationBusy;
+        priority.addEventListener('change',()=>beesEvaluationAction({
+            action:'set-priority',priority:priority.value,
+        }));
+        actions.append(controlButton(controls.paused?'Resume automatic evaluations':'Pause automatic evaluations',
+            {action:controls.paused?'resume-scheduling':'pause-scheduling'}),
+            document.createTextNode(' Scheduling priority '),priority);
+        mount.append(actions);
+        const note=document.createElement('p');
+        note.className='muted';
+        note.textContent=(controls.paused?'Automatic scheduling paused. ':'Automatic scheduling enabled. ')+
+            'Pausing or changing priority prevents new evaluation leases, not an existing evaluation. '+
+            'Cancel current & pause run stops only the independent evaluation and retains its reservation until cleanup. Training is not stopped.';
+        mount.append(note);
+        const message=document.createElement('p');
+        message.setAttribute('role','status');message.className='hub-notice';
+        message.textContent=beesEvaluationMessage;mount.append(message);
+        const leases=(state.reservations||[]).filter(l=>l.evaluator_owner==='bees-local'&&
+            ['offered','acknowledged'].includes(l.status));
+        const jobs=state.jobs.filter(j=>j.project_id==='bees_native'&&
+            (leases.some(l=>l.evaluator_job_id===j.id)||beesEvaluationWork.has(j.id)||
+             j.bees_evaluation_paused||j.bees_evaluation_work_pending||j.last_evaluation));
+        const rank=job=>leases.some(l=>l.evaluator_job_id===job.id)?0:
+            job.bees_evaluation_paused||job.bees_evaluation_work_pending||
+            beesEvaluationWork.get(job.id)?.checkpoint_work_pending?1:2;
+        jobs.sort((a,b)=>rank(a)-rank(b));
+        const duration=timestamp=>{
+            const seconds=Math.max(0,Math.floor((Date.now()-Date.parse(timestamp))/1000));
+            return Number.isFinite(seconds)?Math.floor(seconds/60)+'m '+seconds%60+'s':'unknown';
+        };
+        if(!jobs.length) {
+            const line=document.createElement('p');
+            line.textContent=beesEvaluationStatusReceived?'No active, queued or reported completed Bees evaluations.':
+                'Waiting for local evaluator status.';
+            mount.append(line);
+        }
+        for(const job of jobs) {
+            const lease=leases.find(l=>l.evaluator_job_id===job.id);
+            const work=beesEvaluationWork.get(job.id);
+            const inv=work?.inventory;
+            const activeInventory=lease&&inv?.lease_id===lease.id?inv:null;
+            const row=document.createElement('div');
+            row.className='hub-standalone';
+            const title=document.createElement('strong');
+            title.textContent=hubJobLabel(job)+' · '+(job.assigned_machine_id||'unknown machine');
+            row.append(title);
+            const status=document.createElement('p');
+            const paused=job.bees_evaluation_paused===true;
+            const pending=inv?.pending;
+            const queued=inv?.queued_count;
+            const hasWork=Boolean(pending||queued||job.bees_evaluation_work_pending||
+                work?.checkpoint_work_pending||work?.history_pending||work?.failure_pending);
+            if(lease) {
+                const progress=activeInventory?.progress;
+                status.textContent=(lease.evaluator_cancel_requested_at?'Cancellation requested':
+                    activeInventory?.container_state==='running'?'Running':'Evaluator reserved')+
+                    ' · '+(activeInventory?.pending?'checkpoint '+activeInventory.pending.step.toLocaleString()+' · ':'')+
+                    (progress?progress.completed+(progress.total?'/'+progress.total:'')+' '+progress.unit+' complete · ':'')+
+                    lease.resources.cpus+' CPUs · '+lease.resources.ram_mb.toLocaleString()+' MiB · '+
+                    lease.evaluator_workers+' workers · elapsed '+duration(
+                        activeInventory?.container_state==='running'?activeInventory.started_at:lease.created_at);
+            }else status.textContent=(paused||controls.paused&&hasWork?'Scheduling paused':
+                hasWork?'Evaluation work pending':'No active evaluation')+
+                (pending?' · interrupted/pending checkpoint '+pending.step.toLocaleString():'');
+            row.append(status);
+            if(inv&&Number.isSafeInteger(queued)) {
+                const line=document.createElement('p');
+                line.textContent=queued+' queued · '+inv.local_completed_count+
+                    ' locally completed · '+inv.local_failed_count+' failed attempts';
+                row.append(line);
+                if(queued) {
+                    const details=document.createElement('details');
+                    const summary=document.createElement('summary');
+                    summary.textContent='Queued checkpoint steps (first '+inv.queued.length+')';
+                    const list=document.createElement('p');
+                    list.textContent=inv.queued.map(item=>item.step.toLocaleString()+' ('+
+                        item.sha256.slice(0,8)+')').join(', ');
+                    details.append(summary,list);row.append(details);
+                }
+            }
+            const receipt=job.last_evaluation||work?.latest_receipt;
+            if(receipt) {
+                const result=document.createElement('p');
+                result.textContent='Latest accepted evaluation'+
+                    (Number.isSafeInteger(receipt.steps_completed)?' · checkpoint '+receipt.steps_completed.toLocaleString():'')+
+                    (Number.isSafeInteger(receipt.trials)?' · '+receipt.trials+' trials':'')+
+                    (Number.isSafeInteger(receipt.successes)?' · '+receipt.successes+' successes':'')+
+                    '. Full recorded results in Monitor and Compare.';
+                row.append(result);
+            }
+            const issue=inv?.issue||work?.issue;
+            if(issue) {const line=document.createElement('p');line.className='muted';line.textContent=issue;row.append(line);}
+            const buttons=document.createElement('div');buttons.className='hub-controls';
+            if(lease) {
+                const cancel=controlButton('Cancel current & pause run',
+                    {action:'cancel-current',job_id:job.id,lease_id:lease.id},
+                    'Cancel the current independent evaluation and pause this run’s evaluation queue? Training continues. An interrupted checkpoint will not be counted as a successful evaluation.');
+                cancel.disabled=cancel.disabled||Boolean(lease.evaluator_cancel_requested_at);
+                buttons.append(cancel);
+            }
+            if(lease||hasWork||paused) {
+                const pause=controlButton(paused?'Resume run evaluations':'Pause run evaluations',
+                    {action:paused?'resume-job':'pause-job',job_id:job.id});
+                pause.disabled=pause.disabled||Boolean(lease?.evaluator_cancel_requested_at);
+                buttons.append(pause);
+            }
+            row.append(buttons);mount.append(row);
+        }
+    }
     function renderBeesEvaluationLibrary(configs) {
         const mount=$('hub-evaluations-library');
         if(!mount)return;
@@ -6800,14 +6953,10 @@ document.addEventListener('DOMContentLoaded', () => {
         const note=document.createElement('p');
         note.textContent='Evaluate initialized and trained ONNX checkpoints against fixed scripted or frozen model opponents. Local offline evaluators reserve their own CPU and RAM, independently of training. Older or remote workers may still evaluate inside the learner reservation. Results appear in Monitor and Compare.';
         panel.append(title,note);
-        for(const lease of (state.reservations||[]).filter(r=>r.evaluator_owner==='bees-local'&&
-            ['offered','acknowledged'].includes(r.status))) {
-            const row=document.createElement('p');
-            const job=state.jobs.find(j=>j.id===lease.evaluator_job_id);
-            row.textContent='Evaluator reserved · '+(job?hubJobLabel(job):lease.evaluator_job_id)+' · '+
-                lease.machine_id+' · '+lease.resources.cpus+' CPUs · '+lease.evaluator_workers+' parallel cases';
-            panel.append(row);
-        }
+        const management=document.createElement('div');
+        management.id='hub-bees-evaluation-management';
+        panel.append(management);
+        renderBeesEvaluationManagement();
         for(const id of ['bees_scripted_maps_v1','bees_scripted_coverage_v2','bees_design_v1']) {
             const line=document.createElement('p');
             line.textContent=evaluationSuiteLabel(id,available.get(id))+
