@@ -44,7 +44,17 @@ pub(super) struct TrainedGame {
     pub id: String,
     pub title: String,
     pub status: String,
-    receipt: PathBuf,
+    receipt: Value,
+}
+
+pub(super) struct PinnedTrainedGame {
+    source: PathBuf,
+    run: Value,
+    levels: Vec<(u64, i64)>,
+    learner_slot: Option<u64>,
+    manifest: PathBuf,
+    manifest_sha256: String,
+    physical_assets: Option<serde_json::Map<String, Value>>,
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -148,64 +158,19 @@ fn focus_playable_level(run: &mut Value, selected: usize) -> io::Result<()> {
     Ok(())
 }
 
-fn archive_source_asset(source: &Path, target: &Path) -> io::Result<()> {
-    let mut input = File::open(source)?;
-    let mut output = fs::OpenOptions::new().write(true).create_new(true)
-        .open(target)?;
-    io::copy(&mut input, &mut output)?;
-    output.sync_all()
-}
-
-fn archive_stage_assets(run: &mut Value, parent: &Path) -> io::Result<()> {
-    for (field, filename) in [
-        ("collision_matrix", "replay-stage-collision-matrix.json"),
-        ("stage_palette", "replay-stage-asteroid-palette.json"),
-    ] {
-        if let Some(source) = run[field].as_str() {
-            archive_source_asset(Path::new(source), &parent.join(filename))?;
-            run[field] = json!(filename);
-        }
-    }
-    Ok(())
-}
-
 impl TrainedGame {
-    /// Show the physical Levels in the current verified checkpoint, rather
-    /// than requiring a single-arena session just to play a trained model.
-    /// Each choice is derived from the real source RunConfig, not a guessed
-    /// filename or a second scene catalog.
-    pub fn playable_levels(&self) -> Result<Vec<(u64, i64)>, Box<dyn Error>> {
-        let source = self.verified_run()?;
-        let run: RunConfig = serde_json::from_slice(&fs::read(source)?)?;
-        if run.levels.is_empty() {
-            return Err(invalid("trained game contains no playable Levels").into());
-        }
-        Ok(run.levels.iter().map(|level|
-            (level.world_id, level.level_id)
-        ).collect())
-    }
-
-    fn published_receipt(&self) -> Result<Value, Box<dyn Error>> {
-        let receipt: Value = serde_json::from_slice(&fs::read(&self.receipt)?)?;
-        if receipt["schema_version"].as_u64() != Some(1) ||
-            !matches!(receipt["kind"].as_str(),
-                Some("native_training_latest_playable" | "native_training_best_evaluated" |
-                     "native_continual_champion_playable")) {
-            return Err(invalid("unsupported native trained checkpoint receipt").into());
-        }
-        Ok(receipt)
-    }
-
-    pub fn verified_run(&self) -> Result<PathBuf, Box<dyn Error>> {
-        let receipt = self.published_receipt()?;
+    /// Retain the exact displayed publication across arena selection.
+    /// The learner can publish a new round while the player is in a menu.
+    pub fn pin(&self) -> Result<PinnedTrainedGame, Box<dyn Error>> {
+        let receipt = &self.receipt;
         let record = match receipt["kind"].as_str() {
-            Some("native_training_latest_playable" | "native_continual_champion_playable") => &receipt,
+            Some("native_training_latest_playable" | "native_continual_champion_playable") => receipt,
             Some("native_training_best_evaluated") => &receipt["selected"],
             _ => return Err(invalid("unknown native checkpoint selection").into()),
         };
         let run = verified_file(
-            text_field(&receipt, "playable_run")?,
-            text_field(&receipt, "playable_run_sha256")?,
+            text_field(receipt, "playable_run")?,
+            text_field(receipt, "playable_run_sha256")?,
         )?;
         let manifest = verified_file(
             text_field(record, "manifest")?,
@@ -232,11 +197,23 @@ impl TrainedGame {
         if !selected {
             return Err(invalid("trained checkpoint does not match its model manifest").into());
         }
-        let config: RunConfig = serde_json::from_slice(&fs::read(&run)?)?;
-        if let Some(inventory) = receipt.get("physical_assets_sha256") {
-            let inventory = inventory.as_object()
-                .ok_or_else(|| invalid("invalid trained game physical inventory"))?;
-            let root = run.parent().ok_or_else(|| invalid("trained run has no directory"))?;
+        let bytes = fs::read(&run)?;
+        if !format!("{:x}", Sha256::digest(&bytes)).eq_ignore_ascii_case(text_field(receipt, "playable_run_sha256")?) {
+            return Err(invalid("trained run changed while opening its publication").into());
+        }
+        let config: RunConfig = serde_json::from_slice(&bytes)?;
+        let root = run.parent().ok_or_else(|| invalid("trained run has no directory"))?;
+        if config.model_manifest.as_ref().map(|path| super::resolve(root, path).canonicalize())
+            .transpose()?.as_ref() != Some(&manifest)
+        {
+            return Err(invalid("trained run uses a different manifest from its published checkpoint").into());
+        }
+        if config.levels.is_empty() {
+            return Err(invalid("trained game contains no playable Levels").into());
+        }
+        let physical_assets = receipt.get("physical_assets_sha256").map(|inventory| inventory.as_object()
+            .ok_or_else(|| invalid("invalid trained game physical inventory"))).transpose()?;
+        if let Some(inventory) = physical_assets {
             let mut names = HashSet::new();
             for asset in config.levels.iter().map(|level| &level.scene)
                 .chain(config.collision_matrix.iter()).chain(config.stage_palette.iter())
@@ -262,9 +239,66 @@ impl TrainedGame {
             }
         }
         let _ = checkpoint; // explicit verification is the model identity.
-        Ok(run)
+        Ok(PinnedTrainedGame {
+            source: run,
+            run: serde_json::from_slice(&bytes)?,
+            levels: config.levels.iter().map(|level| (level.world_id, level.level_id)).collect(),
+            learner_slot,
+            manifest,
+            manifest_sha256: text_field(record, "manifest_sha256")?.to_owned(),
+            physical_assets: physical_assets.cloned(),
+        })
+    }
+}
+
+impl PinnedTrainedGame {
+    pub fn playable_levels(&self) -> &[(u64, i64)] {
+        &self.levels
     }
 
+    fn rebase_for_archive(&self, run: &mut Value) -> io::Result<()> {
+        rebase_source_files(run, &self.source)?;
+        let manifest = text_field(run, "model_manifest")?;
+        if Path::new(manifest) != self.manifest ||
+            verified_file(manifest, &self.manifest_sha256)? != self.manifest
+        {
+            return Err(invalid("trained model manifest changed during arena selection"));
+        }
+        Ok(())
+    }
+
+    fn read_physical_asset(&self, path: &Path) -> io::Result<Vec<u8>> {
+        let bytes = fs::read(path)?;
+        if let Some(inventory) = &self.physical_assets {
+            let digest = path.file_name().and_then(|name| name.to_str())
+                .and_then(|name| inventory.get(name)).and_then(Value::as_str)
+                .ok_or_else(|| invalid("selected trained arena asset is missing from its inventory"))?;
+            if !format!("{:x}", Sha256::digest(&bytes)).eq_ignore_ascii_case(digest) {
+                return Err(invalid("selected trained arena asset changed during arena selection"));
+            }
+        }
+        Ok(bytes)
+    }
+
+    fn archive_source_asset(&self, source: &Path, target: &Path) -> Result<(), Box<dyn Error>> {
+        let bytes = self.read_physical_asset(source)?;
+        bees_host::checkpoint_file::persist_new_bytes(target, &bytes)
+            .map_err(|error| super::contextual("archive trained game asset", error))?;
+        Ok(())
+    }
+
+    fn archive_stage_assets(&self, run: &mut Value, parent: &Path) -> Result<(), Box<dyn Error>> {
+        for (field, filename) in [
+            ("collision_matrix", "replay-stage-collision-matrix.json"),
+            ("stage_palette", "replay-stage-asteroid-palette.json"),
+        ] {
+            if let Some(source) = run[field].as_str() {
+                self.archive_source_asset(Path::new(source), &parent.join(filename))?;
+                run[field] = json!(filename);
+            }
+        }
+        Ok(())
+    }
 
     /// Make the selected checkpoint playable from the regular native
     /// library. Only scene controller ownership and policy route change;
@@ -278,33 +312,18 @@ impl TrainedGame {
         if !matches!(human_side, 1 | 2) {
             return Err(invalid("trained challenge side must be 1 or 2").into());
         }
-        let source_run = self.verified_run()?;
-        let receipt = self.published_receipt()?;
-        let learner_slot = receipt["learner_slot"].as_u64()
+        let learner_slot = self.learner_slot
             .ok_or_else(|| invalid("trained challenge receipt lacks a learner model slot"))?;
-        let source_bytes = fs::read(&source_run)?;
-        if format!("{:x}", Sha256::digest(&source_bytes)) !=
-            text_field(&receipt, "playable_run_sha256")?
-        {
-            return Err(invalid("trained challenge source run changed during publication").into());
-        }
-        let mut run: Value = serde_json::from_slice(&source_bytes)?;
+        let mut run = self.run.clone();
         if run["hivemind"].is_object() || run["model_updates"].as_array()
             .is_some_and(|updates| !updates.is_empty())
         {
             return Err(invalid("interactive trained challenge requires an offline source").into());
         }
         focus_playable_level(&mut run, level_index)?;
-        rebase_source_files(&mut run, &source_run)?;
+        self.rebase_for_archive(&mut run)?;
         let authored_scene = Path::new(text_field(&run["levels"][0], "scene")?);
-        let source_scene = if authored_scene.is_absolute() {
-            authored_scene.canonicalize()?
-        } else {
-            source_run.parent().ok_or_else(||
-                invalid("trained challenge run has no parent directory"))?
-                .join(authored_scene).canonicalize()?
-        };
-        let mut scene: Value = serde_json::from_slice(&fs::read(&source_scene)?)?;
+        let mut scene: Value = serde_json::from_slice(&self.read_physical_asset(authored_scene)?)?;
         if scene["native_game_schema"].as_u64() != Some(1) ||
             !scene["policy_episode"].is_object() ||
             scene["bee_side"].as_i64() != Some(1) ||
@@ -418,7 +437,7 @@ impl TrainedGame {
         scene_out.write_all(b"\n")?;
         scene_out.sync_all()?;
         run["levels"][0]["scene"] = json!("replay-source-scene.json");
-        archive_stage_assets(&mut run, parent)?;
+        self.archive_stage_assets(&mut run, parent)?;
         let run_path = parent.join("replay-source-run.json");
         let mut run_out = fs::OpenOptions::new().create_new(true)
             .write(true).open(&run_path)?;
@@ -437,16 +456,9 @@ impl TrainedGame {
         -> Result<PathBuf, Box<dyn Error>>
     {
         use std::io::Write;
-        let run = self.verified_run()?;
-        let receipt = self.published_receipt()?;
-        let bytes = fs::read(&run)?;
-        if format!("{:x}", Sha256::digest(&bytes)) !=
-            text_field(&receipt, "playable_run_sha256")? {
-            return Err(invalid("trained run was republished during game launch").into());
-        }
-        let mut archived_run: Value = serde_json::from_slice(&bytes)?;
+        let mut archived_run = self.run.clone();
         focus_playable_level(&mut archived_run, level_index)?;
-        rebase_source_files(&mut archived_run, &run)?;
+        self.rebase_for_archive(&mut archived_run)?;
         let run_name = text_field(&archived_run, "run_id")?.to_owned();
         archived_run["run_id"] = json!(format!(
             "{run_name}-original-level-{}", level_index + 1
@@ -462,10 +474,10 @@ impl TrainedGame {
         for (index, level) in levels.iter_mut().enumerate() {
             let source = PathBuf::from(text_field(level, "scene")?);
             let filename = format!("replay-level-{index}.scene.json");
-            archive_source_asset(&source, &parent.join(&filename))?;
+            self.archive_source_asset(&source, &parent.join(&filename))?;
             level["scene"] = json!(filename);
         }
-        archive_stage_assets(&mut archived_run, parent)?;
+        self.archive_stage_assets(&mut archived_run, parent)?;
         let archived = parent.join("replay-source-run.json");
         let mut output = fs::OpenOptions::new().write(true).create_new(true)
             .open(&archived)?;
@@ -596,7 +608,7 @@ pub(super) fn load(save_root: &Path) -> Result<Vec<TrainedGame>, Box<dyn Error>>
                 id: format!("trained-{}", model.id),
                 title: model.title.clone(),
                 status: format!("  {label}  {count} {unit}"),
-                receipt,
+                receipt: kind,
             })
         })();
         match registered {

@@ -9916,7 +9916,8 @@ fn run_library_host(settings: &NativeSavedHost, save_root: &Path,
             }
             let side: i32 = tokens.keys().next()
                 .expect("verified nonempty side token map").parse()?;
-            let levels = model.playable_levels()?;
+            let model = model.pin()?;
+            let levels = model.playable_levels();
             if levels.is_empty() {
                 return Err(invalid("trained multiplayer challenge has no playable Levels").into());
             }
@@ -11506,7 +11507,8 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                 // physical arenas. Let the player choose the actual
                 // source Level rather than silently rejecting multi-world
                 // sessions or launching every training world at once.
-                let levels = trained[trained_index].playable_levels()?;
+                let model = trained[trained_index].pin()?;
+                let levels = model.playable_levels();
                 let level_index = if levels.len() > 1 {
                     let titles = levels.iter().enumerate().map(|(index, (world, level))|
                         format!("Scenario {}  |  Level {}  |  World {}",
@@ -11524,13 +11526,13 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                 let parent = output.parent()
                     .ok_or_else(|| invalid("missing trained battle archive"))?;
                 let source = if mode < 2 {
-                    trained[trained_index].archive_challenge(
+                    model.archive_challenge(
                         parent, if mode == 0 { 1 } else { 2 }, level_index,
                     )?
                 } else {
                     // Freeze the selected source Level and its first
                     // original episode, not a whole trainer world pool.
-                    trained[trained_index].archive_playable(parent, level_index)?
+                    model.archive_playable(parent, level_index)?
                 };
                 let start = QuickBattleStart::capture(&source, false)?
                     .ok_or_else(|| invalid("archived trained game has no native recovery"))?;
