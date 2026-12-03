@@ -5,6 +5,7 @@ job root. Samples never authorize checkpoints, stopping or resource release.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import math
 import os
@@ -91,3 +92,55 @@ def publish_ppo_update(seconds: float, materialize_seconds: float,
         "materialize_seconds": materialize_seconds,
         "minibatches": minibatches, "experiences": experiences,
     }, time.monotonic())
+
+
+@contextmanager
+def learner_gpu_priority():
+    """Give the authoritative learner priority over optional local inference.
+
+    Only a dual-GPU Hub supervisor supplies this private Linux lock path.
+    Separate intent and device locks prevent new overflow batches from
+    repeatedly overtaking an optimizer that is waiting for the current batch.
+    """
+    path = os.environ.get("BEES_LEARNER_GPU_LOCK")
+    if not path:
+        yield
+        return
+    import fcntl
+    from mlagents.torch_utils import torch
+
+    with open(path + ".intent", "a+b") as intent, open(path, "a+b") as device:
+        fcntl.flock(intent, fcntl.LOCK_EX)
+        fcntl.flock(device, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            # Do not hand the device back while learner work is still queued.
+            torch.cuda.synchronize()
+
+
+@contextmanager
+def try_overflow_gpu():
+    """Never wait behind PPO. The collector can use its dedicated GPU instead."""
+    path = os.environ.get("BEES_INFERENCE_GPU_LOCK")
+    if not path:
+        yield True
+        return
+    import fcntl
+    from mlagents.torch_utils import torch
+
+    with open(path + ".intent", "a+b") as intent, open(path, "a+b") as device:
+        try:
+            fcntl.flock(intent, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            fcntl.flock(device, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        finally:
+            # Once the current batch holds the device, let the learner
+            # announce intent immediately, preventing any further admission.
+            fcntl.flock(intent, fcntl.LOCK_UN)
+        try:
+            yield True
+        finally:
+            torch.cuda.synchronize()
