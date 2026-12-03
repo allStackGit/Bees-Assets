@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""Forward-only capacity qualification using the actual frozen Bees player and policy.
+
+This operator tool never constructs a trainer, optimizer, training job or checkpoint.
+Run on one explicitly visible GPU, with the source checkout and frozen player mounted.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import hashlib
+import json
+import multiprocessing as mp
+import os
+from pathlib import Path
+import pickle
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+
+def limit_threads():
+    os.environ.update({"OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1",
+                       "OPENBLAS_NUM_THREADS": "1", "BEES_HUB_EVAL_THREADS": "1"})
+
+
+def configure_torch(options, device):
+    from mlagents.torch_utils import torch, set_torch_config
+    torch.set_num_threads(1)
+    if torch.get_num_interop_threads() != 1:
+        torch.set_num_interop_threads(1)
+    options.torch_settings.device = device
+    set_torch_config(options.torch_settings)
+    torch.set_default_device(None if device == "cpu" else device)
+    if device == "cuda" and (not torch.cuda.is_available() or torch.cuda.device_count() != 1):
+        raise RuntimeError("Qualification needs exactly one visible GPU.")
+    return torch
+
+
+def sample_player(job, root):
+    from mlagents_envs.environment import UnityEnvironment
+    from mlagents_envs.side_channel.engine_configuration_channel import EngineConfigurationChannel
+    from bees_unity_worker_runtime import StagedUnityPlayer
+    from bees_unity_port_reservation import reserve_base_port
+
+    player = StagedUnityPlayer(Path(job["game_binary"]), root)
+    port, lock = reserve_base_port(root, str(uuid.uuid4()), 1)
+    env = None
+    try:
+        binary = player.start(job["game_payload_sha256"])
+        engine = EngineConfigurationChannel()
+        engine.set_configuration_parameters(time_scale=20.0)
+        env = UnityEnvironment(file_name=str(binary), base_port=port, worker_id=0,
+            seed=job["seed"], no_graphics=True, side_channels=[engine],
+            additional_args=[*job["environment_args"], "-job-worker-count", "1"])
+        env.reset()
+        samples = {}
+        for behavior, spec in env.behavior_specs.items():
+            decisions, _ = env.get_steps(behavior)
+            if len(decisions):
+                samples[behavior] = (spec, decisions)
+        if not samples:
+            raise RuntimeError("No actual Bees decision observations were available after Unity reset.")
+        return samples
+    finally:
+        try:
+            if env is not None:
+                env.close()
+        finally:
+            player.close()
+            lock.close()
+
+
+def resized_sample(source, count):
+    import numpy as np
+    from mlagents_envs.base_env import DecisionSteps
+    indices = np.arange(count) % len(source)
+    return DecisionSteps(
+        obs=[item[indices] for item in source.obs],
+        reward=source.reward[indices], agent_id=np.arange(count, dtype=np.int32),
+        action_mask=None if source.action_mask is None else [item[indices] for item in source.action_mask],
+        group_id=source.group_id[indices], group_reward=source.group_reward[indices],
+    )
+
+
+def client_run(fixture_file, mode, owner_directory, index, count, iterations, gate, output_file):
+    limit_threads()
+    import traceback
+    from bees_wan_actor_worker import LocalInferenceClient, _build_template_policy
+    from mlagents.trainers.behavior_id_utils import get_global_agent_id
+
+    connection = None
+    try:
+        fixture = pickle.loads(Path(fixture_file).read_bytes())
+        options, behavior, spec, original, weights, key = fixture
+        decisions = resized_sample(original, count)
+        ids = [get_global_agent_id(index, int(agent)) for agent in decisions.agent_id]
+        if mode == "shared":
+            connection = LocalInferenceClient(Path(owner_directory))
+            connection.request("register", key, spec, options, 42,
+                               {"weights": weights, "step": 0})
+            def evaluate():
+                return connection.request("infer", key, decisions, ids)
+        else:
+            torch = configure_torch(options, "cuda")
+            policy = _build_template_policy(behavior, spec, options, 42)
+            policy.load_weights(weights)
+            def evaluate():
+                with torch.inference_mode():
+                    return policy.evaluate(decisions, ids)
+        sample = evaluate()
+        for _ in range(3):
+            evaluate()
+        gate.wait(timeout=180)
+        started = time.perf_counter()
+        for _ in range(iterations):
+            evaluate()
+        ended = time.perf_counter()
+        Path(output_file).write_bytes(pickle.dumps({
+            "sample": sample, "started": started, "ended": ended,
+            "agents": iterations * count,
+        }, protocol=5))
+    except BaseException:
+        traceback.print_exc()
+        gate.abort()
+        raise
+    finally:
+        if connection is not None:
+            connection.close()
+
+
+def group_run(root, fixture, mode, clients, count, iterations):
+    context = mp.get_context("spawn")
+    gate = context.Barrier(clients + 1)
+    owner = None
+    owner_dir = root / ("owner-" + uuid.uuid4().hex[:8])
+    owner_dir.mkdir(mode=0o700)
+    processes = []
+    try:
+        if mode == "shared":
+            with (owner_dir / "key").open("xb") as handle:
+                handle.write(os.urandom(32))
+            owner_env = os.environ.copy()
+            owner_env["BEES_LOCAL_INFERENCE_METRICS_PATH"] = str(owner_dir / "metrics.json")
+            owner_env["BEES_HUB_WAN_JOB_ID"] = "qualification"
+            owner = subprocess.Popen([
+                sys.executable, "-B", str(Path(__file__).with_name("bees_wan_actor_worker.py")),
+                "--local-inference-owner", str(owner_dir),
+            ], env=owner_env)
+            deadline = time.monotonic() + 90
+            while not (owner_dir / "inference.sock").exists():
+                if owner.poll() is not None or time.monotonic() >= deadline:
+                    raise RuntimeError("Shared inference owner failed qualification startup.")
+                time.sleep(0.1)
+        for index in range(clients):
+            output = owner_dir / ("client-" + str(index) + ".pickle")
+            process = context.Process(target=client_run, args=(
+                str(fixture), mode, str(owner_dir), index, count, iterations, gate, str(output)))
+            process.start()
+            processes.append((process, output))
+        gate.wait(timeout=180)
+        deadline = time.monotonic() + 300
+        for process, output in processes:
+            process.join(max(0, deadline - time.monotonic()))
+            if process.exitcode != 0 or not output.is_file():
+                raise RuntimeError("Inference qualification client failed or timed out.")
+        records = [pickle.loads(output.read_bytes()) for _, output in processes]
+        elapsed = max(row["ended"] for row in records) - min(row["started"] for row in records)
+        metrics = owner_dir / "metrics.json"
+        result = {
+            "mode": mode, "clients": clients, "agents_per_request": count,
+            "requests_per_client": iterations, "seconds": elapsed,
+            "agents_per_second": sum(row["agents"] for row in records) / elapsed,
+            "shared_owner_counters": json.loads(metrics.read_text()) if metrics.exists() else None,
+        }
+        return result, [row["sample"] for row in records]
+    finally:
+        for process, _ in processes:
+            if process.is_alive():
+                process.terminate()
+            process.join(timeout=10)
+            if process.is_alive():
+                process.kill()
+                process.join()
+        if owner is not None and owner.poll() is None:
+            owner.terminate()
+            try:
+                owner.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                owner.kill()
+                owner.wait()
+
+
+def compare_outputs(direct, shared, deterministic):
+    import numpy as np
+    def arrays(value):
+        if value is None:
+            return []
+        if hasattr(value, "continuous") and hasattr(value, "discrete"):
+            return arrays(value.continuous) + arrays(value.discrete)
+        if hasattr(value, "detach"):
+            value = value.detach().cpu().numpy()
+        return [np.asarray(value)]
+    for one, other in zip(direct, shared):
+        if set(one) != set(other):
+            raise RuntimeError("Direct and shared policy outputs have different keys.")
+        for name in one:
+            left, right = arrays(one[name]), arrays(other[name])
+            if len(left) != len(right):
+                raise RuntimeError("Direct and shared policy output types differ.")
+            for a, b in zip(left, right):
+                if a.shape != b.shape or not np.isfinite(a).all() or not np.isfinite(b).all():
+                    raise RuntimeError("Nonfinite or mismatched inference output: " + name)
+                if deterministic:
+                    if a.dtype.kind in "biu":
+                        np.testing.assert_array_equal(a, b)
+                    else:
+                        np.testing.assert_allclose(a, b, rtol=5e-4, atol=5e-5)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--job", required=True, type=Path, help="Existing frozen job.json, read only")
+    parser.add_argument("--clients", type=int, default=4)
+    parser.add_argument("--batch-sizes", type=int, nargs="+", default=[1, 4, 8, 16])
+    parser.add_argument("--iterations", type=int, default=200)
+    args = parser.parse_args()
+    if not 1 <= args.clients <= 8 or not all(1 <= n <= 128 for n in args.batch_sizes) or not 1 <= args.iterations <= 10000:
+        parser.error("Invalid qualification population.")
+    limit_threads()
+    import yaml
+    from mlagents.trainers.settings import RunOptions
+    from bees_wan_actor_worker import _build_template_policy
+
+    job = json.loads(args.job.read_text(encoding="utf-8"))
+    config = yaml.safe_load(Path(job["trainer_source"]).read_text(encoding="utf-8"))
+    options = RunOptions.from_dict(config)
+    torch = configure_torch(options, "cpu")
+    with tempfile.TemporaryDirectory(prefix="bees-qualification-") as temporary:
+        root = Path(temporary).resolve() / "job"
+        root.mkdir(mode=0o700)
+        samples = sample_player(job, root)
+        for behavior, (spec, sample) in samples.items():
+            # Deterministic parity first, then throughput with normal policy sampling.
+            for deterministic in (True, False):
+                model_options = copy.deepcopy(options)
+                model_options.behaviors[behavior.split("?")[0]].network_settings.deterministic = deterministic
+                torch.manual_seed(42)
+                template = _build_template_policy(behavior, spec, model_options, 42)
+                weights = {name: value.detach().cpu() for name, value in template.get_weights().items()}
+                key = ("qualification", behavior, int(deterministic),
+                       hashlib.sha256(pickle.dumps(weights, protocol=5)).hexdigest())
+                fixture = root / "fixture.pickle"
+                fixture.write_bytes(pickle.dumps(
+                    (model_options, behavior, spec, sample, weights, key), protocol=5))
+                for count in (args.batch_sizes[:1] if deterministic else args.batch_sizes):
+                    iterations = min(10, args.iterations) if deterministic else args.iterations
+                    direct, direct_outputs = group_run(root, fixture, "direct", args.clients, count, iterations)
+                    shared, shared_outputs = group_run(root, fixture, "shared", args.clients, count, iterations)
+                    compare_outputs(direct_outputs, shared_outputs, deterministic)
+                    print(json.dumps({"behavior": behavior, "deterministic": deterministic,
+                        "output_parity": "passed" if deterministic else "finite_shapes_passed",
+                        "direct": direct, "shared": shared,
+                        "shared_speedup": shared["agents_per_second"]/direct["agents_per_second"]}),
+                        flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
