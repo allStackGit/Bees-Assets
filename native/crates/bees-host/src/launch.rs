@@ -6757,6 +6757,79 @@ fn run_create_saved_squad(
 /// Every authored route is preflighted before the first durable mutation.
 /// The final reserve transfers and tombstone publish in one receipt:
 /// interrupted writes leave the original roster unchanged.
+fn plan_campaign_casualty_refills(
+    catalog: &battle_catalog::BattleCatalog, root: &Path,
+    progress: &battle_catalog::CampaignProgress<'_>, side: i32, retiring: i64,
+    released: impl Iterator<Item = i64>, dead: &HashSet<i64>,
+) -> Result<Vec<battle_catalog::CampaignCasualtyRefill>, Box<dyn Error>> {
+    let mut released = released.filter_map(|id|
+        (!dead.contains(&id)).then(|| progress.known_fleet_ship_type(id))
+            .flatten().map(|kind| (id, kind))).collect::<Vec<_>>();
+    if released.is_empty() || dead.is_empty() { return Ok(Vec::new()); }
+    released.sort_unstable_by_key(|&(id, _)| id);
+    let mut playable = catalog.battles.iter().filter(|battle|
+        battle.mission.as_ref().is_some_and(|mission|
+            mission.player_side == side && mission.persist_fleet_losses && mission.unlocked(progress)));
+    let Some(battle) = playable.clone().find(|battle| battle.mission.as_ref()
+        .is_some_and(|mission| !progress.attempted(&mission.id))).or_else(|| playable.next_back())
+        else { return Ok(Vec::new()); };
+    let archetypes = load_native_fleet_edit_scene(&resolve(root, battle.config_for(progress)))?;
+    let mut scene = archetypes.clone();
+    scene.install_created_squads(side, &progress.created_squads_for_side(side))
+        .map_err(|error| contextual("casualty replacement SavedSquads", error))?;
+    let authored = progress.authored_roster_for_side(side).into_iter()
+        .filter(|(id, _, _)| !dead.contains(id)).collect::<Vec<_>>();
+    let purchases = progress.purchases_for_side(side).into_iter()
+        .filter(|ship| ship.saved_squad_id > 0 && !dead.contains(&ship.fleet_ship_id))
+        .collect::<Vec<_>>();
+    scene.apply_authored_fleet_roster(&archetypes, side, &authored, dead)
+        .map_err(|error| contextual("casualty replacement authored fleet", error))?;
+    scene.install_purchased_ships(&archetypes, side, &purchases, dead)
+        .map_err(|error| contextual("casualty replacement acquired fleet", error))?;
+    let hulls = scene.entities.iter().filter_map(|entity| match entity {
+        NativeAuthoredEntity::Ship(ship) => Some((ship.entity_id, ship)),
+        _ => None,
+    }).collect::<HashMap<_, _>>();
+    // A purchased replacement can already occupy an authored casualty's
+    // starting position. Keep that physical slot out of the refill queue.
+    let occupied = hulls.values().filter(|ship| {
+        !ship.vitals.is_dead() && ship.fleet_ship_id.is_none_or(|id| !dead.contains(&id))
+    }).map(|ship| ship.motion.position).collect::<Vec<_>>();
+    let mut slots = Vec::new();
+    for squad in &scene.source_squads {
+        let Some(destination) = squad.saved_squad_id.filter(|id|
+            *id != retiring && !progress.is_retired_saved_squad(*id))
+            else { continue };
+        if squad.side != side || !squad.player_permissions.user_controlled { continue; }
+        for member in &squad.members {
+            let Some(ship) = hulls.get(member) else { continue };
+            let Some(id) = ship.fleet_ship_id else { continue };
+            if dead.contains(&id) && !progress.casualty_was_refilled(id) &&
+                progress.authored_current_squad(id).is_none_or(|owner| owner == destination) &&
+                progress.known_fleet_ship_type(id) == Some(ship.ship_type) &&
+                scene.fleet.get(*member).is_some_and(|hull| hull.has_persistent_fleet_value) &&
+                !occupied.iter().any(|&position|
+                    (position - ship.motion.position).length_squared() < 0.01)
+            {
+                slots.push((id, destination, ship.ship_type));
+            }
+        }
+    }
+    if slots.is_empty() { return Ok(Vec::new()); }
+    let common_destinations = authored_menu_fleet(catalog, root, progress).destinations.into_iter()
+        .filter_map(|(owner, id)| (owner == side).then_some(id)).collect::<HashSet<_>>();
+    slots.retain(|&(_, destination, _)| common_destinations.contains(&destination));
+    let mut refills = Vec::new();
+    for (fleet_ship_id, kind) in released {
+        let Some(index) = slots.iter().position(|(_, _, slot_kind)| *slot_kind == kind) else { continue };
+        let (casualty_fleet_ship_id, destination_saved_squad_id, _) = slots.remove(index);
+        refills.push(battle_catalog::CampaignCasualtyRefill {
+            fleet_ship_id, casualty_fleet_ship_id, destination_saved_squad_id,
+        });
+    }
+    Ok(refills)
+}
+
 fn run_retire_saved_squad(
     catalog_path: &Path, output_root: &Path, side: i32, saved_squad_id: i64,
 ) -> Result<(), Box<dyn Error>> {
@@ -6806,6 +6879,22 @@ fn run_retire_saved_squad(
     let no_casualties = HashSet::new();
     let root = catalog_path.parent().ok_or_else(||
         invalid("missing campaign catalog directory"))?;
+    let refills = plan_campaign_casualty_refills(
+        &catalog, root, &progress, side, saved_squad_id,
+        purchased_to_reserve.iter().chain(&authored_to_reserve).copied(), &dead,
+    )?;
+    let destinations = refills.iter().map(|refill|
+        (refill.fleet_ship_id, refill.destination_saved_squad_id)).collect::<HashMap<_, _>>();
+    for ship in &mut purchases {
+        if let Some(&destination) = destinations.get(&ship.fleet_ship_id) {
+            ship.saved_squad_id = destination;
+        }
+    }
+    for (id, _, current) in &mut authored {
+        if let Some(&destination) = destinations.get(id) {
+            *current = destination;
+        }
+    }
     let mut checked = 0_usize;
     for battle in &catalog.battles {
         let Some(mission) = battle.mission.as_ref().filter(|mission|
@@ -6854,6 +6943,17 @@ fn run_retire_saved_squad(
             }
             scene.validate_campaign_deployment(side)
                 .map_err(|error| contextual("retired squad final deployment", error))?;
+            if let Some(cap) = catalog.max_squad_ships {
+                for squad in &scene.source_squads {
+                    if squad.side == side && squad.saved_squad_id.is_some_and(|id|
+                        refills.iter().any(|refill| refill.destination_saved_squad_id == id)) &&
+                        squad.members.iter().filter(|id| scene.fleet.get(**id)
+                            .is_some_and(|hull| hull.has_persistent_fleet_value)).count() > cap as usize
+                    {
+                        return Err(invalid("a casualty replacement would exceed the destination SavedSquad capacity").into());
+                    }
+                }
+            }
             scene.finalize_campaign_squad_tactics(side, &tactics, &assets)
                 .map_err(|error| contextual("retired squad matching speed", error))?;
             reconcile_campaign_carrier_deployment(&mut level, &original, &scene, side)?;
@@ -6869,7 +6969,7 @@ fn run_retire_saved_squad(
     // squad and every FleetShip untouched; no partial deletion is visible.
     catalog.retire_saved_squad_with_reserve(
         &progress, output_root, side, saved_squad_id,
-        &purchased_to_reserve, &authored_to_reserve,
+        &purchased_to_reserve, &authored_to_reserve, &refills,
     )?;
     println!("{}", json!({
         "kind": "native_campaign_saved_squad_deleted",
@@ -6877,7 +6977,8 @@ fn run_retire_saved_squad(
         "player_side": side,
         "saved_squad_id": saved_squad_id,
         "validated_configs": checked,
-        "ships_moved_to_reserve": purchased_to_reserve.len() + authored_to_reserve.len(),
+        "ships_moved_to_reserve": purchased_to_reserve.len() + authored_to_reserve.len() - refills.len(),
+        "casualty_slots_refilled": refills.len(),
         "cost_tsv": 0,
     }));
     Ok(())

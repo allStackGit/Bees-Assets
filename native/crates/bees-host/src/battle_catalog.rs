@@ -496,6 +496,53 @@ struct CampaignSquadRetirementWithReserve {
     saved_squad_id: i64,
     purchased_fleet_ids: Vec<i64>,
     authored_fleet_ids: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    refills: Vec<CampaignCasualtyRefill>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CampaignCasualtyRefill {
+    pub fleet_ship_id: i64,
+    pub casualty_fleet_ship_id: i64,
+    pub destination_saved_squad_id: i64,
+}
+
+impl CampaignSquadRetirementWithReserve {
+    fn refill_destinations(
+        &self, progress: &CampaignProgress<'_>, purchased: &HashSet<i64>, authored: &HashSet<i64>,
+    ) -> io::Result<HashMap<i64, i64>> {
+        if self.refills.len() > purchased.len() + authored.len() {
+            return Err(invalid("too many casualty replacements in SavedSquad retirement"));
+        }
+        let mut destinations = HashMap::with_capacity(self.refills.len());
+        let mut slots = HashSet::with_capacity(self.refills.len());
+        for refill in &self.refills {
+            let fleet_id = refill.fleet_ship_id;
+            let casualty_id = refill.casualty_fleet_ship_id;
+            let destination = refill.destination_saved_squad_id;
+            let kind = progress.known_fleet_ship_type(fleet_id);
+            let casualty_squad = progress.authored_current_squad(casualty_id)
+                .or_else(|| progress.purchased_ship(casualty_id).map(|(_, ship)| ship.saved_squad_id));
+            if !(purchased.contains(&fleet_id) || authored.contains(&fleet_id)) ||
+                progress.fleet.get(&fleet_id).is_some_and(|fleet| fleet.is_dead || fleet.side != self.side) ||
+                !slots.insert(casualty_id) || progress.casualty_was_refilled(casualty_id) ||
+                !progress.fleet.get(&casualty_id).is_some_and(|fleet|
+                    fleet.side == self.side && fleet.is_dead &&
+                        kind.is_some() && progress.known_fleet_ship_type(casualty_id) == kind) ||
+                destination <= 0 || destination == self.saved_squad_id ||
+                progress.is_retired_saved_squad(destination) ||
+                progress.squads.get(&destination).is_some_and(|squad| squad.side != self.side) ||
+                progress.created_squads.iter().any(|squad|
+                    squad.saved_squad_id == destination && squad.side != self.side) ||
+                casualty_squad.is_some_and(|squad| squad != destination) ||
+                destinations.insert(fleet_id, destination).is_some()
+            {
+                return Err(invalid("SavedSquad retirement has an invalid casualty replacement"));
+            }
+        }
+        Ok(destinations)
+    }
 }
 
 /// One immutable tactical edit. Later numbered edits supersede earlier
@@ -608,6 +655,7 @@ pub struct CampaignProgress<'a> {
     awarded_saved_squad_ids: HashSet<i64>,
     created_squads: Vec<NativeCreatedSquad>,
     retired_squad_ids: HashSet<i64>,
+    refilled_casualty_ids: HashSet<i64>,
     squad_names: HashMap<i64, String>,
     fleet_names: HashMap<i64, String>,
     tactics: Vec<NativeSavedSquadTactics>,
@@ -1009,6 +1057,10 @@ impl CampaignProgress<'_> {
                 .map(|(_, ship)| ship.ship_type))
             .or_else(|| self.authored_roster.get(&fleet_ship_id)
                 .and_then(|owner| owner.ship_type))
+    }
+
+    pub(super) fn casualty_was_refilled(&self, fleet_ship_id: i64) -> bool {
+        self.refilled_casualty_ids.contains(&fleet_ship_id)
     }
 
     pub fn fleet_ship_name(&self, fleet_ship_id: i64) -> Option<&str> {
@@ -2131,19 +2183,21 @@ impl BattleCatalog {
                 CampaignSequencedEdit::Retire(CampaignSquadRetirementWithReserve {
                     campaign_id: campaign_id.to_owned(), side, saved_squad_id,
                     purchased_fleet_ids: Vec::new(), authored_fleet_ids: Vec::new(),
+                    refills: Vec::new(),
                 }))
         } else {
             commit_campaign_edit(output, "squad-retire-", "retirement.json", &edit)
         }
     }
 
-    /// Retire a created squad and return all of its current FleetShips to
-    /// reserve in one immutable publication, after the caller has verified
-    /// every possible campaign deployment with that final roster.
+    /// Retire a created squad, fill its verified casualty replacements,
+    /// and return the other FleetShips to reserve in one immutable edit.
+    /// The caller has preflighted the final fleet across campaign routes.
     pub fn retire_saved_squad_with_reserve(
         &self, progress: &CampaignProgress<'_>, output: &Path,
         side: i32, saved_squad_id: i64,
         purchased_fleet_ids: &[i64], authored_fleet_ids: &[i64],
+        refills: &[CampaignCasualtyRefill],
     ) -> io::Result<()> {
         let campaign_id = self.campaign_id.as_deref()
             .ok_or_else(|| invalid("SavedSquad deletion requires a native campaign"))?;
@@ -2167,8 +2221,10 @@ impl BattleCatalog {
             campaign_id: campaign_id.to_owned(), side, saved_squad_id,
             purchased_fleet_ids: purchased_fleet_ids.to_vec(),
             authored_fleet_ids: authored_fleet_ids.to_vec(),
+            refills: refills.to_vec(),
         };
-        if progress.sequenced_edit_count > 0 {
+        edit.refill_destinations(progress, &purchased, &authored)?;
+        if progress.sequenced_edit_count > 0 || !refills.is_empty() {
             commit_sequenced_edit(output, campaign_id,
                 CampaignSequencedEdit::Retire(edit))
         } else {
@@ -2707,12 +2763,19 @@ impl BattleCatalog {
                     edit.authored_fleet_ids.iter().any(|id| !authored.contains(id)) {
                     return Err(invalid("invalid sequenced SavedSquad reserve members"));
                 }
+                let destinations = edit.refill_destinations(progress, &purchased, &authored)?;
                 for (_, ship) in &mut progress.purchases {
-                    if purchased.contains(&ship.fleet_ship_id) { ship.saved_squad_id = 0; }
+                    if purchased.contains(&ship.fleet_ship_id) {
+                        ship.saved_squad_id = destinations.get(&ship.fleet_ship_id).copied().unwrap_or(0);
+                    }
                 }
                 for (&id, owner) in &mut progress.authored_roster {
-                    if authored.contains(&id) { owner.current_saved_squad_id = 0; }
+                    if authored.contains(&id) {
+                        owner.current_saved_squad_id = destinations.get(&id).copied().unwrap_or(0);
+                    }
                 }
+                progress.refilled_casualty_ids.extend(edit.refills.iter()
+                    .map(|refill| refill.casualty_fleet_ship_id));
                 progress.transfer_count = progress.transfer_count
                     .checked_add(purchased.len() as u64)
                     .ok_or_else(|| invalid("saved squad transfer count overflow"))?;
@@ -3656,7 +3719,7 @@ impl BattleCatalog {
             let edit: CampaignSquadRetirementWithReserve =
                 serde_json::from_slice(&bytes).map_err(|error|
                     invalid(format!("invalid atomic SavedSquad retirement: {error}")))?;
-            if edit.campaign_id != *campaign ||
+            if edit.campaign_id != *campaign || !edit.refills.is_empty() ||
                 !progress.can_retire_saved_squad(edit.side, edit.saved_squad_id) ||
                 edit.purchased_fleet_ids.len() > 32768 ||
                 edit.authored_fleet_ids.len() > 32768 {
