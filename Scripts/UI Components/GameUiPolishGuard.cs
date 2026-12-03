@@ -195,7 +195,7 @@ namespace Assets.Scripts.UIComponents
             if (_menus.ShipsLostText != null)
             {
                 _menus.ShipsLostText.text = BuildShipsLostText(state);
-                _menus.ShipsLostText.enableWordWrapping = true;
+                _menus.ShipsLostText.textWrappingMode = TextWrappingModes.Normal;
             }
         }
 
