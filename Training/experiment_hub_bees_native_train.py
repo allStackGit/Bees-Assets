@@ -1369,7 +1369,9 @@ def main():
             # processes keep CPU-only templates and independent Unity managers.
             inference_directory=tempfile.TemporaryDirectory(prefix="bees-infer-",dir="/tmp")
             directory=Path(inference_directory.name)
-            (directory/"key").write_bytes(secrets.token_bytes(32))
+            with (directory/"key").open("xb") as secret:
+                os.chmod(secret.name,0o600)
+                secret.write(secrets.token_bytes(32))
             owner_env=child_env.copy()
             owner_env.update(collector_gpu_env)
             owner_env.update({"OMP_NUM_THREADS":"1","MKL_NUM_THREADS":"1",
