@@ -10,6 +10,7 @@ const {spawnSync}=require('node:child_process');
 const {validateProgress}=require('./experiment_hub_progress');
 const {fields:environmentFields,validateEnvironmentArgs}=require('./experiment_hub_bees_environment');
 const trainerSettings=require('./experiment_hub_bees_hyperparameters');
+const {SUITES:BEES_FINAL_SUITES,validateDefinition,canonicalConditions,casesFor}=require('./experiment_hub_bees_evaluation');
 const {prepare: prepareImmutableRuntime}=require('./experiment_hub_bees_immutable_runtime');
 const {privateKey,brokerPort}=require('./experiment_hub_bees_wan_identity');
 const {unityWorkerTreeSha256,pinnedWorkerRelease}=
@@ -59,7 +60,7 @@ function jobPath(artifacts,context) {
 function normalize(parameters,context,approved) {
     const allowed=new Set([
         'max_steps','envs','device','seed','hyperparameters','environment_args',
-        'worker_sha256','trainer_sha256','runtime_version','evaluation_profile','evaluation_matches','evaluation_seed','batch_inference','checkpoint_interval',
+        'worker_sha256','trainer_sha256','runtime_version','evaluation_profile','evaluation_matches','evaluation_seed','evaluation_definition','batch_inference','checkpoint_interval',
         'wan_actors','wan_key_fingerprint','worker_payload_sha256',
         'wan_release_sha256',
     ]);
@@ -106,11 +107,13 @@ function normalize(parameters,context,approved) {
     // Already frozen pre-upgrade jobs retain their original training-seed
     // benchmark identity. New Hub Designs pin an independent evaluation seed.
     const evaluationSeed=parameters.evaluation_seed??seed;
-    if(!['off','scripted-maps-v1','scripted-coverage-v2'].includes(profile)||
+    if(!['off',...Object.keys(BEES_FINAL_SUITES)].includes(profile)||
         !Number.isSafeInteger(matches)||matches<1||matches>100||
         !Number.isSafeInteger(evaluationSeed)||evaluationSeed<0||evaluationSeed>2147483647)
         throw Error('Bees evaluation profile must be off, scripted-maps-v1 or scripted-coverage-v2, with 1–100 matches per scenario.');
-    return {maxSteps,envs,seed,device,profile,matches,evaluationSeed,batching,wanActors,interval,
+    const evaluationDefinition=validateDefinition(parameters);
+    if(evaluationDefinition&&!approved.design_evaluation)throw Error('Rebuild the Unity worker to enable saved Design evaluations.');
+    return {maxSteps,envs,seed,device,profile,matches,evaluationSeed,evaluationDefinition,batching,wanActors,interval,
         environmentArgs:envArgs.slice(),hyperparameters:{...overrides}};
 }
 
@@ -130,7 +133,7 @@ const DESIGN_FIELDS=Object.freeze([
         section:'training',type:'boolean',default:true},
     {key:'wan_actors',label:'Remote WAN simulation actor machines',
         section:'environment',type:'integer',default:0,min:0,max:8},
-    {key:'evaluation_profile',label:'Independent scripted evaluation profile',section:'training',
+    {key:'evaluation_profile',label:'Independent evaluation profile',section:'training',
         type:'enum',default:'off',options:['off','scripted-maps-v1','scripted-coverage-v2']},
     {key:'evaluation_matches',label:'Matches per evaluation scenario',section:'training',
         type:'integer',default:8,min:1,max:100},
@@ -139,10 +142,7 @@ const DESIGN_FIELDS=Object.freeze([
 ]);
 // Post-training benchmark suites are independent of PPO. The native runner
 // publishes these only after it has frozen the final ONNX checkpoint.
-const BEES_FINAL_SUITES=Object.freeze({
-    'scripted-maps-v1':'bees_scripted_maps_v1',
-    'scripted-coverage-v2':'bees_scripted_coverage_v2',
-});
+
 const {GAMEPLAY_METRICS}=require('./experiment_hub_bees_gameplay_metrics');
 const METRICS=Object.freeze(['training_steps','training_steps_this_job','elapsed_training_seconds',
     'learner_progress_age_seconds','mean_group_reward','extrinsic_value_estimate','extrinsic_baseline_estimate',
@@ -230,7 +230,8 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
     const release=releaseManifestPath?
         pinnedWorkerRelease(releaseManifestPath,worker):null;
     const payload=release?.worker_payload_sha256??unityWorkerTreeSha256(worker);
-    const approved={protocol,trainer_defaults:Object.freeze(defaults),
+    const designEvaluation=fs.readFileSync(runner,'utf8').includes('"design-v1"');
+    const approved={protocol,trainer_defaults:Object.freeze(defaults),design_evaluation:designEvaluation,
         ...(key?{wan_key_fingerprint:key.fingerprint}:{}),
         worker_payload_sha256:payload,
         wan_release_sha256:key?(release?.release_sha256??payload):null,
@@ -313,6 +314,37 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
         };
     }
 
+    function stageEvaluationOpponents(root,definition) {
+        if(!definition)return;
+        const destination=path.join(root,'evaluation-opponents');
+        fs.mkdirSync(destination,{mode:0o700});
+        for(const opponent of definition.opponents) {
+            if(typeof opponent==='string')continue;
+            const sourceRoot=path.join(artifacts,opponent.job_id);
+            const sourceJob=path.join(sourceRoot,'job.json');
+            if(fs.realpathSync(sourceJob)!==sourceJob||fs.statSync(sourceJob).size>65536)
+                throw Error('Frozen opponent job definition is unavailable.');
+            const job=JSON.parse(fs.readFileSync(sourceJob,'utf8'));
+            if(job.job_id!==opponent.job_id||job.game_payload_sha256!==approved.worker_payload_sha256)
+                throw Error('Frozen opponent belongs to an incompatible Unity release.');
+            const completed=path.join(sourceRoot,'checkpoint-evaluations','completed',opponent.model_sha256,'model.onnx');
+            const baseline=path.join(sourceRoot,'checkpoint-evaluations','baseline','model.onnx');
+            let source=[completed,baseline].find(file=>fs.existsSync(file)&&
+                fs.realpathSync(file)===file&&fs.statSync(file).isFile()&&fileHash(file)===opponent.model_sha256);
+            if(!source) {
+                const receipt=checkpointForJob(opponent.job_id,job.lineage_root_id||job.job_id);
+                if(receipt.sha256!==opponent.model_sha256)
+                    throw Error('Frozen checkpoint opponent is no longer available on this machine.');
+                source=receipt.model;
+            }
+            const target=path.join(destination,opponent.model_sha256+'.onnx');
+            fs.copyFileSync(source,target,fs.constants.COPYFILE_EXCL);
+            if(fileHash(target)!==opponent.model_sha256)
+                throw Error('Frozen checkpoint opponent changed while copying.');
+            fs.chmodSync(target,0o400);
+        }
+    }
+
     function evaluationJob(context) {
         if(context?.project_id!=='bees_native'||
             !UUID.test(String(context.dispatch_id||''))||
@@ -335,6 +367,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
         const definition=JSON.stringify({
             suite_id:suite,profile:job.evaluation_profile,
             matches_per_case:job.evaluation_matches,seed:job.evaluation_seed??job.seed,
+            ...(job.evaluation_profile==='design-v1'?canonicalConditions(validateDefinition(job)):{}),
             game_sha256:job.game_sha256,
             ...(job.game_identity_version===2?{
                 game_payload_sha256:job.game_payload_sha256,
@@ -359,7 +392,8 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             worker_payload_sha256:approved.worker_payload_sha256,
             ...(key?{wan_key_fingerprint:key.fingerprint,
                 wan_release_sha256:approved.wan_release_sha256}:{}),
-            fields:[...DESIGN_FIELDS,...hyperFields].map(field=>({...field})),
+            fields:[...DESIGN_FIELDS,...hyperFields].map(field=>field.key==='evaluation_profile'&&designEvaluation
+                ?{...field,options:[...field.options,'design-v1']}:{...field}),
             metric_catalog:{base:[...METRICS,...(gameplay?GAMEPLAY_METRICS:[])]}}},
         gpu_verify_args(parameters,context) {
             if(parameters?.device!=='cuda'||!PCI.test(String(context.gpu_pci_address||'')))
@@ -376,7 +410,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
         },
         checkpoint_ready(context) {checkpoint(context);return true;},
         model_checkpoint_sha256(context) {return checkpoint(context).sha256;},
-        evaluation_suites:Object.values(BEES_FINAL_SUITES),
+        evaluation_suites:Object.entries(BEES_FINAL_SUITES).filter(([key])=>key!=='design-v1'||designEvaluation).map(([,id])=>id),
         readEvaluation(context) {
             const {root,job,suite,definition,suiteHash}=evaluationJob(context);
             const complete=path.join(root,'checkpoint-evaluations','completed');
@@ -425,12 +459,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                 ?receipt.model:path.join(chosen.dir,'model.onnx');
             if(fs.realpathSync(model)!==model||fileHash(model)!==chosen.sha)
                 throw Error('Bees evaluation model bytes differ from the selected checkpoint.');
-            const cases=job.evaluation_profile==='scripted-maps-v1'
-                ?[['small_1v1_pursuit','pursuit'],['medium_2v2_strafe','strafe'],
-                  ['large_4v4_pursuit','pursuit'],['wide_6v6_strafe','strafe']]
-                :[1,2,3,4,5,6].flatMap(players=>[32,64,128,256].flatMap(size=>
-                    ['pursuit','strafe'].map(opponent=>[
-                        'p'+players+'_map'+size+'_'+opponent,opponent])));
+            const cases=casesFor(job);
             if(data.schema_version!==1||data.job_id!==job.job_id||
                 data.profile!==job.evaluation_profile||data.model_sha256!==chosen.sha||
                 (chosen.step!==undefined&&data.steps_completed!==chosen.step)||
@@ -454,8 +483,11 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                     proof.environment_executable_sha256!==job.game_sha256||
                     (job.game_identity_version===2&&proof.build_id!==job.game_payload_sha256)||
                     proof.evaluation_code_sha256!==job.evaluator_core_sha256||
-                    proof.opponent_script_sha256!==job.opponent_script_sha256||
-                    proof.opponent_path!=='scripted:'+opponent||
+                    (opponent.startsWith('frozen:')?
+                        proof.opponent_kind!=='onnx'||proof.opponent_sha256!==opponent.slice(7):
+                        proof.opponent_script_sha256!==job.opponent_script_sha256||proof.opponent_path!=='scripted:'+opponent)||
+                    (job.evaluation_profile==='design-v1'&&
+                        JSON.stringify(proof.benchmark?.env_args)!==JSON.stringify(job.evaluation_definition.environment_args))||
                     proof.benchmark?.id!=='bees-native-'+label.replaceAll('_','-')||
                     proof.benchmark?.seed!==((job.evaluation_seed??job.seed)+131071+index*65537)%2147483648||
                     item.matches!==job.evaluation_matches)
@@ -485,9 +517,9 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                 ...(Number.isSafeInteger(data.steps_completed)?
                     {steps_completed:data.steps_completed}:{}),
                 metrics:{
-                    score_rate:{value:(totals.wins+0.5*(totals.draws-totals.timeouts))/totals.matches,unit:'ratio'},
-                    timeout_rate:{value:totals.timeouts/totals.matches,unit:'ratio'},
-                    draw_count:{value:totals.draws,unit:'count'},
+                    loss_count:{value:totals.losses,unit:'count'},
+                    draw_count:{value:totals.draws-totals.timeouts,unit:'count'},
+                    timeout_count:{value:totals.timeouts,unit:'count'},
                 },
             };
         },
@@ -604,6 +636,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                 wan&&privateKey(key.path).fingerprint!==key.fingerprint)
                 throw Error('Bees Unity player, release or private WAN key changed after enrollment.');
             fs.mkdirSync(root,{mode:0o700});
+            stageEvaluationOpponents(root,frozen.evaluationDefinition);
             const job={
                 schema_version:wan?3:2,job_id:context.job_id,
                 lineage_root_id:context.artifact_lineage_root_id,
@@ -627,6 +660,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                     wan_key_file:key.path,
                     wan_key_fingerprint:key.fingerprint}:{}),
                 evaluation_profile:frozen.profile,
+                ...(frozen.evaluationDefinition?{evaluation_definition:frozen.evaluationDefinition}:{}),
                 evaluation_matches:frozen.matches,
                 evaluation_seed:frozen.evaluationSeed,
                 checkpoint_interval:frozen.interval,
@@ -669,14 +703,14 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                         draws=data.total_draws,timeouts=data.total_timeouts,
                         losses=data.total_losses;
                     if(data.schema_version!==1||data.job_id!==context.job_id||
-                        !['scripted-maps-v1','scripted-coverage-v2'].includes(data.profile)||
+                        !Object.hasOwn(BEES_FINAL_SUITES,data.profile)||
                         data.model_sha256!==receipt.sha256||
                         ![trials,wins,draws,timeouts,losses].every(x=>
                             Number.isSafeInteger(x)&&x>=0)||
                         !trials||wins+draws+losses!==trials||timeouts>draws)
                         throw Error('Bees native evaluation totals are inconsistent.');
                     const cases=data.cases;
-                    const requiredCases=data.profile==='scripted-coverage-v2'?48:4;
+                    const requiredCases=data.profile==='design-v1'?data.cases?.length:data.profile==='scripted-coverage-v2'?48:4;
                     if(data.case_count!==requiredCases||!Array.isArray(cases)||
                         cases.length!==requiredCases)
                         throw Error('Bees evaluation case inventory is incomplete.');
@@ -694,7 +728,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                     for(const item of cases) {
                         if(!item||typeof item!=='object'||
                             typeof item.case!=='string'||unique.has(item.case)||
-                            !['pursuit','strafe'].includes(item.opponent)||
+                            !(data.profile==='design-v1'?/^(pursuit|strafe|stationary|frozen:[a-f0-9]{64})$/.test(item.opponent):['pursuit','strafe'].includes(item.opponent))||
                             !Number.isSafeInteger(item.matches)||
                             item.matches<1||item.matches>100)
                             throw Error('Malformed or duplicated Bees evaluation case.');
@@ -759,7 +793,8 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                         };
                     }
                     value.source_modified_at=fs.statSync(summary).mtime.toISOString();
-                    value.metrics={...value.metrics,...measured};
+                    // Outcome evidence is archived through readEvaluation, not duplicated in training curves.
+                    if(!designEvaluation)value.metrics={...value.metrics,...measured};
                 }catch(error) {
                     if(error.code!=='ENOENT')throw error;
                 }
