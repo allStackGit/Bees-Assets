@@ -248,6 +248,7 @@ struct ShipProof {
     source_squad: i64,
     consistent_owner: bool,
     movable: bool,
+    saved_slot_differs: bool,
 }
 
 struct SquadProof {
@@ -346,10 +347,12 @@ impl FleetBaseline {
         if fleet.len() > MAX_RECORDS || squads.len() > MAX_RECORDS {
             return Err(invalid("Unity fleet history exceeds the supported roster size").into());
         }
-        let mut memberships = HashMap::<i64, Option<i64>>::new();
+        // None in an occupied entry marks a conflicting source membership.
+        let mut memberships = HashMap::<i64, Option<(i64, [f32; 2])>>::new();
         for squad in &squads {
             for ship in &squad.ships {
-                let owner = (squad.side == side && squad.id > 0).then_some(squad.id);
+                let owner = (squad.side == side && squad.id > 0)
+                    .then_some((squad.id, [ship.offset.x, ship.offset.y]));
                 memberships.entry(ship.fleet_id)
                     .and_modify(|target| *target = None).or_insert(owner);
             }
@@ -402,21 +405,31 @@ impl FleetBaseline {
                 let mut offsets = HashMap::new();
                 for entity_id in &squad.members {
                     let Some(&(fleet_id, kind)) = ships.get(entity_id) else { continue; };
-                    let destination = match memberships.get(&fleet_id) {
-                        Some(target) => *target,
+                    let membership = memberships.get(&fleet_id);
+                    let saved_slot = membership.copied().flatten();
+                    let destination = match membership {
+                        Some(_) => saved_slot.map(|(target, _)| target),
                         None => restore_owned.then_some(0),
                     };
+                    let offset = scene.authored_formation_offset(*entity_id);
+                    let saved_slot_differs = restore_owned && saved_slot.is_some_and(|(target, slot)|
+                        target == id && offset.is_some_and(|offset|
+                            (slot[0] - offset.x).abs() > 0.0001 ||
+                            (slot[1] - offset.y).abs() > 0.0001));
                     let needs_move = destination.is_some_and(|target| target != id);
-                    let movable = !needs_move || scene.can_reassign_authored_ship(side, *entity_id);
+                    let movable = (!needs_move && !saved_slot_differs) ||
+                        scene.can_reassign_authored_ship(side, *entity_id);
                     let proof = source_fleet.entry(fleet_id).or_insert(ShipProof {
                         ship_type: kind, source_squad: id, consistent_owner: true, movable,
+                        saved_slot_differs: false,
                     });
                     if proof.ship_type != kind {
                         return Err(invalid("authored campaign FleetShip changes class between levels").into());
                     }
                     proof.consistent_owner &= proof.source_squad == id;
                     proof.movable &= movable;
-                    if let Some(offset) = scene.authored_formation_offset(*entity_id) {
+                    proof.saved_slot_differs |= saved_slot_differs;
+                    if let Some(offset) = offset {
                         offsets.insert(fleet_id, [offset.x, offset.y]);
                     }
                 }
@@ -485,14 +498,16 @@ impl FleetBaseline {
                     .filter(|owned| assets.by_type(owned.ship_type)
                         .is_some_and(|kind| kind.name == ship.ship_type));
                 if let Some(owned) = verified {
+                    let owns_saved_slot = owned.dead == 0 && deployable &&
+                        memberships.get(&ship.fleet_id).copied().flatten()
+                            .is_some_and(|(owner, _)| owner == squad.id);
+                    let source = source_fleet.get(&ship.fleet_id);
                     let mut placed_through_ownership = false;
-                    if owned.dead == 0 && deployable &&
-                        memberships.get(&ship.fleet_id).copied().flatten() == Some(squad.id)
-                    {
+                    if owns_saved_slot {
                         if let Some(hull) = owned_hulls.get_mut(&ship.fleet_id) {
                             hull.saved_squad_id = squad.id;
                             placed_through_ownership = true;
-                        } else if let Some(source) = source_fleet.get(&ship.fleet_id).filter(|source|
+                        } else if let Some(source) = source.filter(|source|
                             source.consistent_owner && source.movable && source.source_squad != squad.id)
                         {
                             assignments.push(ImportedAssignment {
@@ -502,7 +517,10 @@ impl FleetBaseline {
                             placed_through_ownership = true;
                         }
                     }
-                    if restore_owned && placed_through_ownership &&
+                    let stays_in_squad = owns_saved_slot && source.is_some_and(|source|
+                        source.consistent_owner && source.source_squad == squad.id &&
+                            source.movable && source.saved_slot_differs);
+                    if restore_owned && (placed_through_ownership || stays_in_squad) &&
                         proof.is_none_or(|proof| proof.matching_settings)
                     {
                         placements.push(NativeSavedShipPlacement {
