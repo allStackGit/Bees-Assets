@@ -268,8 +268,8 @@ def run_local_inference_owner(directory: Path) -> int:
     torch.set_num_threads(1)
     if torch.get_num_interop_threads() != 1:
         torch.set_num_interop_threads(1)
-    if not torch.cuda.is_available():
-        raise RuntimeError("Shared local GPU inference requires its leased CUDA/ROCm device.")
+    if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
+        raise RuntimeError("Shared local GPU inference requires exactly one visible leased CUDA/ROCm device.")
     torch.set_default_device("cuda")
     overflow = bool(os.environ.get("BEES_INFERENCE_GPU_LOCK"))
     if overflow:
