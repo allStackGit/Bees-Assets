@@ -233,13 +233,153 @@ def compare_outputs(direct, shared, deterministic):
                         np.testing.assert_allclose(a, b, rtol=5e-4, atol=5e-5)
 
 
+def simulation_client(binary, port, worker_id, job, time_scale, duration, gate, output):
+    """Exercise actual Unity stepping and communicator IPC without a network."""
+    limit_threads()
+    import numpy as np
+    import traceback
+    from mlagents_envs.base_env import ActionTuple
+    from mlagents_envs.environment import UnityEnvironment
+    from mlagents_envs.side_channel.engine_configuration_channel import EngineConfigurationChannel
+
+    env = None
+    try:
+        engine = EngineConfigurationChannel()
+        engine.set_configuration_parameters(time_scale=time_scale)
+        env = UnityEnvironment(file_name=binary, base_port=port, worker_id=worker_id,
+            seed=(job["seed"] + worker_id) % (2**31-1), no_graphics=True,
+            additional_args=[*job["environment_args"], "-job-worker-count", "1"],
+            side_channels=[engine], log_folder=str(Path(output).parent))
+        env.reset()
+        random = np.random.default_rng(job["seed"] + worker_id)
+        steps = decisions = terminals = 0
+        gate.wait(timeout=180)
+        started = time.perf_counter()
+        while time.perf_counter() - started < duration:
+            for behavior, spec in env.behavior_specs.items():
+                decision, terminal = env.get_steps(behavior)
+                terminals += len(terminal)
+                count = len(decision)
+                if not count:
+                    continue
+                decisions += count
+                action_spec = spec.action_spec
+                continuous = random.uniform(-1, 1, (count, action_spec.continuous_size)).astype(np.float32)
+                discrete = np.zeros((count, action_spec.discrete_size), dtype=np.int32)
+                for branch, size in enumerate(action_spec.discrete_branches):
+                    values = random.random((count, size))
+                    if decision.action_mask is not None:
+                        values[decision.action_mask[branch]] = -1
+                    discrete[:, branch] = values.argmax(axis=1)
+                env.set_actions(behavior, ActionTuple(continuous=continuous, discrete=discrete))
+            env.step()
+            steps += 1
+        ended = time.perf_counter()
+        Path(output).write_text(json.dumps({"steps": steps, "decisions": decisions,
+            "terminal_agents": terminals, "started": started, "ended": ended}), encoding="utf-8")
+    except BaseException:
+        traceback.print_exc()
+        gate.abort()
+        raise
+    finally:
+        if env is not None:
+            env.close()
+
+
+def simulation_run(root, job, options, population, duration):
+    if os.name != "posix":
+        raise RuntimeError("Simulation population qualification currently requires Linux process cleanup.")
+    import psutil
+    from bees_unity_worker_runtime import StagedUnityPlayer
+    from bees_unity_port_reservation import reserve_base_port
+    from bees_wan_actor_worker import _terminate_detached_actor_unity
+
+    work = root / ("simulation-" + uuid.uuid4().hex[:8])
+    work.mkdir(mode=0o700)
+    player = StagedUnityPlayer(Path(job["game_binary"]), work)
+    port, lock = reserve_base_port(work, str(uuid.uuid4()), population)
+    processes = []
+    binary = None
+    context = mp.get_context("spawn")
+    gate = context.Barrier(population+1)
+    peak_rss = peak_threads = peak_processes = 0
+    try:
+        binary = player.start(job["game_payload_sha256"])
+        for index in range(population):
+            output = work / ("worker-" + str(index) + ".json")
+            process = context.Process(target=simulation_client, args=(
+                str(binary), port, index, job, options.engine_settings.time_scale,
+                duration, gate, str(output)))
+            process.start()
+            processes.append((process, output))
+        gate.wait(timeout=180)
+        deadline = time.monotonic() + duration + 90
+        while any(process.is_alive() for process, _ in processes):
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Unity population qualification timed out.")
+            rss = threads = count = 0
+            for process, _ in processes:
+                try:
+                    owner = psutil.Process(process.pid)
+                    children = [owner, *owner.children(recursive=True)]
+                except psutil.NoSuchProcess:
+                    continue
+                for child in children:
+                    try:
+                        rss += child.memory_info().rss
+                        threads += child.num_threads()
+                        count += 1
+                    except psutil.NoSuchProcess:
+                        continue
+            peak_rss = max(peak_rss, rss)
+            peak_threads = max(peak_threads, threads)
+            peak_processes = max(peak_processes, count)
+            time.sleep(0.5)
+        records = []
+        for process, output in processes:
+            process.join()
+            if process.exitcode != 0 or not output.is_file():
+                raise RuntimeError("Unity simulation qualification worker failed.")
+            records.append(json.loads(output.read_text(encoding="utf-8")))
+        elapsed = max(row["ended"] for row in records)-min(row["started"] for row in records)
+        return {"population": population, "seconds": elapsed,
+            "unity_steps": sum(row["steps"] for row in records),
+            "agent_decisions": sum(row["decisions"] for row in records),
+            "agent_decisions_per_second": sum(row["decisions"] for row in records)/elapsed,
+            "terminal_agents": sum(row["terminal_agents"] for row in records),
+            "peak_sum_process_rss_bytes": peak_rss, "peak_threads": peak_threads,
+            "peak_processes": peak_processes}
+    finally:
+        for process, _ in processes:
+            if process.is_alive():
+                process.terminate()
+            process.join(timeout=5)
+            if process.is_alive():
+                process.kill()
+                process.join()
+        try:
+            if binary is not None:
+                _terminate_detached_actor_unity(binary, port, reason="simulation qualification",
+                                                port_count=population)
+        finally:
+            player.close()
+            lock.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--job", required=True, type=Path, help="Existing frozen job.json, read only")
     parser.add_argument("--clients", type=int, default=4)
     parser.add_argument("--batch-sizes", type=int, nargs="+", default=[1, 4, 8, 16])
     parser.add_argument("--iterations", type=int, default=200)
+    parser.add_argument("--simulation-populations", type=int, nargs="+", default=[])
+    parser.add_argument("--simulation-seconds", type=int, default=60)
+    parser.add_argument("--simulation-only", action="store_true")
     args = parser.parse_args()
+    if not all(1 <= n <= 64 for n in args.simulation_populations) or not 10 <= args.simulation_seconds <= 600:
+        parser.error("Invalid simulation qualification population or duration.")
+    if args.simulation_only and not args.simulation_populations:
+        parser.error("--simulation-only requires --simulation-populations.")
     if not 1 <= args.clients <= 8 or not all(1 <= n <= 128 for n in args.batch_sizes) or not 1 <= args.iterations <= 10000:
         parser.error("Invalid qualification population.")
     limit_threads()
@@ -256,6 +396,11 @@ def main():
     with tempfile.TemporaryDirectory(prefix="bees-qualification-") as temporary:
         root = Path(temporary).resolve() / "job"
         root.mkdir(mode=0o700)
+        for population in args.simulation_populations:
+            result = simulation_run(root, job, options, population, args.simulation_seconds)
+            print(json.dumps({"component": "simulation", **result}), flush=True)
+        if args.simulation_only:
+            return 0
         samples = sample_player(job, root)
         for behavior, (spec, sample) in samples.items():
             # Deterministic parity first, then throughput with normal policy sampling.
