@@ -1269,6 +1269,7 @@ class ActorSession:
         # permit downscale registration while an old worker's upload is in flight.
         self._upload_pending_lock = threading.Lock()
         self._upload_pending = 0
+        self._upload_pending_workers = {}
         self._upload_inflight = 0
         self._upload_idle = threading.Event()
         self._upload_idle.set()
@@ -2067,6 +2068,13 @@ class ActorSession:
                 self._thread_error.put(exc)
                 return
 
+    def _has_pending_worker_uploads(self, first_removed_worker: int) -> bool:
+        # New uploads from retained workers can continue while the finite
+        # retired-worker cohort drains. No global upload-idle barrier is needed.
+        with self._upload_pending_lock:
+            return any(worker >= first_removed_worker
+                       for worker in self._upload_pending_workers.values())
+
     def _discard_queued_uploads(self) -> None:
         upload_lock = getattr(self, "_upload_pending_lock", None)
         if upload_lock is None:
@@ -2075,9 +2083,10 @@ class ActorSession:
         with upload_lock:
             while True:
                 try:
-                    self._upload_queue.get_nowait()
+                    removed = self._upload_queue.get_nowait()
                 except queue.Empty:
                     break
+                self._upload_pending_workers.pop(id(removed), None)
                 self._upload_pending -= 1
             if self._upload_pending == 0:
                 self._upload_idle.set()
@@ -2157,6 +2166,8 @@ class ActorSession:
                     with self._upload_pending_lock:
                         self._upload_inflight -= 1
                         self._upload_pending -= len(batches)
+                        for batch in batches:
+                            self._upload_pending_workers.pop(id(batch), None)
                         if self._upload_pending == 0:
                             self._upload_idle.set()
         except BaseException as exc:
@@ -2179,8 +2190,16 @@ class ActorSession:
         # concurrent consumers cannot falsely signal that all uploads drained.
         upload_lock = getattr(self, "_upload_pending_lock", None)
         if upload_lock is not None:
+            maximum_worker = -1
+            for trajectory in payload.get("trajectories", ()):
+                agent_id = getattr(trajectory, "agent_id", "")
+                prefix = agent_id.removeprefix("agent_").split("-", 1)[0]
+                if not isinstance(agent_id, str) or not agent_id.startswith("agent_") or not prefix.isdigit():
+                    raise RuntimeError("Cannot track an upload with an invalid global worker identity.")
+                maximum_worker = max(maximum_worker, int(prefix))
             with upload_lock:
                 self._upload_pending += 1
+                self._upload_pending_workers[id(payload)] = maximum_worker
                 self._upload_idle.clear()
         accepted = False
         try:
@@ -2218,6 +2237,7 @@ class ActorSession:
             if not accepted and upload_lock is not None:
                 with upload_lock:
                     self._upload_pending -= 1
+                    self._upload_pending_workers.pop(id(payload), None)
                     if self._upload_pending == 0:
                         self._upload_idle.set()
 
