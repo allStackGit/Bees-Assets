@@ -928,6 +928,11 @@ def _install_fast_env_manager(stage_profiler=None):
 
         def accept_response(step) -> bool:
             """Return True when a worker failure caused a manager restart."""
+            if step.worker_id == getattr(self, "_bees_resize_candidate_id", None):
+                # The pending Unity process is not an active environment.
+                # Its private RESET/spec handshake and cleanup are owned
+                # by the elastic actor, never normal manager restart logic.
+                return False
             if step.cmd == EnvironmentCommand.ENV_EXITED:
                 self._restart_failed_workers(step)
                 worker_steps.clear()
