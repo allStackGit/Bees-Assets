@@ -248,7 +248,8 @@ pub struct NativeClient {
     controls_open: bool,
     /// Unity GameMenus.ChangeGameSpeed cycles 1x, 1.5x, 2x.
     /// This is only fixed-tick wall pacing, never a physics dt change.
-    game_speed: u8,
+    game_speed: Option<u8>,
+    source_game_speeds: Vec<f32>,
     show_controls_help: bool,
     /// Original in-battle menu; reuses help's frozen simulation clock.
     battle_menu_open: bool,
@@ -340,6 +341,7 @@ pub struct NativeClient {
     minimap_dragging: bool,
     minimap_toggle_press: bool,
     retreat_button_press: bool,
+    speed_button_press: bool,
     /// Clicks execute on release over the same button. Crossing its edge
     /// cancels; a HUD press never begins a gameplay selection drag.
     hud_press: Option<HudAction>,
@@ -417,6 +419,7 @@ pub struct NativeClient {
     pub minimap_camera_moves: u64,
     pub minimap_toggle_clicks: u64,
     pub retreat_button_clicks: u64,
+    pub speed_button_clicks: u64,
     pub camera_pan_frames: u64,
     pub spectator_follow_frames: u64,
     pub campaign_camera_follow_frames: u64,
@@ -467,7 +470,7 @@ impl NativeClient {
             music_locations: Vec::new(), map_backgrounds: Vec::new(), bounds,
             selected_world: 0, selection_owner: None,
             submitted_selection: Vec::new(), hotseat: None,
-            paused: false, game_speed: 0, show_controls_help: false,
+            paused: false, game_speed: None, source_game_speeds: Vec::new(), show_controls_help: false,
             controls, controls_open: false,
             battle_menu_open: false, battle_menu_press: None,
             squad_practice: false,
@@ -512,7 +515,7 @@ impl NativeClient {
             held_fire_target: None,
             manual_fire_cursor_drawn: false,
             selection_drag: None, minimap_dragging: false, minimap_toggle_press: false,
-            retreat_button_press: false,
+            retreat_button_press: false, speed_button_press: false,
             hud_press: None, squad_tab_press: None, shooting_press: None,
             shooting_focus: 1, support_mode: None,
             rendered_frames: 0, hotseat_switches: 0,
@@ -556,6 +559,7 @@ impl NativeClient {
             scout_beacon_charge_bar_draws: 0,
             campaign_mining_progress_draws: 0,
             minimap_camera_moves: 0, minimap_toggle_clicks: 0, retreat_button_clicks: 0,
+            speed_button_clicks: 0,
             camera_pan_frames: 0, campaign_camera_follow_frames: 0,
             spectator_follow_frames: 0,
             scout_alarm_frames: 0, pluto_finale_camera_frames: 0,
@@ -684,15 +688,25 @@ impl NativeClient {
 
     pub fn pending_steps(&self) -> u32 { self.pending_steps }
 
+    pub fn set_source_game_speeds(&mut self, speeds: Vec<f32>) {
+        self.source_game_speeds = speeds;
+    }
+
+    fn source_game_speed(&self) -> f32 {
+        self.source_game_speeds.get(self.selected_world).copied().unwrap_or(1.0)
+    }
+
+    fn battle_speed(&self) -> f32 {
+        self.game_speed.map_or_else(|| self.source_game_speed(), |index|
+            crate::presentation::BATTLE_SPEEDS[usize::from(index)])
+    }
+
     /// Source GameMenus.ChangeGameSpeed: 1x, 1.5x, 2x.
     /// A new speed does not alter the authored CombatWorld fixed step,
     /// reward/simulation timers, recorded player inputs or the learner.
     fn wall_step_interval(&self, authored: Duration) -> Duration {
-        match self.game_speed {
-            1 => authored.mul_f64(2.0 / 3.0),
-            2 => authored / 2,
-            _ => authored,
-        }
+        if self.game_speed.is_none() { return authored; }
+        authored.mul_f64(f64::from(self.source_game_speed()) / f64::from(self.battle_speed()))
     }
 
     /// Commit only ticks actually executed by the common simulation. Model
@@ -757,7 +771,7 @@ impl NativeClient {
         self.codex_open = false;
         // The original ShowLevelEndedDialogue resets Time.timeScale to 1.
         // Never carry accelerated playback into an unrelated next battle.
-        self.game_speed = 0;
+        self.game_speed = None;
     }
     pub fn set_playback(&mut self) { self.playback = true; }
 
@@ -911,6 +925,7 @@ impl NativeClient {
             self.minimap_dragging = false;
             self.minimap_toggle_press = false;
             self.retreat_button_press = false;
+            self.speed_button_press = false;
             self.hud_press = None;
             self.squad_tab_press = None;
             self.shooting_press = None;
@@ -1303,6 +1318,7 @@ impl NativeClient {
             self.minimap_dragging = false;
             self.minimap_toggle_press = false;
             self.retreat_button_press = false;
+            self.speed_button_press = false;
             self.hud_press = None;
             self.squad_tab_press = None;
             self.shooting_press = None;
@@ -1585,14 +1601,31 @@ impl NativeClient {
             }
         }
         self.bounds = bounds;
-        // Match the original 1x -> 1.5x -> 2x -> 1x button. F12 is
-        // reserved for native local speed control; it cannot issue a
-        // squad/player input and is inactive during modal overlays.
-        if !self.playback && self.window.is_active() && !self.show_controls_help &&
-            self.window.is_key_pressed(Key::F12, KeyRepeat::No) {
-            self.game_speed = (self.game_speed + 1) % 3;
+        let speed_available = !self.playback && !self.show_controls_help && !self.battle_menu_open &&
+            !self.controls_open && !self.codex_open && !briefing && !self.renderer.show_shooting_menu &&
+            self.held_fire_target.is_none() && view.terminal_result.is_none();
+        let speed_button = speed_available.then(|| {
+            let (width, height) = self.renderer.size();
+            crate::presentation::speed_button_rect(width, height, 12)
+        }).flatten();
+        let pointer_over_speed = speed_button.is_some_and(|rect|
+            self.window.get_mouse_pos(MouseMode::Discard).is_some_and(|(x, y)| rect.contains(x, y)));
+        let speed_hovered = self.window.is_active() && pointer_over_speed;
+        if speed_button.is_none() || !self.window.is_active() { self.speed_button_press = false; }
+        let speed_clicked = crate::presentation::hud_button_clicked(&mut self.speed_button_press,
+            speed_hovered, retreat_left_down, self.left_was_down);
+        // Speed changes only the pacing of the existing fixed world step.
+        if speed_available && self.window.is_active() &&
+            (speed_clicked || self.window.is_key_pressed(Key::F12, KeyRepeat::No)) {
+            self.speed_button_press = false;
+            if speed_clicked {
+                self.speed_button_clicks += 1;
+                self.audio.click_ui();
+            }
+            let next = crate::presentation::next_battle_speed(self.battle_speed());
+            self.game_speed = Some(next);
             self.next_step = now;
-            self.input_feedback = match self.game_speed {
+            self.input_feedback = match next {
                 1 => "Game speed 1.5x",
                 2 => "Game speed 2x",
                 _ => "Game speed 1x",
@@ -1675,6 +1708,7 @@ impl NativeClient {
                 self.right_press = None;
                 self.minimap_toggle_press = false;
                 self.retreat_button_press = false;
+                self.speed_button_press = false;
                 self.hud_press = None;
                 self.squad_tab_press = None;
                 self.shooting_press = None;
@@ -1764,7 +1798,7 @@ impl NativeClient {
             !self.battle_menu_open && !self.codex_open && !briefing && !self.dialogue_visible &&
             self.held_fire_target.is_none() && !self.renderer.show_shooting_menu;
         self.renderer.minimap_toggle_hovered = can_toggle_map && map_toggle_hovered;
-        let pointer_over_battle_button = map_toggle_hovered || pointer_over_retreat;
+        let pointer_over_battle_button = map_toggle_hovered || pointer_over_retreat || pointer_over_speed;
         if !can_toggle_map { self.minimap_toggle_press = false; }
         if crate::presentation::hud_button_clicked(&mut self.minimap_toggle_press,
             self.renderer.minimap_toggle_hovered, left_down, self.left_was_down)
@@ -2599,6 +2633,10 @@ impl NativeClient {
         if let Some(button) = retreat_button.filter(|_| !self.renderer.show_shooting_menu) {
             self.renderer.draw_campaign_retreat_button(button, retreat_hovered);
         }
+        if let Some(button) = speed_button.filter(|_| !self.renderer.show_shooting_menu) {
+            let speed = f64::from(self.battle_speed());
+            self.renderer.draw_battle_speed_button(button, speed, speed_hovered);
+        }
         if let Some((total, finished, score)) = self.fish_tank_series {
             let total = u64::from(total);
             self.renderer.draw_fish_tank_score(
@@ -2829,9 +2867,8 @@ impl NativeClient {
             "Bees native | World {} | Episode {} | Tick {} | {} ships, {} shots | {} selected | {}{} | {} | Weapon contacts {} | F1 controls | F4 {} | Esc menu",
             view.world_id.0, view.episode_revision, view.tick, counts.ships, counts.projectiles,
             self.renderer.selection.squads().len(),
-            if self.paused { "PAUSED" } else {
-                match self.game_speed { 1 => "RUNNING 1.5x", 2 => "RUNNING 2x", _ => "RUNNING 1x" }
-            }, selected, self.input_feedback,
+            if self.paused { "PAUSED".to_owned() } else { format!("RUNNING {}x", self.battle_speed()) },
+            selected, self.input_feedback,
             if self.renderer.show_weapon_ranges { format!("{} auto targets, {} contacts, {}/{} blocked, {} exact queries, {} prefiltered, {} missing; {} aim points, {} missing",
                 counts.automatic_targets, counts.range_contacts, counts.obstructed_ranges, counts.range_overlaps,
                 counts.range_queries, counts.range_candidates_culled, counts.missing_range_data,

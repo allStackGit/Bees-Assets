@@ -272,6 +272,26 @@ pub(crate) fn retreat_button_rect(width: usize, height: usize, top: usize) -> Op
 
 #[cfg(feature = "client")]
 pub(crate) fn draw_retreat_button(pixels: &mut [u32], stride: usize, rect: HudRect, hovered: bool) {
+    draw_hud_button(pixels, stride, rect, "Open retreat corridor (F3)", hovered);
+}
+
+#[cfg(feature = "client")]
+pub(crate) fn speed_button_rect(width: usize, height: usize, top: usize) -> Option<HudRect> {
+    if width < 520 || top + 23 > height { return None; }
+    let right = width - 14;
+    Some(HudRect { left: right - 102, top, right, bottom: top + 23 })
+}
+
+#[cfg(feature = "client")]
+pub(crate) fn draw_speed_button(pixels: &mut [u32], stride: usize, rect: HudRect,
+    speed: f64, hovered: bool,
+) {
+    let label = format!("Speed {speed}x");
+    draw_hud_button(pixels, stride, rect, &label, hovered);
+}
+
+#[cfg(feature = "client")]
+fn draw_hud_button(pixels: &mut [u32], stride: usize, rect: HudRect, label: &str, hovered: bool) {
     let edge = if hovered { 0xffd382 } else { 0xa27638 };
     for y in rect.top..rect.bottom {
         let row = &mut pixels[y * stride + rect.left..y * stride + rect.right];
@@ -281,9 +301,11 @@ pub(crate) fn draw_retreat_button(pixels: &mut [u32], stride: usize, rect: HudRe
             row[1..end].fill(0x382d27);
         }
     }
-    let label = "Open retreat corridor (F3)";
-    let x = rect.left + (rect.right - rect.left - super::text::width(label, 1)) / 2;
-    super::text::draw_at(pixels, stride, x, rect.top + 10, label, 1, [255, 228, 181]);
+    let width = rect.right - rect.left;
+    let label = super::text::fit(label, width - 8);
+    let x = rect.left + (width - super::text::width(label, 1)) / 2;
+    let y = rect.top + (rect.bottom - rect.top - super::text::HEIGHT) / 2;
+    super::text::draw_at(pixels, stride, x, y, label, 1, [255, 228, 181]);
 }
 
 /// Keep the strip out of the lower-left minimap and lower-right special

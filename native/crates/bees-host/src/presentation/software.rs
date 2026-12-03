@@ -2119,6 +2119,11 @@ impl NativeSoftwareRenderer {
     }
 
     #[cfg(feature = "client")]
+    pub(crate) fn draw_battle_speed_button(&mut self, rect: tactical_hud::HudRect, speed: f64, hovered: bool) {
+        tactical_hud::draw_speed_button(&mut self.pixels, self.width, rect, speed, hovered);
+    }
+
+    #[cfg(feature = "client")]
     pub(crate) fn draw_manual_fire_cursor(&mut self, x: f32, y: f32) -> bool {
         draw_manual_fire_cursor(&mut self.pixels, self.width, self.height, x, y)
     }

@@ -30,7 +30,8 @@ use super::codex::{native_codex, codex_lines};
 use super::fog_visibility::FogVisibility;
 use super::minimap::MiniMapLayout;
 use super::software::{append_fleet_career, draw_manual_fire_cursor, draw_movement_marker, RemoteShipArt};
-use super::tactical_hud::{hud_button_clicked, retreat_button_rect, draw_retreat_button, HudAction, HudRect, ACTIONS, CONTEXT_ATTACK_RADIUS_SQUARED,
+use super::tactical_hud::{hud_button_clicked, retreat_button_rect, draw_retreat_button, speed_button_rect,
+    draw_speed_button, HudAction, HudRect, ACTIONS, CONTEXT_ATTACK_RADIUS_SQUARED,
     DESTINATION_MARKER_RADIUS_PIXELS, OBSTACLE_TARGET_TOLERANCE_PIXELS, battle_marker_color, shooting_hit, shooting_rect};
 use bees_hivemind::protocol::SHOOTING_STRATEGIES;
 use crate::game_audio::NativeGameAudio;
@@ -219,6 +220,7 @@ struct WireCounts {
     minimap_camera_moves: u64,
     minimap_toggle_clicks: u64,
     retreat_button_clicks: u64,
+    speed_button_clicks: u64,
     /// Frames in which the actual window edge moved the presentation camera.
     camera_edge_pan_frames: u64,
     keyboard_camera_pan_frames: u64,
@@ -3906,6 +3908,7 @@ pub fn connect_remote_with_trust(
     let mut minimap_dragging=false;
     let mut minimap_toggle_press=false;
     let mut retreat_button_press=false;
+    let mut speed_button_press=false;
     // Pure local presentation preference, never sent to the host.
     let mut show_minimap=true;
     // Explicit local override; otherwise use source Stage/user preference.
@@ -4241,17 +4244,6 @@ pub fn connect_remote_with_trust(
                 peer.notice=error.to_string();
             }
         }
-        if !show_controls_help && peer.time_control_authorized &&
-            window.is_key_pressed(Key::F12,KeyRepeat::No)
-        {
-            if let Some((world,revision))=peer.state.as_ref().and_then(|state|Some((
-                state["world_id"].as_u64()?,state["episode_revision"].as_u64()?,
-            ))) {
-                if let Err(error)=peer.request_cycle_speed(world,revision) {
-                    peer.notice=error.to_string();
-                }
-            }
-        }
         audio.set_paused(soundtrack_paused || peer.state.as_ref()
             .is_some_and(|state|state["commander_paused"]==true ||
                 state["waiting_for_player_reconnect"]==true));
@@ -4457,6 +4449,7 @@ pub fn connect_remote_with_trust(
             shooting_menu=false;
             last_middle=None;minimap_dragging=false;minimap_toggle_press=false;
             retreat_button_press=false;
+            speed_button_press=false;
             camera=None;
             hovered_ship=None;
             hover_started=now;
@@ -4636,6 +4629,7 @@ pub fn connect_remote_with_trust(
                     minimap_dragging=false;
                     minimap_toggle_press=false;
                     retreat_button_press=false;
+                    speed_button_press=false;
                     right_press=None;
                     last_selection_press=None;double_left_press=false;
                     hud_press=None;squad_tab_press=None;shooting_press=None;
@@ -4781,6 +4775,37 @@ pub fn connect_remote_with_trust(
             surrender_confirmation=surrender_owner;
         }
         peer.input_suppressed |= surrender_confirmation.is_some();
+        let speed_scope = if peer.connected && peer.authenticated && peer.time_control_authorized &&
+            !terminal && !briefing && !host_briefing_paused && !lobby_waiting && !reconnect_waiting &&
+            !show_controls_help && !menu_action_consumed && surrender_confirmation.is_none() &&
+            !shooting_menu && !held_fire_active
+        {
+            peer.state.as_ref().and_then(|state| Some((
+                state["world_id"].as_u64()?, state["episode_revision"].as_u64()?,
+            )))
+        } else { None };
+        let speed_button = speed_scope.and_then(|_| speed_button_rect(WIDTH, HEIGHT, 52));
+        let pointer_over_speed = speed_button.is_some_and(|rect|
+            super::virtual_window_mouse(&window, WIDTH, HEIGHT)
+                .is_some_and(|(x, y)| rect.contains(x, y)));
+        let speed_ready = window.is_active() && peer.speed_pending.is_none();
+        let speed_hovered = speed_ready && pointer_over_speed;
+        if speed_button.is_none() || !speed_ready { speed_button_press = false; }
+        let speed_clicked = hud_button_clicked(&mut speed_button_press, speed_hovered,
+            window.get_mouse_down(MouseButton::Left), last_left);
+        if let Some((world, revision)) = speed_scope.filter(|_| speed_ready &&
+            (speed_clicked || window.is_key_pressed(Key::F12, KeyRepeat::No)))
+        {
+            speed_button_press = false;
+            match peer.request_cycle_speed(world, revision) {
+                Ok(()) if speed_clicked => {
+                    peer.metrics.speed_button_clicks += 1;
+                    audio.click_ui();
+                }
+                Ok(()) => (),
+                Err(error) => peer.notice = error.to_string(),
+            }
+        }
         let retreat_state = peer.state.as_ref().filter(|state|
             !peer.input_suppressed && !held_fire_active && !shooting_menu &&
             peer.connected && peer.authenticated && state["can_activate_retreat"] == true);
@@ -5038,7 +5063,7 @@ pub fn connect_remote_with_trust(
             let left = window.get_mouse_down(MouseButton::Left);
             let can_toggle_map = window.is_active() && !shooting_menu && !held_fire_active;
             minimap_toggle_hovered = can_toggle_map && pointer_over_map_toggle;
-            let pointer_over_battle_button = pointer_over_map_toggle || pointer_over_retreat;
+            let pointer_over_battle_button = pointer_over_map_toggle || pointer_over_retreat || pointer_over_speed;
             if !can_toggle_map { minimap_toggle_press = false; }
             if hud_button_clicked(&mut minimap_toggle_press, minimap_toggle_hovered, left, last_left) {
                 show_minimap = !show_minimap;
@@ -5947,8 +5972,12 @@ pub fn connect_remote_with_trust(
         if let Some(speed)=peer.state.as_ref()
             .and_then(|state|state["game_speed"].as_f64())
         {
-            text::draw_at(&mut pixels,WIDTH,12,20,
-                &format!("Host speed: {speed}x"),1,[198,231,248]);
+            if let Some(rect) = speed_button.filter(|_| !shooting_menu) {
+                draw_speed_button(&mut pixels, WIDTH, rect, speed, speed_hovered);
+            } else {
+                text::draw_at(&mut pixels,WIDTH,12,20,
+                    &format!("Host speed: {speed}x"),1,[198,231,248]);
+            }
         }
         if let Some(state)=peer.state.as_ref().filter(|state|
             state["lobby"]["waiting"]==true)
@@ -6280,6 +6309,7 @@ pub fn connect_remote_with_trust(
         "minimap_camera_moves":peer.metrics.minimap_camera_moves,
         "minimap_toggle_clicks":peer.metrics.minimap_toggle_clicks,
         "retreat_button_clicks":peer.metrics.retreat_button_clicks,
+        "speed_button_clicks":peer.metrics.speed_button_clicks,
         "camera_edge_pan_frames":peer.metrics.camera_edge_pan_frames,
         "keyboard_camera_pan_frames":peer.metrics.keyboard_camera_pan_frames,
         "spectator_follow_frames":peer.metrics.spectator_follow_frames,

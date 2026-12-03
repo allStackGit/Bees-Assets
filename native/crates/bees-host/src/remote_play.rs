@@ -37,7 +37,7 @@ use crate::notification_file::NativeDiagnosticMeasurements;
 use crate::player_trace::NativePlayerInput;
 use crate::remote_tls::{server_tls_from_environment, RemoteSocket};
 use crate::presentation::fog_visibility::{player_fog_source_radius, FogSight, FogVisibility};
-use crate::presentation::NativeRenderWorldView;
+use crate::presentation::{next_battle_speed, NativeRenderWorldView, BATTLE_SPEEDS};
 use crate::unity_scene_snapshot::{NativeMusicLocation, NativeMapBackdrop};
 
 // Four normal commanders retain their original capacity even when
@@ -925,10 +925,8 @@ impl NativeRemotePlay {
     }
 
     fn actual_game_speed(&self) -> f32 {
-        match self.game_speed_override {
-            Some(1) => 1.5, Some(2) => 2.0, Some(_) => 1.0,
-            None => self.source_game_speed,
-        }
+        self.game_speed_override.map_or(self.source_game_speed, |index|
+            BATTLE_SPEEDS[usize::from(index)])
     }
 
     /// Immutable identity persisted alongside an authoritative terminal
@@ -1786,22 +1784,16 @@ impl NativeRemotePlay {
                             if peer.spectator {
                                 self.measurements.spectator_speed_changes += 1;
                             }
-                            // Start from the actual source speed when it is
-                            // one of Unity's three menu selections.
-                            let current = self.game_speed_override
-                                .unwrap_or_else(||match self.source_game_speed {
-                                    1.5 => 1, 2.0 => 2, _ => 0,
-                                });
-                            self.game_speed_override = Some((current + 1) % 3);
+                            let current = self.game_speed_override.map_or(self.source_game_speed,
+                                |index| BATTLE_SPEEDS[usize::from(index)]);
+                            self.game_speed_override = Some(next_battle_speed(current));
                             self.force_initial_state = true;
                             self.measurements.commander_speed_changes += 1;
                         } else {
                             self.measurements.commander_speed_rejections += 1;
                         }
-                        let scale = match self.game_speed_override {
-                            Some(1) => 1.5, Some(2) => 2.0, Some(_) => 1.0,
-                            None => self.source_game_speed,
-                        };
+                        let scale = self.game_speed_override.map_or(self.source_game_speed, |index|
+                            BATTLE_SPEEDS[usize::from(index)]);
                         let _ = peer.enqueue(&json!({
                             "kind": "speed_result",
                             "request_id": request_id,

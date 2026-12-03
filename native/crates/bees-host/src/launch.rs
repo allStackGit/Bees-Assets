@@ -14195,6 +14195,7 @@ fn run_battle(
         let mut client = bees_host::client::NativeClient::new_for_profile(
             client_bounds[0], Some(&profile_root),
         )?;
+        client.set_source_game_speeds(source_levels.iter().map(|source| source.time_scale).collect());
         client.set_squad_practice(practice);
         client.set_fish_tank_history(fish_tank_history);
         client.set_audio_preferences(profile_root.join("audio-settings.json"));
@@ -17134,6 +17135,7 @@ fn run_battle(
             "minimap_camera_moves": client.minimap_camera_moves,
             "minimap_toggle_clicks": client.minimap_toggle_clicks,
             "retreat_button_clicks": client.retreat_button_clicks,
+            "speed_button_clicks": client.speed_button_clicks,
             "camera_pan_frames": client.camera_pan_frames,
             "spectator_follow_frames": client.spectator_follow_frames,
             "campaign_camera_follow_frames": client.campaign_camera_follow_frames,

@@ -67,7 +67,17 @@ pub(crate) use software::projectile_splash;
 pub use selection::{NativeSquadSelection, NativeSupportMode};
 pub use tactical_hud::HudAction;
 #[cfg(feature = "client")]
-pub(crate) use tactical_hud::{hud_button_clicked, retreat_button_rect};
+pub(crate) use tactical_hud::{hud_button_clicked, retreat_button_rect, speed_button_rect};
+
+pub(crate) const BATTLE_SPEEDS: [f32; 3] = [1.0, 1.5, 2.0];
+
+pub(crate) fn next_battle_speed(current: f32) -> u8 {
+    match current {
+        1.0 => 1,
+        1.5 => 2,
+        _ => 0,
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FishTankScore {
