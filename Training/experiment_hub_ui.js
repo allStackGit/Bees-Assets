@@ -166,8 +166,9 @@ function hubEvaluationMetricPresentation(runs,metricKey) {
         if(metricKey!==prefix&&!metricKey.startsWith(prefix+'_'))continue;
         const measure=metricKey===prefix?'success_rate':metricKey.slice(prefix.length+1);
         const names={
-            success_rate:receipt.suite_id?.startsWith('tinybrains_')?'Win rate':'Success rate',
+            success_rate:/^(tinybrains_|bees_)/.test(receipt.suite_id||'')?'Win rate':'Success rate',
             win_count:'Wins',loss_count:'Losses',draw_count:'Draws',
+            timeout_count:'Timeouts',timeout_rate:'Timeout rate',match_count:'Matches',
             score_rate:'Draw-adjusted score rate',
             mean_placement:'Mean finishing placement',
             top_half_rate:'Top-half finish rate',
@@ -263,7 +264,18 @@ function hubComparisonPoints(run) {
         row.trials>0&&row.successes>=0&&row.successes<=row.trials)
         .map(row=>{
             const prefix=hubEvaluationMetricPrefix(row);
-            const details=Object.entries(row.metrics||{})
+            const outcomeMetrics={...row.metrics};
+            if(row.suite_id?.startsWith('bees_')&&outcomeMetrics.timeout_count?.unit==='count') {
+                const timeout=outcomeMetrics.timeout_count.value;
+                const losses=outcomeMetrics.loss_count?.value,draws=outcomeMetrics.draw_count?.value;
+                if([timeout,losses,draws].every(n=>Number.isSafeInteger(n)&&n>=0)&&
+                    timeout+losses+draws+row.successes===row.trials) {
+                    outcomeMetrics.win_count={value:row.successes,unit:'count'};
+                    outcomeMetrics.match_count={value:row.trials,unit:'count'};
+                    outcomeMetrics.timeout_rate={value:timeout/row.trials,unit:'ratio'};
+                }
+            }
+            const details=Object.entries(outcomeMetrics)
                 .filter(([name,item])=>/^[a-z][a-z0-9_]{0,23}$/.test(name)&&
                     item&&Number.isFinite(item.value)&&
                     ['count','ratio','scalar','seconds'].includes(item.unit))
@@ -5451,8 +5463,8 @@ document.addEventListener('DOMContentLoaded', () => {
     // reports. These project-specific choices only prioritize chart series,
     // not receipt content, stopping, checkpoint selection or training.
     const evaluationChartOptions={
-        bees_native:[['win_rate','Win rate'],['loss_count','Losses'],['draw_count','Draws'],
-            ['timeout_count','Timeouts'],['timeout_rate','Timeout rate']],
+        bees_native:[['win_count','Wins'],['loss_count','Losses'],['draw_count','Draws'],
+            ['timeout_count','Timeouts'],['match_count','Matches'],['timeout_rate','Timeout rate']],
         tinybrains:[
             ['score_rate','Draw-adjusted score'],
             ['win_count','Wins'],['loss_count','Losses'],['draw_count','Draws'],
@@ -6582,7 +6594,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         project_id:'bees_native',name:config.name,parameters,evaluation_stop:null,
                         evaluation_monitor:{suite_id:'bees_design_v1',min_trials:n*definition.opponents.length,
                             every_n_checkpoints:every,include_baseline:true,include_final:true,
-                            preferred_metrics:['loss_count','draw_count','timeout_count']}});
+                            preferred_metrics:['win_count','loss_count','draw_count','timeout_count']}});
                     message.textContent='Saved revision '+saved.revision+' with baseline and final checkpoint evaluation.';
                     await reload();
                 }catch(error){message.textContent=String(error.message||error);}
