@@ -427,6 +427,16 @@ async function main() {
             // execute a newly offered native Start or evaluator directive.
             // The replacement owner must reconcile any durable offer.
             if(stopping)return;
+            // Historical terminal-job inspections may produce a report on
+            // every heartbeat. Activate after those reports are acknowledged
+            // but before handling the next directive, rather than requiring
+            // a heartbeat that starts with an empty report queue.
+            if(executor&&!once&&beesActivationApproved&&!restartAwaitingReceipt&&
+                executor.refreshBeesRelease({allowActivation:true})) {
+                Object.assign(advertisement,executor.advertisement());
+                beesActivationApproved=false;
+                console.log('[experiment-hub-agent] Activated selected immutable Bees Unity release.');
+            }
             if(restartAwaitingReceipt) {
                 pendingRemoteRestart=null;
                 try {
