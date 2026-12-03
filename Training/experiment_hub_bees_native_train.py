@@ -196,7 +196,7 @@ def inspect_job(filename: Path, *, evaluation_only=False) -> dict:
     if type(job.get("auto_envs", False)) is not bool or (job.get("auto_envs") and not local_collectors):
         raise ValueError("Adaptive environment scaling requires isolated local collectors.")
     if (type(local_collectors) is not int or not 0 <= local_collectors <= 8
-        or local_collectors + job.get("wan_actors", 0) > 12
+        or local_collectors + job.get("wan_actors", 0) > 72
         or inference_device not in ("learner", "cpu", "separate")
         or (inference_device == "separate" and (not local_collectors or job["device"] != "cuda"))
         or type(policy_lag) is not int or not 1 <= policy_lag <= 32
@@ -228,11 +228,11 @@ def inspect_job(filename: Path, *, evaluation_only=False) -> dict:
             any(c not in "0123456789abcdef" for c in job["wan_release_sha256"])
         ):
             raise ValueError("Bees WAN build-release identity is not pinned.")
-        if type(job["wan_actors"]) is not int or not 1 <= job["wan_actors"] <= 8 or (
+        if type(job["wan_actors"]) is not int or not 1 <= job["wan_actors"] <= 64 or (
             type(job["wan_broker_port"]) is not int or
             not 1024 <= job["wan_broker_port"] <= 65535
         ):
-            raise ValueError("Bees WAN learner requires 1–8 actors and a private broker port.")
+            raise ValueError("Bees WAN learner requires 1–64 actors and a private broker port.")
         import re
         if not isinstance(job["wan_key_fingerprint"], str) or not re.fullmatch(r"[a-f0-9]{64}", job["wan_key_fingerprint"]):
             raise ValueError("Invalid frozen Bees WAN broker fingerprint.")
