@@ -1264,26 +1264,31 @@ impl NativeRemotePlay {
                 return false;
             }
             if !live_controllers.contains(&peer) {
-                retired_no_live.push(peer);
+                retired_no_live.push(*lease);
                 return false;
             }
             true
         });
         self.measurements.held_fire_no_live_weapons_releases +=
             retired_no_live.len() as u64;
+        let mut orders = std::mem::take(&mut self.pending_releases);
+        orders.retain(|order| order.action.episode() == (world_id, revision));
+        // A casualty can retire the transport lease before the input
+        // dispatcher has dropped its controller entry. Clear that entry
+        // before accepting a replacement Begin in this same poll.
+        retired_no_live.sort_unstable_by_key(|lease| lease.peer);
+        orders.extend(retired_no_live.iter().map(|lease| lease.release()));
         // A still-connected player must learn that its final held weapon
         // died. Otherwise it keeps sending Aim for a retired gesture.
         // Episode turnover is already handled by the new-world snapshot.
         for peer in &mut self.peers {
-            if retired_no_live.contains(&peer.id) && !peer.closed {
+            if !peer.closed && retired_no_live.iter().any(|lease| lease.peer == peer.id) {
                 let _ = peer.enqueue(&json!({
                     "kind": "held_fire_released",
                     "reason": "no_live_weapons",
                 }));
             }
         }
-        let mut orders = std::mem::take(&mut self.pending_releases);
-        orders.retain(|order| order.action.episode() == (world_id, revision));
         // Defer forfeit adjudication until every socket has been polled and
         // reaped: a reconnect in this very batch defeats an earlier claim.
         let mut forfeit_claims = Vec::new();
