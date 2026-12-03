@@ -867,6 +867,7 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
     mission_grants = dict(args.mission_grant_on)
     mission_banks = dict(args.mission_bank_on)
     mission_stories = dict(args.mission_story)
+    mining_stories = {"neptune_of_production", "uranus_on_the_defensive"}
     # Exact source Level.Campaign.Endings Codex grants. Unlike hull
     # purchases, these are player knowledge: a failed Pluto III still
     # unlocks Wasps, while Neptune I Factories require a victory.
@@ -911,6 +912,12 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
     # writing only the output JSON flag would incorrectly reject valid
     # defeat-skip paths later in the same campaign catalog.
     for index, story in mission_stories.items():
+        if (story in ("neptune_seize_means", "uranus_on_the_offensive") and
+                mission_advances.get(index, "victory") != "victory"):
+            raise ValueError(f"mission {index} must leave the next mission locked on defeat")
+        if (story == "neptune_seize_means" and
+                mission_grants.get(index, "victory") != "victory"):
+            raise ValueError(f"mission {index} awards Factories only on victory")
         if story in ("pluto_reinforcements", "pluto_pushback", "pluto_bluer_pastures",
                      "neptune_of_production", "neptune_pressing_forward",
                      "uranus_on_the_defensive", "uranus_new_threat",
@@ -927,6 +934,12 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                     f"mission {index} original ending awards ships on finished"
                 )
             mission_grants[index] = "finished"
+        if story in mining_stories:
+            if mission_banks.get(index, "finished") != "finished":
+                raise ValueError(f"mission {index} banks surviving fleet minerals on either outcome")
+            mission_banks[index] = "finished"
+        elif index in mission_banks:
+            raise ValueError(f"mission {index} does not bank player minerals in its original ending")
     mission_outcomes = {}
     for index, prior, result in args.mission_unlock_any:
         mission_outcomes.setdefault(index, []).append((prior, result))
@@ -950,34 +963,26 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                 (index, "defeat"), (index + 1, "finished"),
             ]
     shop_unlocks = dict(args.shop_unlock)
-    # Pluto II unlocks both Frigate and Dreadnought in the original
-    # CurrentShips/UnlockedCampaignShips account. Both terminal outcomes
-    # invoke Pluto2Ending; neither permits an early shop purchase.
-    for mission_index, story in mission_stories.items():
-        if story == "pluto_reinforcements":
-            for kind in (7, 12):
-                if kind not in args.shop_types or (
-                        kind in shop_unlocks and
-                        shop_unlocks[kind] != [mission_index]):
-                    raise ValueError(
-                        "Pluto Reinforcements unlocks Frigate (12) and "
-                        "Dreadnought (7) only after the original mission: "
-                        "use --shop-types 7,12 and --shop-unlock TYPE:MISSION"
-                    )
-                shop_unlocks[kind] = [mission_index]
-    for mission_index, story in mission_stories.items():
-        if story == "titania_beenoculars":
-            # The source awards and unlocks the prototype Carrier as one
-            # SavedSquad on finished. A player must never purchase it
-            # before that mission's actual terminal receipt.
-            if (5 not in args.shop_types or
-                    (5 in shop_unlocks and shop_unlocks[5] != [mission_index])):
-                raise ValueError(
-                    "Titania Beenoculars unlocks the Carrier only after "
-                    "its battle: use --shop-types 5 and "
-                    "--shop-unlock 5:MISSION"
-                )
-            shop_unlocks[5] = [mission_index]
+    source_shop_unlocks = {}
+    if args.player_side == 2 and "pluto_anomaly" in mission_stories.values():
+        source_shop_unlocks.update({13: [], 18: []})  # Starting Gunship and Scout.
+    for index, story in sorted(mission_stories.items()):
+        # The earlier Carrier unlock is at Titania in the full campaign.
+        classes = {
+            "pluto_reinforcements": (7, 12),
+            "neptune_seize_means": (9,),
+            "titania_beenoculars": (5,),
+            "uranus_new_threat": (0, 5, 10, 11, 20),
+        }.get(story, ())
+        if (story in ("pluto_reinforcements", "titania_beenoculars") and
+                any(kind not in args.shop_types for kind in classes)):
+            raise ValueError(f"mission {index} requires its original ship shop classes {classes}")
+        for kind in classes:
+            source_shop_unlocks.setdefault(kind, [index])
+    for kind, required in source_shop_unlocks.items():
+        if kind in shop_unlocks and shop_unlocks[kind] != required:
+            raise ValueError(f"ship class {kind} conflicts with its original unlock {required}")
+        shop_unlocks[kind] = required
     variants = {
         "victory": {mission: (previous, run_path)
                     for mission, previous, run_path in args.mission_variant},
@@ -1916,12 +1921,13 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
         run["notifications"] = f"{ident}-notifications.jsonl"
         run["rollout_summary"] = f"{ident}-summary.json"
         run["policy_capture"] = None
+        story = mission_stories.get(index)
         mission = {
             "id": ident, "player_side": args.player_side,
             "record_fleet_stats": True, "persist_fleet_losses": True,
-            "bank_player_minerals": True,
+            "bank_player_minerals": story is None or story in mining_stories,
         }
-        codex = dict(story_codex.get(mission_stories.get(index), []))
+        codex = dict(story_codex.get(story, []))
         for kind, condition in explicit_codex.get(index, []):
             if kind in codex and codex[kind] != condition:
                 raise ValueError(
@@ -1940,17 +1946,8 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
             ]
         if args.persist_enemy_losses:
             mission["persist_enemy_fleet_losses"] = True
-        # Mining income is a source Level.Ending action, not an automatic
-        # consequence of a victory. Neither Pluto IV nor the Neptune
-        # blockade invokes CollectMinedMineralsForPlayer.
-        if mission_stories.get(index) in (
-                "pluto_pushback", "pluto_bluer_pastures", "neptune_pressing_forward",
-                "neptune_seize_means", "uranus_on_the_offensive",
-                "uranus_new_threat", "titania_minesweeper", "titania_beenoculars"):
-            mission["bank_player_minerals"] = False
         # Original LevelIntro interplanetary transmissions. The conditional
         # Titania II outcome is resolved by the native career ledger.
-        story = mission_stories.get(index)
         if story in ("pluto_reinforcements",
                      "pluto_pushback",
                      "pluto_bluer_pastures",
@@ -2072,13 +2069,6 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
             mission["evacuation_rewards"] = True
             mission["advance_on"] = "finished"
             mission["grant_on"] = "finished"
-        if mission_stories.get(index) in (
-                "neptune_of_production", "uranus_on_the_defensive"):
-            # Both source encounters bank the surviving fleet's actual
-            # mining TSV and advance on completed withdrawals, not victory.
-            mission["advance_on"] = "finished"
-            mission["bank_player_minerals"] = True
-            mission["bank_on_finished"] = True
         if mission_stories.get(index) == "neptune_pressing_forward":
             # Level.Campaign.Endings.Neptune3Ending permanently marks all
             # Factory FleetShips dead on a loss, including owned reserves.
@@ -2101,8 +2091,7 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
                 )
             mission["grant_on"] = "finished"
         if mission_banks.get(index) == "finished":
-            if mission_advances.get(index, "victory") != "finished" and \
-                    mission_stories.get(index) != "pluto_bluer_pastures":
+            if mission.get("advance_on") != "finished":
                 raise ValueError(
                     f"mission {index} completion-based income requires --mission-advance {index}:finished"
                 )
@@ -2375,7 +2364,6 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
         raise ValueError("the original Uranus III finale may occur only once per campaign")
     if len(pluto_finales) > 1:
         raise ValueError("the original Pluto IV finale may occur only once per campaign")
-    uranus_unlock_types = {0, 5, 10, 11, 20}
     neptune_factory_missions = [index for index, story in mission_stories.items()
                                 if story == "neptune_seize_means"]
     if len(neptune_factory_missions) > 1:
@@ -2399,14 +2387,8 @@ def campaign(args) -> tuple[dict, dict, list[tuple[str, dict]], dict, dict, dict
             "price_tsv": next(iter(prices)),
             "purchasable": purchasable,
             "unlocked_after": [
-                f"mission-{required:03d}" for required in
-                shop_unlocks.get(
-                    ship_type,
-                    (neptune_factory_missions if ship_type == 9
-                     and neptune_factory_missions else
-                     uranus_finales if ship_type in uranus_unlock_types
-                     and uranus_finales else [1]) if purchasable else [],
-                )
+                f"mission-{required:03d}"
+                for required in (shop_unlocks.get(ship_type, [1]) if purchasable else [])
             ],
         })
     catalog = {
