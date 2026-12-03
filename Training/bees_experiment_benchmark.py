@@ -76,7 +76,7 @@ def evaluate(recipe: Path, candidate: Path, opponent: str | Path, environment: P
              build_id: str, run_id: str, output_root: Path, *,
              candidate_sha256: str = "", experiment: dict | None = None,
              purpose: str = "development",
-             base_port: int | None = None) -> Path:
+             base_port: int | None = None, outcomes_only: bool = False) -> Path:
     if purpose not in {"development", "heldout"}:
         raise ValueError("Unknown benchmark evaluation purpose.")
     benchmark, recipe_hash = read_benchmark(recipe)
@@ -157,7 +157,9 @@ def evaluate(recipe: Path, candidate: Path, opponent: str | Path, environment: P
         "build_id": build_id,
         "environment_path": str(environment),
         "environment_executable_sha256": hashes["environment"],
-        "metrics": result.to_dict(),
+        "metrics": ({key: getattr(result, key) for key in
+                     ("matches", "wins", "losses", "draws", "timeouts")}
+                    if outcomes_only else result.to_dict()),
     }
     if scripted_name is not None:
         record["opponent_script_name"] = scripted_name
@@ -176,8 +178,8 @@ def evaluate(recipe: Path, candidate: Path, opponent: str | Path, environment: P
     # fabricated per-match seeds or unobserved spawn positions.
     if len(episodes) != result.matches:
         raise ValueError("Episode detail count does not match validated benchmark totals.")
-    episode_fields = [field.name for field in fields(type(episodes[0]))] if episodes else []
-    columns = ["candidate_outcome"] + episode_fields
+    episode_fields = [field.name for field in fields(type(episodes[0]))] if episodes and not outcomes_only else []
+    columns = ["episode_index", "candidate_outcome"] if outcomes_only else ["candidate_outcome"] + episode_fields
     side = 0  # The benchmark runner always assigns the candidate to team 0.
     fd_detail, temporary_detail = tempfile.mkstemp(
         prefix=".benchmark-episodes-", suffix=".csv", dir=output_root)
@@ -185,11 +187,11 @@ def evaluate(recipe: Path, candidate: Path, opponent: str | Path, environment: P
         with os.fdopen(fd_detail, "w", encoding="utf-8", newline="") as out:
             writer = csv.writer(out)
             writer.writerow(columns)
-            for episode in episodes:
+            for index, episode in enumerate(episodes, start=1):
                 outcome = ("timeout" if episode.timed_out else
                            "win" if episode.winning_team_id == side else
                            "draw" if episode.winning_team_id == -1 else "loss")
-                writer.writerow([outcome] + [
+                writer.writerow([index, outcome] if outcomes_only else [outcome] + [
                     getattr(episode, field) for field in episode_fields
                 ])
         os.replace(temporary_detail, detail_path)
@@ -262,6 +264,7 @@ def main() -> int:
     parser.add_argument("--run-id", default="", help="Optional training run for web cross-reference.")
     parser.add_argument("--output-root", type=Path, default=DEFAULT_REPORT_DIR)
     parser.add_argument("--base-port", type=int, help="Use an already reserved Unity communicator port.")
+    parser.add_argument("--outcomes-only", action="store_true", help="Retain only match outcomes and provenance.")
     args = parser.parse_args()
     if args.resolve_candidate_run:
         if any((args.benchmark, args.opponent, args.env, args.build_id, args.run_id,
@@ -298,7 +301,7 @@ def main() -> int:
         args.benchmark.resolve(), candidate, args.opponent,
         args.env.resolve(), args.build_id.strip(), (args.candidate_run or args.run_id).strip(),
         args.output_root.resolve(), candidate_sha256=args.candidate_sha256, experiment=experiment,
-        purpose=args.evaluation_purpose, base_port=args.base_port,
+        purpose=args.evaluation_purpose, base_port=args.base_port, outcomes_only=args.outcomes_only,
     )
     print(result)
     return 0
