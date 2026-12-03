@@ -47,6 +47,7 @@ class ElasticActorSession(worker.ActorSession):
         self._resize_failure = None
         self._registered_env_count = int(self.env_count)
         self._downscale_registration_pending = False
+        self._pending_scale_up = None
 
     def _throughput_extra_metrics(self) -> Mapping[str, object]:
         failure = self._resize_failure
@@ -299,40 +300,6 @@ class ElasticActorSession(worker.ActorSession):
         # but never allow a live capacity probe to block rollout indefinitely.
         return max(15.0, timeout_wait + 10.0)
 
-    def _recv_scale_up_response(
-        self,
-        candidate,
-        *,
-        deadline: float,
-        expected_command,
-        local_worker_id: int,
-        phase: str,
-    ):
-        while not self.stop.is_set():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0.0:
-                raise TimeoutError(
-                    f"new Unity worker {local_worker_id} did not complete {phase} "
-                    f"within {self._live_resize_startup_timeout_seconds():.1f}s"
-                )
-            if candidate.conn.poll(min(0.25, remaining)):
-                response = candidate.recv()
-                if response.cmd != expected_command:
-                    raise RuntimeError(
-                        f"new Unity worker {local_worker_id} returned {response.cmd!r} "
-                        f"instead of {expected_command.name} during {phase}"
-                    )
-                return response
-            if not candidate.process.is_alive():
-                raise RuntimeError(
-                    f"new Unity worker {local_worker_id} exited during {phase}"
-                )
-            self._report_runtime_progress()
-            self._write_throughput_metrics()
-        raise RuntimeError(
-            f"new Unity worker {local_worker_id} startup interrupted"
-        )
-
     def _retire_unmanaged_scale_up_worker(self, candidate, local_worker_id: int) -> None:
         """Retire a failed candidate that was never admitted to manager.env_workers."""
 
@@ -383,6 +350,22 @@ class ElasticActorSession(worker.ActorSession):
                 port_count=1,
             )
 
+    def _cancel_pending_scale_up(self) -> None:
+        pending = self._pending_scale_up
+        if pending is None:
+            return
+        # The candidate was never admitted to rollout. Its shutdown messages
+        # are ignored by the fast manager until verified cleanup completes.
+        self._retire_unmanaged_scale_up_worker(pending["worker"], pending["id"])
+        self.manager._bees_resize_candidate_id = None
+        self._pending_scale_up = None
+
+    def close(self) -> None:
+        try:
+            self._cancel_pending_scale_up()
+        finally:
+            super().close()
+
     def _scale_up_one(self, requested_target: int) -> bool:
         from mlagents.trainers.env_manager import EnvironmentStep
         from mlagents.trainers.subprocess_env_manager import EnvironmentCommand
@@ -392,69 +375,70 @@ class ElasticActorSession(worker.ActorSession):
         if local_worker_id >= MAX_DYNAMIC_ENVS:
             return False
 
-        # Keep the candidate outside manager.env_workers until it has completed
-        # RESET + behavior-spec validation. This prevents a half-started worker from
-        # participating in ordinary rollout or ML-Agents restart handling.
-        new_worker = manager.create_worker(
-            local_worker_id,
-            manager.step_queue,
-            manager.env_factory,
-            manager.run_options,
-        )
-        admitted = False
         previous_count = int(self.env_count)
+        admitted = False
+        new_worker = None
         try:
-            timeout_seconds = self._live_resize_startup_timeout_seconds()
-            deadline = time.monotonic() + timeout_seconds
-
-            # Match normal SubprocessEnvManager startup ordering: establish the current
-            # environment parameters and reset the Unity instance before inspecting its
-            # behavior specifications. Bees assigns episode/team behavior state during reset,
-            # so a pre-reset spec is not the contract the live actor is actually training on.
-            parameters = manager.env_parameters
-            if parameters is not None:
-                new_worker.send(EnvironmentCommand.ENVIRONMENT_PARAMETERS, parameters)
-            new_worker.send(EnvironmentCommand.RESET, self._current_env_config)
-            reset_response = self._recv_scale_up_response(
-                new_worker,
-                deadline=deadline,
-                expected_command=EnvironmentCommand.RESET,
-                local_worker_id=local_worker_id,
-                phase="RESET",
-            )
-
-            new_worker.send(EnvironmentCommand.BEHAVIOR_SPECS)
-            specs_response = self._recv_scale_up_response(
-                new_worker,
-                deadline=deadline,
-                expected_command=EnvironmentCommand.BEHAVIOR_SPECS,
-                local_worker_id=local_worker_id,
-                phase="behavior-spec validation",
-            )
-            candidate_specs = specs_response.payload
-            if (
-                not isinstance(candidate_specs, Mapping)
-                or not self._behavior_specs_match(candidate_specs)
-            ):
-                raise RuntimeError(
-                    f"new Unity worker {local_worker_id} behavior specifications do not match "
-                    "the live actor session after reset"
+            pending = self._pending_scale_up
+            if pending is not None and pending["epoch"] != self.control_epoch:
+                # Its reset belongs to an older environment-control cohort.
+                self._cancel_pending_scale_up()
+                pending = None
+            if pending is None:
+                # Start the process, then return to ordinary rollout. RESET
+                # and spec replies arrive on its private command pipe; no
+                # synchronous Unity startup wait is allowed on this loop.
+                manager._bees_resize_candidate_id = local_worker_id
+                new_worker = manager.create_worker(
+                    local_worker_id, manager.step_queue, manager.env_factory,
+                    manager.run_options,
                 )
+                pending = {
+                    "worker": new_worker, "id": local_worker_id,
+                    "epoch": self.control_epoch, "phase": EnvironmentCommand.RESET,
+                    "deadline": time.monotonic() + self._live_resize_startup_timeout_seconds(),
+                    "initial": None,
+                }
+                self._pending_scale_up = pending
+                parameters = manager.env_parameters
+                if parameters is not None:
+                    new_worker.send(EnvironmentCommand.ENVIRONMENT_PARAMETERS, parameters)
+                new_worker.send(EnvironmentCommand.RESET, self._current_env_config)
+                return False
 
-            # Only now make the worker visible to ML-Agents. Existing environments were
-            # untouched throughout candidate startup, and a failed candidate has no agent
-            # state to unwind.
+            new_worker = pending["worker"]
+            if not new_worker.process.is_alive():
+                raise RuntimeError(f"new Unity worker {local_worker_id} exited during startup")
+            if time.monotonic() >= pending["deadline"]:
+                raise TimeoutError(f"new Unity worker {local_worker_id} startup timed out")
+            if not new_worker.conn.poll(0):
+                return False
+            response = new_worker.recv()
+            if response.cmd != pending["phase"]:
+                raise RuntimeError(f"new Unity worker {local_worker_id} returned unexpected startup response")
+            if pending["phase"] == EnvironmentCommand.RESET:
+                pending["initial"] = response.payload
+                pending["phase"] = EnvironmentCommand.BEHAVIOR_SPECS
+                new_worker.send(EnvironmentCommand.BEHAVIOR_SPECS)
+                return False
+
+            candidate_specs = response.payload
+            if not isinstance(candidate_specs, Mapping) or not self._behavior_specs_match(candidate_specs):
+                raise RuntimeError(f"new Unity worker {local_worker_id} behavior specifications differ after reset")
+
+            # Only the rollout thread mutates the active manager and broker
+            # range, after the candidate has completed its full handshake.
             manager.env_workers.append(new_worker)
             manager.recent_restart_timestamps.append([])
             manager.restart_counts.append(0)
             manager.workers_alive += 1
             admitted = True
-
-            initial = EnvironmentStep(reset_response.payload, local_worker_id, {}, {})
+            self._pending_scale_up = None
+            manager._bees_resize_candidate_id = None
+            initial = EnvironmentStep(pending["initial"], local_worker_id, {}, {})
             mapped = worker._remap_step(initial, self.worker_offset)
             new_worker.previous_step = mapped
             manager.process_steps([mapped])
-
             self.env_count = previous_count + 1
             if not self._register_current_capacity():
                 self._cleanup_worker_agent_state(self.worker_offset + local_worker_id)
@@ -465,38 +449,22 @@ class ElasticActorSession(worker.ActorSession):
             self._clear_resize_failure()
             self._report_env_count_changed()
             self._write_throughput_metrics(force=True)
-            print(
-                f"[Bees WAN actor] scaled Unity environments {previous_count}->{self.env_count}; "
-                "existing workers remained running.",
-                flush=True,
-            )
+            print(f"[Bees WAN actor] scaled Unity environments {previous_count}->{self.env_count}; "
+                  "rollout continued during candidate startup.", flush=True)
             return True
         except Exception as exc:
-            cleanup_error = None
             try:
                 if admitted and manager.env_workers and manager.env_workers[-1] is new_worker:
-                    self._cleanup_worker_agent_state(
-                        self.worker_offset + local_worker_id
-                    )
-                    if not new_worker.waiting:
-                        self._close_tail_worker()
-                    else:
-                        new_worker.request_close()
-                elif not admitted:
-                    self._retire_unmanaged_scale_up_worker(
-                        new_worker,
-                        local_worker_id,
-                    )
+                    self._cleanup_worker_agent_state(self.worker_offset + local_worker_id)
+                    self._close_tail_worker()
+                elif self._pending_scale_up is not None:
+                    self._cancel_pending_scale_up()
+                else:
+                    manager._bees_resize_candidate_id = None
             except Exception as cleanup_exc:
-                cleanup_error = cleanup_exc
-
+                raise RuntimeError("live resize candidate could not be retired cleanly") from cleanup_exc
             self.env_count = previous_count
             self.client.env_count = previous_count
-            if cleanup_error is not None:
-                raise RuntimeError(
-                    "live resize candidate failed and could not be retired cleanly: "
-                    f"{type(cleanup_error).__name__}: {cleanup_error}"
-                ) from cleanup_error
             self._record_resize_failure(int(requested_target), exc)
             return False
 
@@ -548,6 +516,8 @@ class ElasticActorSession(worker.ActorSession):
         if self.manager is None or self._env_target_path is None:
             return False
         desired = self._desired_env_count()
+        if self._pending_scale_up is not None and desired <= self.env_count:
+            self._cancel_pending_scale_up()
         if self._resize_failed_target is not None:
             if desired != self._resize_failed_target:
                 self._clear_resize_failure()
