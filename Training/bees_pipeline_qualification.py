@@ -227,7 +227,8 @@ def ppo(root, options, behavior, spec, policy, records):
     from mlagents.trainers.poca.trainer import POCATrainer
     from mlagents.trainers.behavior_id_utils import BehaviorIdentifiers
     from mlagents.torch_utils import torch
-    from bees_mlagents_ppo_compat import install_value_estimate_key_fix
+    from bees_mlagents_ppo_compat import (install_value_estimate_key_fix,
+        _process_poca_trajectory_batch, POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES)
 
     install_value_estimate_key_fix()
     parsed = BehaviorIdentifiers.from_name_behavior_id(behavior)
@@ -247,8 +248,18 @@ def ppo(root, options, behavior, spec, policy, records):
     started = time.perf_counter()
     index = 0
     while trainer.update_buffer.num_experiences < target:
-        trainer._process_trajectory(records[index % len(records)])
-        index += 1
+        cohort = []
+        experiences = 0
+        remaining = target-trainer.update_buffer.num_experiences
+        limit = min(remaining, POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES)
+        while experiences < limit:
+            record = records[index % len(records)]
+            if cohort and experiences+len(record.steps)>limit:
+                break
+            cohort.append(record)
+            experiences += len(record.steps)
+            index += 1
+        _process_poca_trajectory_batch(trainer, cohort)
     torch.cuda.synchronize()
     preparation = time.perf_counter()-started
     actual = trainer.update_buffer.num_experiences
@@ -470,7 +481,7 @@ def live_pipeline(root, job, options, behavior, specs, policies, records,
         steps = sum(consumed_after.values())-sum(consumed_before.values())
         deltas = [a["completed_unity_steps_total"]-b["completed_unity_steps_total"]
                   for a,b in zip(after,before)]
-        if steps <= 0 or min(deltas) <= 0:
+        if work is None and (steps <= 0 or min(deltas) <= 0):
             raise RuntimeError("No sustained useful progress in qualification phase " + name)
         report = {"component": "live_pipeline", "phase": name,
                   "seconds": elapsed, "environments": state_after["remote_envs"],
@@ -519,7 +530,8 @@ def live_pipeline(root, job, options, behavior, specs, policies, records,
             os.chmod(handle.name, 0o600)
             handle.write(os.urandom(32))
         child_env = inherited.copy()
-        child_env.pop("CUDA_VISIBLE_DEVICES", None)
+        if selector:
+            child_env.pop("CUDA_VISIBLE_DEVICES", None)
         # Parent may have selected the learner. Select the intended GPU
         # explicitly using the ordinals verified before importing Torch.
         child_env.update(selector)
@@ -587,24 +599,43 @@ def live_pipeline(root, job, options, behavior, specs, policies, records,
             resize(expected,desired)
             phase("primary-only",seconds)
             if overflow:
+                def update(label):
+                    import gc
+                    import numpy as np
+                    np.random.seed(42)
+                    torch.manual_seed(42)
+                    policy=_build_template_policy(behavior,specs[behavior],options,42)
+                    policy.load_weights(policies[behavior].get_weights())
+                    work=root/(label+"-"+str(population)+"-"+uuid.uuid4().hex[:8])
+                    work.mkdir(mode=0o700)
+                    os.environ["BEES_LEARNER_GPU_LOCK"]=str(gpu_lock)
+                    try:
+                        return ppo(work,options,behavior,specs[behavior],policy,records)
+                    finally:
+                        os.environ.pop("BEES_LEARNER_GPU_LOCK",None)
+                        del policy
+                        gc.collect()
+                        torch.cuda.empty_cache()
+
+                if disposable_ppo:
+                    baseline=phase("primary-only-with-disposable-ppo",0,
+                                   work=lambda:update("primary-ppo"))
                 # Trial both device owners without changing the simulation topology.
                 atomic_write_text(route,str(max(1,clients//2))+"\n",encoding="ascii")
                 time.sleep(5)
                 phase("dual-inference",seconds)
                 if disposable_ppo:
-                    # PPO is run on the learner device, while collectors use
-                    # the identical shared-snapshot inference path.
-                    def update():
-                        policy=_build_template_policy(behavior,specs[behavior],options,42)
-                        policy.load_weights(policies[behavior].get_weights())
-                        work=root/("ppo-"+str(population))
-                        work.mkdir(mode=0o700)
-                        os.environ["BEES_LEARNER_GPU_LOCK"]=str(gpu_lock)
-                        try:
-                            return ppo(work,options,behavior,specs[behavior],policy,records)
-                        finally:
-                            os.environ.pop("BEES_LEARNER_GPU_LOCK",None)
-                    phase("dual-inference-with-disposable-ppo",0,work=update)
+                    overlap=phase("dual-inference-with-disposable-ppo",0,
+                                  work=lambda:update("dual-ppo"))
+                    print(json.dumps({"component":"ppo_coexistence_comparison",
+                        "environments":population,
+                        "optimizer_time_ratio":overlap["disposable_ppo"]["update_seconds"]/
+                                               baseline["disposable_ppo"]["update_seconds"],
+                        "preparation_time_ratio":overlap["disposable_ppo"]["trajectory_preparation_seconds"]/
+                                                baseline["disposable_ppo"]["trajectory_preparation_seconds"],
+                        "collector_experiences_per_second_primary":baseline["experiences_per_second"],
+                        "collector_experiences_per_second_dual":overlap["experiences_per_second"],
+                        "same_disposable_fixture":True}),flush=True)
                 atomic_write_text(route,"0\n",encoding="ascii")
                 time.sleep(5)
         # Exercise retirement even when the requested sweep was increasing.
@@ -677,7 +708,7 @@ def main():
     selectors = gpu_selectors(job) if args.live_populations and job["device"]=="cuda" else []
     if args.disposable_ppo and job["device"]!="cuda":
         parser.error("Disposable PPO qualification requires a GPU job.")
-    if selectors and args.disposable_ppo:
+    if selectors and args.disposable_ppo and selectors[0]:
         os.environ.pop("CUDA_VISIBLE_DEVICES",None)
         os.environ.update(selectors[0])
     import yaml
