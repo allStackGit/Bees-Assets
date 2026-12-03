@@ -297,8 +297,8 @@ def install_checkpoint_publisher():
 
 
 def evaluate_case(task):
-    """Each case gets a private player, communicator port and process RNG."""
-    job, pending, sha, index, case = task
+    """Each match group gets a private player, communicator port and RNG."""
+    job, pending, sha, index, case, shard = task
     from experiment_hub_bees_native_train import (
         benchmark_recipe, collect_benchmark, benchmark_build_id, evaluation_opponent,
     )
@@ -308,17 +308,17 @@ def evaluate_case(task):
     root = pending.parent.parent
     os.environ.update({"BEES_HUB_EVAL_THREADS": "1", "OMP_NUM_THREADS": "1",
                        "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"})
-    port, lock = reserve_base_port(root, job["job_id"] + f"-evaluation-{index}", 1)
+    port, lock = reserve_base_port(root, job["job_id"] + f"-evaluation-{index}-{shard}", 1)
     player = None
     try:
         player = StagedUnityPlayer(Path(job["game_binary"]), root)
         binary = player.start(job.get("game_payload_sha256"))
         label, _, _, opponent = case
-        recipe = benchmark_recipe(pending, job, case, index)
+        recipe = benchmark_recipe(pending, job, case, index, shard)
         report = evaluate(recipe, pending / "model.onnx", evaluation_opponent(job, opponent),
                           binary, benchmark_build_id(job), job["job_id"], pending,
                           candidate_sha256=sha, base_port=port, outcomes_only=True)
-        return collect_benchmark(pending, report, job, label, opponent, sha)
+        return collect_benchmark(pending, report, job, label, opponent, sha, shard)
     finally:
         try:
             if player is not None:
@@ -329,12 +329,13 @@ def evaluate_case(task):
 
 def run_external(job_file, workers):
     """One independently leased Docker invocation owns one queued candidate."""
-    from experiment_hub_bees_native_train import inspect_job, evaluation_cases
+    from experiment_hub_bees_native_train import inspect_job, evaluation_cases, MATCH_SHARDS_PER_CASE
     job = inspect_job(job_file)
     if not job.get("evaluation_schedule", {}).get("external", False):
         raise ValueError("This job did not authorize independent checkpoint evaluation.")
-    if not 1 <= workers <= min(8, len(evaluation_cases(job))):
-        raise ValueError("External evaluator worker count exceeds its frozen case count.")
+    groups = len(evaluation_cases(job)) * min(MATCH_SHARDS_PER_CASE, job["evaluation_matches"])
+    if not 1 <= workers <= groups:
+        raise ValueError("External evaluator worker count exceeds its frozen match group count.")
     root = job_file.parent / "checkpoint-evaluations"
     # An interrupted Docker invocation can leave a private pending snapshot.
     # The coordinator has already verified that its old container is absent.
@@ -361,7 +362,7 @@ def run_external(job_file, workers):
 def evaluate_pending(job_file, workers=1):
     from experiment_hub_bees_native_train import (
         inspect_job, evaluation_cases, benchmark_recipe, collect_benchmark,
-        benchmark_build_id, evaluation_opponent,
+        benchmark_build_id, evaluation_opponent, MATCH_SHARDS_PER_CASE,
     )
     from bees_experiment_benchmark import evaluate
     from bees_unity_worker_runtime import StagedUnityPlayer
@@ -391,18 +392,29 @@ def evaluate_pending(job_file, workers=1):
         cases = evaluation_cases(job)
         observed = []
         started = time.monotonic()
-        if workers > 1:
+        if schedule.get("external", False):
             import multiprocessing
             from concurrent.futures import ProcessPoolExecutor
-            tasks = [(job, pending, sha, index, case) for index, case in enumerate(cases)]
-            # Do not fork an initialized ONNX runtime or share Unity's mutable
-            # files and Python random state between cases. map preserves the
-            # frozen case order used to validate the aggregate receipt.
-            with ProcessPoolExecutor(max_workers=min(workers, len(cases)),
+            group_count = min(MATCH_SHARDS_PER_CASE, job["evaluation_matches"])
+            tasks = [(job, pending, sha, index, case, shard)
+                     for index, case in enumerate(cases)
+                     for shard in range(group_count)]
+            # Fixed groups and seeds are independent of the process count.
+            # Preserve original per-case totals and every immutable proof.
+            grouped = []
+            with ProcessPoolExecutor(max_workers=min(workers, len(tasks)),
                                      mp_context=multiprocessing.get_context("spawn")) as pool:
-                for item in pool.map(evaluate_case, tasks):
-                    observed.append(item)
-                    print(f"[Bees Hub evaluation] Checkpoint {step}: {len(observed)} cases complete.",
+                for index, item in enumerate(pool.map(evaluate_case, tasks)):
+                    grouped.append(item)
+                    if len(grouped) == group_count:
+                        observed.append({
+                            "case": item["case"], "opponent": item["opponent"],
+                            "groups": grouped,
+                            **{key: sum(group[key] for group in grouped)
+                               for key in ("matches", "wins", "draws", "losses", "timeouts")},
+                        })
+                        grouped = []
+                    print(f"[Bees Hub evaluation] Checkpoint {step}: {index+1}/{len(tasks)} match groups complete.",
                           flush=True)
         else:
             port, lock = reserve_base_port(root, job["job_id"] + "-evaluation", 1)

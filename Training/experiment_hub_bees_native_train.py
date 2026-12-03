@@ -744,7 +744,7 @@ def publish_policy_candidate(root: Path, job: dict) -> Path:
     )
     if requires_final:
         if evaluation_source.is_symlink() or not evaluation_source.is_file() or (
-            evaluation_source.stat().st_size > 32768
+            evaluation_source.stat().st_size > 524288
         ):
             raise ValueError("Evaluated Bees candidate requires its completed evaluation receipt.")
         summary = json.loads(evaluation_source.read_text(encoding="utf-8"))
@@ -873,13 +873,31 @@ def evaluation_cases(job: dict) -> tuple:
     raise ValueError("Unsupported Bees scripted evaluation profile.")
 
 
-def benchmark_recipe(root: Path, job: dict, case: tuple, index: int) -> Path:
+# Match groups are fixed by the suite, not by the number of leased CPUs.
+# This preserves the evaluated scenario streams when the scheduler changes
+# the number of concurrent processes between checkpoints.
+MATCH_SHARDS_PER_CASE = 16
+
+
+def benchmark_partition(job: dict, index: int, shard=None):
+    matches = job["evaluation_matches"]
+    seed = (job.get("evaluation_seed", job["seed"]) + 131071 + index * 65537) % (2**31)
+    if shard is None:
+        return matches, seed
+    count = min(MATCH_SHARDS_PER_CASE, matches)
+    if type(shard) is not int or not 0 <= shard < count:
+        raise ValueError("Invalid benchmark match group.")
+    return matches // count + int(shard < matches % count), (seed + shard * 104729) % (2**31)
+
+
+def benchmark_recipe(root: Path, job: dict, case: tuple, index: int, shard=None) -> Path:
     label,players,map_size,_ = case
+    matches, seed = benchmark_partition(job, index, shard)
     recipe = {
         "schema_version":1,"id":"bees-native-"+label.replace("_","-"),
         "revision":1,"behavior_name":"BeesRL1v1",
-        "matches":job["evaluation_matches"],
-        "seed":(job.get("evaluation_seed", job["seed"])+131071+index*65537)%(2**31),
+        "matches":matches,
+        "seed":seed,
         "max_environment_steps_per_match":200000,
         "env_args":[
             "--rl-matchup-mode=sampled",
@@ -895,7 +913,7 @@ def benchmark_recipe(root: Path, job: dict, case: tuple, index: int) -> Path:
     }
     if job["evaluation_profile"] == "design-v1":
         recipe["env_args"] = job["evaluation_definition"]["environment_args"]
-    file = root / ("recipe-"+label+".json")
+    file = root / ("recipe-"+label+("" if shard is None else f"-group-{shard}")+".json")
     with file.open("x",encoding="utf-8") as handle:
         json.dump(recipe,handle,sort_keys=True)
         handle.write("\n")
@@ -916,7 +934,7 @@ def evaluation_opponent(job: dict, opponent: str) -> str:
 
 
 def collect_benchmark(evaluation_root: Path, report_file: Path, job: dict,
-                      label: str, opponent: str, model_sha256: str) -> dict:
+                      label: str, opponent: str, model_sha256: str, shard=None) -> dict:
     if report_file.is_symlink() or not report_file.is_file() or (
         report_file.parent != evaluation_root or
         report_file.resolve() != report_file or report_file.stat().st_size > 4194304
@@ -927,6 +945,7 @@ def collect_benchmark(evaluation_root: Path, report_file: Path, job: dict,
     summary=report.get("metrics",{})
     index=next((i for i, case in enumerate(evaluation_cases(job))
                 if case[0]==label and case[3]==opponent), None)
+    expected_matches, expected_seed = benchmark_partition(job, index, shard) if index is not None else (None, None)
     if(index is None or report.get("schema_version")!=1 or
        report.get("candidate_sha256")!=model_sha256 or
        report.get("environment_executable_sha256")!=job["game_sha256"] or
@@ -939,13 +958,13 @@ def collect_benchmark(evaluation_root: Path, report_file: Path, job: dict,
        (job["evaluation_profile"] == "design-v1" and
         source.get("env_args") != job["evaluation_definition"]["environment_args"]) or
        source.get("id")!="bees-native-"+label.replace("_","-") or
-       source.get("seed")!=(job.get("evaluation_seed", job["seed"])+131071+index*65537)%(2**31) or
-       summary.get("matches")!=job["evaluation_matches"]):
+       source.get("seed")!=expected_seed or source.get("matches")!=expected_matches or
+       summary.get("matches")!=expected_matches):
         raise RuntimeError("Independent benchmark result does not match its frozen scenario.")
     results = {}
     for name in ("matches","wins","losses","draws","timeouts"):
         value=summary.get(name)
-        if(type(value) is not int or value<0 or value>job["evaluation_matches"]):
+        if(type(value) is not int or value<0 or value>expected_matches):
             raise RuntimeError("Invalid benchmark match count: "+name)
         results[name]=value
     if(results["wins"]+results["losses"]+results["draws"]!=results["matches"] or
@@ -1159,7 +1178,7 @@ def main():
             len(sha) != 64 or any(ch not in "0123456789abcdef" for ch in sha)):
             raise ValueError("Invalid Bees evaluation Stop checkpoint identity.")
         file = checkpoint_root / "completed" / sha / "summary.json"
-        if (file.is_symlink() or not file.is_file() or file.stat().st_size > 32768
+        if (file.is_symlink() or not file.is_file() or file.stat().st_size > 524288
             or file.resolve() != file):
             raise ValueError("Bees evaluation Stop proof is missing its local benchmark.")
         summary = json.loads(file.read_text(encoding="utf-8"))

@@ -496,7 +496,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             const summary=path.join(chosen.dir,'summary.json');
             if(!fs.existsSync(summary))return null;
             if(fs.realpathSync(summary)!==summary||
-                !fs.statSync(summary).isFile()||fs.statSync(summary).size>32768)
+                !fs.statSync(summary).isFile()||fs.statSync(summary).size>524288)
                 throw Error('Bees evaluation summary is redirected or oversized.');
             const summaryHash=fileHash(summary);
             const data=JSON.parse(fs.readFileSync(summary,'utf8'));
@@ -514,33 +514,58 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             const totals={matches:0,wins:0,draws:0,losses:0,timeouts:0};
             for(const [index,[label,opponent]] of cases.entries()) {
                 const item=data.cases[index];
-                if(item?.case!==label||item.opponent!==opponent||
-                    !SHA.test(String(item.report_sha256||''))||
-                    !/^[A-Za-z0-9_-]+\.json$/.test(String(item.report_file||'')))
+                if(item?.case!==label||item.opponent!==opponent||item.matches!==job.evaluation_matches)
                     throw Error('Bees checkpoint evaluation case is not the frozen scenario.');
-                const file=path.join(chosen.dir,item.report_file);
-                if(fs.realpathSync(file)!==file||!fs.statSync(file).isFile()||
-                    fs.statSync(file).size>4194304||fileHash(file)!==item.report_sha256)
-                    throw Error('Bees benchmark case report changed.');
-                const proof=JSON.parse(fs.readFileSync(file,'utf8'));
-                if(proof.schema_version!==1||proof.run_id!==job.job_id||
-                    proof.candidate_sha256!==chosen.sha||
-                    proof.environment_executable_sha256!==job.game_sha256||
-                    (job.game_identity_version===2&&proof.build_id!==job.game_payload_sha256)||
-                    proof.evaluation_code_sha256!==job.evaluator_core_sha256||
-                    (opponent.startsWith('frozen:')?
-                        proof.opponent_kind!=='onnx'||proof.opponent_sha256!==opponent.slice(7):
-                        proof.opponent_script_sha256!==job.opponent_script_sha256||proof.opponent_path!=='scripted:'+opponent)||
-                    (job.evaluation_profile==='design-v1'&&
-                        JSON.stringify(proof.benchmark?.env_args)!==JSON.stringify(job.evaluation_definition.environment_args))||
-                    proof.benchmark?.id!=='bees-native-'+label.replaceAll('_','-')||
-                    proof.benchmark?.seed!==((job.evaluation_seed??job.seed)+131071+index*65537)%2147483648||
-                    item.matches!==job.evaluation_matches)
-                    throw Error('Bees benchmark proof differs from its frozen model, runtime or scenario.');
+                // New evaluators partition each case into a fixed number of seeded
+                // streams. Old immutable checkpoints retain their single report.
+                const partitioned=Array.isArray(item.groups);
+                const groupCount=partitioned?Math.min(16,job.evaluation_matches):1;
+                if(partitioned&&item.groups.length!==groupCount)
+                    throw Error('Bees benchmark match group inventory is incomplete.');
+                const groups=partitioned?item.groups:[item];
+                const caseTotals={matches:0,wins:0,draws:0,losses:0,timeouts:0};
+                const used=new Set();
+                for(const [shard,group] of groups.entries()) {
+                    const expectedMatches=partitioned?
+                        Math.floor(job.evaluation_matches/groupCount)+(shard<job.evaluation_matches%groupCount?1:0):
+                        job.evaluation_matches;
+                    const expectedSeed=((job.evaluation_seed??job.seed)+131071+index*65537+
+                        (partitioned?shard*104729:0))%2147483648;
+                    if(group?.case!==label||group.opponent!==opponent||
+                        group.matches!==expectedMatches||used.has(group.report_file)||
+                        !SHA.test(String(group.report_sha256||''))||
+                        !/^[A-Za-z0-9_-]+\.json$/.test(String(group.report_file||'')))
+                        throw Error('Bees benchmark match group does not match the frozen scenario.');
+                    used.add(group.report_file);
+                    const file=path.join(chosen.dir,group.report_file);
+                    if(fs.realpathSync(file)!==file||!fs.statSync(file).isFile()||
+                        fs.statSync(file).size>4194304||fileHash(file)!==group.report_sha256)
+                        throw Error('Bees benchmark case report changed.');
+                    const proof=JSON.parse(fs.readFileSync(file,'utf8'));
+                    if(proof.schema_version!==1||proof.run_id!==job.job_id||
+                        proof.candidate_sha256!==chosen.sha||
+                        proof.environment_executable_sha256!==job.game_sha256||
+                        (job.game_identity_version===2&&proof.build_id!==job.game_payload_sha256)||
+                        proof.evaluation_code_sha256!==job.evaluator_core_sha256||
+                        (opponent.startsWith('frozen:')?
+                            proof.opponent_kind!=='onnx'||proof.opponent_sha256!==opponent.slice(7):
+                            proof.opponent_script_sha256!==job.opponent_script_sha256||proof.opponent_path!=='scripted:'+opponent)||
+                        (job.evaluation_profile==='design-v1'&&
+                            JSON.stringify(proof.benchmark?.env_args)!==JSON.stringify(job.evaluation_definition.environment_args))||
+                        proof.benchmark?.id!=='bees-native-'+label.replaceAll('_','-')||
+                        proof.benchmark?.seed!==expectedSeed||proof.benchmark?.matches!==expectedMatches)
+                        throw Error('Bees benchmark proof differs from its frozen model, runtime or scenario.');
+                    for(const key of Object.keys(caseTotals)) {
+                        if(!Number.isSafeInteger(group[key])||group[key]<0||
+                            group[key]>group.matches||proof.metrics?.[key]!==group[key])
+                            throw Error('Bees checkpoint evaluation outcome is invalid.');
+                        caseTotals[key]+=group[key];
+                    }
+                    if(group.wins+group.draws+group.losses!==group.matches||group.timeouts>group.draws)
+                        throw Error('Bees benchmark match group outcome totals differ.');
+                }
                 for(const key of Object.keys(totals)) {
-                    if(!Number.isSafeInteger(item[key])||item[key]<0||
-                        item[key]>item.matches||proof.metrics?.[key]!==item[key])
-                        throw Error('Bees checkpoint evaluation outcome is invalid.');
+                    if(item[key]!==caseTotals[key])throw Error('Bees benchmark groups do not match case totals.');
                     totals[key]+=item[key];
                 }
                 if(item.wins+item.draws+item.losses!==item.matches||item.timeouts>item.draws)
@@ -753,7 +778,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                 const summary=path.join(root,'evaluations','summary.json');
                 try {
                     if(fs.realpathSync(summary)!==summary||
-                        fs.statSync(summary).size>32768)
+                        fs.statSync(summary).size>524288)
                         throw Error('Bees evaluation summary was redirected or is too large.');
                     const data=JSON.parse(fs.readFileSync(summary,'utf8'));
                     const receipt=checkpoint(context);

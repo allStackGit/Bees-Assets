@@ -161,7 +161,10 @@ function frozenJob(o,target,job) {
     if(!names.has(path.basename(script)))throw Error('Pinned evaluator script is missing.');
     const cases=casesFor(frozen).length;
     if(!cases)throw Error('Independent Bees evaluator has no frozen cases.');
-    return {input,root,runtime,worker,script,image:record.image_id,cases};
+    // The runtime is immutable; legacy workers only support one process per case.
+    const groups=fs.readFileSync(script,'utf8').includes('MATCH_SHARDS_PER_CASE')
+        ?cases*Math.min(16,frozen.evaluation_matches):cases;
+    return {input,root,runtime,worker,script,image:record.image_id,cases:groups};
 }
 async function launch(hub,o,lease,job) {
     const flags=['create','--name='+name(lease),'--label=bees.hub.evaluator.lease='+lease.id,

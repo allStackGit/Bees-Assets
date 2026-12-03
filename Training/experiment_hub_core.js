@@ -3737,7 +3737,7 @@ class ExperimentHub {
     reserveBeesEvaluator(machineId,jobId,suiteId,caseCount,imageId) {
         if(!UUID.test(String(jobId||''))||!ID.test(String(machineId||''))||
             !ID.test(String(suiteId||''))||!Number.isSafeInteger(caseCount)||
-            caseCount<1||caseCount>48||!/^sha256:[a-f0-9]{64}$/.test(imageId||''))
+            caseCount<1||caseCount>768||!/^sha256:[a-f0-9]{64}$/.test(imageId||''))
             throw Error('Invalid local Bees evaluator request.');
         const next=copy(this.state);
         if(next.reservations.some(lease=>lease.machine_id===machineId&&
@@ -3749,7 +3749,7 @@ class ExperimentHub {
             .find(item=>item.job_id===jobId);
         if(!target||machine?.agent_platform!=='linux'||machine.native_preflight_passed!==true||
             this.softwareMaintenance||machine.software_update_blocked)return null;
-        for(let workers=Math.min(8,caseCount);workers>=1;workers--) {
+        for(let workers=Math.min(caseCount,Math.floor((machine.cpus??machine.reported_cpus??0)/2)||caseCount);workers>=1;workers--) {
             const wanted=resourceRequest({cpus:workers*2,ram_mb:1024+3072*workers,gpu_count:0});
             if(!resourcePlacements([machine],next.reservations,wanted)[0]?.capacity_fits)continue;
             const lease=this.offerIn(next,'bees_native',machineId,wanted,null,machine);
