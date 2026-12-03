@@ -4128,11 +4128,13 @@ impl QuickBattleStart {
 
     fn load(path: &Path) -> Result<Self, Box<dyn Error>> {
         let start: Self = serde_json::from_slice(&fs::read(path)?)?;
+        let portable_freeplay = start.schema_version == 3 && !start.remote_host &&
+            portable_freeplay_source_battle(&start.source_config).is_some();
         if !(1..=3).contains(&start.schema_version) ||
             (start.schema_version >= 3 && start.assets_sha256.as_ref()
                 .is_none_or(|assets| assets.is_empty())) ||
             start.kind != "native_quick_battle_start" ||
-            !start.source_config.is_absolute() ||
+            (!start.source_config.is_absolute() && !portable_freeplay) ||
             start.source_sha256.len() != 64 ||
             !start.source_sha256.bytes().all(|ch|
                 ch.is_ascii_digit() || (b'a'..=b'f').contains(&ch))
@@ -4141,6 +4143,24 @@ impl QuickBattleStart {
         }
         Ok(start)
     }
+}
+
+fn portable_freeplay_source_battle(path: &Path) -> Option<&str> {
+    let path = path.to_str()?;
+    let windows = path.starts_with(r"\\") || matches!(path.as_bytes(),
+        [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic());
+    if !windows && !path.starts_with('/') { return None; }
+    let mut components = path.rsplit(|ch| ch == '/' || (windows && ch == '\\'));
+    if components.next()? != "replay-source-run.json" { return None; }
+    let battle = components.next()?;
+    let number = battle.strip_prefix("battle-")?;
+    if number.len() < 6 || !number.bytes().all(|byte| byte.is_ascii_digit()) ||
+        number.parse::<u64>().is_err() || components.next()? != SAVED_FREEPLAY_ROSTER_GAME_ID ||
+        components.next()? != "battles"
+    {
+        return None;
+    }
+    Some(battle)
 }
 
 /// Modern immutable battle starts guarantee that the first authoritative
@@ -7834,7 +7854,6 @@ fn verify_saved_freeplay_level(
 
 #[cfg(feature = "client")]
 const SAVED_FREEPLAY_GAME_ID: &str = "saved-freeplay-level";
-#[cfg(feature = "client")]
 const SAVED_FREEPLAY_ROSTER_GAME_ID: &str = "saved-freeplay-roster";
 
 #[cfg(feature = "client")]
@@ -7992,7 +8011,11 @@ fn choose_saved_freeplay_deployment(
             {
                 return Err(invalid("saved FreePlay setup changed while choosing squads").into());
             }
-            Ok(SavedFreeplaySelection::Original)
+            if run.imported_freeplay_fleet.is_some() {
+                Ok(SavedFreeplaySelection::Variant(draft))
+            } else {
+                Ok(SavedFreeplaySelection::Original)
+            }
         }
     }
 }
@@ -8910,7 +8933,10 @@ fn saved_freeplay_edit_source(config: &Path, prior_output: &Path)
     let stored = QuickBattleStart::load(&folder.join("native-quick-battle-start.json"))?;
     let current = QuickBattleStart::capture(config, false)?
         .ok_or_else(|| invalid("saved level lacks its frozen start"))?;
-    if stored.remote_host || current.source_config != stored.source_config ||
+    let same_source = current.source_config == stored.source_config || folder.parent().is_some_and(|game|
+        game.file_name().is_some_and(|name| name == SAVED_FREEPLAY_ROSTER_GAME_ID) &&
+        generated_round_source(game, &stored).is_ok_and(|source| source == current.source_config));
+    if stored.remote_host || !same_source ||
         current.source_sha256 != stored.source_sha256 || current.assets_sha256 != stored.assets_sha256
     {
         return Err(invalid("saved level source changed since the completed battle").into());
@@ -8987,7 +9013,19 @@ fn run_library_quick_battle_with_freeplay(
 #[cfg(feature = "client")]
 fn generated_round_source(game: &Path, start: &QuickBattleStart) -> io::Result<PathBuf> {
     let game = game.canonicalize()?;
-    let source = &start.source_config;
+    let source = if start.source_config.parent().and_then(Path::parent) == Some(game.as_path()) {
+        start.source_config.clone()
+    } else if !start.remote_host && start.schema_version == 3 &&
+        game.file_name().is_some_and(|name| name == SAVED_FREEPLAY_ROSTER_GAME_ID)
+    {
+        // The archive can move between operating systems. Resolve the old
+        // numbered battle within this library, never under its old root.
+        let battle = portable_freeplay_source_battle(&start.source_config)
+            .ok_or_else(|| invalid("generated FreePlay source has no portable archive identity"))?;
+        game.join(battle).join("replay-source-run.json")
+    } else {
+        return Err(invalid("generated battle source is outside its frozen game archive"));
+    };
     let battle = source.parent().ok_or_else(|| invalid("generated source has no archive"))?;
     if battle.parent() != Some(game.as_path()) ||
         battle.file_name().and_then(|name| name.to_str())
@@ -8996,12 +9034,12 @@ fn generated_round_source(game: &Path, start: &QuickBattleStart) -> io::Result<P
                 !number.bytes().all(|byte| byte.is_ascii_digit()) ||
                 number.parse::<u64>().is_err()) ||
         source.file_name().is_none_or(|name| name != "replay-source-run.json") ||
-        !fs::symlink_metadata(source)?.file_type().is_file() ||
+        !fs::symlink_metadata(&source)?.file_type().is_file() ||
         source.canonicalize()?.as_path() != source.as_path()
     {
         return Err(invalid("generated battle source is outside its frozen game archive"));
     }
-    Ok(source.clone())
+    Ok(source)
 }
 
 #[cfg(feature = "client")]
@@ -9086,20 +9124,24 @@ fn recover_generated_library_battle(
             ).into());
         }
         let source = generated_round_source(&directory, &saved)?;
+        let relocated = source != saved.source_config;
+        if relocated && format!("{:x}", Sha256::digest(fs::read(&source)?)) != saved.source_sha256 {
+            return Err(invalid("relocated FreePlay battle source does not match its saved identity").into());
+        }
         let current = QuickBattleStart::capture(&source, remote_host)?
             .ok_or_else(|| invalid(
                 "interrupted generated game no longer enables native World recovery",
             ))?;
-        if current.source_config != saved.source_config ||
+        if current.source_config != source ||
             current.source_sha256 != saved.source_sha256
         {
             return Err(invalid(
                 "interrupted generated battle cannot resume after its archived source changed",
             ).into());
         }
-        if !checkpoint.is_file() && current.assets_sha256 != saved.assets_sha256 {
+        if (relocated || !checkpoint.is_file()) && current.assets_sha256 != saved.assets_sha256 {
             return Err(invalid(
-                "interrupted generated battle scene, Stage or policy assets changed before initial World recovery",
+                "interrupted generated battle scene, Stage or policy assets do not match the saved start",
             ).into());
         }
         if pending.replace((source, run)).is_some() {
@@ -11107,7 +11149,10 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                     .ok_or_else(|| invalid("saved FreePlay Level no longer has source recovery"))?;
                 let archived_source = original.join("replay-source-run.json").canonicalize();
                 let source_matches = prior.source_config == current.source_config ||
-                    archived_source.is_ok_and(|source| source == current.source_config);
+                    archived_source.is_ok_and(|source| source == current.source_config) ||
+                    (recording.game_id == SAVED_FREEPLAY_ROSTER_GAME_ID &&
+                        original.parent().is_some_and(|game| generated_round_source(game, &prior)
+                            .is_ok_and(|source| source == current.source_config)));
                 if prior.remote_host || current.remote_host || !source_matches ||
                     prior.source_sha256 != current.source_sha256 ||
                     prior.assets_sha256.as_ref().is_none_or(|asset|
