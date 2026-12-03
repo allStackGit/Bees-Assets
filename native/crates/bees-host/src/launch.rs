@@ -5156,25 +5156,6 @@ fn highest_authored_fleet_id(scene: &NativePhysicalScene) -> i64 {
     }).max().unwrap_or(0)
 }
 
-/// Verify that every authored route for the player's campaign can
-/// actually instantiate the purchased class and SavedSquad. The ship's
-/// source MaxTSV is its authoritative Unity purchase price. No invented
-/// cost table, type collider or silent missing-route purchase is allowed.
-fn preflight_native_ship_purchase(
-    catalog: &battle_catalog::BattleCatalog, root: &Path,
-    progress: &battle_catalog::CampaignProgress<'_>,
-    side: i32, ship_type: u8, saved_squad_id: i64, price_tsv: u64,
-) -> Result<i64, Box<dyn Error>> {
-    let mut projected = progress.purchases_for_side(side);
-    projected.push(NativePurchasedShip {
-        // Probe with a fleet identity outside any authored/native account
-        // range. This preview is discarded before an atomic purchase commit.
-        fleet_ship_id: i64::MAX, saved_squad_id, ship_type, price_tsv,
-    });
-    preflight_native_fleet_edit(catalog, root, progress, side, &projected,
-        &progress.authored_roster_for_side(side), saved_squad_id)
-}
-
 /// This is the same source-scene preflight for both ship construction
 /// and between-mission squad reassignment. It does not create a separate
 /// set of combat/formation/policy rules.
@@ -5683,7 +5664,7 @@ fn preflight_native_fleet_edit_with_squads(
 ) -> Result<i64, Box<dyn Error>> {
     preflight_native_fleet_edit_with_squads_and_tactics(
         catalog, root, progress, side, projected, authored_roster,
-        target_saved_squad_id, new_squads, &[],
+        target_saved_squad_id, new_squads, &[], &[],
     )
 }
 
@@ -5693,6 +5674,7 @@ fn preflight_native_fleet_edit_with_squads_and_tactics(
     projected: &[NativePurchasedShip],
     authored_roster: &[(i64, i64, i64)], target_saved_squad_id: i64,
     new_squads: &[NativeCreatedSquad], new_tactics: &[NativeSavedSquadTactics],
+    new_refills: &[battle_catalog::CampaignCasualtyRefill],
 ) -> Result<i64, Box<dyn Error>> {
     let max_size = catalog.max_squad_ships.ok_or_else(||
         invalid("native shop needs the source's maximum squad size"))? as usize;
@@ -5770,7 +5752,7 @@ fn preflight_native_fleet_edit_with_squads_and_tactics(
             ).map_err(|error| contextual("shop created SavedSquads", error))?;
             source.apply_saved_squad_tactics(side, &projected_tactics)
                 .map_err(|error| contextual("shop saved squad tactics", error))?;
-            apply_casualty_refill_slots(&mut source, progress.casualty_refills.iter());
+            apply_casualty_refill_slots(&mut source, progress.casualty_refills.iter().chain(new_refills));
             source.apply_authored_fleet_roster(&source_archetypes, side, roster, casualties)
                 .map_err(|error| contextual("shop original FleetShip reassignment", error))?;
             source.install_purchased_ships(&source_archetypes, side, deployed, casualties)
@@ -5887,12 +5869,40 @@ fn run_import_unity_fleet_history(
     Ok(())
 }
 
-/// Build a mixed source-authored fleet under one account transaction.
-/// This performs the very same physical Stage/squad capacity preflight as
-/// ordinary purchases, but against the COMPLETE projected requisition.
 fn run_build_fleet(
     catalog_path: &Path, output_root: &Path, side: i32,
     requisition: &[(u8, i64, u32)],
+) -> Result<(), Box<dyn Error>> {
+    purchase_campaign_fleet(catalog_path, output_root, side, requisition, ShipyardOrder::Requisition)
+}
+
+fn run_build_ships(
+    catalog_path: &Path, output_root: &Path, side: i32,
+    ship_type: u8, saved_squad_id: i64, count: u32,
+) -> Result<(), Box<dyn Error>> {
+    purchase_campaign_fleet(catalog_path, output_root, side,
+        &[(ship_type, saved_squad_id, count)], ShipyardOrder::Batch)
+}
+
+fn run_build_ship(
+    catalog_path: &Path, output_root: &Path, side: i32,
+    ship_type: u8, saved_squad_id: i64,
+) -> Result<(), Box<dyn Error>> {
+    purchase_campaign_fleet(catalog_path, output_root, side,
+        &[(ship_type, saved_squad_id, 1)], ShipyardOrder::Single)
+}
+
+enum ShipyardOrder {
+    Requisition,
+    Batch,
+    Single,
+}
+
+/// Buy the whole order under one writer lease and one bank debit. Use the
+/// same placement and receipt for the single, batch and mixed entry points.
+fn purchase_campaign_fleet(
+    catalog_path: &Path, output_root: &Path, side: i32,
+    requisition: &[(u8, i64, u32)], order: ShipyardOrder,
 ) -> Result<(), Box<dyn Error>> {
     if !matches!(side, 1 | 2) || requisition.is_empty() ||
         requisition.len() > 256 {
@@ -5910,6 +5920,7 @@ fn run_build_fleet(
         return Err(invalid("fleet requisition requires complete historical mineral banking").into());
     }
     let mut projected = progress.purchases_for_side(side);
+    let existing_count = projected.len();
     let mut total_hulls = 0u32;
     let mut total_price = 0u64;
     for &(kind, destination, count) in requisition {
@@ -5928,7 +5939,7 @@ fn run_build_fleet(
             shop.price_tsv.checked_mul(u64::from(count))
                 .ok_or_else(|| invalid("fleet requisition mineral cost overflow"))?
         ).ok_or_else(|| invalid("fleet requisition price overflow"))?;
-        let prior = projected.len();
+        let prior = projected.len() - existing_count;
         for index in 0..count {
             let offset = i64::try_from(prior)
                 .ok().and_then(|offset| offset.checked_add(i64::from(index)))
@@ -5950,166 +5961,83 @@ fn run_build_fleet(
     let root = catalog_path.parent()
         .ok_or_else(|| invalid("missing native fleet catalog parent"))?;
     let preflight_started = Instant::now();
-    // Check every owned SavedSquad, not merely the last requested target:
-    // one mixed order can fill several independent physical formations.
-    let highest_authored = preflight_native_fleet_edit(
-        &catalog, root, &progress, side, &projected,
-        &progress.authored_roster_for_side(side), 0,
+    let replacements = projected[existing_count..].iter()
+        .filter(|ship| ship.saved_squad_id > 0)
+        .map(|ship| (ship.fleet_ship_id, ship.ship_type, Some(ship.saved_squad_id)))
+        .collect::<Vec<_>>();
+    let dead = progress.lost_player_fleet_ids(side)?;
+    let mut refills = plan_campaign_casualty_refills(
+        &catalog, root, &progress, side, None, &replacements, &dead,
     )?;
-    let preflight_wall_seconds = preflight_started.elapsed().as_secs_f64();
-    let first_id = highest_authored.max(progress.highest_fleet_id())
-        .checked_add(1)
-        .ok_or_else(|| invalid("fleet requisition identity space exhausted"))?;
-    let receipt_started = Instant::now();
-    let ships = catalog.buy_fleet(
-        &progress, output_root, side, first_id, requisition,
-    )?;
-    let receipt_wall_seconds = receipt_started.elapsed().as_secs_f64();
-    println!("{}", json!({
-        "kind": "native_campaign_fleet_requisition_complete",
-        "campaign_id": catalog.campaign_id,
-        "player_side": side,
-        "lines": requisition.iter().map(|&(kind, squad, count)| json!({
-            "ship_type": kind, "saved_squad_id": squad, "count": count,
-        })).collect::<Vec<_>>(),
-        "fleet_ship_ids": ships.iter().map(|ship| ship.fleet_ship_id).collect::<Vec<_>>(),
-        "ships_purchased": total_hulls,
-        "spent_tsv": total_price,
-        "remaining_mined_tsv": progress.unspent_minerals()? - total_price,
-        "preflight_wall_seconds": preflight_wall_seconds,
-        "receipt_wall_seconds": receipt_wall_seconds,
-    }));
-    Ok(())
-}
-
-/// Buy a chosen number of source-authored hulls in a single bank
-/// transaction. Preflight the aggregate physical roster first: independently
-/// valid purchases can jointly exceed a SavedSquad's deployable capacity.
-fn run_build_ships(
-    catalog_path: &Path, output_root: &Path, side: i32,
-    ship_type: u8, saved_squad_id: i64, count: u32,
-) -> Result<(), Box<dyn Error>> {
-    if !matches!(side, 1 | 2) || count == 0 || count > 256 {
-        return Err(invalid("batch purchase requires 1..256 ships and a valid player faction").into());
-    }
-    let catalog_path = catalog_path.canonicalize()?;
-    let catalog: battle_catalog::BattleCatalog =
-        serde_json::from_slice(&fs::read(&catalog_path)?)?;
-    catalog.validate()?;
-    let _writer = battle_catalog::CampaignWriterLease::acquire(output_root)?;
-    ensure_no_interrupted_campaign_edit(&catalog, output_root)?;
-    let progress = catalog.load_progress(output_root)?;
-    catalog.require_shipyard_factory(&progress, side)?;
-    let shop = catalog.buildable_ships.iter().find(|entry|
-        entry.player_side == side && entry.ship_type == ship_type &&
-        entry.purchasable)
-        .ok_or_else(|| invalid("unavailable source-authored ship class"))?;
-    let total = shop.price_tsv.checked_mul(u64::from(count))
-        .ok_or_else(|| invalid("batch FleetShip purchase cost overflow"))?;
-    if saved_squad_id < 0 || progress.is_retired_saved_squad(saved_squad_id) ||
-        !progress.bank_history_complete() || !progress.is_ship_unlocked(shop) ||
-        progress.unspent_minerals()? < total {
-        return Err(invalid("insufficient verified funds or invalid campaign shop destination").into());
-    }
-    let root = catalog_path.parent()
-        .ok_or_else(|| invalid("missing native campaign catalog parent"))?;
-    let mut projected = progress.purchases_for_side(side);
-    // The one-hull purchase preflight already uses i64::MAX as an
-    // ephemeral identity. Unique descending probe IDs allow the SAME
-    // physical scene builder to verify a whole purchase before any TSV
-    // is spent, without reserving durable IDs prematurely.
-    for index in 0..count {
-        let id = i64::MAX - i64::from(index);
-        if projected.iter().any(|ship| ship.fleet_ship_id == id) {
-            return Err(invalid("batch preview identity conflicts with an existing FleetShip").into());
+    let authored = progress.authored_roster_for_side(side);
+    let target = match order {
+        ShipyardOrder::Single | ShipyardOrder::Batch => requisition[0].1,
+        ShipyardOrder::Requisition => 0,
+    };
+    let validate = |refills: &[battle_catalog::CampaignCasualtyRefill]| {
+        preflight_native_fleet_edit_with_squads_and_tactics(
+            &catalog, root, &progress, side, &projected, &authored, target, &[], &[], refills,
+        )
+    };
+    let (highest_authored, skipped_refills) = match validate(&refills) {
+        Ok(highest) => (highest, None),
+        Err(error) if !refills.is_empty() => {
+            let highest = validate(&[])?;
+            refills.clear();
+            (highest, Some(error.to_string()))
         }
-        projected.push(NativePurchasedShip {
-            fleet_ship_id: id, saved_squad_id,
-            ship_type, price_tsv: shop.price_tsv,
-        });
-    }
-    let preflight_started = Instant::now();
-    let highest_authored = preflight_native_fleet_edit(
-        &catalog, root, &progress, side, &projected,
-        &progress.authored_roster_for_side(side), saved_squad_id,
-    )?;
+        Err(error) => return Err(error),
+    };
     let preflight_wall_seconds = preflight_started.elapsed().as_secs_f64();
-    let first = highest_authored.max(progress.highest_fleet_id())
-        .checked_add(1).ok_or_else(||
-            invalid("native FleetShip identity space exhausted"))?;
-    if first.checked_add(i64::from(count) - 1).is_none() {
-        return Err(invalid("not enough native FleetShip identities for batch").into());
+    let mut highest = highest_authored.max(progress.highest_fleet_id());
+    let mut ships = projected.split_off(existing_count);
+    let mut remapped_ids = HashMap::with_capacity(ships.len());
+    for ship in &mut ships {
+        highest = highest.checked_add(1)
+            .ok_or_else(|| invalid("fleet requisition identity space exhausted"))?;
+        remapped_ids.insert(ship.fleet_ship_id, highest);
+        ship.fleet_ship_id = highest;
     }
-    let commit_started = Instant::now();
-    let purchased = catalog.buy_ships(
-        &progress, output_root, side, ship_type, saved_squad_id, first, count,
-    )?;
-    let receipt_wall_seconds = commit_started.elapsed().as_secs_f64();
-    println!("{}", json!({
-        "kind": "native_campaign_fleet_batch_purchased",
+    for refill in &mut refills {
+        refill.fleet_ship_id = remapped_ids[&refill.fleet_ship_id];
+    }
+    let replacements = refills.len();
+    let receipt_started = Instant::now();
+    catalog.buy_fleet(&progress, output_root, side, &ships, refills)?;
+    let receipt_wall_seconds = receipt_started.elapsed().as_secs_f64();
+    let kind = match order {
+        ShipyardOrder::Requisition => "native_campaign_fleet_requisition_complete",
+        ShipyardOrder::Batch => "native_campaign_fleet_batch_purchased",
+        ShipyardOrder::Single => "native_campaign_ship_purchased",
+    };
+    let mut result = json!({
+        "kind": kind,
         "campaign_id": catalog.campaign_id,
         "player_side": side,
-        "fleet_ship_ids": purchased.iter().map(|ship| ship.fleet_ship_id).collect::<Vec<_>>(),
-        "ship_type": ship_type,
-        "saved_squad_id": saved_squad_id,
-        "ships_purchased": purchased.len(),
-        "spent_tsv": total,
-        "remaining_mined_tsv": progress.unspent_minerals()? - total,
+        "remaining_mined_tsv": progress.unspent_minerals()? - total_price,
+        "casualty_slots_claimed": replacements,
+        "casualty_refill_fallback": skipped_refills,
         "preflight_wall_seconds": preflight_wall_seconds,
         "receipt_wall_seconds": receipt_wall_seconds,
-    }));
-    Ok(())
-}
-
-fn run_build_ship(
-    catalog_path: &Path, output_root: &Path, player_side: i32,
-    ship_type: u8, saved_squad_id: i64,
-) -> Result<(), Box<dyn Error>> {
-    let catalog_path = catalog_path.canonicalize()?;
-    let catalog: battle_catalog::BattleCatalog =
-        serde_json::from_slice(&fs::read(&catalog_path)?)?;
-    catalog.validate()?;
-    let _writer = battle_catalog::CampaignWriterLease::acquire(output_root)?;
-    ensure_no_interrupted_campaign_edit(&catalog, output_root)?;
-    let progress = catalog.load_progress(output_root)?;
-    catalog.require_shipyard_factory(&progress, player_side)?;
-    let shop = catalog.buildable_ships.iter().find(|shop|
-        shop.player_side == player_side && shop.ship_type == ship_type &&
-        shop.purchasable
-    ).ok_or_else(|| invalid("requested ship type is not purchasable in the player's authored shop"))?;
-    if !progress.bank_history_complete() {
-        return Err(invalid("cannot buy ships with incomplete historical campaign income").into());
+    });
+    if matches!(order, ShipyardOrder::Single | ShipyardOrder::Batch) {
+        result["saved_squad_id"] = json!(ships[0].saved_squad_id);
+        result["ship_type"] = json!(ships[0].ship_type);
     }
-    if !progress.is_ship_unlocked(shop) {
-        return Err(invalid("this ship class is not yet unlocked by campaign progression").into());
+    if matches!(order, ShipyardOrder::Single) {
+        result["fleet_ship_id"] = json!(ships[0].fleet_ship_id);
+        result["cost_tsv"] = json!(total_price);
+    } else {
+        result["fleet_ship_ids"] = json!(ships.iter().map(|ship| ship.fleet_ship_id).collect::<Vec<_>>());
+        result["ships_purchased"] = json!(total_hulls);
+        result["spent_tsv"] = json!(total_price);
     }
-    if progress.unspent_minerals()? < shop.price_tsv {
-        return Err(invalid(format!(
-            "insufficient mined TSV: available {}, ship costs {}",
-            progress.unspent_minerals()?, shop.price_tsv,
-        )).into());
+    if matches!(order, ShipyardOrder::Requisition) {
+        result["lines"] = json!(requisition.iter().map(|&(kind, squad, count)| json!({
+            "ship_type": kind, "saved_squad_id": squad, "count": count,
+        })).collect::<Vec<_>>());
     }
-    let root = catalog_path.parent().ok_or_else(||
-        invalid("missing shop catalog parent"))?;
-    let highest_authored = preflight_native_ship_purchase(
-        &catalog, root, &progress,
-        player_side, ship_type, saved_squad_id, shop.price_tsv,
-    )?;
-    let new_fleet_id = highest_authored.max(progress.highest_fleet_id())
-        .checked_add(1).ok_or_else(|| invalid("native purchase FleetShip IDs exhausted"))?;
-    let purchased = catalog.buy_ship(
-        &progress, output_root, player_side, ship_type, saved_squad_id, new_fleet_id,
-    )?;
-    println!("{}", json!({
-        "kind": "native_campaign_ship_purchased",
-        "campaign_id": catalog.campaign_id,
-        "player_side": player_side,
-        "fleet_ship_id": purchased.fleet_ship_id,
-        "saved_squad_id": purchased.saved_squad_id,
-        "ship_type": purchased.ship_type,
-        "cost_tsv": purchased.price_tsv,
-        "remaining_mined_tsv": progress.unspent_minerals()? - purchased.price_tsv,
-    }));
+    println!("{result}");
     Ok(())
 }
 
@@ -6681,7 +6609,7 @@ fn run_duplicate_saved_squad(
     };
     preflight_native_fleet_edit_with_squads_and_tactics(
         &catalog, root, &progress, side, &projected_purchases,
-        &projected_authored, new_id, &[created], std::slice::from_ref(&copied_tactics),
+        &projected_authored, new_id, &[created], std::slice::from_ref(&copied_tactics), &[],
     )?;
     // Creation, matching reserve FleetShips and copied effective player
     // preferences publish together, after the complete native scene
@@ -6772,21 +6700,14 @@ fn run_create_saved_squad(
     Ok(())
 }
 
-/// Retire a generated SavedSquad using the ordinary career transfer
-/// ledger. Its FleetShips return to reserve, never vanish or mint TSV.
-/// Every authored route is preflighted before the first durable mutation.
-/// The final reserve transfers and tombstone publish in one receipt:
-/// interrupted writes leave the original roster unchanged.
+/// Find physically vacant slots in the upcoming route. A purchase is
+/// bound to its ordered squad; releasing a hull may use any common squad.
 fn plan_campaign_casualty_refills(
     catalog: &battle_catalog::BattleCatalog, root: &Path,
-    progress: &battle_catalog::CampaignProgress<'_>, side: i32, retiring: i64,
-    released: impl Iterator<Item = i64>, dead: &HashSet<i64>,
+    progress: &battle_catalog::CampaignProgress<'_>, side: i32, retiring: Option<i64>,
+    replacements: &[(i64, u8, Option<i64>)], dead: &HashSet<i64>,
 ) -> Result<Vec<battle_catalog::CampaignCasualtyRefill>, Box<dyn Error>> {
-    let mut released = released.filter_map(|id|
-        (!dead.contains(&id)).then(|| progress.known_fleet_ship_type(id))
-            .flatten().map(|kind| (id, kind))).collect::<Vec<_>>();
-    if released.is_empty() || dead.is_empty() { return Ok(Vec::new()); }
-    released.sort_unstable_by_key(|&(id, _)| id);
+    if replacements.is_empty() || dead.is_empty() { return Ok(Vec::new()); }
     let mut playable = catalog.battles.iter().filter(|battle|
         battle.mission.as_ref().is_some_and(|mission|
             mission.player_side == side && mission.persist_fleet_losses && mission.unlocked(progress)));
@@ -6828,9 +6749,11 @@ fn plan_campaign_casualty_refills(
     let mut slots = Vec::new();
     for (index, squad) in scene.source_squads.iter().enumerate() {
         let Some(destination) = squad.saved_squad_id.filter(|id|
-            *id != retiring && !progress.is_retired_saved_squad(*id))
+            Some(*id) != retiring && !progress.is_retired_saved_squad(*id))
             else { continue };
-        if squad.side != side || !squad.player_permissions.user_controlled { continue; }
+        if squad.side != side || !squad.player_permissions.user_controlled ||
+            !replacements.iter().any(|(_, _, squad)| squad.is_none_or(|id| id == destination))
+        { continue; }
         let mut authored_casualties = HashSet::new();
         for member in &squad.members {
             let Some(ship) = hulls.get(member) else { continue };
@@ -6865,12 +6788,16 @@ fn plan_campaign_casualty_refills(
     slots.retain(|slot| !occupied.iter().any(|&position|
         (position - slot.position).length_squared() < 0.01));
     if slots.is_empty() { return Ok(Vec::new()); }
-    let common_destinations = authored_menu_fleet(catalog, root, progress).destinations.into_iter()
-        .filter_map(|(owner, id)| (owner == side).then_some(id)).collect::<HashSet<_>>();
-    slots.retain(|slot| common_destinations.contains(&slot.squad_id));
+    if retiring.is_some() {
+        let common_destinations = authored_menu_fleet(catalog, root, progress).destinations.into_iter()
+            .filter_map(|(owner, id)| (owner == side).then_some(id)).collect::<HashSet<_>>();
+        slots.retain(|slot| common_destinations.contains(&slot.squad_id));
+    }
     let mut refills = Vec::new();
-    for (fleet_ship_id, kind) in released {
-        let Some(index) = slots.iter().position(|slot| slot.ship_type == kind) else { continue };
+    for &(fleet_ship_id, kind, destination) in replacements {
+        let Some(index) = slots.iter().position(|slot|
+            slot.ship_type == kind && destination.is_none_or(|id| id == slot.squad_id))
+        else { continue };
         let slot = slots.remove(index);
         // Later acquisitions can have died at the same physical slot.
         // One release can consume that vacancy once.
@@ -6934,9 +6861,13 @@ fn run_retire_saved_squad(
     let root = catalog_path.parent().ok_or_else(||
         invalid("missing campaign catalog directory"))?;
     let preflight_started = Instant::now();
+    let mut replacements = purchased_to_reserve.iter().chain(&authored_to_reserve)
+        .filter(|id| !dead.contains(*id)).filter_map(|&id|
+            progress.known_fleet_ship_type(id).map(|kind| (id, kind, None)))
+        .collect::<Vec<_>>();
+    replacements.sort_unstable_by_key(|&(id, _, _)| id);
     let refills = plan_campaign_casualty_refills(
-        &catalog, root, &progress, side, saved_squad_id,
-        purchased_to_reserve.iter().chain(&authored_to_reserve).copied(), &dead,
+        &catalog, root, &progress, side, Some(saved_squad_id), &replacements, &dead,
     )?;
     let validate = |refills: &[battle_catalog::CampaignCasualtyRefill]| {
         let mut purchases = purchases.clone();

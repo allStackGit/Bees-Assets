@@ -432,9 +432,9 @@ struct CampaignSquadCreation {
     squad: NativeCreatedSquad,
 }
 
-/// Every edit following the first atomic squad copy uses one ordered
-/// append-only stream. Older per-kind receipts are still replayed first;
-/// later edits are applied in publication order regardless of edit kind.
+/// The first atomic fleet edit starts the ordered append-only stream.
+/// Older per-kind receipts replay first; subsequent edits are applied
+/// in publication order regardless of edit kind.
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 enum CampaignSequencedEdit {
@@ -448,6 +448,8 @@ enum CampaignSequencedEdit {
     BatchPurchase {
         player_side: i32,
         ships: Vec<NativePurchasedShip>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        refills: Vec<CampaignCasualtyRefill>,
     },
     Transfer(CampaignTransfer),
     /// Atomic, ordered reserve/fleet reorganization. Each recorded source
@@ -528,26 +530,12 @@ impl CampaignSquadRetirementWithReserve {
         let mut slots = HashSet::with_capacity(self.refills.len());
         for refill in &self.refills {
             let fleet_id = refill.fleet_ship_id;
-            let casualty_id = refill.casualty_fleet_ship_id;
             let destination = refill.destination_saved_squad_id;
-            let kind = progress.known_fleet_ship_type(fleet_id);
-            let casualty_squad = progress.authored_current_squad(casualty_id)
-                .or_else(|| progress.purchased_ship(casualty_id).map(|(_, ship)| ship.saved_squad_id));
             if !(purchased.contains(&fleet_id) || authored.contains(&fleet_id)) ||
                 progress.fleet.get(&fleet_id).is_some_and(|fleet| fleet.is_dead || fleet.side != self.side) ||
-                !slots.insert(casualty_id) || progress.casualty_was_refilled(casualty_id) ||
-                !progress.fleet.get(&casualty_id).is_some_and(|fleet|
-                    fleet.side == self.side && fleet.is_dead &&
-                        kind.is_some() && progress.known_fleet_ship_type(casualty_id) == kind) ||
-                destination <= 0 || destination == self.saved_squad_id ||
-                progress.is_retired_saved_squad(destination) ||
-                progress.squads.get(&destination).is_some_and(|squad| squad.side != self.side) ||
-                progress.created_squads.iter().any(|squad|
-                    squad.saved_squad_id == destination && squad.side != self.side) ||
-                casualty_squad.is_some_and(|squad| squad != destination) ||
-                refill.formation_offset.is_some_and(|offset|
-                    progress.fleet.get(&casualty_id).and_then(|fleet| fleet.casualty_slot) !=
-                        Some(CampaignCasualtySlot { saved_squad_id: destination, offset })) ||
+                destination == self.saved_squad_id ||
+                !progress.valid_casualty_refill(self.side, progress.known_fleet_ship_type(fleet_id), refill) ||
+                !slots.insert(refill.casualty_fleet_ship_id) ||
                 destinations.insert(fleet_id, destination).is_some()
             {
                 return Err(invalid("SavedSquad retirement has an invalid casualty replacement"));
@@ -1087,6 +1075,47 @@ impl CampaignProgress<'_> {
             if current.is_some_and(|squad| squad != slot.saved_squad_id) { return None; }
             Some((id, self.known_fleet_ship_type(id)?, slot))
         })
+    }
+
+    fn valid_casualty_refill(&self, side: i32, kind: Option<u8>, refill: &CampaignCasualtyRefill) -> bool {
+        let id = refill.casualty_fleet_ship_id;
+        let destination = refill.destination_saved_squad_id;
+        let current_squad = self.authored_current_squad(id)
+            .or_else(|| self.purchased_ship(id).map(|(_, ship)| ship.saved_squad_id));
+        kind.is_some() && destination > 0 && !self.is_retired_saved_squad(destination) &&
+            !self.casualty_was_refilled(id) &&
+            self.fleet.get(&id).is_some_and(|fleet| fleet.side == side && fleet.is_dead &&
+                self.known_fleet_ship_type(id) == kind &&
+                refill.formation_offset.is_none_or(|offset| fleet.casualty_slot ==
+                    Some(CampaignCasualtySlot { saved_squad_id: destination, offset }))) &&
+            current_squad.is_none_or(|squad| squad == destination) &&
+            self.squads.get(&destination).is_none_or(|squad| squad.side == side) &&
+            !self.created_squads.iter().any(|squad|
+                squad.saved_squad_id == destination && squad.side != side)
+    }
+
+    fn validate_purchase_refills(
+        &self, side: i32, ships: &[NativePurchasedShip], refills: &[CampaignCasualtyRefill],
+    ) -> io::Result<()> {
+        let mut replacements = HashSet::new();
+        let mut casualties = HashSet::new();
+        for refill in refills {
+            let ship = ships.iter().find(|ship|
+                ship.fleet_ship_id == refill.fleet_ship_id &&
+                ship.saved_squad_id == refill.destination_saved_squad_id);
+            if !replacements.insert(refill.fleet_ship_id) ||
+                !casualties.insert(refill.casualty_fleet_ship_id) ||
+                !self.valid_casualty_refill(side, ship.map(|ship| ship.ship_type), refill)
+            {
+                return Err(invalid("purchase has an invalid campaign casualty replacement"));
+            }
+        }
+        Ok(())
+    }
+
+    fn record_casualty_refills(&mut self, refills: Vec<CampaignCasualtyRefill>) {
+        self.refilled_casualty_ids.extend(refills.iter().map(|refill| refill.casualty_fleet_ship_id));
+        self.casualty_refills.extend(refills);
     }
 
     pub(super) fn casualty_was_refilled(&self, fleet_ship_id: i64) -> bool {
@@ -1745,147 +1774,46 @@ impl BattleCatalog {
         Ok(())
     }
 
-    /// Commit one immutable purchase after resource and native asset
-    /// validation. The newly allocated directory is a transaction slot;
-    /// only an atomic published receipt changes the account balance.
-    /// Interrupted writes leave no spendable or playable purchased hull.
-    pub fn buy_ship(
-        &self, progress: &CampaignProgress<'_>, output: &Path,
-        player_side: i32, ship_type: u8, saved_squad_id: i64,
-        fleet_ship_id: i64,
-    ) -> io::Result<NativePurchasedShip> {
-        let campaign_id = self.campaign_id.as_deref()
-            .ok_or_else(|| invalid("ship purchase requires a native campaign"))?;
-        self.require_shipyard_factory(progress, player_side)?;
-        let shop = self.buildable_ships.iter().find(|entry|
-            entry.player_side == player_side && entry.ship_type == ship_type &&
-            entry.purchasable
-        ).ok_or_else(|| invalid("requested ship type is not purchasable in this campaign shop"))?;
-        if !progress.bank_history_complete ||
-            !progress.is_ship_unlocked(shop) ||
-            progress.unspent_minerals()? < shop.price_tsv ||
-            fleet_ship_id <= 0 || fleet_ship_id <= progress.highest_fleet_id() ||
-            saved_squad_id < 0 ||
-            (saved_squad_id > 0 && progress.is_retired_saved_squad(saved_squad_id))
-        {
-            return Err(invalid("purchase requires verified bank funds, new FleetShip ID and a valid SavedSquad"));
-        }
-        let ship = NativePurchasedShip {
-            fleet_ship_id, saved_squad_id, ship_type, price_tsv: shop.price_tsv,
-        };
-        let purchase = CampaignPurchase {
-            campaign_id: campaign_id.to_owned(), player_side, ship,
-        };
-        if progress.sequenced_edit_count > 0 {
-            commit_sequenced_edit(output, campaign_id,
-                CampaignSequencedEdit::Purchase(purchase))?;
-        } else {
-            commit_campaign_edit(output, "build-", "purchase.json", &purchase)?;
-        }
-        Ok(ship)
-    }
-
-    /// Purchase multiple persistent FleetShips under one bank debit and
-    /// one career commit. The caller preflights every physical Level with
-    /// this entire projected roster before constructing the receipt.
-    pub fn buy_ships(
-        &self, progress: &CampaignProgress<'_>, output: &Path,
-        player_side: i32, ship_type: u8, saved_squad_id: i64,
-        first_fleet_ship_id: i64, count: u32,
-    ) -> io::Result<Vec<NativePurchasedShip>> {
-        let campaign = self.campaign_id.as_deref()
-            .ok_or_else(|| invalid("native fleet purchase requires a campaign"))?;
-        self.require_shipyard_factory(progress, player_side)?;
-        let shop = self.buildable_ships.iter().find(|entry|
-            entry.player_side == player_side && entry.ship_type == ship_type &&
-            entry.purchasable)
-            .ok_or_else(|| invalid("unavailable campaign shop class"))?;
-        let total = shop.price_tsv.checked_mul(u64::from(count))
-            .ok_or_else(|| invalid("native fleet purchase cost overflow"))?;
-        if !matches!(player_side, 1 | 2) || count == 0 || count > 256 ||
-            first_fleet_ship_id <= progress.highest_fleet_id() ||
-            first_fleet_ship_id <= 0 ||
-            first_fleet_ship_id.checked_add(i64::from(count) - 1).is_none() ||
-            saved_squad_id < 0 || progress.is_retired_saved_squad(saved_squad_id) ||
-            !progress.bank_history_complete ||
-            !progress.is_ship_unlocked(shop) ||
-            progress.unspent_minerals()? < total {
-            return Err(invalid("batch purchase needs valid ownership, funds, and unused FleetShip IDs"));
-        }
-        let ships = (0..count).map(|index| NativePurchasedShip {
-            fleet_ship_id: first_fleet_ship_id + i64::from(index),
-            saved_squad_id, ship_type, price_tsv: shop.price_tsv,
-        }).collect::<Vec<_>>();
-        commit_sequenced_edit(output, campaign, CampaignSequencedEdit::BatchPurchase {
-            player_side, ships: ships.clone(),
-        })?;
-        Ok(ships)
-    }
-
-    /// Commit one mixed-class fleet requisition through the existing
-    /// chronological BatchPurchase receipt. Each requested class must be
-    /// purchasable and unlocked, every destination must belong to the same
-    /// player faction, and the entire TSV debit must fit the verified bank.
-    /// The native launcher preflights this exact projected fleet against
-    /// all authored mission configurations before calling this method.
-    pub fn buy_fleet(
-        &self, progress: &CampaignProgress<'_>, output: &Path,
-        player_side: i32, first_fleet_ship_id: i64,
-        requisition: &[(u8, i64, u32)],
-    ) -> io::Result<Vec<NativePurchasedShip>> {
+    /// Commit the exact preflighted requisition and its casualty assignments
+    /// in one receipt. Earlier single and batch receipts still replay.
+    pub(super) fn buy_fleet(
+        &self, progress: &CampaignProgress<'_>, output: &Path, side: i32,
+        ships: &[NativePurchasedShip], refills: Vec<CampaignCasualtyRefill>,
+    ) -> io::Result<()> {
         let campaign = self.campaign_id.as_deref()
             .ok_or_else(|| invalid("native fleet requisition requires a campaign"))?;
-        self.require_shipyard_factory(progress, player_side)?;
-        if !matches!(player_side, 1 | 2) || requisition.is_empty() ||
-            requisition.len() > 256 ||
-            first_fleet_ship_id <= progress.highest_fleet_id() ||
-            first_fleet_ship_id <= 0 || !progress.bank_history_complete {
-            return Err(invalid("invalid native fleet requisition ownership or identity"));
+        self.require_shipyard_factory(progress, side)?;
+        if !matches!(side, 1 | 2) || ships.is_empty() || ships.len() > 256 ||
+            !progress.bank_history_complete
+        {
+            return Err(invalid("invalid native fleet requisition ownership or quantity"));
         }
-        let mut total_hulls = 0u32;
-        let mut total_price = 0u64;
-        let mut ships = Vec::new();
-        for &(kind, destination, count) in requisition {
-            if count == 0 || destination < 0 ||
-                progress.is_retired_saved_squad(destination) ||
-                (destination > 0 &&
-                    (progress.squads.get(&destination).is_some_and(|squad|
-                        squad.side != player_side) ||
-                     progress.created_squads.iter().any(|squad|
-                        squad.saved_squad_id == destination &&
-                        squad.side != player_side))) {
-                return Err(invalid("fleet requisition has an invalid squad destination"));
+        let mut highest = progress.highest_fleet_id();
+        let mut cost = 0u64;
+        for ship in ships {
+            if ship.fleet_ship_id <= highest || ship.saved_squad_id < 0 ||
+                progress.is_retired_saved_squad(ship.saved_squad_id) ||
+                progress.squads.get(&ship.saved_squad_id).is_some_and(|squad| squad.side != side) ||
+                progress.created_squads.iter().any(|squad|
+                    squad.saved_squad_id == ship.saved_squad_id && squad.side != side) ||
+                !self.buildable_ships.iter().any(|class|
+                    class.player_side == side && class.ship_type == ship.ship_type &&
+                    class.price_tsv == ship.price_tsv && class.purchasable &&
+                    progress.is_ship_unlocked(class))
+            {
+                return Err(invalid("invalid fleet requisition identity, destination or class"));
             }
-            let shop = self.buildable_ships.iter().find(|shop|
-                shop.player_side == player_side && shop.ship_type == kind &&
-                shop.purchasable &&
-                progress.is_ship_unlocked(shop))
-                .ok_or_else(|| invalid("fleet requisition includes a locked or unavailable class"))?;
-            total_hulls = total_hulls.checked_add(count)
-                .filter(|count| *count <= 256)
-                .ok_or_else(|| invalid("fleet requisition exceeds 256 purchased hulls"))?;
-            total_price = total_price.checked_add(
-                shop.price_tsv.checked_mul(u64::from(count))
-                    .ok_or_else(|| invalid("fleet requisition cost overflow"))?
-            ).ok_or_else(|| invalid("fleet requisition total cost overflow"))?;
-            for _ in 0..count {
-                let offset = i64::try_from(ships.len())
-                    .map_err(|_| invalid("fleet requisition identity overflow"))?;
-                let id = first_fleet_ship_id.checked_add(offset)
-                    .ok_or_else(|| invalid("fleet requisition identity space exhausted"))?;
-                ships.push(NativePurchasedShip {
-                    fleet_ship_id: id, saved_squad_id: destination,
-                    ship_type: kind, price_tsv: shop.price_tsv,
-                });
-            }
+            highest = ship.fleet_ship_id;
+            cost = cost.checked_add(ship.price_tsv)
+                .ok_or_else(|| invalid("fleet requisition cost overflow"))?;
         }
-        if progress.unspent_minerals()? < total_price {
+        if progress.unspent_minerals()? < cost {
             return Err(invalid("fleet requisition exceeds verified campaign minerals"));
         }
+        progress.validate_purchase_refills(side, ships, &refills)?;
         commit_sequenced_edit(output, campaign, CampaignSequencedEdit::BatchPurchase {
-            player_side, ships: ships.clone(),
-        })?;
-        Ok(ships)
+            player_side: side, ships: ships.to_vec(), refills,
+        })
     }
 
     /// A purchased ship can join a different SavedSquad between missions.
@@ -2340,8 +2268,7 @@ impl BattleCatalog {
     }
 
     /// Apply one fully published, chronologically ordered career edit.
-    /// No historical per-kind receipt is rewritten; the sequence starts
-    /// only when the first atomic squad duplication is committed.
+    /// Historical per-kind receipts remain immutable and replay first.
     fn apply_sequenced_edit(
         &self, progress: &mut CampaignProgress<'_>, edit: CampaignSequencedEdit,
     ) -> io::Result<()> {
@@ -2485,7 +2412,7 @@ impl BattleCatalog {
                 }
                 progress.purchases.push((receipt.player_side, ship));
             }
-            CampaignSequencedEdit::BatchPurchase { player_side, ships } => {
+            CampaignSequencedEdit::BatchPurchase { player_side, ships, refills } => {
                 if !matches!(player_side, 1 | 2) ||
                     ships.is_empty() || ships.len() > 256 {
                     return Err(invalid("invalid native multi-hull purchase"));
@@ -2522,9 +2449,11 @@ impl BattleCatalog {
                         return Err(invalid("historical FleetShip conflicts with batch purchase"));
                     }
                 }
+                progress.validate_purchase_refills(player_side, &ships, &refills)?;
                 progress.spent_minerals = progress.spent_minerals
                     .checked_add(cost)
                     .ok_or_else(|| invalid("batch purchase total overflow"))?;
+                progress.record_casualty_refills(refills);
                 for ship in ships {
                     progress.fleet.entry(ship.fleet_ship_id)
                         .or_insert_with(|| FleetProgress {
@@ -2804,11 +2733,9 @@ impl BattleCatalog {
                         owner.current_saved_squad_id = destinations.get(&id).copied().unwrap_or(0);
                     }
                 }
-                progress.refilled_casualty_ids.extend(edit.refills.iter()
-                    .map(|refill| refill.casualty_fleet_ship_id));
                 progress.casualty_refills.retain(|refill|
                     !purchased.contains(&refill.fleet_ship_id) && !authored.contains(&refill.fleet_ship_id));
-                progress.casualty_refills.extend(edit.refills);
+                progress.record_casualty_refills(edit.refills);
                 progress.transfer_count = progress.transfer_count
                     .checked_add(purchased.len() as u64)
                     .ok_or_else(|| invalid("saved squad transfer count overflow"))?;
