@@ -798,10 +798,32 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
         for behavior_name, entries in behavior_entries.items():
             policy = self.policies[behavior_name]
             if not isinstance(policy, TorchPolicy):
-                for worker, decision_steps in entries:
-                    worker_actions[worker.worker_id][behavior_name] = policy.get_action(
-                        decision_steps, worker.worker_id
-                    )
+                if getattr(policy, "bees_batch_inference_safe", False) and len(entries) > 1:
+                    # Frozen feed-forward opponents explicitly authorize
+                    # cross-worker batching; keep recurrent/unknown policies
+                    # on their original per-worker action path.
+                    batched_steps = concatenate_decision_steps(entries, policy.behavior_spec.action_spec)
+                    started = time.perf_counter()
+                    if profiler is not None:
+                        profiler.observe_inference_batch(len(batched_steps))
+                    info = policy.get_action(batched_steps, 0)
+                    if profiler is not None:
+                        profiler.observe("policy_inference", time.perf_counter() - started)
+                    start = 0
+                    for worker, decision_steps in entries:
+                        end = start + len(decision_steps)
+                        worker_actions[worker.worker_id][behavior_name] = ActionInfo(
+                            action=slice_output(info.action, start, end),
+                            env_action=slice_output(info.env_action, start, end),
+                            outputs=split_outputs(info.outputs, start, end),
+                            agent_ids=list(decision_steps.agent_id),
+                        )
+                        start = end
+                else:
+                    for worker, decision_steps in entries:
+                        worker_actions[worker.worker_id][behavior_name] = policy.get_action(
+                            decision_steps, worker.worker_id
+                        )
                 continue
 
             prepare_started = time.perf_counter() if profiler is not None else 0.0
@@ -1456,7 +1478,9 @@ def main() -> None:
 
     if torch_threads is not None:
         torch_utils.torch.set_num_threads(torch_threads)
-        print(f"[Bees RL] PyTorch intra-op threads: {torch_threads}")
+        if torch_utils.torch.get_num_interop_threads() != 1:
+            torch_utils.torch.set_num_interop_threads(1)
+        print(f"[Bees RL] PyTorch intra-op threads: {torch_threads}; inter-op: 1")
 
     original_queue_steps = None
     original_env_step = None
