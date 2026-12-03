@@ -2007,7 +2007,7 @@ fn select_battle_inner(
                 text::draw_centered(&mut pixels, WIDTH, 78,
                     if show_transfer { "Move owned ships between saved squads (no TSV cost)" }
                     else if show_create { "Enter: empty template   D: duplicate squad using matching reserve FleetShips" }
-                    else if show_delete { "Created squads only; assigned ships return to fleet reserve" }
+                    else if show_delete { "Released ships can fill matching vacancies or return to reserve" }
                     else { "Purchase for deployment or buy into reserve; Enter spends mined TSV" }, 1, MUTED);
             }
             if show_shop {

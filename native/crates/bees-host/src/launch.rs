@@ -6933,92 +6933,110 @@ fn run_retire_saved_squad(
     let no_casualties = HashSet::new();
     let root = catalog_path.parent().ok_or_else(||
         invalid("missing campaign catalog directory"))?;
+    let preflight_started = Instant::now();
     let refills = plan_campaign_casualty_refills(
         &catalog, root, &progress, side, saved_squad_id,
         purchased_to_reserve.iter().chain(&authored_to_reserve).copied(), &dead,
     )?;
-    let destinations = refills.iter().map(|refill|
-        (refill.fleet_ship_id, refill.destination_saved_squad_id)).collect::<HashMap<_, _>>();
-    for ship in &mut purchases {
-        if let Some(&destination) = destinations.get(&ship.fleet_ship_id) {
-            ship.saved_squad_id = destination;
-        }
-    }
-    for (id, _, current) in &mut authored {
-        if let Some(&destination) = destinations.get(id) {
-            *current = destination;
-        }
-    }
-    let mut checked = 0_usize;
-    for battle in &catalog.battles {
-        let Some(mission) = battle.mission.as_ref().filter(|mission|
-            mission.player_side == side) else { continue };
-        let casualties = if mission.persist_fleet_losses {
-            &dead
-        } else { &no_casualties };
-        let deployed = purchases.iter().copied().filter(|ship|
-            ship.saved_squad_id > 0 &&
-                (!mission.persist_fleet_losses || !dead.contains(&ship.fleet_ship_id))
-        ).collect::<Vec<_>>();
-        let surviving_authored = authored.iter().copied().filter(|(id, _, _)|
-            !mission.persist_fleet_losses || !dead.contains(id)
-        ).collect::<Vec<_>>();
-        for config in battle.configurations() {
-            let path = resolve(root, config).canonicalize()?;
-            let (original, mut level, assets) = load_native_fleet_edit_source(&path)?;
-            let mut scene = original.clone();
-            // Match campaign game construction exactly, including purchased
-            // Carrier dependents and durable original-squad reassignment.
-            // The retiring squad is absent before any fleet installation.
-            scene.install_created_squads(side, &remaining)
-                .map_err(|error| contextual("remaining SavedSquad templates", error))?;
-            scene.apply_saved_squad_tactics(side, &tactics)
-                .map_err(|error| contextual("remaining SavedSquad tactics", error))?;
-            apply_casualty_refill_slots(&mut scene, progress.casualty_refills.iter().chain(&refills));
-            scene.apply_authored_fleet_roster(
-                &original, side, &surviving_authored, casualties,
-            ).map_err(|error| contextual("retired squad original roster", error))?;
-            scene.install_purchased_ships(
-                &original, side, &deployed, casualties,
-            ).map_err(|error| contextual("retired squad purchased fleet", error))?;
-            scene.omit_killed_fleet_ships(side, casualties)
-                .map_err(|error| contextual("retired squad saved casualties", error))?;
-            // Imported squads can also be authored in this route. Their
-            // durable reserve moves must vacate every surviving FleetShip
-            // before the career can retire the squad.
-            if scene.source_squads.iter().any(|squad|
-                squad.side == side && squad.saved_squad_id == Some(saved_squad_id) &&
-                squad.members.iter().any(|id|
-                    scene.fleet.get(*id).is_some_and(|hull| hull.has_persistent_fleet_value) &&
-                    scene.entities.iter().any(|entity|
-                        matches!(entity, NativeAuthoredEntity::Ship(ship)
-                            if ship.entity_id == *id && !ship.vitals.is_dead())))
-            ) {
-                return Err(invalid("the SavedSquad still has living authored FleetShips on a campaign route").into());
+    let validate = |refills: &[battle_catalog::CampaignCasualtyRefill]| {
+        let mut purchases = purchases.clone();
+        let mut authored = authored.clone();
+        let destinations = refills.iter().map(|refill|
+            (refill.fleet_ship_id, refill.destination_saved_squad_id)).collect::<HashMap<_, _>>();
+        for ship in &mut purchases {
+            if let Some(&destination) = destinations.get(&ship.fleet_ship_id) {
+                ship.saved_squad_id = destination;
             }
-            scene.validate_campaign_deployment(side)
-                .map_err(|error| contextual("retired squad final deployment", error))?;
-            if let Some(cap) = catalog.max_squad_ships {
-                for squad in &scene.source_squads {
-                    if squad.side == side && squad.saved_squad_id.is_some_and(|id|
-                        refills.iter().any(|refill| refill.destination_saved_squad_id == id)) &&
-                        squad.members.iter().filter(|id| scene.fleet.get(**id)
-                            .is_some_and(|hull| hull.has_persistent_fleet_value)).count() > cap as usize
-                    {
-                        return Err(invalid("a casualty replacement would exceed the destination SavedSquad capacity").into());
+        }
+        for (id, _, current) in &mut authored {
+            if let Some(&destination) = destinations.get(id) {
+                *current = destination;
+            }
+        }
+        let mut checked = 0_usize;
+        for battle in &catalog.battles {
+            let Some(mission) = battle.mission.as_ref().filter(|mission|
+                mission.player_side == side) else { continue };
+            let casualties = if mission.persist_fleet_losses {
+                &dead
+            } else { &no_casualties };
+            let deployed = purchases.iter().copied().filter(|ship|
+                ship.saved_squad_id > 0 &&
+                    (!mission.persist_fleet_losses || !dead.contains(&ship.fleet_ship_id))
+            ).collect::<Vec<_>>();
+            let surviving_authored = authored.iter().copied().filter(|(id, _, _)|
+                !mission.persist_fleet_losses || !dead.contains(id)
+            ).collect::<Vec<_>>();
+            for config in battle.configurations() {
+                let path = resolve(root, config).canonicalize()?;
+                let (original, mut level, assets) = load_native_fleet_edit_source(&path)?;
+                let mut scene = original.clone();
+                // Match campaign game construction exactly, including purchased
+                // Carrier dependents and durable original-squad reassignment.
+                // The retiring squad is absent before any fleet installation.
+                scene.install_created_squads(side, &remaining)
+                    .map_err(|error| contextual("remaining SavedSquad templates", error))?;
+                scene.apply_saved_squad_tactics(side, &tactics)
+                    .map_err(|error| contextual("remaining SavedSquad tactics", error))?;
+                apply_casualty_refill_slots(&mut scene, progress.casualty_refills.iter().chain(refills));
+                scene.apply_authored_fleet_roster(
+                    &original, side, &surviving_authored, casualties,
+                ).map_err(|error| contextual("retired squad original roster", error))?;
+                scene.install_purchased_ships(
+                    &original, side, &deployed, casualties,
+                ).map_err(|error| contextual("retired squad purchased fleet", error))?;
+                scene.omit_killed_fleet_ships(side, casualties)
+                    .map_err(|error| contextual("retired squad saved casualties", error))?;
+                // Imported squads can also be authored in this route. Their
+                // durable reserve moves must vacate every surviving FleetShip
+                // before the career can retire the squad.
+                if scene.source_squads.iter().any(|squad|
+                    squad.side == side && squad.saved_squad_id == Some(saved_squad_id) &&
+                    squad.members.iter().any(|id|
+                        scene.fleet.get(*id).is_some_and(|hull| hull.has_persistent_fleet_value) &&
+                        scene.entities.iter().any(|entity|
+                            matches!(entity, NativeAuthoredEntity::Ship(ship)
+                                if ship.entity_id == *id && !ship.vitals.is_dead())))
+                ) {
+                    return Err(invalid("the SavedSquad still has living authored FleetShips on a campaign route").into());
+                }
+                scene.validate_campaign_deployment(side)
+                    .map_err(|error| contextual("retired squad final deployment", error))?;
+                if let Some(cap) = catalog.max_squad_ships {
+                    for squad in &scene.source_squads {
+                        if squad.side == side && squad.saved_squad_id.is_some_and(|id|
+                            refills.iter().any(|refill| refill.destination_saved_squad_id == id)) &&
+                            squad.members.iter().filter(|id| scene.fleet.get(**id)
+                                .is_some_and(|hull| hull.has_persistent_fleet_value)).count() > cap as usize
+                        {
+                            return Err(invalid("a casualty replacement would exceed the destination SavedSquad capacity").into());
+                        }
                     }
                 }
+                scene.finalize_campaign_squad_tactics(side, &tactics, &assets)
+                    .map_err(|error| contextual("retired squad matching speed", error))?;
+                reconcile_campaign_carrier_deployment(&mut level, &original, &scene, side)?;
+                checked += 1;
             }
-            scene.finalize_campaign_squad_tactics(side, &tactics, &assets)
-                .map_err(|error| contextual("retired squad matching speed", error))?;
-            reconcile_campaign_carrier_deployment(&mut level, &original, &scene, side)?;
-            checked += 1;
         }
-    }
-    if checked == 0 {
-        return Err(invalid("no authored campaign Level can own the deleted SavedSquad").into());
-    }
+        if checked == 0 {
+            return Err(invalid("no authored campaign Level can own the deleted SavedSquad").into());
+        }
 
+        Ok::<_, Box<dyn Error>>(checked)
+    };
+    // The automatic reassignment must work on older and alternate
+    // routes too. If it fails, validate the reserve roster on its own.
+    let (checked, refills, skipped_refills) = match validate(&refills) {
+        Ok(checked) => (checked, refills, None),
+        Err(error) if !refills.is_empty() => {
+            let checked = validate(&[])?;
+            (checked, Vec::new(), Some(error.to_string()))
+        }
+        Err(error) => return Err(error),
+    };
+
+    let preflight_wall_seconds = preflight_started.elapsed().as_secs_f64();
     // Commit the fully preflighted reserve roster and retirement as one
     // immutable receipt. A crash before publication leaves the original
     // squad and every FleetShip untouched; no partial deletion is visible.
@@ -7032,8 +7050,10 @@ fn run_retire_saved_squad(
         "player_side": side,
         "saved_squad_id": saved_squad_id,
         "validated_configs": checked,
+        "preflight_wall_seconds": preflight_wall_seconds,
         "ships_moved_to_reserve": purchased_to_reserve.len() + authored_to_reserve.len() - refills.len(),
         "casualty_slots_refilled": refills.len(),
+        "casualty_refill_fallback": skipped_refills,
         "cost_tsv": 0,
     }));
     Ok(())
