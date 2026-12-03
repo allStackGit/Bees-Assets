@@ -7528,7 +7528,8 @@ document.addEventListener('DOMContentLoaded', () => {
             if(['waiting_adapter','waiting_predecessor'].includes(j.status)&&!j.dispatch_id&&
                 j.adapter==='unconfigured'&&isExperimentProject(j.project_id)&&!['bees','ants'].includes(j.project_id))
                 actions.append(button('Edit',()=>editQueuedJob(j)));
-            if(['tinybrains','courier'].includes(j.project_id))
+            if(['tinybrains','courier'].includes(j.project_id)||
+                j.project_id==='bees_native'&&!(j.frozen_parameters?.wan_actors>0))
                 actions.append(button('Duplicate job',async()=>{
                     try {await duplicateJobIntoTrain(j,groupWorkers);}
                     catch(error){
@@ -10190,7 +10191,7 @@ document.addEventListener('DOMContentLoaded', () => {
         $('hub-job-run-name').value='';
         $('hub-job-resources').value=JSON.stringify(resourceCopy(job),null,2);
         const availableMachine=[...$('hub-job-machine').options].some(o=>o.value===learner);
-        if(availableMachine)$('hub-job-machine').value=learner;
+        $('hub-job-machine').value=availableMachine?learner:'';
         jobMetricChoicesByProject.set(project,new Set(job.metric_selection||[]));
         renderJobMetricSelection();
         renderCurriculumChoice();
