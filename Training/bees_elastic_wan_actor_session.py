@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 import queue
+import subprocess
 import time
 from pathlib import Path
 from typing import Any, Mapping, Optional
@@ -852,7 +853,6 @@ class ElasticActorSession(worker.ActorSession):
 
     def _remote_resource_sample(self):
         """Conservative whole-job memory and physical-device headroom."""
-        import subprocess
         import psutil
 
         capacity = self._remote_capacity
@@ -922,9 +922,25 @@ class ElasticActorSession(worker.ActorSession):
             # Retain the grant through rollback, until registration matches.
             capacity["releasing"] = True
 
+        registered = state.get("registered_env_counts", {})
+        if not isinstance(registered, Mapping) or str(self.actor_id) not in registered:
+            return
+        actual = registered[str(self.actor_id)]
+        stable = actual == desired == self._registered_env_count == self.env_count
+        # Release/rollback must remain possible when the resource probe itself
+        # is unavailable (including nvidia-smi timeout or driver loss).
+        if capacity.get("releasing"):
+            if stable:
+                if capacity["granted"]:
+                    self.client.capacity_trial(self.session_id, "release")
+                capacity.update(granted=False,releasing=False,trial_started=None)
+            elif capacity["granted"]:
+                capacity["granted"] = self.client.capacity_trial(self.session_id, "acquire")
+            return
         try:
             used, limit, available, vram = self._remote_resource_sample()
-        except (OSError, ValueError, KeyError, AttributeError, ImportError, StopIteration, RuntimeError):
+        except (OSError, ValueError, KeyError, AttributeError, ImportError, StopIteration,
+                RuntimeError, subprocess.SubprocessError):
             if capacity["granted"]:
                 settle(capacity["best_count"], "resource telemetry unavailable")
             return
@@ -937,19 +953,6 @@ class ElasticActorSession(worker.ActorSession):
             capacity.update(best_count=count,best_rate=None,sample=None,
                             retry_at=now+1800,releasing=True)
             return
-        registered = state.get("registered_env_counts", {})
-        if not isinstance(registered, Mapping) or str(self.actor_id) not in registered:
-            return
-        actual = registered[str(self.actor_id)]
-        stable = actual == desired == self._registered_env_count == self.env_count
-        if capacity.get("releasing"):
-            if stable:
-                if capacity["granted"]:
-                    self.client.capacity_trial(self.session_id, "release")
-                capacity.update(granted=False,releasing=False)
-            elif capacity["granted"]:
-                capacity["granted"] = self.client.capacity_trial(self.session_id, "acquire")
-            return
         if now < capacity["retry_at"]:
             return
         granted = self.client.capacity_trial(self.session_id, "acquire")
@@ -959,7 +962,14 @@ class ElasticActorSession(worker.ActorSession):
                 settle(capacity["best_count"], "capacity trial expired")
             capacity["granted"] = False
             return
+        if not capacity["granted"]:
+            capacity["trial_started"] = now
         capacity["granted"] = True
+        if capacity.get("trial_started") is None:
+            capacity["trial_started"] = now
+        if now-capacity["trial_started"]>900:
+            settle(capacity["best_count"], "capacity comparison exceeded its measurement window")
+            return
         if self._resize_failed_target == desired:
             settle(self.env_count, "Unity rejected the requested environment count")
             return
@@ -1011,7 +1021,7 @@ class ElasticActorSession(worker.ActorSession):
             return
         if best is None:
             capacity["start_count"] = desired
-        capacity.update(best_rate=rate,best_count=desired)
+        capacity.update(best_rate=rate,best_count=desired,trial_started=now)
         if capacity["direction"] < 0:
             next_count = max(1,desired-max(1,desired//4))
         else:
