@@ -1,8 +1,8 @@
 """Asynchronous, immutable Bees checkpoint evaluation under the owning Hub job.
 
 The learner publishes completed ONNX exports, not an in-flight optimizer.
-Only one snapshot can be pending or evaluating; busy evaluators never block
-PPO or accumulate an unbounded work queue.
+Each scheduled model is staged atomically in a durable FIFO. Evaluation owns
+one pending snapshot at a time and never blocks the optimizer.
 """
 from __future__ import annotations
 
@@ -74,7 +74,10 @@ def install_checkpoint_publisher():
         raise ValueError("Invalid private checkpoint evaluation root.")
     from mlagents.trainers.trainer.rl_trainer import RLTrainer
     original_checkpoint = RLTrainer._checkpoint
-    original_advance = RLTrainer.advance
+    from mlagents.trainers.poca.trainer import POCATrainer
+    # Bees installs a concrete optimized POCA advance before this publisher.
+    # Wrapping RLTrainer.advance misses the actual optimizer execution path.
+    original_advance = POCATrainer.advance
     last_step = None
     saves = 0
     last_published = -float("inf")
@@ -82,8 +85,7 @@ def install_checkpoint_publisher():
 
     def publish(trainer, step, exported=None, initial=False):
         nonlocal last_published
-        pending = root / "pending"
-        if pending.exists() or time.monotonic() - last_published < schedule["min_seconds"]:
+        if not initial and time.monotonic() - last_published < schedule["min_seconds"]:
             return
         temporary = root / (".snapshot-" + uuid.uuid4().hex)
         temporary.mkdir(mode=0o700)
@@ -99,7 +101,7 @@ def install_checkpoint_publisher():
             if not model.is_file() or model.is_symlink() or model.stat().st_size < 1:
                 raise RuntimeError("Empty Bees checkpoint export.")
             sha = digest(model)
-            if (root / "completed" / sha).exists():
+            if not initial and (root / "completed" / sha).exists():
                 return
             (temporary / "snapshot.json").write_text(
                 json.dumps({"schema_version": 1, "step": step, "model_sha256": sha},
@@ -117,7 +119,10 @@ def install_checkpoint_publisher():
                 finally:
                     if baseline_temporary.exists():
                         shutil.rmtree(baseline_temporary)
-            temporary.rename(pending)
+            # Queue keys preserve chronological order and immutable model identity.
+            destination = root / "queued" / (f"{step:020d}-" + sha)
+            if not destination.exists():
+                temporary.rename(destination)
             last_published = time.monotonic()
             print(f"[Bees Hub evaluation] Published {sha[:12]} at step {step}.", flush=True)
         finally:
@@ -144,20 +149,19 @@ def install_checkpoint_publisher():
 
     def advance(self):
         nonlocal baseline
-        if baseline:
-            # ML-Agents 1.1 initializes/restores policies before advance().
-            # Unlike _maybe_save_model, this precedes trajectory processing
-            # and the first optimizer update. A fresh run is exactly step 0.
+        if baseline and self.policy is not None:
+            # This wraps the concrete optimized POCA path, before trajectories
+            # or optimizer updates. An initialized fresh run is exactly step 0.
             publish(self, int(self.get_step), initial=True)
             baseline = False
         return original_advance(self)
 
     RLTrainer._checkpoint = checkpoint
-    RLTrainer.advance = advance
+    POCATrainer.advance = advance
 
     def restore():
         RLTrainer._checkpoint = original_checkpoint
-        RLTrainer.advance = original_advance
+        POCATrainer.advance = original_advance
 
     return restore
 

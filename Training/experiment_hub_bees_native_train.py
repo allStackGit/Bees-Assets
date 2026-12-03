@@ -1026,6 +1026,7 @@ def main():
         checkpoint_root.mkdir(mode=0o700)
         (checkpoint_root / "completed").mkdir(mode=0o700)
         (checkpoint_root / "failed").mkdir(mode=0o700)
+        (checkpoint_root / "queued").mkdir(mode=0o700)
         child_env[ENV] = json.dumps({
             "root": str(checkpoint_root), "schedule": schedule,
             "profile": job["evaluation_profile"], "matches": job["evaluation_matches"],
@@ -1033,6 +1034,29 @@ def main():
         })
     evaluation_child = None
     pending = checkpoint_root / "pending"
+    queued = checkpoint_root / "queued"
+
+    def queued_snapshots():
+        return sorted(queued.iterdir()) if queued.is_dir() else []
+
+    def promote_next_snapshot():
+        if pending.exists():
+            return
+        for snapshot in queued_snapshots():
+            identity = json.loads((snapshot / "snapshot.json").read_text(encoding="utf-8"))
+            sha, step = identity["model_sha256"], identity["step"]
+            if (snapshot.is_symlink() or not snapshot.is_dir() or
+                identity.get("schema_version") != 1 or type(step) is not int or step < 0 or
+                not isinstance(sha, str) or len(sha) != 64 or
+                any(ch not in "0123456789abcdef" for ch in sha) or
+                snapshot.name != f"{step:020d}-" + sha):
+                raise RuntimeError("Invalid queued Bees checkpoint identity.")
+            if (checkpoint_root / "completed" / sha).is_dir():
+                # Identical ONNX bytes represent the same evaluation candidate.
+                shutil.rmtree(snapshot)
+                continue
+            snapshot.rename(pending)
+            break
 
     def record_evaluation_failure(directory, sha, step, reason):
         # One immutable attempt, not a zero-score benchmark. The agent
@@ -1106,6 +1130,8 @@ def main():
                           if result else "Checkpoint evaluator produced no summary")
                 archive_checkpoint_failure(evaluator_failure_reason(
                     reason, pending / "evaluator-stderr.txt"))
+        if allow_start:
+            promote_next_snapshot()
         if allow_start and pending.is_dir():
             environment = os.environ.copy()
             threads = str(schedule["cpu_threads"])
@@ -1256,13 +1282,13 @@ def main():
             progress.poll()
         except (OSError,ValueError,RuntimeError):
             pass
-        # A normal completion must not cancel the baseline or last pending
-        # independent measurement just because training finished quickly.
+        # A normal completion drains all scheduled measurements in order.
+        # No checkpoint disappears simply because an earlier evaluation is slow.
         if not stopped and child.returncode == 0 and schedule is not None:
-            while pending.is_dir() and not stopped:
+            while (pending.is_dir() or queued_snapshots()) and not stopped:
                 observe_stop_marker()
                 poll_evaluation(not stopped)
-                if pending.is_dir() and not stopped:
+                if (pending.is_dir() or queued_snapshots()) and not stopped:
                     time.sleep(0.25)
         close_evaluation()
         result=child.returncode

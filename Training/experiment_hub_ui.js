@@ -6648,7 +6648,8 @@ document.addEventListener('DOMContentLoaded', () => {
                         if(!/^[a-f0-9]{64}$/.test(sha||'')||!job.assigned_machine_id||seen.has(job.id+sha))return;
                         seen.add(job.id+sha);
                         const pin={job_id:job.id,machine_id:job.assigned_machine_id,model_sha256:sha};
-                        choices.push(new Option(hubJobLabel(job)+' · checkpoint '+(step??'?')+' · '+sha.slice(0,8)+' · '+job.assigned_machine_id,JSON.stringify(pin)));
+                        const coordinate=step===0?'checkpoint 0 (untrained)':'checkpoint '+(step??'?');
+                        choices.push(new Option(hubJobLabel(job)+' · '+coordinate+' · '+sha.slice(0,8)+' · '+job.assigned_machine_id,JSON.stringify(pin)));
                     };
                     for(const job of state.jobs.filter(j=>j.project_id==='bees_native')) {
                         const baseline=job.bees_baseline_checkpoint;
@@ -6660,7 +6661,9 @@ document.addEventListener('DOMContentLoaded', () => {
                     }
                     roster.replaceChildren(...choices);
                     for(const option of roster.options)option.selected=selected.has(option.value);
-                    message.textContent='Available checkpoint models are listed by run, original step and digest.';
+                    message.textContent=seen.size
+                        ?'Available checkpoint models are listed by run, original step and digest. Checkpoint 0 is an initialized, untrained policy.'
+                        :'No verified checkpoint models are available. Enable a baseline evaluation on a fresh Bees run to publish its untrained checkpoint 0.';
                 }catch(error){message.textContent=String(error.message||error);}
             };
             editor.append(button('Refresh available checkpoints',refresh));
