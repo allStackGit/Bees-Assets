@@ -1326,7 +1326,7 @@ def main():
     overflow_route=None
     capacity_handle=None
     gpu_trial={"count":0,"best_count":0,"best_rate":None,"best_cost":None,
-               "sample":None,"deadline":0.0,"settled":False,"retry_at":0.0}
+               "sample":None,"deadline":0.0,"settled":False,"retry_at":0.0,"trial_started":None}
     local_workers=[]
     adaptive_targets=[]
     adaptive_state={"baseline":None,"best_rate":None,"best_count":None,
@@ -1544,7 +1544,8 @@ def main():
         elif state["vram_warning"]:
             state["vram_warning"]=False
             print("[Bees adaptive collectors] GPU memory telemetry restored.",flush=True)
-        stable=all(sample.get("env_count")==target for sample,target in zip(samples,targets))
+        stable=all(sample.get("env_count")==target and sample.get("local_env_count")==target
+                   and sample.get("resize_in_progress") is False for sample,target in zip(samples,targets))
         def advance_transition(emergency=False):
             planned=state["planned_targets"]
             if planned is None:
@@ -1720,7 +1721,7 @@ def main():
             temp=overflow_route.with_suffix(".tmp")
             temp.write_text(str(count)+"\n",encoding="ascii")
             os.replace(temp,overflow_route)
-            state.update(count=count,sample=None,deadline=now+30)
+            state.update(count=count,sample=None,deadline=now+30,trial_started=now)
             print(f"[Bees GPU placement] overflow_collectors={count}: {reason}",flush=True)
 
         if ratio is None or ratio>=0.85:
@@ -1738,8 +1739,14 @@ def main():
             # Re-establish the dedicated-only baseline at the new topology.
             if state["count"]:
                 route(0,"re-establish baseline")
-            state.update(best_count=0,best_rate=None,best_cost=None,settled=False,sample=None)
+            state.update(best_count=0,best_rate=None,best_cost=None,settled=False,sample=None,trial_started=now)
         if now<state["deadline"]:
+            return
+        if state["trial_started"] is None:
+            state["trial_started"]=now
+        if now-state["trial_started"]>900:
+            route(state["best_count"],"insufficient completed PPO evidence for GPU placement")
+            state.update(settled=True,retry_at=now+1800,trial_started=None)
             return
         ppo=progress._live_sample("ppo-live")
         if ppo is None:
