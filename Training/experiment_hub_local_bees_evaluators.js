@@ -163,7 +163,7 @@ function frozenJob(o,target,job) {
     if(!cases)throw Error('Independent Bees evaluator has no frozen cases.');
     // The runtime is immutable; legacy workers only support one process per case.
     const groups=fs.readFileSync(script,'utf8').includes('MATCH_SHARDS_PER_CASE')
-        ?cases*Math.min(16,frozen.evaluation_matches):cases;
+        ?cases*Math.min(16,frozen.evaluation_matches):Math.min(8,cases);
     return {input,root,runtime,worker,script,image:record.image_id,cases:groups};
 }
 async function launch(hub,o,lease,job) {
