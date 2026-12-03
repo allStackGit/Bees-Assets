@@ -195,6 +195,7 @@ def run_local_inference_owner(directory: Path) -> int:
     inference_seconds = 0.0
     total_batches = total_agents = total_requests = total_loads = 0
     total_inference_seconds = 0.0
+    recent_forward_seconds = 0.004
     metrics_path = os.environ.get("BEES_LOCAL_INFERENCE_METRICS_PATH")
     metrics_job = os.environ.get("BEES_HUB_WAN_JOB_ID")
     last_metric_at = 0.0
@@ -242,6 +243,14 @@ def run_local_inference_owner(directory: Path) -> int:
     def respond(result, value=None, error=None):
         result.put((error is None, value if error is None else str(error)[:1000]))
 
+    def statistics(now):
+        return {
+            "schema_version": 1, "job_id": metrics_job, "sampled_monotonic": now,
+            "batches": total_batches, "requests": total_requests, "agents": total_agents,
+            "forward_seconds": total_inference_seconds, "policy_loads": total_loads,
+            "active_policy_versions": len(policies), "clients": len(references),
+        }
+
     threading.Thread(target=accept, daemon=True, name="bees-local-inference-listener").start()
     print("[Bees local inference] Shared GPU owner ready.", flush=True)
     try:
@@ -250,10 +259,14 @@ def run_local_inference_owner(directory: Path) -> int:
             items = [first]
             # A short bounded gather window permits simultaneous collectors
             # to form one forward without waiting for slow Unity workers.
-            deadline = time.monotonic() + (0.001 if first[1][0] == "infer" else 0)
+            expected = max(1, len(references))
+            gather = min(0.001, max(0.0001, recent_forward_seconds * 0.15)) if (
+                first[1][0] == "infer" and expected > 1
+            ) else 0.0
+            deadline = time.monotonic() + gather
             while len(items) < 16:
                 try:
-                    remaining = deadline - time.monotonic()
+                    remaining = deadline - time.monotonic() if len(items) < expected else 0
                     items.append(pending.get(timeout=remaining) if remaining > 0 else pending.get_nowait())
                 except queue.Empty:
                     break
@@ -262,6 +275,9 @@ def run_local_inference_owner(directory: Path) -> int:
             for owner, message, result in items:
                 try:
                     command = message[0]
+                    if command == "stats":
+                        respond(result, statistics(time.monotonic()))
+                        continue
                     if command == "disconnect":
                         references.pop(owner, None)
                         collect_unused()
@@ -332,6 +348,7 @@ def run_local_inference_owner(directory: Path) -> int:
                     duration = time.perf_counter() - started
                     inference_seconds += duration
                     total_inference_seconds += duration
+                    recent_forward_seconds = 0.9 * recent_forward_seconds + 0.1 * duration
                     batches += 1
                     total_batches += 1
                     requests += len(group)
@@ -355,15 +372,8 @@ def run_local_inference_owner(directory: Path) -> int:
             now = time.monotonic()
             if metrics_path and metrics_job and now - last_metric_at >= 5:
                 try:
-                    atomic_write_text(Path(metrics_path), json.dumps({
-                        "schema_version": 1, "job_id": metrics_job,
-                        "sampled_monotonic": now, "batches": total_batches,
-                        "requests": total_requests, "agents": total_agents,
-                        "forward_seconds": total_inference_seconds,
-                        "policy_loads": total_loads,
-                        "active_policy_versions": len(policies),
-                        "clients": len(references),
-                    }, sort_keys=True) + "\n", encoding="utf-8")
+                    atomic_write_text(Path(metrics_path), json.dumps(statistics(now),
+                        sort_keys=True) + "\n", encoding="utf-8")
                     last_metric_at = now
                 except OSError:
                     pass
