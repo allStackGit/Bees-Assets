@@ -565,7 +565,11 @@ class DockerSupervisor {
             continuation_of_job_id:job.continuation_of_job_id||null,
             container_name:name,container_id:null,
             image_id:imageId,cpus:invocation.cpus,ram_mb:invocation.ram_mb,
-            network_mode:remoteNetwork?'host':'none',
+            // Dedicated Bees Unity scenes fetch authoritative server settings
+            // before disabling their gameplay socket. Bridge networking permits
+            // that bootstrap without exposing host listeners or GPU devices.
+            // WAN learners retain their existing explicitly approved host mode.
+            network_mode:remoteNetwork?'host':job.project_id==='bees_native'?'bridge':'none',
             mounts:d.mounts.map(m=>[m.host,m.target,m.readonly]),
             user:d.uid+':'+d.gid,env:d.env,
             command:[invocation.executable,...invocation.args],
