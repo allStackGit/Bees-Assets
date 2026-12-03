@@ -5829,6 +5829,7 @@ fn run_build_fleet(
     let _writer = battle_catalog::CampaignWriterLease::acquire(output_root)?;
     ensure_no_interrupted_campaign_edit(&catalog, output_root)?;
     let progress = catalog.load_progress(output_root)?;
+    catalog.require_shipyard_factory(&progress, side)?;
     if !progress.bank_history_complete() {
         return Err(invalid("fleet requisition requires complete historical mineral banking").into());
     }
@@ -5922,6 +5923,7 @@ fn run_build_ships(
     let _writer = battle_catalog::CampaignWriterLease::acquire(output_root)?;
     ensure_no_interrupted_campaign_edit(&catalog, output_root)?;
     let progress = catalog.load_progress(output_root)?;
+    catalog.require_shipyard_factory(&progress, side)?;
     let shop = catalog.buildable_ships.iter().find(|entry|
         entry.player_side == side && entry.ship_type == ship_type &&
         entry.purchasable)
@@ -5994,6 +5996,7 @@ fn run_build_ship(
     let _writer = battle_catalog::CampaignWriterLease::acquire(output_root)?;
     ensure_no_interrupted_campaign_edit(&catalog, output_root)?;
     let progress = catalog.load_progress(output_root)?;
+    catalog.require_shipyard_factory(&progress, player_side)?;
     let shop = catalog.buildable_ships.iter().find(|shop|
         shop.player_side == player_side && shop.ship_type == ship_type &&
         shop.purchasable
@@ -11943,10 +11946,16 @@ fn run_campaign_game_menu(
                 .collect());
         }
         let mut shop_rows = Vec::new();
+        let factory_available = [1, 2].map(|side| catalog.shipyard_has_factory(&progress, side));
         for ship in catalog.buildable_ships.iter().filter(|ship| ship.purchasable) {
             let unlocked = progress.is_ship_unlocked(ship);
-            let affordable = unlocked && progress.bank_history_complete() &&
+            let has_factory = factory_available[(ship.player_side - 1) as usize];
+            let affordable = unlocked && has_factory && progress.bank_history_complete() &&
                 available >= ship.price_tsv;
+            let status = if !unlocked { "  [Locked]" }
+                else if !has_factory { "  [Requires a living Factory]" }
+                else if available < ship.price_tsv { "  [Insufficient]" }
+                else { "" };
             // A purchase belongs to the long-lived fleet, not necessarily
             // to a deployed squad. The existing source archetype preflight
             // verifies reserve hulls without spawning them into a battle.
@@ -11956,9 +11965,7 @@ fn run_campaign_game_menu(
                     ship.ship_type, ship.price_tsv,
                     if !reservable.contains(&(ship.player_side, ship.ship_type)) {
                         "  [Unavailable in source routes]"
-                    } else if !unlocked { "  [Locked]" }
-                    else if available < ship.price_tsv { "  [Insufficient]" }
-                    else { "" },
+                    } else { status },
                 ),
                 unlocked: affordable &&
                     reservable.contains(&(ship.player_side, ship.ship_type)),
@@ -11974,9 +11981,7 @@ fn run_campaign_game_menu(
                     title: format!(
                         "Type {}  ->  {}   TSV {}{}",
                         ship.ship_type, progress.squad_label(squad_id), ship.price_tsv,
-                        if !unlocked { "  [Locked]" }
-                        else if available < ship.price_tsv { "  [Insufficient]" }
-                        else { "" },
+                        status,
                     ),
                     unlocked: affordable,
                     side: ship.player_side,

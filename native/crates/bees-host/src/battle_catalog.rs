@@ -871,6 +871,20 @@ impl CampaignProgress<'_> {
             shop.unlocked_after.iter().all(|mission| self.completed(mission))
     }
 
+    fn owns_living_factory(&self, side: i32) -> bool {
+        use bees_sim::combat_world::MINING_FACTORY_TYPE;
+        let living = |fleet: &FleetProgress| {
+            fleet.side == side && fleet.loss_history_complete && !fleet.is_dead
+        };
+        self.fleet.values().any(|fleet|
+            fleet.ship_type == Some(MINING_FACTORY_TYPE) && living(fleet)) ||
+            // One-time rewards have a verified type in their acquisition
+            // record before their first deployment, even in reserve.
+            self.purchases.iter().any(|&(owner, ship)|
+                owner == side && ship.ship_type == MINING_FACTORY_TYPE &&
+                    self.fleet.get(&ship.fleet_ship_id).is_some_and(living))
+    }
+
     pub fn highest_fleet_id(&self) -> i64 {
         // A ship may have a durable purchase or original-roster identity
         // before any successful battle has created its career statistics.
@@ -1620,6 +1634,24 @@ impl BattleCatalog {
         Ok(())
     }
 
+    pub(super) fn shipyard_has_factory(
+        &self, progress: &CampaignProgress<'_>, side: i32,
+    ) -> bool {
+        let source_shipyard = self.battles.iter().filter_map(|entry| entry.mission.as_ref())
+            .any(|mission| mission.player_side == side && matches!(mission.preparation,
+                Some(bees_host::presentation::NativeCampaignPreparation::NeptuneSeizeMeans)));
+        !source_shipyard || progress.owns_living_factory(side)
+    }
+
+    pub(super) fn require_shipyard_factory(
+        &self, progress: &CampaignProgress<'_>, side: i32,
+    ) -> io::Result<()> {
+        if !self.shipyard_has_factory(progress, side) {
+            return Err(invalid("campaign ship construction requires a surviving Factory"));
+        }
+        Ok(())
+    }
+
     /// Commit one immutable purchase after resource and native asset
     /// validation. The newly allocated directory is a transaction slot;
     /// only an atomic published receipt changes the account balance.
@@ -1631,6 +1663,7 @@ impl BattleCatalog {
     ) -> io::Result<NativePurchasedShip> {
         let campaign_id = self.campaign_id.as_deref()
             .ok_or_else(|| invalid("ship purchase requires a native campaign"))?;
+        self.require_shipyard_factory(progress, player_side)?;
         let shop = self.buildable_ships.iter().find(|entry|
             entry.player_side == player_side && entry.ship_type == ship_type &&
             entry.purchasable
@@ -1669,6 +1702,7 @@ impl BattleCatalog {
     ) -> io::Result<Vec<NativePurchasedShip>> {
         let campaign = self.campaign_id.as_deref()
             .ok_or_else(|| invalid("native fleet purchase requires a campaign"))?;
+        self.require_shipyard_factory(progress, player_side)?;
         let shop = self.buildable_ships.iter().find(|entry|
             entry.player_side == player_side && entry.ship_type == ship_type &&
             entry.purchasable)
@@ -1708,6 +1742,7 @@ impl BattleCatalog {
     ) -> io::Result<Vec<NativePurchasedShip>> {
         let campaign = self.campaign_id.as_deref()
             .ok_or_else(|| invalid("native fleet requisition requires a campaign"))?;
+        self.require_shipyard_factory(progress, player_side)?;
         if !matches!(player_side, 1 | 2) || requisition.is_empty() ||
             requisition.len() > 256 ||
             first_fleet_ship_id <= progress.highest_fleet_id() ||
