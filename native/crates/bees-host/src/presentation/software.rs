@@ -502,6 +502,7 @@ pub(super) struct RemoteShipArt {
 #[cfg(feature = "client")]
 pub(super) struct RemoteShipArtDraws {
     pub hull: bool,
+    pub animated_hull: bool,
     pub carrier_deck: bool,
     pub barge_charge: usize,
     pub queen_parts: usize,
@@ -1392,6 +1393,24 @@ fn source_ship_animation_art() -> Option<&'static SourceShipAnimationAtlas> {
     ATLAS.get_or_init(|| load_source_art(
         "ship-animations.rgba", SourceShipAnimationAtlas::decode,
     )).as_ref()
+}
+
+fn source_ship_animation_frame(ship_type: u8, (variant, elapsed): (u8, f32))
+    -> Option<(&'static SourceShipAnimationArt, u8, usize)>
+{
+    if usize::from(variant) >= SOURCE_SHIP_ANIMATION_VARIANTS || !elapsed.is_finite() || elapsed < 0.0 {
+        return None;
+    }
+    let clip = source_ship_animation_art()?.clips
+        .get(usize::from(ship_type) * SOURCE_SHIP_ANIMATION_VARIANTS + usize::from(variant))?
+        .as_ref()?;
+    let elapsed_frames = (elapsed * clip.frames_per_second).floor() as usize;
+    let frame = if ship_type == 20 && variant == 0 {
+        elapsed_frames.min(clip.frames.len() - 1)
+    } else {
+        elapsed_frames % clip.frames.len()
+    };
+    Some((clip, variant, frame))
 }
 
 static SOURCE_SHIP_REMAINS_ATLAS: OnceLock<Option<SourceShipRemainsAtlas>> =
@@ -2477,17 +2496,7 @@ impl NativeSoftwareRenderer {
         // Authenticated host packets select a presentation clip only for
         // already visible ships. Both local and remote use the *same*
         // native original-art decoder and exact source squad recolor mask.
-        let animated = animation.and_then(|(variant, elapsed)| {
-            if variant > 1 || !elapsed.is_finite() || elapsed < 0.0 {
-                return None;
-            }
-            let art = source_ship_animation_art()?
-                .clips.get(usize::from(ship_type) * SOURCE_SHIP_ANIMATION_VARIANTS + usize::from(variant))
-                .and_then(Option::as_ref)?;
-            let frame = ((elapsed * art.frames_per_second).floor() as usize)
-                % art.frames.len();
-            Some((art, variant, frame))
-        });
+        let animated = animation.and_then(|phase| source_ship_animation_frame(ship_type, phase));
         let Some(art) = animated
             .map(|(clip, _, frame)| &clip.frames[frame])
             .or_else(|| (ship_type == bees_sim::ship_assets::BEACON_TYPE && beacon_alert)
@@ -2542,6 +2551,7 @@ impl NativeSoftwareRenderer {
         );
         Some(RemoteShipArtDraws {
             hull,
+            animated_hull: hull && animated.is_some(),
             carrier_deck: hull && ship_type == 5 && self.draw_carrier_deck(color_rgb, point, radians),
             barge_charge: if hull && ship_type == 0 {
                 self.draw_barge_charge_effect(barge_charge, color_rgb, point, radians)
@@ -3463,29 +3473,8 @@ impl NativeSoftwareRenderer {
             // registered this ship's true asteroid collider contact.
             // WarpGate sprites use the source opening/readiness clock;
             // no renderer timer can cause a ship to warp.
-            let visual_phase = match ship.ship_type {
-                4 | 9 if owner.is_some_and(|squad|
-                    view.commands.ship_is_mining(squad, ship.entity_id)) =>
-                    Some((0usize, None)),
-                20 => view.combat.game_warp_gate_animation_elapsed(ship.entity_id)
-                    .map(|elapsed| (usize::from(
-                        view.combat.game_warp_gate_ready(ship.entity_id)
-                    ), Some(elapsed))),
-                _ => None,
-            };
-            let animated = visual_phase.and_then(|(variant, elapsed)| {
-                let atlas = ship_animations?;
-                let clip = atlas.clips.get(usize::from(ship.ship_type) * SOURCE_SHIP_ANIMATION_VARIANTS + variant)
-                    .and_then(Option::as_ref)?;
-                let index = if let Some(opening) = elapsed.filter(|_| variant == 0) {
-                    ((opening * clip.frames_per_second).floor() as usize)
-                        .min(clip.frames.len() - 1)
-                } else {
-                    ((view.tick as f32 * view.fixed_step_seconds
-                        * clip.frames_per_second).floor() as usize) % clip.frames.len()
-                };
-                Some((clip, variant, index))
-            });
+            let animated = view.ship_animation_phase(ship.ship_type, ship.entity_id)
+                .and_then(|phase| source_ship_animation_frame(ship.ship_type, phase));
             let beacon_alert = ship.ship_type == bees_sim::ship_assets::BEACON_TYPE &&
                 owner.is_some_and(|squad| view.is_local_player_squad(squad)) &&
                 view.beacon_has_nearby_enemy(ship.entity_id);
@@ -3506,7 +3495,7 @@ impl NativeSoftwareRenderer {
                 .and_then(|_| custom_rgb.map(|rgb| (art, rgb))))
                 .map(|(art, rgb)| {
                     if let Some((_, variant, frame)) = animated {
-                        let key = (ship.ship_type, variant as u8, frame, rgb);
+                        let key = (ship.ship_type, variant, frame, rgb);
                         if !self.animated_ship_art.contains_key(&key) {
                             if self.animated_ship_art.len() >= 512 {
                                 self.animated_ship_art.clear();

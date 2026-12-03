@@ -364,6 +364,7 @@ pub struct NativeClient {
     pub window_update_wall_seconds: f64,
     pub culled_ship_draws: u64,
     pub ship_sprite_draws: u64,
+    pub ship_animated_sprite_draws: u64,
     pub map_background_pixels: u64,
     pub map_background_cached_pixels: u64,
     pub map_ring_layer_draws: u64,
@@ -516,6 +517,7 @@ impl NativeClient {
             rendered_pixels: 0, render_wall_seconds: 0.0,
             ui_wall_seconds: 0.0, window_update_wall_seconds: 0.0,
             culled_ship_draws: 0, ship_sprite_draws: 0,
+            ship_animated_sprite_draws: 0,
             map_background_pixels: 0, map_background_cached_pixels: 0,
             map_ring_layer_draws: 0, map_fog_texture_pixels: 0,
             carrier_deck_overlay_draws: 0,
@@ -2781,6 +2783,8 @@ impl NativeClient {
         );
         self.culled_ship_draws = self.culled_ship_draws.saturating_add(counts.culled_ships as u64);
         self.ship_sprite_draws = self.ship_sprite_draws.saturating_add(counts.ship_sprite_draws as u64);
+        self.ship_animated_sprite_draws = self.ship_animated_sprite_draws
+            .saturating_add(counts.ship_animated_sprite_draws as u64);
         self.map_background_pixels = self.map_background_pixels
             .saturating_add(counts.map_background_pixels as u64);
         self.map_background_cached_pixels = self.map_background_cached_pixels

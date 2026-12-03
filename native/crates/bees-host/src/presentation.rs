@@ -354,6 +354,15 @@ pub struct NativeRenderWorldView<'a> {
 }
 
 impl<'a> NativeRenderWorldView<'a> {
+    pub(crate) fn ship_animation_phase(&self, ship_type: u8, ship_id: i64) -> Option<(u8, f32)> {
+        match ship_type {
+            4 | 9 => self.commands.ship_mining_animation_elapsed(self.roster.owning_squad(ship_id)?, ship_id)
+                .map(|elapsed| (0, elapsed)),
+            20 => self.combat.game_warp_gate_animation_phase(ship_id),
+            _ => None,
+        }
+    }
+
     pub(crate) fn inspect_fleet_ship_career(
         &self, side: i32, ship_id: i64,
     ) -> Option<crate::fleet_inventory::NativeFleetCareerStats> {

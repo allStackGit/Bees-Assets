@@ -15,6 +15,11 @@ pub(super) struct MiningRun {
     /// Encounter order, not ID order: Unity assigns mining remainders to
     /// ShipsCurrentlyMining in the order FoundAsteroid registered them.
     currently_mining: Vec<i64>,
+    /// Visual phase starts when each ship actually touches the asteroid.
+    #[serde(default)]
+    animation_clock: f32,
+    #[serde(default)]
+    animation_started: BTreeMap<i64, f32>,
     mining_timer: Option<ScaledTimer>,
     stop_moving_timer: Option<ScaledTimer>,
     has_found_all: bool,
@@ -71,6 +76,8 @@ impl MiningRun {
             registered: vec![false; eligible.len()],
             eligible,
             currently_mining: Vec::new(),
+            animation_clock: 0.0,
+            animation_started: BTreeMap::new(),
             mining_timer: None,
             stop_moving_timer: None,
             has_found_all: false,
@@ -95,6 +102,7 @@ impl MiningRun {
                     world.ship_touches_mining_asteroid(id, self.target_id) {
                     self.registered[slot] = true;
                     self.currently_mining.push(id);
+                    self.animation_started.insert(id, self.animation_clock);
                     if self.mining_timer.is_none() {
                         // FoundAsteroid starts a recurring timer whose
                         // first payout is after a full five-second interval.
@@ -129,8 +137,20 @@ impl MiningRun {
 
     /// Cosmetic presentation only; an outbound ship does not animate
     /// mining before the actual asteroid hull contact has registered.
-    pub(super) fn enrolled_ship(&self, ship_id: i64) -> bool {
-        self.currently_mining.contains(&ship_id)
+    pub(super) fn animation_elapsed(&self, ship_id: i64) -> Option<f32> {
+        if let Some(&started) = self.animation_started.get(&ship_id) {
+            return Some((self.animation_clock - started).max(0.0));
+        }
+        // Checkpoints from before the animation clock already retain the
+        // physically enrolled roster. Its animation resumes at frame zero.
+        (self.animation_started.len() < self.currently_mining.len() && self.currently_mining.contains(&ship_id))
+            .then_some(self.animation_clock)
+    }
+
+    pub(super) fn valid_animation_clock(&self) -> bool {
+        self.animation_clock.is_finite() && self.animation_clock >= 0.0 &&
+        self.animation_started.iter().all(|(id, time)|
+            self.currently_mining.contains(id) && (0.0..=self.animation_clock).contains(time))
     }
 
     pub(super) fn advance(
@@ -140,6 +160,7 @@ impl MiningRun {
         command_poll: &mut Option<ScaledTimer>,
         dt: f32,
     ) -> Result<(Option<CommandFinishCause>, u64), GameCommandError> {
+        self.animation_clock += dt;
         let target_position = world.mining_asteroid_position(self.target_id);
         if target_position.is_some() {
             self.update_contacts(world);
@@ -155,12 +176,15 @@ impl MiningRun {
             if let Some(due) = timer.begin_update(dt) {
                 // Source Mine drops dead miners but keeps miners that
                 // drift outside the asteroid after first touch.
-                self.currently_mining.retain(|id|
-                    world.ship(*id).is_some_and(|ship|
+                let animation_started = &mut self.animation_started;
+                self.currently_mining.retain(|id| {
+                    let alive = world.ship(*id).is_some_and(|ship|
                         !ship.vitals.is_dead() &&
                         is_mining_ship_type(ship.ship_type)
-                    )
-                );
+                    );
+                    if !alive { animation_started.remove(id); }
+                    alive
+                });
                 if self.currently_mining.is_empty() {
                     return Ok((Some(CommandFinishCause::NoMiningShipsRemain), 0));
                 }

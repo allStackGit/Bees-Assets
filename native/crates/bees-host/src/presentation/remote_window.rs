@@ -166,6 +166,7 @@ struct WireCounts {
     snapshot_pairs_interpolated: u64,
     interpolated_draw_frames: u64,
     ship_sprite_draws: u64,
+    ship_animated_sprite_draws: u64,
     map_background_pixels_drawn: u64,
     map_background_cached_pixels: u64,
     map_ring_layer_draws: u64,
@@ -486,6 +487,7 @@ impl RemoteArtwork {
             }) {
                 if draws.hull { self.ships.insert(id); }
                 stats.ship_sprite_draws += u64::from(draws.hull);
+                stats.ship_animated_sprite_draws += u64::from(draws.animated_hull);
                 stats.carrier_deck_overlay_draws += u64::from(draws.carrier_deck);
                 stats.barge_charge_effect_draws += draws.barge_charge as u64;
                 stats.rocket_flare_draws += draws.rocket_flares as u64;
@@ -6133,6 +6135,7 @@ pub fn connect_remote_with_trust(
         "snapshot_pairs_interpolated":peer.metrics.snapshot_pairs_interpolated,
         "interpolated_draw_frames":peer.metrics.interpolated_draw_frames,
         "ship_sprite_draws":peer.metrics.ship_sprite_draws,
+        "ship_animated_sprite_draws":peer.metrics.ship_animated_sprite_draws,
         "carrier_deck_overlay_draws":peer.metrics.carrier_deck_overlay_draws,
         "barge_charge_effect_draws":peer.metrics.barge_charge_effect_draws,
         "rocket_flare_draws":peer.metrics.rocket_flare_draws,

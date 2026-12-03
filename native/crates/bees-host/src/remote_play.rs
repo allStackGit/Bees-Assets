@@ -3532,17 +3532,7 @@ fn current_state(
         // Presentation status is emitted only for already-visible ships;
         // it cannot bypass the host's authoritative fog or ownership.
         // Timers remain in CombatWorld, never in a remote shadow game.
-        let animation = match ship.ship_type {
-            4 | 9 if view.roster.owning_squad(ship.entity_id)
-                .is_some_and(|owner|
-                    view.commands.ship_is_mining(owner, ship.entity_id)) =>
-                Some((0u8, view.tick as f32 * view.fixed_step_seconds)),
-            20 => view.combat.game_warp_gate_animation_elapsed(ship.entity_id)
-                .map(|elapsed| if view.combat.game_warp_gate_ready(ship.entity_id) {
-                    (1u8, view.tick as f32 * view.fixed_step_seconds)
-                } else { (0u8, elapsed) }),
-            _ => None,
-        };
+        let animation = view.ship_animation_phase(ship.ship_type, ship.entity_id);
         // Compact fixed-slot presentation data for owned weapons only.
         // These are real collider and timer values, not nominal ranges
         // from the artwork catalog or a client-side weapon simulation.

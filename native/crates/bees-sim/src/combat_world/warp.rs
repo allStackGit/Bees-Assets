@@ -12,6 +12,8 @@ pub const WARP_GATE_OPENING_SECONDS: f32 = 2.375;
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct GameWarpGateSession {
     elapsed: f32,
+    #[serde(default)]
+    ready_loop_elapsed: f32,
     participants: HashSet<i64>,
     /// The actual authored WarpCollider has been touched at least once.
     /// Unity FullRetreat retains a ship in ShipsWaitingToWarp after contact.
@@ -28,6 +30,7 @@ impl GameWarpGateSession {
         &self, gate_id: i64, by_ship: &HashMap<i64, i64>,
     ) -> bool {
         self.elapsed.is_finite() && self.elapsed >= 0.0 &&
+        self.ready_loop_elapsed.is_finite() && self.ready_loop_elapsed >= 0.0 &&
         self.waiting.is_subset(&self.participants) &&
         self.committed.is_subset(&self.waiting) &&
         (self.committed.is_empty() || self.ready()) &&
@@ -51,6 +54,7 @@ impl GameWarpGateSession {
     fn new() -> Self {
         Self {
             elapsed: 0.0,
+            ready_loop_elapsed: 0.0,
             participants: HashSet::new(),
             waiting: HashSet::new(),
             committed: HashSet::new(),
@@ -217,6 +221,12 @@ impl CombatWorld {
         self.game_warp_gate_sessions.get(&gate_id).map(|session| session.elapsed)
     }
 
+    pub fn game_warp_gate_animation_phase(&self, gate_id: i64) -> Option<(u8, f32)> {
+        self.game_warp_gate_position(gate_id)?;
+        let session = self.game_warp_gate_sessions.get(&gate_id)?;
+        Some(if session.ready() { (1, session.ready_loop_elapsed) } else { (0, session.elapsed) })
+    }
+
     /// Read-only animation state for renderer and headless commands.
     pub fn game_warp_gate_ready(&self, gate_id: i64) -> bool {
         self.game_warp_gate_sessions.get(&gate_id)
@@ -233,6 +243,8 @@ impl CombatWorld {
     /// animation's ChangeSpriteLoop event on the scaled world clock.
     pub(super) fn advance_game_warp_gate_animations(&mut self, dt: f32) {
         for session in self.game_warp_gate_sessions.values_mut() {
+            let opening_remaining = (WARP_GATE_OPENING_SECONDS - session.elapsed).max(0.0);
+            session.ready_loop_elapsed += (dt - opening_remaining).max(0.0);
             session.elapsed =
                 (session.elapsed + dt).min(WARP_GATE_OPENING_SECONDS);
         }
