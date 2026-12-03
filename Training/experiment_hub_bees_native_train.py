@@ -1116,7 +1116,8 @@ def main():
         child_env.update({"OMP_NUM_THREADS":str(learner_threads),
                           "MKL_NUM_THREADS":str(learner_threads),
                           "OPENBLAS_NUM_THREADS":str(learner_threads)})
-        command.extend(["--bees-torch-threads",str(learner_threads)])
+        flag_index=command.index("--env-args") if "--env-args" in command else len(command)
+        command[flag_index:flag_index]=["--bees-torch-threads",str(learner_threads)]
     if learner_gpu_env:
         child_env.pop('CUDA_VISIBLE_DEVICES', None)
         child_env.update(learner_gpu_env)
@@ -1262,7 +1263,8 @@ def main():
                     "settled":False,"deadline":0.0,"last_resize":0.0,
                     "memory_samples":{},"peak_ratio":0.0,"peak_vram":0.0,
                     "vram_warning":False,"retry_at":0.0,
-                    "direction":1,"start_count":None}
+                    "direction":1,"start_count":None,"planned_targets":None,
+                    "transition_started":None,"transition_seconds":0.0}
     stopped=False
     target_stop_sha=None
     ignore_stop_marker=False
@@ -1423,21 +1425,48 @@ def main():
             state["vram_warning"]=False
             print("[Bees adaptive collectors] GPU memory telemetry restored.",flush=True)
         stable=all(sample.get("env_count")==target for sample,target in zip(samples,targets))
-        def set_count(total,reason):
-            total=max(collectors,min(64*collectors,total))
-            if total==count:
+        def advance_transition(emergency=False):
+            planned=state["planned_targets"]
+            if planned is None:
                 return
-            per,extra=divmod(total,collectors)
+            if targets==planned and stable:
+                started=state["transition_started"]
+                duration=max(0.0,now-started) if started is not None else 0.0
+                state.update(planned_targets=None,transition_started=None,
+                    transition_seconds=state["transition_seconds"]+duration,
+                    deadline=now+30,baseline=None,peak_ratio=0.0,peak_vram=0.0)
+                print(f"[Bees adaptive collectors] topology ready: {sum(planned)} environments; "
+                      f"transition_seconds={duration:.2f}",flush=True)
+                return
+            if not stable and not emergency:
+                return
+            # Keep the rest of the simulation population live throughout a
+            # normal resize. Apply one actor target at a time; a hard memory
+            # emergency may retire multiple actors' tail workers together.
             for index,path in enumerate(adaptive_targets):
+                if targets[index]==planned[index]:
+                    continue
                 tmp=path.with_suffix(".tmp")
-                tmp.write_text(str(per+int(index<extra))+"\n",encoding="ascii")
+                tmp.write_text(str(planned[index])+"\n",encoding="ascii")
                 os.replace(tmp,path)
-            state.update(baseline=None,deadline=now+30,last_resize=now,peak_ratio=0.0,peak_vram=0.0)
+                state["last_resize"]=now
+                if not emergency:
+                    break
+
+        def set_count(total,reason,emergency=False):
+            total=max(collectors,min(64*collectors,total))
+            per,extra=divmod(total,collectors)
+            planned=[per+int(index<extra) for index in range(collectors)]
+            if planned==targets and stable:
+                return
+            state.update(planned_targets=planned,transition_started=now,
+                         baseline=None,peak_ratio=0.0,peak_vram=0.0)
             print(f"[Bees adaptive collectors] {count}->{total} environments: {reason}",flush=True)
+            advance_transition(emergency=emergency)
         # Do not wait for a measurement window while nearing the hard RAM
         # limit. Reconcile the actual actor counts before further expansion.
         if memory_ratio>=0.85 and count>collectors and now-state["last_resize"]>=15:
-            set_count(max(collectors,count*3//4),"memory headroom")
+            set_count(max(collectors,count*3//4),"memory headroom",emergency=True)
             state.update(best_rate=None,best_count=None,settled=False,
                          direction=1,start_count=None)
             return
@@ -1447,13 +1476,26 @@ def main():
         if (vram_ratio is not None and vram_ratio>=0.95 and
             state["best_count"] is not None and state["best_count"]<count and
             now-state["last_resize"]>=15):
-            state.update(settled=True,retry_at=now+600)
+            state.update(settled=True,retry_at=now+1800)
             set_count(state["best_count"],"leased GPU memory headroom")
             return
-        if any(sample.get("env_resize_failed_target")==target for sample,target in zip(samples,targets)):
-            state.update(settled=True,retry_at=now+600)
-            if state["best_count"] is not None and state["best_count"]!=count:
-                set_count(state["best_count"],"actor rejected resize")
+        rejected=[index for index,(sample,target) in enumerate(zip(samples,targets))
+                  if sample.get("env_resize_failed_target")==target]
+        if rejected:
+            # Reconcile to registered capacity, not a failed requested count.
+            # Do not get stuck waiting for a target that an actor rejected.
+            registered=[int(sample["env_count"]) for sample in samples]
+            for index in rejected:
+                path=adaptive_targets[index]
+                tmp=path.with_suffix(".tmp")
+                tmp.write_text(str(registered[index])+"\n",encoding="ascii")
+                os.replace(tmp,path)
+            state.update(planned_targets=None,transition_started=None,
+                         baseline=None,settled=True,retry_at=now+1800,
+                         best_rate=None,best_count=None)
+            return
+        if state["planned_targets"] is not None:
+            advance_transition()
             return
         if not stable:
             state.update(baseline=None,peak_ratio=0.0,peak_vram=0.0)
@@ -1519,7 +1561,7 @@ def main():
         if best is not None and (rate<best*1.05 or peak_vram>=0.95):
             if try_below_start():
                 return
-            state.update(settled=True,retry_at=now+600)
+            state.update(settled=True,retry_at=now+1800)
             set_count(state["best_count"],"leased GPU memory headroom" if peak_vram>=0.95 else
                       "trial did not improve learner throughput")
             return
@@ -1529,14 +1571,14 @@ def main():
         if state["direction"]<0:
             target=max(collectors,count-max(collectors,count//4))
             if target==count:
-                state.update(settled=True,retry_at=now+600)
+                state.update(settled=True,retry_at=now+1800)
             else:
                 set_count(target,"smaller population improved learner throughput")
             return
         increment=min(max(collectors,count//4),room,64*collectors-count)
         if increment<1 or peak>=0.75 or peak_vram>=0.90 or optimizer_busy>=0.95:
             if not try_below_start():
-                state.update(settled=True,retry_at=now+600)
+                state.update(settled=True,retry_at=now+1800)
             return
         set_count(count+increment,"measured learner throughput and memory headroom")
 
