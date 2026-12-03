@@ -473,16 +473,15 @@ impl RemoteArtwork {
                 shot["type"].as_u64().and_then(|kind| u8::try_from(kind).ok()),
                 self.projectile_pose(shot, visual, fraction),
             ) else { continue };
-            let age = shot["artwork_age_seconds"].as_f64()
-                .map(|seconds| seconds as f32)
-                .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
-                .unwrap_or_else(|| {
-                    // Older hosts omit the field. Keep their existing
-                    // observation-clock fallback for compatibility.
-                    let (first, last) = self.shot_first_seen.entry(id).or_insert((tick, tick));
-                    *last = tick;
-                    tick.saturating_sub(*first) as f32 * dt.max(0.0)
-                });
+            let [phase, ..] = visual.clip_phases(shot, 1, id, fraction);
+            let age = phase.map(|(_, seconds)| seconds).unwrap_or_else(|| {
+                // Older hosts omit the field. Use the first authenticated
+                // sighting to anchor their artwork to the display clock.
+                let (first, last) = self.shot_first_seen.entry(id).or_insert((tick, tick));
+                *last = tick;
+                let age = tick.saturating_sub(*first) as f32 * dt.max(0.0);
+                clock.sample_age(age).unwrap_or(age)
+            });
             let beam_color = (kind == 8).then(|| rgb_from_wire(&shot["beam_color_rgb"])).flatten();
             if self.raster.remote_projectile_art(kind, displayed.pose.position, displayed.pose.rotation_degrees,
                 age, displayed.beam_half_extents, beam_color) {
@@ -500,20 +499,10 @@ impl RemoteArtwork {
                 visual.position(ship, 0, fraction),
             ) else { continue };
             let color_rgb = rgb_from_wire(&ship["color_rgb"]);
-            let animation = ship["animation_variant"].as_u64()
-                .and_then(|variant| u8::try_from(variant).ok())
-                .zip(ship["animation_seconds"].as_f64().map(|seconds| seconds as f32))
-                .filter(|(variant, seconds)| *variant <= 1 &&
-                    seconds.is_finite() && *seconds >= 0.0);
-            let barge_charge = ship["barge_charge"].as_array()
-                .filter(|values| values.len() == 2)
-                .and_then(|values| Some((
-                    u8::try_from(values[0].as_u64()?).ok()?,
-                    values[1].as_f64()? as f32,
-                )));
+            let [animation, barge_charge, weapon_charge] = visual.clip_phases(ship, 0, id, fraction);
+            let weapon_charge = weapon_charge.map(|(_, seconds)| seconds);
             let rocket_flares = ship["rocket_flare_bank"].as_u64()
                 .filter(|&bank| bank <= 2).map(|bank| (bank as u8, visual_seconds));
-            let weapon_charge = ship["weapon_charge_seconds"].as_f64().map(|seconds| seconds as f32);
             let mounts = ship["weapon_mount_poses"].as_array().filter(|values| values.len() <= 5)
                 .map(|values| std::array::from_fn(|slot| {
                     let pose = values.get(slot)?.as_array().filter(|pose| pose.len() == 3)?;
@@ -711,6 +700,49 @@ impl RemoteBeamGeometry {
     }
 }
 
+type ClipPhase = (u8, f32);
+type ClipPhases = [Option<ClipPhase>; 3];
+
+fn wire_clip_phases(item: &Value, kind: u8) -> ClipPhases {
+    let phase = |variant: u8, value: &Value| {
+        let seconds = value.as_f64()? as f32;
+        (seconds.is_finite() && seconds >= 0.0).then_some((variant, seconds))
+    };
+    match kind {
+        0 => {
+            let hull = item["animation_variant"].as_u64()
+                .filter(|&variant| variant <= 1)
+                .and_then(|variant| phase(variant as u8, &item["animation_seconds"]));
+            let barge = item["barge_charge"].as_array().filter(|values| values.len() == 2)
+                .and_then(|values| {
+                    let variant = values[0].as_u64().filter(|variant| matches!(*variant, 1 | 2))?;
+                    phase(variant as u8, &values[1])
+                });
+            [hull, barge, phase(0, &item["weapon_charge_seconds"])]
+        }
+        1 => [phase(0, &item["artwork_age_seconds"]), None, None],
+        _ => [None; 3],
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ClipAnchor {
+    variant: u8,
+    authoritative: f32,
+    displayed: f32,
+}
+
+impl ClipAnchor {
+    fn sample(self, current: ClipPhase, fraction: f32) -> ClipPhase {
+        let (variant, seconds) = current;
+        // Phase changes and timer resets take effect with the host packet.
+        if variant != self.variant || seconds < self.authoritative || fraction >= 1.0 {
+            return current;
+        }
+        (variant, self.displayed + (seconds - self.displayed) * fraction)
+    }
+}
+
 fn blend_heading(previous: f32, current: f32, fraction: f32) -> f32 {
     let delta = (current - previous + 180.0).rem_euclid(360.0) - 180.0;
     previous + delta * fraction
@@ -722,6 +754,8 @@ struct RemoteVisual {
     next_previous: HashMap<(u8, i64), RemotePose>,
     previous_beams: HashMap<i64, RemoteBeamGeometry>,
     next_previous_beams: HashMap<i64, RemoteBeamGeometry>,
+    previous_clips: HashMap<(u8, i64), [Option<ClipAnchor>; 3]>,
+    next_previous_clips: HashMap<(u8, i64), [Option<ClipAnchor>; 3]>,
     began: Option<Instant>,
     duration: Duration,
     start_lag_ticks: f32,
@@ -746,6 +780,7 @@ impl RemoteVisual {
         let Some((previous, delta)) = pair else {
             self.previous.clear();
             self.previous_beams.clear();
+            self.previous_clips.clear();
             self.began = None;
             return false;
         };
@@ -759,6 +794,7 @@ impl RemoteVisual {
             .filter(|dt| dt.is_finite() && *dt > 0.0) else {
                 self.previous.clear();
                 self.previous_beams.clear();
+                self.previous_clips.clear();
                 self.began = None;
                 return false;
             };
@@ -782,6 +818,23 @@ impl RemoteVisual {
                         position,
                         rotation,
                     });
+                    if kind <= 1 {
+                        let phases = wire_clip_phases(item, kind);
+                        if phases.iter().any(Option::is_some) {
+                            let anchors = self.previous_clips.get(&(kind, id));
+                            let next = std::array::from_fn(|slot| {
+                                let phase = phases[slot]?;
+                                let displayed = anchors.and_then(|slots| slots[slot])
+                                    .map_or(phase.1, |anchor| anchor.sample(phase, fraction).1);
+                                Some(ClipAnchor {
+                                    variant: phase.0,
+                                    authoritative: phase.1,
+                                    displayed,
+                                })
+                            });
+                            self.next_previous_clips.insert((kind, id), next);
+                        }
+                    }
                     if kind == 1 {
                         if let Some(beam) = self.beam_geometry(item, fraction) {
                             self.beam_geometry_rebases += u64::from(
@@ -797,6 +850,8 @@ impl RemoteVisual {
         self.next_previous.clear();
         std::mem::swap(&mut self.previous_beams, &mut self.next_previous_beams);
         self.next_previous_beams.clear();
+        std::mem::swap(&mut self.previous_clips, &mut self.next_previous_clips);
+        self.next_previous_clips.clear();
         self.duration = Duration::from_secs_f64((delta as f64 * dt / speed).clamp(0.005, 0.30));
         self.began = Some(began);
         true
@@ -841,6 +896,20 @@ impl RemoteVisual {
 
     fn lag_ticks_at(&self, fraction: f32) -> f32 {
         self.start_lag_ticks * (1.0 - fraction)
+    }
+
+    fn clip_phases(&self, item: &Value, kind: u8, id: i64, fraction: f32) -> ClipPhases {
+        let mut phases = wire_clip_phases(item, kind);
+        if fraction < 1.0 && phases.iter().any(Option::is_some) {
+            if let Some(previous) = self.previous_clips.get(&(kind, id)) {
+                for (phase, anchor) in phases.iter_mut().zip(previous) {
+                    if let (Some(current), Some(anchor)) = (*phase, anchor) {
+                        *phase = Some(anchor.sample(current, fraction));
+                    }
+                }
+            }
+        }
+        phases
     }
 
     fn position(&self, item: &Value, kind: u8, fraction: f32) -> Option<Vec2> {
