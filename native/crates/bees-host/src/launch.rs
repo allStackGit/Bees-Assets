@@ -9947,7 +9947,6 @@ fn run_library_host(settings: &NativeSavedHost, save_root: &Path,
             }));
             (source, output)
         } else if let Some(model) = trained_model {
-            use bees_host::presentation::{BattleMenuRow, select_library};
             if tokens.len() != 1 {
                 return Err(invalid(
                     "trained-policy multiplayer challenge requires one authenticated player side",
@@ -9956,23 +9955,12 @@ fn run_library_host(settings: &NativeSavedHost, save_root: &Path,
             let side: i32 = tokens.keys().next()
                 .expect("verified nonempty side token map").parse()?;
             let model = model.pin()?;
-            let levels = model.playable_levels();
-            if levels.is_empty() {
-                return Err(invalid("trained multiplayer challenge has no playable Levels").into());
-            }
-            let level_index = if levels.len() > 1 {
-                let titles = levels.iter().enumerate().map(|(index, (world, level))|
-                    format!("Scenario {}  |  Level {}  |  World {}",
-                        index + 1, level, world)
-                ).collect::<Vec<_>>();
-                let rows = titles.iter().map(|title| BattleMenuRow {
-                    title, status: "  [Trained source Level]", unlocked: true,
-                }).collect::<Vec<_>>();
-                let mut selected = 0_usize;
-                let Some(level) = select_library(&rows, &mut selected, false)?
-                    else { return Ok(()) };
-                level
-            } else { 0 };
+            let player = match side {
+                1 => 0, 2 => 1, _ => return Err(invalid("trained multiplayer player side is invalid").into()),
+            };
+            let compatible = model.challenge_levels()?;
+            let Some(level_index) = model.choose_level(|index| compatible[index][player])?
+                else { return Ok(()); };
             let output = new_library_battle_output(save_root, &settings.game_id)?;
             let parent = output.parent().ok_or_else(||
                 invalid("hosted trained game has no archive directory"))?;
@@ -11522,16 +11510,19 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                         &original_fighters, NativeRoundArchive::GeneratedBattle,
                     );
                 }
+                let model = trained[trained_index].pin()?;
+                let compatible = model.challenge_levels()?;
+                let can_play = [0, 1].map(|side| compatible.iter().any(|arena| arena[side]));
                 let choices = [
                     BattleMenuRow {
                         title: "Fight trained policy as Bees (side 1)",
-                        status: "  [Human vs trained]",
-                        unlocked: true,
+                        status: if can_play[0] { "" } else { "  [No compatible arena]" },
+                        unlocked: can_play[0],
                     },
                     BattleMenuRow {
                         title: "Fight trained policy as Humans (side 2)",
-                        status: "  [Human vs trained]",
-                        unlocked: true,
+                        status: if can_play[1] { "" } else { "  [No compatible arena]" },
+                        unlocked: can_play[1],
                     },
                     BattleMenuRow {
                         title: "Watch original trained-policy battle",
@@ -11539,28 +11530,16 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                         unlocked: true,
                     },
                 ];
-                let mut choice = 0_usize;
+                let mut choice = can_play.iter().position(|&available| available).unwrap_or(2);
                 let Some(mode) = select_library(&choices, &mut choice, false)?
                     else { return Ok::<(), Box<dyn Error>>(()); };
                 // One trained session can contain many independent
                 // physical arenas. Let the player choose the actual
                 // source Level rather than silently rejecting multi-world
                 // sessions or launching every training world at once.
-                let model = trained[trained_index].pin()?;
                 let levels = model.playable_levels();
-                let level_index = if levels.len() > 1 {
-                    let titles = levels.iter().enumerate().map(|(index, (world, level))|
-                        format!("Scenario {}  |  Level {}  |  World {}",
-                            index + 1, level, world)
-                    ).collect::<Vec<_>>();
-                    let rows = titles.iter().map(|title| BattleMenuRow {
-                        title, status: "  [Trained source Level]", unlocked: true,
-                    }).collect::<Vec<_>>();
-                    let mut selected_level = 0_usize;
-                    let Some(index) = select_library(&rows, &mut selected_level, false)?
-                        else { return Ok::<(), Box<dyn Error>>(()); };
-                    index
-                } else { 0 };
+                let Some(level_index) = model.choose_level(|index| mode == 2 || compatible[index][mode])?
+                    else { return Ok(()); };
                 let output = new_library_battle_output(save_root, game_id)?;
                 let parent = output.parent()
                     .ok_or_else(|| invalid("missing trained battle archive"))?;

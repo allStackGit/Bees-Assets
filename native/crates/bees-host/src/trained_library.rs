@@ -4,7 +4,7 @@
 //! The game launcher only reads its verified publication receipts, then calls
 //! the ordinary native battle runner with a fresh player-save output folder.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -160,6 +160,60 @@ fn focus_playable_level(run: &mut Value, selected: usize) -> io::Result<()> {
     Ok(())
 }
 
+struct ChallengeRoster {
+    player_ready: [bool; 2],
+    policy_teams: [Option<u64>; 2],
+}
+
+impl ChallengeRoster {
+    fn inspect(scene: &Value) -> Option<Self> {
+        if scene["native_game_schema"].as_u64() != Some(1) ||
+            !scene["policy_episode"].is_object() || scene["bee_side"].as_i64() != Some(1) ||
+            scene["human_side"].as_i64() != Some(2)
+        {
+            return None;
+        }
+        let faction = |entry: &Value| match entry["side"].as_i64() {
+            Some(1) => Some(0), Some(2) => Some(1), _ => None,
+        };
+        let mut ships = [HashMap::new(), HashMap::new()];
+        let mut policy_teams = [None, None];
+        let mut living_policy = [false; 2];
+        let mut invalid_team = [false; 2];
+        for ship in scene["ships"].as_array()? {
+            let side = faction(ship)?;
+            let id = ship["entity_id"].as_i64()?;
+            let alive = ship["health"].as_i64().is_none_or(|health| health > 0) && ship["is_dead"] != true;
+            ships[side].insert(id, alive);
+            if let Some(team) = ship["policy"]["team_id"].as_u64() {
+                invalid_team[side] |= team > 1 || policy_teams[side].is_some_and(|prior| prior != team);
+                policy_teams[side] = Some(team);
+                living_policy[side] |= alive;
+            }
+        }
+        let mut has_squad = [false; 2];
+        let mut valid_squads = [true; 2];
+        for squad in scene["squads"].as_array()? {
+            let side = faction(squad)?;
+            let members = squad["members"].as_array()?;
+            has_squad[side] |= members.iter().any(|member|
+                member.as_i64().and_then(|id| ships[side].get(&id)) == Some(&true));
+            valid_squads[side] &= squad["item_id"].is_i64() && !members.is_empty() && members.iter().all(|member|
+                member.as_i64().is_some_and(|id| ships[side].contains_key(&id)));
+        }
+        Some(Self {
+            player_ready: std::array::from_fn(|side| has_squad[side] && valid_squads[side]),
+            policy_teams: std::array::from_fn(|side| policy_teams[side].filter(|_|
+                living_policy[side] && !invalid_team[side])),
+        })
+    }
+
+    fn opponent_team(&self, level: &Value, player: usize) -> Option<u64> {
+        self.policy_teams[1 - player].filter(|team|
+            self.player_ready[player] && level["model_slots"].get(team.to_string().as_str()).is_some())
+    }
+}
+
 impl TrainedGame {
     /// Retain the exact displayed publication across arena selection.
     /// The learner can publish a new round while the player is in a menu.
@@ -256,6 +310,64 @@ impl TrainedGame {
 impl PinnedTrainedGame {
     pub fn playable_levels(&self) -> &[(u64, i64)] {
         &self.levels
+    }
+
+    pub fn challenge_levels(&self) -> Result<Vec<[bool; 2]>, Box<dyn Error>> {
+        if self.learner_slot.is_none_or(|slot| u32::try_from(slot).is_err()) || self.run["hivemind"].is_object() ||
+            self.run["model_updates"].as_array().is_some_and(|updates| !updates.is_empty())
+        {
+            return Ok(vec![[false; 2]; self.levels.len()]);
+        }
+        let levels = self.run["levels"].as_array().ok_or_else(|| invalid("trained run lacks arenas"))?;
+        let root = self.source.parent().ok_or_else(|| invalid("trained run has no source directory"))?;
+        let mut rosters = HashMap::new();
+        levels.iter().map(|level| {
+            let path = super::resolve(root, Path::new(text_field(level, "scene")?));
+            let roster = match rosters.entry(path) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let inspected = (|| -> Result<Option<ChallengeRoster>, Box<dyn Error>> {
+                        let source = entry.key().canonicalize()?;
+                        let scene = serde_json::from_slice(&self.read_physical_asset(&source)?)?;
+                        Ok(ChallengeRoster::inspect(&scene))
+                    })();
+                    let roster = match inspected {
+                        Ok(roster) => roster,
+                        Err(error) => {
+                            eprintln!("Could not inspect trained challenge arena {}: {error}", entry.key().display());
+                            None
+                        }
+                    };
+                    entry.insert(roster)
+                }
+            };
+            Ok(std::array::from_fn(|side| roster.as_ref().is_some_and(|roster|
+                roster.opponent_team(level, side).is_some())))
+        }).collect()
+    }
+
+    pub fn choose_level(&self, mut accepts: impl FnMut(usize) -> bool)
+        -> Result<Option<usize>, minifb::Error>
+    {
+        use bees_host::presentation::{select_library_list, show_library_notice, BattleMenuRow};
+        let choices = self.levels.iter().enumerate().filter(|(index, _)| accepts(*index)).collect::<Vec<_>>();
+        match choices.as_slice() {
+            [] => {
+                show_library_notice("No compatible trained arena", &[
+                    "This faction needs a playable squad and a policy-controlled opponent.".to_owned(),
+                ])?;
+                Ok(None)
+            }
+            [(index, _)] => Ok(Some(*index)),
+            _ => {
+                let titles = choices.iter().map(|(index, (world, level))|
+                    format!("Scenario {}  |  Level {level}  |  World {world}", index + 1)).collect::<Vec<_>>();
+                let rows = titles.iter().map(|title| BattleMenuRow { title, status: "", unlocked: true })
+                    .collect::<Vec<_>>();
+                Ok(select_library_list("Choose a trained arena", &rows, &mut 0, false)?
+                    .map(|index| choices[index].0))
+            }
+        }
     }
 
     fn rebase_for_archive(&self, run: &mut Value) -> io::Result<()> {
@@ -392,68 +504,30 @@ impl PinnedTrainedGame {
         self.rebase_for_archive(&mut run)?;
         let authored_scene = Path::new(text_field(&run["levels"][0], "scene")?);
         let mut scene: Value = serde_json::from_slice(&self.read_physical_asset(authored_scene)?)?;
-        if scene["native_game_schema"].as_u64() != Some(1) ||
-            !scene["policy_episode"].is_object() ||
-            scene["bee_side"].as_i64() != Some(1) ||
-            scene["human_side"].as_i64() != Some(2)
-        {
-            return Err(invalid("interactive trained challenge needs a native-authored policy scene").into());
-        }
-
-        let opponent_side = 3 - human_side;
-        let mut owned_ships = HashSet::new();
-        let mut opponent_team = None;
+        let roster = ChallengeRoster::inspect(&scene)
+            .ok_or_else(|| invalid("interactive trained challenge needs a native-authored policy scene"))?;
+        let team = roster.opponent_team(&run["levels"][0], human_side as usize - 1)
+            .ok_or_else(|| invalid("selected faction needs playable squads and a routed policy opponent"))?;
         let ships = scene["ships"].as_array_mut()
             .ok_or_else(|| invalid("trained challenge scene has no ship roster"))?;
         for ship in ships {
-            let side = ship["side"].as_i64()
-                .ok_or_else(|| invalid("trained challenge has an unowned ship"))?;
-            if side == i64::from(human_side) {
-                let id = ship["entity_id"].as_i64()
-                    .ok_or_else(|| invalid("trained challenge player ship has no ID"))?;
-                owned_ships.insert(id);
+            let is_human = ship["side"].as_i64() == Some(i64::from(human_side));
+            if is_human {
                 ship.as_object_mut().ok_or_else(||
                     invalid("trained challenge ship is not a JSON object"))?
                     .remove("policy");
-                ship["user_controlled"] = Value::Bool(true);
-            } else if side == i64::from(opponent_side) {
-                ship["user_controlled"] = Value::Bool(false);
-                if let Some(team) = ship["policy"]["team_id"].as_u64() {
-                    if team > 1 || opponent_team.is_some_and(|old| old != team) {
-                        return Err(invalid("trained challenge opponent has inconsistent policy teams").into());
-                    }
-                    opponent_team = Some(team);
-                }
-            } else {
-                return Err(invalid("trained challenge ship has an unknown side").into());
             }
-        }
-        let team = opponent_team.ok_or_else(||
-            invalid("trained challenge opponent has no native policy controllers"))?;
-        if owned_ships.is_empty() {
-            return Err(invalid("trained challenge human faction has no ships").into());
+            ship["user_controlled"] = Value::Bool(is_human);
         }
         let mut human_squads = HashSet::new();
         for squad in scene["squads"].as_array_mut().ok_or_else(||
             invalid("trained challenge scene has no squads"))? {
-            let side = squad["side"].as_i64()
-                .ok_or_else(|| invalid("trained challenge squad has no side"))?;
-            let is_human = side == i64::from(human_side);
-            if !is_human && side != i64::from(opponent_side) {
-                return Err(invalid("trained challenge squad has an unknown side").into());
-            }
+            let is_human = squad["side"].as_i64() == Some(i64::from(human_side));
             squad["user_controlled"] = Value::Bool(is_human);
             squad["can_accept_input"] = Value::Bool(is_human);
             if is_human {
                 let id = squad["item_id"].as_i64()
                     .ok_or_else(|| invalid("trained challenge player squad has no ID"))?;
-                let members = squad["members"].as_array()
-                    .ok_or_else(|| invalid("trained challenge squad has no members"))?;
-                if members.is_empty() || !members.iter().all(|member|
-                    member.as_i64().is_some_and(|id| owned_ships.contains(&id))
-                ) {
-                    return Err(invalid("trained challenge player squad has an invalid roster").into());
-                }
                 human_squads.insert(id);
             } else {
                 let source = squad.as_object_mut().ok_or_else(||
@@ -461,9 +535,6 @@ impl PinnedTrainedGame {
                 source.remove("hotkey_number");
                 source.remove("original_squad_count");
             }
-        }
-        if human_squads.is_empty() {
-            return Err(invalid("trained challenge has no player-controlled squad").into());
         }
         scene["local_player_side"] = json!(human_side);
         // This is a genuine playable match with a selected model opponent,
@@ -481,9 +552,6 @@ impl PinnedTrainedGame {
         }
         let slots = level["model_slots"].as_object_mut()
             .ok_or_else(|| invalid("trained challenge source has no policy slots"))?;
-        if !slots.contains_key(&team.to_string()) {
-            return Err(invalid("trained challenge opponent has no original policy route").into());
-        }
         slots.insert(team.to_string(), json!(learner_slot));
         level.as_object_mut().ok_or_else(||
             invalid("trained challenge Level is not an object"))?.remove("groups");
