@@ -484,6 +484,8 @@ pub struct RemotePlayMeasurements {
     #[serde(default)]
     pub commander_paused_polls: u64,
     #[serde(default)]
+    pub paused_input_refresh_requests: u64,
+    #[serde(default)]
     pub spectator_paused_polls: u64,
     #[serde(default)]
     pub commander_step_requests: u64,
@@ -2218,8 +2220,18 @@ impl NativeRemotePlay {
         }
         let Some(peer) = self.peers.iter_mut()
             .find(|peer| peer.id == peer_id && peer.side.is_some()) else { return };
-        if result.is_ok() { self.measurements.orders_processed += 1; }
-        else { self.measurements.orders_rejected += 1; }
+        if result.is_ok() {
+            self.measurements.orders_processed += 1;
+            if request_id != 0 && !peer.closed && !self.pause_peers.is_empty() {
+                // Replies for recoverable games arrive here after commit.
+                // Publish the resulting orders at the same physical tick;
+                // the paused host must not wait for simulation to resume.
+                self.force_initial_state = true;
+                self.measurements.paused_input_refresh_requests += 1;
+            }
+        } else {
+            self.measurements.orders_rejected += 1;
+        }
         let reply = match result {
             Ok(feedback) => json!({
                 "kind": "input_result", "request_id": request_id,
