@@ -259,11 +259,45 @@ impl PinnedTrainedGame {
     fn rebase_for_archive(&self, run: &mut Value) -> io::Result<()> {
         rebase_source_files(run, &self.source)?;
         let manifest = text_field(run, "model_manifest")?;
-        if Path::new(manifest) != self.manifest ||
-            verified_file(manifest, &self.manifest_sha256)? != self.manifest
-        {
+        if Path::new(manifest) != self.manifest.as_path() {
             return Err(invalid("trained model manifest changed during arena selection"));
         }
+        Ok(())
+    }
+
+    fn archive_policy(&self, run: &mut Value, parent: &Path) -> Result<(), Box<dyn Error>> {
+        let started = std::time::Instant::now();
+        let bytes = fs::read(&self.manifest)?;
+        if !format!("{:x}", Sha256::digest(&bytes)).eq_ignore_ascii_case(&self.manifest_sha256) {
+            return Err(invalid("trained model manifest changed during arena selection").into());
+        }
+        let mut manifest: Value = serde_json::from_slice(&bytes)?;
+        let root = self.manifest.parent().ok_or_else(|| invalid("trained manifest has no directory"))?;
+        let models = manifest["models"].as_array_mut().filter(|models| !models.is_empty())
+            .ok_or_else(|| invalid("trained manifest has no model slots"))?;
+        let mut copied = HashSet::new();
+        for model in models {
+            let digest = text_field(model, "sha256")?;
+            if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(invalid("trained model slot has an invalid SHA-256 identity").into());
+            }
+            let filename = format!("replay-model-{}.model", digest.to_ascii_lowercase());
+            if copied.insert(filename.clone()) {
+                let source = super::resolve(root, Path::new(text_field(model, "path")?));
+                bees_host::checkpoint_file::persist_new_verified_copy(&parent.join(&filename), &source, digest)
+                    .map_err(|error| super::contextual("archive trained model checkpoint", error))?;
+            }
+            model["path"] = json!(filename);
+        }
+        let name = "replay-model-manifest.json";
+        super::persist_new_json(&parent.join(name), &manifest)
+            .map_err(|error| super::contextual("archive trained model manifest", error))?;
+        run["model_manifest"] = json!(name);
+        println!("{}", json!({
+            "kind": "native_trained_policy_archived", "checkpoint_files": copied.len(),
+            "source_manifest_sha256": self.manifest_sha256,
+            "copy_wall_seconds": started.elapsed().as_secs_f64(),
+        }));
         Ok(())
     }
 
@@ -438,6 +472,7 @@ impl PinnedTrainedGame {
         scene_out.sync_all()?;
         run["levels"][0]["scene"] = json!("replay-source-scene.json");
         self.archive_stage_assets(&mut run, parent)?;
+        self.archive_policy(&mut run, parent)?;
         let run_path = parent.join("replay-source-run.json");
         let mut run_out = fs::OpenOptions::new().create_new(true)
             .write(true).open(&run_path)?;
@@ -478,6 +513,7 @@ impl PinnedTrainedGame {
             level["scene"] = json!(filename);
         }
         self.archive_stage_assets(&mut archived_run, parent)?;
+        self.archive_policy(&mut archived_run, parent)?;
         let archived = parent.join("replay-source-run.json");
         let mut output = fs::OpenOptions::new().write(true).create_new(true)
             .open(&archived)?;

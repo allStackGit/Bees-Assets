@@ -362,12 +362,49 @@ pub fn persist_new_private_bytes(path: &Path, bytes: &[u8]) -> Result<(), Checkp
 fn persist_new_bytes_with_permissions(
     path: &Path, bytes: &[u8], private: bool,
 ) -> Result<(), CheckpointFileError> {
+    persist_new_file(path, private, |file| file.write_all(bytes))
+}
+
+/// Copy a large pinned asset using bounded memory. The destination is
+/// published only after the bytes written to disk match the expected hash.
+#[cfg(feature = "client")]
+pub fn persist_new_verified_copy(
+    path: &Path, source: &Path, sha256: &str,
+) -> Result<(), CheckpointFileError> {
+    use sha2::{Digest, Sha256};
+
+    if !fs::metadata(source)?.is_file() {
+        return Err(CheckpointFileError::InvalidPath);
+    }
+    let mut input = File::open(source)?;
+    if !input.metadata()?.is_file() {
+        return Err(CheckpointFileError::InvalidPath);
+    }
+    persist_new_file(path, false, |output| {
+        let mut hasher = Sha256::new();
+        let mut buffer = [0_u8; 64 * 1024];
+        loop {
+            let count = input.read(&mut buffer)?;
+            if count == 0 { break; }
+            hasher.update(&buffer[..count]);
+            output.write_all(&buffer[..count])?;
+        }
+        if !format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(sha256) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "copied asset differs from its SHA-256 identity"));
+        }
+        Ok(())
+    })
+}
+
+fn persist_new_file(
+    path: &Path, private: bool, write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<(), CheckpointFileError> {
     let target=canonical_writer_checkpoint_path(path.to_path_buf())?;
     let parent=target.parent().ok_or(CheckpointFileError::InvalidPath)?;
     let name=target.file_name().ok_or(CheckpointFileError::InvalidPath)?;
     let (temporary,mut file)=create_unique_temporary_file(parent, name, private)?;
     let result=(||->Result<(),CheckpointFileError>{
-        file.write_all(bytes)?;
+        write(&mut file)?;
         file.sync_all()?;
         drop(file);
         fs::hard_link(&temporary,&target)?;
