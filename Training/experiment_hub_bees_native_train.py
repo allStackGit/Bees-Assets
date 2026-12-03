@@ -1070,7 +1070,7 @@ def main():
         child_env.update({
             "BEES_HUB_WAN_STATUS_PATH": str(root/"wan-status.json"),
             "BEES_HUB_WAN_JOB_ID": job["job_id"],
-            "BEES_TRAINING_BUILD_ID": job["wan_release_sha256"],
+            "BEES_TRAINING_BUILD_ID": build,
             "BEES_TRAINING_RUN_ID": job["lineage_root_id"],
             "BEES_TRAINING_COMPATIBILITY_KEY": hashlib.sha256(
                 ("bees-native-wan-v1:" + build + ":" + trainer_hash +
@@ -1227,7 +1227,7 @@ def main():
             raise ValueError("Frozen Bees runtime lacks the isolated actor.")
         cpu_budget=job["cpu_quota"]
         actor_device=job["device"] if job.get("inference_device")=="learner" else "cpu"
-        threads=max(1,cpu_budget//(2*collectors)) if actor_device=="cpu" else 1
+        threads=min(64,max(1,cpu_budget//(2*collectors))) if actor_device=="cpu" else 1
         per,remainder=divmod(job["num_envs"],collectors)
         for index in range(collectors):
             envs=per+int(index<remainder)
