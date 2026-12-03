@@ -29,7 +29,7 @@ use super::codex::{native_codex, codex_lines};
 use super::minimap::MiniMapLayout;
 use super::software::{append_fleet_career, draw_manual_fire_cursor, draw_movement_marker, RemoteShipArt};
 use super::tactical_hud::{HudAction, HudRect, ACTIONS, CONTEXT_ATTACK_RADIUS_SQUARED,
-    DESTINATION_MARKER_RADIUS_PIXELS, battle_marker_color, shooting_hit, shooting_rect};
+    DESTINATION_MARKER_RADIUS_PIXELS, OBSTACLE_TARGET_TOLERANCE_PIXELS, battle_marker_color, shooting_hit, shooting_rect};
 use bees_hivemind::protocol::SHOOTING_STRATEGIES;
 use crate::game_audio::NativeGameAudio;
 use crate::remote_tls::{client_tls_from_environment, client_tls_from_file, RemoteSocket};
@@ -2353,19 +2353,22 @@ fn hit_with_tolerance<'a>(state: &'a Value, camera: NativeCamera, x: i32, y: i32
         return ship_hit;
     }
 
-    let pick_radius = if matches!(tolerance, HitTolerance::Exact) { 0.0 } else { 10.0 / ppu };
+    let pick_radius = if matches!(tolerance, HitTolerance::Exact) { 0.0 }
+        else { OBSTACLE_TARGET_TOLERANCE_PIXELS / ppu };
     let mut selected = None;
-    let mut nearest = (f32::INFINITY, i64::MAX);
+    let mut nearest = (true, f32::INFINITY, i64::MAX);
     for object in state["obstacles"].as_array().into_iter().flatten() {
         if !obstacle_filter(object) { continue; }
         let Some(point) = visual.position(object, 2, fraction) else { continue };
         let distance = (point - cursor).length_squared();
-        let key = (distance, object["id"].as_i64().unwrap_or(i64::MAX));
-        if key >= nearest { continue; }
-        let overlap = remote_primary_hull(object, point, visual.heading_for(object, 2, fraction))
-            .map_or_else(|| matches!(tolerance, HitTolerance::Screen) && distance < (18.0 / ppu).powi(2),
-                |hull| hull.overlaps_cursor(cursor, pick_radius));
-        if overlap {
+        let id = object["id"].as_i64().unwrap_or(i64::MAX);
+        if (false, distance, id) >= nearest { continue; }
+        let hull = remote_primary_hull(object, point, visual.heading_for(object, 2, fraction));
+        let exact = hull.as_ref().is_some_and(|hull| hull.overlaps_cursor(cursor, 0.0));
+        let overlap = exact || (pick_radius > 0.0 && hull.as_ref().map_or_else(
+            || distance < (18.0 / ppu).powi(2), |hull| hull.overlaps_cursor(cursor, pick_radius)));
+        let key = (!exact, distance, id);
+        if overlap && key < nearest {
             selected = Some(("obstacle", object));
             nearest = key;
         }

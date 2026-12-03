@@ -12,6 +12,7 @@ pub enum HudAction {
 }
 
 pub(super) const CONTEXT_ATTACK_RADIUS_SQUARED: f32 = 100.0;
+pub(super) const OBSTACLE_TARGET_TOLERANCE_PIXELS: f32 = 10.0;
 pub(super) const DESTINATION_MARKER_RADIUS_PIXELS: i32 = 3;
 
 /// World-anchored version of the source red Alarm Reaction panel and '!'.

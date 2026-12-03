@@ -3033,16 +3033,11 @@ impl NativeSoftwareRenderer {
             });
         }
         if !self.fog_visible_at(view, point) { return None; }
-        let radius = 5.0 / self.camera.pixels_per_unit;
-        let bounds = Aabb { min: point - Vec2::new(radius, radius),
-            max: point + Vec2::new(radius, radius) };
         if mode == Mode::Mining {
-            let id = view.combat.physics().obstacle_ids_overlapping_box(bounds).ok()?
-                .filter_map(|id| view.combat.mining_asteroid_position(id)
-                    .map(|position| ((position - point).length_squared(), id)))
-                .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))?.1;
-            return Some(Action::Mining { asteroid_id: id });
+            let radius = tactical_hud::OBSTACLE_TARGET_TOLERANCE_PIXELS / self.camera.pixels_per_unit;
+            return Some(Action::Mining { asteroid_id: self.pick_mining_asteroid(view, point, radius)? });
         }
+        let radius = 5.0 / self.camera.pixels_per_unit;
         let selected_side = self.selection.squads().first()
             .and_then(|owner| view.roster.get(*owner)).map(|squad| squad.side);
         let id = view.combat.render_ships()
@@ -3078,6 +3073,20 @@ impl NativeSoftwareRenderer {
         }
     }
 
+    fn pick_mining_asteroid(&self, view: &NativeRenderWorldView<'_>, point: Vec2, radius: f32) -> Option<i64> {
+        use bees_sim::obstacle::ObstacleKind;
+
+        view.combat.render_obstacles().filter_map(|(obstacle, body)| {
+            if obstacle.kind != ObstacleKind::MiningAsteroid { return None; }
+            let exact = body.primary_overlaps_circle(point, 0.0);
+            if !exact && (radius <= 0.0 || !body.primary_overlaps_circle(point, radius)) { return None; }
+            let position = view.combat.mining_asteroid_position(obstacle.entity_id)?;
+            self.fog_visible_at(view, position)
+                .then_some((!exact, (position - point).length_squared(), obstacle.entity_id))
+        }).min_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)))
+            .map(|(_, _, id)| id)
+    }
+
     /// A demolition objective is a real, destructible MapObject. Interpret
     /// a right-click on its collider as the standard point-fire action,
     /// instead of ordering selected attackers to drive into its hitbox.
@@ -3102,7 +3111,8 @@ impl NativeSoftwareRenderer {
         // omniscient objective lookup or a collider's empty AABB corners.
         if !self.fog_visible_at(view, point) ||
             !self.fog_visible_at(view, body.pose.position) ||
-            !body.primary_overlaps_circle(point, 10.0 / self.camera.pixels_per_unit)
+            !body.primary_overlaps_circle(point,
+                tactical_hud::OBSTACLE_TARGET_TOLERANCE_PIXELS / self.camera.pixels_per_unit)
         {
             return None;
         }
@@ -3117,7 +3127,6 @@ impl NativeSoftwareRenderer {
     ) -> Option<bees_gameplay::player_inputs::NativePlayerSupportAction> {
         use bees_gameplay::player_inputs::NativePlayerSupportAction as Action;
         use bees_sim::combat_world::{BEEHIVE_TYPE, WARP_GATE_TYPE};
-        use bees_sim::obstacle::ObstacleKind;
 
         if !point.is_finite() || !self.fog_visible_at(view, point) { return None; }
         let side = view.roster.get(*self.selection.squads().first()?)?.side;
@@ -3156,14 +3165,7 @@ impl NativeSoftwareRenderer {
             return Some(Action::Attack { target: view.roster.owning_squad(id)? });
         }
 
-        view.combat.render_obstacles().filter_map(|(obstacle, body)| {
-            if obstacle.kind != ObstacleKind::MiningAsteroid ||
-                !body.primary_overlaps_circle(point, 0.0) { return None; }
-            let position = view.combat.mining_asteroid_position(obstacle.entity_id)?;
-            self.fog_visible_at(view, position)
-                .then_some(((position - point).length_squared(), obstacle.entity_id))
-        }).min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
-            .map(|(_, asteroid_id)| Action::Mining { asteroid_id })
+        self.pick_mining_asteroid(view, point, 0.0).map(|asteroid_id| Action::Mining { asteroid_id })
     }
 
     /// Multiplayer's host-filtered projection uses exactly the same
