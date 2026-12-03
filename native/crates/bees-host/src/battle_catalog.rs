@@ -301,6 +301,17 @@ pub(crate) fn pluto_evacuation_reward_count(ship_type: u8, evacuated: u32) -> u3
     }
 }
 
+pub(super) fn neptune_salvage_minerals(
+    fleet: &[CampaignFleetShipOutcome], player_side: i32,
+) -> io::Result<u64> {
+    fleet.iter().filter(|ship| ship.side == 3 - player_side && ship.is_dead == Some(false))
+        .try_fold(0_u64, |total, ship| {
+            let mined = u64::try_from(ship.minerals_mined_this_level)
+                .map_err(|_| invalid("negative Neptune enemy mineral credit"))?;
+            total.checked_add(mined).ok_or_else(|| invalid("Neptune enemy mineral credit overflow"))
+        })
+}
+
 impl Mission {
     pub fn has_outcome_alternatives(&self) -> bool {
         !self.unlock_if_any.is_empty()
@@ -3067,17 +3078,12 @@ impl BattleCatalog {
                 if let Some(prices) = mission.defeat_salvage_prices {
                     let ledger = campaign_fleet.as_deref().ok_or_else(||
                         invalid("Neptune defeat salvage requires real FleetShip receipts"))?;
-                    let mined = ledger.iter().filter(|ship|
-                        ship.side == 3 - mission.player_side &&
-                        ship.is_dead == Some(false)
-                    ).try_fold(0_u64, |total, ship| {
-                        total.checked_add(ship.minerals_mined_this_level as u64)
-                            .ok_or_else(|| invalid("Neptune enemy mineral credit overflow"))
-                    })?;
                     let mut remaining = if outcome.winner_side != mission.player_side {
-                        mined
+                        neptune_salvage_minerals(ledger, mission.player_side)?
                     } else { 0 };
                     let mut received = outcome.defeat_salvage_ships.iter();
+                    let deployed_ids = ledger.iter().map(|ship| ship.fleet_ship_id)
+                        .collect::<HashSet<_>>();
                     let mut previous_id = progress.highest_fleet_id();
                     for (kind, price) in [(3_u8, prices[0]), (16, prices[1]), (15, prices[2])] {
                         let count = remaining / price;
@@ -3090,6 +3096,7 @@ impl BattleCatalog {
                                 invalid("Neptune salvage omitted a mined FleetShip"))?;
                             if ship.ship_type != kind || ship.price_tsv != price ||
                                 ship.saved_squad_id != 0 || ship.fleet_ship_id <= previous_id ||
+                                deployed_ids.contains(&ship.fleet_ship_id) ||
                                 progress.fleet.contains_key(&ship.fleet_ship_id) ||
                                 progress.authored_roster.contains_key(&ship.fleet_ship_id)
                             {

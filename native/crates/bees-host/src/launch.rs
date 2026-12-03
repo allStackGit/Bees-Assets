@@ -4897,11 +4897,29 @@ fn launch_catalog_battle(
     // rewards; a recovered defeat may not allocate against newer progress.
     let defeat_salvage_first_id = entry.mission.as_ref()
         .filter(|mission| mission.defeat_salvage_prices.is_some())
-        .map(|_| {
-            progress.highest_fleet_id()
-                .max(grants.iter().map(|ship| ship.fleet_ship_id).max().unwrap_or(0))
-                .checked_add(1).ok_or_else(||
-                    invalid("Neptune salvage FleetShip identities exhausted"))
+        .map(|mission| -> Result<i64, Box<dyn Error>> {
+            let last_grant = grants.last().map(|ship| ship.fleet_ship_id);
+            let same_player_side = catalog.battles.iter().filter_map(|entry| entry.mission.as_ref())
+                .all(|entry| entry.player_side == mission.player_side);
+            let authored_ceiling = match last_grant {
+                // Victory-grant preflight already checked all configurations
+                // for this side, including authored enemy FleetShips.
+                Some(id) if same_player_side => id,
+                _ => {
+                    let mut ceiling = 0;
+                    for entry in catalog.battles.iter().filter(|entry| entry.mission.is_some()) {
+                        for config in entry.configurations() {
+                            let scene = load_native_fleet_edit_scene(&resolve(catalog_root, config))?;
+                            ceiling = ceiling.max(highest_authored_fleet_id(&scene));
+                        }
+                    }
+                    ceiling
+                }
+            };
+            let first = progress.highest_fleet_id().max(authored_ceiling)
+                .max(last_grant.unwrap_or(0)).checked_add(1).ok_or_else(||
+                    invalid("Neptune salvage FleetShip identities exhausted"))?;
+            Ok(first)
         }).transpose()?;
     let codex_known = catalog.codex_known_types(&progress);
     let fleet_inspection = entry.mission.as_ref()
@@ -5090,6 +5108,13 @@ fn plan_native_victory_grants(
             .ok_or_else(|| invalid("victory FleetShip identities exhausted"))?;
     }
     Ok(grants)
+}
+
+fn highest_authored_fleet_id(scene: &NativePhysicalScene) -> i64 {
+    scene.entities.iter().filter_map(|entity| match entity {
+        NativeAuthoredEntity::Ship(ship) => ship.fleet_ship_id,
+        _ => None,
+    }).max().unwrap_or(0)
 }
 
 /// Verify that every authored route for the player's campaign can
@@ -5684,13 +5709,7 @@ fn preflight_native_fleet_edit_with_squads_and_tactics(
             let mut source = source_archetypes.clone();
             // Purchase and victory-grant FleetShip IDs remain unique across
             // replayable completed missions and alternate victory routes.
-            for entity in &source.entities {
-                if let NativeAuthoredEntity::Ship(ship) = entity {
-                    if let Some(id) = ship.fleet_ship_id {
-                        highest_fleet_id = highest_fleet_id.max(id);
-                    }
-                }
-            }
+            highest_fleet_id = highest_fleet_id.max(highest_authored_fleet_id(&source));
             // The authoritative scene installer checks both SavedSquad
             // identity collisions and actual source template availability.
             let mut projected_squads = progress.created_squads_for_side(side);
@@ -16595,23 +16614,17 @@ fn run_battle(
     if let (Some(mission), Some(outcome)) = (mission, campaign_outcome.as_mut()) {
         if let Some(prices) = mission.defeat_salvage_prices {
             if outcome.winner_side != mission.player_side {
-                let state = &host.simulation().world(0)
-                    .ok_or_else(|| invalid("Neptune salvage World unavailable"))?.state;
-                let mut mined = 0_u64;
-                for ship in state.combat.ships() {
-                    if ship.side != 3 - mission.player_side ||
-                        state.metadata.fleet.was_killed(ship.entity_id) {
-                        continue;
-                    }
-                    let Some(fleet) = state.metadata.fleet.get(ship.entity_id) else { continue };
-                    if !fleet.has_persistent_fleet_value { continue; }
-                    mined = mined.checked_add(
-                        u64::try_from(fleet.minerals_mined_this_level)
-                            .map_err(|_| invalid("negative Neptune mining credit"))?
-                    ).ok_or_else(|| invalid("Neptune mining credit overflow"))?;
-                }
-                let mut next_id = mission.defeat_salvage_first_id
-                    .ok_or_else(|| invalid("Neptune salvage has no frozen FleetShip ID"))?;
+                let fleet = campaign_fleet.as_deref()
+                    .ok_or_else(|| invalid("Neptune salvage needs the terminal FleetShip ledger"))?;
+                let mut mined = battle_catalog::neptune_salvage_minerals(fleet, mission.player_side)?;
+                let first_id = mission.defeat_salvage_first_id.filter(|id| *id > 0)
+                    .ok_or_else(|| invalid("Neptune salvage has no valid frozen FleetShip ID"))?;
+                // Older interrupted battles reserved against career history
+                // alone. Their terminal fleet still gives an exact lower
+                // bound that avoids reviving a deployed ship under its ID.
+                let last_deployed_id = fleet.last()
+                    .map_or(0, |ship| ship.fleet_ship_id);
+                let mut last_id = (first_id - 1).max(last_deployed_id);
                 for (ship_type, price) in [(3_u8, prices[0]), (16, prices[1]), (15, prices[2])] {
                     if price == 0 { return Err(invalid("Neptune salvage TSV must be positive").into()); }
                     let count = mined / price;
@@ -16623,12 +16636,12 @@ fn run_battle(
                         return Err(invalid("Neptune salvage exceeds bounded reserve size").into());
                     }
                     for _ in 0..count {
+                        last_id = last_id.checked_add(1).ok_or_else(||
+                            invalid("Neptune salvage FleetShip IDs exhausted"))?;
                         outcome.defeat_salvage_ships.push(NativePurchasedShip {
-                            fleet_ship_id: next_id, saved_squad_id: 0,
+                            fleet_ship_id: last_id, saved_squad_id: 0,
                             ship_type, price_tsv: price,
                         });
-                        next_id = next_id.checked_add(1).ok_or_else(||
-                            invalid("Neptune salvage FleetShip IDs exhausted"))?;
                     }
                 }
             }
