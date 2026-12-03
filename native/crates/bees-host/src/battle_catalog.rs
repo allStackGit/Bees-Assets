@@ -506,6 +506,15 @@ pub(super) struct CampaignCasualtyRefill {
     pub fleet_ship_id: i64,
     pub casualty_fleet_ship_id: i64,
     pub destination_saved_squad_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formation_offset: Option<[f32; 2]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CampaignCasualtySlot {
+    pub saved_squad_id: i64,
+    pub offset: [f32; 2],
 }
 
 impl CampaignSquadRetirementWithReserve {
@@ -536,6 +545,9 @@ impl CampaignSquadRetirementWithReserve {
                 progress.created_squads.iter().any(|squad|
                     squad.saved_squad_id == destination && squad.side != self.side) ||
                 casualty_squad.is_some_and(|squad| squad != destination) ||
+                refill.formation_offset.is_some_and(|offset|
+                    progress.fleet.get(&casualty_id).and_then(|fleet| fleet.casualty_slot) !=
+                        Some(CampaignCasualtySlot { saved_squad_id: destination, offset })) ||
                 destinations.insert(fleet_id, destination).is_some()
             {
                 return Err(invalid("SavedSquad retirement has an invalid casualty replacement"));
@@ -675,6 +687,7 @@ struct FleetProgress {
     battles_won: u64,
     minerals_mined: u64,
     is_dead: bool,
+    casualty_slot: Option<CampaignCasualtySlot>,
     loss_history_complete: bool,
     combat: NativeFleetCombatStats,
     combat_history_complete: bool,
@@ -778,6 +791,7 @@ impl CampaignProgress<'_> {
                 battles_won: ship.won,
                 minerals_mined: ship.minerals,
                 is_dead: ship.dead == 1,
+                casualty_slot: None,
                 loss_history_complete: true,
                 combat_history_complete: true,
                 special_history_complete: ship.fought == 0,
@@ -1058,6 +1072,21 @@ impl CampaignProgress<'_> {
                 .map(|(_, ship)| ship.ship_type))
             .or_else(|| self.authored_roster.get(&fleet_ship_id)
                 .and_then(|owner| owner.ship_type))
+    }
+
+    pub(super) fn recorded_casualty_slots(&self, side: i32)
+        -> impl Iterator<Item = (i64, u8, CampaignCasualtySlot)> + '_
+    {
+        self.fleet.iter().filter_map(move |(&id, ship)| {
+            if ship.side != side || !ship.is_dead || self.casualty_was_refilled(id) {
+                return None;
+            }
+            let slot = ship.casualty_slot?;
+            let current = self.authored_current_squad(id)
+                .or_else(|| self.purchased_ship(id).map(|(_, ship)| ship.saved_squad_id));
+            if current.is_some_and(|squad| squad != slot.saved_squad_id) { return None; }
+            Some((id, self.known_fleet_ship_type(id)?, slot))
+        })
     }
 
     pub(super) fn casualty_was_refilled(&self, fleet_ship_id: i64) -> bool {
@@ -2996,6 +3025,8 @@ impl BattleCatalog {
                 #[serde(default)]
                 campaign_squads: Option<Vec<super::CampaignSquadOutcome>>,
                 #[serde(default)]
+                campaign_casualty_slots: HashMap<i64, CampaignCasualtySlot>,
+                #[serde(default)]
                 campaign_banked_minerals: Option<u64>,
                 /// Older campaign receipts had no event-based score.
                 #[serde(default)]
@@ -3016,7 +3047,7 @@ impl BattleCatalog {
             let Ok(Summary {
                 kind, failed_window, cleanup_errors, user_closed,
                 campaign_outcome: Some(outcome), campaign_fleet,
-                campaign_squads, campaign_banked_minerals,
+                campaign_squads, mut campaign_casualty_slots, campaign_banked_minerals,
                 campaign_score_delta, player_score, player_match_counts,
             }) = serde_json::from_slice(&bytes) else { return Ok(()) };
             if outcome.campaign_id != *campaign { return Ok(()); }
@@ -3272,6 +3303,7 @@ impl BattleCatalog {
                         progress.bank_history_complete = false;
                     }
                 }
+                let mut squads_with_losses = HashSet::new();
                 if let Some(squads) = campaign_squads.filter(|squads| {
                     let mut seen = HashSet::new();
                     squads.iter().all(|squad| {
@@ -3281,6 +3313,9 @@ impl BattleCatalog {
                     })
                 }) {
                     for squad in squads {
+                        if squad.side == mission.player_side && squad.ships_lost > 0 {
+                            squads_with_losses.insert(squad.saved_squad_id);
+                        }
                         let career = progress.squads.entry(squad.saved_squad_id).or_insert_with(||
                             SquadProgress { side: squad.side, ..SquadProgress::default() }
                         );
@@ -3366,6 +3401,16 @@ impl BattleCatalog {
                             fleet.special_history_complete = false;
                             fleet.combat.source_kills = None;
                         }
+                        if let Some(slot) = campaign_casualty_slots.remove(&ship.fleet_ship_id) {
+                            if !mission.persist_fleet_losses || ship.side != mission.player_side ||
+                                ship.is_dead != Some(true) || ship.ship_type.is_none() ||
+                                !squads_with_losses.contains(&slot.saved_squad_id) ||
+                                !slot.offset.iter().all(|coord| coord.is_finite())
+                            {
+                                return Err(invalid("campaign casualty slot lacks a matching recorded loss"));
+                            }
+                            fleet.casualty_slot.get_or_insert(slot);
+                        }
                         if let Some(dead) = ship.is_dead {
                             fleet.is_dead |= dead;
                         } else {
@@ -3391,6 +3436,9 @@ impl BattleCatalog {
                     // Pre-fleet-receipt runs still unlock missions, but do
                     // not invent fleet statistics for unavailable history.
                     progress.battles_without_fleet_data += 1;
+                }
+                if !campaign_casualty_slots.is_empty() {
+                    return Err(invalid("campaign casualty slot names an unrecorded FleetShip"));
                 }
                 // Neptune's source ending can permanently sacrifice all
                 // Factories even when some were in reserve and never

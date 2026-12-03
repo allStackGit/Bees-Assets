@@ -1500,7 +1500,7 @@ pub struct NativePhysicalScene {
     /// and projectile collision remain owned by the canonical combat body.
     source_static_discovery_values: HashMap<i64, i32>,
     source_formation: HashMap<i64, NativeSourceFormation>,
-    campaign_casualty_refill_slots: HashMap<(i64, i64), i64>,
+    campaign_casualty_refill_slots: HashMap<(i64, i64), (i64, Option<[f32; 2]>)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2987,7 +2987,7 @@ impl NativePhysicalScene {
     /// Resolve a destination's current physical anchor, or its immutable
     /// route-specific source anchor if the SavedSquad has become vacant.
     /// Only a genuinely new squad falls back to the faction's Stage home.
-    fn campaign_squad_anchor(&self, source: &Self, index: usize, side: i32)
+    pub fn campaign_squad_anchor(&self, source: &Self, index: usize, side: i32)
         -> Result<(Vec2, Vec2), NativeSnapshotError>
     {
         let invalid = NativeSnapshotError::InvalidNativeLayout;
@@ -3018,26 +3018,32 @@ impl NativePhysicalScene {
     }
 
     pub fn set_campaign_casualty_refill_slots(
-        &mut self, refills: impl Iterator<Item = (i64, i64, i64)>,
+        &mut self, refills: impl Iterator<Item = (i64, i64, i64, Option<[f32; 2]>)>,
     ) {
-        self.campaign_casualty_refill_slots = refills.map(|(ship, squad, casualty)|
-            ((ship, squad), casualty)).collect();
+        self.campaign_casualty_refill_slots = refills.map(|(ship, squad, casualty, offset)|
+            ((ship, squad), (casualty, offset))).collect();
     }
 
     fn campaign_casualty_refill_slot(
         &self, fleet_ship_id: i64, owner: usize, ship_type: u8, permanently_lost: &HashSet<i64>,
+        (anchor_position, anchor_offset): (Vec2, Vec2),
     ) -> Option<(i64, Vec2, Vec2)> {
         let squad = &self.source_squads[owner];
-        let casualty = self.campaign_casualty_refill_slots.get(&(fleet_ship_id, squad.saved_squad_id?))?;
-        if !permanently_lost.contains(casualty) { return None; }
+        let &(casualty, offset) =
+            self.campaign_casualty_refill_slots.get(&(fleet_ship_id, squad.saved_squad_id?))?;
+        if !permanently_lost.contains(&casualty) { return None; }
         self.entities.iter().find_map(|entity| match entity {
             NativeAuthoredEntity::Ship(ship) if ship.ship_type == ship_type &&
-                ship.fleet_ship_id == Some(*casualty) && squad.members.contains(&ship.entity_id) &&
+                ship.fleet_ship_id == Some(casualty) && squad.members.contains(&ship.entity_id) &&
                 self.fleet.get(ship.entity_id).is_some_and(|hull| hull.has_persistent_fleet_value) =>
             {
-                Some((ship.entity_id, ship.motion.position, self.authored_formation_offset(ship.entity_id)?))
+                Some((casualty, ship.motion.position, self.authored_formation_offset(ship.entity_id)?))
             }
             _ => None,
+        }).or_else(|| {
+            let [x, y] = offset?;
+            let slot = Vec2::new(x, y);
+            Some((casualty, anchor_position + (slot - anchor_offset), slot))
         })
     }
 
@@ -3191,21 +3197,22 @@ impl NativePhysicalScene {
             // rather than assigning an unrelated new formation position.
             let refill_slot = self.campaign_casualty_refill_slot(
                 purchase.fleet_ship_id, owner, purchase.ship_type, permanently_lost,
+                (anchor_position, anchor_offset),
             ).filter(|(id, _, _)| !filled_casualty_slots.contains(id));
             let casualty_slot = self.source_squads[owner].members.iter()
-                .filter(|id| !filled_casualty_slots.contains(*id))
                 .find_map(|&id| {
                     let ship = self.entities.iter().find_map(|entity| match entity {
                         NativeAuthoredEntity::Ship(ship) if ship.entity_id == id =>
                             Some(ship),
                         _ => None,
                     })?;
+                    let fleet_id = ship.fleet_ship_id?;
                     if ship.ship_type != purchase.ship_type ||
-                        !ship.fleet_ship_id
-                            .is_some_and(|fleet_id| permanently_lost.contains(&fleet_id))
+                        !permanently_lost.contains(&fleet_id) ||
+                        filled_casualty_slots.contains(&fleet_id)
                     { return None; }
                     let offset = self.source_formation.get(&id)?.offset;
-                    Some((id, ship.motion.position, offset))
+                    Some((fleet_id, ship.motion.position, offset))
                 });
             let radius = |ship: &NativeAuthoredShip|
                 ship.game_movement.half_width.max(ship.game_movement.half_height).max(1.0);
@@ -3724,8 +3731,9 @@ impl NativePhysicalScene {
                             _ => false,
                         })
                 });
-                let refill = self.campaign_casualty_refill_slot(fleet_id, index, ship_type, permanently_lost)
-                    .filter(|&(_, position, _)| clear(position - parent_position));
+                let refill = self.campaign_casualty_refill_slot(
+                    fleet_id, index, ship_type, permanently_lost, (anchor_position, anchor_offset),
+                ).filter(|&(_, position, _)| clear(position - parent_position));
                 let mut translation = refill.map(|(_, position, _)| position - parent_position);
                 if translation.is_none() {
                     'candidate: for ring in 1_i32..=32 {

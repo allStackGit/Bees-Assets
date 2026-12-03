@@ -5373,7 +5373,8 @@ fn apply_casualty_refill_slots<'a>(
     refills: impl Iterator<Item = &'a battle_catalog::CampaignCasualtyRefill>,
 ) {
     source.set_campaign_casualty_refill_slots(refills.map(|refill|
-        (refill.fleet_ship_id, refill.destination_saved_squad_id, refill.casualty_fleet_ship_id)));
+        (refill.fleet_ship_id, refill.destination_saved_squad_id,
+            refill.casualty_fleet_ship_id, refill.formation_offset)));
 }
 
 fn compose_campaign_player_fleet(
@@ -6815,36 +6816,69 @@ fn plan_campaign_casualty_refills(
     let occupied = hulls.values().filter(|ship| {
         !ship.vitals.is_dead() && ship.fleet_ship_id.is_none_or(|id| !dead.contains(&id))
     }).map(|ship| ship.motion.position).collect::<Vec<_>>();
+    struct Vacancy {
+        fleet_ship_id: i64,
+        squad_id: i64,
+        ship_type: u8,
+        offset: Option<[f32; 2]>,
+        position: Vec2,
+    }
+    let mut recorded = progress.recorded_casualty_slots(side).collect::<Vec<_>>();
+    recorded.sort_unstable_by_key(|&(id, _, slot)| (slot.saved_squad_id, id));
     let mut slots = Vec::new();
-    for squad in &scene.source_squads {
+    for (index, squad) in scene.source_squads.iter().enumerate() {
         let Some(destination) = squad.saved_squad_id.filter(|id|
             *id != retiring && !progress.is_retired_saved_squad(*id))
             else { continue };
         if squad.side != side || !squad.player_permissions.user_controlled { continue; }
+        let mut authored_casualties = HashSet::new();
         for member in &squad.members {
             let Some(ship) = hulls.get(member) else { continue };
             let Some(id) = ship.fleet_ship_id else { continue };
             if dead.contains(&id) && !progress.casualty_was_refilled(id) &&
                 progress.authored_current_squad(id).is_none_or(|owner| owner == destination) &&
                 progress.known_fleet_ship_type(id) == Some(ship.ship_type) &&
-                scene.fleet.get(*member).is_some_and(|hull| hull.has_persistent_fleet_value) &&
-                !occupied.iter().any(|&position|
-                    (position - ship.motion.position).length_squared() < 0.01)
+                scene.fleet.get(*member).is_some_and(|hull| hull.has_persistent_fleet_value)
             {
-                slots.push((id, destination, ship.ship_type));
+                authored_casualties.insert(id);
+                slots.push(Vacancy {
+                    fleet_ship_id: id, squad_id: destination, ship_type: ship.ship_type,
+                    offset: None, position: ship.motion.position,
+                });
+            }
+        }
+        let recorded_for_squad = recorded.iter().filter(|(id, _, slot)|
+            slot.saved_squad_id == destination && !authored_casualties.contains(id));
+        let mut recorded_for_squad = recorded_for_squad.peekable();
+        if recorded_for_squad.peek().is_some() {
+            let (anchor, anchor_offset) = scene.campaign_squad_anchor(&archetypes, index, side)
+                .map_err(|error| contextual("recorded casualty SavedSquad anchor", error))?;
+            for &(id, ship_type, slot) in recorded_for_squad {
+                let position = anchor + (vec2(slot.offset) - anchor_offset);
+                slots.push(Vacancy {
+                    fleet_ship_id: id, squad_id: destination, ship_type,
+                    offset: Some(slot.offset), position,
+                });
             }
         }
     }
+    slots.retain(|slot| !occupied.iter().any(|&position|
+        (position - slot.position).length_squared() < 0.01));
     if slots.is_empty() { return Ok(Vec::new()); }
     let common_destinations = authored_menu_fleet(catalog, root, progress).destinations.into_iter()
         .filter_map(|(owner, id)| (owner == side).then_some(id)).collect::<HashSet<_>>();
-    slots.retain(|&(_, destination, _)| common_destinations.contains(&destination));
+    slots.retain(|slot| common_destinations.contains(&slot.squad_id));
     let mut refills = Vec::new();
     for (fleet_ship_id, kind) in released {
-        let Some(index) = slots.iter().position(|(_, _, slot_kind)| *slot_kind == kind) else { continue };
-        let (casualty_fleet_ship_id, destination_saved_squad_id, _) = slots.remove(index);
+        let Some(index) = slots.iter().position(|slot| slot.ship_type == kind) else { continue };
+        let slot = slots.remove(index);
+        // Later acquisitions can have died at the same physical slot.
+        // One release can consume that vacancy once.
+        slots.retain(|other| other.fleet_ship_id != slot.fleet_ship_id &&
+            (other.position - slot.position).length_squared() >= 0.01);
         refills.push(battle_catalog::CampaignCasualtyRefill {
-            fleet_ship_id, casualty_fleet_ship_id, destination_saved_squad_id,
+            fleet_ship_id, casualty_fleet_ship_id: slot.fleet_ship_id,
+            destination_saved_squad_id: slot.squad_id, formation_offset: slot.offset,
         });
     }
     Ok(refills)
@@ -13268,6 +13302,7 @@ fn run_battle(
     let mut recycled_template_clone_count = 0_u64;
     let mut recycled_template_clone_wall = std::time::Duration::ZERO;
     let mut saved_squad_sources = Vec::new();
+    let mut starting_fleet_slots = HashMap::new();
     let mut source_supply_capacity_reports = Vec::new();
     let single_level = config.levels.len() == 1;
     let offline_single_battle = single_level && config.episodes_per_world == 1 &&
@@ -13497,6 +13532,31 @@ fn run_battle(
                     "native_scene_waves_retired": authored_waves,
                     "native_scene_queues_retired": authored_queues,
                 }));
+            }
+        }
+        // Capture slots in the same coordinate frame used to restore
+        // FleetShips. The final tactics pass can translate or reshape them.
+        if let Some(mission) = mission.filter(|mission|
+            mission.record_fleet_stats && mission.lost_fleet_ids.is_some())
+        {
+            let owners = source.source_squads.iter().filter(|squad|
+                squad.side == mission.player_side && squad.player_permissions.user_controlled)
+                .filter_map(|squad| Some((squad.saved_squad_id?, &squad.members)))
+                .flat_map(|(saved, members)| members.iter().map(move |&id| (id, saved)))
+                .collect::<HashMap<_, _>>();
+            for entity in &source.entities {
+                let NativeAuthoredEntity::Ship(ship) = entity else { continue };
+                let Some(&saved_squad_id) = owners.get(&ship.entity_id) else { continue };
+                if !source.fleet.get(ship.entity_id)
+                    .is_some_and(|fleet| fleet.has_persistent_fleet_value)
+                { continue; }
+                if let (Some(fleet_ship_id), Some(offset)) = (ship.fleet_ship_id,
+                    source.authored_formation_offset(ship.entity_id))
+                {
+                    starting_fleet_slots.insert(fleet_ship_id, battle_catalog::CampaignCasualtySlot {
+                        saved_squad_id, offset: [offset.x, offset.y],
+                    });
+                }
             }
         }
         // Speed matching must use the FINAL surviving and purchased roster.
@@ -16802,6 +16862,7 @@ fn run_battle(
             outcome.banks_minerals(mission.bank_player_minerals, mission.bank_on_finished))
         .map(|(mission, _)| mission.player_side);
     let mut banked_minerals = 0_u64;
+    let mut campaign_casualty_slots = BTreeMap::new();
     let campaign_fleet = if campaign_outcome.is_some() &&
         mission.is_some_and(|value| value.record_fleet_stats || value.bank_player_minerals)
     {
@@ -16826,6 +16887,11 @@ fn run_battle(
                 ).ok_or_else(|| invalid("banked campaign mineral overflow"))?;
             }
             if record_fleet_stats {
+                if killed {
+                    if let Some(slot) = starting_fleet_slots.get(&fleet_ship_id) {
+                        campaign_casualty_slots.insert(fleet_ship_id, *slot);
+                    }
+                }
                 fleet.push(CampaignFleetShipOutcome {
                     fleet_ship_id, side: ship.side,
                     ship_type: Some(ship.ship_type),
@@ -17401,6 +17467,10 @@ fn run_battle(
         ).collect::<Vec<_>>());
     }
 
+    if !campaign_casualty_slots.is_empty() {
+        final_summary["campaign_casualty_slots"] = serde_json::to_value(campaign_casualty_slots)?;
+    }
+
     println!("{final_summary}");
     #[cfg(feature = "client")]
     if let Some(client) = &client {
@@ -17548,9 +17618,11 @@ fn run_battle(
                     let side_identity_matches =
                         committed.get("remote_authorized_sides").is_none_or(|sides|
                             Some(sides) == final_summary.get("remote_authorized_sides"));
+                    let casualty_slots_match = committed.get("campaign_casualty_slots")
+                        .is_none_or(|slots| Some(slots) == final_summary.get("campaign_casualty_slots"));
                     if FIELDS.iter().any(|&field|
                         committed.get(field) != final_summary.get(field)) ||
-                        !side_identity_matches ||
+                        !side_identity_matches || !casualty_slots_match ||
                         committed["kind"] != "run_final" ||
                         !committed["failed_window"].is_null() ||
                         committed["cleanup_errors"] != json!([]) ||
