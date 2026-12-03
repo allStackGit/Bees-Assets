@@ -330,7 +330,7 @@ def evaluate_case(task):
 def run_external(job_file, workers):
     """One independently leased Docker invocation owns one queued candidate."""
     from experiment_hub_bees_native_train import inspect_job, evaluation_cases, MATCH_SHARDS_PER_CASE
-    job = inspect_job(job_file)
+    job = inspect_job(job_file, evaluation_only=True)
     if not job.get("evaluation_schedule", {}).get("external", False):
         raise ValueError("This job did not authorize independent checkpoint evaluation.")
     groups = len(evaluation_cases(job)) * min(MATCH_SHARDS_PER_CASE, job["evaluation_matches"])
@@ -368,7 +368,7 @@ def evaluate_pending(job_file, workers=1):
     from bees_unity_worker_runtime import StagedUnityPlayer
     from bees_unity_port_reservation import reserve_base_port
 
-    job = inspect_job(job_file)
+    job = inspect_job(job_file, evaluation_only=True)
     schedule = job.get("evaluation_schedule")
     if schedule is None:
         raise ValueError("Checkpoint evaluator is not authorized by this job.")

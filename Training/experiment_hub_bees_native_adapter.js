@@ -439,8 +439,8 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             ...(key?{wan_key_fingerprint:key.fingerprint,
                 wan_release_sha256:approved.wan_release_sha256}:{}),
             fields:[...DESIGN_FIELDS,...hyperFields,...(localCollectorPipeline?[
-                {key:'local_collectors',label:'Isolated local collector processes (0 = inline)',
-                    section:'environment',type:'integer',default:0,min:0,max:8},
+                {key:'local_collectors',label:'Local collector processes (-1 = automatic, 0 = inline)',
+                    section:'environment',type:'integer',default:-1,min:-1,max:8},
                 {key:'inference_device',label:'Policy inference device',
                     section:'training',type:'enum',default:'auto',options:['auto','learner','cpu','separate']},
                 {key:'max_policy_lag',label:'Maximum collector policy lag',
@@ -732,7 +732,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                     cpu_threads:Math.max(1,Math.min(2,context.cpu_quota)),
                     // Only the co-located Linux coordinator currently owns
                     // independent evaluator capacity and frozen local artifacts.
-                    ...(docker&&frozen.wanActors===0&&
+                    ...(docker&&(frozen.wanActors===0||fs.readFileSync(runner,'utf8').includes('WAN_EXTERNAL_EVALUATION = True'))&&
                         fs.existsSync(path.join(path.dirname(worker),'bees-training-settings.json'))&&
                         fs.readFileSync(runner,'utf8').includes('EXTERNAL_CHECKPOINT_EVALUATION = True')&&
                         /^http:\/\/(?:127\.0\.0\.1|localhost):7149\/?$/.test(

@@ -108,7 +108,7 @@ function frozenJob(o,target,job) {
     const input=path.join(root,'job.json');
     const frozen=readJson(input,65536);
     if(frozen.evaluation_schedule?.external!==true)return null;
-    if(frozen.schema_version!==2||frozen.job_id!==job.id||frozen.output_root!==root||
+    if(![2,3].includes(frozen.schema_version)||frozen.job_id!==job.id||frozen.output_root!==root||
         frozen.runtime_version!==job.frozen_parameters?.runtime_version||
         frozen.game_sha256!==job.frozen_parameters?.worker_sha256||
         frozen.game_payload_sha256!==job.frozen_parameters?.worker_payload_sha256||
@@ -157,6 +157,10 @@ function frozenJob(o,target,job) {
             fs.statSync(file).size!==entry.size||fileHash(file)!==entry.sha256)
             throw Error('Independent Bees evaluator runtime content changed: '+entry.path);
     }
+    if(frozen.schema_version===3&&(!fs.readFileSync(runner,'utf8').includes('WAN_EXTERNAL_EVALUATION = True')||
+        frozen.wan_release_sha256!==job.frozen_parameters?.wan_release_sha256||
+        frozen.wan_key_fingerprint!==job.frozen_parameters?.wan_key_fingerprint))
+        throw Error('Independent WAN evaluation lacks its frozen runtime identity.');
     const script=path.join(runtime,'bees_hub_checkpoint_evaluation.py');
     if(!names.has(path.basename(script)))throw Error('Pinned evaluator script is missing.');
     const cases=casesFor(frozen).length;

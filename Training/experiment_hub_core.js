@@ -594,6 +594,28 @@ function tinyBrainsDesignParameters(parameters) {
 // Validate the persisted capability pin at configuration save and job freeze,
 // not only during placement. A stale Design page must not queue jobs that can
 // never be admitted by a worker supporting the requested PPO overrides.
+function resolveBeesResources(parameters,resources) {
+    const result={...parameters};
+    if(result.local_collectors===-1) {
+        // Initial topology is deliberately conservative; the live scaler
+        // measures whether more environments actually improve PPO throughput.
+        const maxActors=Math.min(8,12-(result.wan_actors??0),resources.cpus);
+        result.local_collectors=Math.max(1,Math.min(maxActors,
+            Math.max(Math.ceil(resources.cpus/8),Math.ceil(result.envs/64)),
+            result.envs||maxActors));
+    }
+    if(result.envs===0) {
+        const local=result.local_collectors??0;
+        const ramStart=Math.max(1,Math.floor((resources.ram_mb-4096)/1536));
+        result.envs=local?Math.max(local,Math.min(resources.cpus,ramStart,64*local)):
+            Math.min(resources.cpus,64);
+        if(local)result.auto_envs=true;
+    }
+    if(result.inference_device==='auto')
+        result.inference_device=resources.gpu_count===2?'separate':
+            result.local_collectors>0?'cpu':'learner';
+    return result;
+}
 function validateBeesNativeDefinition(projectId,parameters,resources=null) {
     if(projectId!=='bees_native')return;
     const keys=new Set(['max_steps','envs','seed','device','hyperparameters',
@@ -615,20 +637,21 @@ function validateBeesNativeDefinition(projectId,parameters,resources=null) {
         !['cpu','cuda'].includes(parameters.device))
         throw Error('Bees native jobs require the complete Unity worker content and MA-POCA trainer pins, 1,000–100 billion steps, automatic or explicit environments, a seed and a CPU/ROCm device. Re-save an older Design using its current approved build.');
     const local=parameters.local_collectors??0;
+    const maxEnvs=64*(local===-1?Math.min(8,12-(parameters.wan_actors??0)):Math.max(1,local));
     const inference=parameters.inference_device??(local?'cpu':'learner');
     const lag=parameters.max_policy_lag??1;
     if(parameters.auto_envs!==undefined&&(typeof parameters.auto_envs!=='boolean'||(parameters.auto_envs&&!local)))
         throw Error('Adaptive environments require isolated local collectors.');
-    if(!Number.isSafeInteger(local)||local<0||local>8||
-        parameters.envs>64*Math.max(1,local)||
+    if(!Number.isSafeInteger(local)||local< -1||local>8||
+        parameters.envs>maxEnvs||
         (parameters.envs>0&&parameters.envs<local)||
         !['learner','cpu','auto','separate'].includes(inference)||
         (inference==='separate'&&(!local||parameters.device!=='cuda'))||
         !Number.isSafeInteger(lag)||lag<1||lag>32||
         (!local&&inference==='cpu'&&parameters.batch_inference===false))
-        throw Error('Bees collectors need 0–8 isolated actors, at most 64 environments per actor, valid inference placement and policy lag 1–32.');
+        throw Error('Bees collectors need automatic (-1), inline (0) or 1–8 isolated actors, at most 64 environments per actor, valid inference placement and policy lag 1–32.');
     const actors=parameters.wan_actors??0;
-    if(!Number.isSafeInteger(actors)||actors<0||actors>8||actors+local>12||
+    if(!Number.isSafeInteger(actors)||actors<0||actors>8||actors+Math.max(0,local)>12||
         actors>0&&(!SHA256.test(String(parameters.wan_key_fingerprint||''))||
             !SHA256.test(String(parameters.worker_payload_sha256||''))||
             !SHA256.test(String(parameters.wan_release_sha256||'')))||
@@ -7498,12 +7521,26 @@ class ExperimentHub {
                 const ram=Math.min(capacity.ram_mb,
                     Number.isSafeInteger(machine.reported_available_ram_mb)
                         ?machine.reported_available_ram_mb:capacity.ram_mb);
-                // Start conservatively: a CPU actor receives two GiB per
-                // environment plus two GiB for Python and policy state.
-                // The existing reservation path checks the actual lease again.
-                const envs=Math.min(64,capacity.cpus,Math.floor((ram-2048)/2048));
+                // Use completed measurements on this exact actor runtime and
+                // machine when available; otherwise keep the conservative
+                // first-run estimate. Do not extrapolate from failed jobs.
+                const prior=snapshot.jobs.filter(job=>job.project_id==='bees_rollout'&&
+                    job.assigned_machine_id===machine.id&&['finished','stopped'].includes(job.status)&&
+                    job.frozen_parameters?.runtime_version===pin.runtime_version&&
+                    job.frozen_parameters?.worker_payload_sha256===pin.worker_payload_sha256&&
+                    job.frozen_parameters?.device==='cpu'&&
+                    Number.isSafeInteger(job.frozen_parameters?.envs)&&job.frozen_parameters.envs>0&&
+                    job.final_progress?.steps_completed>0);
+                const observed=prior.map(job=>{
+                    const usage=job.final_resource_usage||{};
+                    const peak=Math.max(usage.peak_observed_memory_mb||0,
+                        (usage.peak_job_memory_bytes||0)/1048576);
+                    return peak>0?peak/job.frozen_parameters.envs:null;
+                }).filter(n=>Number.isFinite(n)&&n>0);
+                const perEnv=observed.length?Math.max(256,Math.ceil(Math.max(...observed)*1.25)):2048;
+                const envs=Math.min(64,capacity.cpus,Math.floor((ram-2048)/perEnv));
                 if(envs<1)continue;
-                const resources={cpus:envs,ram_mb:2048+2048*envs,gpu_count:0};
+                const resources={cpus:envs,ram_mb:2048+perEnv*envs,gpu_count:0};
                 const placement=resourcePlacements([machine],snapshot.reservations,resources)[0];
                 if(!placement?.capacity_fits||placement.observed_headroom_block)continue;
                 const busy=placement.observed_host_cpu_busy_pct??0;
@@ -7577,8 +7614,10 @@ class ExperimentHub {
         if(!configRow||configRow.project_id!=='bees_native'||
             (configRow.parameters?.wan_actors??0)!==value.actors.length)
             throw Error('Saved Bees native learner must request exactly the selected number of WAN actor machines.');
+        const learnerBudget=resourceRequest(value.learner.resources);
+        const resolvedLearner=resolveBeesResources({...configRow.parameters,...learnerOverrides},learnerBudget);
         if(!supportsJobRuntime(owner,{
-            project_id:'bees_native',frozen_parameters:configRow.parameters,
+            project_id:'bees_native',frozen_parameters:resolvedLearner,resources:learnerBudget,
         })||!owner.design_catalog?.bees_native?.wan_key_fingerprint)
             throw Error('The selected Bees learner does not approve its frozen WAN Unity runtime and secret key.');
         const key=owner.design_catalog.bees_native.wan_key_fingerprint;
@@ -8925,8 +8964,10 @@ class ExperimentHub {
             throw Error('Explicitly confirm reuse of the original WAN actor group for a distributed Bees continuation.');
         if(jobs[0].project_id==='bees_native') {
             for(const candidate of jobs) {
-                const parameters={...selected.parameters,...beesWinnerOptimizer(candidate,value)};
-                validateBeesNativeDefinition('bees_native',parameters,resourceRequest(value.resources));
+                const budget=resourceRequest(value.resources);
+                const parameters=resolveBeesResources(
+                    {...selected.parameters,...beesWinnerOptimizer(candidate,value)},budget);
+                validateBeesNativeDefinition('bees_native',parameters,budget);
                 validateBeesContinuation(candidate,parameters);
                 if(reuseWan) {
                     if(candidate.frozen_parameters.wan_actors!==selected.parameters.wan_actors)
@@ -9044,15 +9085,7 @@ class ExperimentHub {
             frozen.training_stage='full_multiplayer';
         requireCourierTrainingPin(project.id,frozen);
         const resources = resourceRequest(value.resources);
-        if(project.id==='bees_native'&&frozen.envs===0) {
-            // Freeze an explicit initial population from this job's actual
-            // resource claim, not the historical eight-environment default.
-            frozen.envs=Math.min(resources.cpus,64*Math.max(1,frozen.local_collectors??0));
-            if(frozen.local_collectors>0)frozen.auto_envs=true;
-        }
-        if(project.id==='bees_native'&&frozen.inference_device==='auto')
-            frozen.inference_device=resources.gpu_count===2?'separate':
-                frozen.local_collectors>0?'cpu':'learner';
+        if(project.id==='bees_native')Object.assign(frozen,resolveBeesResources(frozen,resources));
         validateBeesNativeDefinition(project.id,frozen,resources);
         validateBeesFinalEvaluation(project.id,frozen,selected);
         if(project.id==='bees_native'&&frozen.wan_actors>0&&

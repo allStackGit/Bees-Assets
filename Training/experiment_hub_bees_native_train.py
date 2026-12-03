@@ -31,6 +31,7 @@ from bees_hub_episode_metrics import EpisodeMetrics
 HUB_NATIVE_JOB_PROTOCOL = 3
 EXTERNAL_CHECKPOINT_EVALUATION = True
 LOCAL_COLLECTOR_PIPELINE = True
+WAN_EXTERNAL_EVALUATION = True
 GAME_IDENTITY_VERSION = 2
 MAX_EVENT_FILES = 64
 MAX_METRIC_BYTES = 32768
@@ -125,7 +126,7 @@ def verify_pinned_runtime(job: dict) -> None:
         if candidate.parent!=source_root or candidate.name not in names:
             raise ValueError("Training or evaluation source escaped the pinned runtime.")
 
-def inspect_job(filename: Path) -> dict:
+def inspect_job(filename: Path, *, evaluation_only=False) -> dict:
     if not filename.is_absolute() or filename.is_symlink() or filename.stat().st_size > 65536:
         raise ValueError("Job definition must be a small regular private file.")
     job = json.loads(filename.read_text(encoding="utf-8"))
@@ -232,19 +233,21 @@ def inspect_job(filename: Path) -> dict:
             not 1024 <= job["wan_broker_port"] <= 65535
         ):
             raise ValueError("Bees WAN learner requires 1–8 actors and a private broker port.")
-        key_file = Path(job["wan_key_file"])
-        if not key_file.is_absolute() or key_file.is_symlink() or not key_file.is_file() or (
-            key_file.stat().st_mode & 0o077 or
-            not 64 <= key_file.stat().st_size <= 128
-        ):
-            raise ValueError("Bees WAN learner requires an installed private token file.")
         import re
-        key = key_file.read_text(encoding="ascii").strip()
-        if not re.fullmatch(r"[a-f0-9]{64}", key) or (
-            hashlib.sha256(key.encode("ascii")).hexdigest() !=
-            job["wan_key_fingerprint"]
-        ):
-            raise ValueError("Bees WAN broker key differs from enrollment.")
+        if not isinstance(job["wan_key_fingerprint"], str) or not re.fullmatch(r"[a-f0-9]{64}", job["wan_key_fingerprint"]):
+            raise ValueError("Invalid frozen Bees WAN broker fingerprint.")
+        if not evaluation_only:
+            key_file = Path(job["wan_key_file"])
+            if not key_file.is_absolute() or key_file.is_symlink() or not key_file.is_file() or (
+                key_file.stat().st_mode & 0o077 or
+                not 64 <= key_file.stat().st_size <= 128
+            ):
+                raise ValueError("Bees WAN learner requires an installed private token file.")
+            key = key_file.read_text(encoding="ascii").strip()
+            if not re.fullmatch(r"[a-f0-9]{64}", key) or (
+                hashlib.sha256(key.encode("ascii")).hexdigest() != job["wan_key_fingerprint"]
+            ):
+                raise ValueError("Bees WAN broker key differs from enrollment.")
 
     args = job["environment_args"]
     if not isinstance(args,list) or len(args) > 32 or any(
