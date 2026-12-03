@@ -5980,15 +5980,7 @@ fn purchase_campaign_fleet(
             &catalog, root, &progress, side, &projected, &authored, target, &[], &[], refills,
         )
     };
-    let (highest_authored, skipped_refills) = match validate(&refills) {
-        Ok(highest) => (highest, None),
-        Err(error) if !refills.is_empty() => {
-            let highest = validate(&[])?;
-            refills.clear();
-            (highest, Some(error.to_string()))
-        }
-        Err(error) => return Err(error),
-    };
+    let (highest_authored, skipped_refills) = preflight_campaign_refills(&mut refills, validate)?;
     let preflight_wall_seconds = preflight_started.elapsed().as_secs_f64();
     let mut highest = highest_authored.max(progress.highest_fleet_id());
     let mut ships = projected.split_off(existing_count);
@@ -6049,9 +6041,22 @@ fn run_transfer_ships(
     catalog_path: &Path, output_root: &Path, side: i32,
     fleet_ship_ids: &[i64], destination_squad_id: i64,
 ) -> Result<(), Box<dyn Error>> {
-    if !matches!(side, 1 | 2) || fleet_ship_ids.is_empty() ||
+    transfer_campaign_ships(catalog_path, output_root, Some(side), fleet_ship_ids, destination_squad_id)
+}
+
+fn run_transfer_ship(
+    catalog_path: &Path, output_root: &Path, fleet_ship_id: i64, destination_squad_id: i64,
+) -> Result<(), Box<dyn Error>> {
+    transfer_campaign_ships(catalog_path, output_root, None, &[fleet_ship_id], destination_squad_id)
+}
+
+fn transfer_campaign_ships(
+    catalog_path: &Path, output_root: &Path, side: Option<i32>,
+    fleet_ship_ids: &[i64], destination_squad_id: i64,
+) -> Result<(), Box<dyn Error>> {
+    if side.is_some_and(|side| !matches!(side, 1 | 2)) || fleet_ship_ids.is_empty() ||
         fleet_ship_ids.len() > 32768 || destination_squad_id < 0 {
-        return Err(invalid("batch transfer requires a valid side and at least one FleetShip").into());
+        return Err(invalid("transfer requires valid FleetShip identities and destination").into());
     }
     let catalog_path = catalog_path.canonicalize()?;
     let catalog: battle_catalog::BattleCatalog =
@@ -6060,6 +6065,10 @@ fn run_transfer_ships(
     let _writer = battle_catalog::CampaignWriterLease::acquire(output_root)?;
     ensure_no_interrupted_campaign_edit(&catalog, output_root)?;
     let progress = catalog.load_progress(output_root)?;
+    let single = side.is_none();
+    let first = progress.purchased_ship(fleet_ship_ids[0])
+        .ok_or_else(|| invalid("transfer includes an unowned purchased FleetShip"))?;
+    let side = side.unwrap_or(first.0);
     if progress.is_retired_saved_squad(destination_squad_id) {
         return Err(invalid("cannot transfer FleetShips into a retired SavedSquad").into());
     }
@@ -6067,6 +6076,7 @@ fn run_transfer_ships(
     let mut seen = HashSet::with_capacity(fleet_ship_ids.len());
     let mut projected = progress.purchases_for_side(side);
     let mut moves = Vec::with_capacity(fleet_ship_ids.len());
+    let mut replacements = Vec::new();
     for &id in fleet_ship_ids {
         if id <= 0 || !seen.insert(id) || casualties.contains(&id) {
             return Err(invalid("batch contains duplicated, invalid or lost FleetShip IDs").into());
@@ -6078,79 +6088,49 @@ fn run_transfer_ships(
         }
         purchased.saved_squad_id = destination_squad_id;
         moves.push((id, destination_squad_id));
+        if destination_squad_id > 0 {
+            replacements.push((id, purchased.ship_type, Some(destination_squad_id)));
+        }
     }
     let root = catalog_path.parent()
         .ok_or_else(|| invalid("missing native campaign catalog root"))?;
     let preflight_started = Instant::now();
-    preflight_native_fleet_edit(
-        &catalog, root, &progress, side, &projected,
-        &progress.authored_roster_for_side(side), destination_squad_id,
+    let mut refills = plan_campaign_casualty_refills(
+        &catalog, root, &progress, side, None, &replacements, &casualties,
     )?;
+    let authored = progress.authored_roster_for_side(side);
+    let (_, fallback) = preflight_campaign_refills(&mut refills, |refills| {
+        preflight_native_fleet_edit_with_squads_and_tactics(
+            &catalog, root, &progress, side, &projected, &authored, destination_squad_id,
+            &[], &[], refills,
+        )
+    })?;
     let preflight_wall_seconds = preflight_started.elapsed().as_secs_f64();
+    let claimed = refills.len();
     let commit_started = Instant::now();
-    let count = catalog.transfer_purchased_ships(&progress, output_root, side, &moves)?;
+    let count = catalog.transfer_purchased_ships(&progress, output_root, side, &moves, refills)?;
     let receipt_wall_seconds = commit_started.elapsed().as_secs_f64();
-    println!("{}", json!({
-        "kind": "native_campaign_fleet_batch_transferred",
+    let mut result = json!({
+        "kind": if single { "native_campaign_fleet_transferred" }
+            else { "native_campaign_fleet_batch_transferred" },
         "campaign_id": catalog.campaign_id,
         "player_side": side,
-        "fleet_ship_ids": fleet_ship_ids,
         "to_saved_squad_id": destination_squad_id,
-        "ships_transferred": count,
         "preflight_wall_seconds": preflight_wall_seconds,
         "receipt_wall_seconds": receipt_wall_seconds,
+        "casualty_slots_claimed": claimed,
+        "casualty_refill_fallback": fallback,
         "cost_tsv": 0,
-    }));
-    Ok(())
-}
-
-fn run_transfer_ship(
-    catalog_path: &Path, output_root: &Path,
-    fleet_ship_id: i64, destination_squad_id: i64,
-) -> Result<(), Box<dyn Error>> {
-    let catalog_path = catalog_path.canonicalize()?;
-    let catalog: battle_catalog::BattleCatalog =
-        serde_json::from_slice(&fs::read(&catalog_path)?)?;
-    catalog.validate()?;
-    let _writer = battle_catalog::CampaignWriterLease::acquire(output_root)?;
-    ensure_no_interrupted_campaign_edit(&catalog, output_root)?;
-    let progress = catalog.load_progress(output_root)?;
-    let (side, ship) = progress.purchased_ship(fleet_ship_id)
-        .ok_or_else(|| invalid("only purchased FleetShips can be reassigned"))?;
-    if destination_squad_id == ship.saved_squad_id || destination_squad_id < 0 {
-        return Err(invalid("destination must be the reserve or another owned SavedSquad").into());
+    });
+    if single {
+        result["fleet_ship_id"] = json!(first.1.fleet_ship_id);
+        result["from_saved_squad_id"] = json!(first.1.saved_squad_id);
+        result["ship_type"] = json!(first.1.ship_type);
+    } else {
+        result["fleet_ship_ids"] = json!(fleet_ship_ids);
+        result["ships_transferred"] = json!(count);
     }
-    // The account's career rows exclude authored SavedSquads which have
-    // not deployed a ship yet. Physical scene preflight below is the
-    // authoritative ownership and destination-capacity check for both
-    // those squads and previously used saved squads.
-    let dead = progress.lost_player_fleet_ids(side)?;
-    if dead.contains(&fleet_ship_id) {
-        return Err(invalid("a lost FleetShip cannot be moved to another squad").into());
-    }
-    let mut projected = progress.purchases_for_side(side);
-    let owned = projected.iter_mut().find(|ship| ship.fleet_ship_id == fleet_ship_id)
-        .ok_or_else(|| invalid("the purchased FleetShip is not available"))?;
-    owned.saved_squad_id = destination_squad_id;
-    let root = catalog_path.parent().ok_or_else(||
-        invalid("missing native campaign parent"))?;
-    preflight_native_fleet_edit(
-        &catalog, root, &progress, side, &projected,
-        &progress.authored_roster_for_side(side), destination_squad_id,
-    )?;
-    let moved = catalog.transfer_purchased_ship(
-        &progress, output_root, fleet_ship_id, destination_squad_id,
-    )?;
-    println!("{}", json!({
-        "kind": "native_campaign_fleet_transferred",
-        "campaign_id": catalog.campaign_id,
-        "fleet_ship_id": fleet_ship_id,
-        "player_side": side,
-        "from_saved_squad_id": ship.saved_squad_id,
-        "to_saved_squad_id": moved.saved_squad_id,
-        "ship_type": ship.ship_type,
-        "cost_tsv": 0,
-    }));
+    println!("{result}");
     Ok(())
 }
 
@@ -6212,6 +6192,20 @@ fn run_reassign_authored_ships(
     catalog_path: &Path, output_root: &Path, side: i32,
     fleet_ship_ids: &[i64], from_squad: i64, to_squad: i64,
 ) -> Result<(), Box<dyn Error>> {
+    reassign_campaign_originals(catalog_path, output_root, side, fleet_ship_ids, from_squad, to_squad, false)
+}
+
+fn run_reassign_authored_ship(
+    catalog_path: &Path, output_root: &Path, side: i32,
+    fleet_ship_id: i64, from_squad: i64, to_squad: i64,
+) -> Result<(), Box<dyn Error>> {
+    reassign_campaign_originals(catalog_path, output_root, side, &[fleet_ship_id], from_squad, to_squad, true)
+}
+
+fn reassign_campaign_originals(
+    catalog_path: &Path, output_root: &Path, side: i32,
+    fleet_ship_ids: &[i64], from_squad: i64, to_squad: i64, single: bool,
+) -> Result<(), Box<dyn Error>> {
     if !matches!(side, 1 | 2) || from_squad < 0 || to_squad < 0 ||
         from_squad == to_squad || fleet_ship_ids.is_empty() ||
         fleet_ship_ids.len() > 32768 {
@@ -6255,92 +6249,44 @@ fn run_reassign_authored_ships(
         moves.push((id, from_squad, to_squad, source_type));
     }
     let preflight_started = Instant::now();
-    preflight_native_fleet_edit(
-        &catalog, root, &progress, side,
-        &progress.purchases_for_side(side), &projected, to_squad,
+    let replacements = moves.iter().filter(|&&(_, _, to, _)| to > 0)
+        .filter_map(|&(id, _, to, kind)|
+            kind.or_else(|| progress.known_fleet_ship_type(id)).map(|kind| (id, kind, Some(to))))
+        .collect::<Vec<_>>();
+    let mut refills = plan_campaign_casualty_refills(
+        &catalog, root, &progress, side, None, &replacements, &lost,
     )?;
+    let purchases = progress.purchases_for_side(side);
+    let (_, fallback) = preflight_campaign_refills(&mut refills, |refills| {
+        preflight_native_fleet_edit_with_squads_and_tactics(
+            &catalog, root, &progress, side, &purchases, &projected, to_squad, &[], &[], refills,
+        )
+    })?;
     let preflight_wall_seconds = preflight_started.elapsed().as_secs_f64();
+    let claimed = refills.len();
     let commit_started = Instant::now();
-    let count = catalog.reassign_authored_ships(&progress, output_root, side, &moves)?;
+    let count = catalog.reassign_authored_ships(&progress, output_root, side, &moves, refills)?;
     let receipt_wall_seconds = commit_started.elapsed().as_secs_f64();
-    println!("{}", json!({
-        "kind": "native_campaign_original_fleet_batch_reassigned",
+    let mut result = json!({
+        "kind": if single { "native_campaign_original_ship_reassigned" }
+            else { "native_campaign_original_fleet_batch_reassigned" },
         "campaign_id": catalog.campaign_id,
         "player_side": side,
-        "fleet_ship_ids": fleet_ship_ids,
         "from_saved_squad_id": from_squad,
         "to_saved_squad_id": to_squad,
-        "ships_reassigned": count,
         "preflight_wall_seconds": preflight_wall_seconds,
         "receipt_wall_seconds": receipt_wall_seconds,
+        "casualty_slots_claimed": claimed,
+        "casualty_refill_fallback": fallback,
         "cost_tsv": 0,
-    }));
-    Ok(())
-}
-
-fn run_reassign_authored_ship(
-    catalog_path: &Path, output_root: &Path, side: i32,
-    fleet_ship_id: i64, from_squad: i64, to_squad: i64,
-) -> Result<(), Box<dyn Error>> {
-    let catalog_path = catalog_path.canonicalize()?;
-    let catalog: battle_catalog::BattleCatalog =
-        serde_json::from_slice(&fs::read(&catalog_path)?)?;
-    catalog.validate()?;
-    let _writer = battle_catalog::CampaignWriterLease::acquire(output_root)?;
-    ensure_no_interrupted_campaign_edit(&catalog, output_root)?;
-    let progress = catalog.load_progress(output_root)?;
-    if progress.purchased_ship(fleet_ship_id).is_some() {
-        return Err(invalid("use bees transfer for purchased FleetShips").into());
-    }
-    if from_squad == to_squad || from_squad < 0 || to_squad < 0 ||
-        progress.lost_player_fleet_ids(side)?.contains(&fleet_ship_id)
-    {
-        return Err(invalid("original FleetShip must be a living hull moving to a different assignment").into());
-    }
-    if progress.authored_current_squad(fleet_ship_id)
-        .is_some_and(|current| current != from_squad)
-    {
-        return Err(invalid("original FleetShip ownership has changed since the requested move").into());
-    }
-    let root = catalog_path.parent().ok_or_else(||
-        invalid("missing campaign catalog directory"))?;
-    let source_ship_type = if progress.authored_current_squad(fleet_ship_id).is_none() {
-        // The first claim must pin its real source class and squad.
-        let (owned_squad, kind) = original_fleet_source_squad(
-            &catalog, &progress, root, side, fleet_ship_id, true,
-        )?.ok_or_else(|| invalid("original FleetShip is absent from the active authored scene"))?;
-        if owned_squad != from_squad {
-            return Err(invalid("original FleetShip source squad differs from active authored mission").into());
-        }
-        Some(kind)
-    } else { None };
-    let mut projected = progress.authored_roster_for_side(side);
-    if let Some(row) = projected.iter_mut().find(|row| row.0 == fleet_ship_id) {
-        row.2 = to_squad;
+    });
+    if single {
+        result["fleet_ship_id"] = json!(fleet_ship_ids[0]);
     } else {
-        if from_squad == 0 {
-            return Err(invalid("original hull's first edit must identify its original SavedSquad").into());
-        }
-        projected.push((fleet_ship_id, from_squad, to_squad));
+        result["fleet_ship_ids"] = json!(fleet_ship_ids);
+        result["ships_reassigned"] = json!(count);
     }
-    let purchased = progress.purchases_for_side(side);
-    preflight_native_fleet_edit(
-        &catalog, root, &progress, side, &purchased,
-        &projected, to_squad,
-    )?;
-    catalog.reassign_authored_ship(
-        &progress, output_root, side, fleet_ship_id, from_squad, to_squad,
-        source_ship_type,
-    )?;
-    println!("{}", json!({
-        "kind": "native_campaign_original_ship_reassigned",
-        "campaign_id": catalog.campaign_id,
-        "player_side": side,
-        "fleet_ship_id": fleet_ship_id,
-        "from_saved_squad_id": from_squad,
-        "to_saved_squad_id": to_squad,
-        "cost_tsv": 0,
-    }));
+    println!("{result}");
     Ok(())
 }
 
@@ -6701,6 +6647,22 @@ fn run_create_saved_squad(
     Ok(())
 }
 
+/// Automatic refills are contingent on the full fleet working on every route.
+fn preflight_campaign_refills<T>(
+    refills: &mut Vec<battle_catalog::CampaignCasualtyRefill>,
+    validate: impl Fn(&[battle_catalog::CampaignCasualtyRefill]) -> Result<T, Box<dyn Error>>,
+) -> Result<(T, Option<String>), Box<dyn Error>> {
+    match validate(refills) {
+        Ok(value) => Ok((value, None)),
+        Err(error) if !refills.is_empty() => {
+            let value = validate(&[])?;
+            refills.clear();
+            Ok((value, Some(error.to_string())))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Find physically vacant slots in the upcoming route. A purchase is
 /// bound to its ordered squad; releasing a hull may use any common squad.
 fn plan_campaign_casualty_refills(
@@ -6868,7 +6830,7 @@ fn run_retire_saved_squad(
             progress.known_fleet_ship_type(id).map(|kind| (id, kind, None)))
         .collect::<Vec<_>>();
     replacements.sort_unstable_by_key(|&(id, _, _)| id);
-    let refills = plan_campaign_casualty_refills(
+    let mut refills = plan_campaign_casualty_refills(
         &catalog, root, &progress, side, Some(saved_squad_id), &replacements, &dead,
     )?;
     let validate = |refills: &[battle_catalog::CampaignCasualtyRefill]| {
@@ -6962,14 +6924,7 @@ fn run_retire_saved_squad(
     };
     // The automatic reassignment must work on older and alternate
     // routes too. If it fails, validate the reserve roster on its own.
-    let (checked, refills, skipped_refills) = match validate(&refills) {
-        Ok(checked) => (checked, refills, None),
-        Err(error) if !refills.is_empty() => {
-            let checked = validate(&[])?;
-            (checked, Vec::new(), Some(error.to_string()))
-        }
-        Err(error) => return Err(error),
-    };
+    let (checked, skipped_refills) = preflight_campaign_refills(&mut refills, validate)?;
 
     let preflight_wall_seconds = preflight_started.elapsed().as_secs_f64();
     // Commit the fully preflighted reserve roster and retirement as one
