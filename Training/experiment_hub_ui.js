@@ -4739,7 +4739,10 @@ document.addEventListener('DOMContentLoaded', () => {
             runtime_version:choice.entry.runtime_version,
             ...(choice.entry.wan_key_fingerprint
                 ?{wan_key_fingerprint:choice.entry.wan_key_fingerprint}:{}),
-            max_steps:100000,envs:8,seed:42,evaluation_seed:42,device:'cuda',
+            max_steps:100000,envs:choice.entry.fields.find(f=>f.key==='envs')?.default??8,
+            ...(choice.entry.fields.some(f=>f.key==='local_collectors')
+                ?{local_collectors:-1,inference_device:'auto',max_policy_lag:1}:{}),
+            seed:42,evaluation_seed:42,device:'cuda',
             hyperparameters:{},
         };
         if(project==='courier')return {

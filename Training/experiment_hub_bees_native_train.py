@@ -1011,15 +1011,32 @@ def main():
     learner_gpu_env = {}
     collector_gpu_env = {}
     if job["device"]=="cuda":
-        from experiment_hub_tinybrains_rocm_verify import verify_runtime_devices
         expected = job["expected_gpu_pci"]
         ids = expected if isinstance(expected, list) else [expected]
-        observed = verify_runtime_devices(ids)
+        verifier = Path(job["training_script"]).with_name("experiment_hub_tinybrains_rocm_verify.py")
+        def probe_gpu(pcis, selector=None):
+            # Use a short-lived interpreter: the supervisor must not keep a
+            # third HIP allocator alive on the two training devices.
+            env = os.environ.copy()
+            if selector:
+                env.pop("CUDA_VISIBLE_DEVICES", None)
+                env.update(selector)
+            output = subprocess.check_output(
+                [sys.executable, "-B", str(verifier), *pcis],
+                env=env, text=True, timeout=90)
+            result = json.loads(output.strip().splitlines()[-1])
+            observed = result.get("runtime_pci_ordinals", [])
+            if result.get("pci_addresses") != pcis or len(observed) != len(pcis) or set(observed) != set(pcis):
+                raise RuntimeError("Bees process GPU visibility does not match its lease.")
+            return observed
+        observed = probe_gpu(ids)
         if len(ids) == 2:
             # The HIP enumeration can differ from Hub lease order. Select
             # exactly the observed ordinal for each separate child process.
             learner_gpu_env = {"HIP_VISIBLE_DEVICES": str(observed.index(ids[0]))}
             collector_gpu_env = {"HIP_VISIBLE_DEVICES": str(observed.index(ids[1]))}
+            probe_gpu([ids[0]], learner_gpu_env)
+            probe_gpu([ids[1]], collector_gpu_env)
             print(f"[Bees GPU split] PPO={ids[0]} inference={ids[1]}",flush=True)
     resume=stage_parent_checkpoint(root,job)
     initial_step=0
@@ -1212,7 +1229,9 @@ def main():
     child=None
     local_workers=[]
     adaptive_targets=[]
-    adaptive_state={"baseline":None,"best_rate":None,"best_count":None,"settled":False,"deadline":0.0}
+    adaptive_state={"baseline":None,"best_rate":None,"best_count":None,
+                    "settled":False,"deadline":0.0,"last_resize":0.0,
+                    "memory_samples":{},"peak_ratio":0.0,"retry_at":0.0}
     stopped=False
     target_stop_sha=None
     ignore_stop_marker=False
@@ -1261,6 +1280,8 @@ def main():
             actor_env=child_env.copy()
             if collector_gpu_env:
                 actor_env.update(collector_gpu_env)
+            elif actor_device == "cpu":
+                actor_env.update({"HIP_VISIBLE_DEVICES":"","CUDA_VISIBLE_DEVICES":""})
             for key in (ROOT_ENV,JOB_ENV,"BEES_HUB_CHECKPOINT_EVALUATION",
                         "BEES_HUB_WAN_STATUS_PATH","BEES_HUB_WAN_JOB_ID"):
                 actor_env.pop(key,None)
@@ -1290,9 +1311,9 @@ def main():
             print(f"[Bees Hub collector] {index+1}/{collectors} envs={envs} inference={actor_device} threads={threads}",flush=True)
 
     def adapt_environments():
-        # The actor session owns live worker registration and safe retirement.
-        # Compare only stable populations using actual learner progress, not
-        # generated or uploaded steps. Keep tuning within the leased cgroup.
+        # Probe stable populations against learner-consumed experience.
+        # CPU utilization is diagnostic, not a reason by itself to stop
+        # scaling. The actor runtime owns every individual resize.
         if not adaptive_targets or len(adaptive_targets)!=collectors:
             return
         state=adaptive_state
@@ -1304,7 +1325,8 @@ def main():
             if (candidate/"cpu.stat").is_file():
                 cg=candidate
             memory_limit=int((cg/"memory.max").read_text().strip())
-            memory_ratio=int((cg/"memory.current").read_text().strip())/memory_limit
+            memory_current=int((cg/"memory.current").read_text().strip())
+            memory_ratio=memory_current/memory_limit
             usage=int(dict(line.split() for line in (cg/"cpu.stat").read_text().splitlines())["usage_usec"])
             targets=[int(path.read_text()) for path in adaptive_targets]
             samples=[]
@@ -1313,58 +1335,86 @@ def main():
                 if time.time()-report.stat().st_mtime>30:
                     return
                 samples.append(json.loads(report.read_text()))
-        except (OSError,ValueError,KeyError,StopIteration,ZeroDivisionError):
+            ppo=progress._live_sample("ppo-live") or {}
+            updates=ppo.get("updates",0)
+            busy=ppo.get("total_seconds",0.0)
+        except (OSError,ValueError,KeyError,StopIteration,ZeroDivisionError,RuntimeError):
             return
         count=sum(targets)
+        stable=all(sample.get("env_count")==target for sample,target in zip(samples,targets))
         def set_count(total,reason):
             total=max(collectors,min(64*collectors,total))
+            if total==count:
+                return
             per,extra=divmod(total,collectors)
             for index,path in enumerate(adaptive_targets):
                 tmp=path.with_suffix(".tmp")
                 tmp.write_text(str(per+int(index<extra))+"\n",encoding="ascii")
                 os.replace(tmp,path)
-            state["baseline"]=None
-            state["deadline"]=now+120
+            state.update(baseline=None,deadline=now+30,last_resize=now,peak_ratio=0.0)
             print(f"[Bees adaptive collectors] {count}->{total} environments: {reason}",flush=True)
-        # Memory pressure takes priority even after convergence. A finite,
-        # enforced memory limit is required; never scale from host RAM alone.
-        if memory_ratio>=0.85 and count>collectors and now>=state["deadline"]:
+        # Do not wait for a measurement window while nearing the hard RAM
+        # limit. Reconcile the actual actor counts before further expansion.
+        if memory_ratio>=0.85 and count>collectors and now-state["last_resize"]>=15:
             set_count(max(collectors,count*3//4),"memory headroom")
             state.update(best_rate=None,best_count=None,settled=False)
             return
         if any(sample.get("env_resize_failed_target")==target for sample,target in zip(samples,targets)):
-            state["settled"]=True
+            state.update(settled=True,retry_at=now+600)
             if state["best_count"] is not None and state["best_count"]!=count:
                 set_count(state["best_count"],"actor rejected resize")
             return
-        if any(sample.get("env_count")!=target for sample,target in zip(samples,targets)):
-            state["baseline"]=None
+        if not stable:
+            state.update(baseline=None,peak_ratio=0.0)
             return
-        if state["settled"] or now<state["deadline"]:
+        if now<state["deadline"]:
             return
+        if state["settled"]:
+            if now<state["retry_at"]:
+                return
+            # Re-measure the current topology because model progress, remote
+            # actor rates, and other resource demands can change.
+            state.update(settled=False,best_rate=None,best_count=None,
+                         baseline=None,peak_ratio=0.0)
+        state["peak_ratio"]=max(state["peak_ratio"],memory_ratio)
         if state["baseline"] is None:
-            state["baseline"]=(now,progress.steps,usage)
+            state["baseline"]=(now,progress.steps,usage,updates,busy)
             return
-        start,steps,cpu=state["baseline"]
+        start,steps,cpu,start_updates,start_busy=state["baseline"]
         elapsed=now-start
         if elapsed<120:
             return
         rate=(progress.steps-steps)/elapsed
         utilization=(usage-cpu)/(elapsed*1e6*job["cpu_quota"])
-        state["baseline"]=None
-        if rate<=0 or utilization<0:
+        update_rate=(updates-start_updates)/elapsed
+        optimizer_busy=max(0.0,(busy-start_busy)/elapsed)
+        peak=state["peak_ratio"]
+        state.update(baseline=None,peak_ratio=0.0)
+        if rate<=0 or utilization<0 or update_rate<0:
             return
-        best_rate=state["best_rate"]
-        if best_rate is not None and rate<best_rate*1.05:
-            state["settled"]=True
+        # Measure peak memory at each stable topology; estimate marginal RAM
+        # cost from actual observations instead of assuming linear scaling.
+        memory_samples=state["memory_samples"]
+        memory_samples[count]=max(memory_samples.get(count,0.0),peak*memory_limit)
+        slopes=[(memory_samples[count]-value)/(count-other)
+                for other,value in memory_samples.items() if other<count and memory_samples[count]>value]
+        marginal=max(slopes,default=memory_samples[count]/count)
+        headroom=max(0,0.75*memory_limit-memory_samples[count])
+        room=int(headroom/max(marginal,1))
+        best=state["best_rate"]
+        print(f"[Bees adaptive sample] envs={count} learner_sps={rate:.2f} "
+              f"updates_per_hour={update_rate*3600:.2f} cpu={utilization:.1%} "
+              f"optimizer_busy={optimizer_busy:.1%} peak_ram={peak:.1%}",flush=True)
+        if best is not None and rate<best*1.05:
+            state.update(settled=True,retry_at=now+600)
             set_count(state["best_count"],"additional environments did not improve learner throughput")
             return
         state.update(best_rate=rate,best_count=count)
-        if utilization>=0.90 or memory_ratio>=0.70 or count>=64*collectors:
-            state["settled"]=True
+        increment=min(max(collectors,count//4),room,64*collectors-count)
+        if increment<1 or peak>=0.75 or optimizer_busy>=0.95:
+            state.update(settled=True,retry_at=now+600)
             return
-        set_count(min(64*collectors,count+max(collectors,count//4)),
-                  f"learner {rate:.1f} steps/s, CPU {utilization:.0%}, memory {memory_ratio:.0%}")
+        set_count(count+increment,"measured learner throughput and RAM headroom")
 
     def evaluation_stop_identity():
         if schedule is None:

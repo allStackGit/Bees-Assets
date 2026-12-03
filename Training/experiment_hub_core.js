@@ -676,7 +676,8 @@ function validateBeesNativeDefinition(projectId,parameters,resources=null) {
     validateBeesEvaluation(parameters);
     beesTrainerSettings.validate(parameters.hyperparameters??{});
     if(resources!==null) {
-        if((!local&&parameters.envs>resources.cpus)||local>resources.cpus||
+        if(local<0||inference==='auto'||parameters.envs<1||
+            (!local&&parameters.envs>resources.cpus)||local>resources.cpus||
             (parameters.device==='cuda'
                 ?resources.gpu_count!==(inference==='separate'?2:1)||resources.gpu_mode!=='exclusive'
                 :resources.gpu_count!==0))
