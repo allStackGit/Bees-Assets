@@ -4876,6 +4876,7 @@ document.addEventListener('DOMContentLoaded', () => {
             parameters[key]=value;
         }
         if(project==='bees_native') {
+            if(parameters.evaluation_profile!=='design-v1')delete parameters.evaluation_definition;
             const effective=Object.fromEntries(choice.entry.fields.filter(f=>
                 f.key.startsWith('hyperparameters.')).map(f=>[
                     f.key.slice('hyperparameters.'.length),
@@ -5450,8 +5451,8 @@ document.addEventListener('DOMContentLoaded', () => {
     // reports. These project-specific choices only prioritize chart series,
     // not receipt content, stopping, checkpoint selection or training.
     const evaluationChartOptions={
-        bees_native:[['score_rate','Draw-adjusted score'],['timeout_rate','Timeout rate'],
-            ['draw_count','Draws']],
+        bees_native:[['win_rate','Win rate'],['loss_count','Losses'],['draw_count','Draws'],
+            ['timeout_count','Timeouts'],['timeout_rate','Timeout rate']],
         tinybrains:[
             ['score_rate','Draw-adjusted score'],
             ['win_count','Wins'],['loss_count','Losses'],['draw_count','Draws'],
@@ -5473,7 +5474,7 @@ document.addEventListener('DOMContentLoaded', () => {
     function renderEvaluationChartOptions(preferences) {
         const selected=new Set(preferences===undefined
             ?project==='tinybrains'?['score_rate']
-                :project==='courier'?['survival_rate']:project==='bees_native'?['score_rate','timeout_rate']:[]
+                :project==='courier'?['survival_rate']:project==='bees_native'?['loss_count','draw_count','timeout_count']:[]
             :preferences);
         const supported=evaluationChartOptions[project]||[];
         const names=new Set(supported.map(([name])=>name));
@@ -5576,7 +5577,8 @@ document.addEventListener('DOMContentLoaded', () => {
         const match=project==='tinybrains'
             ?/^tinybrains_(nano|micro)_tiny_v(\d+)$/.exec(id):null;
         const beesNames={bees_scripted_maps_v1:'Bees scripted benchmark — 4 cases',
-            bees_scripted_coverage_v2:'Bees scripted coverage — 48 cases'};
+            bees_scripted_coverage_v2:'Bees scripted coverage — 48 cases',
+            bees_design_v1:'Bees saved Design and frozen opponents'};
         const name=match?match[1][0].toUpperCase()+match[1].slice(1)+
             ' · Tiny v'+match[2]+' — '+id:beesNames[id]||id;
         return name+(machines?.size?' ('+[...machines].join(', ')+')':'');
@@ -6483,6 +6485,124 @@ document.addEventListener('DOMContentLoaded', () => {
         saveView();
         return true;
     }
+    function renderBeesSuiteEditor(configs,mount,available) {
+        let editor=$('hub-bees-suite-editor');
+        if(!editor) {
+            editor=document.createElement('div');
+            editor.id='hub-bees-suite-editor';
+            editor.className='hub-standalone';
+            mount.append(editor);
+        }
+        editor.hidden=project!=='bees_native';
+        if(editor.hidden)return;
+        if(!editor.children.length) {
+            const title=document.createElement('h3');
+            title.textContent='Create or reuse a fixed evaluation';
+            const note=document.createElement('p');
+            note.textContent='Choose the Design to attach this evaluation to and the saved environment to benchmark. Freeze one or more checkpoint models by their exact SHA-256. The candidate always plays the Bee side. Frozen opponents currently need to be on the same learner machine.';
+            const field=(label,input)=>{
+                const row=document.createElement('label');
+                row.className='hub-controls';
+                row.append(document.createTextNode(label+' '),input);editor.append(row);
+            };
+            const select=id=>{
+                const item=document.createElement('select');item.id=id;return item;
+            };
+            const numeric=(id,value,min,max)=>{
+                const item=document.createElement('input');
+                item.id=id;item.type='number';item.value=String(value);
+                item.min=String(min);item.max=String(max);item.step='1';return item;
+            };
+            editor.append(title,note);
+            const target=select('hub-bees-suite-target');
+            const environment=select('hub-bees-suite-environment');
+            const roster=select('hub-bees-suite-opponents');
+            roster.multiple=true;roster.size=8;
+            const matches=numeric('hub-bees-suite-matches',8,1,100);
+            const seed=numeric('hub-bees-suite-seed',42,0,2147483647);
+            const frequency=numeric('hub-bees-suite-frequency',1,1,1000000);
+            const reuse=select('hub-bees-suite-reuse');
+            field('Attach to saved Design',target);
+            field('Use environment from saved Design',environment);
+            field('Reuse a saved evaluation (optional)',reuse);
+            field('Frozen or scripted opponents (select one or more)',roster);
+            field('Matches per opponent',matches);
+            field('Evaluation seed',seed);
+            field('Evaluate every N checkpoints',frequency);
+            const message=document.createElement('p');
+            message.className='muted';message.id='hub-bees-suite-message';
+            const refresh=async()=>{
+                try {
+                    const response=await fetch('/api/hub/progress?project_id=bees_native',{cache:'no-store'});
+                    const data=await response.json();
+                    if(!response.ok)throw Error(data.error||'Checkpoint history unavailable');
+                    const selected=new Set([...roster.selectedOptions].map(o=>o.value));
+                    const choices=['pursuit','strafe','stationary'].map(name=>new Option('Scripted '+name,'scripted:'+name));
+                    const seen=new Set();
+                    const add=(job,sha,step)=>{
+                        if(!/^[a-f0-9]{64}$/.test(sha||'')||!job.assigned_machine_id||seen.has(job.id+sha))return;
+                        seen.add(job.id+sha);
+                        const pin={job_id:job.id,machine_id:job.assigned_machine_id,model_sha256:sha};
+                        choices.push(new Option(hubJobLabel(job)+' · checkpoint '+(step??'?')+' · '+sha.slice(0,8)+' · '+job.assigned_machine_id,JSON.stringify(pin)));
+                    };
+                    for(const job of state.jobs.filter(j=>j.project_id==='bees_native')) {
+                        if(job.checkpoint_ready_verified||job.checkpoint_stop_verified)
+                            add(job,job.checkpoint_model_sha256,job.final_progress?.steps_completed);
+                        for(const receipt of data.evaluations?.find(item=>item.job_id===job.id)?.points||[])
+                            if(receipt.dispatch_id===job.dispatch_id)add(job,receipt.checkpoint_sha256,receipt.steps_completed);
+                    }
+                    roster.replaceChildren(...choices);
+                    for(const option of roster.options)option.selected=selected.has(option.value);
+                    message.textContent='Available checkpoint models are listed by run, original step and digest.';
+                }catch(error){message.textContent=String(error.message||error);}
+            };
+            editor.append(button('Refresh available checkpoints',refresh));
+            editor.append(button('Save evaluation on selected Design',async()=>{
+                try {
+                    const latest=state.configurations.filter(c=>c.project_id==='bees_native');
+                    const config=latest.find(c=>c.id===target.value);
+                    const source=latest.find(c=>c.id===environment.value);
+                    const previous=latest.find(c=>c.id===reuse.value&&c.parameters?.evaluation_profile==='design-v1');
+                    if(!config||(!source&&!previous))throw Error('Select a target and source Design.');
+                    if(!advertisedEvaluationSuites().has('bees_design_v1'))throw Error('Activate a current Bees worker release first.');
+                    const definition=previous?previous.parameters.evaluation_definition:{
+                        environment_args:[...(source.parameters.environment_args||[])].filter(a=>!a.startsWith('--rl-scenario-seed')),
+                        opponents:[...roster.selectedOptions].map(o=>o.value.startsWith('scripted:')?o.value.slice(9):JSON.parse(o.value)),
+                    };
+                    const n=previous?previous.parameters.evaluation_matches:Number(matches.value);
+                    const evaluationSeed=previous?previous.parameters.evaluation_seed:Number(seed.value);
+                    const every=Number(frequency.value);
+                    if(!definition?.opponents?.length||definition.opponents.length>8||!Number.isSafeInteger(n)||n<1||n>100||
+                        !Number.isSafeInteger(evaluationSeed)||evaluationSeed<0||evaluationSeed>2147483647||
+                        !Number.isSafeInteger(every)||every<1||every>1000000)
+                        throw Error('Select 1–8 opponents and valid match, seed and cadence values.');
+                    const parameters={...config.parameters,evaluation_profile:'design-v1',
+                        evaluation_definition:definition,evaluation_matches:n,evaluation_seed:evaluationSeed};
+                    const saved=await action('hub/configurations',{id:config.id,revision:config.revision,
+                        project_id:'bees_native',name:config.name,parameters,evaluation_stop:null,
+                        evaluation_monitor:{suite_id:'bees_design_v1',min_trials:n*definition.opponents.length,
+                            every_n_checkpoints:every,include_baseline:true,include_final:true,
+                            preferred_metrics:['loss_count','draw_count','timeout_count']}});
+                    message.textContent='Saved revision '+saved.revision+' with baseline and final checkpoint evaluation.';
+                    await reload();
+                }catch(error){message.textContent=String(error.message||error);}
+            }),message);
+            roster.replaceChildren(...['pursuit','strafe','stationary'].map(name=>new Option('Scripted '+name,'scripted:'+name)));
+        }
+        const options=configs.map(c=>new Option(c.name+' · revision '+c.revision,c.id));
+        for(const id of ['hub-bees-suite-target','hub-bees-suite-environment']) {
+            const element=$(id),prior=element.value;
+            refreshSelectOptions(element,options.map(o=>new Option(o.text,o.value)));
+            if(configs.some(c=>c.id===prior))element.value=prior;
+        }
+        const reuse=$('hub-bees-suite-reuse'),prior=reuse.value;
+        refreshSelectOptions(reuse,[new Option('Create new definition',''),...configs.filter(c=>
+            c.parameters?.evaluation_profile==='design-v1').map(c=>new Option(c.name+' · revision '+c.revision,c.id))]);
+        if([...reuse.options].some(o=>o.value===prior))reuse.value=prior;
+        if(!available.has('bees_design_v1'))$('hub-bees-suite-message').textContent=
+            'Rebuild and activate the new Bees worker release to enable saved Design evaluations.';
+    }
+
     function renderBeesEvaluationLibrary(configs) {
         const mount=$('hub-evaluations-library');
         if(!mount)return;
@@ -6494,15 +6614,16 @@ document.addEventListener('DOMContentLoaded', () => {
             mount.append(panel);
         }
         panel.hidden=project!=='bees_native';
+        const available=advertisedEvaluationSuites();
+        renderBeesSuiteEditor(configs,mount,available);
         if(panel.hidden)return;
         panel.replaceChildren();
         const title=document.createElement('h3');
         title.textContent='Bees checkpoint evaluations';
         const note=document.createElement('p');
-        note.textContent='These independently seeded scripted benchmarks evaluate frozen ONNX checkpoints using a separate Unity player within the training job’s resource reservation. No external evaluator timer is needed. Configure the profile, matches, seed and checkpoint monitoring in a saved Design revision. Results appear in Monitor and Compare.';
+        note.textContent='Evaluate initialized and trained ONNX checkpoints against fixed scripted or frozen model opponents. The current Bees evaluator runs within the learner job’s reservation. Results appear in Monitor and Compare.';
         panel.append(title,note);
-        const available=advertisedEvaluationSuites();
-        for(const id of ['bees_scripted_maps_v1','bees_scripted_coverage_v2']) {
+        for(const id of ['bees_scripted_maps_v1','bees_scripted_coverage_v2','bees_design_v1']) {
             const line=document.createElement('p');
             line.textContent=evaluationSuiteLabel(id,available.get(id))+
                 (available.has(id)?' — available':' — no connected adapter advertises this suite');
