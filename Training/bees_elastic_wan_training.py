@@ -561,6 +561,7 @@ class ElasticWanBroker(base.WanActorBroker):
         self._optimizer_busy_seconds_total = 0.0
         self._fair_drain_cursor = 0
         self._topology_epoch = 0
+        self._capacity_trial = None
         self.diagnostics = CapacityDiagnostics(self.local_envs)
 
     def session_payload(self) -> Mapping[str, Any]:
@@ -846,6 +847,7 @@ class ElasticWanBroker(base.WanActorBroker):
                 "topology_epoch": self._topology_epoch,
                 "policy_versions": self._policy_versions_locked(),
                 "registered_actors": sorted(active),
+                "registered_env_counts": {str(actor): count for actor,count in active.items()},
                 "remote_envs": sum(active.values()),
                 "local_envs": self.local_envs,
                 "trainer_step": int(self._trainer_step),
@@ -891,6 +893,69 @@ class ElasticWanBroker(base.WanActorBroker):
             or payload.get("actor_instance_id") != record.get("actor_instance_id")
         ):
             raise ValueError("actor slot is owned by another remote process")
+
+    def _expire_capacity_trial_locked(self):
+        trial = self._capacity_trial
+        if trial is None:
+            return
+        actor_id, instance, expires, handle = trial
+        record = self._registrations.get(actor_id)
+        if (time.monotonic() >= expires or record is None or
+                record.get("actor_instance_id") != instance):
+            self._capacity_trial = None
+            if handle is not None:
+                handle.close()
+
+    def capacity_trial(self, payload: Mapping[str, Any]) -> bool:
+        """Serialize remote tuning with local topology/GPU trials.
+
+        The broker owns the renewable token and the host-local advisory lock.
+        It is never granted to an unauthenticated or replaced actor.
+        """
+        self._validate_release_identity(payload)
+        actor_id = self._validate_actor_id(payload.get("actor_id"))
+        operation = payload.get("operation")
+        if operation not in ("acquire", "release"):
+            raise ValueError("Invalid capacity trial operation.")
+        instance = payload.get("actor_instance_id")
+        if not isinstance(instance, str) or not instance:
+            raise ValueError("Capacity trial requires a live actor instance.")
+        with self._condition:
+            self._active_snapshot_locked()
+            self._validate_dynamic_owner_locked(actor_id, payload)
+            if self._registrations[actor_id].get("actor_instance_id") != instance:
+                raise ValueError("Capacity trial instance is not current.")
+            self._expire_capacity_trial_locked()
+            trial = self._capacity_trial
+            if trial is not None:
+                if trial[:2] != (actor_id, instance):
+                    return False
+                if operation == "release":
+                    self._capacity_trial = None
+                    if trial[3] is not None:
+                        trial[3].close()
+                else:
+                    self._capacity_trial = (actor_id, instance, time.monotonic()+45, trial[3])
+                return True
+            if operation == "release":
+                return False
+            # Native Hub jobs use the same lock as the learner supervisor.
+            # Standalone broker sessions have no competing local tuner.
+            handle = None
+            lock = os.environ.get("BEES_CAPACITY_TRIAL_LOCK")
+            if lock:
+                import fcntl
+                handle = open(lock, "a+b")
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    handle.close()
+                    return False
+                except BaseException:
+                    handle.close()
+                    raise
+            self._capacity_trial = (actor_id, instance, time.monotonic()+45, handle)
+            return True
 
     def acknowledge_reset(self, payload: Mapping[str, Any]) -> None:
         actor_id = self._validate_actor_id(payload.get("actor_id"))
@@ -1503,6 +1568,7 @@ class ElasticWanBroker(base.WanActorBroker):
     def report_capacity(self) -> None:
         with self._condition:
             active = self._active_snapshot_locked()
+            self._expire_capacity_trial_locked()
         # Keep diagnostics topology state in sync after lease expiry even if no new registration occurs.
         if len(active) != self.diagnostics._remote_actors or sum(active.values()) != self.diagnostics._remote_envs:
             self.diagnostics.topology_changed(len(active), sum(active.values()))
