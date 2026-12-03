@@ -7,6 +7,7 @@ one pending snapshot at a time and never blocks the optimizer.
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -27,7 +28,8 @@ def validate_schedule(schedule, profile, matches, case_count=None):
         "cpu_threads", "stop_min_trials", "stop_min_success_rate",
     }
     if (not isinstance(schedule, dict) or
-        not required <= set(schedule) <= required | {"stop_on_regression"} or
+        not required <= set(schedule) <= required | {"stop_on_regression", "external"} or
+        type(schedule.get("external", False)) is not bool or
         type(schedule.get("stop_on_regression", False)) is not bool or
         (schedule.get("stop_on_regression") and not schedule["include_final"])):
 
@@ -60,6 +62,126 @@ def digest(path):
         for block in iter(lambda: stream.read(1048576), b""):
             value.update(block)
     return value.hexdigest()
+
+
+
+def queued_snapshots(root):
+    queue = root / "queued"
+    return sorted(queue.iterdir()) if queue.is_dir() else []
+
+
+def snapshot_identity(directory):
+    file = directory / "snapshot.json"
+    if (directory.is_symlink() or not directory.is_dir() or
+        file.is_symlink() or not file.is_file() or file.stat().st_size > 4096):
+        raise ValueError("Invalid queued Bees checkpoint identity.")
+    identity = json.loads(file.read_text(encoding="utf-8"))
+    sha, step = identity.get("model_sha256"), identity.get("step")
+    if (identity.get("schema_version") != 1 or type(step) is not int or step < 0 or
+        not isinstance(sha, str) or SHA.fullmatch(sha) is None):
+        raise ValueError("Invalid queued Bees checkpoint identity.")
+    return sha, step
+
+
+def promote_next_snapshot(root):
+    pending = root / "pending"
+    if pending.exists():
+        return
+    for snapshot in queued_snapshots(root):
+        sha, step = snapshot_identity(snapshot)
+        if snapshot.name != f"{step:020d}-" + sha:
+            raise ValueError("Queued Bees checkpoint name differs from its identity.")
+        if (root / "completed" / sha).is_dir():
+            shutil.rmtree(snapshot)
+            continue
+        snapshot.rename(pending)
+        break
+
+
+def record_evaluation_failure(directory, sha, step, reason):
+    failure = {
+        "schema_version": 1, "model_sha256": sha,
+        "steps_completed": step,
+        "attempted_at": datetime.now(timezone.utc).isoformat(
+            timespec="milliseconds").replace("+00:00", "Z"),
+        "reason": " ".join(str(reason).split())[:160] or "Evaluation failed",
+    }
+    temporary = directory / ("failure-" + uuid.uuid4().hex + ".tmp")
+    with temporary.open("x", encoding="utf-8") as stream:
+        json.dump(failure, stream, sort_keys=True)
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    temporary.rename(directory / "failure.json")
+
+
+def archive_pending(root, success, reason=""):
+    pending = root / "pending"
+    sha, step = snapshot_identity(pending)
+    if success:
+        destination = root / "completed" / sha
+        if destination.exists():
+            shutil.rmtree(pending)
+        else:
+            pending.rename(destination)
+    else:
+        record_evaluation_failure(pending, sha, step, reason)
+        pending.rename(root / "failed" / (sha + "-" + uuid.uuid4().hex))
+
+
+def queue_final(root, receipt):
+    """Queue the verified final ONNX after PPO has stopped, without waiting."""
+    sha, step = receipt["sha256"], receipt["steps_completed"]
+    source = Path(receipt["model"])
+    if (SHA.fullmatch(sha) is None or type(step) is not int or step < 0 or
+        source.is_symlink() or not source.is_file() or digest(source) != sha):
+        raise ValueError("Final Bees checkpoint cannot be queued.")
+    identity = {"schema_version": 1, "step": step, "model_sha256": sha}
+    temporary = root / (".final-" + uuid.uuid4().hex)
+    temporary.mkdir(mode=0o700)
+    try:
+        shutil.copyfile(source, temporary / "model.onnx")
+        if digest(temporary / "model.onnx") != sha:
+            raise ValueError("Final Bees model changed during queueing.")
+        (temporary / "snapshot.json").write_text(
+            json.dumps(identity, sort_keys=True) + "\n", encoding="utf-8")
+        marker = root / (".final-request-" + uuid.uuid4().hex)
+        marker.write_text(json.dumps(identity, sort_keys=True) + "\n", encoding="utf-8")
+        marker.rename(root / "final-request.json")
+        destination = root / "queued" / (f"{step:020d}-" + sha)
+        if not destination.exists():
+            temporary.rename(destination)
+    finally:
+        if temporary.exists():
+            shutil.rmtree(temporary)
+
+
+def finalize_external_candidate(root, job):
+    """Preserve the previous verified candidate export contract."""
+    marker = root / "checkpoint-evaluations" / "final-request.json"
+    if not marker.is_file() or (root / "policy-candidate").is_dir():
+        return
+    identity = json.loads(marker.read_text(encoding="utf-8"))
+    receipt = json.loads((root / "model.json").read_text(encoding="utf-8"))
+    sha = identity.get("model_sha256")
+    if (not isinstance(sha, str) or SHA.fullmatch(sha) is None or
+        receipt.get("sha256") != sha or receipt.get("steps_completed") != identity.get("step")):
+        raise ValueError("External final evaluation identity changed.")
+    completed = marker.parent / "completed" / sha
+    if not (completed / "summary.json").is_file():
+        return
+    evaluation_root = root / "evaluations"
+    if not evaluation_root.exists():
+        temporary = root / (".final-evaluation-" + uuid.uuid4().hex)
+        try:
+            shutil.copytree(completed, temporary,
+                            ignore=shutil.ignore_patterns("model.onnx", "snapshot.json"))
+            temporary.rename(evaluation_root)
+        finally:
+            if temporary.exists():
+                shutil.rmtree(temporary)
+    from experiment_hub_bees_native_train import publish_policy_candidate
+    publish_policy_candidate(root, job)
 
 
 def install_checkpoint_publisher():
@@ -166,7 +288,70 @@ def install_checkpoint_publisher():
     return restore
 
 
-def evaluate_pending(job_file):
+
+def evaluate_case(task):
+    """Each case gets a private player, communicator port and process RNG."""
+    job, pending, sha, index, case = task
+    from experiment_hub_bees_native_train import (
+        benchmark_recipe, collect_benchmark, benchmark_build_id, evaluation_opponent,
+    )
+    from bees_experiment_benchmark import evaluate
+    from bees_unity_worker_runtime import StagedUnityPlayer
+    from bees_unity_port_reservation import reserve_base_port
+    root = pending.parent.parent
+    os.environ.update({"BEES_HUB_EVAL_THREADS": "1", "OMP_NUM_THREADS": "1",
+                       "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"})
+    port, lock = reserve_base_port(root, job["job_id"] + f"-evaluation-{index}", 1)
+    player = None
+    try:
+        player = StagedUnityPlayer(Path(job["game_binary"]), root)
+        binary = player.start(job.get("game_payload_sha256"))
+        label, _, _, opponent = case
+        recipe = benchmark_recipe(pending, job, case, index)
+        report = evaluate(recipe, pending / "model.onnx", evaluation_opponent(job, opponent),
+                          binary, benchmark_build_id(job), job["job_id"], pending,
+                          candidate_sha256=sha, base_port=port, outcomes_only=True)
+        return collect_benchmark(pending, report, job, label, opponent, sha)
+    finally:
+        try:
+            if player is not None:
+                player.close()
+        finally:
+            lock.close()
+
+
+def run_external(job_file, workers):
+    """One independently leased Docker invocation owns one queued candidate."""
+    from experiment_hub_bees_native_train import inspect_job, evaluation_cases
+    job = inspect_job(job_file)
+    if not job.get("evaluation_schedule", {}).get("external", False):
+        raise ValueError("This job did not authorize independent checkpoint evaluation.")
+    if not 1 <= workers <= min(8, len(evaluation_cases(job))):
+        raise ValueError("External evaluator worker count exceeds its frozen case count.")
+    root = job_file.parent / "checkpoint-evaluations"
+    # An interrupted Docker invocation can leave a private pending snapshot.
+    # The coordinator has already verified that its old container is absent.
+    # Retire the attempt before a new checkpoint starts.
+    if (root / "pending").is_dir():
+        archive_pending(root, (root / "pending" / "summary.json").is_file(),
+                        "Previous independent evaluator exited before writing a summary.")
+    promote_next_snapshot(root)
+    if not (root / "pending").is_dir():
+        finalize_external_candidate(job_file.parent, job)
+        return 0
+    try:
+        evaluate_pending(job_file, workers=workers)
+    except Exception as error:
+        archive_pending(root, False, error)
+        print("[Bees Hub evaluation] Independent checkpoint failed: " + str(error),
+              file=sys.stderr, flush=True)
+        return 1
+    archive_pending(root, True)
+    finalize_external_candidate(job_file.parent, job)
+    return 0
+
+
+def evaluate_pending(job_file, workers=1):
     from experiment_hub_bees_native_train import (
         inspect_job, evaluation_cases, benchmark_recipe, collect_benchmark,
         benchmark_build_id, evaluation_opponent,
@@ -193,22 +378,38 @@ def evaluate_pending(job_file):
         or type(step) is not int or step < 0):
         raise ValueError("Invalid immutable checkpoint evaluation identity.")
     os.environ["BEES_HUB_EVAL_THREADS"] = str(schedule["cpu_threads"])
-    port, lock = reserve_base_port(root, job["job_id"] + "-evaluation", 1)
+    lock = None
     player = None
     try:
-        player = StagedUnityPlayer(Path(job["game_binary"]), root)
-        binary = player.start(job.get("game_payload_sha256"))
+        cases = evaluation_cases(job)
         observed = []
         started = time.monotonic()
-        for index, case in enumerate(evaluation_cases(job)):
-            label, _, _, opponent = case
-            recipe = benchmark_recipe(pending, job, case, index)
-            report = evaluate(recipe, model, evaluation_opponent(job, opponent), binary,
-                              benchmark_build_id(job), job["job_id"], pending,
-                              candidate_sha256=sha, base_port=port, outcomes_only=True)
-            observed.append(collect_benchmark(pending, report, job, label, opponent, sha))
-            print(f"[Bees Hub evaluation] Checkpoint {step}: {index+1} cases complete.",
-                  flush=True)
+        if workers > 1:
+            import multiprocessing
+            from concurrent.futures import ProcessPoolExecutor
+            tasks = [(job, pending, sha, index, case) for index, case in enumerate(cases)]
+            # Do not fork an initialized ONNX runtime or share Unity's mutable
+            # files and Python random state between cases. map preserves the
+            # frozen case order used to validate the aggregate receipt.
+            with ProcessPoolExecutor(max_workers=min(workers, len(cases)),
+                                     mp_context=multiprocessing.get_context("spawn")) as pool:
+                for item in pool.map(evaluate_case, tasks):
+                    observed.append(item)
+                    print(f"[Bees Hub evaluation] Checkpoint {step}: {len(observed)} cases complete.",
+                          flush=True)
+        else:
+            port, lock = reserve_base_port(root, job["job_id"] + "-evaluation", 1)
+            player = StagedUnityPlayer(Path(job["game_binary"]), root)
+            binary = player.start(job.get("game_payload_sha256"))
+            for index, case in enumerate(cases):
+                label, _, _, opponent = case
+                recipe = benchmark_recipe(pending, job, case, index)
+                report = evaluate(recipe, model, evaluation_opponent(job, opponent), binary,
+                                  benchmark_build_id(job), job["job_id"], pending,
+                                  candidate_sha256=sha, base_port=port, outcomes_only=True)
+                observed.append(collect_benchmark(pending, report, job, label, opponent, sha))
+                print(f"[Bees Hub evaluation] Checkpoint {step}: {index+1} cases complete.",
+                      flush=True)
         if digest(model) != sha:
             raise RuntimeError("Checkpoint bytes changed during evaluation.")
         summary = {
@@ -231,15 +432,19 @@ def evaluate_pending(job_file):
             if player is not None:
                 player.close()
         finally:
-            lock.close()
+            if lock is not None:
+                lock.close()
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--job", required=True, type=Path)
+    parser.add_argument("--external", action="store_true")
+    parser.add_argument("--workers", type=int, default=1)
     arguments = parser.parse_args()
     try:
-        sys.exit(evaluate_pending(arguments.job.absolute()))
+        sys.exit(run_external(arguments.job.absolute(), arguments.workers)
+                 if arguments.external else evaluate_pending(arguments.job.absolute()))
     except (OSError, RuntimeError, ValueError) as exc:
         print("[Bees Hub evaluation] " + str(exc), file=sys.stderr, flush=True)
         sys.exit(2)

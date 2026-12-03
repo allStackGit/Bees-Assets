@@ -27,6 +27,7 @@ from bees_unity_worker_runtime import StagedUnityPlayer, clone_or_copy
 from bees_hub_episode_metrics import EpisodeMetrics
 
 HUB_NATIVE_JOB_PROTOCOL = 3
+EXTERNAL_CHECKPOINT_EVALUATION = True
 GAME_IDENTITY_VERSION = 2
 MAX_EVENT_FILES = 64
 MAX_METRIC_BYTES = 32768
@@ -1017,9 +1018,13 @@ def main():
             ).hexdigest(),
             "BEES_TRAINING_ENVIRONMENT_ID": job["wan_release_sha256"],
         })
-    # At most one checkpoint evaluation shares this job's CPU/RAM
-    # reservation. It uses an independent player and communicator port.
+    # A locally scheduled external evaluator has its own Hub reservation.
+    # Older/nonlocal adapters can still execute their frozen inline schedules.
+    from bees_hub_checkpoint_evaluation import (
+        queued_snapshots, promote_next_snapshot, record_evaluation_failure, queue_final,
+    )
     schedule = job.get("evaluation_schedule")
+    external_evaluation = bool(schedule and schedule.get("external", False))
     checkpoint_root = root / "checkpoint-evaluations"
     if schedule is not None:
         from bees_hub_checkpoint_evaluation import ENV
@@ -1034,47 +1039,7 @@ def main():
         })
     evaluation_child = None
     pending = checkpoint_root / "pending"
-    queued = checkpoint_root / "queued"
 
-    def queued_snapshots():
-        return sorted(queued.iterdir()) if queued.is_dir() else []
-
-    def promote_next_snapshot():
-        if pending.exists():
-            return
-        for snapshot in queued_snapshots():
-            identity = json.loads((snapshot / "snapshot.json").read_text(encoding="utf-8"))
-            sha, step = identity["model_sha256"], identity["step"]
-            if (snapshot.is_symlink() or not snapshot.is_dir() or
-                identity.get("schema_version") != 1 or type(step) is not int or step < 0 or
-                not isinstance(sha, str) or len(sha) != 64 or
-                any(ch not in "0123456789abcdef" for ch in sha) or
-                snapshot.name != f"{step:020d}-" + sha):
-                raise RuntimeError("Invalid queued Bees checkpoint identity.")
-            if (checkpoint_root / "completed" / sha).is_dir():
-                # Identical ONNX bytes represent the same evaluation candidate.
-                shutil.rmtree(snapshot)
-                continue
-            snapshot.rename(pending)
-            break
-
-    def record_evaluation_failure(directory, sha, step, reason):
-        # One immutable attempt, not a zero-score benchmark. The agent
-        # independently verifies its snapshot and suite before archiving.
-        failure = {
-            "schema_version": 1, "model_sha256": sha,
-            "steps_completed": step,
-            "attempted_at": datetime.now(timezone.utc).isoformat(
-                timespec="milliseconds").replace("+00:00", "Z"),
-            "reason": " ".join(str(reason).split())[:160] or "Evaluation failed",
-        }
-        temporary = directory / "failure.tmp"
-        with temporary.open("x", encoding="utf-8") as stream:
-            json.dump(failure, stream, sort_keys=True)
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        temporary.rename(directory / "failure.json")
     def archive_checkpoint_failure(reason):
         identity = json.loads((pending / "snapshot.json").read_text(encoding="utf-8"))
         sha, step = identity["model_sha256"], identity["step"]
@@ -1108,7 +1073,7 @@ def main():
 
     def poll_evaluation(allow_start=True):
         nonlocal evaluation_child
-        if schedule is None:
+        if schedule is None or external_evaluation:
             return
         if evaluation_child is not None:
             result = evaluation_child.poll()
@@ -1131,7 +1096,7 @@ def main():
                 archive_checkpoint_failure(evaluator_failure_reason(
                     reason, pending / "evaluator-stderr.txt"))
         if allow_start:
-            promote_next_snapshot()
+            promote_next_snapshot(checkpoint_root)
         if allow_start and pending.is_dir():
             environment = os.environ.copy()
             threads = str(schedule["cpu_threads"])
@@ -1284,11 +1249,11 @@ def main():
             pass
         # A normal completion drains all scheduled measurements in order.
         # No checkpoint disappears simply because an earlier evaluation is slow.
-        if not stopped and child.returncode == 0 and schedule is not None:
-            while (pending.is_dir() or queued_snapshots()) and not stopped:
+        if not stopped and child.returncode == 0 and schedule is not None and not external_evaluation:
+            while (pending.is_dir() or queued_snapshots(checkpoint_root)) and not stopped:
                 observe_stop_marker()
                 poll_evaluation(not stopped)
-                if (pending.is_dir() or queued_snapshots()) and not stopped:
+                if (pending.is_dir() or queued_snapshots(checkpoint_root)) and not stopped:
                     time.sleep(0.25)
         close_evaluation()
         result=child.returncode
@@ -1333,6 +1298,10 @@ def main():
                 progress.poll()
             except (OSError,ValueError,RuntimeError):
                 pass
+        if external_evaluation and schedule["include_final"]:
+            queue_final(checkpoint_root, final_receipt)
+            print("[Bees Hub evaluation] Final checkpoint queued for independent evaluation.", flush=True)
+            return 0
         if job["evaluation_profile"] in ("scripted-maps-v1","scripted-coverage-v2","design-v1") and (
             schedule is None or schedule["include_final"]
         ):
