@@ -773,10 +773,11 @@ class ElasticActorSession(worker.ActorSession):
                 retained.append(trajectory)
         return retained, ghost_steps, epoch
 
-    def _synchronize_state(self, *, require_policy: bool = False) -> None:
-        # Base synchronization handles policy/control freshness and clears state_changed. Fetch one
-        # immediate state afterward so topology metadata is applied atomically before rollout resumes.
-        super()._synchronize_state(require_policy=require_policy)
+    def _synchronize_state(self, *, require_policy: bool = False) -> bool:
+        # Never clear a stale-policy notification from a failed base sync.
+        # The next iteration fetches the now-current exact version cohort.
+        if not super()._synchronize_state(require_policy=require_policy):
+            return False
         if self._capacity_registration_pending:
             registered = self._register_current_capacity()
             if registered and self._downscale_registration_pending:
@@ -827,8 +828,13 @@ class ElasticActorSession(worker.ActorSession):
         self._learning_team_id = learning_team
         self._learning_team_epoch = learning_epoch
         if not self._heartbeat():
-            return
+            return False
+        if (state.get("policy_epoch") != self.policy_epoch or
+                state.get("control_epoch") != self.control_epoch):
+            self._state_changed.set()
+            return False
         self._state_changed.clear()
+        return True
 
     def _watch_loop(self) -> None:
         while not self._upload_stop.is_set() and not self.stop.is_set():
