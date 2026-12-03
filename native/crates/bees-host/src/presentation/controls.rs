@@ -13,6 +13,25 @@ use minifb::{Key, KeyRepeat, ScaleMode, Window, WindowOptions};
 use serde::{Deserialize, Serialize};
 use super::NativeSoftwareRenderer;
 
+/// Capture the action at press time so a cancelled tool cannot become a move.
+pub(crate) enum BattlefieldRightPress {
+    Move(WorldMoveDrag),
+    GuardTarget,
+}
+
+impl BattlefieldRightPress {
+    pub(crate) fn move_from(now: Instant, origin: Vec2) -> Self {
+        Self::Move(WorldMoveDrag::new(now, origin))
+    }
+
+    pub(crate) fn should_move(&mut self, now: Instant, destination: Vec2) -> bool {
+        match self {
+            Self::Move(drag) => drag.should_move(now, destination),
+            Self::GuardTarget => false,
+        }
+    }
+}
+
 /// Battlefield right-drag orders use the source world-distance and cadence.
 pub(crate) struct WorldMoveDrag {
     next_move_at: Instant,

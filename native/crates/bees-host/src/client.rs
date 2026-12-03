@@ -10,7 +10,7 @@ use bees_sim::simulation::WorldId;
 use bees_hivemind::session::SquadLifetime;
 use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
 use crate::presentation::{squad_name_key, HudAction, NativeCamera, NativeControls,
-    NativeRenderWorldView, NativeSoftwareRenderer, NativeSupportMode, WorldMoveDrag};
+    BattlefieldRightPress, NativeRenderWorldView, NativeSoftwareRenderer, NativeSupportMode};
 use crate::game_audio::{NativeGameAudio, NativeAudioMeasurements};
 use crate::unity_scene_snapshot::{NativeMusicLocation, NativeMapBackdrop};
 use bees_gameplay::player_inputs::{NativeHeldFireAction, NativePlayerHeldFire, NativePlayerSquadMoves,
@@ -294,7 +294,7 @@ pub struct NativeClient {
     right_was_down: bool,
     /// Presentation-only camera grab; no player input or physical tick.
     middle_drag_last: Option<(f32, f32)>,
-    right_press: Option<WorldMoveDrag>,
+    right_press: Option<BattlefieldRightPress>,
     last_left_press: Option<Instant>,
     double_left_press: bool,
     input_feedback: &'static str,
@@ -2079,7 +2079,7 @@ impl NativeClient {
                 (None, HudAction::RightSwipe, NativeTargetMode::Support(NativeSupportMode::RightSwipe), "Right Swipe: click an enemy squad"),
                 (None, HudAction::LeftSwipe, NativeTargetMode::Support(NativeSupportMode::LeftSwipe), "Left Swipe: click an enemy squad"),
                 (None, HudAction::InAndOut, NativeTargetMode::Support(NativeSupportMode::InAndOut), "In and Out: click an enemy squad"),
-                (Some("Guard"), HudAction::Guard, NativeTargetMode::Support(NativeSupportMode::Guard), "Guard: click a friendly ship"),
+                (Some("Guard"), HudAction::Guard, NativeTargetMode::Support(NativeSupportMode::Guard), "Guard: right-click a friendly ship"),
                 (Some("Patrol"), HudAction::Patrol, NativeTargetMode::Support(NativeSupportMode::Patrol), "Patrol: drag the patrol area"),
                 (Some("Mine"), HudAction::Mine, NativeTargetMode::Support(NativeSupportMode::Mining), "Mine: click a mining asteroid"),
                 (Some("Heal"), HudAction::Heal, NativeTargetMode::Support(NativeSupportMode::Heal), "Heal: click a friendly Beehive"),
@@ -2122,7 +2122,10 @@ impl NativeClient {
         let right_down = self.window.get_mouse_down(MouseButton::Right);
         let right_pressed = right_down && !self.right_was_down;
         let right_released = !right_down && self.right_was_down;
-        let cancel_support = right_pressed && pointer_active && self.support_mode.is_some();
+        let guard_mode = Some(NativeTargetMode::Support(NativeSupportMode::Guard));
+        let guard_targeting = accepts_orders && self.support_mode == guard_mode && mouse.is_some_and(|(x, y)|
+            self.renderer.minimap_world_at(bounds, x, y).is_none());
+        let cancel_support = right_pressed && pointer_active && self.support_mode.is_some() && !guard_targeting;
         if !pointer_active || !accepts_orders {
             self.right_press = None;
         } else if right_pressed {
@@ -2130,8 +2133,10 @@ impl NativeClient {
                 .filter(|&(x, y)| !cancel_support &&
                     !self.renderer.selection.squads().is_empty() &&
                     self.renderer.minimap_world_at(bounds, x, y).is_none())
-                .map(|(x, y)| WorldMoveDrag::new(now,
-                    self.renderer.camera.screen_to_world(x, y, width, height)));
+                .map(|(x, y)| if guard_targeting { BattlefieldRightPress::GuardTarget } else {
+                    BattlefieldRightPress::move_from(now,
+                        self.renderer.camera.screen_to_world(x, y, width, height))
+                });
         }
         if cancel_support {
             self.support_mode = None;
@@ -2449,7 +2454,18 @@ impl NativeClient {
                 } else {
                     let point = self.renderer.camera.screen_to_world(x, y, width, height);
                     if right_released {
-                        released_press.as_ref()?;
+                        if matches!(released_press.as_ref()?, BattlefieldRightPress::GuardTarget) {
+                            if self.support_mode == guard_mode {
+                                if let Some(action) = self.renderer.pick_support_action(&view, NativeSupportMode::Guard, point, None) {
+                                    support_command = self.renderer.selection.support_command(&view, action);
+                                    if support_command.is_some() { self.support_mode = None; }
+                                } else {
+                                    self.input_feedback = "Guard: choose a friendly ship; Backspace cancels";
+                                }
+                            }
+                            return None;
+                        }
+                        if self.support_mode.is_some() { return None; }
                         if let Some(action) = self.renderer.pick_right_click_action(&view, point) {
                             support_command = self.renderer.selection.support_command(&view, action);
                             return None;
@@ -2466,7 +2482,7 @@ impl NativeClient {
                             return None;
                         }
                     } else {
-                        if !right_down || self.paused ||
+                        if !right_down || self.paused || self.support_mode.is_some() ||
                             !self.right_press.as_mut()?.should_move(now, point)
                         {
                             return None;

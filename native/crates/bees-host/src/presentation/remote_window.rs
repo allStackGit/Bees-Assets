@@ -22,7 +22,7 @@ use bees_sim::simulation::WorldId;
 use minifb::{Key, KeyRepeat, MouseButton, ScaleMode, Window, WindowOptions};
 use serde_json::{json, Value};
 
-use super::{NativeCamera, NativeSoftwareRenderer, NativeControls, WorldMoveDrag, text};
+use super::{BattlefieldRightPress, NativeCamera, NativeSoftwareRenderer, NativeControls, text};
 use super::codex::{native_codex, codex_lines};
 use super::minimap::MiniMapLayout;
 use super::software::{append_fleet_career, draw_manual_fire_cursor, draw_movement_marker, RemoteShipArt};
@@ -3516,7 +3516,7 @@ fn draw(pixels: &mut [u32], state: Option<&Value>, camera: Option<NativeCamera>,
                 TargetMode::RightSwipe=>"Click enemy squad for RIGHT SWIPE",
                 TargetMode::LeftSwipe=>"Click enemy squad for LEFT SWIPE",
                 TargetMode::InAndOut=>"Click enemy squad for IN & OUT",
-                TargetMode::Guard=>"Click friendly squad to GUARD",
+                TargetMode::Guard=>"Right-click friendly squad to GUARD",
                 TargetMode::Mine=>"Click mining asteroid to MINE",
                 TargetMode::Heal=>"Click friendly Beehive to HEAL",
                 TargetMode::Retreat=>"Click friendly WarpGate to RETREAT",
@@ -3860,7 +3860,7 @@ pub fn connect_remote_with_trust(
     let mut last_selection_press:Option<Instant>=None;
     let mut double_left_press=false;
     let mut last_right=false;
-    let mut right_press:Option<WorldMoveDrag>=None;
+    let mut right_press: Option<BattlefieldRightPress> = None;
     let mut minimap_dragging=false;
     // Pure local presentation preference, never sent to the host.
     let mut show_minimap=true;
@@ -5368,7 +5368,9 @@ pub fn connect_remote_with_trust(
                 minimap_point.is_none() && x >= 0.0 && x < FIELD as f32 &&
                 y >= 0.0 && y < HEIGHT as f32);
             if battlefield_input && right && !last_right {
-                if mode.is_some() {
+                if mode == Some(TargetMode::Guard) && battlefield_point.is_some() && !selected.is_empty() {
+                    right_press = Some(BattlefieldRightPress::GuardTarget);
+                } else if mode.is_some() {
                     mode = None;
                     patrol_start = None;
                     drag_start = None;
@@ -5384,14 +5386,14 @@ pub fn connect_remote_with_trust(
                         }
                     } else if let Some((x, y)) = battlefield_point {
                         let point = cam.screen_to_world(x, y, FIELD, HEIGHT);
-                        right_press = Some(WorldMoveDrag::new(now, point));
+                        right_press = Some(BattlefieldRightPress::move_from(now, point));
                     }
                 }
             }
             if right {
                 if let (Some(press), Some((x, y))) = (right_press.as_mut(), battlefield_point) {
                     let point = cam.screen_to_world(x, y, FIELD, HEIGHT);
-                    if press.should_move(now, point) {
+                    if mode.is_none() && press.should_move(now, point) {
                         match peer.order(&selected, "move", json!({
                             "destination": {"x": point.x, "y": point.y}
                         })) {
@@ -5400,10 +5402,21 @@ pub fn connect_remote_with_trust(
                         }
                     }
                 }
-            } else if last_right && right_press.take().is_some() {
-                if let Some((x, y)) = battlefield_point {
-                    if let Err(error) = order_at(&mut peer, &selected, cam, x as i32, y as i32, None) {
-                        peer.notice = error.to_string();
+            } else if last_right {
+                if let (Some(press), Some((x, y))) = (right_press.take(), battlefield_point) {
+                    match press {
+                        BattlefieldRightPress::GuardTarget if mode == Some(TargetMode::Guard) => {
+                            match order_at(&mut peer, &selected, cam, x as i32, y as i32, mode) {
+                                Ok(()) => mode = None,
+                                Err(error) => peer.notice = error.to_string(),
+                            }
+                        }
+                        BattlefieldRightPress::Move(_) if mode.is_none() => {
+                            if let Err(error) = order_at(&mut peer, &selected, cam, x as i32, y as i32, None) {
+                                peer.notice = error.to_string();
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
