@@ -14975,6 +14975,27 @@ fn run_battle(
     // Local gameplay uses the same durable World/trace boundary. Its UI
     // feedback must not promise a recoverable command before the checkpoint.
     let mut pending_local_feedback: Option<&'static str> = None;
+    #[cfg(feature = "client")]
+    let mut recovered_local_fire = if recovered_existing_host && client.is_some() && replay_inputs.is_none() {
+        // A new window cannot inherit a key held by the old process. The
+        // ordinary input boundary records these releases before stepping.
+        (0..host.simulation().world_count()).rev().filter_map(|index| {
+            let world = host.simulation().world(index)?;
+            if world.is_failed() || world.state.events.is_failed() || world.state.events.completed() ||
+                !world.state.has_held_fire_for(0)
+            {
+                return None;
+            }
+            Some((world.tick(), NativePlayerInput::HeldFire(bees_gameplay::player_inputs::NativePlayerHeldFire {
+                world_id: world.id,
+                episode_revision: world.episode_revision(),
+                controller_id: 0,
+                action: bees_gameplay::player_inputs::NativeHeldFireAction::End,
+            })))
+        }).collect::<Vec<_>>()
+    } else { Vec::new() };
+    #[cfg(feature = "client")]
+    let mut recovered_local_fire_releases = 0_u64;
     // One typed source of every launcher-owned progress field, reused for
     // regular and terminal persistence. The World and network journal
     // themselves remain owned by the native host runtime.
@@ -15486,6 +15507,8 @@ fn run_battle(
         }
         #[cfg(feature = "client")]
         if let Some(client) = &mut client {
+            let recovered_release = recovered_local_fire.pop();
+            let releasing_recovered_fire = recovered_release.is_some();
             if fish_tank {
                 // Local Fish Tank observes the same durable EpisodeFinal
                 // counters as the hosted view. The score never influences the native World.
@@ -15498,7 +15521,7 @@ fn run_battle(
             // this local commander's perspective. The override is cleared
             // BEFORE any world step, fingerprint or network delivery, so
             // UI-only hot-seat selection never changes game physics.
-            let side = client.hotseat_side();
+            let side = if releasing_recovered_fire { None } else { client.hotseat_side() };
             if let Some(side) = side {
                 if let Err(error) = host.edit_level(client.selected_world(), |state, _|
                     state.metadata.set_remote_player_side(Some(side))
@@ -15507,13 +15530,17 @@ fn run_battle(
                     break;
                 }
             }
-            let observed = host.render_world(client.selected_world()).map(|current| {
-                let tick = current.tick;
-                let action = client.poll(current, client_bounds[client.selected_world()],
-                    host.simulation().world_count(),
-                    client_step_interval_by_level[client.selected_world()]);
-                (tick, action)
-            });
+            let observed = if let Some((tick, action)) = recovered_release {
+                Some((tick, Ok(bees_host::client::NativeClientAction::Input { action, step: false })))
+            } else {
+                host.render_world(client.selected_world()).map(|current| {
+                    let tick = current.tick;
+                    let action = client.poll(current, client_bounds[client.selected_world()],
+                        host.simulation().world_count(),
+                        client_step_interval_by_level[client.selected_world()]);
+                    (tick, action)
+                })
+            };
             if side.is_some() {
                 if let Err(error) = host.edit_level(client.selected_world(), |state, _|
                     state.metadata.set_remote_player_side(None)
@@ -15568,6 +15595,9 @@ fn run_battle(
                     let result = if let Some(side) = side {
                         apply_remote_side_input(&mut host, input, side)
                     } else { apply_player_input(&mut host, input) };
+                    if releasing_recovered_fire && result.as_ref().is_ok_and(|feedback| feedback.accepted) {
+                        recovered_local_fire_releases += 1;
+                    }
                     match result {
                         Ok(feedback) if feedback.accepted && host_checkpoint_file.is_some() => {
                             pending_local_feedback = Some(feedback.message);
@@ -17137,6 +17167,7 @@ fn run_battle(
             "retreat_button_clicks": client.retreat_button_clicks,
             "speed_button_clicks": client.speed_button_clicks,
             "held_fire_interruption_releases": client.held_fire_interruption_releases,
+            "recovered_held_fire_releases": recovered_local_fire_releases,
             "camera_pan_frames": client.camera_pan_frames,
             "spectator_follow_frames": client.spectator_follow_frames,
             "campaign_camera_follow_frames": client.campaign_camera_follow_frames,
