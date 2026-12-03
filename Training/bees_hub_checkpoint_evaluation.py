@@ -21,7 +21,7 @@ ENV = "BEES_HUB_CHECKPOINT_EVALUATION"
 SHA = re.compile(r"^[a-f0-9]{64}$")
 
 
-def validate_schedule(schedule, profile, matches):
+def validate_schedule(schedule, profile, matches, case_count=None):
     required = {
         "every_n_checkpoints", "min_seconds", "include_baseline", "include_final",
         "cpu_threads", "stop_min_trials", "stop_min_success_rate",
@@ -32,7 +32,9 @@ def validate_schedule(schedule, profile, matches):
         (schedule.get("stop_on_regression") and not schedule["include_final"])):
 
         raise ValueError("Invalid frozen Bees checkpoint evaluation schedule.")
-    cases = {"scripted-maps-v1": 4, "scripted-coverage-v2": 48}.get(profile)
+    cases = case_count if profile == "design-v1" else {"scripted-maps-v1": 4, "scripted-coverage-v2": 48}.get(profile)
+    if profile == "design-v1" and (type(cases) is not int or not 1 <= cases <= 8):
+        raise ValueError("Invalid frozen Bees evaluation opponent count.")
     if cases is None or (
         type(schedule["every_n_checkpoints"]) is not int
         or not 1 <= schedule["every_n_checkpoints"] <= 1000000
@@ -67,7 +69,7 @@ def install_checkpoint_publisher():
     config = json.loads(raw)
     root = Path(config["root"])
     schedule = config["schedule"]
-    validate_schedule(schedule, config["profile"], config["matches"])
+    validate_schedule(schedule, config["profile"], config["matches"], config.get("case_count"))
     if not root.is_absolute() or root.resolve() != root or not root.is_dir():
         raise ValueError("Invalid private checkpoint evaluation root.")
     from mlagents.trainers.trainer.rl_trainer import RLTrainer
@@ -157,7 +159,7 @@ def install_checkpoint_publisher():
 def evaluate_pending(job_file):
     from experiment_hub_bees_native_train import (
         inspect_job, evaluation_cases, benchmark_recipe, collect_benchmark,
-        benchmark_build_id,
+        benchmark_build_id, evaluation_opponent,
     )
     from bees_experiment_benchmark import evaluate
     from bees_unity_worker_runtime import StagedUnityPlayer
@@ -188,10 +190,10 @@ def evaluate_pending(job_file):
         binary = player.start(job.get("game_payload_sha256"))
         observed = []
         started = time.monotonic()
-        for index, case in enumerate(evaluation_cases(job["evaluation_profile"])):
+        for index, case in enumerate(evaluation_cases(job)):
             label, _, _, opponent = case
             recipe = benchmark_recipe(pending, job, case, index)
-            report = evaluate(recipe, model, "scripted:" + opponent, binary,
+            report = evaluate(recipe, model, evaluation_opponent(job, opponent), binary,
                               benchmark_build_id(job), job["job_id"], pending,
                               candidate_sha256=sha, base_port=port)
             observed.append(collect_benchmark(pending, report, job, label, opponent, sha))
