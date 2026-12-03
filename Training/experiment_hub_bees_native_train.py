@@ -1357,7 +1357,7 @@ def main():
                             "--build-id",benchmark_build_id(job),
                             "--run-id",job["job_id"],
                             "--output-root",str(evaluation_root),
-                            "--base-port",str(port),
+                            "--base-port",str(port),"--outcomes-only",
                         ]
                         diagnostic=evaluation_root/("stderr-"+label+".txt")
                         with output.open("xb") as stream, diagnostic.open("xb") as errors:
