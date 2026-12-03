@@ -2571,6 +2571,20 @@ impl CampaignOutcome {
         self.mission_success.unwrap_or(self.winner_side == self.player_side)
     }
 
+    fn ending_awards(&self, minerals_received: Option<u64>)
+        -> io::Result<bees_host::presentation::NativeCampaignEndingAwards>
+    {
+        Ok(bees_host::presentation::NativeCampaignEndingAwards {
+            ships_received: u32::try_from(self.awarded_ships.len())
+                .map_err(|_| invalid("campaign source FleetShip reward count overflow"))?,
+            minerals_received,
+            squads_received: self.awarded_squads.len(),
+            enemy_salvage_ships: self.defeat_salvage_ships.len(),
+            retired_fleet_ships: self.retired_fleet_ids.len(),
+            evacuated_personnel: self.evacuated_personnel,
+        })
+    }
+
     fn banks_minerals(&self, enabled: bool, on_finished: bool) -> bool {
         enabled && (on_finished || self.mission_victory())
     }
@@ -11691,16 +11705,16 @@ fn show_new_campaign_debrief(
         return Ok(());
     }
     let (career_score, score_history_complete) = progress.campaign_score_summary();
-    let (rewarded_ships, banked_minerals) = progress.latest_mission_rewards(mission_id)
-        .unwrap_or((0, None));
+    let awards = progress.latest_mission_awards(mission_id).unwrap_or_default();
     bees_host::presentation::show_campaign_debrief(
         bees_host::presentation::NativeCampaignDebrief {
             title,
             victory: progress.latest_victory(mission_id),
+            battle_score: progress.latest_mission_battle_score(mission_id),
             score_change: progress.latest_mission_score_delta(mission_id),
             career_score, score_history_complete,
             match_counts: progress.latest_mission_match_counts(mission_id),
-            rewarded_ships, banked_minerals,
+            awards,
         },
     )?;
     Ok(())
@@ -17456,11 +17470,9 @@ fn run_battle(
                 (false, true) => NativeResultControls::WatchAgain,
                 (false, false) => NativeResultControls::Close,
             };
-            if mission.is_some() {
-                let new_ships=final_summary["campaign_outcome"]["awarded_ships"]
-                    .as_array().map_or(0,Vec::len);
+            if let Some(outcome) = &campaign_outcome {
                 client.set_campaign_ending_awards(
-                    new_ships,campaign_banked_minerals.unwrap_or(0),
+                    outcome.ending_awards(Some(campaign_banked_minerals.unwrap_or(0)))?,
                 );
             }
             if fish_tank {

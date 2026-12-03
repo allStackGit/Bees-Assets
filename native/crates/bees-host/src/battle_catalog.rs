@@ -664,11 +664,10 @@ struct MissionProgress {
     imported_outcome_unknown: bool,
     ever_victorious: bool,
     grants_claimed: bool,
-    evacuated_personnel: Option<u32>,
     latest_score_delta: Option<i64>,
+    latest_battle_score: Option<i64>,
     latest_player_match_counts: Option<NativePlayerMatchCounts>,
-    latest_ships_received: u32,
-    latest_minerals_received: Option<u64>,
+    latest_awards: bees_host::presentation::NativeCampaignEndingAwards,
 }
 
 impl CampaignProgress<'_> {
@@ -836,8 +835,20 @@ impl CampaignProgress<'_> {
     }
 
     pub fn latest_mission_rewards(&self, id: &str) -> Option<(u32, Option<u64>)> {
+        self.latest_mission_awards(id)
+            .map(|awards| (awards.ships_received, awards.minerals_received))
+    }
+
+    pub(super) fn latest_mission_awards(&self, id: &str)
+        -> Option<bees_host::presentation::NativeCampaignEndingAwards>
+    {
         self.missions.get(id).filter(|mission| mission.attempted && !mission.imported_ending)
-            .map(|mission| (mission.latest_ships_received, mission.latest_minerals_received))
+            .map(|mission| mission.latest_awards)
+    }
+
+    #[cfg(feature = "client")]
+    pub(super) fn latest_mission_battle_score(&self, id: &str) -> Option<i64> {
+        self.missions.get(id).and_then(|mission| mission.latest_battle_score)
     }
 
     /// Current native menu presentation of the same durable career record
@@ -2923,6 +2934,8 @@ impl BattleCatalog {
                 #[serde(default)]
                 campaign_score_delta: Option<i64>,
                 #[serde(default)]
+                player_score: Option<i64>,
+                #[serde(default)]
                 player_match_counts: Option<NativePlayerMatchCounts>,
             }
 
@@ -2937,7 +2950,7 @@ impl BattleCatalog {
                 kind, failed_window, cleanup_errors, user_closed,
                 campaign_outcome: Some(outcome), campaign_fleet,
                 campaign_squads, campaign_banked_minerals,
-                campaign_score_delta, player_match_counts,
+                campaign_score_delta, player_score, player_match_counts,
             }) = serde_json::from_slice(&bytes) else { return Ok(()) };
             if outcome.campaign_id != *campaign { return Ok(()); }
             // Source progress can only come from the immutable successful
@@ -3001,14 +3014,12 @@ impl BattleCatalog {
                 state.imported_outcome_unknown = false;
                 state.latest_victory = outcome.mission_victory();
                 state.ever_victorious |= state.latest_victory;
-                state.evacuated_personnel = outcome.evacuated_personnel;
                 state.latest_score_delta = campaign_score_delta;
+                state.latest_battle_score = player_score;
                 state.latest_player_match_counts = player_match_counts;
-                state.latest_ships_received = u32::try_from(outcome.awarded_ships.len())
-                    .map_err(|_| invalid("campaign source FleetShip reward count overflow"))?;
-                state.latest_minerals_received = if mission.bank_player_minerals {
+                state.latest_awards = outcome.ending_awards(if mission.bank_player_minerals {
                     campaign_banked_minerals
-                } else { Some(0) };
+                } else { Some(0) })?;
                 state.completed |= mission.completes_with(state.latest_victory);
                 if let Some(delta) = campaign_score_delta {
                     progress.campaign_score = progress.campaign_score
@@ -3750,7 +3761,7 @@ impl BattleCatalog {
             if defeat_routes { row["attempted"] = json!(result.attempted); }
             if result.imported_outcome_unknown { row["outcome_known"] = json!(false); }
             if evacuation_history {
-                row["evacuated_personnel"] = json!(result.evacuated_personnel);
+                row["evacuated_personnel"] = json!(result.latest_awards.evacuated_personnel);
             }
             row
         }).collect::<Vec<_>>();
@@ -3872,7 +3883,7 @@ impl BattleCatalog {
                 row["evacuation_rewards"] = json!(true);
                 row["evacuated_personnel"] = json!(progress.missions
                     .get(mission.id.as_str())
-                    .and_then(|result| result.evacuated_personnel));
+                    .and_then(|result| result.latest_awards.evacuated_personnel));
             }
             if has_defeat_conditions {
                 row["attempted"] = json!(progress.missions.get(mission.id.as_str())

@@ -79,6 +79,41 @@ pub(crate) fn next_battle_speed(current: f32) -> u8 {
     }
 }
 
+/// Summary of the committed campaign actions attached to one battle.
+#[derive(Clone, Copy, Default)]
+pub struct NativeCampaignEndingAwards {
+    pub ships_received: u32,
+    pub minerals_received: Option<u64>,
+    pub squads_received: usize,
+    pub enemy_salvage_ships: usize,
+    pub retired_fleet_ships: usize,
+    pub evacuated_personnel: Option<u32>,
+}
+
+#[cfg(feature = "client")]
+impl NativeCampaignEndingAwards {
+    pub(crate) fn summary_rows(self) -> Vec<String> {
+        let mut rows = vec![
+            format!("FleetShips received: {}", self.ships_received),
+            format!("Minerals banked: {}", self.minerals_received
+                .map_or_else(|| "Not recorded".to_owned(), |amount| amount.to_string())),
+        ];
+        if self.squads_received > 0 {
+            rows.push(format!("SavedSquads received: {}", self.squads_received));
+        }
+        if let Some(evacuated) = self.evacuated_personnel {
+            rows.push(format!("Personnel evacuated: {evacuated}/60"));
+        }
+        if self.enemy_salvage_ships > 0 {
+            rows.push(format!("Bee reserve hulls salvaged: {}", self.enemy_salvage_ships));
+        }
+        if self.retired_fleet_ships > 0 {
+            rows.push(format!("FleetShips permanently retired: {}", self.retired_fleet_ships));
+        }
+        rows
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FishTankScore {
     pub bees: u64,

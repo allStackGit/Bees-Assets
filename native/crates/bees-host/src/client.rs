@@ -10,7 +10,8 @@ use bees_sim::simulation::WorldId;
 use bees_hivemind::session::SquadLifetime;
 use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
 use crate::presentation::{squad_name_key, HudAction, NativeCamera, NativeControls,
-    battlefield_selection_dragged, BattlefieldRightPress, NativeRenderWorldView, NativeSoftwareRenderer,
+    battlefield_selection_dragged, BattlefieldRightPress, NativeCampaignEndingAwards,
+    NativeRenderWorldView, NativeSoftwareRenderer,
     NativeSupportMode};
 use crate::game_audio::{NativeGameAudio, NativeAudioMeasurements};
 use crate::unity_scene_snapshot::{NativeMusicLocation, NativeMapBackdrop};
@@ -309,7 +310,7 @@ pub struct NativeClient {
     result_press: Option<(WorldId, u64, ResultCommand)>,
     /// Already committed outcome rewards. These aren't inferred from
     /// in-game mining cargo or client-side asset counts.
-    campaign_ending_awards: Option<(usize,u64)>,
+    campaign_ending_awards: Option<NativeCampaignEndingAwards>,
     playback: bool,
     /// View-only summary of the authoritative EpisodeFinal ledger for a
     /// local Fish Tank series. The Level still owns physics and results.
@@ -736,9 +737,9 @@ impl NativeClient {
     /// Import finalized original ending awards after the career transaction
     /// is durable, never before the completed Level's fleet/outcome commit.
     pub fn set_campaign_ending_awards(
-        &mut self, new_ships: usize, minerals_received: u64,
+        &mut self, awards: NativeCampaignEndingAwards,
     ) {
-        self.campaign_ending_awards = Some((new_ships,minerals_received));
+        self.campaign_ending_awards = Some(awards);
         self.match_summary = None;
     }
 
@@ -2815,9 +2816,8 @@ impl NativeClient {
                     if let Some(mined) = view.minerals_mined_for_side(owner) {
                         summary.push(format!("Minerals physically mined: {mined}"));
                     }
-                    if let Some((ships, minerals)) = self.campaign_ending_awards {
-                        summary.push(format!("New FleetShips received: {ships}"));
-                        summary.push(format!("Minerals received: {minerals}"));
+                    if let Some(awards) = self.campaign_ending_awards {
+                        summary.extend(awards.summary_rows());
                     }
                     if self.allow_freeplay_save && matches!(self.input_feedback,
                         "Named Level saved to FreePlay library" | "FreePlay level could not be saved")
