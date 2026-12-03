@@ -691,7 +691,8 @@ class EventProgress:
                 if not isinstance(profile,dict):
                     continue
                 for source,unit in (
-                    ("env_count","count"),("accepted_steps_total","count"),
+                    ("env_count","count"),("local_env_count","count"),("completed_unity_steps_total","count"),
+                    ("accepted_steps_total","count"),
                     ("learner_consumed_steps_total","count"),("upload_pending_batches","count"),
                     ("upload_inflight_requests","count"),
                 ):
