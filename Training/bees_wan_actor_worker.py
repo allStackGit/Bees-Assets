@@ -85,6 +85,49 @@ class LocalInferenceClient:
         self.connection.close()
 
 
+
+def _shared_frozen_policy(template, client, key):
+    from mlagents.trainers.action_info import ActionInfo
+    from mlagents.trainers.behavior_id_utils import get_global_agent_id
+    from mlagents.trainers.policy import Policy
+
+    class SharedFrozenPolicy(Policy):
+        bees_batch_inference_safe = True
+
+        def __init__(self):
+            super().__init__(int(getattr(template, "seed", 0)),
+                             template.behavior_spec, template.network_settings)
+            self._step = 0
+
+        def get_action(self, decision_requests, worker_id=0):
+            if not len(decision_requests):
+                return ActionInfo.empty()
+            ids = [get_global_agent_id(worker_id, int(agent))
+                   for agent in decision_requests.agent_id]
+            output = client.request("infer", key, decision_requests, ids)
+            action = output["action"]
+            self.check_nan_action(action)
+            return ActionInfo(action=action, env_action=output["env_action"],
+                              outputs={"action": action}, agent_ids=list(decision_requests.agent_id))
+
+        def increment_step(self, n_steps):
+            self._step += int(n_steps)
+            return self._step
+
+        def get_current_step(self):
+            return self._step
+
+        def load_weights(self, values):
+            raise RuntimeError("Frozen shared policy cannot load Torch weights.")
+
+        def get_weights(self):
+            raise RuntimeError("Frozen shared policy has no Torch weights.")
+
+        def init_load_weights(self):
+            return None
+
+    return SharedFrozenPolicy()
+
 def _merge_local_decisions(requests, action_spec):
     from mlagents_envs.base_env import DecisionSteps
 
@@ -235,8 +278,21 @@ def run_local_inference_owner(directory: Path) -> int:
                             policy = _build_template_policy(key[1], spec, options, seed)
                             if policy.use_recurrent:
                                 raise RuntimeError("Shared local inference requires feed-forward policies.")
-                            policy.load_weights(payload["weights"])
-                            policy.set_step(payload["step"])
+                            if payload.get("kind") == "frozen_onnx":
+                                from bees_continual_historical import _build_frozen_onnx_policy
+                                model = payload["model_bytes"]
+                                sha = payload["model_sha256"]
+                                if hashlib.sha256(model).hexdigest() != sha:
+                                    raise RuntimeError("Shared frozen opponent model identity differs.")
+                                model_path = directory / (sha + ".onnx")
+                                model_path.write_bytes(model)
+                                try:
+                                    policy = _build_frozen_onnx_policy(policy, model_path, payload["provider"])
+                                finally:
+                                    model_path.unlink(missing_ok=True)
+                            else:
+                                policy.load_weights(payload["weights"])
+                                policy.set_step(payload["step"])
                             policies[key] = policy
                             total_loads += 1
                         references.setdefault(owner, {})[key[1]] = key
@@ -268,7 +324,11 @@ def run_local_inference_owner(directory: Path) -> int:
                     ids = [agent for _, local_ids, _ in group for agent in local_ids]
                     started = time.perf_counter()
                     with torch.inference_mode():
-                        output = policy.evaluate(combined, ids)
+                        if getattr(policy, "bees_batch_inference_safe", False):
+                            info = policy.get_action(combined, 0)
+                            output = {**info.outputs, "action": info.action, "env_action": info.env_action}
+                        else:
+                            output = policy.evaluate(combined, ids)
                     duration = time.perf_counter() - started
                     inference_seconds += duration
                     total_inference_seconds += duration
@@ -1931,14 +1991,15 @@ class ActorSession:
             provider = payload.get("provider")
             if provider is not None and not isinstance(provider, str):
                 raise RuntimeError("Frozen WAN policy provider is malformed")
-            if self._local_inference is not None:
-                self._local_inference.request("unregister", behavior)
-                # Frozen ONNX opponents have their own deterministic runtime.
-                # CPU providers remain in the collector, with bounded threads;
-                # GPU providers must not silently fall back under a CPU mask.
-                if provider not in (None, "CPUExecutionProvider"):
-                    raise RuntimeError("Shared local inference does not support GPU ONNX opponents.")
-            policy = _build_frozen_onnx_policy(template, path, provider)
+            if self._local_inference is not None and provider not in (None, "CPUExecutionProvider"):
+                key = (self.session_id, behavior, version, payload["_bees_wire_sha256"])
+                self._local_inference.request("register", key, template.behavior_spec,
+                    self._remote_run_options(), int(getattr(template, "seed", 0)), payload)
+                policy = _shared_frozen_policy(template, self._local_inference, key)
+            else:
+                if self._local_inference is not None:
+                    self._local_inference.request("unregister", behavior)
+                policy = _build_frozen_onnx_policy(template, path, provider)
         else:
             raise RuntimeError(f"Unsupported WAN policy kind {kind!r}")
         self.manager.set_policy(behavior, policy)
