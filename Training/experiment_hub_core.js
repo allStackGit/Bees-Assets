@@ -1306,6 +1306,7 @@ function beesCandidateWanRequest(snapshot,parent,value) {
     },actors:members.slice(1).map(job=>({
         machine_id:job.assigned_machine_id,resources:resourceRequest(job.resources),
         envs:job.frozen_parameters.envs,device:job.frozen_parameters.device,
+        ...(job.frozen_parameters.auto_envs===true?{auto_envs:true}:{}),
     }))};
     const released=members.every(job=>
         ['finished','stopped','failed'].includes(job.status)&&job.capacity_released_at&&
@@ -7658,9 +7659,13 @@ class ExperimentHub {
                         return peak>0?peak/job.frozen_parameters.envs:null;
                     }).filter(n=>Number.isFinite(n)&&n>0);
                     const perEnv=observed.length?Math.max(256,Math.ceil(Math.max(...observed)*1.25)):2048;
-                    const envs=Math.min(64,capacity.cpus,Math.floor((ram-2048)/perEnv));
+                    const cpus=Math.min(64,capacity.cpus);
+                    const envs=Math.min(cpus,Math.floor((ram-2048)/perEnv));
                     if(envs<1)continue;
-                    const resources={cpus:envs,ram_mb:2048+perEnv*envs,gpu_count:device==='cuda'?1:0};
+                    // Reserve real growth headroom, rather than equating a
+                    // Unity environment with a permanently occupied CPU.
+                    const resources={cpus,ram_mb:Math.min(ram,2048+perEnv*Math.min(64,2*cpus)),
+                        gpu_count:device==='cuda'?1:0};
                     const placement=resourcePlacements([machine],snapshot.reservations,resources)[0];
                     if(!placement?.capacity_fits||placement.observed_headroom_block)continue;
                     const usefulPerEnv=medianPositive(comparable.map(job=>{
@@ -7670,7 +7675,7 @@ class ExperimentHub {
                     }));
                     const busy=placement.observed_host_cpu_busy_pct??0;
                     options.push({score:envs*(1-busy/100),usefulPerEnv,
-                        actor:{machine_id:machine.id,resources,envs,device}});
+                        actor:{machine_id:machine.id,resources,envs,device,auto_envs:true}});
                 }
                 if(!options.length)continue;
                 const cpu=options.find(o=>o.actor.device==='cpu');
@@ -7714,7 +7719,8 @@ class ExperimentHub {
             !Array.isArray(value.actors)||value.actors.length<1||
             value.actors.length>8||
             value.actors.some(item=>!object(item)||Object.keys(item).some(key=>
-                !['machine_id','resources','envs','device'].includes(key))||
+                !['machine_id','resources','envs','device','auto_envs'].includes(key))||
+                (item.auto_envs!==undefined&&typeof item.auto_envs!=='boolean')||
                 !ID.test(String(item.machine_id||''))||
                 !Number.isSafeInteger(item.envs)||item.envs<1||item.envs>64||
                 !['cpu','cuda'].includes(item.device))||
@@ -7810,6 +7816,7 @@ class ExperimentHub {
                 parameters:{
                     learner_job_id:learner.id,lineage_root_id:root,
                     slot:index,envs:actor.envs,device:actor.device,
+                    ...(actor.auto_envs===true?{auto_envs:true}:{}),
                     worker_sha256:machine.design_catalog.bees_rollout.worker_sha256,
                     worker_payload_sha256:machine.design_catalog.bees_rollout.worker_payload_sha256,
                     wan_release_sha256:learner.frozen_parameters.wan_release_sha256,
@@ -9282,8 +9289,9 @@ class ExperimentHub {
             const learner=next.jobs.find(j=>j.id===frozen.learner_job_id);
             const fields=['learner_job_id','lineage_root_id','worker_sha256',
                 'trainer_sha256','runtime_version','wan_key_fingerprint',
-                'worker_payload_sha256','wan_release_sha256','envs','device','slot'];
+                'worker_payload_sha256','wan_release_sha256','envs','device','slot','auto_envs'];
             if(internalBeesRollout!==true||
+                (frozen.auto_envs!==undefined&&typeof frozen.auto_envs!=='boolean')||
                 Object.keys(frozen).some(key=>!fields.includes(key))||
                 !UUID.test(String(frozen.learner_job_id||''))||
                 !UUID.test(String(frozen.lineage_root_id||''))||
