@@ -637,9 +637,8 @@ const HUB_GPU_METRIC_SUFFIXES=Object.freeze({
     power_w: "Current physical GPU power draw. Indicates load, not energy attributable to this particular job.",
 });
 function hubMetricDescription(name,units=[]) {
-    if(name==='group_reporting_workers'||name==='group_expected_workers')
-        return 'Number of learner/actor machines with a fresh completed-episode window, or the expected group size.';
-    if(/^group_(?:bee_|human_|training_completed_episodes$|training_episode_window$|draw_(?:count|rate)$|timeout_(?:count|rate)$|mean_episode_duration_seconds$)/.test(name))return 'Pooled Bees gameplay over each group machine’s latest rolling episode window, weighted by the measurement sample count. '+hubMetricDescription(name.slice(6),units);
+    if(name==='training_completed_episodes')return 'Cumulative completed Unity training episodes across the learner and all configured simulation actors. Missing sources withhold this measurement.';
+    if(name==='mean_episode_duration_seconds')return 'Total episode duration divided by completed episodes in this non-overlapping observation interval.';
     if(/^(bee|human)_(win_rate|hit_rate|hits_per_shot|miss_rate|near_miss_rate|mean_shot_distance|mean_first_fire_distance|mean_first_hit_distance|mean_aim_error_deg|aim_within_5_rate|turret_alignment_rate)$/.test(name)) {
         const side=name.startsWith('bee_')?'Bee':'Human';
         const meaning=name.slice(side.length+1);
@@ -3813,8 +3812,8 @@ document.addEventListener('DOMContentLoaded', () => {
                     // An unrelated observation is not a discontinuity for this series.
                     if(!valid)continue;
                     if(lastStep!==null&&
-                        (step<=lastStep||!Number.isFinite(axis)||
-                         axis<=lastAxis))
+                        (step<lastStep||!Number.isFinite(axis)||axis<lastAxis||
+                         !weighted&&(step===lastStep||axis===lastAxis)))
                         reset();
                     // Historical chart decimation deliberately varies the
                     // spacing between retained observations. A rolling
