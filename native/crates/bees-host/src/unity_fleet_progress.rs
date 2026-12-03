@@ -245,8 +245,8 @@ impl Color {
 
 struct ShipProof {
     ship_type: u8,
-    source_squad: i64,
-    consistent_owner: bool,
+    moving_from_squad: Option<i64>,
+    authored_at_destination: bool,
     movable: bool,
     saved_slot_differs: bool,
 }
@@ -313,8 +313,7 @@ impl FleetBaseline {
                         placements.iter().any(|placement| !ships.contains(&placement.fleet_ship_id))))) ||
             self.assignments.iter().any(|plan|
                 !assigned.insert(plan.fleet_id) || !live_ships.contains(&plan.fleet_id) ||
-                plan.source_squad <= 0 || plan.source_squad == plan.target_squad ||
-                plan.target_squad < 0 ||
+                plan.source_squad <= 0 || plan.target_squad < 0 ||
                 (plan.target_squad != 0 && !squads.contains(&plan.target_squad))) ||
             self.created_squad_ids.iter().any(|id| !created.insert(*id) || !squads.contains(id)) ||
             self.owned_hulls.iter().any(|hull|
@@ -437,14 +436,19 @@ impl FleetBaseline {
                     let movable = (!needs_move && !saved_slot_differs) ||
                         scene.can_reassign_authored_ship(side, *entity_id);
                     let proof = source_fleet.entry(fleet_id).or_insert(ShipProof {
-                        ship_type: kind, source_squad: id, consistent_owner: true, movable,
-                        saved_slot_differs: false,
+                        ship_type: kind, moving_from_squad: None, authored_at_destination: false,
+                        movable: true, saved_slot_differs: false,
                     });
                     if proof.ship_type != kind {
                         return Err(invalid("authored campaign FleetShip changes class between levels").into());
                     }
-                    proof.consistent_owner &= proof.source_squad == id;
-                    proof.movable &= movable;
+                    // The live roster resolves the owner from each route.
+                    // Keep a deterministic observed source for the receipt.
+                    if needs_move && id > 0 {
+                        proof.moving_from_squad = Some(proof.moving_from_squad.map_or(id, |old| old.min(id)));
+                    }
+                    proof.authored_at_destination |= destination == Some(id) && id > 0;
+                    proof.movable &= movable && (!needs_move || id > 0);
                     proof.saved_slot_differs |= saved_slot_differs;
                     if let Some(offset) = offset {
                         offsets.insert(fleet_id, [offset.x, offset.y]);
@@ -490,10 +494,9 @@ impl FleetBaseline {
         let mut assignments = if restore_owned {
             fleet.iter().filter(|ship| ship.dead == 0 && !memberships.contains_key(&ship.id))
                 .filter_map(|ship| {
-                    let source = source_fleet.get(&ship.id).filter(|proof|
-                        proof.movable && proof.consistent_owner && proof.source_squad > 0)?;
+                    let source = source_fleet.get(&ship.id).filter(|proof| proof.movable)?;
                     Some(ImportedAssignment {
-                        fleet_id: ship.id, source_squad: source.source_squad, target_squad: 0,
+                        fleet_id: ship.id, source_squad: source.moving_from_squad?, target_squad: 0,
                     })
                 }).collect::<Vec<_>>()
         } else { Vec::new() };
@@ -526,18 +529,18 @@ impl FleetBaseline {
                         if let Some(hull) = owned_hulls.get_mut(&ship.fleet_id) {
                             hull.saved_squad_id = squad.id;
                             placed_through_ownership = true;
-                        } else if let Some(source) = source.filter(|source|
-                            source.consistent_owner && source.movable && source.source_squad != squad.id)
+                        } else if let Some(source_squad) = source.filter(|source| source.movable)
+                            .and_then(|source| source.moving_from_squad.or_else(||
+                                (insert_on_missing_routes && source.authored_at_destination).then_some(squad.id)))
                         {
                             assignments.push(ImportedAssignment {
-                                fleet_id: ship.fleet_id, source_squad: source.source_squad,
-                                target_squad: squad.id,
+                                fleet_id: ship.fleet_id, source_squad, target_squad: squad.id,
                             });
-                            placed_through_ownership = true;
+                            placed_through_ownership = source_squad != squad.id;
                         }
                     }
                     let stays_in_squad = owns_saved_slot && source.is_some_and(|source|
-                        source.consistent_owner && source.source_squad == squad.id &&
+                        source.authored_at_destination && source.moving_from_squad.is_none() &&
                             source.movable && source.saved_slot_differs);
                     if restore_owned && (placed_through_ownership || stays_in_squad) &&
                         proof.is_none_or(|proof| proof.matching_settings)
@@ -598,7 +601,8 @@ impl FleetBaseline {
             "matched_tactics": baseline.squads.iter().filter(|squad| squad.tactics.is_some()).count(),
             "unmatched_placements": unmatched_placements,
             "restored_absolute_slots": restored_slots,
-            "matched_reassignments": baseline.assignments.len(),
+            "matched_reassignments": baseline.assignments.iter()
+                .filter(|plan| plan.source_squad != plan.target_squad).count(),
             "restored_authored_hulls_in_reserve": baseline.assignments.iter()
                 .filter(|plan| plan.target_squad == 0).count(),
             "restored_owned_hulls": baseline.owned_hulls.len(),

@@ -6802,6 +6802,19 @@ fn run_retire_saved_squad(
             ).map_err(|error| contextual("retired squad purchased fleet", error))?;
             scene.omit_killed_fleet_ships(side, casualties)
                 .map_err(|error| contextual("retired squad saved casualties", error))?;
+            // Imported squads can also be authored in this route. Their
+            // durable reserve moves must vacate every surviving FleetShip
+            // before the career can retire the squad.
+            if scene.source_squads.iter().any(|squad|
+                squad.side == side && squad.saved_squad_id == Some(saved_squad_id) &&
+                squad.members.iter().any(|id|
+                    scene.fleet.get(*id).is_some_and(|hull| hull.has_persistent_fleet_value) &&
+                    scene.entities.iter().any(|entity|
+                        matches!(entity, NativeAuthoredEntity::Ship(ship)
+                            if ship.entity_id == *id && !ship.vitals.is_dead())))
+            ) {
+                return Err(invalid("the SavedSquad still has living authored FleetShips on a campaign route").into());
+            }
             scene.validate_campaign_deployment(side)
                 .map_err(|error| contextual("retired squad final deployment", error))?;
             scene.finalize_campaign_squad_tactics(side, &tactics)
