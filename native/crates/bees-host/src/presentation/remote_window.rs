@@ -3,6 +3,7 @@
 //! here. All orders use the host's existing NativePlayerInput serializer and
 //! player-side permissions; the host validates them again at tick boundaries.
 
+use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::fs;
@@ -26,6 +27,7 @@ use serde_json::{json, Value};
 use super::{battlefield_selection_dragged, BattlefieldRightPress, NativeCamera, NativeSoftwareRenderer,
     NativeControls, text};
 use super::codex::{native_codex, codex_lines};
+use super::fog_visibility::FogVisibility;
 use super::minimap::MiniMapLayout;
 use super::software::{append_fleet_career, draw_manual_fire_cursor, draw_movement_marker, RemoteShipArt};
 use super::tactical_hud::{HudAction, HudRect, ACTIONS, CONTEXT_ATTACK_RADIUS_SQUARED,
@@ -303,15 +305,11 @@ impl RemoteArtwork {
         self.projectiles.clear();
         self.asteroids.clear();
         self.fire_tanks.clear();
-        self.fog_enabled = state["fog_enabled"] == true && !finale_reveal;
-        if self.fog_enabled {
+        let fog = visual.fog_for(state, finale_reveal);
+        self.fog_enabled = fog.is_some();
+        if let Some(fog) = fog {
             self.fog_coverage.fill(0);
-            for source in state["fog_sources"].as_array().into_iter().flatten() {
-                let (Some(point), Some(radius)) = (
-                    position(source),
-                    source["radius"].as_f64().map(|value| value as f32)
-                        .filter(|value| value.is_finite() && *value > 0.0),
-                ) else { continue };
+            for &(point, radius) in fog.circles() {
                 NativeSoftwareRenderer::reveal_fog_circle(
                     &mut self.fog_coverage, camera, FIELD, HEIGHT, point, radius,
                 );
@@ -634,10 +632,15 @@ struct RemoteVisual {
     previous: HashMap<(u8, i64), RemotePose>,
     began: Option<Instant>,
     duration: Duration,
+    fog: OnceCell<FogVisibility>,
+    fog_pointer_queries: Cell<u64>,
+    fog_pointer_blocked: Cell<u64>,
+    fog_pointer_candidate_checks: Cell<u64>,
 }
 
 impl RemoteVisual {
     fn snapshot(&mut self, previous: Option<&Value>, next: &Value) -> bool {
+        self.fog.take();
         self.previous.clear();
         self.began = None;
         let Some(previous) = previous else { return false };
@@ -669,6 +672,29 @@ impl RemoteVisual {
         }
         self.began = Some(Instant::now());
         true
+    }
+
+    fn fog_for(&self, state: &Value, finale_reveal: bool) -> Option<&FogVisibility> {
+        if state["fog_enabled"] != true || finale_reveal { return None; }
+        Some(self.fog.get_or_init(|| {
+            let circles = state["fog_sources"].as_array().into_iter().flatten().filter_map(|source| {
+                let point = position(source)?;
+                let radius = source["radius"].as_f64()? as f32;
+                (radius.is_finite() && radius > 0.0).then_some((point, radius))
+            }).collect();
+            FogVisibility::new(circles)
+        }))
+    }
+
+    fn pointer_visible(&self, state: &Value, cursor: Vec2, finale_reveal: bool) -> bool {
+        let Some(fog) = self.fog_for(state, finale_reveal) else { return true };
+        let probe = fog.probe(cursor);
+        self.fog_pointer_queries.set(self.fog_pointer_queries.get() + 1);
+        self.fog_pointer_blocked.set(self.fog_pointer_blocked.get() + u64::from(!probe.covered));
+        self.fog_pointer_candidate_checks.set(
+            self.fog_pointer_candidate_checks.get() + probe.candidates,
+        );
+        probe.covered
     }
 
     fn fraction(&self) -> f32 {
@@ -2303,22 +2329,23 @@ fn squad_for_ship<'a>(state: &'a Value, id: i64, side: i64) -> Option<&'a Value>
 #[derive(Clone, Copy)]
 enum HitTolerance { Screen, Exact, EnemyProximity }
 
-fn hit<'a>(state: &'a Value, camera: NativeCamera, x: i32, y: i32,
-    visual: &RemoteVisual, fraction: f32,
+fn hit<'a>(state: &'a Value, camera: NativeCamera, x: f32, y: f32,
+    visual: &RemoteVisual, fraction: f32, finale_reveal: bool,
     ship_filter: impl Fn(&Value) -> bool, obstacle_filter: impl Fn(&Value) -> bool)
     -> Option<(&'static str, &'a Value)>
 {
-    hit_with_tolerance(state, camera, x, y, visual, fraction, HitTolerance::Screen,
+    let cursor = camera.screen_to_world(x, y, FIELD, HEIGHT);
+    if !visual.pointer_visible(state, cursor, finale_reveal) { return None; }
+    hit_with_tolerance(state, cursor, camera.pixels_per_unit, visual, fraction, HitTolerance::Screen,
         ship_filter, obstacle_filter)
 }
 
-fn hit_with_tolerance<'a>(state: &'a Value, camera: NativeCamera, x: i32, y: i32,
+fn hit_with_tolerance<'a>(state: &'a Value, cursor: Vec2, pixels_per_unit: f32,
     visual: &RemoteVisual, fraction: f32, tolerance: HitTolerance,
     ship_filter: impl Fn(&Value) -> bool, obstacle_filter: impl Fn(&Value) -> bool)
     -> Option<(&'static str, &'a Value)>
 {
-    let cursor = camera.screen_to_world(x as f32, y as f32, FIELD, HEIGHT);
-    let ppu = camera.pixels_per_unit.max(0.001);
+    let ppu = pixels_per_unit.max(0.001);
     let ship_radius = match tolerance {
         HitTolerance::Screen => 18.0 / ppu,
         _ => 0.0,
@@ -3555,13 +3582,15 @@ fn draw(pixels: &mut [u32], state: Option<&Value>, camera: Option<NativeCamera>,
 }
 
 fn order_at(peer: &mut PeerClient, selected: &[i64], camera: NativeCamera,
-    x: i32,y: i32, mode: Option<TargetMode>) -> Result<(),Box<dyn Error>> {
-    if x<0||x>=FIELD as i32||y<0||y>=HEIGHT as i32{return Ok(())}
+    x: f32, y: f32, mode: Option<TargetMode>) -> Result<(),Box<dyn Error>> {
+    if !(0.0..FIELD as f32).contains(&x) || !(0.0..HEIGHT as f32).contains(&y) { return Ok(()); }
     let Some(state)=peer.state.as_ref() else{return Ok(())};
     // Explicit tools still filter to eligible targets before picking.
     let fraction = peer.visual.fraction();
+    let cursor = camera.screen_to_world(x, y, FIELD, HEIGHT);
+    let pixels_per_unit = camera.pixels_per_unit;
     let pick = |target_mode, tolerance| {
-        hit_with_tolerance(state, camera, x, y, &peer.visual, fraction, tolerance,
+        hit_with_tolerance(state, cursor, pixels_per_unit, &peer.visual, fraction, tolerance,
             |ship| match target_mode {
                 Some(TargetMode::Attack | TargetMode::Circle | TargetMode::RightSwipe |
                     TargetMode::LeftSwipe | TargetMode::InAndOut) => ship["friendly"] == false,
@@ -3580,8 +3609,12 @@ fn order_at(peer: &mut PeerClient, selected: &[i64], camera: NativeCamera,
                 _ => false,
             })
     };
-    let (mode, hit) = if mode.is_none() {
-        let direct = hit_with_tolerance(state, camera, x, y, &peer.visual, fraction,
+    let (mode, hit) = if mode == Some(TargetMode::Fire) ||
+        !peer.visual.pointer_visible(state, cursor, false)
+    {
+        (mode, None)
+    } else if mode.is_none() {
+        let direct = hit_with_tolerance(state, cursor, pixels_per_unit, &peer.visual, fraction,
             HitTolerance::Exact, |_| true, |_| false);
         let target = if let Some((_, ship)) = direct {
             use bees_sim::combat_world::{BEEHIVE_TYPE, WARP_GATE_TYPE};
@@ -3665,12 +3698,10 @@ fn order_at(peer: &mut PeerClient, selected: &[i64], camera: NativeCamera,
               TargetMode::Patrol),_) =>
             return Err(invalid("select a matching visible target").into()),
         (Some(TargetMode::Fire),_) => {
-            let point=camera.screen_to_world(x as f32,y as f32,FIELD,HEIGHT);
-            ("fire",json!({"target":{"x":point.x,"y":point.y}}))
+            ("fire",json!({"target":{"x":cursor.x,"y":cursor.y}}))
         }
         (None,_) => {
-            let point=camera.screen_to_world(x as f32,y as f32,FIELD,HEIGHT);
-            ("move",json!({"destination":{"x":point.x,"y":point.y}}))
+            ("move",json!({"destination":{"x":cursor.x,"y":cursor.y}}))
         }
     };
     peer.order(selected,action.0,action.1)
@@ -3858,7 +3889,7 @@ pub fn connect_remote_with_trust(
     // Presentation-only spectator camera target. Scoped to the exact
     // authenticated World/episode and never sent to the game or host.
     let mut spectator_follow:Option<(u64,u64,i64)>=None;
-    let mut spectator_press: Option<(i32, i32)> = None;
+    let mut spectator_press: Option<(f32, f32)> = None;
     // One actual selection receipt per source lifetime change, not per
     // network snapshot or pointer hover. Follows the same authenticated
     // input stream as native tactical commands.
@@ -3874,7 +3905,7 @@ pub fn connect_remote_with_trust(
     // Pure local presentation preference, never sent to the host.
     let mut show_minimap=true;
     // Explicit local override; otherwise use source Stage/user preference.
-    let mut drag_start: Option<((i32, i32), Vec2)> = None;
+    let mut drag_start: Option<(Vec2, Vec2)> = None;
     let mut last_middle:Option<(f32,f32)>=None;
     let mut dialogue_key:Option<(u64,u64,u64)>=None;
     let mut dialogue_line=0usize;
@@ -5112,7 +5143,7 @@ pub fn connect_remote_with_trust(
             let within=mouse.and_then(|(x,y)| {
                 (x>=0.0 && x<FIELD as f32 && y>=0.0 && y<HEIGHT as f32 &&
                     !minimap.is_some_and(|layout| layout.world_at(x, y).is_some()))
-                    .then_some((x as i32,y as i32))
+                    .then_some((x, y))
             });
             // Begin is an edge-triggered gesture, just as on the local
             // native commander. Keeping J held after X cancels fire must
@@ -5124,7 +5155,7 @@ pub fn connect_remote_with_trust(
                     controls.manual_fire_started(&window)));
             match (held_fire_active,holding,within) {
                 (false,true,Some((x,y))) => {
-                    let point=cam.screen_to_world(x as f32,y as f32,FIELD,HEIGHT);
+                    let point=cam.screen_to_world(x,y,FIELD,HEIGHT);
                     match peer.held_fire(&selected,"Begin",Some(point)) {
                         Ok(()) => {
                             held_fire_active=true;held_fire_target=Some(point);
@@ -5135,7 +5166,7 @@ pub fn connect_remote_with_trust(
                     }
                 },
                 (true,true,Some((x,y))) => {
-                    let point=cam.screen_to_world(x as f32,y as f32,FIELD,HEIGHT);
+                    let point=cam.screen_to_world(x,y,FIELD,HEIGHT);
                     // Camera movement also changes the world aim when the
                     // mouse has not moved. Skip truly unchanged targets.
                     if !held_fire_target.is_some_and(|prior| prior.unity_equal(point)) {
@@ -5245,13 +5276,13 @@ pub fn connect_remote_with_trust(
                 spectator_press = within;
             } else if !left && last_left {
                 let clicked = spectator_press.take().zip(within).and_then(|((sx, sy), (x, y))|
-                    ((sx - x).pow(2) + (sy - y).pow(2) <= 16).then_some((x, y)));
+                    ((sx - x).powi(2) + (sy - y).powi(2) <= 16.0).then_some((x, y)));
                 if let (Some((x,y)),Some(state))=(clicked,peer.state.as_ref()) {
                     // Spectators can inspect only ships in the current
                     // host-fog-filtered physical projection. This does
                     // not create a squad selection or player input.
                     let target=hit(state,cam,x,y,&peer.visual,
-                        peer.visual.fraction(),|_|true,|_|false);
+                        peer.visual.fraction(),false,|_|true,|_|false);
                     spectator_follow=target.and_then(|(kind,ship)|
                         (kind=="ship").then(||Some((
                             state["world_id"].as_u64()?,
@@ -5265,7 +5296,6 @@ pub fn connect_remote_with_trust(
                 }
             }
             if let Some((x,y))=mouse {
-                let (x,y)=(x as i32,y as i32);
                 if battlefield_input&&left&&!last_left&&!minimap_dragging&&
                     hud_press.is_none()&&squad_tab_press.is_none()&&within.is_some() {
                     // Source double-click is a second completed selection
@@ -5274,8 +5304,8 @@ pub fn connect_remote_with_trust(
                     double_left_press=mode.is_none()&&last_selection_press.is_some_and(|previous|
                         now.duration_since(previous)<=Duration::from_millis(250));
                     last_selection_press=mode.is_none().then_some(now);
-                    let origin = cam.screen_to_world(x as f32, y as f32, FIELD, HEIGHT);
-                    drag_start = Some(((x, y), origin));
+                    let origin = cam.screen_to_world(x, y, FIELD, HEIGHT);
+                    drag_start = Some((Vec2::new(x, y), origin));
                     if mode == Some(TargetMode::Patrol) {
                         patrol_start = Some(origin);
                     }
@@ -5284,7 +5314,7 @@ pub fn connect_remote_with_trust(
                     if mode.is_some() && drag_start.take().is_some() {
                         if mode == Some(TargetMode::Patrol) {
                             if let Some(first)=patrol_start.take() {
-                                let point=cam.screen_to_world(x as f32,y as f32,FIELD,HEIGHT);
+                                let point=cam.screen_to_world(x,y,FIELD,HEIGHT);
                                 let fields=json!({"action":{"Patrol":{
                                     "top_left":{"x":first.x.min(point.x),
                                                 "y":first.y.max(point.y)},
@@ -5299,7 +5329,7 @@ pub fn connect_remote_with_trust(
                             peer.notice=error.to_string();
                         } else {mode=None;}
                     } else if mode.is_none() {
-                        if let Some(((sx, sy), origin)) = drag_start.take() {
+                        if let Some((start, origin)) = drag_start.take() {
                         if let Some(state)=peer.state.as_ref() {
                             let additive=window.is_key_down(Key::LeftShift)||
                                 window.is_key_down(Key::RightShift)||
@@ -5307,12 +5337,11 @@ pub fn connect_remote_with_trust(
                                 window.is_key_down(Key::RightCtrl);
                             let mut additions=Vec::new();
                             let mut replace_selection = !additive;
-                            let dragging = battlefield_selection_dragged(Vec2::new(sx as f32, sy as f32),
-                                Vec2::new(x as f32, y as f32));
+                            let dragging = battlefield_selection_dragged(start, Vec2::new(x, y));
                             if dragging {
                                 last_selection_press=None;
                                 double_left_press=false;
-                                let end = cam.screen_to_world(x as f32, y as f32, FIELD, HEIGHT);
+                                let end = cam.screen_to_world(x, y, FIELD, HEIGHT);
                                 let rectangle = Aabb {
                                     min: Vec2::new(origin.x.min(end.x), origin.y.min(end.y)),
                                     max: Vec2::new(origin.x.max(end.x), origin.y.max(end.y)),
@@ -5340,7 +5369,7 @@ pub fn connect_remote_with_trust(
                                     }
                                 }
                             } else if let Some(("ship",ship))=hit(
-                                state,cam,x,y,&peer.visual,peer.visual.fraction(),
+                                state,cam,x,y,&peer.visual,peer.visual.fraction(),false,
                                 |_| true, |_| true,
                             ) {
                                 if ship["owned"]==true {
@@ -5421,13 +5450,13 @@ pub fn connect_remote_with_trust(
                 if let (Some(press), Some((x, y))) = (right_press.take(), battlefield_point) {
                     match press {
                         BattlefieldRightPress::GuardTarget if mode == Some(TargetMode::Guard) => {
-                            match order_at(&mut peer, &selected, cam, x as i32, y as i32, mode) {
+                            match order_at(&mut peer, &selected, cam, x, y, mode) {
                                 Ok(()) => mode = None,
                                 Err(error) => peer.notice = error.to_string(),
                             }
                         }
                         BattlefieldRightPress::Move(_) if mode.is_none() => {
-                            if let Err(error) = order_at(&mut peer, &selected, cam, x as i32, y as i32, None) {
+                            if let Err(error) = order_at(&mut peer, &selected, cam, x, y, None) {
                                 peer.notice = error.to_string();
                             }
                         }
@@ -5648,7 +5677,7 @@ pub fn connect_remote_with_trust(
                             .is_some_and(|map|map.world_at(x,y).is_some())) {
                         return None;
                     }
-                    hit(state,cam,x as i32,y as i32,&peer.visual,visual_fraction,
+                    hit(state,cam,x,y,&peer.visual,visual_fraction,finale_reveal,
                         |_|true, |_|false,
                     ).and_then(|(kind,ship)|
                         (kind=="ship").then(||ship["id"].as_i64()).flatten())
@@ -5824,15 +5853,15 @@ pub fn connect_remote_with_trust(
             !minimap_dragging && window.is_active() && !held_fire_active &&
             window.get_mouse_down(MouseButton::Left)
         {
-            if let (Some(((start_x, start_y), origin)), Some((mx, my)), Some(cam)) =
+            if let (Some((start, origin)), Some((mx, my)), Some(cam)) =
                 (drag_start, super::virtual_window_mouse(&window, WIDTH, HEIGHT), camera)
             {
                 let (x,y)=(mx as i32,my as i32);
                 // Match the stored world corner used when the order is
                 // released, even if the camera pans during the drag.
                 let (sx, sy) = screen(cam, origin);
-                if x>=0&&x<FIELD as i32&&y>=0&&y<HEIGHT as i32 &&
-                    battlefield_selection_dragged(Vec2::new(start_x as f32, start_y as f32), Vec2::new(x as f32, y as f32))
+                if (0.0..FIELD as f32).contains(&mx) && (0.0..HEIGHT as f32).contains(&my) &&
+                    battlefield_selection_dragged(start, Vec2::new(mx, my))
                 {
                     outline(&mut pixels,sx.min(x),sy.min(y),
                         (sx-x).abs(),(sy-y).abs(),0xe2c473);
@@ -6220,6 +6249,9 @@ pub fn connect_remote_with_trust(
         "campaign_mining_progress_draws":peer.metrics.campaign_mining_progress_draws,
         "ship_type_multiselections":peer.metrics.ship_type_multiselections,
         "selection_drag_preview_frames":peer.metrics.selection_drag_preview_frames,
+        "fog_pointer_queries":peer.visual.fog_pointer_queries.get(),
+        "fog_pointer_blocked":peer.visual.fog_pointer_blocked.get(),
+        "fog_pointer_candidate_checks":peer.visual.fog_pointer_candidate_checks.get(),
         "weapon_range_draws":peer.metrics.weapon_range_draws,
         "weapon_charge_draws":peer.metrics.weapon_charge_draws,
         "weapon_aim_draws":peer.metrics.weapon_aim_draws,
