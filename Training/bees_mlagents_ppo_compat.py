@@ -8305,10 +8305,22 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
     ActionModel.evaluate = masked_evaluate
     TorchPPOOptimizer.update = masked_ppo_update
     TorchPOCAOptimizer.update = masked_poca_update
+    def learner_priority_update(self):
+        from bees_hub_live_metrics import learner_gpu_priority
+
+        with learner_gpu_priority():
+            return weighted_poca_update_policy(self)
+
+    def learner_priority_values(self, *args, **kwargs):
+        from bees_hub_live_metrics import learner_gpu_priority
+
+        with learner_gpu_priority():
+            return compact_poca_trajectory_values(self, *args, **kwargs)
+
     TorchPOCAOptimizer.get_trajectory_and_baseline_value_estimates = (
-        compact_poca_trajectory_values
+        learner_priority_values
     )
-    POCATrainer._update_policy = weighted_poca_update_policy
+    POCATrainer._update_policy = learner_priority_update
     POCATrainer.advance = batched_poca_advance
     POCATrainer.save_model = pipelined_poca_save_model
     POCATrainer._append_to_update_buffer = compact_poca_append_update_buffer
