@@ -864,6 +864,8 @@ class ElasticActorSession(worker.ActorSession):
                     used += int(process.memory_info().private)
                 except psutil.NoSuchProcess:
                     continue
+                except psutil.Error as exc:
+                    raise RuntimeError("Remote process memory cannot be verified.") from exc
             limit = capacity["limit"]
         else:
             relative = next(
@@ -918,7 +920,7 @@ class ElasticActorSession(worker.ActorSession):
             if count != desired:
                 target(count, reason)
             capacity.update(retry_at=now+1800, sample=None, peak_memory=0,
-                            best_rate=None, direction=1, other_topology=None)
+                            best_count=count,best_rate=None,direction=1,other_topology=None)
             # Retain the grant through rollback, until registration matches.
             capacity["releasing"] = True
 
