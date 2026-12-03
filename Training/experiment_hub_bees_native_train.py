@@ -1333,7 +1333,8 @@ def main():
                     "memory_samples":{},"peak_ratio":0.0,"peak_vram":0.0,
                     "vram_warning":False,"retry_at":0.0,
                     "direction":1,"start_count":None,"planned_targets":None,
-                    "transition_started":None,"transition_seconds":0.0}
+                    "transition_started":None,"transition_seconds":0.0,
+                    "measured_route":0,"trial_started":None}
     stopped=False
     target_stop_sha=None
     ignore_stop_marker=False
@@ -1633,6 +1634,12 @@ def main():
             return
         state["peak_ratio"]=max(state["peak_ratio"],memory_ratio)
         state["peak_vram"]=max(state["peak_vram"],vram_ratio)
+        if state["trial_started"] is None:
+            state["trial_started"]=now
+        if now-state["trial_started"]>900 and state["best_rate"] is None:
+            state.update(settled=True,retry_at=now+1800,trial_started=None,baseline=None)
+            print("[Bees adaptive collectors] no measurable learner baseline; defer population search.",flush=True)
+            return
         if state["baseline"] is None:
             state["baseline"]=(now,progress.steps,usage,updates,busy)
             return
@@ -1683,7 +1690,7 @@ def main():
             set_count(state["best_count"],"leased GPU memory headroom" if peak_vram>=0.95 else
                       "trial did not improve learner throughput")
             return
-        state.update(best_rate=rate,best_count=count)
+        state.update(best_rate=rate,best_count=count,trial_started=None)
         if state["start_count"] is None:
             state["start_count"]=count
         if state["direction"]<0:
@@ -1775,28 +1782,37 @@ def main():
         if not adaptive_targets:
             return
         now=time.monotonic()
-        # Finish an active placement comparison without changing population.
+        # Keep the trial lock through rollback and the final settling period.
+        # The remote broker may not measure a competing topology in that time.
+        env_transition=adaptive_state["planned_targets"] is not None
         gpu_active=overflow_route is not None and adaptive_state["settled"] and not gpu_trial["settled"]
-        due_env=not adaptive_state["settled"] or now>=adaptive_state["retry_at"]
+        due_env=env_transition or not adaptive_state["settled"] or now>=adaptive_state["retry_at"]
         due_gpu=overflow_route is not None and (
             not gpu_trial["settled"] or now>=gpu_trial["retry_at"])
-        if not due_env and not due_gpu:
-            release_capacity_trial()
+        if (not due_env and not due_gpu
+                and adaptive_state["measured_route"]==gpu_trial["best_count"]):
+            if now>=max(adaptive_state["deadline"],gpu_trial["deadline"]):
+                release_capacity_trial()
             return
         if not acquire_capacity_trial():
             return
-        old_placement=gpu_trial["best_count"]
+        if (gpu_trial["settled"] and gpu_trial["count"]==gpu_trial["best_count"]
+                and adaptive_state["measured_route"]!=gpu_trial["best_count"]):
+            # The previous environment optimum was measured with a different
+            # GPU assignment. Re-open population search at the retained route.
+            adaptive_state.update(settled=False,best_rate=None,best_count=None,
+                                  baseline=None,direction=1,start_count=None,
+                                  trial_started=None,measured_route=gpu_trial["best_count"])
+            due_env=True
+            gpu_active=False
         if not gpu_active and due_env:
             adapt_environments()
-        if adaptive_state["settled"]:
+        if adaptive_state["settled"] and adaptive_state["planned_targets"] is None:
             adapt_gpu_placement()
-        if (gpu_trial["settled"] and gpu_trial["count"]==gpu_trial["best_count"]
-                and old_placement!=gpu_trial["best_count"]):
-            # The old environment optimum was measured on another GPU
-            # assignment; run a new population search at the retained route.
-            adaptive_state.update(settled=False,best_rate=None,best_count=None,
-                                  baseline=None,direction=1,start_count=None)
-        if adaptive_state["settled"] and (overflow_route is None or gpu_trial["settled"]):
+        if (adaptive_state["settled"] and adaptive_state["planned_targets"] is None
+                and (overflow_route is None or gpu_trial["settled"])
+                and adaptive_state["measured_route"]==gpu_trial["best_count"]
+                and now>=max(adaptive_state["deadline"],gpu_trial["deadline"])):
             release_capacity_trial()
 
     def evaluation_stop_identity():
