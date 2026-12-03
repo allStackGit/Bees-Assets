@@ -10947,11 +10947,31 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                 let _writer = battle_catalog::CampaignWriterLease::acquire(
                     &save_root.join("battles").join(SAVED_FREEPLAY_ROSTER_GAME_ID),
                 )?;
-                if recover_generated_library_battle(save_root, SAVED_FREEPLAY_ROSTER_GAME_ID, false)?.is_some() ||
-                    recover_generated_library_battle(save_root, SAVED_FREEPLAY_ROSTER_GAME_ID, true)?.is_some()
+                if let Some((source, output)) = recover_generated_library_battle(
+                    save_root, SAVED_FREEPLAY_ROSTER_GAME_ID, false,
+                )? {
+                    let battle = output.parent().and_then(Path::file_name)
+                        .unwrap_or_default().to_string_lossy();
+                    let status = format!("  [{battle}]");
+                    let options = [
+                        BattleMenuRow { title: "Back to library", status: "", unlocked: true },
+                        BattleMenuRow { title: "Resume interrupted FreePlay", status: &status, unlocked: true },
+                    ];
+                    if bees_host::presentation::select_library_list(
+                        "A FreePlay battle is still in progress", &options, &mut 0, false,
+                    )? != Some(1) {
+                        return Ok(());
+                    }
+                    return run_session_with_freeplay_access(
+                        &source, true, true, Some(output), None, None, None,
+                        original_queen.as_ref(), original_factory.as_ref(), &original_fighters,
+                        NativeRoundArchive::SavedFreeplay, freeplay_access.as_ref(),
+                    );
+                }
+                if recover_generated_library_battle(save_root, SAVED_FREEPLAY_ROSTER_GAME_ID, true)?.is_some()
                 {
                     let rows = [BattleMenuRow {
-                        title: "Resume the pending FreePlay battle first",
+                        title: "Resume the pending FreePlay battle from Multiplayer",
                         status: "", unlocked: true,
                     }];
                     select_library(&rows, &mut 0, false)?;
