@@ -195,7 +195,7 @@ def evaluate_pending(job_file):
             recipe = benchmark_recipe(pending, job, case, index)
             report = evaluate(recipe, model, evaluation_opponent(job, opponent), binary,
                               benchmark_build_id(job), job["job_id"], pending,
-                              candidate_sha256=sha, base_port=port)
+                              candidate_sha256=sha, base_port=port, outcomes_only=True)
             observed.append(collect_benchmark(pending, report, job, label, opponent, sha))
             print(f"[Bees Hub evaluation] Checkpoint {step}: {index+1} cases complete.",
                   flush=True)
