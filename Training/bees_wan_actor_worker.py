@@ -1514,6 +1514,7 @@ class ActorSession:
             self._rollout_profiler if self._rollout_profiler.enabled else None
         )
         self._accepted_steps_total = 0
+        self._completed_unity_steps_total = 0
         self._staged_steps_total = 0
         self._staged_steps_per_sec = None
         self._last_staged_rate_sample = None
@@ -1684,6 +1685,7 @@ class ActorSession:
                 "pid": os.getpid(),
                 "env_count": self.env_count,
                 "staged_steps_total": self._staged_steps_total,
+                "completed_unity_steps_total": self._completed_unity_steps_total,
                 "accepted_steps_total": self._accepted_steps_total,
                 "accepted_trajectories_total": self._accepted_trajectories_total,
                 "learner_consumed_steps_total": self._learner_consumed_steps_total,
@@ -2509,6 +2511,8 @@ class ActorSession:
             try:
                 mapped_steps = _remap_completed_steps(self.manager, local_steps, self.worker_offset)
                 self.manager.process_steps(mapped_steps)
+                with self._throughput_lock:
+                    self._completed_unity_steps_total += len(mapped_steps)
             finally:
                 self._rollout_profiler.observe(
                     "trajectory_processing", time.perf_counter() - process_started
