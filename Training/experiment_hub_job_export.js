@@ -24,6 +24,8 @@ const JOB_FIELDS=[
     'evaluation_stop_evidence',
     'evaluation_regression_stop_evidence','evaluation_candidates',
     'last_evaluation','final_progress','final_resource_usage',
+    'bees_baseline_checkpoint','bees_evaluation_work_pending',
+    'bees_evaluation_history_pending','bees_evaluation_failure_pending',
     'execution_diagnostic','native_bees_run_id',
     // Historical audits are read-only comparison sources, never native jobs.
     'evaluation_history_only','source_report_sha256','source_suites',
