@@ -75,13 +75,31 @@ async function inspect(o,lease) {
 async function reconcileLease(hub,o,lease) {
     const doc=await inspect(o,lease);
     if(doc) {
-        if(!['exited','dead','created'].includes(doc.State?.Status))return true;
+        if(!['exited','dead','created'].includes(doc.State?.Status))return {active:true,issue:null};
         // Never force-remove a potentially live workload or release its CPU.
+        // Retain the diagnostic before removing the exited container.
+        // A failure before Python promotes the checkpoint otherwise leaves
+        // no failure receipt and looks like a silently stalled queue.
+        let issue=null;
+        if(doc.State?.Status==='dead'||doc.State?.ExitCode!==0) {
+            let detail=doc.State?.Error||'';
+            try {
+                const result=await exec(o.dockerSudo?'/usr/bin/sudo':'/usr/bin/docker',
+                    [...(o.dockerSudo?['-n','/usr/bin/docker']:[]),'logs','--tail','20',doc.Id],
+                    {timeout:10000,maxBuffer:65536});
+                const lines=(result.stderr+'\n'+result.stdout).trim().split(/\r?\n/).filter(Boolean);
+                detail=lines.at(-1)||detail;
+            }catch {}
+            issue='Evaluator exited with status '+doc.State?.ExitCode+
+                (detail?': '+String(detail).replace(/\s+/g,' ').slice(0,160):'');
+        }
         await docker(o,['container','rm',doc.Id]);
         if(await inspect(o,lease))throw Error('Independent Bees evaluator cleanup is not verified.');
+        hub.releaseBeesEvaluator(o.machine,lease.id);
+        return {active:false,issue};
     }
     hub.releaseBeesEvaluator(o.machine,lease.id);
-    return false;
+    return {active:false,issue:null};
 }
 function frozenJob(o,target,job) {
     if(!UUID.test(job.id)||target.job_id!==job.id||target.dispatch_id!==job.dispatch_id)
@@ -183,8 +201,21 @@ async function reconcile(hub,machine) {
     if(!existing.length&&!host?.installed_projects?.includes('bees_native'))return [];
     const o=options(machine);
     const activeJobs=new Set();
-    for(const lease of existing)if(await reconcileLease(hub,o,lease))activeJobs.add(lease.evaluator_job_id);
-    if(host?.status!=='connected'||host.native_preflight_passed!==true)return [];
+    const issues=[];
+    const note=(id,message)=>issues.push('Job '+id.slice(0,8)+': '+String(message).slice(0,190));
+    for(const lease of existing) {
+        try {
+            const result=await reconcileLease(hub,o,lease);
+            if(result.active)activeJobs.add(lease.evaluator_job_id);
+            if(result.issue)note(lease.evaluator_job_id,result.issue);
+        }catch(error) {
+            // Uncertain ownership remains reserved. Do not let an unrelated
+            // failed inspection suppress all other evaluation work.
+            activeJobs.add(lease.evaluator_job_id);
+            note(lease.evaluator_job_id,error.message||error);
+        }
+    }
+    if(host?.status!=='connected'||host.native_preflight_passed!==true)return issues;
     const targets=new Map();
     for(const suite of Object.values(SUITES))
         for(const target of hub.evaluationTargets('bees_native',machine,suite))
@@ -195,13 +226,19 @@ async function reconcile(hub,machine) {
         const {target,suite}=targets.get(job.id);
         const root=path.join(o.artifacts,job.id);
         if(!fs.existsSync(path.join(root,'job.json')))continue;
-        const frozen=frozenJob(o,target,job);
-        if(!frozen)continue;
-        const lease=hub.reserveBeesEvaluator(machine,job.id,suite,frozen.cases,frozen.image);
-        if(!lease)return ['Waiting for independent Bees evaluator CPU/RAM capacity.'];
-        await launch(hub,o,lease,frozen);
-        return [];
+        try {
+            const frozen=frozenJob(o,target,job);
+            if(!frozen)continue;
+            const lease=hub.reserveBeesEvaluator(machine,job.id,suite,frozen.cases,frozen.image);
+            if(!lease) {
+                note(job.id,'Waiting for independent Bees evaluator CPU/RAM capacity or software activation.');
+                continue;
+            }
+            await launch(hub,o,lease,frozen);
+        }catch(error) {
+            note(job.id,error.message||error);
+        }
     }
-    return [];
+    return issues;
 }
 module.exports={reconcile};
