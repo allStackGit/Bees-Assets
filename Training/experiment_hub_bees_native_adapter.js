@@ -62,7 +62,7 @@ function normalize(parameters,context,approved) {
         'max_steps','envs','device','seed','hyperparameters','environment_args',
         'worker_sha256','trainer_sha256','runtime_version','evaluation_profile','evaluation_matches','evaluation_seed','evaluation_definition','batch_inference','checkpoint_interval',
         'wan_actors','wan_key_fingerprint','worker_payload_sha256',
-        'wan_release_sha256','local_collectors','inference_device','max_policy_lag',
+        'wan_release_sha256','local_collectors','inference_device','max_policy_lag','auto_envs',
     ]);
     if(!parameters||typeof parameters!=='object'||Array.isArray(parameters)||
         Object.keys(parameters).some(key=>!allowed.has(key)))
@@ -71,6 +71,9 @@ function normalize(parameters,context,approved) {
     const localCollectors=parameters.local_collectors??0;
     const inferenceDevice=parameters.inference_device??(localCollectors?'cpu':'learner');
     const maxPolicyLag=parameters.max_policy_lag??1;
+    const autoEnvs=parameters.auto_envs??false;
+    if(typeof autoEnvs!=='boolean'||(autoEnvs&&!localCollectors))
+        throw Error('Adaptive Bees environment scaling requires isolated collectors.');
     if(!Number.isSafeInteger(localCollectors)||localCollectors<0||localCollectors>8||
         !['learner','cpu'].includes(inferenceDevice)||
         !Number.isSafeInteger(maxPolicyLag)||maxPolicyLag<1||maxPolicyLag>32||
@@ -124,7 +127,7 @@ function normalize(parameters,context,approved) {
     const evaluationDefinition=validateDefinition(parameters);
     if(evaluationDefinition&&!approved.design_evaluation)throw Error('Rebuild the Unity worker to enable saved Design evaluations.');
     return {maxSteps,envs,seed,device,profile,matches,evaluationSeed,evaluationDefinition,batching,wanActors,interval,
-        localCollectors,inferenceDevice,maxPolicyLag,
+        localCollectors,inferenceDevice,maxPolicyLag,autoEnvs,
         environmentArgs:envArgs.slice(),hyperparameters:{...overrides}};
 }
 
@@ -439,7 +442,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                     section:'training',type:'integer',default:1,min:1,max:32},
             ]:[])].map(field=>field.key==='evaluation_profile'&&designEvaluation
                 ?{...field,options:[...field.options,'design-v1']}:field.key==='envs'&&localCollectorPipeline
-                ?{...field,label:'Parallel Unity environments (0 = CPU lease)',min:0,max:512,default:0}:{...field}),
+                ?{...field,label:'Parallel Unity environments (0 = automatic)',min:0,max:512,default:0}:{...field}),
             metric_catalog:{base:[...METRICS,...(gameplay?GAMEPLAY_METRICS:[])]}}},
         gpu_verify_args(parameters,context) {
             if(parameters?.device!=='cuda'||!PCI.test(String(context.gpu_pci_address||'')))
@@ -775,7 +778,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                 batch_inference:frozen.batching,
                 ...(localCollectorPipeline?{local_collectors:frozen.localCollectors,
                     inference_device:frozen.inferenceDevice,max_policy_lag:frozen.maxPolicyLag,
-                    cpu_quota:context.cpu_quota}:{}),
+                    cpu_quota:context.cpu_quota,auto_envs:frozen.autoEnvs}:{}),
                 evaluator_script:evaluator,evaluator_sha256:approved.evaluator_sha256,
                 evaluator_core:evaluatorCore,
                 evaluator_core_sha256:approved.evaluator_core_sha256,

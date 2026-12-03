@@ -146,7 +146,7 @@ def inspect_job(filename: Path) -> dict:
                 "wan_key_fingerprint", "wan_release_sha256"}
     optional_keys = {"checkpoint_interval", "evaluation_schedule", "evaluation_seed", "evaluation_definition", "evaluation_outcomes_only",
                      "game_payload_sha256", "game_identity_version", "local_collectors",
-                     "inference_device", "max_policy_lag", "cpu_quota"}
+                     "inference_device", "max_policy_lag", "cpu_quota", "auto_envs"}
     actual_keys = set(job) - optional_keys if isinstance(job, dict) else set()
     if not isinstance(job, dict) or (
         job.get("schema_version") == 1 and actual_keys != keys
@@ -192,6 +192,8 @@ def inspect_job(filename: Path) -> dict:
     inference_device = job.get("inference_device", "learner")
     policy_lag = job.get("max_policy_lag", 1)
     cpu_quota = job.get("cpu_quota")
+    if type(job.get("auto_envs", False)) is not bool or (job.get("auto_envs") and not local_collectors):
+        raise ValueError("Adaptive environment scaling requires isolated local collectors.")
     if (type(local_collectors) is not int or not 0 <= local_collectors <= 8
         or local_collectors + job.get("wan_actors", 0) > 12
         or inference_device not in ("learner", "cpu")
@@ -1192,6 +1194,8 @@ def main():
 
     child=None
     local_workers=[]
+    adaptive_targets=[]
+    adaptive_state={"baseline":None,"best_rate":None,"best_count":None,"settled":False,"deadline":0.0}
     stopped=False
     target_stop_sha=None
     ignore_stop_marker=False
@@ -1231,7 +1235,7 @@ def main():
         per,remainder=divmod(job["num_envs"],collectors)
         for index in range(collectors):
             envs=per+int(index<remainder)
-            actor_port,reservation=reserve_base_port(root,job["job_id"]+f"-local-{index}",envs)
+            actor_port,reservation=reserve_base_port(root,job["job_id"]+f"-local-{index}",64 if job.get("auto_envs") else envs)
             staged=StagedUnityPlayer(Path(job["game_binary"]),root)
             local_workers.append((None,staged,reservation))
             binary=staged.start(job.get("game_payload_sha256"))
@@ -1250,6 +1254,11 @@ def main():
                 "OMP_NUM_THREADS":str(threads),"MKL_NUM_THREADS":str(threads),
                 "OPENBLAS_NUM_THREADS":str(threads),
             })
+            if job.get("auto_envs"):
+                target=root/f"collector-{index}-env-target"
+                target.write_text(str(envs)+"\n",encoding="ascii")
+                actor_env["BEES_TRAINING_WORKER_ENVS_FILE"]=str(target)
+                adaptive_targets.append(target)
             actor_command=[sys.executable,"-B",str(actor_script),
                 "--actor-key",job["job_id"]+f"-local-{index}",
                 "--envs",str(envs),"--broker-host","127.0.0.1",
@@ -1260,6 +1269,83 @@ def main():
                                      env=actor_env,start_new_session=True)
             local_workers[-1]=(process,staged,reservation)
             print(f"[Bees Hub collector] {index+1}/{collectors} envs={envs} inference={actor_device} threads={threads}",flush=True)
+
+    def adapt_environments():
+        # The actor session owns live worker registration and safe retirement.
+        # Compare only stable populations using actual learner progress, not
+        # generated or uploaded steps. Keep tuning within the leased cgroup.
+        if not adaptive_targets or len(adaptive_targets)!=collectors:
+            return
+        state=adaptive_state
+        now=time.monotonic()
+        try:
+            cg=Path("/sys/fs/cgroup")
+            relative=next(line.split(":",2)[2] for line in Path("/proc/self/cgroup").read_text().splitlines() if line.startswith("0::"))
+            candidate=cg/relative.lstrip("/")
+            if (candidate/"cpu.stat").is_file():
+                cg=candidate
+            memory_limit=int((cg/"memory.max").read_text().strip())
+            memory_ratio=int((cg/"memory.current").read_text().strip())/memory_limit
+            usage=int(dict(line.split() for line in (cg/"cpu.stat").read_text().splitlines())["usage_usec"])
+            targets=[int(path.read_text()) for path in adaptive_targets]
+            samples=[]
+            for index in range(collectors):
+                report=root/f"collector-{index}-throughput.json"
+                if time.time()-report.stat().st_mtime>30:
+                    return
+                samples.append(json.loads(report.read_text()))
+        except (OSError,ValueError,KeyError,StopIteration,ZeroDivisionError):
+            return
+        count=sum(targets)
+        def set_count(total,reason):
+            total=max(collectors,min(64*collectors,total))
+            per,extra=divmod(total,collectors)
+            for index,path in enumerate(adaptive_targets):
+                tmp=path.with_suffix(".tmp")
+                tmp.write_text(str(per+int(index<extra))+"\n",encoding="ascii")
+                os.replace(tmp,path)
+            state["baseline"]=None
+            state["deadline"]=now+120
+            print(f"[Bees adaptive collectors] {count}->{total} environments: {reason}",flush=True)
+        # Memory pressure takes priority even after convergence. A finite,
+        # enforced memory limit is required; never scale from host RAM alone.
+        if memory_ratio>=0.85 and count>collectors and now>=state["deadline"]:
+            set_count(max(collectors,count*3//4),"memory headroom")
+            state.update(best_rate=None,best_count=None,settled=False)
+            return
+        if any(sample.get("env_resize_failed_target")==target for sample,target in zip(samples,targets)):
+            state["settled"]=True
+            if state["best_count"] is not None and state["best_count"]!=count:
+                set_count(state["best_count"],"actor rejected resize")
+            return
+        if any(sample.get("env_count")!=target for sample,target in zip(samples,targets)):
+            state["baseline"]=None
+            return
+        if state["settled"] or now<state["deadline"]:
+            return
+        if state["baseline"] is None:
+            state["baseline"]=(now,progress.steps,usage)
+            return
+        start,steps,cpu=state["baseline"]
+        elapsed=now-start
+        if elapsed<120:
+            return
+        rate=(progress.steps-steps)/elapsed
+        utilization=(usage-cpu)/(elapsed*1e6*job["cpu_quota"])
+        state["baseline"]=None
+        if rate<=0 or utilization<0:
+            return
+        best_rate=state["best_rate"]
+        if best_rate is not None and rate<best_rate*1.05:
+            state["settled"]=True
+            set_count(state["best_count"],"additional environments did not improve learner throughput")
+            return
+        state.update(best_rate=rate,best_count=count)
+        if utilization>=0.90 or memory_ratio>=0.70 or count>=64*collectors:
+            state["settled"]=True
+            return
+        set_count(min(64*collectors,count+max(collectors,count//4)),
+                  f"learner {rate:.1f} steps/s, CPU {utilization:.0%}, memory {memory_ratio:.0%}")
 
     def evaluation_stop_identity():
         if schedule is None:
@@ -1372,9 +1458,11 @@ def main():
                     telemetry_error = True
             else:
                 telemetry_error = False
+                if not stopped:
+                    adapt_environments()
             time.sleep(5)
-        close_local_workers()
         progress.training_finished_at=time.monotonic()
+        close_local_workers()
         try:
             progress.poll()
         except (OSError,ValueError,RuntimeError):

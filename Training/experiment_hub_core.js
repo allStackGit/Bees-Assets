@@ -589,7 +589,7 @@ function validateBeesNativeDefinition(projectId,parameters,resources=null) {
         'environment_args','worker_sha256','trainer_sha256','runtime_version',
         'evaluation_profile','evaluation_matches','evaluation_seed','evaluation_definition','batch_inference','checkpoint_interval',
         'wan_actors','wan_key_fingerprint','worker_payload_sha256',
-        'wan_release_sha256','local_collectors','inference_device','max_policy_lag']);
+        'wan_release_sha256','local_collectors','inference_device','max_policy_lag','auto_envs']);
     if(!object(parameters)||Object.keys(parameters).some(key=>!keys.has(key))||
         !SHA256.test(String(parameters.worker_sha256||''))||
         !SHA256.test(String(parameters.worker_payload_sha256||''))||
@@ -606,6 +606,8 @@ function validateBeesNativeDefinition(projectId,parameters,resources=null) {
     const local=parameters.local_collectors??0;
     const inference=parameters.inference_device??(local?'cpu':'learner');
     const lag=parameters.max_policy_lag??1;
+    if(parameters.auto_envs!==undefined&&(typeof parameters.auto_envs!=='boolean'||(parameters.auto_envs&&!local)))
+        throw Error('Adaptive environments require isolated local collectors.');
     if(!Number.isSafeInteger(local)||local<0||local>8||
         parameters.envs>64*Math.max(1,local)||
         (parameters.envs>0&&parameters.envs<local)||
@@ -8978,6 +8980,7 @@ class ExperimentHub {
             // Freeze an explicit initial population from this job's actual
             // resource claim, not the historical eight-environment default.
             frozen.envs=Math.min(resources.cpus,64*Math.max(1,frozen.local_collectors??0));
+            if(frozen.local_collectors>0)frozen.auto_envs=true;
         }
         validateBeesNativeDefinition(project.id,frozen,resources);
         validateBeesFinalEvaluation(project.id,frozen,selected);

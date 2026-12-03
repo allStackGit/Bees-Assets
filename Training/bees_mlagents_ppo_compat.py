@@ -6500,6 +6500,14 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
 
         while staged and not trainer._is_ready_update():
             trajectory, buffer = staged[0]
+            # A staged WAN trajectory may have waited through an async PPO
+            # update after its initial broker admission. Recheck the published
+            # generation before preparing it for the next update.
+            current_lag = getattr(trajectory, "current_lag", None)
+            if callable(current_lag) and current_lag() is None:
+                remove_staged()
+                trajectory.mark_discarded()
+                continue
             trajectory_experiences = len(trajectory.steps)
             boundary = next_bookkeeping_boundary()
 
