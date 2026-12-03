@@ -1840,8 +1840,17 @@ impl NativeRemotePlay {
                             let mut distinct = HashSet::with_capacity(squads.len());
                             let squads = squads.into_iter()
                                 .filter(|owner| distinct.insert(*owner))
-                                .collect();
-                            peer.weapon_overlay = Some((claimed_world, claimed_revision, squads));
+                                .collect::<Vec<_>>();
+                            let interest = (claimed_world, claimed_revision, squads);
+                            if !interest.2.is_empty() && peer.weapon_overlay.as_ref() != Some(&interest) &&
+                                self.pause_episode == Some((claimed_world, claimed_revision)) &&
+                                !self.pause_peers.is_empty()
+                            {
+                                // A held range overlay must appear without
+                                // stepping a commander-paused battle.
+                                self.force_initial_state = true;
+                            }
+                            peer.weapon_overlay = Some(interest);
                             self.measurements.weapon_overlay_requests += 1;
                         }
                     }

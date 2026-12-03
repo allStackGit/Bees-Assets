@@ -335,7 +335,6 @@ pub struct NativeClient {
     manual_fire_cursor_drawn: bool,
     /// User-pinned range display; the source combined gesture adds only a
     /// transient overlay and cannot alter this independent preference.
-    range_overlay_pinned: bool,
     selection_drag: Option<(Vec2, Vec2)>,
     /// UI-only minimap drag. Never emits a gameplay/world input.
     minimap_dragging: bool,
@@ -512,7 +511,6 @@ impl NativeClient {
             pluto_scout_tutorial: Default::default(),
             held_fire_target: None,
             manual_fire_cursor_drawn: false,
-            range_overlay_pinned: false,
             selection_drag: None, minimap_dragging: false, minimap_toggle_press: false,
             retreat_button_press: false,
             hud_press: None, squad_tab_press: None, shooting_press: None,
@@ -1694,14 +1692,9 @@ impl NativeClient {
                 return Ok(NativeClientAction::SideChanged);
             }
         }
-        if self.controls.pressed(&self.window,"Show Ranges",KeyRepeat::No) &&
-            !self.controls.down(&self.window,"Manual Fire") {
-            self.range_overlay_pinned = !self.range_overlay_pinned;
-        }
-        self.renderer.show_weapon_ranges = self.range_overlay_pinned ||
-            (self.window.is_active() && !self.show_controls_help &&
-             !self.playback && !briefing &&
-             self.controls.combined_range_fire_down(&self.window));
+        self.renderer.show_weapon_ranges = self.window.is_active() && !self.show_controls_help &&
+            !self.playback && !briefing && view.terminal_result.is_none() &&
+            self.controls.weapon_ranges_down(&self.window);
         self.renderer.sync_opening_hud(&view);
         if self.renderer.opening_hud_locked {
             self.minimap_dragging = false;

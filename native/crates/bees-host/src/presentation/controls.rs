@@ -753,6 +753,10 @@ impl NativeControls {
         self.down(window, "Manual Fire") || self.combined_range_fire_down(window)
     }
 
+    pub(crate) fn weapon_ranges_down(&self, window: &Window) -> bool {
+        self.down(window, "Show Ranges") || self.down(window, "Show Ranges + Manual Fire")
+    }
+
     pub(crate) fn manual_fire_started(&self, window: &Window) -> bool {
         self.pressed(window, "Manual Fire", KeyRepeat::No) ||
             self.combined_range_fire_started(window)

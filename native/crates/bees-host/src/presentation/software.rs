@@ -5192,7 +5192,7 @@ impl NativeSoftwareRenderer {
             "CAMERA / GAME",
             if wasd_camera { "WASD / arrows / middle-drag: pan   Wheel: zoom" }
             else { "Right: move / attack   Middle-drag or arrows: pan   Wheel: zoom" },
-            "F: fit map   I: minimap   B: weapon ranges   F6: edge pan",
+            "F: fit map   I: minimap   Hold B: weapon ranges   F6: edge pan",
             if squad_practice { "Space: pause   N: single step   F12: game speed   F4: leave practice" }
             else { "Space: pause   N: single step   F12: game speed 1x/1.5x/2x   F4: surrender" },
             "COMMANDS",

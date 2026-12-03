@@ -3925,7 +3925,6 @@ pub fn connect_remote_with_trust(
     let mut manual_fire_cursor_drawn = false;
     let mut held_fire_target:Option<Vec2>=None;
     let mut show_art=true;
-    let mut show_weapon_ranges=false;
     let mut show_diagnostics=false;
     let mut show_controls_help=false;
     // One-second source Ship.ShowShipStats delay on this authenticated
@@ -4158,14 +4157,6 @@ pub fn connect_remote_with_trust(
             if !show_minimap {minimap_dragging=false;}
             peer.notice=if show_minimap { "Minimap visible".into() }
                 else { "Minimap hidden".into() };
-        }
-        if !show_controls_help &&
-            controls.pressed(&window,"Show Ranges",KeyRepeat::No) &&
-            !controls.down(&window,"Manual Fire") {
-            show_weapon_ranges=!show_weapon_ranges;
-            peer.notice=if show_weapon_ranges {
-                "Selected weapon ranges enabled".into()
-            } else { "Selected weapon ranges hidden".into() };
         }
         if !show_controls_help && window.is_key_pressed(Key::F8, KeyRepeat::No) {
             show_diagnostics=!show_diagnostics;
@@ -5572,13 +5563,10 @@ pub fn connect_remote_with_trust(
                 }
             }
         }
-        // Combined range/fire is a temporary presentation request. The
-        // separate B toggle remains pinned after either firing key releases.
-        let range_overlay_active=show_weapon_ranges ||
-            (window.is_active() && !show_controls_help && !peer.input_suppressed &&
-             controls.combined_range_fire_down(&window));
-        // Interest changes only with the selected live lifetimes, toggle,
-        // or episode. It never enters the authoritative input trace.
+        let range_overlay_active = window.is_active() && !peer.input_suppressed &&
+            controls.weapon_ranges_down(&window);
+        // Releasing the key withdraws interest, even if the selection and
+        // simulation tick have not changed. This is presentation only.
         if peer.connected && peer.authenticated && !peer.spectator {
             if let Some(state)=peer.state.as_ref() {
                 let request=(
@@ -6143,7 +6131,7 @@ pub fn connect_remote_with_trust(
                     if controls.wasd_camera() { "WASD / arrows: pan   Wheel: zoom   F: fit map" }
                     else { "Arrows: pan   Wheel: zoom   F: fit map" },
                     "Shift+wheel: horizontal pan   Ctrl+wheel: vertical pan",
-                    "B: weapon ranges   F6: source art / fast view",
+                    "Hold B: weapon ranges   F6: source art / fast view",
                     "NETWORK / AUDIO",
                     "F5: reconnect   F8: network measurements",
                     "F7: mute   F10/F11: effects   Shift+F10/F11: music",
