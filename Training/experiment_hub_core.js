@@ -550,6 +550,26 @@ function config(value) {
     if (serialized.length > 65536) throw Error('Configuration exceeds 64 KiB.');
     return JSON.parse(serialized);
 }
+// A duplicate refers to a server-owned frozen job, not an editable Design.
+function queueSelection(snapshot,value) {
+    const reference=/^frozen-job:([0-9a-f-]{36}):([0-9a-f]{64})$/.exec(value?.configuration_id||'');
+    if(!reference)return snapshot.configurations.find(c=>c.id===value?.configuration_id);
+    const source=snapshot.jobs.find(j=>j.id===reference[1]);
+    if(!source||!['bees_native','tinybrains','courier'].includes(source.project_id)||
+        source.configuration_sha256!==reference[2]||
+        source.configuration_revision!==value.expected_revision||
+        !object(source.frozen_parameters)||
+        (source.project_id==='bees_native'&&(source.frozen_parameters.wan_actors||0)>0))
+        throw Error('The original frozen job is unavailable or changed. Reopen Duplicate Job.');
+    const parameters=config(source.frozen_parameters);
+    // Rebuild placement from the newly selected resource plan.
+    delete parameters.rollout_endpoints;
+    delete parameters.remote_lineage_plan;
+    delete parameters.shared_policy_cpus;
+    return {id:source.configuration_id,revision:source.configuration_revision,
+        name:source.configuration_name,project_id:source.project_id,parameters,
+        evaluation_monitor:source.evaluation_monitor,evaluation_stop:source.evaluation_stop};
+}
 // Execution topology is owned by the resource plan, never by a saved Design.
 // Older configurations may contain these fields; ignore them for new jobs.
 function tinyBrainsDesignParameters(parameters) {
@@ -7924,9 +7944,9 @@ class ExperimentHub {
         const snapshot=this.snapshot();
         const learner=snapshot.machines.find(m=>m.id===value.learner.machine_id);
         const worker=snapshot.machines.find(m=>m.id===value.collector.machine_id);
-        const config=snapshot.configurations.find(c=>
-            c.id===value.learner.configuration_id&&
-            c.revision===value.learner.expected_revision&&c.project_id==='tinybrains');
+        const selected=queueSelection(snapshot,value.learner);
+        const config=selected?.revision===value.learner.expected_revision&&
+            selected.project_id==='tinybrains'?selected:null;
         const endpoint=value.collector.endpoint;
         const budget=sidecarBudget(value.collector,true);
         const learnerBudget=resourceRequest(value.learner.resources);
@@ -8017,8 +8037,11 @@ class ExperimentHub {
             const snapshot=this.snapshot();
             const learner=snapshot.machines.find(m=>m.id===p.learner.machine_id);
             const machine=snapshot.machines.find(m=>m.id===p.collector.machine_id);
-            const config=snapshot.configurations.find(c=>c.id===p.learner.configuration_id&&
-                c.revision===p.learner.expected_revision&&c.project_id==='tinybrains');
+            let config;
+            try{config=queueSelection(snapshot,p.learner);}
+            catch(error){finish('needs_review',String(error.message||error));continue;}
+            if(config?.project_id!=='tinybrains'||config.revision!==p.learner.expected_revision)
+                config=null;
             if(!config||crypto.createHash('sha256')
                 .update(JSON.stringify(config.parameters)).digest('hex')!==p.configuration_sha256) {
                 finish('needs_review','The frozen learner configuration changed.');continue;
@@ -8065,8 +8088,9 @@ class ExperimentHub {
             throw Error('Confirm the saved learner, its machine, and one resource budget for each approved remote collector.');
         const snapshot=this.snapshot();
         const learnerMachine=snapshot.machines.find(m=>m.id===value.learner.machine_id);
-        const config=snapshot.configurations.find(c=>c.id===value.learner.configuration_id&&
-            c.revision===value.learner.expected_revision&&c.project_id==='tinybrains');
+        const selected=queueSelection(snapshot,value.learner);
+        const config=selected?.revision===value.learner.expected_revision&&
+            selected.project_id==='tinybrains'?selected:null;
         const eligibleCollectors=(endpoint,budget)=>snapshot.machines.filter(host=>
             (host.tinybrains_rollout_endpoint===endpoint||
                 host.tinybrains_rollout_slots?.some(item=>item.endpoint===endpoint))&&
@@ -8207,10 +8231,9 @@ class ExperimentHub {
             throw Error('Confirm the Courier learner, machine and per-lineage CPU/RAM/GPU allocations.');
         const snapshot=this.snapshot();
         const machine=snapshot.machines.find(item=>item.id===value.learner.machine_id);
-        const config=snapshot.configurations.find(item=>
-            item.id===value.learner.configuration_id&&
-            item.revision===value.learner.expected_revision&&
-            item.project_id==='courier');
+        const selected=queueSelection(snapshot,value.learner);
+        const config=selected?.revision===value.learner.expected_revision&&
+            selected.project_id==='courier'?selected:null;
         const approved=courierPlanFor(null,machine);
         const shared=config?.parameters?.shared_policy===true;
         const learnerBudget=resourceRequest(value.learner.resources);
@@ -8866,7 +8889,7 @@ class ExperimentHub {
         internalBeesGroup=false) {
         if (!object(value) || typeof value.configuration_id !== 'string')
             throw Error('Select a saved configuration to queue.');
-        const selected = next.configurations.find(x=>x.id===value.configuration_id);
+        const selected = queueSelection(next,value);
         if (!selected) throw Error('Saved configuration not found.');
         const project=next.projects.find(p=>p.id===selected.project_id);
         if(!project)throw Error('Unknown project.');

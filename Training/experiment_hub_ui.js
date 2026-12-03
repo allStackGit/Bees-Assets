@@ -6342,11 +6342,33 @@ document.addEventListener('DOMContentLoaded', () => {
             'collector_'+i+'_decisions_per_second',
             'collector_'+i+'_engine_steps_per_second',
         ]).flat()];
+    function frozenTrainConfiguration(job) {
+        if(!job||!['bees_native','tinybrains','courier'].includes(job.project_id)||
+            !/^[a-f0-9]{64}$/.test(job.configuration_sha256||'')||
+            !job.frozen_parameters||typeof job.frozen_parameters!=='object'||
+            (job.project_id==='bees_native'&&(job.frozen_parameters.wan_actors||0)>0))return null;
+        const parameters=structuredClone(job.frozen_parameters);
+        delete parameters.rollout_endpoints;
+        delete parameters.remote_lineage_plan;
+        delete parameters.shared_policy_cpus;
+        return {id:'frozen-job:'+job.id+':'+job.configuration_sha256,
+            revision:job.configuration_revision,name:job.configuration_name,
+            project_id:job.project_id,parameters,sourceJob:job,
+            evaluation_monitor:job.evaluation_monitor,evaluation_stop:job.evaluation_stop};
+    }
+    function selectedTrainConfiguration(wanted=project) {
+        const id=$('hub-job-configuration').value;
+        if(!state)return null;
+        if(id.startsWith('frozen-job:')) {
+            const source=frozenTrainConfiguration(state.jobs.find(j=>j.id===id.split(':')[1]));
+            return source?.id===id&&source.project_id===wanted?source:null;
+        }
+        return state.configurations.find(c=>c.project_id===wanted&&c.id===id)||null;
+    }
     function renderJobMetricSelection() {
         const select=$('hub-job-metrics');
         if(!select||!state)return;
-        const configuration=state.configurations.find(c=>
-            c.project_id===project&&c.id===$('hub-job-configuration').value);
+        const configuration=selectedTrainConfiguration();
         const params=configuration?.parameters||{};
         const settings=state.projects.find(item=>item.id===project);
         const savedDefaults=Array.isArray(settings?.default_metric_selection)
@@ -6410,7 +6432,8 @@ document.addEventListener('DOMContentLoaded', () => {
         // configuration revision, not another project's/mode's runs. Do not
         // turn previously requested but never reported keys into capabilities.
         if(configuration)for(const job of state.jobs) {
-            if(job.configuration_id!==configuration.id||
+            if(configuration.sourceJob?job.id!==configuration.sourceJob.id:
+                job.configuration_id!==configuration.id||
                 job.configuration_revision!==configuration.revision)continue;
             for(const name of Object.keys(job.live_execution?.progress?.metrics||{}))
                 observed.add(name);
@@ -6420,7 +6443,8 @@ document.addEventListener('DOMContentLoaded', () => {
         if(configuration&&comparisonProject===project)
             for(const item of comparisonData?.samples||[]) {
                 const job=state.jobs.find(j=>j.id===item.job_id);
-                if(job?.configuration_id!==configuration.id||
+                if(configuration.sourceJob?job?.id!==configuration.sourceJob.id:
+                    job?.configuration_id!==configuration.id||
                     job.configuration_revision!==configuration.revision)continue;
                 for(const point of item.points||[])
                     for(const name of Object.keys(point.metrics||{}))observed.add(name);
@@ -6806,9 +6830,14 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         const jobSelect=$('hub-job-configuration');
         const former=jobSelect.value;
-        refreshSelectOptions(jobSelect,configs.map(c=>new Option(
-            c.name+' · revision '+c.revision,c.id)));
-        if(configs.some(c=>c.id===former)) jobSelect.value=former;
+        const frozen=former.startsWith('frozen-job:')
+            ?selectedTrainConfiguration():null;
+        refreshSelectOptions(jobSelect,[
+            ...configs.map(c=>new Option(c.name+' · revision '+c.revision,c.id)),
+            ...(frozen?[new Option(frozen.name+' · frozen job '+frozen.sourceJob.id.slice(0,8),frozen.id)]:[]),
+        ]);
+        if(configs.some(c=>c.id===former)||frozen)jobSelect.value=former;
+        else if(former.startsWith('frozen-job:'))jobSelect.selectedIndex=-1;
         // The Train capability list belongs to this saved revision, not to
         // whichever project/configuration was selected on the previous render.
         renderJobMetricSelection();
@@ -9625,8 +9654,7 @@ document.addEventListener('DOMContentLoaded', () => {
     prepareRamLabel.append('RAM (MiB) ',prepareRam);
     const prepareStatus=document.createElement('div');
     const prepareQueue=button('Install collector and queue when ready',async()=>{
-        const selected=state?.configurations.find(c=>
-            c.project_id==='tinybrains'&&c.id===$('hub-job-configuration').value);
+        const selected=selectedTrainConfiguration('tinybrains');
         if(!selected||!distributedMachine.value||!prepareHost.value||!prepareEndpoint.value)return;
         const cpus=Number(prepareCpus.value),ram_mb=Number(prepareRam.value);
         if(!Number.isSafeInteger(cpus)||cpus<1||
@@ -9663,8 +9691,7 @@ document.addEventListener('DOMContentLoaded', () => {
     preparePanel.append(prepareHostLabel,prepareEndpointLabel,prepareCpusLabel,
         prepareRamLabel,prepareQueue,prepareStatus,preparationRows);
     const distributedQueue=button('Queue and reserve entire group',async()=>{
-        const selected=state?.configurations.find(c=>
-            c.project_id==='tinybrains'&&c.id===$('hub-job-configuration').value);
+        const selected=selectedTrainConfiguration('tinybrains');
         if(!selected||!distributedMachine.value)return;
         try {
             const predecessor=$('hub-job-predecessor').value;
@@ -9742,8 +9769,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const courierBudgetsLabel=document.createElement('label');
     courierBudgetsLabel.append('Remote worker budgets (JSON array) ',courierBudgets);
     const courierQueue=button('Queue and reserve Courier group',async()=>{
-        const selected=state?.configurations.find(c=>
-            c.project_id==='courier'&&c.id===$('hub-job-configuration').value);
+        const selected=selectedTrainConfiguration('courier');
         if(!selected||selected.parameters?.remote_lineages!==true||
             !courierMachine.value)return;
         try {
@@ -9809,8 +9835,7 @@ document.addEventListener('DOMContentLoaded', () => {
     let courierBudgetHost=null;
     function renderCourierDistributedGroup() {
         if(!state)return;
-        const selected=state.configurations.find(c=>
-            c.project_id==='courier'&&c.id===$('hub-job-configuration').value);
+        const selected=selectedTrainConfiguration('courier');
         courierPanel.hidden=project!=='courier'||
             selected?.parameters?.remote_lineages!==true;
         if(courierPanel.hidden)return;
@@ -9992,8 +10017,7 @@ document.addEventListener('DOMContentLoaded', () => {
     function renderDistributedGroup() {
         renderCourierDistributedGroup();
         if(!state)return;
-        const selected=state.configurations.find(c=>
-            c.project_id==='tinybrains'&&c.id===$('hub-job-configuration').value);
+        const selected=selectedTrainConfiguration('tinybrains');
         distributedPanel.hidden=project!=='tinybrains'||!selected;
         if(distributedPanel.hidden)return;
         const prior=distributedMachine.value;
@@ -10185,34 +10209,8 @@ document.addEventListener('DOMContentLoaded', () => {
         document.body.append(dialog);dialog.showModal();
     }
     async function duplicateJobIntoTrain(job,workers) {
-        let saved=state.configurations.find(c=>c.id===job.configuration_id&&
-            c.revision===job.configuration_revision&&c.project_id===job.project_id);
-        let recovered=false;
-        if(!saved) {
-            // Jobs freeze their inputs independently of subsequent Design
-            // revisions. Recreate a normal saved configuration from those
-            // exact inputs rather than silently using a newer revision.
-            if(!job.frozen_parameters||typeof job.frozen_parameters!=='object')
-                throw Error('This job has no frozen configuration to duplicate.');
-            const parameters=structuredClone(job.frozen_parameters);
-            // Distributed endpoint/CPU placement belongs to the reservation,
-            // not an operator-editable Design configuration.
-            delete parameters.rollout_endpoints;
-            delete parameters.remote_lineage_plan;
-            delete parameters.shared_policy_cpus;
-            const created=await action('hub/configurations',{
-                project_id:job.project_id,
-                name:((job.configuration_name||'Training job')+' copy').slice(0,100),
-                parameters,
-                ...(job.evaluation_monitor?{evaluation_monitor:job.evaluation_monitor}:{}),
-                ...(job.evaluation_stop?{evaluation_stop:job.evaluation_stop}:{})
-            });
-            recovered=true;
-            await reload();
-            saved=state.configurations.find(c=>c.id===created.id&&
-                c.revision===created.revision&&c.project_id===job.project_id);
-            if(!saved)throw Error('Duplicated configuration was saved but could not be reloaded.');
-        }
+        const saved=frozenTrainConfiguration(job);
+        if(!saved)throw Error('This job has no supported frozen configuration to duplicate.');
         const resourceCopy=member=>{
             const budget=structuredClone(member.resources);
             const lease=state.reservations.find(l=>l.id===member.lease_id);
@@ -10252,7 +10250,11 @@ document.addEventListener('DOMContentLoaded', () => {
                 return budget;
             });
         }
-        $('hub-job-configuration').value=saved.id;
+        const configurationSelect=$('hub-job-configuration');
+        for(const option of [...configurationSelect.options])
+            if(option.value.startsWith('frozen-job:'))option.remove();
+        configurationSelect.add(new Option(saved.name+' · frozen job '+job.id.slice(0,8),saved.id));
+        configurationSelect.value=saved.id;
         const predecessor=job.continuation_of_job_id||job.after_job_id;
         const canReusePredecessor=predecessor&&
             [...$('hub-job-predecessor').options].some(o=>o.value===predecessor);
@@ -10282,8 +10284,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         selectTab('train');
         feedback('hub-job-message',
-            (recovered?'Created a saved copy of the job\'s original frozen configuration. ':'')+
-            'Job copied into the Train form. Review configuration, machine and budgets before queueing. '+
+            'Original frozen configuration loaded into Train without saving a Design. Review configuration, machine and budgets before queueing. '+
             (predecessor&&!canReusePredecessor
                 ?'The original predecessor is not currently eligible; reselect a verified predecessor before queueing a continuation. '
                 :canReusePredecessor
@@ -10292,6 +10293,10 @@ document.addEventListener('DOMContentLoaded', () => {
         $('hub-job-resources').scrollIntoView({block:'center'});
     }
     $('hub-job-configuration').addEventListener('change',()=>{
+        const select=$('hub-job-configuration');
+        if(!select.value.startsWith('frozen-job:'))
+            for(const option of [...select.options])
+                if(option.value.startsWith('frozen-job:'))option.remove();
         renderJobMetricSelection();
         renderDistributedGroup();
     });
@@ -10313,8 +10318,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     $('hub-job-predecessor').addEventListener('change',renderCurriculumChoice);
     $('hub-job-queue').addEventListener('click',async()=>{
-        const selected=state?.configurations.find(c=>
-            c.project_id===project&&c.id===$('hub-job-configuration').value);
+        const selected=selectedTrainConfiguration();
         if(!selected){
             feedback('hub-job-message','Save a configuration in Design first.');
             return;
