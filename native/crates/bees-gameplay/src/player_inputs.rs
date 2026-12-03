@@ -749,7 +749,13 @@ impl NativePlayerFirePlan {
     pub fn execute<M: NativeLevelPlayerContext, A>(self, world: &mut World<NativeLevelState<M, A>>)
         -> Result<usize, NativePlayerInputError>
     {
-        self.apply(world, false, 0)
+        self.execute_as(world, 0)
+    }
+
+    pub fn execute_as<M: NativeLevelPlayerContext, A>(self,
+        world: &mut World<NativeLevelState<M, A>>, controller_id: u64,
+    ) -> Result<usize, NativePlayerInputError> {
+        self.apply(world, false, controller_id)
     }
 
     /// Iteration is only used at player command boundaries when checking
@@ -789,9 +795,24 @@ impl NativePlayerFirePlan {
             match result {
                 Ok(count) => {
                     weapons += count;
-                    if held && count > 0 {
-                        state.held_fire_ships.entry(controller_id).or_default()
-                            .push(member.ship_id);
+                    if held {
+                        state.point_fire_ships.remove(&member.ship_id);
+                        if count > 0 {
+                            state.held_fire_ships.entry(controller_id).or_default()
+                                .push(member.ship_id);
+                        }
+                    } else {
+                        // A deliberate point order or Stop Fire replaces
+                        // the same controller's held aim on this hull.
+                        if let Some(ships) = state.held_fire_ships.get_mut(&controller_id) {
+                            ships.retain(|&id| id != member.ship_id);
+                            if ships.is_empty() { state.held_fire_ships.remove(&controller_id); }
+                        }
+                        if self.target.is_some() && count > 0 {
+                            state.point_fire_ships.insert(member.ship_id);
+                        } else {
+                            state.point_fire_ships.remove(&member.ship_id);
+                        }
                     }
                 },
                 Err(error) => {
@@ -844,7 +865,7 @@ impl<M, A> NativeLevelState<M, A> {
     }
 }
 
-fn held_fire_owner(combat: &bees_sim::combat_world::CombatWorld,
+fn player_fire_owner(combat: &bees_sim::combat_world::CombatWorld,
     roster: &crate::squads::NativeSquadRoster, authority: &impl NativePlayerAuthority, ship_id: i64,
 ) -> Option<(SquadLifetime, i32)> {
     if combat.validate_game_manual_fire(ship_id, None).is_err() { return None; }
@@ -858,15 +879,15 @@ impl<M: NativePlayerAuthority, A> NativeLevelState<M, A> {
     /// Keep only active, commandable ships from each original gesture.
     /// The Level has no viewer override between ticks, so permission is
     /// checked per squad here and authenticated per controller on input.
-    pub fn prune_held_fire(&mut self) {
-        if self.held_fire_ships.is_empty() { return; }
+    pub fn prune_player_fire(&mut self) {
+        if self.held_fire_ships.is_empty() && self.point_fire_ships.is_empty() { return; }
         let combat = &mut self.combat;
         let roster = self.events.roster();
         let authority = &self.metadata;
         let mut retired = 0;
         self.held_fire_ships.retain(|_, ships| {
             ships.retain(|&ship_id| {
-                if held_fire_owner(combat, roster, authority, ship_id).is_some() { return true; }
+                if player_fire_owner(combat, roster, authority, ship_id).is_some() { return true; }
                 combat.clear_game_manual_fire(ship_id);
                 retired += 1;
                 false
@@ -874,6 +895,14 @@ impl<M: NativePlayerAuthority, A> NativeLevelState<M, A> {
             !ships.is_empty()
         });
         self.command_input_measurements.held_fire_claims_retired += retired;
+        let prior = self.point_fire_ships.len();
+        self.point_fire_ships.retain(|&ship_id| {
+            if player_fire_owner(combat, roster, authority, ship_id).is_some() { return true; }
+            combat.clear_game_manual_fire(ship_id);
+            false
+        });
+        self.command_input_measurements.point_fire_orders_retired +=
+            (prior - self.point_fire_ships.len()) as u64;
     }
 
     /// Updates only this controller's original selected ships. Another
@@ -889,7 +918,7 @@ impl<M: NativePlayerAuthority, A> NativeLevelState<M, A> {
         let mut retained = 0;
         for index in 0..ships.len() {
             let id = ships[index];
-            let next_target = target.filter(|_| held_fire_owner(
+            let next_target = target.filter(|_| player_fire_owner(
                 &self.combat, self.events.roster(), &self.metadata, id,
             ).is_some_and(|(owner, side)| self.metadata.player_owns_squad(owner, side)));
             let Some(point) = next_target else {

@@ -17014,6 +17014,10 @@ fn run_battle(
             .filter_map(|index| host.simulation().world(index))
             .map(|world| world.state.command_input_measurements().held_fire_claims_retired)
             .sum::<u64>(),
+        "point_fire_orders_retired_current_episodes": (0..host.simulation().world_count())
+            .filter_map(|index| host.simulation().world(index))
+            .map(|world| world.state.command_input_measurements().point_fire_orders_retired)
+            .sum::<u64>(),
         "scripted_command_plan": {
             "worlds_with_orders": config.levels.iter()
                 .filter(|level| !level.scripted_queues.is_empty()).count(),

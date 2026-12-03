@@ -7,7 +7,7 @@
 //! episode revision, seeded RNG, aggregate measurements and failure state.
 //! The caller must reset completed episodes before asking for a new step.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::num::NonZeroU32;
 
 use bees_hivemind::session::SquadLifetime;
@@ -1060,6 +1060,8 @@ pub struct NativeCommandInputMeasurements {
     /// Held ship claims retired after death or a command authority change.
     #[serde(default)]
     pub held_fire_claims_retired: u64,
+    #[serde(default)]
+    pub point_fire_orders_retired: u64,
 }
 
 #[derive(Debug)]
@@ -1148,6 +1150,8 @@ pub struct NativeLevelRecoveryOwnersCheckpoint {
     events: NativeLevelEventRecoveryOwnersCheckpoint,
     campaign_dialogue: Option<CampaignDialogueCheckpoint>,
     held_fire_ships: HashMap<u64, Vec<i64>>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    point_fire_ships: BTreeSet<i64>,
     command_input_measurements: NativeCommandInputMeasurements,
     navigation_jobs_completed: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1161,6 +1165,7 @@ pub enum NativeLevelRecoveryError {
     CampaignDialogue(CampaignDialogueRestoreError),
     Events(NativeLevelEventRecoveryError),
     HeldFire,
+    PointFire,
     CollisionAsteroidTimer,
     Combat(CombatWorldError),
 }
@@ -1198,6 +1203,7 @@ pub struct NativeLevelRecoveryPrepared {
     decisions: NativeDecisionCadence,
     dialogue: Option<crate::campaign_dialogue::CampaignDialogue>,
     held_fire_ships: HashMap<u64, Vec<i64>>,
+    point_fire_ships: BTreeSet<i64>,
     command_input_measurements: NativeCommandInputMeasurements,
     navigation_jobs_completed: u64,
     collision_asteroid_timer: Option<NativeCollisionAsteroidTimer>,
@@ -1235,6 +1241,9 @@ pub struct NativeLevelState<M, A> {
     /// Controller 0 is local play; authenticated network controllers use
     /// their nonzero connection IDs. No remote peer owns separate physics.
     pub(crate) held_fire_ships: HashMap<u64, Vec<i64>>,
+    /// Explicit point orders survive the window that issued them. Their
+    /// current target is owned by the physical turret mounts.
+    pub(crate) point_fire_ships: BTreeSet<i64>,
     /// Reused source Level.State.Squads snapshot; no per-frame allocation.
     command_friendlies: Vec<NativeFriendlySquad>,
     command_bomber_contacts: Vec<NativeBomberContact>,
@@ -1281,6 +1290,7 @@ impl<M, A> NativeLevelState<M, A> {
             events: self.events.recovery_owners_checkpoint(),
             campaign_dialogue: self.campaign_dialogue.as_ref().map(|story| story.checkpoint()),
             held_fire_ships: self.held_fire_ships.clone(),
+            point_fire_ships: self.point_fire_ships.clone(),
             command_input_measurements: self.command_input_measurements,
             navigation_jobs_completed: self.navigation_jobs_completed,
             collision_asteroid_timer: self.collision_asteroid_timer,
@@ -1326,6 +1336,12 @@ impl<M, A> NativeLevelState<M, A> {
         ) {
             return Err(NativeLevelRecoveryError::HeldFire);
         }
+        if checkpoint.point_fire_ships.iter().any(|&id|
+            id <= 0 || staged_combat.ship(id).is_none() || !staged_combat.has_saved_point_fire(id)) ||
+            checkpoint.held_fire_ships.values().flatten().any(|id| checkpoint.point_fire_ships.contains(id))
+        {
+            return Err(NativeLevelRecoveryError::PointFire);
+        }
         let staged_events = self.events.prepare_recovery_owners(
             checkpoint.events, &staged_combat, completed_ticks,
         ).map_err(NativeLevelRecoveryError::Events)?;
@@ -1342,6 +1358,7 @@ impl<M, A> NativeLevelState<M, A> {
             decisions,
             dialogue,
             held_fire_ships: checkpoint.held_fire_ships,
+            point_fire_ships: checkpoint.point_fire_ships,
             command_input_measurements: checkpoint.command_input_measurements,
             navigation_jobs_completed: checkpoint.navigation_jobs_completed,
             collision_asteroid_timer: checkpoint.collision_asteroid_timer,
@@ -1355,13 +1372,14 @@ impl<M, A> NativeLevelState<M, A> {
     ) {
         let NativeLevelRecoveryPrepared {
             combat: staged_combat, events: staged_events, decisions, dialogue,
-            held_fire_ships, command_input_measurements,
+            held_fire_ships, point_fire_ships, command_input_measurements,
             navigation_jobs_completed, collision_asteroid_timer,
         } = staged;
         self.combat.commit_recovery_owners(staged_combat);
         self.events.commit_recovery_owners(staged_events);
         self.decisions = decisions;
         self.held_fire_ships = held_fire_ships;
+        self.point_fire_ships = point_fire_ships;
         self.campaign_dialogue = dialogue;
         self.command_input_measurements = command_input_measurements;
         self.navigation_jobs_completed = navigation_jobs_completed;
@@ -1397,12 +1415,11 @@ impl<M, A> NativeLevelState<M, A> {
         self.metadata.restored_scripted_bombardments(&mut |owner, target_id| {
             commands.restore_legacy_bombardment(owner, target_id);
         });
-        // All player point fire is owned by an active held-fire gesture.
-        // Older scripted point fire bypassed that owner and could remain
-        // latched even after the script had advanced or been superseded.
-        let held: std::collections::HashSet<_> = self.held_fire_ships.values()
-            .flatten().copied().collect();
-        self.combat.clear_unheld_game_manual_fire(&held);
+        // Legacy scripted aim shares the mount fields with manual fire.
+        // Preserve only targets with a verified player gesture or order.
+        let owned = self.held_fire_ships.values().flatten().copied()
+            .chain(self.point_fire_ships.iter().copied()).collect::<HashSet<_>>();
+        self.combat.clear_unowned_game_manual_fire(&owned);
     }
 
     /// Cumulative path jobs delivered in this episode, including genuine
@@ -1447,6 +1464,7 @@ impl<M, A> NativeLevelState<M, A> {
             decisions: NativeDecisionCadence::new(period),
             campaign_dialogue: None,
             held_fire_ships: HashMap::new(),
+            point_fire_ships: BTreeSet::new(),
             command_friendlies: Vec::new(),
             command_bomber_contacts: Vec::new(),
             pursuit_targets: Vec::new(),
@@ -2157,7 +2175,7 @@ where
                 );
             }
         }
-        state.prune_held_fire();
+        state.prune_player_fire();
         // Count final physical outcomes once after scripted contact/timer
         // callbacks, using the same combat-world definition as the standalone
         // game/physics driver. No separate Level hit ledger is kept here.

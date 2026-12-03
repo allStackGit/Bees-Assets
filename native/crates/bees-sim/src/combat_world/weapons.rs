@@ -575,10 +575,10 @@ impl CombatWorld {
         }
     }
 
-    /// Drop saved point-fire targets without a recovered player gesture.
-    pub fn clear_unheld_game_manual_fire(&mut self, held: &std::collections::HashSet<i64>) {
+    /// Drop saved aim whose mount has no recovered player fire order.
+    pub fn clear_unowned_game_manual_fire(&mut self, owned: &std::collections::HashSet<i64>) {
         for (&id, weapons) in &mut self.ship_weapons {
-            if held.contains(&id) { continue; }
+            if owned.contains(&id) { continue; }
             for mount in weapons.turrets.iter_mut().flatten() {
                 mount.manual_target = None;
             }

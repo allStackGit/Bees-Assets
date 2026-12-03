@@ -1032,6 +1032,12 @@ pub struct CombatWorldRecoveryPrepared {
 }
 
 impl CombatWorldRecoveryPrepared {
+    pub fn has_saved_point_fire(&self, ship_id: i64) -> bool {
+        !self.snapshot.policy.controllers.contains_key(&ship_id) &&
+            self.snapshot.weapons.get(&ship_id).is_some_and(|weapons|
+                weapons.turrets.iter().flatten().any(|mount| mount.manual_target.is_some()))
+    }
+
     /// Bindings from the exact saved policy controllers, not the current
     /// scene's pre-recovery roster. The Level's decision-cadence owner
     /// validates against these same generation tokens before commit.

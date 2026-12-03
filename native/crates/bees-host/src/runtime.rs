@@ -631,7 +631,7 @@ where
                     bees_gameplay::campaign_dialogue::CampaignCue::PlutoReinforcementsCombatReady,
                 );
             }
-            world.state.prune_held_fire();
+            world.state.prune_player_fire();
             world.commit_owner_checkpoint(clock);
         }
         self.driver = driver;
@@ -1171,7 +1171,7 @@ where
         }
         for plan in plans {
             let result = if held { plan.begin_held_fire(world, controller_id) }
-                else { plan.execute(world) };
+                else { plan.execute_as(world, controller_id) };
             if result.map_err(HostPlayerInputError::Gameplay)? > 0 {
                 counts.accepted_squads += 1;
             } else { counts.unavailable_squads += 1; }
