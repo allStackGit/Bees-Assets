@@ -83,6 +83,9 @@ class ElasticActorSession(worker.ActorSession):
             # corresponding worker range. Local downscale can lead this value while
             # pre-downscale trajectory uploads finish.
             "env_count": int(self._registered_env_count),
+            "local_env_count": int(self.env_count),
+            "resize_in_progress": bool(self._pending_scale_up is not None or
+                self._pending_retirement is not None or self._downscale_registration_pending),
         }
         if self.policy_cycle >= 0:
             payload["policy_cycle"] = int(self.policy_cycle)
