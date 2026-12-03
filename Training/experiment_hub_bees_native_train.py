@@ -1167,6 +1167,12 @@ def main():
     if learner_gpu_env:
         child_env.pop('CUDA_VISIBLE_DEVICES', None)
         child_env.update(learner_gpu_env)
+    # Only dual-GPU automatic jobs can borrow the learner device. The
+    # placement trial remains disabled until actual PPO and VRAM evidence.
+    overflow_enabled = bool(learner_gpu_env and collector_gpu_env and job.get("auto_envs"))
+    gpu_lock = root/"learner-gpu"
+    if overflow_enabled:
+        child_env["BEES_LEARNER_GPU_LOCK"]=str(gpu_lock)
     from bees_hub_live_metrics import ROOT_ENV, JOB_ENV
     episode_root = root / "training-episodes"
     episode_root.mkdir(mode=0o700, exist_ok=True)
@@ -1301,8 +1307,11 @@ def main():
             poll_evaluation(False)
 
     child=None
-    inference_owner=None
+    inference_owners=[]
     inference_directory=None
+    overflow_route=None
+    gpu_trial={"count":0,"best_count":0,"best_rate":None,"best_cost":None,
+               "sample":None,"deadline":0.0,"settled":False,"retry_at":0.0}
     local_workers=[]
     adaptive_targets=[]
     adaptive_state={"baseline":None,"best_rate":None,"best_count":None,
@@ -1317,16 +1326,16 @@ def main():
     stop_file=root/"stop.request"
 
     def close_local_inference():
-        nonlocal inference_owner, inference_directory
-        if inference_owner is not None:
-            if inference_owner.poll() is None:
-                inference_owner.terminate()
+        nonlocal inference_directory
+        for owner in inference_owners:
+            if owner.poll() is None:
+                owner.terminate()
                 try:
-                    inference_owner.wait(timeout=10)
+                    owner.wait(timeout=10)
                 except subprocess.TimeoutExpired:
-                    inference_owner.kill()
-                    inference_owner.wait(timeout=10)
-            inference_owner=None
+                    owner.kill()
+                    owner.wait(timeout=10)
+        inference_owners.clear()
         if inference_directory is not None:
             inference_directory.cleanup()
             inference_directory=None
@@ -1360,34 +1369,51 @@ def main():
         if not actor_script.is_file():
             raise ValueError("Frozen Bees runtime lacks the isolated actor.")
         cpu_budget=job["cpu_quota"]
-        nonlocal inference_owner, inference_directory
+        nonlocal inference_directory, overflow_route
         actor_device=job["device"] if job.get("inference_device") in ("learner","separate") else "cpu"
-        shared_gpu = actor_device == "cuda" and collectors > 1
+        shared_gpu = actor_device == "cuda" and (collectors > 1 or overflow_enabled)
         threads=1 if actor_device=="cuda" else min(64,max(1,cpu_budget//(2*collectors)))
         if shared_gpu:
             # Only this process receives the local inference GPU. The actor
             # processes keep CPU-only templates and independent Unity managers.
             inference_directory=tempfile.TemporaryDirectory(prefix="bees-infer-",dir="/tmp")
-            directory=Path(inference_directory.name)
-            with (directory/"key").open("xb") as secret:
-                os.chmod(secret.name,0o600)
-                secret.write(secrets.token_bytes(32))
-            owner_env=child_env.copy()
-            owner_env.update(collector_gpu_env)
-            owner_env.update({"OMP_NUM_THREADS":"1","MKL_NUM_THREADS":"1",
-                              "OPENBLAS_NUM_THREADS":"1","BEES_HUB_EVAL_THREADS":"1",
-                              "BEES_LOCAL_INFERENCE_METRICS_PATH":str(root/"inference-live.json")})
-            inference_owner=subprocess.Popen([sys.executable,"-B",
-                str(training_script.with_name("bees_wan_actor_worker.py")),
-                "--local-inference-owner",str(directory)],env=owner_env,
-                cwd=str(training_script.parent),start_new_session=True)
-            deadline=time.monotonic()+90
-            while not (directory/"inference.sock").exists():
-                if inference_owner.poll() is not None or time.monotonic()>=deadline:
-                    raise RuntimeError("Shared Bees GPU inference owner failed to start.")
-                if stopped or observe_stop_marker():
+            directory=Path(inference_directory.name)/"primary"
+            secondary=Path(inference_directory.name)/"overflow"
+
+            def launch_owner(directory, selector, metric_file, borrow=False):
+                directory.mkdir(mode=0o700)
+                with (directory/"key").open("xb") as secret:
+                    os.chmod(secret.name,0o600)
+                    secret.write(secrets.token_bytes(32))
+                owner_env=child_env.copy()
+                owner_env.pop("BEES_LEARNER_GPU_LOCK",None)
+                owner_env.update(selector)
+                owner_env.update({"OMP_NUM_THREADS":"1","MKL_NUM_THREADS":"1",
+                                  "OPENBLAS_NUM_THREADS":"1","BEES_HUB_EVAL_THREADS":"1",
+                                  "BEES_LOCAL_INFERENCE_METRICS_PATH":str(root/metric_file)})
+                if borrow:
+                    owner_env["BEES_INFERENCE_GPU_LOCK"]=str(gpu_lock)
+                    owner_env["BEES_INFERENCE_GPU_MEMORY_FRACTION"]="0.10"
+                owner=subprocess.Popen([sys.executable,"-B",
+                    str(training_script.with_name("bees_wan_actor_worker.py")),
+                    "--local-inference-owner",str(directory)],env=owner_env,
+                    cwd=str(training_script.parent),start_new_session=True)
+                inference_owners.append(owner)
+                deadline=time.monotonic()+90
+                while not (directory/"inference.sock").exists():
+                    if owner.poll() is not None or time.monotonic()>=deadline:
+                        raise RuntimeError("Shared Bees GPU inference owner failed to start.")
+                    if stopped or observe_stop_marker():
+                        return False
+                    time.sleep(0.1)
+                return True
+            if not launch_owner(directory,collector_gpu_env,"inference-live.json"):
+                return
+            if overflow_enabled:
+                overflow_route=root/"inference-route"
+                overflow_route.write_text("0\n",encoding="ascii")
+                if not launch_owner(secondary,learner_gpu_env,"overflow-inference-live.json",borrow=True):
                     return
-                time.sleep(0.1)
             actor_device="cpu"
         per,remainder=divmod(job["num_envs"],collectors)
         for index in range(collectors):
@@ -1406,7 +1432,11 @@ def main():
                 actor_env.update(collector_gpu_env)
             if shared_gpu:
                 actor_env["BEES_LOCAL_INFERENCE_DIRECTORY"]=str(directory)
-            for key in (ROOT_ENV,JOB_ENV,"BEES_HUB_CHECKPOINT_EVALUATION",
+                if overflow_enabled:
+                    actor_env.update({"BEES_LOCAL_INFERENCE_OVERFLOW":str(secondary),
+                        "BEES_LOCAL_INFERENCE_ROUTE":str(overflow_route),
+                        "BEES_LOCAL_INFERENCE_COLLECTOR_INDEX":str(index)})
+            for key in (ROOT_ENV,JOB_ENV,"BEES_HUB_CHECKPOINT_EVALUATION","BEES_LEARNER_GPU_LOCK",
                         "BEES_HUB_WAN_STATUS_PATH","BEES_HUB_WAN_JOB_ID"):
                 actor_env.pop(key,None)
             actor_root=episode_root/f"collector-{index}"
@@ -1633,6 +1663,73 @@ def main():
             return
         set_count(count+increment,"measured learner throughput and memory headroom")
 
+    def adapt_gpu_placement():
+        # Coordinate with the population search: never attribute a simultaneous
+        # Unity resize to a change in GPU placement.
+        if overflow_route is None:
+            return
+        state=gpu_trial
+        now=time.monotonic()
+        ratio=leased_vram_ratio([leased_pcis[0]])
+        def route(count,reason):
+            temp=overflow_route.with_suffix(".tmp")
+            temp.write_text(str(count)+"\n",encoding="ascii")
+            os.replace(temp,overflow_route)
+            state.update(count=count,sample=None,deadline=now+30)
+            print(f"[Bees GPU placement] overflow_collectors={count}: {reason}",flush=True)
+
+        if ratio is None or ratio>=0.85:
+            if state["count"]:
+                route(0,"learner VRAM headroom unavailable")
+                state.update(best_count=0,best_rate=None,best_cost=None,
+                             settled=True,retry_at=now+1800)
+            return
+        if not adaptive_state["settled"] or adaptive_state["planned_targets"] is not None:
+            state["sample"]=None
+            return
+        if state["settled"]:
+            if now<state["retry_at"]:
+                return
+            # Re-establish the dedicated-only baseline at the new topology.
+            if state["count"]:
+                route(0,"re-establish baseline")
+            state.update(best_count=0,best_rate=None,best_cost=None,settled=False,sample=None)
+        if now<state["deadline"]:
+            return
+        ppo=progress._live_sample("ppo-live")
+        if ppo is None:
+            return
+        sample=(now,progress.steps,ppo["updates"],ppo["total_minibatches"],ppo["total_seconds"])
+        if state["sample"] is None:
+            state["sample"]=sample
+            return
+        previous=state["sample"]
+        elapsed=now-previous[0]
+        # Compare only complete PPO windows, including learner consumption.
+        if elapsed<120 or sample[2]-previous[2]<2:
+            return
+        minibatches=sample[3]-previous[3]
+        busy=sample[4]-previous[4]
+        rate=(sample[1]-previous[1])/elapsed
+        if minibatches<=0 or busy<=0 or rate<=0:
+            state["sample"]=sample
+            return
+        cost=busy/minibatches
+        state["sample"]=None
+        print(f"[Bees GPU placement] count={state['count']} learner_sps={rate:.2f} "
+              f"ppo_seconds_per_minibatch={cost:.6f} learner_vram={ratio:.1%}",flush=True)
+        best=state["best_rate"]
+        if best is not None and (rate<best*1.05 or cost>state["best_cost"]*1.05):
+            route(state["best_count"],"trial failed throughput/PPO protection")
+            state.update(settled=True,retry_at=now+1800)
+            return
+        state.update(best_count=state["count"],best_rate=rate,
+                     best_cost=cost if state["best_cost"] is None else min(cost,state["best_cost"]))
+        if state["count"]>=collectors or ratio>=0.60:
+            state.update(settled=True,retry_at=now+1800)
+            return
+        route(state["count"]+1,"measure marginal learner-GPU inference capacity")
+
     def evaluation_stop_identity():
         if schedule is None:
             return None
@@ -1731,7 +1828,7 @@ def main():
             if not stopped:
                 observe_stop_marker()
                 if not stopped:
-                    if inference_owner is not None and inference_owner.poll() is not None:
+                    if any(owner.poll() is not None for owner in inference_owners):
                         raise RuntimeError("Shared Bees GPU inference owner exited before the learner.")
                     for process, _, _ in local_workers:
                         if process is not None and process.poll() is not None:
@@ -1747,7 +1844,11 @@ def main():
             else:
                 telemetry_error = False
                 if not stopped:
-                    adapt_environments()
+                    # Finish a GPU placement trial before reopening the
+                    # population search, so both optimizers remain identifiable.
+                    if gpu_trial["count"]==gpu_trial["best_count"] or gpu_trial["settled"]:
+                        adapt_environments()
+                    adapt_gpu_placement()
             time.sleep(5)
         progress.training_finished_at=time.monotonic()
         close_local_workers()
