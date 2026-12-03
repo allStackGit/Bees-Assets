@@ -210,7 +210,7 @@ def inspect_job(filename: Path) -> dict:
         not 1 <= job["envs"] <= 64 or
         not 1 <= job["torch_threads"] <= 64 or
         job["torch_threads"] > job["envs"] or
-        type(job["slot"]) is not int or not 0 <= job["slot"] <= 7
+        type(job["slot"]) is not int or not 0 <= job["slot"] <= 63
     ):
         raise ValueError("Bees remote simulation budget or output root changed.")
     if adaptive and (type(job["cpu_quota"]) is not int or job["cpu_quota"] < job["envs"] or
