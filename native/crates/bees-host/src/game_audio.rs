@@ -297,6 +297,7 @@ pub struct NativeGameAudio {
     // UI-only WarpGate opening/looping clips, bound to the actual
     // CombatWorld gate lifetime. Never stored in a policy/checkpoint.
     seen_warp_gates: HashMap<i64, u64>,
+    warp_audio_frame: u64,
     warp_gate_openings: HashMap<i64, Sink>,
     warp_gate_loops: HashMap<i64, Sink>,
     paused: bool,
@@ -341,6 +342,7 @@ impl NativeGameAudio {
             current_episode: None, last_tick: None,
             seen_projectiles: HashMap::new(),
             seen_warp_gates: HashMap::new(),
+            warp_audio_frame: 0,
             warp_gate_openings: HashMap::new(),
             warp_gate_loops: HashMap::new(),
             paused: false, muted: false,
@@ -818,9 +820,9 @@ impl NativeGameAudio {
         Some(sink)
     }
 
-    fn sync_warp_gate(&mut self, gate_id: i64, elapsed: f32, ready: bool, tick: u64) {
+    fn sync_warp_gate(&mut self, gate_id: i64, elapsed: f32, ready: bool) {
         if !elapsed.is_finite() || elapsed < 0.0 { return; }
-        let first_seen = self.seen_warp_gates.insert(gate_id, tick).is_none();
+        let first_seen = self.seen_warp_gates.insert(gate_id, self.warp_audio_frame).is_none();
         if ready {
             if let Some(starting) = self.warp_gate_openings.remove(&gate_id) {
                 starting.stop();
@@ -856,24 +858,26 @@ impl NativeGameAudio {
     /// Any gate that died, deactivated, became hidden, or left the camera
     /// stops playback. Reuse the per-episode ID map instead of allocating
     /// a new set of visible gates every presentation frame.
-    fn finish_warp_gate_audio(&mut self, tick: u64) {
+    fn finish_warp_gate_audio(&mut self) {
+        let frame = self.warp_audio_frame;
         let seen = &self.seen_warp_gates;
         let before = self.warp_gate_openings.len() + self.warp_gate_loops.len();
         self.warp_gate_openings.retain(|id, sink| {
-            if seen.get(id) == Some(&tick) { true } else {
+            if seen.get(id) == Some(&frame) { true } else {
                 sink.stop();
                 false
             }
         });
         self.warp_gate_loops.retain(|id, sink| {
-            if seen.get(id) == Some(&tick) { true } else {
+            if seen.get(id) == Some(&frame) { true } else {
                 sink.stop();
                 false
             }
         });
         self.measurements.warp_gate_voices_stopped += (before -
             self.warp_gate_openings.len() - self.warp_gate_loops.len()) as u64;
-        self.seen_warp_gates.retain(|_, last| *last == tick);
+        self.seen_warp_gates.retain(|_, last| *last == frame);
+        self.warp_audio_frame = frame.wrapping_add(1);
     }
 
     fn reset_warp_gate_audio(&mut self) {
@@ -901,7 +905,9 @@ impl NativeGameAudio {
             self.last_tick = None;
             self.seen_projectiles.clear();
         }
-        if self.last_tick.is_some_and(|previous| tick <= previous) { return; }
+        if self.last_tick.is_some_and(|previous| tick < previous) { return; }
+        self.observe_remote_warp_gates(state, visible);
+        if self.last_tick == Some(tick) { return; }
         let first_snapshot = self.last_tick.is_none();
         if let Some(previous) = self.last_tick {
             self.measurements.missed_visualized_ticks +=
@@ -1000,6 +1006,9 @@ impl NativeGameAudio {
         for cue in effects[..effects_len].iter().flatten().copied() {
             self.play_cue(cue);
         }
+    }
+
+    fn observe_remote_warp_gates(&mut self, state: &Value, visible: Aabb) {
         // Ship records were filtered by the host's fog and the player's
         // current viewport. A hidden or retired gate cannot keep an
         // unauthorized local loop playing after its physical session ends.
@@ -1015,9 +1024,9 @@ impl NativeGameAudio {
                 !elapsed.is_finite() || elapsed < 0.0 ||
                 !on_screen(visible, Vec2::new(x as f32, y as f32))
             { continue; }
-            self.sync_warp_gate(id, elapsed as f32, variant == 1, tick);
+            self.sync_warp_gate(id, elapsed as f32, variant == 1);
         }
-        self.finish_warp_gate_audio(tick);
+        self.finish_warp_gate_audio();
     }
 
     /// Presentation-only projection of current canonical physical events.
@@ -1044,6 +1053,7 @@ impl NativeGameAudio {
             self.last_tick = None;
             self.seen_projectiles.clear();
         }
+        self.observe_local_warp_gates(combat, visible);
         if self.last_tick == Some(tick) { return; }
         // A client attaching to an already-running Level must not sound
         // every currently airborne projectile as a newly fired weapon.
@@ -1171,6 +1181,9 @@ impl NativeGameAudio {
         for cue in new_effects[..new_effects_len].iter().flatten().copied() {
             self.play_cue(cue);
         }
+    }
+
+    fn observe_local_warp_gates(&mut self, combat: &CombatWorld, visible: Aabb) {
         // Query only the two physical WarpGate registries, not every
         // deployed ship. This remains client-only presentation cost;
         // headless simulation and PPO never iterate audio state.
@@ -1182,10 +1195,9 @@ impl NativeGameAudio {
             if on_screen(visible, position) {
                 self.sync_warp_gate(
                     gate_id, elapsed, combat.game_warp_gate_ready(gate_id),
-                    tick,
                 );
             }
         }
-        self.finish_warp_gate_audio(tick);
+        self.finish_warp_gate_audio();
     }
 }

@@ -214,11 +214,12 @@ impl CombatWorld {
             .is_some_and(|session| session.waiting.insert(ship_id))
     }
 
-    /// Read-only source opening clock. An inactive or destroyed WarpGate
-    /// uses its original still sprite, not a renderer-owned game timer.
+    /// Total elapsed animation time for the original opening and looping
+    /// audio clips. The live gate and its readiness still use the opening clock.
     pub fn game_warp_gate_animation_elapsed(&self, gate_id: i64) -> Option<f32> {
         self.game_warp_gate_position(gate_id)?;
-        self.game_warp_gate_sessions.get(&gate_id).map(|session| session.elapsed)
+        self.game_warp_gate_sessions.get(&gate_id)
+            .map(|session| session.elapsed + session.ready_loop_elapsed)
     }
 
     pub fn game_warp_gate_animation_phase(&self, gate_id: i64) -> Option<(u8, f32)> {

@@ -3842,7 +3842,7 @@ pub fn connect_remote_with_trust(
         audio.load_preferences(path.to_path_buf());
     }
     let mut soundtrack_paused=false;
-    let mut last_audio_snapshot:Option<(u64,u64,u64)>=None;
+    let mut last_audio_snapshot: Option<((u64, u64, u64), Aabb)> = None;
     let mut camera:Option<NativeCamera>=None;
     let mut current_episode=(0_u64,0_u64);
     let mut selected:Vec<i64>=Vec::new();
@@ -4617,21 +4617,23 @@ pub fn connect_remote_with_trust(
                     .filter_map(|squad| squad["owner"]["squad_id"].as_i64()));
             }
             let key=(episode.0,episode.1,state["tick"].as_u64().unwrap_or(0));
-            if last_audio_snapshot != Some(key) {
-                if let Some(cam)=camera {
+            if let Some(cam) = camera {
+                // Sustained sounds follow the actual viewport even when
+                // the camera moves between two authoritative snapshots.
+                let visible = Aabb {
+                    min: cam.screen_to_world(0.0, HEIGHT as f32, FIELD, HEIGHT),
+                    max: cam.screen_to_world(FIELD as f32, 0.0, FIELD, HEIGHT),
+                };
+                if last_audio_snapshot.map(|(previous, _)| previous) != Some(key) {
                     let location: Option<NativeMusicLocation> =
                         serde_json::from_value(state["music_location"].clone())
                             .ok().flatten();
                     audio.select_location(location);
-                    // Sounds are bounded to the actual player viewport,
-                    // even when more map geometry is authorized by fog.
-                    let visible=Aabb {
-                        min:cam.screen_to_world(0.0,HEIGHT as f32,FIELD,HEIGHT),
-                        max:cam.screen_to_world(FIELD as f32,0.0,FIELD,HEIGHT),
-                    };
-                    audio.observe_remote(state,visible);
                 }
-                last_audio_snapshot=Some(key);
+                if last_audio_snapshot != Some((key, visible)) {
+                    audio.observe_remote(state, visible);
+                    last_audio_snapshot = Some((key, visible));
+                }
             }
         }
         audio.set_level_intro_ambience(level_intro_visible);

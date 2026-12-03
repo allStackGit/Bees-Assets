@@ -3654,9 +3654,8 @@ fn current_state(
             ]),
             "animation_variant": animation.map(|(variant, _)| variant),
             "animation_seconds": animation.map(|(_, seconds)| seconds),
-            // The looping sprite intentionally follows the Level clock,
-            // while WarpGate sound must resume at the physical gate's own
-            // opening/ready timeline after a remote peer joins mid-battle.
+            // The audio wire timeline includes the opening; the sprite
+            // timeline restarts when the physical gate reaches its loop.
             "warp_audio_elapsed_seconds": if ship.ship_type == bees_sim::combat_world::WARP_GATE_TYPE {
                 view.combat.game_warp_gate_animation_elapsed(ship.entity_id)
             } else { None },
