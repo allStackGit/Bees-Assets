@@ -2137,6 +2137,7 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
     import numpy as np
     from mlagents.trainers.trainer.rl_trainer import RLTrainer
     from mlagents.trainers.trajectory import ObsUtil
+    from bees_hub_live_metrics import learner_gpu_priority
 
     batch_started = time.perf_counter()
     prepare_started = batch_started
@@ -2150,32 +2151,36 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
                 ObsUtil.from_buffer(merged, 1)[0],
                 (BEES_OBSERVATION_SIZE,),
             )
-        if trainer.is_training:
-            actor_vector = (
-                trainer.policy.actor.network_body
-                .observation_encoder.vector_input
-            )
-            critic_vector = (
-                trainer.optimizer.critic.network_body
-                .observation_encoder.vector_input
-            )
-            for vector, stage in (
-                (actor_vector, "trajectory.normalization.actor"),
-                (critic_vector, "trajectory.normalization.critic"),
-            ):
-                with learner_stage(stage):
-                    normalizer = vector.normalizer
-                    values = current_observations_cpu
-                    if normalizer is not None:
-                        values = values.to(
-                            device=normalizer.running_mean.device,
-                            dtype=normalizer.running_mean.dtype,
-                        )
-                    vector.update_normalization(values)
+        # The batched preparation path bypasses the stock optimizer's
+        # get_trajectory_and_baseline_value_estimates wrapper. Take the
+        # same learner-priority lock around its actual GPU work.
+        with learner_gpu_priority():
+            if trainer.is_training:
+                actor_vector = (
+                    trainer.policy.actor.network_body
+                    .observation_encoder.vector_input
+                )
+                critic_vector = (
+                    trainer.optimizer.critic.network_body
+                    .observation_encoder.vector_input
+                )
+                for vector, stage in (
+                    (actor_vector, "trajectory.normalization.actor"),
+                    (critic_vector, "trajectory.normalization.critic"),
+                ):
+                    with learner_stage(stage):
+                        normalizer = vector.normalizer
+                        values = current_observations_cpu
+                        if normalizer is not None:
+                            values = values.to(
+                                device=normalizer.running_mean.device,
+                                dtype=normalizer.running_mean.dtype,
+                            )
+                        vector.update_normalization(values)
     prepare_seconds = time.perf_counter() - prepare_started
 
     evaluate_started = time.perf_counter()
-    with learner_stage("trajectory.value_evaluation"):
+    with learner_gpu_priority(), learner_stage("trajectory.value_evaluation"):
         values, baselines, next_values = _evaluate_poca_trajectory_batch(
             trainer,
             merged,
