@@ -5811,19 +5811,43 @@ fn run_import_unity_fleet_history(
     ).transpose()?;
     let mut resume = battle_catalog::CampaignProgress::default();
     catalog.seed_unity_resume(&mut resume, side, opening.as_ref())?;
+    let source = unity_fleet_progress::FleetImportSource::read(fleet, squads, restore_owned)?;
+    let committed = unity_fleet_progress::FleetBaseline::read(output)?;
+    if let Some(committed) = &committed {
+        committed.validate(catalog.campaign_id.as_deref()
+            .ok_or_else(|| invalid("Unity fleet history requires a campaign catalog"))?)?;
+        if committed.side != side || committed.opening != opening {
+            return Err(invalid("this campaign already has a different Unity fleet baseline").into());
+        }
+        if let Some(prior) = &committed.source {
+            if prior != &source.identity {
+                return Err(invalid("this campaign already has a different Unity fleet baseline").into());
+            }
+            println!("{}", json!({
+                "kind": "native_unity_fleet_history_reused",
+                "campaign_id": catalog.campaign_id,
+                "side": side,
+            }));
+            return Ok(());
+        }
+    } else {
+        catalog.ensure_empty_unity_fleet_destination(output)?;
+    }
     let claimed_squads = catalog.battles.iter().filter_map(|entry| entry.mission.as_ref())
         .filter(|mission| resume.grants_claimed(&mission.id))
         .flat_map(|mission| &mission.victory_squads).map(|grant| grant.saved_squad_id)
         .collect::<HashSet<_>>();
     let mut baseline = unity_fleet_progress::FleetBaseline::from_unity(
-        &catalog, root, fleet, squads, side, restore_owned, &claimed_squads,
+        &catalog, root, source, side, &claimed_squads,
     )?;
     baseline.opening = opening;
-    if let Some(committed) = unity_fleet_progress::FleetBaseline::read(output)? {
+    if let Some(committed) = committed {
+        // Older baselines can still be compared using the same projected
+        // career data. Leave the original immutable file in place.
+        baseline.source = None;
         if committed == baseline { return Ok(()); }
         return Err(invalid("this campaign already has a different Unity fleet baseline").into());
     }
-    catalog.ensure_empty_unity_fleet_destination(output)?;
     let mut projected = catalog.load_progress(output)?;
     projected.seed_unity_fleet(&baseline);
     catalog.seed_unity_resume(&mut projected, side, baseline.opening.as_ref())?;

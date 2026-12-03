@@ -11,9 +11,10 @@ use bees_host::unity_scene_snapshot::{
     NativeSavedShipPlacement, NativeSavedSquadTactics, NativeSquadColorSetting,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::battle_catalog::BattleCatalog;
-use super::unity_library_progress::read_json;
+use super::unity_library_progress::{decode_json, read_json, read_json_bytes};
 use super::{invalid, load_native_fleet_edit_scene, resolve};
 
 const FILE: &str = "unity-fleet-progress.json";
@@ -25,6 +26,8 @@ const MAX_RECORDS: usize = 32768;
 pub(super) struct FleetBaseline {
     pub campaign_id: String,
     pub side: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<FleetImportIdentity>,
     pub fleet: Vec<FleetShip>,
     pub squads: Vec<SquadBaseline>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -35,6 +38,34 @@ pub(super) struct FleetBaseline {
     pub owned_hulls: Vec<ImportedHull>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub created_squad_ids: Vec<i64>,
+}
+
+/// The exact fleet and squad files used to build a committed import.
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FleetImportIdentity {
+    fleet_sha256: [u8; 32],
+    squads_sha256: [u8; 32],
+    restore_owned: bool,
+}
+
+pub(super) struct FleetImportSource {
+    fleet: Vec<u8>,
+    squads: Vec<u8>,
+    pub identity: FleetImportIdentity,
+}
+
+impl FleetImportSource {
+    pub fn read(fleet: &Path, squads: &Path, restore_owned: bool) -> io::Result<Self> {
+        let fleet = read_json_bytes(fleet, LIMIT)?;
+        let squads = read_json_bytes(squads, LIMIT)?;
+        let identity = FleetImportIdentity {
+            fleet_sha256: Sha256::digest(&fleet).into(),
+            squads_sha256: Sha256::digest(&squads).into(),
+            restore_owned,
+        };
+        Ok(Self { fleet, squads, identity })
+    }
 }
 
 #[derive(Debug, PartialEq, Deserialize, Serialize)]
@@ -328,8 +359,8 @@ impl FleetBaseline {
     }
 
     pub fn from_unity(
-        catalog: &BattleCatalog, root: &Path, fleet_file: &Path, squad_file: &Path, side: i32,
-        restore_owned: bool, claimed_squads: &HashSet<i64>,
+        catalog: &BattleCatalog, root: &Path, source: FleetImportSource, side: i32,
+        claimed_squads: &HashSet<i64>,
     ) -> Result<Self, Box<dyn Error>> {
         let campaign = catalog.campaign_id.as_ref()
             .ok_or_else(|| invalid("Unity fleet history requires a campaign catalog"))?;
@@ -339,8 +370,11 @@ impl FleetBaseline {
         {
             return Err(invalid("Unity fleet history must match the catalog's player faction").into());
         }
-        let mut fleet = read_json::<Vec<FleetShip>>(fleet_file, LIMIT)?;
-        let mut squads = read_json::<Vec<SavedSquad>>(squad_file, LIMIT)?;
+        let FleetImportSource { fleet: fleet_bytes, squads: squad_bytes, identity } = source;
+        let mut fleet = decode_json::<Vec<FleetShip>>(&fleet_bytes)?;
+        let mut squads = decode_json::<Vec<SavedSquad>>(&squad_bytes)?;
+        drop((fleet_bytes, squad_bytes));
+        let restore_owned = identity.restore_owned;
         if fleet.len() > MAX_RECORDS || squads.len() > MAX_RECORDS {
             return Err(invalid("Unity fleet history exceeds the supported roster size").into());
         }
@@ -583,7 +617,8 @@ impl FleetBaseline {
         assignments.sort_unstable_by_key(|plan| plan.fleet_id);
         created_squad_ids.sort_unstable();
         let baseline = Self {
-            campaign_id: campaign.clone(), side, fleet, squads: saved, assignments, opening: None,
+            campaign_id: campaign.clone(), side, source: Some(identity),
+            fleet, squads: saved, assignments, opening: None,
             owned_hulls: owned_hulls.into_values().collect(), created_squad_ids,
         };
         baseline.validate(campaign)?;

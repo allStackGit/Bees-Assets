@@ -90,6 +90,10 @@ pub(super) fn valid_commander_name(name: &str) -> bool {
 }
 
 pub(super) fn read_json<T: serde::de::DeserializeOwned>(path: &Path, limit: u64) -> io::Result<T> {
+    decode_json(&read_json_bytes(path, limit)?)
+}
+
+pub(super) fn read_json_bytes(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.file_type().is_file() || metadata.len() > limit {
         return Err(super::invalid("Unity progress input must be a bounded regular file"));
@@ -99,7 +103,11 @@ pub(super) fn read_json<T: serde::de::DeserializeOwned>(path: &Path, limit: u64)
     if bytes.len() as u64 > limit {
         return Err(super::invalid("Unity progress file exceeded its size limit"));
     }
-    let json = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
+    Ok(bytes)
+}
+
+pub(super) fn decode_json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
+    let json = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
     serde_json::from_slice(json).map_err(io::Error::other)
 }
 
