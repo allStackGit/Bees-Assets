@@ -18,6 +18,7 @@ use rustls::ClientConfig;
 use bees_gameplay::campaign_dialogue::{CampaignCue, PlutoFleetPractice};
 use bees_sim::collision::{Aabb, Pose, circle_overlaps_polygon, circles_overlap, polygons_overlap};
 use bees_sim::geometry::Vec2;
+use bees_sim::physics::ShipInputHit;
 use bees_sim::simulation::WorldId;
 use minifb::{Key, KeyRepeat, MouseButton, ScaleMode, Window, WindowOptions};
 use serde_json::{json, Value};
@@ -2323,25 +2324,29 @@ fn hit_with_tolerance<'a>(state: &'a Value, camera: NativeCamera, x: i32, y: i32
         _ => 0.0,
     };
     let mut ship_hit = None;
-    let mut best_ship = (f32::INFINITY, i64::MAX);
+    let mut best_ship = (ShipInputHit::NearHealingZone, f32::INFINITY, i64::MAX);
     for ship in state["ships"].as_array().into_iter().flatten() {
-        if !ship_filter(ship) { continue; }
+        if !ship_filter(ship) || ship["health"].as_i64().is_some_and(|health| health <= 0) { continue; }
         let Some(point) = visual.position(ship, 0, fraction) else { continue };
         let distance = (point - cursor).length_squared();
-        let key = (distance, ship["id"].as_i64().unwrap_or(i64::MAX));
-        if key >= best_ship { continue; }
+        let id = ship["id"].as_i64().unwrap_or(i64::MAX);
+        if (ShipInputHit::Hull, distance, id) >= best_ship { continue; }
         let hit = if matches!(tolerance, HitTolerance::EnemyProximity) {
-            distance <= CONTEXT_ATTACK_RADIUS_SQUARED
+            (distance <= CONTEXT_ATTACK_RADIUS_SQUARED).then_some(ShipInputHit::Hull)
         } else {
             let heading = visual.heading_for(ship, 0, fraction);
-            remote_primary_hull(ship, point, heading)
-                .is_some_and(|hull| hull.overlaps_cursor(cursor, ship_radius)) ||
-                remote_collider_hull(&ship["input_healing_zone"], point, heading)
-                    .is_some_and(|hull| hull.overlaps_cursor(cursor, ship_radius))
+            let hull = remote_primary_hull(ship, point, heading);
+            let healing = remote_collider_hull(&ship["input_healing_zone"], point, heading);
+            ShipInputHit::resolve(ship_radius,
+                |radius| hull.as_ref().is_some_and(|hull| hull.overlaps_cursor(cursor, radius)),
+                |radius| healing.as_ref().is_some_and(|hull| hull.overlaps_cursor(cursor, radius)))
         };
-        if hit {
-            best_ship = key;
-            ship_hit = Some(("ship", ship));
+        if let Some(hit) = hit {
+            let key = (hit, distance, id);
+            if key < best_ship {
+                best_ship = key;
+                ship_hit = Some(("ship", ship));
+            }
         }
     }
     if ship_hit.is_some() || matches!(tolerance, HitTolerance::EnemyProximity) {

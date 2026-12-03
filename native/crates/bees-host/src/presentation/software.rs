@@ -3001,19 +3001,20 @@ impl NativeSoftwareRenderer {
         let point = self.camera.screen_to_world(x, y, self.width, self.height);
         if !self.fog_visible_at(view, point) { return None; }
         let radius = 18.0 / self.camera.pixels_per_unit;
-        let padding = Vec2::new(radius, radius);
-        let bounds = Aabb { min: point - padding, max: point + padding };
-        view.combat.physics().input_ship_ids_overlapping_box(bounds).ok()?
-            .filter_map(|id| {
-                let ship = view.combat.ship(id)?;
-                if ship.vitals.is_dead() { return None; }
-                let position = view.combat.ship_body(id)?.motion.position;
-                let (sx, sy) = self.project(position);
-                let distance_squared = (sx - x).powi(2) + (sy - y).powi(2);
-                Some((distance_squared, id))
+        view.combat.render_ships()
+            .filter_map(|(ship, body)| {
+                let hit = body.input_hit(point, radius)?;
+                if !self.pointer_ship_visible(view, ship.entity_id, body.motion.position) { return None; }
+                let distance = (body.motion.position - point).length_squared();
+                Some((hit, distance, ship.entity_id))
             })
-            .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
-            .map(|(_, id)| id)
+            .min_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)))
+            .map(|(_, _, id)| id)
+    }
+
+    fn pointer_ship_visible(&self, view: &NativeRenderWorldView<'_>, ship_id: i64, position: Vec2) -> bool {
+        view.roster.owning_squad(ship_id).is_some_and(|owner| view.is_local_player_squad(owner)) ||
+            self.fog_visible_at(view, position)
     }
 
     /// Target selection uses cached authored hull overlap, with a small screen
@@ -3044,10 +3045,9 @@ impl NativeSoftwareRenderer {
         }
         let selected_side = self.selection.squads().first()
             .and_then(|owner| view.roster.get(*owner)).map(|squad| squad.side);
-        let id = view.combat.physics().input_ship_ids_overlapping_box(bounds).ok()?
-            .filter_map(|id| {
-                let ship = view.combat.ship(id)?;
-                if ship.vitals.is_dead() || selected_side.is_none() ||
+        let id = view.combat.render_ships()
+            .filter_map(|(ship, body)| {
+                if selected_side.is_none() ||
                     selected_side.is_some_and(|side|
                         if matches!(mode, Mode::Attack | Mode::Circle | Mode::RightSwipe |
                             Mode::LeftSwipe | Mode::InAndOut) {
@@ -3059,9 +3059,10 @@ impl NativeSoftwareRenderer {
                     (mode == Mode::FullRetreat && ship.ship_type != bees_sim::combat_world::WARP_GATE_TYPE) {
                     return None;
                 }
-                let position = view.combat.ship_body(id)?.motion.position;
-                Some(((position - point).length_squared(), id))
-            }).min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))?.1;
+                let hit = body.input_hit(point, radius)?;
+                if !self.pointer_ship_visible(view, ship.entity_id, body.motion.position) { return None; }
+                Some((hit, (body.motion.position - point).length_squared(), ship.entity_id))
+            }).min_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)))?.2;
         match mode {
             Mode::Attack => Some(Action::Attack { target: view.roster.owning_squad(id)? }),
             Mode::Circle => Some(Action::Circle { target: view.roster.owning_squad(id)? }),
@@ -3127,15 +3128,16 @@ impl NativeSoftwareRenderer {
             let distance = (position - point).length_squared();
             let enemy = ship.side != side;
             let nearby = enemy && distance <= tactical_hud::CONTEXT_ATTACK_RADIUS_SQUARED;
-            let hit = body.input_contains_point(point);
-            if !hit && !nearby { continue; }
-            let owned = view.roster.owning_squad(ship.entity_id)
-                .is_some_and(|owner| view.is_local_player_squad(owner));
-            if !owned && !self.fog_visible_at(view, position) { continue; }
+            let hit = body.input_hit(point, 0.0);
+            if hit.is_none() && !nearby { continue; }
+            if !self.pointer_ship_visible(view, ship.entity_id, position) { continue; }
 
             let key = (distance, ship.entity_id);
-            if hit && direct.as_ref().is_none_or(|(best, _)| key < *best) {
-                direct = Some((key, ship));
+            if let Some(hit) = hit {
+                let direct_key = (hit, key);
+                if direct.as_ref().is_none_or(|(best, _)| direct_key < *best) {
+                    direct = Some((direct_key, ship));
+                }
             }
             if nearby && nearby_enemy.is_none_or(|best| key < best) {
                 nearby_enemy = Some(key);

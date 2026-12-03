@@ -401,6 +401,22 @@ impl WorldCollider {
         }
     }
 
+    fn input_overlaps_circle_at_pose(&self, point: Vec2, radius: f32, pose: Pose) -> bool {
+        if radius == 0.0 { return self.contains_point_at_pose(point, pose); }
+        if self.cached_pose == Some(pose) { return self.overlaps_circle(point, radius); }
+        let point = pose.inverse_transform_point(point);
+        match &self.shape {
+            ShipShape::Circle { offset, radius: own } => circles_overlap(point, radius, *offset, *own),
+            ShipShape::Box { offset, half_extents } => {
+                let delta = point - *offset;
+                let x = (delta.x.abs() - half_extents.x).max(0.0);
+                let y = (delta.y.abs() - half_extents.y).max(0.0);
+                x * x + y * y <= radius * radius
+            }
+            ShipShape::Polygon(vertices) => circle_overlaps_polygon(point, radius, vertices),
+        }
+    }
+
     /// Unity HiveMindVision.CanSee uses Collider2D.ClosestPoint, not a
     /// target-center approximation. The cached broadphase AABB can cheaply
     /// reject targets beyond range, without changing the exact test for
@@ -525,6 +541,25 @@ impl WorldCollider {
     }
 }
 
+/// Cursor hit precedence shared by the live renderer and the LAN receiver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ShipInputHit {
+    Hull,
+    HealingZone,
+    NearHull,
+    NearHealingZone,
+}
+
+impl ShipInputHit {
+    pub fn resolve(radius: f32, hull: impl Fn(f32) -> bool, healing: impl Fn(f32) -> bool) -> Option<Self> {
+        if hull(0.0) { Some(Self::Hull) }
+        else if healing(0.0) { Some(Self::HealingZone) }
+        else if radius > 0.0 && hull(radius) { Some(Self::NearHull) }
+        else if radius > 0.0 && healing(radius) { Some(Self::NearHealingZone) }
+        else { None }
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ShipBody {
     pub id: i64,
@@ -585,10 +620,14 @@ impl ShipBody {
     }
 
     pub fn input_contains_point(&self, point: Vec2) -> bool {
-        if !self.active || !point.is_finite() { return false; }
+        self.input_hit(point, 0.0).is_some()
+    }
+
+    pub fn input_hit(&self, point: Vec2, radius: f32) -> Option<ShipInputHit> {
+        if !self.active || !point.is_finite() || !radius.is_finite() || radius < 0.0 { return None; }
         let pose = Pose { position: self.motion.position, rotation_degrees: self.motion.rotation_degrees };
-        self.collider.contains_point_at_pose(point, pose) ||
-            self.healing_zone.as_ref().is_some_and(|zone| zone.contains_point_at_pose(point, pose))
+        ShipInputHit::resolve(radius, |range| self.collider.input_overlaps_circle_at_pose(point, range, pose),
+            |range| self.healing_zone.as_ref().is_some_and(|zone| zone.input_overlaps_circle_at_pose(point, range, pose)))
     }
 
     pub(crate) fn primary_contains_point(&self, point: Vec2) -> bool {
