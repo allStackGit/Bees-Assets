@@ -4,6 +4,8 @@ using Assets.Scripts.Server;
 using Assets.Scripts.Settings;
 using Assets.Scripts.UI_Components;
 using System.Collections.Generic;
+using System.IO;
+using Newtonsoft.Json.Linq;
 using UnityEngine;
 
 namespace Assets.Scripts
@@ -89,6 +91,46 @@ namespace Assets.Scripts
             return true;
         }
 
+        // Only a dedicated standalone training player may consume packaged settings.
+        // The build's complete player-tree digest also pins this file.
+        private static string TrainingSettingsPath => Path.Combine(
+            Path.GetDirectoryName(Application.dataPath), "bees-training-settings.json");
+
+        private static bool HasPackagedTrainingSettings =>
+            !Application.isEditor &&
+            global::RlOneVsOneTrainingBootstrap.IsDedicatedTrainingRuntime &&
+            File.Exists(TrainingSettingsPath);
+
+        internal static bool TryLoadPackagedTrainingSettings()
+        {
+            if (!HasPackagedTrainingSettings) return false;
+            if (AreAllSettingsLoaded) return true;
+            string filename = TrainingSettingsPath;
+            if (new FileInfo(filename).Length > 8 * 1024 * 1024)
+                throw new System.InvalidOperationException("Packaged training settings exceed 8 MiB.");
+            JObject snapshot = JObject.Parse(File.ReadAllText(filename));
+            if (snapshot.Value<int>("schema_version") != 1 ||
+                snapshot.Value<int>("settings_version") != Version ||
+                snapshot.Value<string>("user_id") != "0" ||
+                !(snapshot["settings"] is JObject settings) ||
+                !(settings["configuration"] is JObject configuration) ||
+                !(settings["starting-settings"] is JObject starting) ||
+                !(settings["ship-stats"] is JArray ships) || ships.Count == 0)
+                throw new System.InvalidOperationException("Packaged training settings are incomplete or incompatible.");
+            var shipInfo = new ShipStats(ships.ToString(Newtonsoft.Json.Formatting.None));
+            var config = new Configuration(configuration.ToString(Newtonsoft.Json.Formatting.None));
+            var startingSettings = new StartingSettings(starting.ToString(Newtonsoft.Json.Formatting.None));
+            if (config.IsDeadVersion || config.RotationMultiplier <= 0 ||
+                config.TimeScale <= 0 || config.BeeSide == config.HumanSide ||
+                shipInfo.ShipStatsList.Count == 0)
+                throw new System.InvalidOperationException("Packaged training settings are invalid for combat.");
+            ShipInfo = shipInfo;
+            Configuration = config;
+            StartingSettings = startingSettings;
+            Debug.Log("[Bees training] Loaded packaged version " + Version + " settings; no gameplay server connection required.");
+            return true;
+        }
+
         private static Socket _socket;
         public static Socket Socket
         {
@@ -96,6 +138,11 @@ namespace Assets.Scripts
             {
                 if (_socket == null)
                 {
+                    if (HasPackagedTrainingSettings)
+                    {
+                        _socket = Assets.Scripts.Server.Socket.CreateOfflineTrainingSocket();
+                        return _socket;
+                    }
 #if UNITY_EDITOR
                     // The Editor always uses the local test-mode BeesServer. Test mode deliberately
                     // does not require Steam authentication and shares the normal development port.

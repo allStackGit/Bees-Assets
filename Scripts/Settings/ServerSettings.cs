@@ -18,12 +18,19 @@ namespace Assets.Scripts.Settings
         public ulong UserId = 0;
         private SettingsRequest _request = null;
 
-        public ServerSettings(string name, ulong userId)
+        public ServerSettings(string name, ulong userId, bool fetch = true)
         {
             Name = name;
             UserId = userId;
-            Fetch();
+            if (fetch) Fetch();
         }
+
+        protected void LoadOfflineContents(string contents)
+        {
+            ProcessData(contents);
+            IsLoaded = true;
+        }
+
         protected virtual void ProcessData(string contents)
         {
 

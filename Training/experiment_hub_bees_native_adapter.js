@@ -403,6 +403,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
         executable:docker?'/opt/bees-venv/bin/python':python,
         cwd:docker?artifacts:project,stop_policy:'interrupt-main',
         ...(docker?{docker}:{}),
+        offline_training_settings:fs.existsSync(path.join(path.dirname(worker),'bees-training-settings.json')),
         checkpoint_stop_file(context) {
             return path.join(jobPath(artifacts,context),'stop.request');
         },

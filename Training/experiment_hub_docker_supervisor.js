@@ -574,11 +574,11 @@ class DockerSupervisor {
             continuation_of_job_id:job.continuation_of_job_id||null,
             container_name:name,container_id:null,
             image_id:imageId,cpus:invocation.cpus,ram_mb:invocation.ram_mb,
-            // Dedicated Bees Unity scenes fetch authoritative server settings
-            // before disabling their gameplay socket. Bridge networking permits
-            // that bootstrap without exposing host listeners or GPU devices.
-            // WAN learners retain their existing explicitly approved host mode.
-            network_mode:remoteNetwork?'host':job.project_id==='bees_native'?'bridge':'none',
+            // New Bees releases include the immutable startup settings.
+            // Older releases still need the bridge for their server bootstrap.
+            // WAN learners retain the explicitly approved host mode.
+            network_mode:remoteNetwork?'host':
+                bees&&!this.adapters[job.project_id].offline_training_settings?'bridge':'none',
             mounts:d.mounts.map(m=>[m.host,m.target,m.readonly]),
             user:d.uid+':'+d.gid,env,
             ...(bees?{pids_limit:Math.max(4096,1024+256*envs)}:{}),

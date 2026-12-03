@@ -77,7 +77,7 @@ namespace Assets.Scripts.Server
         {
         }
 
-        internal Socket(int port, string hostname, bool useWebSocketSharp, string websocketUrl, bool secured)
+        internal Socket(int port, string hostname, bool useWebSocketSharp, string websocketUrl, bool secured, bool connect = true)
         {
             ConfigData.Stopwatch = System.Diagnostics.Stopwatch.StartNew();
             _hostname = hostname;
@@ -86,7 +86,13 @@ namespace Assets.Scripts.Server
             _websocketURL = websocketUrl;
             IsSecured = secured;
             Protocol = secured ? "wss" : "ws";
-            MakeSocket();
+            KeepClosed = !connect;
+            if (connect) MakeSocket();
+        }
+
+        internal static Socket CreateOfflineTrainingSocket()
+        {
+            return new Socket(0, "", false, "", secured: false, connect: false);
         }
 
         public async void MakeSocket()

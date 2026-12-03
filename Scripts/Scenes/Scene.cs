@@ -69,6 +69,21 @@ namespace Assets.Scripts.Scenes
                     QualitySettings.vSyncCount = 1;
                 }
             }
+            try
+            {
+                if (ConfigData.TryLoadPackagedTrainingSettings())
+                {
+                    _dedicatedTrainingSocketDisabled = true;
+                    return;
+                }
+            }
+            catch (Exception error)
+            {
+                Debug.LogError("[Bees training] Cannot load packaged settings: " + error);
+                Application.Quit(1);
+                enabled = false;
+                return;
+            }
             InvokeRepeating(nameof(LoadSettingsWhenOpen), .1f, .1f);
             SocketTimer = new Timer(.1f, ConfigData.Socket.Update);
             // Request deadlines can differ per request and the configured default is not known

@@ -83,6 +83,11 @@ namespace Assets.Scripts.Settings
         {
         }
 
+        internal Configuration(string contents) : base("configuration", 0, fetch: false)
+        {
+            LoadOfflineContents(contents);
+        }
+
         protected override void ProcessData(string contents)
         {
             JObject settings = JObject.Parse(contents);

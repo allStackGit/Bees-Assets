@@ -11,6 +11,11 @@ namespace Assets.Scripts.Settings
         {
         }
 
+        internal ShipStats(string contents) : base("ship-stats", 0, fetch: false)
+        {
+            LoadOfflineContents(contents);
+        }
+
         protected override void ProcessData(string contents)
         {
             JArray ships = JArray.Parse(contents);

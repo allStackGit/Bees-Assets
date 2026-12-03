@@ -20,6 +20,11 @@ namespace Assets.Scripts.Settings
         {
         }
 
+        internal StartingSettings(string contents) : base("starting-settings", 0, fetch: false)
+        {
+            LoadOfflineContents(contents);
+        }
+
         protected override void ProcessData(string contents)
         {
             JObject settings = JObject.Parse(contents);

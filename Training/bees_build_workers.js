@@ -46,6 +46,7 @@ function usage() {
         'Usage: node Training/bees_build_workers.js [--platform linux|windows|both]',
         '       [--unity-editor /absolute/path/to/Editor/Unity] [--python EXECUTABLE]',
         '       [--install-root /absolute/worker/install/root] [--activate]',
+        '       [--settings-snapshot /absolute/bees-training-settings.json]',
         '       [--inventory /absolute/private/machines.json] [--machine ID]...',
         '       [--apply] [--activate]',
         '',
@@ -54,6 +55,8 @@ function usage() {
         'experiment, checkpoint, remote worker or active release is modified.',
         'The Windows target requires Windows Build Support installed in Unity.',
         'Every build also packages the exact matching Bees Python learner/actor runtime.',
+        'Dedicated releases require a frozen global settings snapshot. Capture it explicitly',
+        'with Training/bees_capture_training_settings.js; subsequent builds reuse it.',
         'With --install-root, verifies and installs the host-platform player locally.',
         'Only an explicit --activate selects it for future Hub agent starts.',
         'With --inventory, builds then previews distribution to selected machines.',
@@ -66,7 +69,8 @@ function usage() {
 
 function options(argv) {
     const result = { platform: 'linux', editor: '', python: '', installRoot: '',
-        inventory: '', machines: [], apply: false, activate: false };
+        inventory: '', machines: [], apply: false, activate: false,
+        settingsSnapshot: path.join(paths.beesRoot,'TrainingSettings','bees-training-settings.json') };
     for (let i = 0; i < argv.length; i++) {
         if (argv[i] === '-h' || argv[i] === '--help') return { help: true };
         const name = argv[i], value = argv[i + 1];
@@ -83,6 +87,9 @@ function options(argv) {
         } else if (name === '--install-root' && value) {
             if (!path.isAbsolute(value)) throw Error('--install-root must be an absolute path.');
             result.installRoot = path.resolve(value);
+        } else if (name === '--settings-snapshot' && value) {
+            if(!path.isAbsolute(value))throw Error('--settings-snapshot must be absolute.');
+            result.settingsSnapshot=path.resolve(value);
         } else if (name === '--inventory' && value) {
             if (!path.isAbsolute(value)) throw Error('--inventory must be an absolute path.');
             result.inventory = path.resolve(value);
@@ -269,6 +276,9 @@ async function build(argv = process.argv.slice(2)) {
     if (arg.inventory && process.platform !== 'linux')
         throw Error('Remote Unity distribution from the build command requires a Linux SSH operator host.');
     const version = projectVersion();
+    const {readSnapshot}=require('./bees_capture_training_settings');
+    const settings=readSnapshot(arg.settingsSnapshot,paths.assetsRoot);
+    console.log('Frozen training settings: '+crypto.createHash('sha256').update(settings).digest('hex'));
     const editor = resolveUnityEditor({ unityEditor: arg.editor });
     const python = arg.python
         ? resolveCommand(arg.python)
@@ -313,6 +323,7 @@ async function build(argv = process.argv.slice(2)) {
             editor, target.method, folder, target.entrypoint,
             buildId + '-' + target.folder.toLowerCase() + '.log',
         );
+        fs.writeFileSync(path.join(folder,'bees-training-settings.json'),settings,{flag:'wx'});
         const archive = path.join(root, target.archive);
         const entrypoint=path.join(folder,target.entrypoint);
         // Reject redirected/native build content before the ZIP packager can
