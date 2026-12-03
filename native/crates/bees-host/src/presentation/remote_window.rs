@@ -258,9 +258,13 @@ struct WireCounts {
     fog_source_texture_pixels: u64,
 }
 
-/// The existing native source-art renderer, reused for authenticated
-/// remote snapshots. Its framebuffer is composited behind remote HUD
-/// controls; it never creates CombatWorld, ShipVitals or any gameplay actor.
+struct DisplayedProjectile {
+    pose: Pose,
+    attached: bool,
+    beam_half_extents: Option<Vec2>,
+}
+
+/// Source artwork and attachment poses for the authenticated remote view.
 struct RemoteArtwork {
     raster: NativeSoftwareRenderer,
     ships: HashSet<i64>,
@@ -302,7 +306,12 @@ impl RemoteArtwork {
             }))));
     }
 
-    fn projectile_pose(&self, shot: &Value, visual: &RemoteVisual, fraction: f32) -> Option<(Pose, bool)> {
+    fn projectile_pose(&self, shot: &Value, visual: &RemoteVisual, fraction: f32) -> Option<DisplayedProjectile> {
+        if let Some(beam) = visual.beam_geometry(shot, fraction) {
+            return Some(DisplayedProjectile {
+                pose: beam.pose(), attached: false, beam_half_extents: Some(beam.half_extents),
+            });
+        }
         let rotation = visual.heading_for(shot, 1, fraction);
         if let Some(attachment) = shot.get("bomb_attachment") {
             let attached = attachment["ship_id"].as_i64()
@@ -314,11 +323,17 @@ impl RemoteArtwork {
                     let rotation_degrees = attachment["rotation"].as_f64()
                         .map(|local| target.rotation_degrees + local as f32)
                         .filter(|value| value.is_finite()).unwrap_or(rotation);
-                    return Some((Pose { position, rotation_degrees }, true));
+                    return Some(DisplayedProjectile {
+                        pose: Pose { position, rotation_degrees }, attached: true, beam_half_extents: None,
+                    });
                 }
             }
         }
-        Some((Pose { position: visual.position(shot, 1, fraction)?, rotation_degrees: rotation }, false))
+        Some(DisplayedProjectile {
+            pose: Pose { position: visual.position(shot, 1, fraction)?, rotation_degrees: rotation },
+            attached: false,
+            beam_half_extents: None,
+        })
     }
 
     /// One draw pass over currently authenticated, fog-filtered entities.
@@ -451,7 +466,7 @@ impl RemoteArtwork {
         stats.obstacle_debris_sprite_draws += pieces.saturating_sub(culled) as u64;
         stats.obstacle_debris_culled += culled as u64;
         for shot in state["projectiles"].as_array().into_iter().flatten() {
-            let (Some(id), Some(kind), Some((pose, attached))) = (
+            let (Some(id), Some(kind), Some(displayed)) = (
                 shot["id"].as_i64(),
                 shot["type"].as_u64().and_then(|kind| u8::try_from(kind).ok()),
                 self.projectile_pose(shot, visual, fraction),
@@ -466,14 +481,12 @@ impl RemoteArtwork {
                     *last = tick;
                     tick.saturating_sub(*first) as f32 * dt.max(0.0)
                 });
-            let beam_half_extents = (kind == 8 && shot["collider"]["kind"] == "box")
-                .then(|| point_from_wire(&shot["collider"]["half_extents"])).flatten();
             let beam_color = (kind == 8).then(|| rgb_from_wire(&shot["beam_color_rgb"])).flatten();
-            if self.raster.remote_projectile_art(kind, pose.position, pose.rotation_degrees,
-                age, beam_half_extents, beam_color) {
+            if self.raster.remote_projectile_art(kind, displayed.pose.position, displayed.pose.rotation_degrees,
+                age, displayed.beam_half_extents, beam_color) {
                 self.projectiles.insert(id);
                 stats.projectile_sprite_draws += 1;
-                stats.attached_bomb_draws += u64::from(attached);
+                stats.attached_bomb_draws += u64::from(displayed.attached);
                 stats.tinted_beam_draws += u64::from(beam_color.is_some_and(|rgb| rgb != [255, 255, 255]));
             }
         }
@@ -661,14 +674,57 @@ struct RemotePose {
     rotation: Option<f32>,
 }
 
+#[derive(Clone, Copy)]
+struct RemoteBeamGeometry {
+    origin: Vec2,
+    rotation_degrees: f32,
+    half_extents: Vec2,
+}
+
+impl RemoteBeamGeometry {
+    fn from_wire(shot: &Value) -> Option<Self> {
+        if shot["type"].as_u64() != Some(8) || shot["collider"]["kind"] != "box" { return None; }
+        let collider = &shot["collider"];
+        let half_extents = point_from_wire(&collider["half_extents"])?;
+        if half_extents.x <= 0.0 || half_extents.y <= 0.0 { return None; }
+        let rotation_degrees = shot["rotation"].as_f64()? as f32;
+        if !rotation_degrees.is_finite() { return None; }
+        let pose = Pose { position: position(shot)?, rotation_degrees };
+        let offset = point_from_wire(&collider["offset"]).unwrap_or(Vec2::ZERO);
+        let origin = pose.transform_point(offset - Vec2::new(half_extents.x, 0.0));
+        origin.is_finite().then_some(Self { origin, rotation_degrees, half_extents })
+    }
+
+    fn pose(self) -> Pose {
+        let anchored = Pose { position: self.origin, rotation_degrees: self.rotation_degrees };
+        Pose { position: anchored.transform_point(Vec2::new(self.half_extents.x, 0.0)), ..anchored }
+    }
+
+    fn from_previous(self, previous: Self, fraction: f32) -> Self {
+        Self {
+            origin: previous.origin + (self.origin - previous.origin) * fraction,
+            rotation_degrees: blend_heading(previous.rotation_degrees, self.rotation_degrees, fraction),
+            half_extents: previous.half_extents + (self.half_extents - previous.half_extents) * fraction,
+        }
+    }
+}
+
+fn blend_heading(previous: f32, current: f32, fraction: f32) -> f32 {
+    let delta = (current - previous + 180.0).rem_euclid(360.0) - 180.0;
+    previous + delta * fraction
+}
+
 #[derive(Default)]
 struct RemoteVisual {
     previous: HashMap<(u8, i64), RemotePose>,
     next_previous: HashMap<(u8, i64), RemotePose>,
+    previous_beams: HashMap<i64, RemoteBeamGeometry>,
+    next_previous_beams: HashMap<i64, RemoteBeamGeometry>,
     began: Option<Instant>,
     duration: Duration,
     same_tick_snapshots: u64,
     interpolation_rebases: u64,
+    beam_geometry_rebases: u64,
     fog: OnceCell<FogVisibility>,
     fog_pointer_queries: Cell<u64>,
     fog_pointer_blocked: Cell<u64>,
@@ -686,6 +742,7 @@ impl RemoteVisual {
         });
         let Some((previous, delta)) = pair else {
             self.previous.clear();
+            self.previous_beams.clear();
             self.began = None;
             return false;
         };
@@ -698,6 +755,7 @@ impl RemoteVisual {
         let Some(dt) = next["fixed_step_seconds"].as_f64()
             .filter(|dt| dt.is_finite() && *dt > 0.0) else {
                 self.previous.clear();
+                self.previous_beams.clear();
                 self.began = None;
                 return false;
             };
@@ -718,11 +776,21 @@ impl RemoteVisual {
                         position,
                         rotation,
                     });
+                    if kind == 1 {
+                        if let Some(beam) = self.beam_geometry(item, fraction) {
+                            self.beam_geometry_rebases += u64::from(
+                                fraction < 1.0 && self.previous_beams.contains_key(&id),
+                            );
+                            self.next_previous_beams.insert(id, beam);
+                        }
+                    }
                 }
             }
         }
         std::mem::swap(&mut self.previous, &mut self.next_previous);
         self.next_previous.clear();
+        std::mem::swap(&mut self.previous_beams, &mut self.next_previous_beams);
+        self.next_previous_beams.clear();
         self.duration = Duration::from_secs_f64((delta as f64 * dt / speed).clamp(0.005, 0.30));
         self.began = Some(began);
         true
@@ -776,8 +844,17 @@ impl RemoteVisual {
         // Shortest signed turn across 0/360, with no client steering.
         // Ships, projectiles and moving asteroid colliders all follow
         // authoritative consecutive host snapshot rotations.
-        let delta = (now - before + 180.0).rem_euclid(360.0) - 180.0;
-        before + delta * fraction
+        blend_heading(before, now, fraction)
+    }
+
+    fn beam_geometry(&self, shot: &Value, fraction: f32) -> Option<RemoteBeamGeometry> {
+        let current = RemoteBeamGeometry::from_wire(shot)?;
+        let Some(previous) = shot["id"].as_i64().and_then(|id| self.previous_beams.get(&id))
+        else { return Some(current) };
+        if fraction >= 1.0 { return Some(current); }
+        let displayed = current.from_previous(*previous, fraction);
+        (displayed.origin.is_finite() && displayed.half_extents.is_finite() &&
+            displayed.rotation_degrees.is_finite()).then_some(displayed)
     }
 
     fn heading(&self, item: &Value, fraction: f32) -> f32 {
@@ -2099,8 +2176,17 @@ enum RemotePrimaryHull {
 
 impl RemotePrimaryHull {
     fn bounds_center(&self) -> Vec2 {
+        if let Self::Circle { center, .. } = self { return *center; }
+        let bounds = self.bounds();
+        (bounds.min + bounds.max) * 0.5
+    }
+
+    fn bounds(&self) -> Aabb {
         match self {
-            Self::Circle { center, .. } => *center,
+            Self::Circle { center, radius } => {
+                let extent = Vec2::new(*radius, *radius);
+                Aabb { min: *center - extent, max: *center + extent }
+            }
             Self::Polygon { vertices, len } => {
                 let mut min = vertices[0];
                 let mut max = min;
@@ -2108,7 +2194,7 @@ impl RemotePrimaryHull {
                     min = Vec2::new(min.x.min(point.x), min.y.min(point.y));
                     max = Vec2::new(max.x.max(point.x), max.y.max(point.y));
                 }
-                (min + max) * 0.5
+                Aabb { min, max }
             }
         }
     }
@@ -2159,6 +2245,17 @@ impl RemotePrimaryHull {
     }
 }
 
+fn remote_box_hull(pose: Pose, offset: Vec2, half: Vec2) -> RemotePrimaryHull {
+    let mut vertices = [Vec2::ZERO; 64];
+    for (index, corner) in [
+        Vec2::new(-half.x, -half.y), Vec2::new(half.x, -half.y),
+        Vec2::new(half.x, half.y), Vec2::new(-half.x, half.y),
+    ].into_iter().enumerate() {
+        vertices[index] = pose.transform_point(offset + corner);
+    }
+    RemotePrimaryHull::Polygon { vertices, len: 4 }
+}
+
 fn remote_collider_hull(collider: &Value, center: Vec2,
     rotation_degrees: f32) -> Option<RemotePrimaryHull>
 {
@@ -2176,14 +2273,7 @@ fn remote_collider_hull(collider: &Value, center: Vec2,
             let offset = point_from_wire(&collider["offset"])?;
             let half = point_from_wire(&collider["half_extents"])?;
             if half.x < 0.0 || half.y < 0.0 { return None; }
-            let mut vertices = [Vec2::ZERO; 64];
-            for (index, corner) in [
-                Vec2::new(-half.x, -half.y), Vec2::new(half.x, -half.y),
-                Vec2::new(half.x, half.y), Vec2::new(-half.x, half.y),
-            ].into_iter().enumerate() {
-                vertices[index] = pose.transform_point(offset + corner);
-            }
-            return Some(RemotePrimaryHull::Polygon { vertices, len: 4 });
+            return Some(remote_box_hull(pose, offset, half));
         }
         Some("polygon") => {
             let points = collider["vertices"].as_array()
@@ -2246,17 +2336,19 @@ fn displayed_demolition_aim(state: &Value, visual: &RemoteVisual, fraction: f32,
 
 /// Draws the same collider the cursor can select. A cheap authoritative AABB
 /// cull avoids rasterizing large hulls outside the player's screen.
+fn remote_hull_outside_view(bounds: Aabb, camera: NativeCamera) -> bool {
+    let top_left = screen(camera, Vec2::new(bounds.min.x, bounds.max.y));
+    let bottom_right = screen(camera, Vec2::new(bounds.max.x, bounds.min.y));
+    bottom_right.0 < 0 || top_left.0 > FIELD as i32 ||
+        bottom_right.1 < 0 || top_left.1 > HEIGHT as i32
+}
+
 fn draw_remote_primary_hull_colored(
     pixels: &mut [u32], item: &Value, camera: NativeCamera,
     center: Vec2, rotation_degrees: f32, color: u32,
 ) -> Option<bool> {
-    if let Some(Aabb { min, max }) = remote_primary_bounds(item, center) {
-        let top_left = screen(camera, Vec2::new(min.x, max.y));
-        let bottom_right = screen(camera, Vec2::new(max.x, min.y));
-        if bottom_right.0 < 0 || top_left.0 > FIELD as i32 ||
-            bottom_right.1 < 0 || top_left.1 > HEIGHT as i32 {
-            return Some(false);
-        }
+    if remote_primary_bounds(item, center).is_some_and(|bounds| remote_hull_outside_view(bounds, camera)) {
+        return Some(false);
     }
     let hull = remote_primary_hull(item, center, rotation_degrees)?;
     hull.draw(pixels, camera, color);
@@ -2931,18 +3023,26 @@ fn draw(pixels: &mut [u32], state: Option<&Value>, camera: Option<NativeCamera>,
         }
         for shot in state["projectiles"].as_array().into_iter().flatten() {
             if !artwork.projectiles.contains(&shot["id"].as_i64().unwrap_or(-1)) {
-                if let Some((pose, attached))=artwork.projectile_pose(shot, visual, fraction) {
+                if let Some(displayed)=artwork.projectile_pose(shot, visual, fraction) {
+                    let pose = displayed.pose;
                     // Preserve the canonical, mutable projectile shape:
                     // real beams extend, rockets rotate and explosions
                     // grow. Only truly shapeless projectiles get a dot.
                     // Host fog has already removed undisclosed shots.
+                    if let Some(half_extents) = displayed.beam_half_extents {
+                        let hull = remote_box_hull(pose, Vec2::ZERO, half_extents);
+                        if !remote_hull_outside_view(hull.bounds(), camera) {
+                            hull.draw(pixels, camera, 0xf8d798);
+                        }
+                        continue;
+                    }
                     let drawn = draw_remote_primary_hull_colored(
                         pixels, shot, camera, pose.position, pose.rotation_degrees, 0xf8d798,
                     ).unwrap_or_else(|| {
                         circle(pixels,screen(camera,pose.position),2,0xf8d798);
                         true
                     });
-                    combat_hud_draws[13] += u64::from(drawn && attached);
+                    combat_hud_draws[13] += u64::from(drawn && displayed.attached);
                 }
             }
         }
@@ -6368,6 +6468,7 @@ pub fn connect_remote_with_trust(
         "snapshot_pairs_interpolated":peer.metrics.snapshot_pairs_interpolated,
         "same_tick_snapshots":peer.visual.same_tick_snapshots,
         "interpolation_rebases":peer.visual.interpolation_rebases,
+        "beam_geometry_rebases":peer.visual.beam_geometry_rebases,
         "interpolated_draw_frames":peer.metrics.interpolated_draw_frames,
         "ship_sprite_draws":peer.metrics.ship_sprite_draws,
         "ship_animated_sprite_draws":peer.metrics.ship_animated_sprite_draws,
