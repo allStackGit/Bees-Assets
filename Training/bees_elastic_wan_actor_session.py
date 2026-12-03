@@ -49,6 +49,20 @@ class ElasticActorSession(worker.ActorSession):
         self._downscale_registration_pending = False
         self._pending_scale_up = None
         self._pending_retirement = None
+        ram = os.environ.get("BEES_REMOTE_ADAPT_RAM_MB")
+        self._remote_capacity = None
+        if ram and self._env_target_path is not None:
+            limit = int(ram) * 1048576
+            if limit <= 0:
+                raise ValueError("Invalid remote adaptive RAM lease.")
+            self._remote_capacity = {
+                "limit": limit, "next_poll": 0.0, "retry_at": 0.0,
+                "granted": False, "sample": None, "best_rate": None,
+                "best_count": int(self.env_count), "direction": 1,
+                "start_count": int(self.env_count), "deadline": 0.0,
+                "memory": {}, "memory_bytes": None, "peak_memory": 0,
+                "other_topology": None,
+            }
 
     def start(self) -> None:
         super().start()
@@ -86,6 +100,11 @@ class ElasticActorSession(worker.ActorSession):
         ):
             payload["optimizer_busy_seconds_total"] = float(optimizer_busy)
         payload.update(getattr(self, "_broker_pipeline_metrics", {}))
+        capacity = self._remote_capacity
+        if capacity is not None:
+            payload["adaptive_target"] = self._desired_env_count()
+            if capacity["memory_bytes"] is not None:
+                payload["adaptive_memory_bytes"] = capacity["memory_bytes"]
         if isinstance(failure, Mapping):
             payload.update(
                 {
@@ -830,6 +849,180 @@ class ElasticActorSession(worker.ActorSession):
         self._state_changed.clear()
         return True
 
+
+    def _remote_resource_sample(self):
+        """Conservative whole-job memory and physical-device headroom."""
+        import subprocess
+        import psutil
+
+        capacity = self._remote_capacity
+        if os.name == "nt":
+            root = psutil.Process(int(os.environ["BEES_REMOTE_ADAPT_ROOT_PID"]))
+            used = 0
+            for process in [root, *root.children(recursive=True)]:
+                try:
+                    used += int(process.memory_info().private)
+                except psutil.NoSuchProcess:
+                    continue
+            limit = capacity["limit"]
+        else:
+            relative = next(
+                line.split(":", 2)[2]
+                for line in Path("/proc/self/cgroup").read_text().splitlines()
+                if line.startswith("0::")
+            )
+            cgroup = Path("/sys/fs/cgroup") / relative.lstrip("/")
+            used = int((cgroup / "memory.current").read_text())
+            limit = min(capacity["limit"], int((cgroup / "memory.max").read_text()))
+        available = int(psutil.virtual_memory().available)
+        vram = 0.0
+        if self.torch_device != "cpu":
+            pci = os.environ["BEES_REMOTE_ADAPT_GPU_PCI"]
+            if os.name == "nt":
+                selected = os.environ["BEES_REMOTE_ADAPT_GPU_UUID"]
+                result = subprocess.check_output([
+                    "nvidia-smi", "--id=" + selected,
+                    "--query-gpu=memory.used,memory.total",
+                    "--format=csv,noheader,nounits",
+                ], text=True, timeout=5)
+                gpu_used, gpu_total = map(int, result.strip().split(","))
+            else:
+                device = Path("/sys/bus/pci/devices") / pci
+                gpu_used = int((device / "mem_info_vram_used").read_text())
+                gpu_total = int((device / "mem_info_vram_total").read_text())
+            if not 0 <= gpu_used <= gpu_total or gpu_total <= 0:
+                raise ValueError("Remote GPU capacity telemetry unavailable.")
+            vram = gpu_used / gpu_total
+        if limit <= 0 or used < 0 or available < 0:
+            raise ValueError("Invalid remote RAM capacity sample.")
+        return used, limit, available, vram
+
+    def _adapt_remote_capacity(self, state: Mapping[str, Any]) -> None:
+        """One distributed marginal-throughput trial at a time, within the lease."""
+        capacity = self._remote_capacity
+        if capacity is None:
+            return
+        now = time.monotonic()
+        if now < capacity["next_poll"]:
+            return
+        capacity["next_poll"] = now + 10
+        desired = self._desired_env_count()
+
+        def target(count, reason):
+            count = max(1, min(MAX_DYNAMIC_ENVS, int(count)))
+            worker.atomic_write_text(self._env_target_path, str(count) + "\n", encoding="ascii")
+            capacity.update(sample=None, peak_memory=0, deadline=now+30)
+            print(f"[Bees remote capacity] envs={desired}->{count}: {reason}", flush=True)
+
+        def settle(count, reason):
+            if count != desired:
+                target(count, reason)
+            capacity.update(retry_at=now+1800, sample=None, peak_memory=0,
+                            best_rate=None, direction=1, other_topology=None)
+            # Retain the grant through rollback, until registration matches.
+            capacity["releasing"] = True
+
+        try:
+            used, limit, available, vram = self._remote_resource_sample()
+        except (OSError, ValueError, KeyError, AttributeError, ImportError, StopIteration, RuntimeError):
+            if capacity["granted"]:
+                settle(capacity["best_count"], "resource telemetry unavailable")
+            return
+        capacity["memory_bytes"] = used
+        # Lease pressure always wins over trial ownership. A safety shrink
+        # invalidates any other actor's measurement via the topology epoch.
+        if used >= 0.85*limit and desired > 1:
+            count = max(1, desired*3//4)
+            target(count, "RAM headroom")
+            capacity.update(best_count=count,best_rate=None,sample=None,
+                            retry_at=now+1800,releasing=True)
+            return
+        registered = state.get("registered_env_counts", {})
+        if not isinstance(registered, Mapping) or str(self.actor_id) not in registered:
+            return
+        actual = registered[str(self.actor_id)]
+        stable = actual == desired == self._registered_env_count == self.env_count
+        if capacity.get("releasing"):
+            if stable:
+                if capacity["granted"]:
+                    self.client.capacity_trial(self.session_id, "release")
+                capacity.update(granted=False,releasing=False)
+            elif capacity["granted"]:
+                capacity["granted"] = self.client.capacity_trial(self.session_id, "acquire")
+            return
+        if now < capacity["retry_at"]:
+            return
+        granted = self.client.capacity_trial(self.session_id, "acquire")
+        if not granted:
+            if capacity["granted"]:
+                # A lost grant cannot authorize further growth.
+                settle(capacity["best_count"], "capacity trial expired")
+            capacity["granted"] = False
+            return
+        capacity["granted"] = True
+        if self._resize_failed_target == desired:
+            settle(self.env_count, "Unity rejected the requested environment count")
+            return
+        if not stable or now < capacity["deadline"]:
+            capacity["sample"] = None
+            return
+
+        others = tuple(sorted((str(key), value) for key, value in registered.items()
+                              if str(key) != str(self.actor_id)))
+        if capacity["other_topology"] is None:
+            capacity["other_topology"] = others
+        elif capacity["other_topology"] != others:
+            settle(capacity["best_count"], "another actor's topology changed")
+            return
+        capacity["peak_memory"] = max(capacity["peak_memory"], used)
+        current = (now, int(state["trainer_step"]), int(state["learning_team_epoch"]),
+                   int(state["topology_epoch"]), int(state["policy_cycle"]))
+        baseline = capacity["sample"]
+        if baseline is None or current[2:4] != baseline[2:4]:
+            capacity["sample"] = current
+            return
+        elapsed = now - baseline[0]
+        if elapsed < 120 or current[4] <= baseline[4]:
+            return
+        rate = (current[1] - baseline[1]) / elapsed
+        if rate <= 0:
+            capacity["sample"] = current
+            return
+        peak = capacity["peak_memory"]
+        memory = capacity["memory"]
+        memory[desired] = max(memory.get(desired, 0), peak)
+        slopes = [(memory[desired]-value)/(desired-count)
+                  for count,value in memory.items()
+                  if count<desired and value<memory[desired]]
+        marginal = max(slopes, default=memory[desired]/desired)
+        room = int(max(0, min(0.75*limit-peak, available-512*1048576))/max(1,marginal))
+        print(f"[Bees remote capacity] measured envs={desired} learner_sps={rate:.2f} "
+              f"ram={peak/limit:.1%} vram={vram:.1%}", flush=True)
+        best = capacity["best_rate"]
+        if best is not None and (rate < best*1.05 or vram >= 0.95):
+            if (capacity["direction"] == 1 and
+                    capacity["best_count"] == capacity["start_count"] and
+                    capacity["best_count"] > 1):
+                capacity["direction"] = -1
+                target(capacity["best_count"]-max(1,capacity["best_count"]//4),
+                       "probe smaller population")
+            else:
+                settle(capacity["best_count"], "marginal throughput did not improve")
+            return
+        if best is None:
+            capacity["start_count"] = desired
+        capacity.update(best_rate=rate,best_count=desired)
+        if capacity["direction"] < 0:
+            next_count = max(1,desired-max(1,desired//4))
+        else:
+            next_count = desired+min(max(1,desired//4),room,MAX_DYNAMIC_ENVS-desired)
+            if vram>=0.90:
+                next_count=desired
+        if next_count == desired:
+            settle(desired, "measured resource/throughput limit")
+        else:
+            target(next_count, "measure marginal learner-consumed throughput")
+
     def _watch_loop(self) -> None:
         while not self._upload_stop.is_set() and not self.stop.is_set():
             try:
@@ -851,6 +1044,12 @@ class ElasticActorSession(worker.ActorSession):
                 # acknowledge an epoch the main actor loop has not applied yet.
                 if remote_control_epoch == self.control_epoch:
                     self._heartbeat()
+                    if not changed:
+                        try:
+                            self._adapt_remote_capacity(state)
+                        except (worker.BrokerUnavailable, worker.BrokerStaleActor):
+                            # No new growth is authorized without a live broker.
+                            pass
                 if changed:
                     self._state_changed.set()
                     while (
