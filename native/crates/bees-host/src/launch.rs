@@ -2292,6 +2292,7 @@ struct FishTankLibraryTarget<'a> {
 #[derive(Clone, Copy)]
 struct CampaignMission<'a> {
     fish_tank_target: Option<FishTankLibraryTarget<'a>>,
+    fish_tank_unlock_path: Option<&'a Path>,
     campaign_id: &'a str,
     mission_id: &'a str,
     player_side: i32,
@@ -2491,6 +2492,7 @@ impl CampaignReplaySetup {
     fn mission(&self) -> CampaignMission<'_> {
         CampaignMission {
             fish_tank_target: None,
+            fish_tank_unlock_path: None,
             campaign_id: &self.campaign_id,
             mission_id: &self.mission_id,
             player_side: self.player_side,
@@ -4703,6 +4705,12 @@ fn launch_catalog_battle(
     // cannot launch a stale roster if another client edited the account.
     let progress = catalog.load_progress(output_root)?;
     let config = resolve(catalog_root, entry.config_for(&progress));
+    let fish_tank_unlock_path = if entry.mission.is_some() &&
+        (interactive || env::var_os("BEES_NATIVE_REMOTE_LISTEN").is_some()) &&
+        !matches!(mode, CatalogBattleMode::ListDeployment)
+    {
+        pending_fish_tank_unlock(catalog, output_root, &progress)?
+    } else { None };
     if let (Some(campaign_id), Some(chosen)) =
         (catalog.campaign_id.as_deref(), entry.mission.as_ref())
     {
@@ -4791,6 +4799,7 @@ fn launch_catalog_battle(
             }));
             let mut mission = prior.recovery_mission()?;
             mission.fish_tank_target = fish_tank_target;
+            mission.fish_tank_unlock_path = fish_tank_unlock_path.as_deref();
             run_session(&prior.source_config, interactive, interactive,
                 Some(output.clone()), None, None, Some(mission))?;
             return Ok(Some(output));
@@ -4940,6 +4949,7 @@ fn launch_catalog_battle(
     let mission = catalog.campaign_id.as_deref().zip(entry.mission.as_ref())
         .map(|(campaign_id, mission)| CampaignMission {
             fish_tank_target,
+            fish_tank_unlock_path: fish_tank_unlock_path.as_deref(),
             campaign_id, mission_id: &mission.id, player_side: mission.player_side,
             deployed_squads: None,
             fleet_inspection: fleet_inspection.as_ref(),
@@ -7440,7 +7450,7 @@ struct NativeLibraryGame {
     #[serde(default)]
     unlock_after: Option<NativeLibraryUnlock>,
     /// Source FishTankTrigger unlocks at 1800 seconds within one playable
-    /// Pluto Level, not by reaching the Uranus III campaign finale.
+    /// Pluto Level, with Uranus III completion as an alternate unlock.
     #[serde(default)]
     unlock_after_playtime: Option<NativeLibraryPlaytimeUnlock>,
 }
@@ -9622,10 +9632,7 @@ fn run_library_host(settings: &NativeSavedHost, save_root: &Path,
                 serde_json::from_slice(&fs::read(&games[campaign])?)?;
             for (_, path) in career_saves::history(&base)? {
                 let progress = catalog.load_progress(&path)?;
-                if catalog.battles.iter().filter_map(|entry| entry.mission.as_ref())
-                    .any(|mission| original_uranus_finale(mission.preparation) &&
-                        progress.completed(&mission.id))
-                {
+                if completed_uranus_finale(&catalog, &progress) {
                     return Ok(true);
                 }
             }
@@ -12659,11 +12666,17 @@ fn read_fish_tank_unlocked(path: &Path) -> io::Result<bool> {
     }
 }
 
-#[cfg(feature = "client")]
 fn original_uranus_finale(
     preparation: Option<bees_host::presentation::NativeCampaignPreparation>,
 ) -> bool {
     matches!(preparation, Some(bees_host::presentation::NativeCampaignPreparation::UranusNewThreat))
+}
+
+fn completed_uranus_finale(
+    catalog: &battle_catalog::BattleCatalog, progress: &battle_catalog::CampaignProgress<'_>,
+) -> bool {
+    catalog.battles.iter().filter_map(|entry| entry.mission.as_ref())
+        .any(|mission| original_uranus_finale(mission.preparation) && progress.completed(&mission.id))
 }
 
 #[cfg(feature = "client")]
@@ -12716,17 +12729,26 @@ fn publish_fish_tank_unlock(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn fish_tank_unlock_for_campaign_run(
-    mission: &CampaignMission<'_>, output: &Path,
-) -> Option<PathBuf> {
-    let battle = output.parent()?;
-    let career = battle.parent()?;
-    if output.file_name()?.to_str()? != "run" ||
-        !battle.file_name()?.to_str()?.starts_with("battle-") ||
-        career_saves::base_for_output(career).file_name()?.to_str()? != mission.campaign_id {
-        return None;
+fn pending_fish_tank_unlock(
+    catalog: &battle_catalog::BattleCatalog, career: &Path,
+    progress: &battle_catalog::CampaignProgress<'_>,
+) -> io::Result<Option<PathBuf>> {
+    let imported = career_saves::base_for_output(career).parent()
+        .filter(|root| root.file_name().is_some_and(|name| name == "campaigns"))
+        .and_then(Path::parent)
+        .is_some_and(|root| UnityLibraryProgress::load(root).fish_tank_unlocked);
+    if imported || completed_uranus_finale(catalog, progress) {
+        return Ok(None);
     }
-    Some(fish_tank_unlock_file(career))
+    for (_, path) in career_saves::related_history(career)? {
+        if read_fish_tank_unlocked(&fish_tank_unlock_file(&path))? ||
+            (path.as_path() != career &&
+                completed_uranus_finale(catalog, &catalog.load_progress(&path)?))
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(fish_tank_unlock_file(career)))
 }
 
 #[cfg(feature = "client")]
@@ -12832,21 +12854,7 @@ fn run_battle(
     let practice = matches!(round_archive, NativeRoundArchive::Practice(_));
     let run_start = Instant::now();
     let root = config_path.parent().ok_or_else(|| invalid("missing config directory"))?;
-    let fish_tank_unlock_path = if replay_inputs.is_none() {
-        mission.as_ref().and_then(|mission| output.and_then(|path|
-            fish_tank_unlock_for_campaign_run(mission, path)))
-    } else { None };
-    let imported_fish_tank = fish_tank_unlock_path.as_deref()
-        .and_then(Path::parent).map(career_saves::base_for_output).and_then(Path::parent)
-        .filter(|root| root.file_name().is_some_and(|name| name == "campaigns"))
-        .and_then(Path::parent)
-        .is_some_and(|root| UnityLibraryProgress::load(root).fish_tank_unlocked);
-    let mut fish_tank_unlocked = imported_fish_tank;
-    if let Some(career) = fish_tank_unlock_path.as_deref().and_then(Path::parent) {
-        for (_, path) in career_saves::related_history(career)? {
-            fish_tank_unlocked |= read_fish_tank_unlocked(&fish_tank_unlock_file(&path))?;
-        }
-    }
+    let mut fish_tank_unlock_path = mission.and_then(|mission| mission.fish_tank_unlock_path);
     let config_bytes = fs::read(config_path)?;
     let mut config: RunConfig = serde_json::from_slice(&config_bytes)?;
     if let Some(tracking) = &config.imported_freeplay_fleet {
@@ -15817,10 +15825,8 @@ fn run_battle(
             }
         };
         rounds += u64::from(counts.rounds);
-        if !fish_tank_unlocked && (view || remote.is_some()) {
-            if let (Some(path), Some(live)) =
-                (fish_tank_unlock_path.as_ref(), host.render_world(0))
-            {
+        if let Some(path) = fish_tank_unlock_path.filter(|_| view || remote.is_some()) {
+            if let Some(live) = host.render_world(0) {
                 use bees_gameplay::campaign_dialogue::CampaignObjectiveKind as Story;
                 let pluto = matches!(live.campaign_objective,
                     Some(Story::PlutoAnomaly | Story::PlutoReinforcements |
@@ -15834,7 +15840,7 @@ fn run_battle(
                 {
                     match publish_fish_tank_unlock(path) {
                         Ok(()) => {
-                            fish_tank_unlocked = true;
+                            fish_tank_unlock_path = None;
                             println!("{}", json!({
                                 "kind": "native_fish_tank_unlocked",
                                 "campaign": mission.as_ref().map(|value| value.campaign_id),
