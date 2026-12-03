@@ -180,7 +180,12 @@ const METRICS=Object.freeze(['training_steps','training_steps_this_job','elapsed
     'shared_inference_batches','shared_inference_requests','shared_inference_agents',
     'shared_inference_forward_seconds','shared_inference_policy_loads',
     'shared_inference_active_policy_versions','shared_inference_clients',
-    'shared_inference_sample_age_seconds',
+    'shared_inference_sample_age_seconds','shared_inference_refusals',
+    'overflow_inference_batches','overflow_inference_requests','overflow_inference_agents',
+    'overflow_inference_forward_seconds','overflow_inference_policy_loads',
+    'overflow_inference_active_policy_versions','overflow_inference_clients',
+    'overflow_inference_refusals','overflow_inference_sample_age_seconds',
+    'overflow_inference_collectors',
     ...[1,2,3,4,5,6].flatMap(players=>[
         'evaluation_score_rate_'+players+'p',
         'evaluation_timeout_rate_'+players+'p',
