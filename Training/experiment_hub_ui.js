@@ -354,6 +354,43 @@ function hubGenericMetricCatalog(runs) {
 }
 
 const HUB_METRIC_DESCRIPTIONS=Object.freeze({
+    training_steps: "Total ML-Agents training steps, including any steps restored from a checkpoint. Use to locate progress along a continued training run.",
+    training_steps_this_job: "Training steps collected since this job started, excluding the starting checkpoint. Use to compare how much new experience jobs collect.",
+    learner_progress_age_seconds: "Seconds since the last learner progress sample. A growing age can indicate a stalled learner or a long PPO update.",
+    mean_group_reward: "Average cumulative reward earned by a training group over an episode. Reflects the configured reward function, not necessarily win rate.",
+    extrinsic_value_estimate: "Average critic prediction of future environment reward. Shows what returns the critic expects; compare with actual reward and value loss.",
+    extrinsic_baseline_estimate: "Average MA-POCA baseline prediction used to estimate agents' contributions to group reward. Helps diagnose the critic, not combat strength.",
+    ppo_updates_this_job: "Number of PPO updates completed since this job started. Use to compare learning progress independently of collected training steps.",
+    ppo_total_seconds: "Total seconds spent in completed PPO updates during this job. Compare with elapsed training time to locate optimization bottlenecks.",
+    ppo_total_minibatches: "Total PPO minibatches processed during this job. Measures optimizer workload rather than the number of new experiences collected.",
+    ppo_update_seconds: "Seconds spent on the latest completed PPO update. Compare across batch sizes to assess optimization speed.",
+    ppo_materialize_seconds: "Seconds spent preparing experiences for the latest PPO update. High values can reveal a slow data preparation pipeline.",
+    ppo_update_experiences: "Number of experiences used in the latest PPO update. Explains differences in optimizer workload between updates.",
+    ppo_minibatches_per_second: "Minibatches processed in the latest PPO update divided by its duration in seconds. Compare with the same minibatch size to assess optimizer throughput.",
+    ppo_busy_fraction: "Total completed PPO update time divided by elapsed training time, capped at 1. A high fraction suggests optimization dominates training time.",
+    environment_steps_per_second: "Rate of increase of the learner's training step counter per elapsed second. Measures overall experience throughput, including slowdowns during optimization.",
+    mean_episode_steps: "Average number of environment steps per completed training episode. Helps distinguish short fights from prolonged engagements.",
+    policy_entropy: "Average uncertainty of the policy's action distribution. Falling entropy suggests less exploration; compare with outcomes to detect premature convergence.",
+    self_play_elo: "ML-Agents self-play rating relative to the training opponent pool. Useful for tracking relative performance within that pool, not comparing absolute strength across changing pools.",
+    self_play_win_rate: "ML-Agents-reported self-play win fraction against its training opponents. Opponent difficulty can change, so use fixed evaluations to measure improvement.",
+    evaluation_elapsed_seconds: "Seconds since the final checkpoint benchmark began. Use to assess evaluation overhead separately from training time.",
+    evaluation_cases_total: "Number of scenario cases planned for the final checkpoint benchmark. Denominator for tracking benchmark completion.",
+    evaluation_cases_completed: "Number of final benchmark scenarios whose results have been verified. Compare with planned cases to track progress.",
+    evaluation_matches_completed: "Number of matches in verified final benchmark cases so far. Shows completed evaluation work, not training experience.",
+    evaluation_matches: "Total matches in the completed final checkpoint benchmark. Indicates sample size behind its win and score rates.",
+    evaluation_cases: "Number of scenario cases in the completed final checkpoint benchmark. Indicates breadth of the benchmark.",
+    evaluation_win_rate: "Final checkpoint benchmark wins divided by all evaluated matches, including draws and timeouts. Measures performance against the configured evaluation opponents.",
+    evaluation_timeout_rate: "Final checkpoint benchmark timeouts divided by all evaluated matches. High values suggest the policy often fails to resolve a fight within the limit.",
+    evaluation_score_rate: "Final benchmark wins plus half of non-timeout draws, divided by all matches. Losses and timeouts score zero. Compare only identical benchmark conditions.",
+    policy_candidate_ready: "1 when the final policy candidate has been published and verified. Indicates artifact readiness, not that the policy improved.",
+    wan_active_actors: "Number of active remote rollout actors reported by the broker. Helps check that distributed collectors are participating.",
+    wan_active_environments: "Number of active remote Unity environments reported by the broker. Helps assess whether remote simulation capacity is in use.",
+    wan_remote_steps_per_second: "Remote rollout step rate reported by the WAN broker. Use to assess remote experience collection throughput.",
+    wan_trainer_steps_per_second: "Trainer step rate reported by the WAN broker. Compare with remote collection rate to identify learner-side bottlenecks.",
+    wan_trajectory_queue_batches: "Number of trajectory batches queued at the WAN broker. A growing queue suggests collection is outpacing consumption.",
+    wan_backpressure_last_minute: "Number of broker backpressure events in the past minute. Frequent events indicate remote collection is being constrained by the data pipeline.",
+    draw_rate: "Non-timeout draws divided by all completed training episodes in the observation interval. Useful for detecting unresolved or evenly matched fights.",
+    timeout_rate: "Timed-out episodes divided by all completed training episodes in the observation interval. High values can indicate ineffective combat or a restrictive time limit.",
     training_score_rate: "Wins plus half-weighted draws divided by completed matches. Tracks training outcomes, but opponent rotation can change difficulty.",
     training_win_rate: "Wins divided by wins, losses and draws. Use with match count and opponent difficulty; unlike score rate, draws earn no credit.",
     training_completed_matches: "Wins + losses + draws reported by the trainer. The denominator for win/score rates; small samples make rates unstable.",
@@ -649,13 +686,42 @@ const HUB_GPU_METRIC_SUFFIXES=Object.freeze({
     power_w: "Current physical GPU power draw. Indicates load, not energy attributable to this particular job.",
 });
 function hubMetricDescription(name,units=[]) {
-    if(name==='training_completed_episodes')return 'Cumulative completed Unity training episodes across the learner and all configured simulation actors. Missing sources withhold this measurement.';
-    if(name==='mean_episode_duration_seconds')return 'Total episode duration divided by completed episodes in this non-overlapping observation interval.';
-    if(/^(bee|human)_(win_rate|hit_rate|hits_per_shot|miss_rate|near_miss_rate|mean_shot_distance|mean_first_fire_distance|mean_first_hit_distance|mean_aim_error_deg|aim_within_5_rate|turret_alignment_rate)$/.test(name)) {
-        const side=name.startsWith('bee_')?'Bee':'Human';
-        const meaning=name.slice(side.length+1);
-        const definitions={win_rate:'wins divided by all completed episodes',hit_rate:'projectile hits divided by shots fired when this is a bounded fraction',hits_per_shot:'hits per firing action; may exceed one in legacy splash-damage data',miss_rate:'missed projectiles divided by completed projectiles',near_miss_rate:'projectiles passing within two units of an enemy without hitting, divided by completed projectiles',mean_shot_distance:'mean distance to the best-aligned live enemy along the actual launch direction, in Unity units',mean_first_fire_distance:'mean first firing distance among episodes with a measured first shot',mean_first_hit_distance:'mean distance at first enemy damage among episodes with a measured hit',mean_aim_error_deg:'mean requested aiming error in degrees, weighted by aim samples',aim_within_5_rate:'fraction of sampled requested aim directions within five degrees of a live enemy',turret_alignment_rate:'fraction of sampled launches whose actual direction is within five degrees of the requested aim direction'};
-        return side+': '+definitions[meaning]+'. Derived from non-overlapping Hub observation intervals, not independent evaluation.';
+    if(name==='training_completed_episodes')return 'Cumulative number of completed training episodes, including wins, draws and timeouts, across all configured simulation sources. Use to judge the amount of experience and outcome sample size.';
+    if(name==='mean_episode_duration_seconds')return 'Total duration of completed training episodes divided by their count, in simulation seconds. Use to detect faster victories or prolonged fights.';
+    const faction=/^(bee|human)_(.+)$/.exec(name);
+    if(faction) {
+        const side=faction[1]==='bee'?'Bee':'Human';
+        const definitions={
+            win_rate:'Wins divided by all completed episodes, including draws and timeouts. Tracks combat success during training, not fixed-opponent performance.',
+            shots_per_episode:'Shots fired divided by completed episodes with recorded shot counts. Indicates firing frequency; compare with hit rate to distinguish accuracy from volume.',
+            hit_rate:'Unique damaging root projectiles divided by shots fired in episodes with valid hit accounting. Measures firing accuracy without counting multiple damage events as multiple hits.',
+            hits_per_shot:'Damage hits per firing action in legacy recordings; may exceed one due to splash damage. Not a true hit probability.',
+            miss_rate:'Missed projectiles divided by completed projectiles. Measures wasted shots after their outcomes are known.',
+            near_miss_rate:'Projectiles that pass within two Unity units of an enemy without hitting, divided by completed projectiles. Helps distinguish narrow misses from poor aiming.',
+            mean_shot_distance:'Average distance to the best-aligned live enemy at launch, in Unity units, across shots with a measured target. Shows the range at which the policy chooses to fire.',
+            mean_first_fire_distance:'Average distance at the first measured shot of each episode, in Unity units. Shows the range at which the policy initiates fire.',
+            mean_first_hit_distance:'Average distance at the first measured enemy hit of each episode, in Unity units. Shows the range at which the policy first deals damage.',
+            mean_aim_error_deg:'Sum of requested aiming errors divided by aim samples, in degrees. Lower values mean requested aim is closer to a live enemy.',
+            aim_within_5_rate:'Aim samples within five degrees of a live enemy divided by all aim samples. Measures how often the requested aim is closely aligned with a target.',
+            turret_alignment_rate:'Aligned launches divided by sampled launches, using a five-degree tolerance between requested and actual launch direction. Separates turret alignment from target selection.',
+            shots:'Number of shots fired in the observation interval. Use to judge firing volume and the sample size for hit statistics.',
+            hits:'Number of unique damaging root projectiles in episodes with valid hit accounting in the interval. Counts successful projectiles, not individual damage events.',
+            completed_shots:'Number of projectiles with resolved outcomes in the interval. Denominator for miss rate; excludes projectiles whose outcome is not yet known.',
+            missed_shots:'Number of completed projectiles that missed in the interval. Compare with completed shots to assess wasted fire.',
+            near_misses:'Number of projectiles that passed within two Unity units of an enemy without hitting in the interval. Indicates narrowly missed opportunities.',
+            aim_samples:'Number of valid aiming observations in the interval. Indicates the sample size behind mean aiming error.',
+        };
+        if(Object.hasOwn(definitions,faction[2]))
+            return side+' training: '+definitions[faction[2]];
+    }
+    const benchmark=/^evaluation_(score|timeout)_rate_(?:([1-6])p|map(32|64|128|256)|(pursuit|strafe))$/.exec(name);
+    if(benchmark) {
+        const subset=benchmark[2]?benchmark[2]+'-player scenarios':
+            benchmark[3]?'map size '+benchmark[3]+' scenarios':
+                'scenarios against the '+benchmark[4]+' opponent';
+        return 'Final benchmark, '+subset+': '+(benchmark[1]==='score'
+            ?'wins plus half of non-timeout draws divided by all matches; losses and timeouts score zero. Use to identify scenario-specific strengths.'
+            :'timeouts divided by all matches. Use to identify scenarios where fights remain unresolved.');
     }
     if(/^eval_[a-z][a-z0-9_]{0,11}_[a-f0-9]{12}_(?:[a-f0-9]{8}|unverifi)$/.test(name)||
         /^eval_[a-z][a-z0-9_]{0,20}_[a-f0-9]{12}$/.test(name))
@@ -665,6 +731,9 @@ function hubMetricDescription(name,units=[]) {
             win_count:'Number of controlled evaluation games won by the candidate.',
             loss_count:'Number of controlled evaluation games lost by the candidate.',
             draw_count:'Number of controlled evaluation games ending in a draw.',
+            timeout_count:'Number of controlled evaluation matches reaching the time or step limit without a decisive result.',
+            timeout_rate:'Timed-out evaluation matches divided by all evaluated matches. Reveals difficulty resolving fights.',
+            match_count:'Number of matches in the independent checkpoint evaluation. Indicates sample size behind outcome rates.',
             score_rate:'Draw-adjusted controlled evaluation score: (wins + 0.5 × draws) divided by all evaluated games.',
             survival_rate:'Fraction of frozen Courier evaluation trials in which the candidate survives.',
             mean_lifespan:'Mean lifespan across independent Courier evaluation trials, measured in simulation steps.',
