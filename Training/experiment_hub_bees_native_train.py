@@ -1251,7 +1251,8 @@ def main():
     adaptive_state={"baseline":None,"best_rate":None,"best_count":None,
                     "settled":False,"deadline":0.0,"last_resize":0.0,
                     "memory_samples":{},"peak_ratio":0.0,"peak_vram":0.0,
-                    "vram_warning":False,"retry_at":0.0}
+                    "vram_warning":False,"retry_at":0.0,
+                    "direction":1,"start_count":None}
     stopped=False
     target_stop_sha=None
     ignore_stop_marker=False
@@ -1386,7 +1387,8 @@ def main():
         # limit. Reconcile the actual actor counts before further expansion.
         if memory_ratio>=0.85 and count>collectors and now-state["last_resize"]>=15:
             set_count(max(collectors,count*3//4),"memory headroom")
-            state.update(best_rate=None,best_count=None,settled=False)
+            state.update(best_rate=None,best_count=None,settled=False,
+                         direction=1,start_count=None)
             return
         # Roll back a GPU-memory-heavy trial before waiting for its full
         # throughput window. Do not repeatedly shrink a known baseline:
@@ -1413,7 +1415,8 @@ def main():
             # Re-measure the current topology because model progress, remote
             # actor rates, and other resource demands can change.
             state.update(settled=False,best_rate=None,best_count=None,
-                         baseline=None,peak_ratio=0.0,peak_vram=0.0)
+                         baseline=None,peak_ratio=0.0,peak_vram=0.0,
+                         direction=1,start_count=None)
         if vram_ratio is None:
             state.update(baseline=None,peak_ratio=0.0,peak_vram=0.0)
             return
@@ -1449,17 +1452,42 @@ def main():
               f"updates_per_hour={update_rate*3600:.2f} cpu={utilization:.1%} "
               f"optimizer_busy={optimizer_busy:.1%} peak_ram={peak:.1%} "
               f"peak_vram={peak_vram:.1%}",flush=True)
+        def try_below_start():
+            # If upward probing never improved on the starting topology,
+            # it is not evidence that the starting population was optimal.
+            # Check the smaller side once, then continue only while it wins.
+            if (state["direction"]!=1 or state["best_count"]!=state["start_count"]
+                or state["best_count"]<=collectors):
+                return False
+            previous=state["best_count"]
+            state["direction"]=-1
+            set_count(max(collectors,previous-max(collectors,previous//4)),
+                      "probe smaller collector population")
+            return True
+
         if best is not None and (rate<best*1.05 or peak_vram>=0.95):
+            if try_below_start():
+                return
             state.update(settled=True,retry_at=now+600)
             set_count(state["best_count"],"leased GPU memory headroom" if peak_vram>=0.95 else
-                      "additional environments did not improve learner throughput")
+                      "trial did not improve learner throughput")
             return
         state.update(best_rate=rate,best_count=count)
+        if state["start_count"] is None:
+            state["start_count"]=count
+        if state["direction"]<0:
+            target=max(collectors,count-max(collectors,count//4))
+            if target==count:
+                state.update(settled=True,retry_at=now+600)
+            else:
+                set_count(target,"smaller population improved learner throughput")
+            return
         increment=min(max(collectors,count//4),room,64*collectors-count)
         if increment<1 or peak>=0.75 or peak_vram>=0.90 or optimizer_busy>=0.95:
-            state.update(settled=True,retry_at=now+600)
+            if not try_below_start():
+                state.update(settled=True,retry_at=now+600)
             return
-        set_count(count+increment,"measured learner throughput and RAM headroom")
+        set_count(count+increment,"measured learner throughput and memory headroom")
 
     def evaluation_stop_identity():
         if schedule is None:
