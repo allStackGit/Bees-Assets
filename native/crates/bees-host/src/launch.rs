@@ -5355,7 +5355,7 @@ fn apply_casualty_refill_slots<'a>(
 ) {
     source.set_campaign_casualty_refill_slots(refills.map(|refill|
         (refill.fleet_ship_id, refill.destination_saved_squad_id,
-            refill.casualty_fleet_ship_id, refill.formation_offset)));
+            refill.casualty_fleet_ship_id, refill.formation_offset, refill.reposition_existing)));
 }
 
 fn compose_campaign_player_fleet(
@@ -6256,6 +6256,9 @@ fn reassign_campaign_originals(
     let mut refills = plan_campaign_casualty_refills(
         &catalog, root, &progress, side, None, &replacements, &lost,
     )?;
+    for refill in &mut refills {
+        refill.reposition_existing = true;
+    }
     let purchases = progress.purchases_for_side(side);
     let (_, fallback) = preflight_campaign_refills(&mut refills, |refills| {
         preflight_native_fleet_edit_with_squads_and_tactics(
@@ -6769,7 +6772,7 @@ fn plan_campaign_casualty_refills(
         refills.push(battle_catalog::CampaignCasualtyRefill {
             fleet_ship_id, casualty_fleet_ship_id: slot.fleet_ship_id,
             destination_saved_squad_id: slot.squad_id, formation_offset: slot.offset,
-            inherit_placement: true,
+            inherit_placement: true, reposition_existing: false,
         });
     }
     Ok(refills)

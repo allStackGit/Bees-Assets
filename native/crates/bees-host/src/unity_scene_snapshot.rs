@@ -1500,7 +1500,14 @@ pub struct NativePhysicalScene {
     /// and projectile collision remain owned by the canonical combat body.
     source_static_discovery_values: HashMap<i64, i32>,
     source_formation: HashMap<i64, NativeSourceFormation>,
-    campaign_casualty_refill_slots: HashMap<(i64, i64), (i64, Option<[f32; 2]>)>,
+    campaign_casualty_refill_slots: HashMap<(i64, i64), NativeCampaignCasualtyRefill>,
+}
+
+#[derive(Clone, Copy)]
+struct NativeCampaignCasualtyRefill {
+    casualty: i64,
+    offset: Option<[f32; 2]>,
+    reposition_existing: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3018,10 +3025,11 @@ impl NativePhysicalScene {
     }
 
     pub fn set_campaign_casualty_refill_slots(
-        &mut self, refills: impl Iterator<Item = (i64, i64, i64, Option<[f32; 2]>)>,
+        &mut self, refills: impl Iterator<Item = (i64, i64, i64, Option<[f32; 2]>, bool)>,
     ) {
-        self.campaign_casualty_refill_slots = refills.map(|(ship, squad, casualty, offset)|
-            ((ship, squad), (casualty, offset))).collect();
+        self.campaign_casualty_refill_slots = refills.map(|(ship, squad, casualty, offset, reposition_existing)|
+            ((ship, squad), NativeCampaignCasualtyRefill { casualty, offset, reposition_existing }))
+            .collect();
     }
 
     fn campaign_casualty_refill_slot(
@@ -3029,7 +3037,7 @@ impl NativePhysicalScene {
         (anchor_position, anchor_offset): (Vec2, Vec2),
     ) -> Option<(i64, Vec2, Vec2)> {
         let squad = &self.source_squads[owner];
-        let &(casualty, offset) =
+        let &NativeCampaignCasualtyRefill { casualty, offset, .. } =
             self.campaign_casualty_refill_slots.get(&(fleet_ship_id, squad.saved_squad_id?))?;
         if !permanently_lost.contains(&casualty) { return None; }
         self.entities.iter().find_map(|entity| match entity {
@@ -3679,9 +3687,20 @@ impl NativePhysicalScene {
             }
             let source_squad_id = initial_owner.saved_squad_id
                 .expect("validated original player SavedSquad");
-            if source_squad_id == current_id { continue; }
-            let family = self.movable_authored_family(side, parent_id)
-                .ok_or(invalid("FleetShip family has active policy, movement, or cross-squad carrier dependencies"))?;
+            let already_in_destination = source_squad_id == current_id;
+            if already_in_destination && !self.campaign_casualty_refill_slots
+                .get(&(fleet_id, current_id)).is_some_and(|refill|
+                    refill.reposition_existing && permanently_lost.contains(&refill.casualty))
+            {
+                continue;
+            }
+            let family = match self.movable_authored_family(side, parent_id) {
+                Some(family) => family,
+                None if already_in_destination => continue,
+                None => return Err(invalid(
+                    "FleetShip family has active policy, movement, or cross-squad carrier dependencies",
+                )),
+            };
             if family.iter().any(|id| !touched_entities.insert(*id)) {
                 return Err(invalid("overlapping saved FleetShip family assignments"));
             }
@@ -3734,6 +3753,9 @@ impl NativePhysicalScene {
                 let refill = self.campaign_casualty_refill_slot(
                     fleet_id, index, ship_type, permanently_lost, (anchor_position, anchor_offset),
                 ).filter(|&(_, position, _)| clear(position - parent_position));
+                // On this route the source hull may already be in the correct
+                // squad. Keep its valid original pose if the vacancy is blocked.
+                if already_in_destination && refill.is_none() { continue; }
                 let mut translation = refill.map(|(_, position, _)| position - parent_position);
                 if translation.is_none() {
                     'candidate: for ring in 1_i32..=32 {
@@ -3764,9 +3786,11 @@ impl NativePhysicalScene {
                     ship.motion.position += delta;
                     // Do not carry the previous squad's matched speed
                     // into the destination or its final MatchSpeed pass.
-                    ship.motion.current_speed = ship.motion.base_speed;
-                    ship.motion.user_controlled = true;
-                    ship.cease_fire = cease_fire.unwrap_or(ship.cease_fire);
+                    if !already_in_destination {
+                        ship.motion.current_speed = ship.motion.base_speed;
+                        ship.motion.user_controlled = true;
+                        ship.cease_fire = cease_fire.unwrap_or(ship.cease_fire);
+                    }
                     if let Some(bounds) = &mut ship.target_geometry {
                         bounds.bounds_latched = false;
                     }
@@ -3781,9 +3805,13 @@ impl NativePhysicalScene {
                         formation.offset = slot + (ship.motion.position - position);
                     }
                 }
-                self.source_squads[index].members.extend(transferred_members.iter().copied());
+                if !already_in_destination {
+                    self.source_squads[index].members.extend(transferred_members.iter().copied());
+                }
             }
-            self.source_squads[old_index].members.retain(|id| !family.contains(id));
+            if !already_in_destination {
+                self.source_squads[old_index].members.retain(|id| !family.contains(id));
+            }
             if destination.is_none() {
                 // The source constructor does not instantiate child squads
                 // for a Carrier held in reserve. Retain their vacant source

@@ -516,6 +516,8 @@ pub(super) struct CampaignCasualtyRefill {
     pub formation_offset: Option<[f32; 2]>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub inherit_placement: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reposition_existing: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
