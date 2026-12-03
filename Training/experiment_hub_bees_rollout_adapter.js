@@ -187,8 +187,11 @@ function createBeesRolloutAdapter({
                 Object.keys(parameters).some(key=>![
                     'learner_job_id','lineage_root_id','worker_sha256',
                     'trainer_sha256','runtime_version','wan_key_fingerprint',
-                    'worker_payload_sha256','wan_release_sha256','envs','device','slot',
+                    'worker_payload_sha256','wan_release_sha256','envs','device','slot','auto_envs',
                 ].includes(key))||
+                (parameters.auto_envs!==undefined&&typeof parameters.auto_envs!=='boolean')||
+                (parameters.auto_envs===true&&(!Number.isSafeInteger(context.ram_quota_mb)||
+                    context.ram_quota_mb<1))||
                 !UUID.test(String(parameters.learner_job_id||''))||
                 !UUID.test(String(parameters.lineage_root_id||''))||
                 parameters.learner_job_id===context.job_id||
@@ -258,6 +261,8 @@ function createBeesRolloutAdapter({
                 opponent_script:runtime.opponents,
                 actor_script:runtime.actor,actor_sha256:approved.actor_sha256,
                 envs:parameters.envs,
+                ...(parameters.auto_envs===true?{auto_envs:true,
+                    cpu_quota:context.cpu_quota,ram_quota_mb:context.ram_quota_mb}:{}),
                 // GPU rollout uses a single inference owner; CPU rollout shares
                 // the lease with the Unity simulation population.
                 torch_threads:parameters.device==='cuda'?1:
