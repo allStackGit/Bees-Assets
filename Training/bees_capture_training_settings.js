@@ -90,7 +90,10 @@ async function capture(url,version) {
         source:endpoint.href,captured_utc:new Date().toISOString(),settings},version);
 }
 async function main(argv=process.argv.slice(2)) {
-    let url='ws://seagrams7.softether.net:7146';
+    const source=fs.readFileSync(path.join(assetsRoot,'Scripts','ConfigData.cs'),'utf8');
+    const host=/public const string LocalServerHostname = "([^"]+)";/.exec(source)?.[1];
+    const port=/public const int DevelopmentPort = (\d+);/.exec(source)?.[1];
+    let url=host&&port?'ws://'+host+':'+port:'';
     let output=path.join(assetsRoot,'..','TrainingSettings','bees-training-settings.json');
     let replace=false;
     for(let i=0;i<argv.length;i++) {
@@ -100,6 +103,7 @@ async function main(argv=process.argv.slice(2)) {
         else throw Error('Usage: node Training/bees_capture_training_settings.js [--url ws://host:port] [--output FILE] [--replace]');
     }
     if(fs.existsSync(output)&&!replace)throw Error('Snapshot already exists; use --replace only to intentionally refresh game settings.');
+    if(!url)throw Error('Cannot resolve the configured development server; supply --url.');
     const snapshot=await capture(url,versionFor(assetsRoot));
     const bytes=Buffer.from(JSON.stringify(snapshot,null,2)+'\n');
     if(bytes.length>MAX_BYTES)throw Error('Captured settings exceed 8 MiB.');
