@@ -2570,6 +2570,10 @@ impl CampaignOutcome {
     fn mission_victory(&self) -> bool {
         self.mission_success.unwrap_or(self.winner_side == self.player_side)
     }
+
+    fn banks_minerals(&self, enabled: bool, on_finished: bool) -> bool {
+        enabled && (on_finished || self.mission_victory())
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -16604,11 +16608,10 @@ fn run_battle(
     // is disabled. No training tick pays for this terminal-only projection.
     // Transient minions and unrelated factions never contribute account TSV.
     let record_fleet_stats = mission.is_some_and(|value| value.record_fleet_stats);
-    let banking_side = mission.filter(|value|
-        value.bank_player_minerals &&
-        (value.bank_on_finished ||
-            campaign_outcome.as_ref().is_some_and(CampaignOutcome::mission_victory))
-    ).map(|value| value.player_side);
+    let banking_side = mission.zip(campaign_outcome.as_ref())
+        .filter(|(mission, outcome)|
+            outcome.banks_minerals(mission.bank_player_minerals, mission.bank_on_finished))
+        .map(|(mission, _)| mission.player_side);
     let mut banked_minerals = 0_u64;
     let campaign_fleet = if campaign_outcome.is_some() &&
         mission.is_some_and(|value| value.record_fleet_stats || value.bank_player_minerals)
@@ -16662,7 +16665,7 @@ fn run_battle(
             if outcome.winner_side != mission.player_side {
                 let fleet = campaign_fleet.as_deref()
                     .ok_or_else(|| invalid("Neptune salvage needs the terminal FleetShip ledger"))?;
-                let mut mined = battle_catalog::neptune_salvage_minerals(fleet, mission.player_side)?;
+                let mut mined = battle_catalog::surviving_fleet_minerals(fleet, 3 - mission.player_side)?;
                 let first_id = mission.defeat_salvage_first_id.filter(|id| *id > 0)
                     .ok_or_else(|| invalid("Neptune salvage has no valid frozen FleetShip ID"))?;
                 // Older interrupted battles reserved against career history

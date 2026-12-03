@@ -301,14 +301,14 @@ pub(crate) fn pluto_evacuation_reward_count(ship_type: u8, evacuated: u32) -> u3
     }
 }
 
-pub(super) fn neptune_salvage_minerals(
-    fleet: &[CampaignFleetShipOutcome], player_side: i32,
+pub(super) fn surviving_fleet_minerals(
+    fleet: &[CampaignFleetShipOutcome], side: i32,
 ) -> io::Result<u64> {
-    fleet.iter().filter(|ship| ship.side == 3 - player_side && ship.is_dead == Some(false))
+    fleet.iter().filter(|ship| ship.side == side && ship.is_dead == Some(false))
         .try_fold(0_u64, |total, ship| {
             let mined = u64::try_from(ship.minerals_mined_this_level)
-                .map_err(|_| invalid("negative Neptune enemy mineral credit"))?;
-            total.checked_add(mined).ok_or_else(|| invalid("Neptune enemy mineral credit overflow"))
+                .map_err(|_| invalid("negative FleetShip mineral credit"))?;
+            total.checked_add(mined).ok_or_else(|| invalid("FleetShip mineral credit overflow"))
         })
 }
 
@@ -2959,6 +2959,30 @@ impl BattleCatalog {
                     outcome.evacuated_personnel.is_some_and(|count| count > 60) {
                     return Err(invalid("campaign evacuation needs an authentic bounded personnel count"));
                 }
+                // Missing fleet rows are possible in older receipts. A
+                // present ledger must identify each physical FleetShip once.
+                let fleet = campaign_fleet.as_deref().filter(|ships| {
+                    let mut seen = HashSet::with_capacity(ships.len());
+                    ships.iter().all(|ship| ship.fleet_ship_id > 0 &&
+                        ship.side > 0 && ship.minerals_mined_this_level >= 0 &&
+                        seen.insert(ship.fleet_ship_id))
+                });
+                if let Some(amount) = campaign_banked_minerals {
+                    let may_bank = outcome.banks_minerals(
+                        mission.bank_player_minerals, mission.bank_on_finished,
+                    );
+                    if (!may_bank && amount != 0) || (may_bank && fleet.is_none() && campaign_fleet.is_some())
+                    {
+                        return Err(invalid("campaign mineral receipt is inconsistent with the mission or fleet ledger"));
+                    }
+                    if let Some(ships) = fleet.filter(|ships| may_bank && ships.iter()
+                        .all(|ship| ship.side != mission.player_side || ship.is_dead.is_some()))
+                    {
+                        if amount != surviving_fleet_minerals(ships, mission.player_side)? {
+                            return Err(invalid("campaign banked minerals differ from surviving FleetShip cargo"));
+                        }
+                    }
+                }
                 progress.match_results.played = progress.match_results.played
                     .checked_add(1)
                     .ok_or_else(|| invalid("career match count overflow"))?;
@@ -3111,10 +3135,10 @@ impl BattleCatalog {
                 // Recompute the exact source conversion from the committed
                 // combat receipt; a crafted outcome cannot mint free ships.
                 if let Some(prices) = mission.defeat_salvage_prices {
-                    let ledger = campaign_fleet.as_deref().ok_or_else(||
-                        invalid("Neptune defeat salvage requires real FleetShip receipts"))?;
+                    let ledger = fleet.ok_or_else(||
+                        invalid("Neptune defeat salvage requires valid FleetShip receipts"))?;
                     let mut remaining = if outcome.winner_side != mission.player_side {
-                        neptune_salvage_minerals(ledger, mission.player_side)?
+                        surviving_fleet_minerals(ledger, 3 - mission.player_side)?
                     } else { 0 };
                     let mut received = outcome.defeat_salvage_ships.iter();
                     let deployed_ids = ledger.iter().map(|ship| ship.fleet_ship_id)
@@ -3169,8 +3193,6 @@ impl BattleCatalog {
                     } else {
                         progress.bank_history_complete = false;
                     }
-                } else if campaign_banked_minerals.is_some_and(|minerals| minerals > 0) {
-                    return Err(invalid("campaign minerals were banked without mission authorization"));
                 }
                 if let Some(squads) = campaign_squads.filter(|squads| {
                     let mut seen = HashSet::new();
@@ -3202,12 +3224,7 @@ impl BattleCatalog {
                 } else {
                     progress.battles_without_squad_data += 1;
                 }
-                if let Some(ships) = campaign_fleet.filter(|ships| {
-                    let mut seen = HashSet::new();
-                    ships.iter().all(|ship| ship.fleet_ship_id > 0 &&
-                        ship.side > 0 && ship.minerals_mined_this_level >= 0 &&
-                        seen.insert(ship.fleet_ship_id))
-                }) {
+                if let Some(ships) = fleet {
                     for ship in ships {
                         let fleet = progress.fleet.entry(ship.fleet_ship_id).or_insert_with(|| {
                             FleetProgress { side: ship.side,
