@@ -9217,7 +9217,7 @@ class ExperimentHub {
             configuration_sha256:crypto.createHash('sha256')
                 .update(JSON.stringify(frozen)).digest('hex'),
             frozen_parameters:frozen, resources,
-            ...(selectedMetrics?.length?{metric_selection:selectedMetrics.slice()}:{}),
+            ...(selectedMetrics!==null?{metric_selection:selectedMetrics.slice()}:{}),
             ...(['courier','tinybrains','bees_native'].includes(project.id)
                 ?{checkpoint_proof_required:true}:{}),
             ...(selected.evaluation_stop
