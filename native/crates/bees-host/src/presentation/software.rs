@@ -43,6 +43,15 @@ impl VisualClock {
         Some((ticks as f32 - self.lag_ticks).max(0.0) * self.fixed_dt)
     }
 
+    pub(super) fn seconds(self) -> f64 {
+        (self.tick as f64 - f64::from(self.lag_ticks)).max(0.0) * f64::from(self.fixed_dt)
+    }
+
+    pub(super) fn sample_age(self, snapshot_age: f32) -> Option<f32> {
+        (snapshot_age.is_finite() && snapshot_age >= 0.0)
+            .then(|| (snapshot_age - self.lag_ticks * self.fixed_dt).max(0.0))
+    }
+
     fn is_valid(self) -> bool {
         self.fixed_dt.is_finite() && self.fixed_dt > 0.0
     }
@@ -2171,13 +2180,13 @@ impl NativeSoftwareRenderer {
     /// collisions, policy state, or second ship asset definitions exist.
     #[cfg(feature = "client")]
     pub(super) fn begin_remote_art(
-        &mut self, camera: NativeCamera, tick: u64, dt: f32,
+        &mut self, camera: NativeCamera, clock: VisualClock,
     ) -> (usize, usize, usize, usize) {
         self.camera = camera;
         self.sprite_raster_candidate_pixels = 0;
         self.sprite_raster_opaque_pixels = 0;
         self.sprite_raster_blended_pixels = 0;
-        self.draw_map_background(tick, dt)
+        self.draw_map_background(clock)
     }
 
     #[cfg(feature = "client")]
@@ -3229,7 +3238,7 @@ impl NativeSoftwareRenderer {
     /// Unity Map.SpriteRenderer stretches its imported PNG over its actual
     /// centered 512- or 1024-unit prefab square, independent of Level bounds.
     /// Clamp the scan to on-screen texels and draw only in the native client.
-    fn draw_map_background(&mut self, tick: u64, dt: f32) -> (usize, usize, usize, usize) {
+    fn draw_map_background(&mut self, clock: VisualClock) -> (usize, usize, usize, usize) {
         let Some(background) = self.map_background else {
             self.pixels.fill(0x080e19);
             return (0, 0, 0, 0);
@@ -3257,7 +3266,7 @@ impl NativeSoftwareRenderer {
             return (0, atlas.loaded, 0, 0);
         }
         let ring_phase = if matches!(background, NativeMapBackdrop::Uranus) {
-            ((f64::from(dt) * tick as f64 * 5.0 + 1.0e-6)
+            ((clock.seconds() * 5.0 + 1.0e-6)
                 .floor().max(0.0) as u64 % 300) as u16
         } else { 0 };
         let key = (background, self.width, self.height,
@@ -3378,7 +3387,7 @@ impl NativeSoftwareRenderer {
         self.sprite_raster_opaque_pixels = 0;
         self.sprite_raster_blended_pixels = 0;
         let (background_pixels, background_types, map_ring_layers, cached_pixels) =
-            self.draw_map_background(view.tick, view.fixed_step_seconds);
+            self.draw_map_background(VisualClock::at_tick(view.tick, view.fixed_step_seconds));
         if self.death_owner != Some((view.world_id, view.episode_revision)) {
             self.pending_visual_event_counts = NativeRenderCounts::default();
         }

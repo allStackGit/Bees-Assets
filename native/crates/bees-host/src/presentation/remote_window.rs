@@ -381,9 +381,10 @@ impl RemoteArtwork {
         self.raster.set_map_background(background);
         let tick = state["tick"].as_u64().unwrap_or(0);
         let dt = state["fixed_step_seconds"].as_f64().unwrap_or(0.0) as f32;
-        let clock = VisualClock::new(tick, dt, visual.lag_ticks_at(fraction));
+        let clock = visual.clock(tick, dt, fraction);
+        let visual_seconds = clock.seconds() as f32;
         let (background_pixels, _, rings, cached_pixels) =
-            self.raster.begin_remote_art(camera, tick, dt);
+            self.raster.begin_remote_art(camera, clock);
         stats.map_background_pixels_drawn += background_pixels as u64;
         stats.map_background_cached_pixels += cached_pixels as u64;
         stats.map_ring_layer_draws += rings as u64;
@@ -414,7 +415,7 @@ impl RemoteArtwork {
                     ));
                 let Some(stage) = stage else { continue };
                 if self.raster.draw_fire_tank_stage(id, stage,
-                    Pose { position: point, rotation_degrees: angle }, tick as f32 * dt) {
+                    Pose { position: point, rotation_degrees: angle }, visual_seconds) {
                     self.fire_tanks.insert(id);
                     stats.fire_tank_sprite_draws += 1;
                 }
@@ -511,7 +512,7 @@ impl RemoteArtwork {
                     values[1].as_f64()? as f32,
                 )));
             let rocket_flares = ship["rocket_flare_bank"].as_u64()
-                .filter(|&bank| bank <= 2).map(|bank| (bank as u8, tick as f32 * dt));
+                .filter(|&bank| bank <= 2).map(|bank| (bank as u8, visual_seconds));
             let weapon_charge = ship["weapon_charge_seconds"].as_f64().map(|seconds| seconds as f32);
             let mounts = ship["weapon_mount_poses"].as_array().filter(|values| values.len() <= 5)
                 .map(|values| std::array::from_fn(|slot| {
@@ -521,8 +522,8 @@ impl RemoteArtwork {
             let aiming_eyes = ship["weapon_eye_aiming_mask"].as_u64()
                 .and_then(|mask| u8::try_from(mask).ok()).unwrap_or(0);
             let pose = Pose { position: point, rotation_degrees: visual.heading(ship, fraction) };
-            if let Some(age) = ship["attack_marker_age_seconds"].as_f64() {
-                self.attack_markers.push((pose, age as f32));
+            if let Some(age) = attack_marker_age(ship, clock) {
+                self.attack_markers.push((pose, age));
             }
             if let Some(draws) = self.raster.remote_ship_art(RemoteShipArt {
                 ship_type: kind,
@@ -534,7 +535,7 @@ impl RemoteArtwork {
                 rocket_flares,
                 weapon_charge,
                 mounts,
-                seconds: tick as f32 * dt,
+                seconds: visual_seconds,
                 striker_loaded: ship["striker_bomb_ready"].as_bool().unwrap_or(false),
                 aiming_eyes,
             }) {
@@ -832,6 +833,10 @@ impl RemoteVisual {
         let Some(began) = self.began else { return 1.0 };
         (now.saturating_duration_since(began).as_secs_f32() / self.duration.as_secs_f32())
             .clamp(0.0, 1.0)
+    }
+
+    fn clock(&self, tick: u64, dt: f32, fraction: f32) -> VisualClock {
+        VisualClock::new(tick, dt, self.lag_ticks_at(fraction))
     }
 
     fn lag_ticks_at(&self, fraction: f32) -> f32 {
@@ -2923,6 +2928,12 @@ fn draw_campaign_dialogue(
         "L reveal/next   K skip   Backspace previous",1,MUTED);
 }
 
+fn attack_marker_age(ship: &Value, clock: VisualClock) -> Option<f32> {
+    let age = ship["attack_marker_age_seconds"].as_f64()? as f32;
+    clock.sample_age(age).filter(|age|
+        *age < bees_gameplay::level_events::PLAYER_ATTACK_MARKER_SECONDS)
+}
+
 fn draw(pixels: &mut [u32], state: Option<&Value>, camera: Option<NativeCamera>,
     selected: &[i64], squad_list_offset: usize, notice: &str, side: i32, mode: Option<TargetMode>,
     patrol_start: Option<Vec2>, metrics: &WireCounts, dialogue_line: usize,
@@ -2972,6 +2983,8 @@ fn draw(pixels: &mut [u32], state: Option<&Value>, camera: Option<NativeCamera>,
     text::draw_at(pixels, WIDTH, FIELD + 14, 76,
         "F1: controls and shortcuts", 1, MUTED);
     if let (Some(state), Some(camera)) = (state,camera) {
+        let clock = visual.clock(state["tick"].as_u64().unwrap_or(0),
+            state["fixed_step_seconds"].as_f64().unwrap_or(0.0) as f32, fraction);
         let human_side = state["human_side"].as_i64().and_then(|side| i32::try_from(side).ok());
         if let Some(map) = bounds(state) {
             let a=screen(camera,map.min);
@@ -3106,9 +3119,7 @@ fn draw(pixels: &mut [u32], state: Option<&Value>, camera: Option<NativeCamera>,
                      color);
             }
             if !show_art {
-                if let Some(age) = ship["attack_marker_age_seconds"].as_f64()
-                    .filter(|age| (0.0..f64::from(bees_gameplay::level_events::PLAYER_ATTACK_MARKER_SECONDS)).contains(age))
-                {
+                if let Some(age) = attack_marker_age(ship, clock) {
                     let (x, y) = center;
                     let radius = if (age * 2.0).floor() as usize % 2 == 0 { 11 } else { 9 };
                     let color = 0xffba6d;
