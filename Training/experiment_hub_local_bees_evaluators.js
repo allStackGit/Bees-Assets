@@ -73,7 +73,14 @@ async function inspect(o,lease) {
     }
 }
 async function reconcileLease(hub,o,lease) {
-    const doc=await inspect(o,lease);
+    let doc=await inspect(o,lease);
+    if(doc&&lease.evaluator_cancel_requested_at&&
+        !['exited','dead','created'].includes(doc.State?.Status)) {
+        // Stop only the fully verified independent evaluator container.
+        // Never release the lease until the existing cleanup path proves absence.
+        await docker(o,['container','stop','--time=10',doc.Id],30000);
+        doc=await inspect(o,lease);
+    }
     if(doc) {
         if(!['exited','dead','created'].includes(doc.State?.Status))return {active:true,issue:null};
         // Never force-remove a potentially live workload or release its CPU.
@@ -81,7 +88,8 @@ async function reconcileLease(hub,o,lease) {
         // A failure before Python promotes the checkpoint otherwise leaves
         // no failure receipt and looks like a silently stalled queue.
         let issue=null;
-        if(doc.State?.Status==='dead'||doc.State?.ExitCode!==0) {
+        if(!lease.evaluator_cancel_requested_at&&
+            (doc.State?.Status==='dead'||doc.State?.ExitCode!==0)) {
             let detail=doc.State?.Error||'';
             try {
                 const result=await exec(o.dockerSudo?'/usr/bin/sudo':'/usr/bin/docker',
@@ -234,6 +242,11 @@ async function reconcile(hub,machine) {
         const root=path.join(o.artifacts,job.id);
         if(!fs.existsSync(path.join(root,'job.json')))continue;
         try {
+            const blocked=hub.beesEvaluationBlock(machine,job.id);
+            if(blocked) {
+                note(job.id,blocked);
+                continue;
+            }
             const frozen=frozenJob(o,target,job);
             if(!frozen)continue;
             const lease=hub.reserveBeesEvaluator(machine,job.id,suite,frozen.cases,frozen.image);
@@ -248,4 +261,72 @@ async function reconcile(hub,machine) {
     }
     return issues;
 }
-module.exports={reconcile};
+// Read-only display inventory. A local completed directory is not a verified
+// Hub receipt; the UI displays accepted receipts separately.
+async function inventory(machine,jobs,leases) {
+    if(!jobs.length)return {};
+    let o;
+    try{o=options(machine);}catch(error){
+        return Object.fromEntries(jobs.map(job=>[job.id,{issue:String(error.message||error).slice(0,200)}]));
+    }
+    const result={};
+    for(const job of jobs) {
+        if(!UUID.test(job.id))continue;
+        const item={};
+        result[job.id]=item;
+        try {
+            const base=path.join(o.artifacts,job.id,'checkpoint-evaluations');
+            if(fs.existsSync(base)) {
+                const root=directory(base);
+                const pending=path.join(root,'pending');
+                if(fs.existsSync(pending)) {
+                    try {
+                        const identity=readJson(path.join(directory(pending),'snapshot.json'),4096);
+                        if(identity.schema_version!==1||!SHA.test(identity.model_sha256||'')||
+                            !Number.isSafeInteger(identity.step)||identity.step<0)
+                            throw Error('Invalid pending checkpoint identity.');
+                        item.pending={step:identity.step,sha256:identity.model_sha256};
+                    }catch(error) {
+                        if(error.code!=='ENOENT')throw error;
+                    }
+                }
+                const queue=path.join(root,'queued');
+                const queued=fs.existsSync(queue)?fs.readdirSync(directory(queue),{withFileTypes:true})
+                    .filter(entry=>entry.isDirectory()&&/^\d{20}-[a-f0-9]{64}$/.test(entry.name))
+                    .map(entry=>entry.name).sort():[];
+                item.queued_count=queued.length;
+                item.queued=queued.slice(0,50).map(entry=>({
+                    step:Number(entry.slice(0,20)),sha256:entry.slice(21),
+                })).filter(entry=>Number.isSafeInteger(entry.step));
+                const count=(part,pattern)=>{
+                    const dir=path.join(root,part);
+                    return fs.existsSync(dir)?fs.readdirSync(directory(dir),{withFileTypes:true})
+                        .filter(entry=>entry.isDirectory()&&pattern.test(entry.name)).length:0;
+                };
+                item.local_completed_count=count('completed',SHA);
+                item.local_failed_count=count('failed',/^[a-f0-9]{64}-[a-f0-9]{32}$/);
+            }
+            const lease=leases.find(l=>l.evaluator_job_id===job.id);
+            if(lease) {
+                item.lease_id=lease.id;
+                const doc=await inspect(o,lease);
+                if(doc) {
+                    item.container_state=doc.State?.Status;
+                    item.started_at=doc.State?.StartedAt;
+                    if(item.pending&&doc.State?.Running) {
+                        const output=await docker(o,['container','logs','--tail','30',doc.Id],5000);
+                        const progress=[...output.matchAll(/\[Bees Hub evaluation\] Checkpoint (\d+): (\d+)(?:\/(\d+) match groups| cases) complete\./g)]
+                            .filter(match=>Number(match[1])===item.pending.step).at(-1);
+                        if(progress)item.progress={completed:Number(progress[2]),
+                            total:progress[3]?Number(progress[3]):null,
+                            unit:progress[3]?'match groups':'cases'};
+                    }
+                }
+            }
+        }catch(error) {
+            item.issue=String(error.message||error).slice(0,200);
+        }
+    }
+    return result;
+}
+module.exports={reconcile,inventory};
