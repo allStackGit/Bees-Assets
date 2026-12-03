@@ -72,13 +72,13 @@ def install_checkpoint_publisher():
         raise ValueError("Invalid private checkpoint evaluation root.")
     from mlagents.trainers.trainer.rl_trainer import RLTrainer
     original_checkpoint = RLTrainer._checkpoint
-    original_maybe = RLTrainer._maybe_save_model
+    original_advance = RLTrainer.advance
     last_step = None
     saves = 0
     last_published = -float("inf")
     baseline = schedule["include_baseline"]
 
-    def publish(trainer, step, exported=None):
+    def publish(trainer, step, exported=None, initial=False):
         nonlocal last_published
         pending = root / "pending"
         if pending.exists() or time.monotonic() - last_published < schedule["min_seconds"]:
@@ -102,6 +102,13 @@ def install_checkpoint_publisher():
             (temporary / "snapshot.json").write_text(
                 json.dumps({"schema_version": 1, "step": step, "model_sha256": sha},
                            sort_keys=True) + "\n", encoding="utf-8")
+            if initial:
+                # Retain the starting model even if the benchmark fails or
+                # the job is stopped. Never overwrite an existing baseline.
+                baseline_dir = root / "baseline"
+                if baseline_dir.exists():
+                    raise RuntimeError("Starting checkpoint already exists.")
+                shutil.copytree(temporary, baseline_dir)
             temporary.rename(pending)
             last_published = time.monotonic()
             print(f"[Bees Hub evaluation] Published {sha[:12]} at step {step}.", flush=True)
@@ -127,19 +134,22 @@ def install_checkpoint_publisher():
                 maybe_publish(self, step, Path(result.file_path))
         return result
 
-    def maybe_save(self, step_after_process):
+    def advance(self):
         nonlocal baseline
         if baseline:
+            # ML-Agents 1.1 initializes/restores policies before advance().
+            # Unlike _maybe_save_model, this precedes trajectory processing
+            # and the first optimizer update. A fresh run is exactly step 0.
+            publish(self, int(self.get_step), initial=True)
             baseline = False
-            maybe_publish(self, int(self.get_step))
-        return original_maybe(self, step_after_process)
+        return original_advance(self)
 
     RLTrainer._checkpoint = checkpoint
-    RLTrainer._maybe_save_model = maybe_save
+    RLTrainer.advance = advance
 
     def restore():
         RLTrainer._checkpoint = original_checkpoint
-        RLTrainer._maybe_save_model = original_maybe
+        RLTrainer.advance = original_advance
 
     return restore
 
