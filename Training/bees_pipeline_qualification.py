@@ -16,6 +16,8 @@ import os
 from pathlib import Path
 import secrets
 import socket
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -53,7 +55,13 @@ def capture(root, job, options, count):
                     for name, spec in specs.items()}
         selected = sorted(specs)[0]
         settings = options.behaviors[selected.split("?")[0]]
-        processor = AgentProcessor(policies[selected], selected, StatsReporter("qualification"),
+        class DiscardStats(StatsReporter):
+            def add_stat(self, *args, **kwargs):
+                pass
+            def set_stat(self, *args, **kwargs):
+                pass
+
+        processor = AgentProcessor(policies[selected], selected, DiscardStats("qualification"),
                                    max_trajectory_length=settings.time_horizon)
         trajectories = AgentManagerQueue(selected)
         processor.publish_trajectory_queue(trajectories)
@@ -83,7 +91,7 @@ def capture(root, job, options, count):
         print(json.dumps({"component": "fixture", "behavior": selected,
                           "trajectories": len(records), "experiences": steps,
                           "seconds": time.perf_counter()-started}), flush=True)
-        return selected, specs[selected], policies[selected], records
+        return selected, specs, policies, records
     finally:
         try:
             if env is not None:
@@ -295,11 +303,11 @@ def main():
         options = RunOptions.from_dict(yaml.safe_load(trainer_file.read_text(encoding="utf-8")))
         configure_torch(options, "cuda" if args.disposable_ppo else "cpu")
         os.environ["BEES_TRAINING_LOG_DIR"] = str(root)
-        behavior, spec, policy, records = capture(root, job, options, args.capture_experiences)
-        print(json.dumps(transport(options, behavior, spec, policy, records,
+        behavior, specs, policies, records = capture(root, job, options, args.capture_experiences)
+        print(json.dumps(transport(options, behavior, specs[behavior], policies[behavior], records,
                                    args.clients, args.repeats)), flush=True)
         if args.disposable_ppo:
-            print(json.dumps(ppo(root, options, behavior, spec, policy, records)), flush=True)
+            print(json.dumps(ppo(root, options, behavior, specs[behavior], policies[behavior], records)), flush=True)
     return 0
 
 
