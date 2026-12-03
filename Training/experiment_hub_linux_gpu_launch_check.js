@@ -48,11 +48,20 @@ function verify(argv) {
             kfd_access:kfdAccess,allowed_access:allowedAccess,
             denied_access:deniedAccess};
     }
-    const result=JSON.parse(execFileSync(executable,args,{
-        encoding:'utf8',timeout:bindings.length>1?40000:12000,
-        maxBuffer:4096,killSignal:'SIGKILL',
-        stdio:['ignore','pipe','pipe'],
-    }));
+    let stdout;
+    try {
+        stdout=execFileSync(executable,args,{
+            encoding:'utf8',timeout:bindings.length>1?40000:12000,
+            maxBuffer:4096,killSignal:'SIGKILL',
+            stdio:['ignore','pipe','pipe'],
+        });
+    }catch(error) {
+        const stderr=String(error.stderr||'').trim().split(/\r?\n/).filter(Boolean);
+        const detail=error.code==='ETIMEDOUT'?'HIP runtime verification timed out':
+            stderr.at(-1)||error.message||error;
+        throw Error(String(detail).trim().slice(0,160));
+    }
+    const result=JSON.parse(stdout);
     if(!Array.isArray(result?.pci_addresses)||
         result.pci_addresses.length!==bindings.length||
         result.pci_addresses.some((pci,i)=>pci!==bindings[i].pci_address))

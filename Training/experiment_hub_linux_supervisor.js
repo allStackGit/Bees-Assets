@@ -687,9 +687,15 @@ class LinuxSupervisor {
             throw Error('GPU preflight record cleanup not verified: '+
                 String(error.message||error).slice(0,160));
         }
-        if(failure)
-            throw Error('GPU device access preflight failed: '+
-                String(failure.message||failure).slice(0,160));
+        if(failure) {
+            // execFile errors begin with the full systemd-run invocation.
+            // Preserve the actual verifier error within the bounded receipt.
+            const stderr=String(failure.stderr||'').trim().split(/\r?\n/);
+            const diagnostic=stderr.findLast(line=>line.startsWith('GPU startup verification failed: '));
+            const detail=diagnostic?.slice('GPU startup verification failed: '.length)||
+                stderr.filter(Boolean).at(-1)||String(failure.message||failure);
+            throw Error('GPU preflight failed: '+detail.trim().slice(0,136));
+        }
     }
 
     terminalAfterUnload(record) {

@@ -7110,6 +7110,16 @@ document.addEventListener('DOMContentLoaded', () => {
             statusBrief.textContent=waitingOnParent||
                 (readiness&&!readiness.eligible?'Start blocked: '+readiness.reason:status);
             statusCell.append(statusBrief);
+            if(proof&&j.status==='waiting_adapter') {
+                const probeStatus=document.createElement('div');
+                probeStatus.className='hub-secondary';
+                const description=gpuProof.replace(/^ · /,'');
+                probeStatus.textContent=description+
+                    (proof.status==='requested'&&!proof.automation_paused
+                        ?proof.first_offered_at?' · Awaiting worker result':' · Awaiting worker dispatch'
+                        :proof.diagnostic?' — '+proof.diagnostic:'');
+                statusCell.append(probeStatus);
+            }
             const fullStatus=status+lineage+promoted+gpuProof+readinessText+
                 checkpointRecovery+noTrainer+distributedSummary+launchText+scheduleText+
                 abortText+bundleLabel+
@@ -7121,8 +7131,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 statusCell.append(recordDetail('job-status:'+j.id,
                     'Full status and eligibility',fullStatus));
 
-            statusCell.title=readiness?.reason||
-                proof?.diagnostic||detail||j.status_reason||status;
+            statusCell.title=proof?.diagnostic||
+                readiness?.reason||detail||j.status_reason||status;
             const pinnedGpuDevices=(provenanceLease?.gpu_bindings||[])
                 .map(binding=>{
                     const physical=(machine?.observed_gpus||[])
@@ -7543,7 +7553,8 @@ document.addEventListener('DOMContentLoaded', () => {
             if(j.gpu_probe_block===null&&
                 (proof?.status!=='requested'||proof.automation_paused))
                 actions.append(button(proof?.automation_paused?'Resume GPU access probe':
-                    proof?.status==='verified'?'Recheck GPU device access':'Check GPU device access',async()=>{
+                    proof?.status==='verified'?'Recheck GPU device access':
+                    proof?.status==='rejected'?'Retry GPU device access':'Check GPU device access',async()=>{
                     if(!confirm('Run an inert Linux GPU access probe for '+
                         j.configuration_name+' on '+machine.name+
                         '? It checks which render devices a short isolated probe can open. '+
