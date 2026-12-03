@@ -5,7 +5,7 @@
 //! battle is selectable only after its durable end record exists. This module
 //! never traverses arbitrary user directories or loads training records.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -280,17 +280,28 @@ pub(super) fn list_frozen_battles(
     Ok(clips)
 }
 
-/// Latest/best model receipts can change independently of an archived
-/// battle. The game launcher freezes each played model's *run config* in
-/// that battle's own folder. Model weights remain referenced by their
-/// immutable SHA-verified manifest instead of copied into every save.
+/// Numbered battle archives own their recordings even when the original
+/// training registration has been removed. Registrations supply titles.
 pub(super) fn list_trained(
     save_root: &Path, models: impl Iterator<Item = (String, String)>,
 ) -> io::Result<Vec<RecordedBattle>> {
     let mut clips = Vec::new();
     let mut digests = HashMap::new();
-    for (game_id, title) in models {
-        let directory = save_root.join("battles").join(&game_id);
+    let mut titles = models.collect::<BTreeMap<_, _>>();
+    let root = save_root.join("battles");
+    match fs::read_dir(&root) {
+        Ok(entries) => for entry in entries {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() { continue; }
+            let name = entry.file_name();
+            let Some(game_id) = name.to_str().filter(|name| super::trained_game_archive_id(name)) else { continue; };
+            titles.entry(game_id.to_owned()).or_insert_with(|| format!("Trained battle ({game_id})"));
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(clips),
+        Err(error) => return Err(error),
+    }
+    for (game_id, title) in titles {
+        let directory = root.join(&game_id);
         for QuickRecording { number, rematch, folder, trace } in
             completed_quick_battles(&directory, true)?
         {

@@ -4162,13 +4162,13 @@ impl QuickBattleStart {
 
     fn load(path: &Path) -> Result<Self, Box<dyn Error>> {
         let start: Self = serde_json::from_slice(&fs::read(path)?)?;
-        let portable_freeplay = start.schema_version == 3 && !start.remote_host &&
-            portable_freeplay_source_battle(&start.source_config).is_some();
+        let portable_archive = start.schema_version == 3 && !start.remote_host &&
+            portable_generated_source(&start.source_config).is_some();
         if !(1..=3).contains(&start.schema_version) ||
             (start.schema_version >= 3 && start.assets_sha256.as_ref()
                 .is_none_or(|assets| assets.is_empty())) ||
             start.kind != "native_quick_battle_start" ||
-            (!start.source_config.is_absolute() && !portable_freeplay) ||
+            (!start.source_config.is_absolute() && !portable_archive) ||
             start.source_sha256.len() != 64 ||
             !start.source_sha256.bytes().all(|ch|
                 ch.is_ascii_digit() || (b'a'..=b'f').contains(&ch))
@@ -4179,7 +4179,12 @@ impl QuickBattleStart {
     }
 }
 
-fn portable_freeplay_source_battle(path: &Path) -> Option<&str> {
+fn trained_game_archive_id(game: &str) -> bool {
+    game.strip_prefix("trained-").is_some_and(|id| (1..=40).contains(&id.len()) &&
+        id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')))
+}
+
+fn portable_generated_source(path: &Path) -> Option<(&str, &str)> {
     let path = path.to_str()?;
     let windows = path.starts_with(r"\\") || matches!(path.as_bytes(),
         [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic());
@@ -4188,13 +4193,14 @@ fn portable_freeplay_source_battle(path: &Path) -> Option<&str> {
     if components.next()? != "replay-source-run.json" { return None; }
     let battle = components.next()?;
     let number = battle.strip_prefix("battle-")?;
+    let game = components.next()?;
     if number.len() < 6 || !number.bytes().all(|byte| byte.is_ascii_digit()) ||
-        number.parse::<u64>().is_err() || components.next()? != SAVED_FREEPLAY_ROSTER_GAME_ID ||
+        number.parse::<u64>().is_err() || (game != SAVED_FREEPLAY_ROSTER_GAME_ID && !trained_game_archive_id(game)) ||
         components.next()? != "battles"
     {
         return None;
     }
-    Some(battle)
+    Some((game, battle))
 }
 
 /// Modern immutable battle starts guarantee that the first authoritative
@@ -9066,13 +9072,12 @@ fn generated_round_source(game: &Path, start: &QuickBattleStart) -> io::Result<P
     let game = game.canonicalize()?;
     let source = if start.source_config.parent().and_then(Path::parent) == Some(game.as_path()) {
         start.source_config.clone()
-    } else if !start.remote_host && start.schema_version == 3 &&
-        game.file_name().is_some_and(|name| name == SAVED_FREEPLAY_ROSTER_GAME_ID)
-    {
+    } else if !start.remote_host && start.schema_version == 3 {
         // The archive can move between operating systems. Resolve the old
         // numbered battle within this library, never under its old root.
-        let battle = portable_freeplay_source_battle(&start.source_config)
-            .ok_or_else(|| invalid("generated FreePlay source has no portable archive identity"))?;
+        let (_, battle) = portable_generated_source(&start.source_config)
+            .filter(|(id, _)| game.file_name().and_then(|name| name.to_str()) == Some(*id))
+            .ok_or_else(|| invalid("generated battle source is outside its frozen game archive"))?;
         game.join(battle).join("replay-source-run.json")
     } else {
         return Err(invalid("generated battle source is outside its frozen game archive"));
@@ -9177,7 +9182,7 @@ fn recover_generated_library_battle(
         let source = generated_round_source(&directory, &saved)?;
         let relocated = source != saved.source_config;
         if relocated && format!("{:x}", Sha256::digest(fs::read(&source)?)) != saved.source_sha256 {
-            return Err(invalid("relocated FreePlay battle source does not match its saved identity").into());
+            return Err(invalid("relocated battle source does not match its saved identity").into());
         }
         let current = QuickBattleStart::capture(&source, remote_host)?
             .ok_or_else(|| invalid(
