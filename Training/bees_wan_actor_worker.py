@@ -20,6 +20,7 @@ import io
 import json
 import math
 import os
+import pickle
 import queue
 import signal
 import subprocess
@@ -54,6 +55,237 @@ NETWORK_TRAFFIC_STATE_FILE = "worker-network-traffic.json"
 MIB_BYTES = 1024 * 1024
 MAX_LOCAL_UNITY_ENVS = 64
 DETACHED_UNITY_SHUTDOWN_SECONDS = 2.0
+LOCAL_INFERENCE_ENV = "BEES_LOCAL_INFERENCE_DIRECTORY"
+
+
+
+class LocalInferenceClient:
+    """Private job-local IPC; each collector has one synchronous outstanding call."""
+
+    def __init__(self, directory: Path):
+        from multiprocessing.connection import Client
+
+        self.connection = Client(
+            str(directory / "inference.sock"), family="AF_UNIX",
+            authkey=(directory / "key").read_bytes(),
+        )
+
+    def request(self, *message):
+        # Plain pickle over an authenticated private socket avoids CUDA tensor
+        # handles, multiprocessing resource-sharer FDs and network compression.
+        self.connection.send_bytes(pickle.dumps(message, protocol=5))
+        if not self.connection.poll(120):
+            raise TimeoutError("Local GPU inference owner did not respond.")
+        ok, result = pickle.loads(self.connection.recv_bytes(wan.MAX_DECOMPRESSED_PAYLOAD_BYTES))
+        if not ok:
+            raise RuntimeError("Local GPU inference: " + result)
+        return result
+
+    def close(self):
+        self.connection.close()
+
+
+def _merge_local_decisions(requests, action_spec):
+    from mlagents_envs.base_env import DecisionSteps
+
+    steps = [request[0] for request in requests]
+    if len(steps) == 1:
+        return steps[0]
+    masks = None
+    if action_spec.discrete_size and any(item.action_mask is not None for item in steps):
+        masks = [
+            np.concatenate([
+                item.action_mask[index] if item.action_mask is not None
+                else np.zeros((len(item), size), dtype=bool)
+                for item in steps
+            ])
+            for index, size in enumerate(action_spec.discrete_branches)
+        ]
+    return DecisionSteps(
+        obs=[np.concatenate([item.obs[index] for item in steps])
+             for index in range(len(steps[0].obs))],
+        reward=np.concatenate([item.reward for item in steps]),
+        agent_id=np.concatenate([item.agent_id for item in steps]),
+        action_mask=masks,
+        group_id=np.concatenate([item.group_id for item in steps]),
+        group_reward=np.concatenate([item.group_reward for item in steps]),
+    )
+
+
+def _slice_local_inference(value, start, end):
+    from mlagents.torch_utils import torch
+    from mlagents_envs.base_env import _ActionTupleBase
+
+    if isinstance(value, _ActionTupleBase):
+        return type(value)(
+            continuous=None if value.continuous is None else _slice_local_inference(value.continuous, start, end),
+            discrete=None if value.discrete is None else _slice_local_inference(value.discrete, start, end),
+        )
+    if torch.is_tensor(value):
+        return value[start:end].detach().cpu()
+    if isinstance(value, (np.ndarray, list)):
+        return value[start:end]
+    return value
+
+
+def run_local_inference_owner(directory: Path) -> int:
+    """One GPU model/cache/launch owner, batching only identical frozen policies.
+
+    Independent collectors keep CPU Unity IPC and trajectory ownership. The
+    service is private to the container and never accepts WAN traffic.
+    """
+    from multiprocessing.connection import Listener
+    from mlagents.torch_utils import torch, set_torch_config
+
+    torch.set_num_threads(1)
+    torch.set_num_interop_threads(1)
+    if not torch.cuda.is_available():
+        raise RuntimeError("Shared local GPU inference requires its leased CUDA/ROCm device.")
+    torch.set_default_device("cuda")
+    pending = queue.Queue(maxsize=32)
+    policies = {}
+    references = {}
+    configured = False
+    window_start = time.monotonic()
+    batches = agents = requests = 0
+    inference_seconds = 0.0
+    listener = Listener(
+        str(directory / "inference.sock"), family="AF_UNIX", backlog=16,
+        authkey=(directory / "key").read_bytes(),
+    )
+
+    def submit(owner, message):
+        result = queue.Queue(maxsize=1)
+        pending.put((owner, message, result))
+        return result.get()
+
+    def serve(connection, owner):
+        try:
+            while True:
+                message = pickle.loads(connection.recv_bytes(wan.MAX_DECOMPRESSED_PAYLOAD_BYTES))
+                reply = submit(owner, message)
+                connection.send_bytes(pickle.dumps(reply, protocol=5))
+        except (EOFError, OSError):
+            pass
+        finally:
+            connection.close()
+            submit(owner, ("disconnect",))
+
+    def accept():
+        from multiprocessing import AuthenticationError
+
+        while True:
+            try:
+                connection = listener.accept()
+            except AuthenticationError:
+                continue
+            threading.Thread(
+                target=serve, args=(connection, object()), daemon=True,
+                name="bees-local-inference-client",
+            ).start()
+
+    def collect_unused():
+        used = {key for mapping in references.values() for key in mapping.values()}
+        for key in list(policies):
+            if key not in used:
+                del policies[key]
+
+    def respond(result, value=None, error=None):
+        result.put((error is None, value if error is None else str(error)[:1000]))
+
+    threading.Thread(target=accept, daemon=True, name="bees-local-inference-listener").start()
+    print("[Bees local inference] Shared GPU owner ready.", flush=True)
+    try:
+        while True:
+            first = pending.get()
+            items = [first]
+            # A short bounded gather window permits simultaneous collectors
+            # to form one forward without waiting for slow Unity workers.
+            deadline = time.monotonic() + (0.001 if first[1][0] == "infer" else 0)
+            while len(items) < 16:
+                try:
+                    remaining = deadline - time.monotonic()
+                    items.append(pending.get(timeout=remaining) if remaining > 0 else pending.get_nowait())
+                except queue.Empty:
+                    break
+
+            grouped = {}
+            for owner, message, result in items:
+                try:
+                    command = message[0]
+                    if command == "disconnect":
+                        references.pop(owner, None)
+                        collect_unused()
+                        respond(result)
+                        continue
+                    if command == "register":
+                        _, key, spec, options, seed, payload = message
+                        if key not in policies:
+                            options.torch_settings.device = "cuda"
+                            if not configured:
+                                set_torch_config(options.torch_settings)
+                                torch.set_default_device("cuda")
+                                configured = True
+                            policy = _build_template_policy(key[1], spec, options, seed)
+                            if policy.use_recurrent:
+                                raise RuntimeError("Shared local inference requires feed-forward policies.")
+                            policy.load_weights(payload["weights"])
+                            policy.set_step(payload["step"])
+                            policy.actor.eval()
+                            policies[key] = policy
+                        references.setdefault(owner, {})[key[1]] = key
+                        collect_unused()
+                        respond(result)
+                    elif command == "infer":
+                        _, key, steps, ids = message
+                        if references.get(owner, {}).get(key[1]) != key or key not in policies:
+                            raise RuntimeError("Inference request does not own that exact policy version.")
+                        if len(steps) != len(ids) or not len(steps):
+                            raise RuntimeError("Invalid shared inference batch.")
+                        grouped.setdefault(key, []).append((steps, ids, result))
+                    else:
+                        raise RuntimeError("Unknown local inference operation.")
+                except Exception as exc:
+                    respond(result, error=exc)
+
+            for key, group in grouped.items():
+                try:
+                    policy = policies[key]
+                    # A request contains only feed-forward observations. IDs
+                    # are used for output ordering, not recurrent state.
+                    combined = _merge_local_decisions(group, policy.behavior_spec.action_spec)
+                    ids = [agent for _, local_ids, _ in group for agent in local_ids]
+                    started = time.perf_counter()
+                    with torch.inference_mode():
+                        output = policy.evaluate(combined, ids)
+                    inference_seconds += time.perf_counter() - started
+                    batches += 1
+                    requests += len(group)
+                    agents += len(combined)
+                    offset = 0
+                    for steps, _, result in group:
+                        end = offset + len(steps)
+                        respond(result, {name: _slice_local_inference(value, offset, end)
+                                         for name, value in output.items()})
+                        offset = end
+                except Exception as exc:
+                    for _, _, result in group:
+                        if result.empty():
+                            respond(result, error=exc)
+
+            now = time.monotonic()
+            if now - window_start >= 30:
+                print(f"[Bees local inference] window={now-window_start:.2f}s "
+                      f"batches={batches} requests={requests} agents={agents} "
+                      f"mean_batch={agents/max(1,batches):.2f} "
+                      f"requests_per_batch={requests/max(1,batches):.2f} "
+                      f"forward_seconds={inference_seconds:.3f}", flush=True)
+                window_start = now
+                batches = requests = agents = 0
+                inference_seconds = 0.0
+    finally:
+        listener.close()
+    return 0
 
 
 class _RolloutStageProfiler:
@@ -717,7 +949,14 @@ class BrokerClient:
         value = wan.decode_payload(body)
         if not isinstance(value, Mapping):
             raise RuntimeError("WAN broker policy payload is malformed")
-        return value
+        # The broker returns the current immutable snapshot, not a historical
+        # lookup. Preserve its actual wire version to detect publication races.
+        try:
+            actual_version = int(headers["X-Bees-Policy-Version"])
+        except (KeyError, ValueError) as exc:
+            raise RuntimeError("WAN policy response lacks its version identity.") from exc
+        return {**value, "_bees_wire_version": actual_version,
+                "_bees_wire_sha256": hashlib.sha256(body).hexdigest()}
 
     def control(self, session_id: str, epoch: int) -> Optional[Mapping[str, Any]]:
         status, _headers, body = self._request(
@@ -1027,6 +1266,7 @@ class ActorSession:
         self._uploaders: List[threading.Thread] = []
         self._onnx_temp = tempfile.TemporaryDirectory(prefix=f"bees-wan-actor-{actor_id}-")
         self._current_env_config = None
+        self._local_inference = None
         self._rollout_horizons: Dict[str, int] = {}
         throughput_path = os.environ.get(THROUGHPUT_METRICS_ENV, "").strip()
         self._throughput_metrics_path = (
@@ -1298,6 +1538,9 @@ class ActorSession:
             self._step_diagnostic_thread.join(timeout=2.0)
         self._rollout_profiler.maybe_report(force=True)
         self._write_throughput_metrics(force=True)
+        if self._local_inference is not None:
+            self._local_inference.close()
+            self._local_inference = None
         self._onnx_temp.cleanup()
 
     def _remote_run_options(self) -> Any:
@@ -1316,6 +1559,12 @@ class ActorSession:
             env_count=self.env_count,
         )
         options.engine_settings.no_graphics = not self.graphics
+        if not self.graphics:
+            # A simulation population supplies parallelism across players;
+            # do not create a host-sized Unity JobQueue in every process.
+            options.env_settings.env_args = [
+                *(options.env_settings.env_args or []), "-job-worker-count", "1",
+            ]
         options.torch_settings.device = self.torch_device
         return options
 
@@ -1420,6 +1669,8 @@ class ActorSession:
         # Configure CPU intra-op parallelism before constructing the actor.
         if self.torch_threads is not None:
             torch.set_num_threads(self.torch_threads)
+        if torch.get_num_interop_threads() != 1:
+            torch.set_num_interop_threads(1)
         set_torch_config(options.torch_settings)
         print(
             f"[Bees WAN actor] PyTorch intra-op threads={torch.get_num_threads()}"
@@ -1438,6 +1689,11 @@ class ActorSession:
         np.random.seed(int(options.env_settings.seed))
         torch.manual_seed(int(options.env_settings.seed))
 
+        inference_directory = os.environ.get(LOCAL_INFERENCE_ENV)
+        if inference_directory:
+            if torch.device(actor_device).type != "cpu":
+                raise RuntimeError("Shared local GPU collectors must not own CUDA contexts.")
+            self._local_inference = LocalInferenceClient(Path(inference_directory))
         self._ensure_unity_timer_directory()
         factory = learn.create_environment_factory(
             options.env_settings.env_path,
@@ -1549,10 +1805,12 @@ class ActorSession:
             label="initial reset acknowledgement",
         )
         self._report_startup_phase("synchronizing-policy")
-        self._retry_broker_unavailable(
+        while not self._retry_broker_unavailable(
             lambda: self._synchronize_state(require_policy=True),
             label="initial policy synchronization",
-        )
+        ):
+            if self.stop.wait(0.01):
+                raise KeyboardInterrupt
 
         self._uploaders = [
             threading.Thread(
@@ -1597,10 +1855,14 @@ class ActorSession:
             path.write_bytes(model_bytes)
         return path
 
-    def _apply_policy(self, behavior: str, version: int) -> None:
+    def _apply_policy(self, behavior: str, version: int) -> bool:
         payload = self.client.policy(self.session_id, behavior, -1)
         if payload is None:
             raise RuntimeError(f"Central WAN policy {behavior} unexpectedly returned no payload")
+        if payload.get("_bees_wire_version") != version:
+            # Never stamp actions from a newer snapshot with an older version.
+            self._state_changed.set()
+            return False
         template = self.templates.get(behavior)
         if template is None:
             raise RuntimeError(f"Central WAN policy references unknown behavior {behavior!r}")
@@ -1610,7 +1872,20 @@ class ActorSession:
             step = payload.get("step")
             if not isinstance(weights, Mapping) or not isinstance(step, int):
                 raise RuntimeError("Torch WAN policy payload is malformed")
-            template.load_weights(weights)
+            if self._local_inference is None:
+                template.load_weights(weights)
+            else:
+                if template.use_recurrent:
+                    raise RuntimeError("Shared local inference requires feed-forward policies.")
+                key = (self.session_id, behavior, version, payload["_bees_wire_sha256"])
+                self._local_inference.request(
+                    "register", key, template.behavior_spec, self._remote_run_options(),
+                    int(getattr(template, "seed", 0)), {"weights": weights, "step": step},
+                )
+                client = self._local_inference
+                def shared_evaluate(decisions, global_ids, _key=key, _client=client):
+                    return _client.request("infer", _key, decisions, global_ids)
+                template.evaluate = shared_evaluate
             template.set_step(step)
             policy = template
         elif kind == "frozen_onnx":
@@ -1625,8 +1900,9 @@ class ActorSession:
             raise RuntimeError(f"Unsupported WAN policy kind {kind!r}")
         self.manager.set_policy(behavior, policy)
         self.policy_versions[behavior] = version
+        return True
 
-    def _synchronize_state(self, *, require_policy: bool = False) -> None:
+    def _synchronize_state(self, *, require_policy: bool = False) -> bool:
         state = self.client.state(
             self.session_id,
             self.policy_epoch,
@@ -1679,7 +1955,7 @@ class ActorSession:
             # in the synchronization branch.
             self._state_changed.clear()
             self._stale.clear()
-            return
+            return True
 
         # Finish already-issued old-policy environment actions so local Unity state is current, but do
         # not add those transitions to a new trajectory. Then discard only unfinished trajectory pieces.
@@ -1698,7 +1974,7 @@ class ActorSession:
                 # control-record fetch. That is a normal freshness race, not a broken actor
                 # session. Leave the old epoch unapplied and immediately synchronize again.
                 self._state_changed.set()
-                return
+                return False
             kind = record.get("kind")
             config = record.get("config")
             if kind == "reset":
@@ -1720,7 +1996,7 @@ class ActorSession:
                     # newest epoch instead of surfacing a false session failure.
                     self._stale.set()
                     self._state_changed.set()
-                    return
+                    return False
             elif kind == "parameters":
                 self._current_env_config = config
                 self.manager.set_env_parameters(config)
@@ -1730,7 +2006,8 @@ class ActorSession:
 
         for behavior, version in sorted(remote_versions.items()):
             if self.policy_versions.get(behavior) != version:
-                self._apply_policy(behavior, version)
+                if not self._apply_policy(behavior, version):
+                    return False
         missing = sorted(set(self.policy_versions) - set(remote_versions))
         if missing:
             raise RuntimeError(f"Central WAN policy set unexpectedly removed behaviors: {missing}")
@@ -1742,6 +2019,7 @@ class ActorSession:
             f"[Bees WAN actor] synchronized policies={self.policy_versions} "
             f"control_epoch={self.control_epoch}."
         )
+        return True
 
     def _watch_loop(self) -> None:
         while not self._upload_stop.is_set() and not self.stop.is_set():
@@ -2137,4 +2415,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--local-inference-owner":
+        raise SystemExit(run_local_inference_owner(Path(sys.argv[2])))
     raise SystemExit(main())
