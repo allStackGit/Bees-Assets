@@ -9630,7 +9630,7 @@ fn run_library_host(settings: &NativeSavedHost, save_root: &Path,
     let game_source = static_battle.map(|index| games[index].clone());
     let mut token_map = read_private_multiplayer_file(&save_root.join(&settings.tokens_file), 2048)?;
     let mut tokens = parse_host_side_tokens(&token_map)?;
-    if trained_model.is_some() && settings.tokens_file == Path::new(GENERATED_HOST_TOKEN_MAP) {
+    let generated_trained_side = if trained_model.is_some() && settings.tokens_file == Path::new(GENERATED_HOST_TOKEN_MAP) {
         use bees_host::presentation::{select_library, BattleMenuRow};
         let rows = [
             BattleMenuRow {
@@ -9648,14 +9648,22 @@ fn run_library_host(settings: &NativeSavedHost, save_root: &Path,
         let Some(side) = select_library(&rows, &mut selected, false)? else {
             return Ok(());
         };
-        let side = (side + 1).to_string();
-        tokens.retain(|key, _| key == &side);
+        let player_key = (side + 1).to_string();
+        tokens.retain(|key, _| key == &player_key);
         token_map = serde_json::to_string(&tokens)?;
-    }
+        Some(side)
+    } else {
+        None
+    };
     // The spectator map must authorize exactly the same faction set as
     // the actual player token map, but with entirely separate read-only
     // secrets. This applies to new matches and durable recovery alike.
-    let generated_viewers = if settings.tokens_file ==
+    let generated_viewers = if let Some(side) = generated_trained_side.filter(|_| tokens.len() == 1) {
+        // The trained lobby narrows the two-commander preset to one side.
+        // Apply the same narrowing to the independent read-only invitations.
+        Some(save_root.join(GENERATED_SINGLE_SIDE_SPECTATOR_MAPS[side]))
+            .filter(|path| path.is_file())
+    } else if settings.tokens_file ==
         Path::new(GENERATED_HOST_TOKEN_MAP) && tokens.len() == 2 {
         Some(save_root.join("multiplayer-invites/host-spectator-tokens.json"))
     } else {
