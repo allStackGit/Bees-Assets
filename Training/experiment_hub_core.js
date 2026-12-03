@@ -19,6 +19,7 @@ const {ProgressHistory}=require('./experiment_hub_history');
 const {EvaluationHistory}=require('./experiment_hub_evaluation_history');
 const {validateCatalog,supportsDesign}=require('./experiment_hub_design_fields');
 const {validateEnvironmentArgs}=require('./experiment_hub_bees_environment');
+const {SUITES:BEES_EVALUATION_SUITES,validateDefinition:validateBeesEvaluation}=require('./experiment_hub_bees_evaluation');
 const beesTrainerSettings=require('./experiment_hub_bees_hyperparameters');
 const {gameplayMetrics,withoutRaw,withoutGameplay,pooledGameplayMetrics}=require('./experiment_hub_bees_gameplay_metrics');
 const {ObservationArchive}=require('./experiment_hub_observations');
@@ -48,6 +49,9 @@ function supportsJobRuntime(machine,job) {
             pinned?.worker_sha256===job.frozen_parameters?.worker_sha256&&
             pinned?.trainer_sha256===job.frozen_parameters?.trainer_sha256&&
             pinned?.runtime_version===job.frozen_parameters?.runtime_version&&
+            (job.frozen_parameters?.evaluation_profile!=='design-v1'||
+                pinned?.fields?.some(field=>field.key==='evaluation_profile'&&field.options?.includes('design-v1'))&&
+                job.frozen_parameters.evaluation_definition?.opponents.every(o=>typeof o==='string'||o.machine_id===machine.id))&&
             SHA256.test(String(job.frozen_parameters?.worker_payload_sha256||''))&&
             pinned?.worker_payload_sha256===job.frozen_parameters.worker_payload_sha256&&
             ((job.frozen_parameters?.wan_actors||0)===0||
@@ -561,7 +565,7 @@ function validateBeesNativeDefinition(projectId,parameters,resources=null) {
     if(projectId!=='bees_native')return;
     const keys=new Set(['max_steps','envs','seed','device','hyperparameters',
         'environment_args','worker_sha256','trainer_sha256','runtime_version',
-        'evaluation_profile','evaluation_matches','evaluation_seed','batch_inference','checkpoint_interval',
+        'evaluation_profile','evaluation_matches','evaluation_seed','evaluation_definition','batch_inference','checkpoint_interval',
         'wan_actors','wan_key_fingerprint','worker_payload_sha256',
         'wan_release_sha256']);
     if(!object(parameters)||Object.keys(parameters).some(key=>!keys.has(key))||
@@ -591,7 +595,7 @@ function validateBeesNativeDefinition(projectId,parameters,resources=null) {
         throw Error('Bees checkpoint interval must be 1,000–100 billion steps.');
     if(typeof (parameters.batch_inference??true)!=='boolean')
         throw Error('Bees native batched inference preference must be a boolean.');
-    if(!['off','scripted-maps-v1','scripted-coverage-v2'].includes(parameters.evaluation_profile??'off')||
+    if(!['off',...Object.keys(BEES_EVALUATION_SUITES)].includes(parameters.evaluation_profile??'off')||
         !Number.isSafeInteger(parameters.evaluation_matches??8)||
         (parameters.evaluation_matches??8)<1||
         (parameters.evaluation_matches??8)>100||
@@ -600,6 +604,7 @@ function validateBeesNativeDefinition(projectId,parameters,resources=null) {
         (parameters.evaluation_seed??parameters.seed)>2147483647)
         throw Error('Native Bees scripted benchmark requires a supported profile, independent seed and 1–100 matches per scenario.');
     validateEnvironmentArgs(parameters.environment_args??[]);
+    validateBeesEvaluation(parameters);
     beesTrainerSettings.validate(parameters.hyperparameters??{});
     if(resources!==null) {
         if(parameters.envs>resources.cpus||
@@ -614,12 +619,14 @@ function validateBeesFinalEvaluation(projectId,parameters,configuration) {
     if(projectId!=='bees_native')return;
     const monitor=monitoringPolicy(configuration.evaluation_monitor);
     const stop=evaluationPolicy(configuration.evaluation_stop);
-    if(!monitor&&!stop)return;
-    const suite=parameters.evaluation_profile==='scripted-maps-v1'
-        ?'bees_scripted_maps_v1':parameters.evaluation_profile==='scripted-coverage-v2'
-            ?'bees_scripted_coverage_v2':null;
+    if(!monitor&&!stop) {
+        if(parameters.evaluation_profile==='design-v1')throw Error('Enable checkpoint monitoring for the saved Bees evaluation.');
+        return;
+    }
+    const suite=BEES_EVALUATION_SUITES[parameters.evaluation_profile]||null;
     const cases=parameters.evaluation_profile==='scripted-maps-v1'?4:
-        parameters.evaluation_profile==='scripted-coverage-v2'?48:0;
+        parameters.evaluation_profile==='scripted-coverage-v2'?48:
+        parameters.evaluation_profile==='design-v1'?parameters.evaluation_definition.opponents.length:0;
     for(const rule of [monitor,stop].filter(Boolean)) {
         if(!suite||rule.all_of||rule.suite_id!==suite)
             throw Error('Bees evaluation policy must select the saved scripted profile.');
@@ -7030,6 +7037,20 @@ class ExperimentHub {
             ?tinyBrainsDesignParameters(value.parameters):config(value.parameters);
         if(project.id==='bees_native')params.evaluation_seed??=42;
         validateBeesNativeDefinition(project.id,params);
+        if(project.id==='bees_native'&&params.evaluation_definition) {
+            for(const opponent of params.evaluation_definition.opponents) {
+                if(typeof opponent==='string')continue;
+                const job=this.state.jobs.find(j=>j.id===opponent.job_id&&j.project_id==='bees_native');
+                if(!job||job.assigned_machine_id!==opponent.machine_id||
+                    job.frozen_parameters?.worker_payload_sha256!==params.worker_payload_sha256)
+                    throw Error('Frozen Bees opponent must belong to a compatible, locally owned source job.');
+                const final=job.checkpoint_model_sha256===opponent.model_sha256&&
+                    (job.checkpoint_ready_verified===true||job.checkpoint_stop_verified===true);
+                const evaluated=this.evaluationHistory.load(job.id,job.project_id).records.some(
+                    row=>row.dispatch_id===job.dispatch_id&&row.checkpoint_sha256===opponent.model_sha256);
+                if(!final&&!evaluated)throw Error('Frozen Bees opponent has no verified checkpoint or evaluation receipt.');
+            }
+        }
         const previous=value.id?this.state.configurations.find(c=>
             c.id===value.id&&c.project_id===project.id&&
             c.revision===value.revision):null;
