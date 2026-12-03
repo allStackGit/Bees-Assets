@@ -190,10 +190,13 @@ def inspect_job(filename: Path) -> dict:
     ):
         raise ValueError("Bees remote job definition must be a small immutable file.")
     job = json.loads(filename.read_text(encoding="utf-8"))
+    adaptive_fields = {"auto_envs", "cpu_quota", "ram_quota_mb"}
+    adaptive = isinstance(job, dict) and job.get("auto_envs") is True
+    expected = FIELDS | (adaptive_fields if adaptive else set())
     if not isinstance(job, dict) or (
-        job.get("schema_version") == 1 and set(job) != FIELDS
+        job.get("schema_version") == 1 and set(job) != expected
     ) or (
-        job.get("schema_version") == 2 and set(job) != FIELDS | {"ssh_forward"}
+        job.get("schema_version") == 2 and set(job) != expected | {"ssh_forward"}
     ) or job.get("schema_version") not in (1, 2):
         raise ValueError("Unexpected Bees remote job schema.")
     inspect_forward(job)
@@ -210,6 +213,9 @@ def inspect_job(filename: Path) -> dict:
         type(job["slot"]) is not int or not 0 <= job["slot"] <= 7
     ):
         raise ValueError("Bees remote simulation budget or output root changed.")
+    if adaptive and (type(job["cpu_quota"]) is not int or job["cpu_quota"] < job["envs"] or
+                     type(job["ram_quota_mb"]) is not int or job["ram_quota_mb"] < 1):
+        raise ValueError("Invalid frozen adaptive remote resource budget.")
     if job["device"] not in ("cpu", "cuda") or (
         type(job["broker_port"]) is not int or
         not 1024 <= job["broker_port"] <= 65535
@@ -300,7 +306,22 @@ def main(argv=None) -> int:
     })
     # Lock one machine-local communicator port block for the actor lifetime.
     root = Path(job["output_root"])
-    base_port, port_lock = reserve_base_port(root, job["job_id"], job["envs"])
+    adaptive = job.get("auto_envs") is True
+    base_port, port_lock = reserve_base_port(root, job["job_id"], 64 if adaptive else job["envs"])
+    if adaptive:
+        target = root / "actor-env-target"
+        with target.open("x", encoding="ascii") as stream:
+            stream.write(str(job["envs"]) + "\n")
+        os.environ.update({
+            "BEES_TRAINING_WORKER_ENVS_FILE": str(target),
+            "BEES_REMOTE_ADAPT_RAM_MB": str(job["ram_quota_mb"]),
+            "BEES_REMOTE_ADAPT_ROOT_PID": str(os.getpid()),
+            "BEES_REMOTE_ADAPT_GPU_PCI": job["expected_gpu_pci"] or "",
+            "BEES_REMOTE_ADAPT_GPU_UUID": job["expected_gpu_cuda_uuid"] or "",
+        })
+    threads = str(job["torch_threads"])
+    os.environ.update({"OMP_NUM_THREADS": threads, "MKL_NUM_THREADS": threads,
+                       "OPENBLAS_NUM_THREADS": threads, "BEES_HUB_EVAL_THREADS": threads})
     player = None
     telemetry_stop = threading.Event()
     telemetry_thread = None
@@ -326,6 +347,9 @@ def main(argv=None) -> int:
                         ("learner_consumed_steps_per_sec","actor_consumed_steps_per_second","rate"),
                         ("accepted_steps_total","actor_accepted_steps","count"),
                         ("accepted_steps_per_sec","actor_accepted_steps_per_second","rate"),
+                        ("env_count","actor_active_environments","count"),
+                        ("adaptive_target","actor_target_environments","count"),
+                        ("adaptive_memory_bytes","actor_adaptive_memory_bytes","bytes"),
                     ):
                         value=report.get(source)
                         if (type(value) in (int,float) and 0<=value<=10**12
