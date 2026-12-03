@@ -529,17 +529,6 @@ class LocalExecution {
                     dispatch_id:order.dispatch_id,suite_id:rule.suite_id,
                 }));
                 report.bees_evaluation_history_pending=Boolean(receipt);
-                if(typeof localAdapter.readEvaluationBacklog==='function') {
-                    const pending=await localAdapter.readEvaluationBacklog(Object.freeze({
-                        job_id:job.id,project_id:job.project_id,
-                        artifact_lineage_root_id:job.artifact_lineage_root_id||job.id,
-                        continuation_of_job_id:job.continuation_of_job_id||null,
-                        frozen_parameters:job.frozen_parameters,dispatch_id:order.dispatch_id,
-                        suite_id:rule.suite_id,
-                    }));
-                    if(pending!==null)
-                        report.bees_evaluation_work_pending=Boolean(pending||receipt);
-                }
                 if(receipt)
                     report.bees_checkpoint_evaluation=evaluationEvidence(receipt,rule,order.dispatch_id);
             }catch(error) {
@@ -548,6 +537,26 @@ class LocalExecution {
                     String(error.message||error)).slice(0,160);
                 report.evaluation_issues=[...new Set([...(report.evaluation_issues||[]),issue])].slice(-8);
                 report.evaluation_issue=report.evaluation_issues.at(-1);
+            }
+            // Work inventory must be observed even if an earlier completed
+            // receipt fails validation. A bad receipt must not hide a durable
+            // checkpoint queue or let its terminal inspection window expire.
+            if(typeof localAdapter.readEvaluationBacklog==='function') {
+                try {
+                    const pending=await localAdapter.readEvaluationBacklog(Object.freeze({
+                        job_id:job.id,project_id:job.project_id,
+                        artifact_lineage_root_id:job.artifact_lineage_root_id||job.id,
+                        continuation_of_job_id:job.continuation_of_job_id||null,
+                        frozen_parameters:job.frozen_parameters,dispatch_id:order.dispatch_id,
+                        suite_id:rule.suite_id,
+                    }));
+                    if(pending!==null)
+                        report.bees_evaluation_work_pending=Boolean(pending||report.bees_evaluation_history_pending);
+                }catch(error) {
+                    const issue=(rule.suite_id+': work inventory: '+String(error.message||error)).slice(0,160);
+                    report.evaluation_issues=[...new Set([...(report.evaluation_issues||[]),issue])].slice(-8);
+                    report.evaluation_issue=report.evaluation_issues.at(-1);
+                }
             }
         }
         if(job.project_id==='bees_native'&&ownsArtifacts&&
