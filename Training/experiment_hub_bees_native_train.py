@@ -658,18 +658,28 @@ class EventProgress:
                     metrics[name]=measured
         # Export original source measurements; each collector's window
         # remains distinct, so the Hub need not infer bottlenecks from GPU busy.
-        inference=self._live_sample("inference-live")
-        if inference is not None:
-            metrics["shared_inference_sample_age_seconds"]={
-                "value":max(0,current-inference["sampled_monotonic"]),"unit":"seconds"}
-            for source,unit in (
-                ("batches","count"),("requests","count"),("agents","count"),
-                ("forward_seconds","seconds"),("policy_loads","count"),
-                ("active_policy_versions","count"),("clients","count"),
-            ):
-                value=inference.get(source)
-                if type(value) in (int,float) and 0<=value<=1e12 and (unit!="count" or type(value) is int):
-                    metrics["shared_inference_"+source]={"value":value,"unit":unit}
+        for filename,prefix in (("inference-live","shared_inference"),
+                                ("overflow-inference-live","overflow_inference")):
+            inference=self._live_sample(filename)
+            if inference is not None:
+                metrics[prefix+"_sample_age_seconds"]={
+                    "value":max(0,current-inference["sampled_monotonic"]),"unit":"seconds"}
+                for source,unit in (
+                    ("batches","count"),("requests","count"),("agents","count"),
+                    ("forward_seconds","seconds"),("policy_loads","count"),
+                    ("active_policy_versions","count"),("clients","count"),("refusals","count"),
+                ):
+                    value=inference.get(source)
+                    if type(value) in (int,float) and 0<=value<=1e12 and (unit!="count" or type(value) is int):
+                        metrics[prefix+"_"+source]={"value":value,"unit":unit}
+        route=self.root/"inference-route"
+        if route.is_file():
+            try:
+                count=int(route.read_text(encoding="ascii"))
+                if 0<=count<=8:
+                    metrics["overflow_inference_collectors"]={"value":count,"unit":"count"}
+            except (OSError,ValueError):
+                pass
         for index in range(8):
             filename=self.root/f"collector-{index}-throughput.json"
             try:
@@ -1173,6 +1183,9 @@ def main():
     gpu_lock = root/"learner-gpu"
     if overflow_enabled:
         child_env["BEES_LEARNER_GPU_LOCK"]=str(gpu_lock)
+    capacity_lock = root/"capacity-trial.lock"
+    if native_wan:
+        child_env["BEES_CAPACITY_TRIAL_LOCK"]=str(capacity_lock)
     from bees_hub_live_metrics import ROOT_ENV, JOB_ENV
     episode_root = root / "training-episodes"
     episode_root.mkdir(mode=0o700, exist_ok=True)
@@ -1310,6 +1323,7 @@ def main():
     inference_owners=[]
     inference_directory=None
     overflow_route=None
+    capacity_handle=None
     gpu_trial={"count":0,"best_count":0,"best_rate":None,"best_cost":None,
                "sample":None,"deadline":0.0,"settled":False,"retry_at":0.0}
     local_workers=[]
@@ -1324,6 +1338,29 @@ def main():
     target_stop_sha=None
     ignore_stop_marker=False
     stop_file=root/"stop.request"
+
+    def release_capacity_trial():
+        nonlocal capacity_handle
+        if capacity_handle is not None:
+            capacity_handle.close()
+            capacity_handle=None
+
+    def acquire_capacity_trial():
+        nonlocal capacity_handle
+        if not native_wan or capacity_handle is not None:
+            return True
+        import fcntl
+        handle=capacity_lock.open("a+b")
+        try:
+            fcntl.flock(handle,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            handle.close()
+            return False
+        except BaseException:
+            handle.close()
+            raise
+        capacity_handle=handle
+        return True
 
     def close_local_inference():
         nonlocal inference_directory
@@ -1681,8 +1718,8 @@ def main():
         if ratio is None or ratio>=0.85:
             if state["count"]:
                 route(0,"learner VRAM headroom unavailable")
-                state.update(best_count=0,best_rate=None,best_cost=None,
-                             settled=True,retry_at=now+1800)
+            state.update(best_count=0,best_rate=None,best_cost=None,
+                         settled=True,retry_at=now+1800)
             return
         if not adaptive_state["settled"] or adaptive_state["planned_targets"] is not None:
             state["sample"]=None
@@ -1706,6 +1743,10 @@ def main():
         previous=state["sample"]
         elapsed=now-previous[0]
         # Compare only complete PPO windows, including learner consumption.
+        if elapsed>900 and sample[2]-previous[2]<2:
+            route(state["best_count"],"insufficient completed PPO updates for comparison")
+            state.update(settled=True,retry_at=now+1800)
+            return
         if elapsed<120 or sample[2]-previous[2]<2:
             return
         minibatches=sample[3]-previous[3]
@@ -1729,6 +1770,34 @@ def main():
             state.update(settled=True,retry_at=now+1800)
             return
         route(state["count"]+1,"measure marginal learner-GPU inference capacity")
+
+    def tune_capacity():
+        if not adaptive_targets:
+            return
+        now=time.monotonic()
+        # Finish an active placement comparison without changing population.
+        gpu_active=overflow_route is not None and adaptive_state["settled"] and not gpu_trial["settled"]
+        due_env=not adaptive_state["settled"] or now>=adaptive_state["retry_at"]
+        due_gpu=overflow_route is not None and (
+            not gpu_trial["settled"] or now>=gpu_trial["retry_at"])
+        if not due_env and not due_gpu:
+            release_capacity_trial()
+            return
+        if not acquire_capacity_trial():
+            return
+        old_placement=gpu_trial["best_count"]
+        if not gpu_active and due_env:
+            adapt_environments()
+        if adaptive_state["settled"]:
+            adapt_gpu_placement()
+        if (gpu_trial["settled"] and gpu_trial["count"]==gpu_trial["best_count"]
+                and old_placement!=gpu_trial["best_count"]):
+            # The old environment optimum was measured on another GPU
+            # assignment; run a new population search at the retained route.
+            adaptive_state.update(settled=False,best_rate=None,best_count=None,
+                                  baseline=None,direction=1,start_count=None)
+        if adaptive_state["settled"] and (overflow_route is None or gpu_trial["settled"]):
+            release_capacity_trial()
 
     def evaluation_stop_identity():
         if schedule is None:
@@ -1815,6 +1884,9 @@ def main():
             return 130
         command[4]="--env="+str(live_binary)
         progress.first=progress.last_at=time.monotonic()
+        if native_wan and job.get("auto_envs"):
+            if not acquire_capacity_trial():
+                raise RuntimeError("Bees initial local capacity trial lock is already owned.")
         child=subprocess.Popen(command,cwd=str(Path(job["training_script"]).parent.parent),
                                env=child_env,start_new_session=True)
         if not stopped:
@@ -1844,11 +1916,7 @@ def main():
             else:
                 telemetry_error = False
                 if not stopped:
-                    # Finish a GPU placement trial before reopening the
-                    # population search, so both optimizers remain identifiable.
-                    if gpu_trial["count"]==gpu_trial["best_count"] or gpu_trial["settled"]:
-                        adapt_environments()
-                    adapt_gpu_placement()
+                    tune_capacity()
             time.sleep(5)
         progress.training_finished_at=time.monotonic()
         close_local_workers()
@@ -2050,6 +2118,7 @@ def main():
             finally:
                 close_local_inference()
         finally:
+            release_capacity_trial()
             try:
                 close_evaluation()
             finally:
