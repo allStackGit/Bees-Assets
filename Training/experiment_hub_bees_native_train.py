@@ -140,7 +140,7 @@ def inspect_job(filename: Path) -> dict:
     }
     wan_keys = {"wan_actors", "wan_broker_port", "wan_key_file",
                 "wan_key_fingerprint", "wan_release_sha256"}
-    optional_keys = {"checkpoint_interval", "evaluation_schedule", "evaluation_seed",
+    optional_keys = {"checkpoint_interval", "evaluation_schedule", "evaluation_seed", "evaluation_definition",
                      "game_payload_sha256", "game_identity_version"}
     actual_keys = set(job) - optional_keys if isinstance(job, dict) else set()
     if not isinstance(job, dict) or (
@@ -244,13 +244,32 @@ def inspect_job(filename: Path) -> dict:
         require_file(Path(job[source]),value,executable)
     if type(job["batch_inference"]) is not bool:
         raise ValueError("Cross-worker inference batching must be a boolean.")
-    if job["evaluation_profile"] not in ("off","scripted-maps-v1","scripted-coverage-v2") or (
+    if job["evaluation_profile"] not in ("off","scripted-maps-v1","scripted-coverage-v2","design-v1") or (
         type(job["evaluation_matches"]) is not int or
         not 1 <= job["evaluation_matches"] <= 100 or
         type(job.get("evaluation_seed", job["seed"])) is not int or
         not 0 <= job.get("evaluation_seed", job["seed"]) <= 2147483647
     ):
         raise ValueError("Unsupported frozen post-training evaluation profile.")
+    if job["evaluation_profile"] == "design-v1":
+        definition = job.get("evaluation_definition")
+        if not isinstance(definition, dict) or set(definition) != {"environment_args", "opponents"}:
+            raise ValueError("Invalid frozen Bees evaluation definition.")
+        if (not isinstance(definition["environment_args"], list) or
+            not all(isinstance(arg, str) and arg.startswith("--rl-") for arg in definition["environment_args"]) or
+            not isinstance(definition["opponents"], list) or not 1 <= len(definition["opponents"]) <= 8):
+            raise ValueError("Invalid frozen Bees evaluation environment or opponents.")
+        for opponent in definition["opponents"]:
+            if isinstance(opponent, str) and opponent in ("stationary", "strafe", "pursuit"):
+                continue
+            if not isinstance(opponent, dict) or set(opponent) != {"job_id", "machine_id", "model_sha256"}:
+                raise ValueError("Invalid frozen Bees checkpoint opponent.")
+            sha = opponent["model_sha256"]
+            if not isinstance(sha, str) or len(sha) != 64 or any(c not in "0123456789abcdef" for c in sha):
+                raise ValueError("Invalid frozen opponent digest.")
+            require_file(Path(job["output_root"]) / "evaluation-opponents" / (sha + ".onnx"), sha)
+    elif "evaluation_definition" in job:
+        raise ValueError("Unexpected Bees evaluation definition.")
     interval = job.get("checkpoint_interval")
     if interval is not None and (
         type(interval) is not int or not 1000 <= interval <= 100000000000
@@ -259,7 +278,7 @@ def inspect_job(filename: Path) -> dict:
     if job.get("evaluation_schedule") is not None:
         from bees_hub_checkpoint_evaluation import validate_schedule
         validate_schedule(job["evaluation_schedule"], job["evaluation_profile"],
-                          job["evaluation_matches"])
+                          job["evaluation_matches"], len(evaluation_cases(job)))
     verify_pinned_runtime(job)
     pci = job["expected_gpu_pci"]
     if job["device"] == "cuda":
@@ -731,7 +750,7 @@ def publish_policy_candidate(root: Path, job: dict) -> Path:
             summary.get("job_id") != job["job_id"] or
             summary.get("profile") != job["evaluation_profile"] or
             summary.get("model_sha256") != digest or
-            summary.get("case_count") != len(evaluation_cases(job["evaluation_profile"]))
+            summary.get("case_count") != len(evaluation_cases(job))
         ):
             raise ValueError("Bees candidate evaluation is not for this model and suite.")
         evaluation = {
@@ -838,7 +857,12 @@ COVERAGE_V2_CASES = tuple(
     for opponent in COVERAGE_V2_OPPONENTS
 )
 
-def evaluation_cases(profile: str) -> tuple:
+def evaluation_cases(job: dict) -> tuple:
+    profile = job["evaluation_profile"]
+    if profile == "design-v1":
+        return tuple((f"design_{i+1}", None, None, opponent if isinstance(opponent, str)
+                      else "frozen:" + opponent["model_sha256"])
+                     for i, opponent in enumerate(job["evaluation_definition"]["opponents"]))
     if profile == "scripted-maps-v1":
         return SCRIPTED_CASES
     if profile == "scripted-coverage-v2":
@@ -866,6 +890,8 @@ def benchmark_recipe(root: Path, job: dict, case: tuple, index: int) -> Path:
             "--rl-health-ratio=0.5",
         ],
     }
+    if job["evaluation_profile"] == "design-v1":
+        recipe["env_args"] = job["evaluation_definition"]["environment_args"]
     file = root / ("recipe-"+label+".json")
     with file.open("x",encoding="utf-8") as handle:
         json.dump(recipe,handle,sort_keys=True)
@@ -879,6 +905,13 @@ def benchmark_build_id(job: dict) -> str:
             else job["game_sha256"])
 
 
+def evaluation_opponent(job: dict, opponent: str) -> str:
+    if opponent.startswith("frozen:"):
+        sha = opponent[7:]
+        return str(require_file(Path(job["output_root"]) / "evaluation-opponents" / (sha + ".onnx"), sha))
+    return "scripted:" + opponent
+
+
 def collect_benchmark(evaluation_root: Path, report_file: Path, job: dict,
                       label: str, opponent: str, model_sha256: str) -> dict:
     if report_file.is_symlink() or not report_file.is_file() or (
@@ -889,16 +922,19 @@ def collect_benchmark(evaluation_root: Path, report_file: Path, job: dict,
     report=json.loads(report_file.read_text(encoding="utf-8"))
     source=report.get("benchmark",{})
     summary=report.get("metrics",{})
-    index=next((i for i, case in enumerate(evaluation_cases(job["evaluation_profile"]))
+    index=next((i for i, case in enumerate(evaluation_cases(job))
                 if case[0]==label and case[3]==opponent), None)
     if(index is None or report.get("schema_version")!=1 or
        report.get("candidate_sha256")!=model_sha256 or
        report.get("environment_executable_sha256")!=job["game_sha256"] or
        (job.get("game_identity_version") == GAME_IDENTITY_VERSION and
         report.get("build_id") != benchmark_build_id(job)) or
-       report.get("opponent_path")!="scripted:"+opponent or
+       report.get("opponent_path")!=evaluation_opponent(job, opponent) or
        report.get("evaluation_code_sha256")!=job["evaluator_core_sha256"] or
-       report.get("opponent_script_sha256")!=job["opponent_script_sha256"] or
+       (report.get("opponent_sha256") != opponent[7:] if opponent.startswith("frozen:") else
+        report.get("opponent_script_sha256")!=job["opponent_script_sha256"]) or
+       (job["evaluation_profile"] == "design-v1" and
+        source.get("env_args") != job["evaluation_definition"]["environment_args"]) or
        source.get("id")!="bees-native-"+label.replace("_","-") or
        source.get("seed")!=(job.get("evaluation_seed", job["seed"])+131071+index*65537)%(2**31) or
        summary.get("matches")!=job["evaluation_matches"]):
@@ -991,6 +1027,7 @@ def main():
         child_env[ENV] = json.dumps({
             "root": str(checkpoint_root), "schedule": schedule,
             "profile": job["evaluation_profile"], "matches": job["evaluation_matches"],
+            "case_count": len(evaluation_cases(job)),
         })
     evaluation_child = None
     pending = checkpoint_root / "pending"
@@ -1217,6 +1254,14 @@ def main():
             progress.poll()
         except (OSError,ValueError,RuntimeError):
             pass
+        # A normal completion must not cancel the baseline or last pending
+        # independent measurement just because training finished quickly.
+        if not stopped and child.returncode == 0 and schedule is not None:
+            while pending.is_dir() and not stopped:
+                observe_stop_marker()
+                poll_evaluation(not stopped)
+                if pending.is_dir() and not stopped:
+                    time.sleep(0.25)
         close_evaluation()
         result=child.returncode
         if stopped:
@@ -1260,7 +1305,7 @@ def main():
                 progress.poll()
             except (OSError,ValueError,RuntimeError):
                 pass
-        if job["evaluation_profile"] in ("scripted-maps-v1","scripted-coverage-v2") and (
+        if job["evaluation_profile"] in ("scripted-maps-v1","scripted-coverage-v2","design-v1") and (
             schedule is None or schedule["include_final"]
         ):
             evaluation_root=root/"evaluations"
@@ -1277,7 +1322,7 @@ def main():
                 else:
                     evaluation_root.mkdir(mode=0o700)
                     observed=[]
-                    cases=evaluation_cases(job["evaluation_profile"])
+                    cases=evaluation_cases(job)
                     progress.evaluation_started_at=time.monotonic()
                     progress.values["evaluation_cases_total"]={
                         "value":len(cases),"unit":"count",
@@ -1307,7 +1352,7 @@ def main():
                             "--benchmark",str(recipe),
                             "--candidate",model["model"],
                             "--candidate-sha256",model["sha256"],
-                            "--opponent","scripted:"+opponent,
+                            "--opponent",evaluation_opponent(job,opponent),
                             "--env",str(live_binary),
                             "--build-id",benchmark_build_id(job),
                             "--run-id",job["job_id"],
