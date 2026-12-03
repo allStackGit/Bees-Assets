@@ -17132,6 +17132,7 @@ fn run_battle(
             "campaign_mining_progress_draws": client.campaign_mining_progress_draws,
             "ambient_dialogue_presentations": client.ambient_dialogue_presentations,
             "minimap_camera_moves": client.minimap_camera_moves,
+            "minimap_toggle_clicks": client.minimap_toggle_clicks,
             "camera_pan_frames": client.camera_pan_frames,
             "spectator_follow_frames": client.spectator_follow_frames,
             "campaign_camera_follow_frames": client.campaign_camera_follow_frames,

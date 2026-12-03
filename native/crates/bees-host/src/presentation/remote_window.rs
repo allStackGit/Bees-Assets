@@ -28,7 +28,7 @@ use super::{battlefield_selection_dragged, BattlefieldRightPress, NativeCamera, 
     NativeControls, text};
 use super::codex::{native_codex, codex_lines};
 use super::fog_visibility::FogVisibility;
-use super::minimap::MiniMapLayout;
+use super::minimap::{minimap_toggle_clicked, MiniMapLayout};
 use super::software::{append_fleet_career, draw_manual_fire_cursor, draw_movement_marker, RemoteShipArt};
 use super::tactical_hud::{HudAction, HudRect, ACTIONS, CONTEXT_ATTACK_RADIUS_SQUARED,
     DESTINATION_MARKER_RADIUS_PIXELS, OBSTACLE_TARGET_TOLERANCE_PIXELS, battle_marker_color, shooting_hit, shooting_rect};
@@ -217,6 +217,7 @@ struct WireCounts {
     minimap_terrain_markers: u64,
     minimap_objective_markers: u64,
     minimap_camera_moves: u64,
+    minimap_toggle_clicks: u64,
     /// Frames in which the actual window edge moved the presentation camera.
     camera_edge_pan_frames: u64,
     keyboard_camera_pan_frames: u64,
@@ -3902,6 +3903,7 @@ pub fn connect_remote_with_trust(
     let mut last_right=false;
     let mut right_press: Option<BattlefieldRightPress> = None;
     let mut minimap_dragging=false;
+    let mut minimap_toggle_press=false;
     // Pure local presentation preference, never sent to the host.
     let mut show_minimap=true;
     // Explicit local override; otherwise use source Stage/user preference.
@@ -4140,6 +4142,7 @@ pub fn connect_remote_with_trust(
             state["campaign_dialogue"]["opening_hud_locked"] == true);
         if opening_hud_locked {
             minimap_dragging = false;
+            minimap_toggle_press = false;
             shooting_menu = false;
             shooting_press = None;
         }
@@ -4149,11 +4152,11 @@ pub fn connect_remote_with_trust(
             !window.is_key_down(Key::RightShift)
         {
             show_minimap=!show_minimap;
+            minimap_toggle_press=false;
             if !show_minimap {minimap_dragging=false;}
             peer.notice=if show_minimap { "Minimap visible".into() }
                 else { "Minimap hidden".into() };
         }
-        let minimap_visible = show_minimap && !opening_hud_locked;
         if !show_controls_help &&
             controls.pressed(&window,"Show Ranges",KeyRepeat::No) &&
             !controls.down(&window,"Manual Fire") {
@@ -4459,7 +4462,7 @@ pub fn connect_remote_with_trust(
             right_press=None;
             hud_press=None;squad_tab_press=None;shooting_press=None;
             shooting_menu=false;
-            last_middle=None;minimap_dragging=false;
+            last_middle=None;minimap_dragging=false;minimap_toggle_press=false;
             camera=None;
             hovered_ship=None;
             hover_started=now;
@@ -4637,6 +4640,7 @@ pub fn connect_remote_with_trust(
                     patrol_start=None;
                     drag_start=None;
                     minimap_dragging=false;
+                    minimap_toggle_press=false;
                     right_press=None;
                     last_selection_press=None;double_left_press=false;
                     hud_press=None;squad_tab_press=None;shooting_press=None;
@@ -4835,6 +4839,15 @@ pub fn connect_remote_with_trust(
         }
         let finale_camera_before_input = camera;
         let mut followed_ship_status = None;
+        let mut minimap_toggle_hovered = false;
+        let minimap_hud_available = !opening_hud_locked &&
+            (finale_focus.is_none() || dialogue_line >= super::campaign_dialogue::PLUTO_FINALE_REVEAL_LINE);
+        let minimap_toggle_available = minimap_hud_available && !briefing && !terminal &&
+            !show_controls_help && !show_codex && !show_campaign_rewards &&
+            surrender_confirmation.is_none();
+        if !minimap_toggle_available || !window.is_active() || camera.is_none() {
+            minimap_toggle_press = false;
+        }
         if !show_controls_help && surrender_confirmation.is_none() {
         if let Some(mut cam)=camera {
             let authored_zoom=peer.state.as_ref().and_then(camera_zoom_limits);
@@ -5019,11 +5032,30 @@ pub fn connect_remote_with_trust(
                 }
             }
             let mouse=super::virtual_window_mouse(&window, WIDTH, HEIGHT);
-            let minimap = minimap_visible.then(|| peer.state.as_ref().and_then(bounds)
+            let map_layout = minimap_hud_available.then(|| peer.state.as_ref().and_then(bounds)
                 .and_then(|map| MiniMapLayout::top_right(FIELD, HEIGHT, map))).flatten();
+            let pointer_over_map_toggle = minimap_toggle_available && mouse.is_some_and(|(x, y)|
+                map_layout.is_some_and(|layout| layout.toggle_rect().contains(x, y)));
+            let left = window.get_mouse_down(MouseButton::Left);
+            let can_toggle_map = window.is_active() && !shooting_menu && !held_fire_active;
+            minimap_toggle_hovered = can_toggle_map && pointer_over_map_toggle;
+            if !can_toggle_map { minimap_toggle_press = false; }
+            if minimap_toggle_clicked(&mut minimap_toggle_press, minimap_toggle_hovered, left, last_left) {
+                show_minimap = !show_minimap;
+                minimap_dragging = false;
+                peer.metrics.minimap_toggle_clicks += 1;
+                audio.click_ui();
+            }
+            if pointer_over_map_toggle && left && !last_left {
+                drag_start = None;
+                patrol_start = None;
+                last_selection_press = None;
+                double_left_press = false;
+            }
+            let minimap = map_layout.filter(|_| show_minimap);
             let authored_edge=peer.state.as_ref().and_then(|state|
                 state["camera_edge_scrolling"].as_bool()).unwrap_or(false);
-            if controls.edge_scrolling(authored_edge) && window.is_active() &&
+            if controls.edge_scrolling(authored_edge) && window.is_active() && !pointer_over_map_toggle &&
                 !shooting_menu && !held_fire_active && !show_codex &&
                 !show_campaign_rewards
             {
@@ -5049,7 +5081,7 @@ pub fn connect_remote_with_trust(
             // Shift+wheel pans horizontally and Ctrl+wheel vertically,
             // matching the local native camera. Unmodified wheel zooms
             // at the pointer or centers on the real host-derived minimap.
-            if let Some((horizontal,vertical))=window.get_scroll_wheel() {
+            if let Some((horizontal,vertical))=window.get_scroll_wheel().filter(|_| !pointer_over_map_toggle) {
                 // Wheel over the roster scrolls actual squad rows instead
                 // of zooming the unrelated battlefield camera.
                 if mouse.is_some_and(|(x,y)|
@@ -5141,7 +5173,7 @@ pub fn connect_remote_with_trust(
                 camera=Some(cam);
             } else {
             let within=mouse.and_then(|(x,y)| {
-                (x>=0.0 && x<FIELD as f32 && y>=0.0 && y<HEIGHT as f32 &&
+                (!pointer_over_map_toggle && x>=0.0 && x<FIELD as f32 && y>=0.0 && y<HEIGHT as f32 &&
                     !minimap.is_some_and(|layout| layout.world_at(x, y).is_some()))
                     .then_some((x, y))
             });
@@ -5189,7 +5221,6 @@ pub fn connect_remote_with_trust(
                 },
                 _ => {},
             }
-            let left=window.get_mouse_down(MouseButton::Left);
             let right=window.get_mouse_down(MouseButton::Right);
             let middle=window.get_mouse_down(MouseButton::Middle);
             let minimap_point = mouse.and_then(|(x, y)|
@@ -5197,11 +5228,11 @@ pub fn connect_remote_with_trust(
             let battlefield_input = window.is_active() && !peer.input_suppressed && !held_fire_active;
             if left && !last_left && window.is_active() {
                 drag_start=None;patrol_start=None;
-                hud_press = mouse.filter(|_| !peer.spectator && !opening_hud_locked)
+                hud_press = mouse.filter(|_| !peer.spectator && !opening_hud_locked && !pointer_over_map_toggle)
                     .and_then(|(x, y)| remote_tactical_hit(
                         x, y, selection_has_beacon_enabled_scout(peer.state.as_ref(), &selected),
                     ));
-                squad_tab_press=if hud_press.is_none() && !peer.spectator {
+                squad_tab_press=if hud_press.is_none() && !peer.spectator && !pointer_over_map_toggle {
                     peer.state.as_ref().and_then(|state|
                         mouse.and_then(|(x,y)|remote_squad_tab_hit(state,x,y,squad_list_offset)))
                 }else{None};
@@ -5409,9 +5440,9 @@ pub fn connect_remote_with_trust(
             // A minimap press sends one move immediately. Only a press
             // that began on the battlefield can become a drag or context click.
             let battlefield_point = mouse.filter(|&(x, y)|
-                minimap_point.is_none() && x >= 0.0 && x < FIELD as f32 &&
+                !pointer_over_map_toggle && minimap_point.is_none() && x >= 0.0 && x < FIELD as f32 &&
                 y >= 0.0 && y < HEIGHT as f32);
-            if battlefield_input && right && !last_right {
+            if battlefield_input && right && !last_right && !pointer_over_map_toggle {
                 if mode == Some(TargetMode::Guard) && battlefield_point.is_some() && !selected.is_empty() {
                     right_press = Some(BattlefieldRightPress::GuardTarget);
                 } else if mode.is_some() {
@@ -5565,6 +5596,7 @@ pub fn connect_remote_with_trust(
                 }
             }
         }
+        let minimap_visible = show_minimap && minimap_hud_available;
         let finale_reveal = finale_focus.is_some() &&
             dialogue_line >= super::campaign_dialogue::PLUTO_FINALE_REVEAL_LINE;
         if let (Some(focus), Some(cam), Some(state)) =
@@ -5612,10 +5644,17 @@ pub fn connect_remote_with_trust(
                 now.saturating_duration_since(dialogue_reveal_started).as_secs_f32()
             },
             controls.show_campaign_tooltips(), carrier_tutorial, &artwork,show_art,range_overlay_active,
-            minimap_visible && (finale_focus.is_none() || finale_reveal), peer.spectator,
+            minimap_visible, peer.spectator,
             &mut combat_hud_draws, &mut hulls, &mut map_object_health_bars,
             &mut map_ships, &mut map_terrain, &mut map_objectives,
             &mut fog_masked, &mut fog_textured);
+        let minimap_toggle = if minimap_toggle_available && !shooting_menu {
+            peer.state.as_ref().and_then(bounds)
+                .and_then(|map| MiniMapLayout::top_right(FIELD, HEIGHT, map))
+        } else { None };
+        if let Some(layout) = minimap_toggle {
+            layout.draw_toggle(&mut pixels, WIDTH, show_minimap, minimap_toggle_hovered);
+        }
         if let (Some(state), Some(cam)) = (peer.state.as_ref(), camera) {
             let scope = (state["world_id"].as_u64().unwrap_or(0),
                 state["episode_revision"].as_u64().unwrap_or(0));
@@ -5672,6 +5711,7 @@ pub fn connect_remote_with_trust(
             let candidate=peer.state.as_ref().zip(camera).and_then(|(state,cam)| {
                 super::virtual_window_mouse(&window, WIDTH, HEIGHT).and_then(|(x,y)| {
                     if x<0.0||y<0.0||x>=FIELD as f32||y>=HEIGHT as f32 ||
+                        minimap_toggle.is_some_and(|layout| layout.toggle_rect().contains(x, y)) ||
                         (minimap_visible && bounds(state)
                             .and_then(|map|MiniMapLayout::top_right(FIELD,HEIGHT,map))
                             .is_some_and(|map|map.world_at(x,y).is_some())) {
@@ -6237,6 +6277,7 @@ pub fn connect_remote_with_trust(
         "minimap_terrain_markers":peer.metrics.minimap_terrain_markers,
         "minimap_objective_markers":peer.metrics.minimap_objective_markers,
         "minimap_camera_moves":peer.metrics.minimap_camera_moves,
+        "minimap_toggle_clicks":peer.metrics.minimap_toggle_clicks,
         "camera_edge_pan_frames":peer.metrics.camera_edge_pan_frames,
         "keyboard_camera_pan_frames":peer.metrics.keyboard_camera_pan_frames,
         "spectator_follow_frames":peer.metrics.spectator_follow_frames,

@@ -19,6 +19,8 @@ pub(crate) mod fog_visibility;
 pub(crate) use software::{has_rocket_flare_art, weapon_mount_poses};
 mod selection;
 mod minimap;
+#[cfg(feature = "client")]
+pub(crate) use minimap::minimap_toggle_clicked;
 mod tactical_hud;
 mod text;
 // Authored mission dialogue also belongs to the headless remote host;

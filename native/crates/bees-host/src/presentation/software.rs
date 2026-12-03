@@ -277,6 +277,7 @@ pub struct NativeSoftwareRenderer {
     pub show_weapon_ranges: bool,
     /// Presentation-only tactical overview, never used by headless worlds.
     pub show_minimap: bool,
+    pub minimap_toggle_hovered: bool,
     pub opening_hud_locked: bool,
     pub(crate) spectator_mode: bool,
     pub(crate) show_campaign_tooltips: bool,
@@ -1555,7 +1556,8 @@ impl NativeSoftwareRenderer {
             sprite_raster_opaque_pixels: 0,
             sprite_raster_blended_pixels: 0,
             selection_box: None, show_weapon_ranges: false,
-            show_minimap: true, opening_hud_locked: false, hide_terminal_banner: false,
+            show_minimap: true, minimap_toggle_hovered: false,
+            opening_hud_locked: false, hide_terminal_banner: false,
             spectator_mode: false,
             show_campaign_tooltips: true, pluto_control_tip_focus: None,
             pluto_finale_reveal: false, show_shooting_menu: false,
@@ -2669,6 +2671,12 @@ impl NativeSoftwareRenderer {
         if self.show_shooting_menu || self.opening_hud_locked { return None; }
         self.show_minimap.then(|| MiniMapLayout::new(self.width, self.height, bounds))
             .flatten()?.world_at(x, y)
+    }
+
+    pub(crate) fn minimap_toggle_at(&self, bounds: Aabb, x: f32, y: f32) -> bool {
+        !self.show_shooting_menu && !self.opening_hud_locked &&
+            MiniMapLayout::new(self.width, self.height, bounds)
+                .is_some_and(|layout| layout.toggle_rect().contains(x, y))
     }
 
     /// UI-only action hit-test; the client converts intent into the exact
@@ -4187,8 +4195,12 @@ impl NativeSoftwareRenderer {
                     mined, capacity,
                 ));
         }
-        if self.show_minimap && !self.opening_hud_locked {
-            self.draw_minimap(view, bounds, &mut counts);
+        if !self.opening_hud_locked {
+            if self.show_minimap { self.draw_minimap(view, bounds, &mut counts); }
+            if let Some(layout) = MiniMapLayout::new(self.width, self.height, bounds) {
+                layout.draw_toggle(&mut self.pixels, self.width, self.show_minimap,
+                    self.minimap_toggle_hovered);
+            }
         }
         counts.numbered_squad_rows =
             self.draw_squad_shortcuts(view, &mut counts.pluto_tutorial_control_highlights);

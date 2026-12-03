@@ -339,6 +339,7 @@ pub struct NativeClient {
     selection_drag: Option<(Vec2, Vec2)>,
     /// UI-only minimap drag. Never emits a gameplay/world input.
     minimap_dragging: bool,
+    minimap_toggle_press: bool,
     /// Clicks execute on release over the same button. Crossing its edge
     /// cancels; a HUD press never begins a gameplay selection drag.
     hud_press: Option<HudAction>,
@@ -414,6 +415,7 @@ pub struct NativeClient {
     pub scout_beacon_charge_bar_draws: u64,
     pub campaign_mining_progress_draws: u64,
     pub minimap_camera_moves: u64,
+    pub minimap_toggle_clicks: u64,
     pub camera_pan_frames: u64,
     pub spectator_follow_frames: u64,
     pub campaign_camera_follow_frames: u64,
@@ -509,7 +511,7 @@ impl NativeClient {
             held_fire_target: None,
             manual_fire_cursor_drawn: false,
             range_overlay_pinned: false,
-            selection_drag: None, minimap_dragging: false,
+            selection_drag: None, minimap_dragging: false, minimap_toggle_press: false,
             hud_press: None, squad_tab_press: None, shooting_press: None,
             shooting_focus: 1, support_mode: None,
             rendered_frames: 0, hotseat_switches: 0,
@@ -552,7 +554,8 @@ impl NativeClient {
             striker_carried_bomb_draws: 0,
             scout_beacon_charge_bar_draws: 0,
             campaign_mining_progress_draws: 0,
-            minimap_camera_moves: 0, camera_pan_frames: 0, campaign_camera_follow_frames: 0,
+            minimap_camera_moves: 0, minimap_toggle_clicks: 0,
+            camera_pan_frames: 0, campaign_camera_follow_frames: 0,
             spectator_follow_frames: 0,
             scout_alarm_frames: 0, pluto_finale_camera_frames: 0,
             camera_wheel_pans: 0, camera_boundary_clamps: 0,
@@ -885,6 +888,7 @@ impl NativeClient {
         fixed_dt: Duration, cursor_drawn: &mut bool,
     ) -> Result<NativeClientAction, Box<dyn std::error::Error>> {
         self.pending_steps = 0;
+        self.renderer.minimap_toggle_hovered = false;
         if !self.window.is_open() {
             return Ok(NativeClientAction::Quit);
         }
@@ -904,6 +908,7 @@ impl NativeClient {
             self.renderer.selection_box = None;
             self.middle_drag_last = None;
             self.minimap_dragging = false;
+            self.minimap_toggle_press = false;
             self.hud_press = None;
             self.squad_tab_press = None;
             self.shooting_press = None;
@@ -1294,6 +1299,7 @@ impl NativeClient {
             self.hover_sampled = now;
             self.selection_drag = None;
             self.minimap_dragging = false;
+            self.minimap_toggle_press = false;
             self.hud_press = None;
             self.squad_tab_press = None;
             self.shooting_press = None;
@@ -1647,6 +1653,7 @@ impl NativeClient {
                 self.minimap_dragging = false;
                 self.support_mode = None;
                 self.right_press = None;
+                self.minimap_toggle_press = false;
                 self.hud_press = None;
                 self.squad_tab_press = None;
                 self.shooting_press = None;
@@ -1678,6 +1685,7 @@ impl NativeClient {
             self.renderer.show_shooting_menu = false;
         } else if self.controls.pressed(&self.window,"Mini Map",KeyRepeat::No) {
             self.renderer.show_minimap = !self.renderer.show_minimap;
+            self.minimap_toggle_press = false;
             if !self.renderer.show_minimap { self.minimap_dragging = false; }
         }
         let single_step = self.paused && !self.show_controls_help &&
@@ -1733,6 +1741,28 @@ impl NativeClient {
         };
         let (mut pan_x, mut pan_y) = (keyboard_pan.x, keyboard_pan.y);
         let mouse = self.window.get_mouse_pos(MouseMode::Discard);
+        let pointer_active = self.window.is_active();
+        let left_down = self.window.get_mouse_down(MouseButton::Left);
+        let map_toggle_hovered = mouse.is_some_and(|(x, y)| self.renderer.minimap_toggle_at(bounds, x, y));
+        let can_toggle_map = pointer_active && !self.show_controls_help && !self.controls_open &&
+            !self.battle_menu_open && !self.codex_open && !briefing && !self.dialogue_visible &&
+            self.held_fire_target.is_none() && !self.renderer.show_shooting_menu;
+        self.renderer.minimap_toggle_hovered = can_toggle_map && map_toggle_hovered;
+        if !can_toggle_map { self.minimap_toggle_press = false; }
+        if crate::presentation::minimap_toggle_clicked(&mut self.minimap_toggle_press,
+            self.renderer.minimap_toggle_hovered, left_down, self.left_was_down)
+        {
+            self.renderer.show_minimap = !self.renderer.show_minimap;
+            self.minimap_dragging = false;
+            self.minimap_toggle_clicks += 1;
+            self.audio.click_ui();
+        }
+        if map_toggle_hovered && left_down && !self.left_was_down {
+            self.selection_drag = None;
+            self.renderer.selection_box = None;
+            self.last_left_press = None;
+            self.double_left_press = false;
+        }
         let camera_grab = self.window.is_active() && !self.show_controls_help &&
             !self.controls_open && !self.battle_menu_open && !self.codex_open &&
             !self.renderer.show_shooting_menu &&
@@ -1751,7 +1781,7 @@ impl NativeClient {
             self.middle_drag_last = None;
         }
         if self.controls.edge_scrolling(self.source_edge_scrolling) && self.window.is_active() &&
-            !camera_grab && !self.renderer.show_shooting_menu {
+            !camera_grab && !self.renderer.show_shooting_menu && !map_toggle_hovered {
             if let Some((x, y)) = mouse.filter(|&(x, y)|
                 self.renderer.minimap_world_at(bounds, x, y).is_none()) {
                 // Unity's left/right and top/bottom edge pan, adapted to
@@ -1772,7 +1802,7 @@ impl NativeClient {
         // Source Shift+wheel pans horizontally and Control+wheel vertically,
         // rather than zooming. Native mouse drivers may also provide a
         // genuine horizontal wheel axis; use the same camera owner.
-        if let Some((horizontal, vertical)) = self.window.get_scroll_wheel() {
+        if let Some((horizontal, vertical)) = self.window.get_scroll_wheel().filter(|_| !map_toggle_hovered) {
             // Scroll the same live squad tabs used by pointer selection.
             // Do not change the physical camera or carry a pressed squad
             // across a viewport change.
@@ -1856,7 +1886,7 @@ impl NativeClient {
         } else if now.duration_since(self.hover_sampled) >= Duration::from_millis(100) {
             self.hover_sampled = now;
             let picked = mouse.and_then(|(x, y)| {
-                if self.renderer.minimap_world_at(bounds, x, y).is_some() ||
+                if map_toggle_hovered || self.renderer.minimap_world_at(bounds, x, y).is_some() ||
                     self.renderer.tactical_action_at(&view, x, y).is_some() ||
                     self.renderer.squad_tab_at(&view, x, y).is_some() {
                     None
@@ -1870,8 +1900,6 @@ impl NativeClient {
                 self.hover_started = now;
             }
         }
-        let pointer_active = self.window.is_active();
-        let left_down = self.window.get_mouse_down(MouseButton::Left);
         // The strategy picker is purely presentational. It never changes
         // a weapon state until the native host accepts a typed input. A
         // press captured by this modal cannot become a world selection.
@@ -1947,10 +1975,10 @@ impl NativeClient {
             self.hud_press = None;
             self.squad_tab_press = None;
         } else if left_down && !self.left_was_down {
-            self.hud_press = mouse.and_then(|(x, y)|
+            self.hud_press = mouse.filter(|_| !map_toggle_hovered).and_then(|(x, y)|
                 self.renderer.tactical_action_at(&view, x, y));
             self.squad_tab_press = if self.hud_press.is_none() {
-                mouse.and_then(|(x, y)| self.renderer.squad_tab_at(&view, x, y))
+                mouse.filter(|_| !map_toggle_hovered).and_then(|(x, y)| self.renderer.squad_tab_at(&view, x, y))
             } else { None };
             if self.hud_press.is_some() || self.squad_tab_press.is_some() {
                 self.selection_drag = None;
@@ -2053,7 +2081,8 @@ impl NativeClient {
         let stop_fire = clicked_hud == Some(HudAction::StopFire) ||
             self.controls.pressed(&self.window,"Stop Fire",KeyRepeat::No);
         let held_fire = if accepts_orders {
-            let cursor = mouse.map(|(x, y)| self.renderer.camera.screen_to_world(x, y, width, height));
+            let cursor = mouse.filter(|_| !map_toggle_hovered)
+                .map(|(x, y)| self.renderer.camera.screen_to_world(x, y, width, height));
             if let Some(previous) = self.held_fire_target {
                 if !pointer_active ||
                     !self.controls.manual_fire_down(&self.window) ||
@@ -2129,14 +2158,14 @@ impl NativeClient {
         let right_pressed = right_down && !self.right_was_down;
         let right_released = !right_down && self.right_was_down;
         let guard_mode = Some(NativeTargetMode::Support(NativeSupportMode::Guard));
-        let guard_targeting = accepts_orders && self.support_mode == guard_mode && mouse.is_some_and(|(x, y)|
+        let guard_targeting = accepts_orders && !map_toggle_hovered && self.support_mode == guard_mode && mouse.is_some_and(|(x, y)|
             self.renderer.minimap_world_at(bounds, x, y).is_none());
-        let cancel_support = right_pressed && pointer_active && self.support_mode.is_some() && !guard_targeting;
+        let cancel_support = right_pressed && pointer_active && !map_toggle_hovered && self.support_mode.is_some() && !guard_targeting;
         if !pointer_active || !accepts_orders {
             self.right_press = None;
         } else if right_pressed {
             self.right_press = mouse
-                .filter(|&(x, y)| !cancel_support &&
+                .filter(|&(x, y)| !map_toggle_hovered && !cancel_support &&
                     !self.renderer.selection.squads().is_empty() &&
                     self.renderer.minimap_world_at(bounds, x, y).is_none())
                 .map(|(x, y)| if guard_targeting { BattlefieldRightPress::GuardTarget } else {
@@ -2334,7 +2363,7 @@ impl NativeClient {
                 }
             }
         }
-        if spectator && pointer_active && !self.show_controls_help && !self.controls_open &&
+        if spectator && pointer_active && !map_toggle_hovered && !self.show_controls_help && !self.controls_open &&
             !self.battle_menu_open && !self.codex_open && !camera_grab && !self.minimap_dragging
         {
             if left_down && !self.left_was_down {
@@ -2351,7 +2380,7 @@ impl NativeClient {
         } else {
             self.spectator_press = None;
         }
-        if !spectator && !cancel_support && !self.minimap_dragging &&
+        if !spectator && !cancel_support && !self.minimap_dragging && !map_toggle_hovered &&
             self.hud_press.is_none() && self.squad_tab_press.is_none() &&
             !menu_was_open &&
             left_down && !self.left_was_down {
@@ -2364,7 +2393,7 @@ impl NativeClient {
             self.selection_drag = mouse.map(|(x, y)| (
                 self.renderer.camera.screen_to_world(x, y, width, height), Vec2::new(x, y)));
         }
-        if !spectator && !cancel_support && !self.minimap_dragging &&
+        if !spectator && !cancel_support && !self.minimap_dragging && !map_toggle_hovered &&
             self.hud_press.is_none() && clicked_hud.is_none() &&
             self.squad_tab_press.is_none() && clicked_tab.is_none() &&
             !menu_was_open {
@@ -2446,7 +2475,7 @@ impl NativeClient {
             lock_on_input.is_none() && chase_input.is_none() &&
             support_command.is_none() && manual_fire.is_none() &&
             cease_fire_input.is_none() && accepts_orders {
-            mouse.filter(|_| !self.renderer.selection.squads().is_empty()).and_then(|(x, y)| {
+            mouse.filter(|_| !map_toggle_hovered && !self.renderer.selection.squads().is_empty()).and_then(|(x, y)| {
                 let destination = if let Some(point) = self.renderer.minimap_world_at(bounds, x, y) {
                     // The source minimap issues one ground order at mouse-down.
                     if !right_pressed || !pointer_active || cancel_support { return None; }

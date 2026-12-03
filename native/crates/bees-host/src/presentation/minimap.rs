@@ -5,8 +5,22 @@
 use bees_sim::collision::Aabb;
 use bees_sim::geometry::Vec2;
 
+use super::{tactical_hud::HudRect, text};
+
 pub(super) fn terrain_color(mining: bool) -> u32 {
     if mining { 0xffd57a } else { 0x8195a9 }
+}
+
+/// A toggle click belongs to the same control on press and release.
+#[cfg(feature = "client")]
+pub(crate) fn minimap_toggle_clicked(pressed: &mut bool, hovered: bool,
+    left_down: bool, left_was_down: bool,
+) -> bool {
+    if !left_down {
+        return std::mem::take(pressed) && left_was_down && hovered;
+    }
+    if !left_was_down { *pressed = hovered; }
+    false
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -19,6 +33,7 @@ pub(super) struct MiniMapLayout {
     pub plot_top: f32,
     pub plot_right: f32,
     pub plot_bottom: f32,
+    toggle_top: usize,
     bounds: Aabb,
     pub(super) scale: f32,
 }
@@ -27,17 +42,18 @@ impl MiniMapLayout {
     pub fn new(width: usize, height: usize, bounds: Aabb) -> Option<Self> {
         // Native local game uses bottom-left; remote multiplayer reserves
         // that space for authenticated mission dialogue and input feedback.
-        Self::at(width, height, bounds, 12, height.checked_sub(154)?)
+        let top = height.checked_sub(154)?;
+        Self::at(width, height, bounds, 12, top, top.checked_sub(23)?)
     }
 
     /// Same projection, map bounds and hit-testing, placed above the remote
     /// command and dialogue strip rather than duplicating minimap math.
     pub(super) fn top_right(width: usize, height: usize, bounds: Aabb) -> Option<Self> {
-        Self::at(width, height, bounds, width.checked_sub(206)?, 12)
+        Self::at(width, height, bounds, width.checked_sub(206)?, 12, 157)
     }
 
     fn at(width: usize, height: usize, bounds: Aabb,
-        left: usize, top: usize) -> Option<Self>
+        left: usize, top: usize, toggle_top: usize) -> Option<Self>
     {
         if width < 360 || height < 280 || left + 194 > width ||
             top + 142 > height || !bounds.min.is_finite() ||
@@ -59,8 +75,28 @@ impl MiniMapLayout {
             plot_left, plot_top,
             plot_right: plot_left + plot_w,
             plot_bottom: plot_top + plot_h,
-            bounds, scale,
+            bounds, scale, toggle_top,
         })
+    }
+
+    pub fn toggle_rect(self) -> HudRect {
+        HudRect { left: self.left, top: self.toggle_top,
+            right: self.left + 110, bottom: self.toggle_top + 19 }
+    }
+
+    pub fn draw_toggle(self, pixels: &mut [u32], stride: usize, open: bool, hovered: bool) {
+        let rect = self.toggle_rect();
+        let edge = if hovered { 0xe2c473 } else { 0x456782 };
+        for y in rect.top..rect.bottom {
+            let row = &mut pixels[y * stride + rect.left..y * stride + rect.right];
+            row.fill(edge);
+            if y != rect.top && y + 1 != rect.bottom {
+                let end = row.len() - 1;
+                row[1..end].fill(0x152337);
+            }
+        }
+        text::draw_at(pixels, stride, rect.left + 7, rect.top + 6,
+            if open { "Hide minimap" } else { "Show minimap" }, 1, [224, 235, 249]);
     }
 
     pub fn world_at(self, x: f32, y: f32) -> Option<Vec2> {
