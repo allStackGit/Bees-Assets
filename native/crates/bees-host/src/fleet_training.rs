@@ -377,7 +377,10 @@ struct FrozenTrainingBattle {
 }
 
 impl FrozenTrainingBattle {
-    fn load(save_root: &Path, level: &super::SavedFreeplayLevel) -> Result<Self, Box<dyn Error>> {
+    fn choose(
+        save_root: &Path, level: &super::SavedFreeplayLevel,
+        fleets: &[&super::recorded_library::RecordedBattle],
+    ) -> Result<Option<Self>, Box<dyn Error>> {
         let source = super::verify_saved_freeplay_level(save_root, level)?;
         let bytes = fs::read(&source)?;
         if format!("{:x}", Sha256::digest(&bytes)) != level.source_sha256 {
@@ -392,8 +395,16 @@ impl FrozenTrainingBattle {
             assets: super::capture_saved_freeplay_assets(root, &run, level)?,
             run: serde_json::from_slice(&bytes)?,
         };
-        freeze_freeplay_roster(&mut draft, &run)?;
         draft.detach_owned_fleet();
+        let Some(edited) = super::choose_freeplay_rosters(
+            &mut draft, &level.name, fleets, super::FreeplayRosterUse::Training,
+        )? else { return Ok(None); };
+        let started = std::time::Instant::now();
+        freeze_freeplay_roster(&mut draft, &run)?;
+        println!("{}", json!({
+            "kind": "native_training_freeplay_roster_frozen", "edited": edited,
+            "freeze_wall_seconds": started.elapsed().as_secs_f64(),
+        }));
         let super::SavedFreeplayVariant { run: mut document, mut assets } = draft;
         // Archive the selected bytes within the job. Preparation and retry
         // can then use the same Stage even if the user deletes the Level.
@@ -413,7 +424,7 @@ impl FrozenTrainingBattle {
             document["collision_matrix"] = json!(names[1]);
             document["stage_palette"] = json!(names[2]);
         }
-        Ok(Self { run: document, assets })
+        Ok(Some(Self { run: document, assets }))
     }
 
     fn persist(self, job: &Path) -> Result<(PathBuf, BTreeMap<PathBuf, String>), Box<dyn Error>> {
@@ -984,7 +995,9 @@ fn new_training_job(save_root: &Path) -> io::Result<(PathBuf, String)> {
 /// The game's existing gallery discovers model receipts between menu turns.
 /// Training is a child worker with its own separate stdout/stderr; closing
 /// the native window does not make the game a checkpoint writer or owner.
-pub(super) fn choose_and_train(save_root: &Path) -> Result<(), Box<dyn Error>> {
+pub(super) fn choose_and_train(
+    save_root: &Path, fleets: &[&super::recorded_library::RecordedBattle],
+) -> Result<(), Box<dyn Error>> {
     let mut battles = archived_battles(save_root)?;
     battles.extend(archived_freeplay(save_root)?);
     if battles.is_empty() {
@@ -1005,8 +1018,12 @@ pub(super) fn choose_and_train(save_root: &Path) -> Result<(), Box<dyn Error>> {
     // their scripted AI to policy inference when a wave actually arrives.
     let battle = &battles[index];
     let source_kind = battle.source_kind();
-    let frozen = battle.freeplay.as_ref().map(|level| FrozenTrainingBattle::load(save_root, level))
-        .transpose()?;
+    let frozen = if let Some(level) = &battle.freeplay {
+        let Some(frozen) = FrozenTrainingBattle::choose(save_root, level, fleets)? else { return Ok(()); };
+        Some(frozen)
+    } else {
+        None
+    };
     let selected_run: Value = match &frozen {
         Some(frozen) => frozen.run.clone(),
         None => serde_json::from_slice(&fs::read(&battle.path)?)?,

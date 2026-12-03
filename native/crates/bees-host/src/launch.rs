@@ -8002,7 +8002,9 @@ fn choose_saved_freeplay_deployment(
         set_saved_freeplay_commander(&mut draft, &scene, &assets, side)?;
         return Ok(SavedFreeplaySelection::Variant(draft));
     }
-    match choose_freeplay_rosters(&mut draft, &saved.name, fleets, true, None)? {
+    match choose_freeplay_rosters(&mut draft, &saved.name, fleets,
+        FreeplayRosterUse::Battle { commander_switch: true, save_draft: None })?
+    {
         None => Ok(SavedFreeplaySelection::Cancelled),
         Some(true) => Ok(SavedFreeplaySelection::Variant(draft)),
         Some(false) => {
@@ -8021,11 +8023,23 @@ fn choose_saved_freeplay_deployment(
 }
 
 #[cfg(feature = "client")]
+#[derive(Clone, Copy)]
+enum FreeplayRosterUse<'a> {
+    Battle { commander_switch: bool, save_draft: Option<&'a Path> },
+    Training,
+}
+
+#[cfg(feature = "client")]
 fn choose_freeplay_rosters(
     draft: &mut SavedFreeplayVariant, name: &str, fleets: &[&recorded_library::RecordedBattle],
-    commander_switch: bool, save_draft: Option<&Path>,
+    purpose: FreeplayRosterUse<'_>,
 ) -> Result<Option<bool>, Box<dyn Error>> {
     use bees_host::presentation::{enter_freeplay_level_name, select_library_list, BattleMenuRow};
+
+    let (commander_switch, save_draft) = match purpose {
+        FreeplayRosterUse::Battle { commander_switch, save_draft } => (commander_switch, save_draft),
+        FreeplayRosterUse::Training => (false, None),
+    };
 
     let run: RunConfig = serde_json::from_value(draft.run.clone())?;
     let level = &run.levels[0];
@@ -8075,7 +8089,10 @@ fn choose_freeplay_rosters(
         if options.is_empty() && switch_to.is_none() && save_draft.is_none() {
             return Ok(Some(changed));
         }
-        let play = format!("Start battle as {}", faction_name(commander));
+        let play = match purpose {
+            FreeplayRosterUse::Battle { .. } => format!("Start battle as {}", faction_name(commander)),
+            FreeplayRosterUse::Training => "Use these squads for training".to_owned(),
+        };
         let status = if roster_changed { "  [Using edited fleets]" } else { "" };
         let switch_label = switch_to.map(|side| format!("Command the {}", faction_name(side)));
         let mut rows = std::iter::once(BattleMenuRow { title: &play, status, unlocked: true })
@@ -11012,10 +11029,12 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                         save_root, paths, stock, original_queen.as_ref(), stock_starting.as_ref(),
                         &freeplay_visible_ships, random_freeplay_factions, custom_freeplay,
                     )? else { return Ok(()); };
-                    if choose_freeplay_rosters(&mut draft, game_title,
-                        &saved_fleet_sources, random_freeplay_factions == [true, true],
-                        custom_freeplay.then_some(save_root),
-                    )?.is_none() {
+                    if choose_freeplay_rosters(&mut draft, game_title, &saved_fleet_sources,
+                        FreeplayRosterUse::Battle {
+                            commander_switch: random_freeplay_factions == [true, true],
+                            save_draft: custom_freeplay.then_some(save_root),
+                        })?.is_none()
+                    {
                         return Ok(());
                     }
                     let commander = draft.run["levels"][0]["freeplay_commander_side"].as_i64();
@@ -11221,7 +11240,7 @@ fn run_library(library_path: &Path, save_root: &Path) -> Result<(), Box<dyn Erro
                 )
             })()
         } else if training_fleet {
-            fleet_training::choose_and_train(save_root)
+            fleet_training::choose_and_train(save_root, &saved_fleet_sources)
         } else if inspecting_fleet_training {
             fleet_training::inspect_training_jobs(save_root)
         } else if benchmarking_fleet {
