@@ -87,6 +87,9 @@ def resized_sample(source, count):
 
 def client_run(fixture_file, mode, owner_directory, index, count, iterations, gate, output_file):
     limit_threads()
+    if mode == "shared":
+        os.environ.update({"HIP_VISIBLE_DEVICES":"","CUDA_VISIBLE_DEVICES":"",
+                           "ROCR_VISIBLE_DEVICES":""})
     import traceback
     from bees_wan_actor_worker import LocalInferenceClient, _build_template_policy
     from mlagents.trainers.behavior_id_utils import get_global_agent_id
@@ -110,12 +113,12 @@ def client_run(fixture_file, mode, owner_directory, index, count, iterations, ga
             def evaluate():
                 with torch.inference_mode():
                     return policy.evaluate(decisions, ids)
-        sample = evaluate()
-        for _ in range(3):
+        for _ in range(4):
             evaluate()
         gate.wait(timeout=180)
         started = time.perf_counter()
-        for _ in range(iterations):
+        sample = evaluate()
+        for _ in range(iterations - 1):
             evaluate()
         ended = time.perf_counter()
         Path(output_file).write_bytes(pickle.dumps({
@@ -168,12 +171,22 @@ def group_run(root, fixture, mode, clients, count, iterations):
                 raise RuntimeError("Inference qualification client failed or timed out.")
         records = [pickle.loads(output.read_bytes()) for _, output in processes]
         elapsed = max(row["ended"] for row in records) - min(row["started"] for row in records)
-        metrics = owner_dir / "metrics.json"
+        counters = None
+        if mode == "shared":
+            from bees_wan_actor_worker import LocalInferenceClient
+            connection = LocalInferenceClient(owner_dir)
+            try:
+                counters = connection.request("stats")
+            finally:
+                connection.close()
+            if counters["requests"] != clients * (iterations + 4) or (
+                    counters["agents"] != clients * (iterations + 4) * count):
+                raise RuntimeError("Shared inference did not account for all benchmark requests.")
         result = {
             "mode": mode, "clients": clients, "agents_per_request": count,
             "requests_per_client": iterations, "seconds": elapsed,
             "agents_per_second": sum(row["agents"] for row in records) / elapsed,
-            "shared_owner_counters": json.loads(metrics.read_text()) if metrics.exists() else None,
+            "shared_owner_counters": counters,
         }
         return result, [row["sample"] for row in records]
     finally:
@@ -232,8 +245,10 @@ def main():
     limit_threads()
     import yaml
     from mlagents.trainers.settings import RunOptions
+    from mlagents.plugins.trainer_type import register_trainer_plugins
     from bees_wan_actor_worker import _build_template_policy
 
+    register_trainer_plugins()
     job = json.loads(args.job.read_text(encoding="utf-8"))
     config = yaml.safe_load(Path(job["trainer_source"]).read_text(encoding="utf-8"))
     options = RunOptions.from_dict(config)
