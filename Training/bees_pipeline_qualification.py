@@ -319,6 +319,67 @@ def gpu_selectors(job):
     return selectors
 
 
+
+def resource_sample(job):
+    """Read whole qualification cgroup counters, not summed process RSS."""
+    result = {"monotonic": time.monotonic(), "gpus": {}}
+    try:
+        relative = next(line.split(":", 2)[2]
+                        for line in Path("/proc/self/cgroup").read_text().splitlines()
+                        if line.startswith("0::"))
+        base = Path("/sys/fs/cgroup")
+        candidate = base / relative.lstrip("/")
+        cg = candidate if (candidate/"cpu.stat").is_file() else base
+        cpu = dict(line.split() for line in (cg/"cpu.stat").read_text().splitlines())
+        result["cpu_usec"] = int(cpu["usage_usec"])
+        result["throttled_usec"] = int(cpu.get("throttled_usec",0))
+        result["memory_bytes"] = int((cg/"memory.current").read_text())
+        maximum = (cg/"memory.max").read_text().strip()
+        result["memory_limit_bytes"] = None if maximum=="max" else int(maximum)
+        result["tasks"] = int((cg/"pids.current").read_text())
+    except (OSError, ValueError, KeyError, StopIteration):
+        pass
+    ids = job.get("expected_gpu_pci") if job["device"]=="cuda" else []
+    ids = ids if isinstance(ids,list) else [ids]
+    for pci in ids:
+        if not pci:
+            continue
+        device = Path("/sys/bus/pci/devices")/pci
+        try:
+            result["gpus"][pci] = {
+                "busy_pct": int((device/"gpu_busy_percent").read_text()),
+                "vram_used_bytes": int((device/"mem_info_vram_used").read_text()),
+                "vram_total_bytes": int((device/"mem_info_vram_total").read_text()),
+            }
+        except (OSError,ValueError):
+            pass
+    return result
+
+
+def summarize_resources(samples):
+    if not samples:
+        return {}
+    a,b=samples[0],samples[-1]
+    elapsed=b["monotonic"]-a["monotonic"]
+    result={"samples":len(samples),
+            "max_sampler_gap_seconds":max((y["monotonic"]-x["monotonic"]
+                for x,y in zip(samples,samples[1:])),default=0)}
+    if elapsed>0 and "cpu_usec" in a and "cpu_usec" in b:
+        result.update(mean_cpu_cores=(b["cpu_usec"]-a["cpu_usec"])/(elapsed*1e6),
+                      throttled_seconds=(b["throttled_usec"]-a["throttled_usec"])/1e6)
+    for field in ("memory_bytes","tasks"):
+        values=[sample[field] for sample in samples if field in sample]
+        if values:
+            result["peak_"+field]=max(values)
+    result["gpus"]={}
+    for pci in sorted({pci for row in samples for pci in row["gpus"]}):
+        rows=[row["gpus"][pci] for row in samples if pci in row["gpus"]]
+        result["gpus"][pci]={"mean_busy_pct":sum(row["busy_pct"] for row in rows)/len(rows),
+            "peak_vram_used_bytes":max(row["vram_used_bytes"] for row in rows),
+            "vram_total_bytes":rows[0]["vram_total_bytes"]}
+    return result
+
+
 def live_pipeline(root, job, options, behavior, specs, policies, records,
                   populations, clients, seconds, selectors, disposable_ppo):
     """Drive the actual actor/broker pipeline with fixed, untrained snapshots.
@@ -376,6 +437,9 @@ def live_pipeline(root, job, options, behavior, specs, policies, records,
     drain_stop = threading.Event()
     drain_error = []
     drainer = None
+    resource_stop = threading.Event()
+    resource_rows = []
+    resource_thread = None
     monitor = BrokerClient("127.0.0.1", port, secret)
     session = monitor.session()["session_id"]
     control = broker.initialize_control({})
@@ -405,7 +469,17 @@ def live_pipeline(root, job, options, behavior, specs, policies, records,
         except BaseException as exc:
             drain_error.append(exc)
 
+    def sample_resources():
+        while not resource_stop.is_set():
+            resource_rows.append(resource_sample(job))
+            resource_stop.wait(1.0)
+
     def health():
+        if resource_rows:
+            sample = resource_rows[-1]
+            limit = sample.get("memory_limit_bytes")
+            if limit and sample.get("memory_bytes",0)>=0.90*limit:
+                raise RuntimeError("Qualification stopped at 90% of its cgroup memory limit.")
         if drain_error:
             raise RuntimeError("Live qualification drain failed") from drain_error[0]
         if any(p.poll() is not None for p in processes + owners):
@@ -462,6 +536,7 @@ def live_pipeline(root, job, options, behavior, specs, policies, records,
         if before is None:
             raise RuntimeError("Qualification actor telemetry unavailable.")
         started = time.monotonic()
+        resource_start = max(0,len(resource_rows)-1)
         old_stats = infer_stats()
         if work is not None:
             result = work()
@@ -487,6 +562,7 @@ def live_pipeline(root, job, options, behavior, specs, policies, records,
                   "seconds": elapsed, "environments": state_after["remote_envs"],
                   "consumed_experiences": steps, "experiences_per_second": steps/elapsed,
                   "unity_completions_by_collector": deltas,
+                  "resources":summarize_resources(resource_rows[resource_start:]),
                   "broker_backpressure": state_after["broker_backpressure_total"]-
                                          state_before["broker_backpressure_total"],
                   "inference": [{field: new[field]-old[field]
@@ -551,6 +627,9 @@ def live_pipeline(root, job, options, behavior, specs, policies, records,
         return directory
 
     try:
+        resource_thread=threading.Thread(target=sample_resources,daemon=True,
+                                         name="qualification-resource-sampler")
+        resource_thread.start()
         if selectors:
             primary = start_owner(selectors[-1])
             overflow = start_owner(selectors[0], borrowed=True) if len(selectors)==2 else None
@@ -643,6 +722,9 @@ def live_pipeline(root, job, options, behavior, specs, policies, records,
         resize(expected,[per+int(i<extra) for i in range(clients)])
         phase("returned-to-initial-population",seconds)
     finally:
+        resource_stop.set()
+        if resource_thread is not None:
+            resource_thread.join(timeout=5)
         stop_file.touch()
         for process in processes:
             try:
