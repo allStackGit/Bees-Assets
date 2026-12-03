@@ -5682,6 +5682,7 @@ fn preflight_native_fleet_edit_with_squads_and_tactics(
     let no_casualties = HashSet::new();
     let mut projected_tactics = progress.tactics_for_side(side);
     projected_tactics.extend_from_slice(new_tactics);
+    battle_catalog::inherit_refill_placements(side, &mut projected_tactics, new_refills);
     // A reserve hull is not deployed, but its permanent fleet identity,
     // source price and class still need the same verification as purchases.
     let mut identities = HashSet::new();
@@ -6806,6 +6807,7 @@ fn plan_campaign_casualty_refills(
         refills.push(battle_catalog::CampaignCasualtyRefill {
             fleet_ship_id, casualty_fleet_ship_id: slot.fleet_ship_id,
             destination_saved_squad_id: slot.squad_id, formation_offset: slot.offset,
+            inherit_placement: true,
         });
     }
     Ok(refills)
@@ -6872,6 +6874,8 @@ fn run_retire_saved_squad(
     let validate = |refills: &[battle_catalog::CampaignCasualtyRefill]| {
         let mut purchases = purchases.clone();
         let mut authored = authored.clone();
+        let mut tactics = tactics.clone();
+        battle_catalog::inherit_refill_placements(side, &mut tactics, refills);
         let destinations = refills.iter().map(|refill|
             (refill.fleet_ship_id, refill.destination_saved_squad_id)).collect::<HashMap<_, _>>();
         for ship in &mut purchases {

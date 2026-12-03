@@ -510,6 +510,8 @@ pub(super) struct CampaignCasualtyRefill {
     pub destination_saved_squad_id: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub formation_offset: Option<[f32; 2]>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub inherit_placement: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
@@ -517,6 +519,29 @@ pub(super) struct CampaignCasualtyRefill {
 pub(super) struct CampaignCasualtySlot {
     pub saved_squad_id: i64,
     pub offset: [f32; 2],
+}
+
+fn is_false(value: &bool) -> bool { !*value }
+
+/// Transfer the saved per-ship edit together with the vacancy so the
+/// replacement owns it in the editor and can later move or reset it.
+pub(super) fn inherit_refill_placements(
+    side: i32, tactics: &mut [NativeSavedSquadTactics], refills: &[CampaignCasualtyRefill],
+) {
+    for refill in refills.iter().filter(|refill| refill.inherit_placement) {
+        let Some(placements) = tactics.iter_mut().find(|row|
+            row.side == side && row.saved_squad_id == refill.destination_saved_squad_id)
+            .and_then(|row| row.placements.as_mut())
+        else { continue };
+        if placements.iter().any(|placement| placement.fleet_ship_id == refill.fleet_ship_id) {
+            continue;
+        }
+        if let Some(placement) = placements.iter_mut().find(|placement|
+            placement.fleet_ship_id == refill.casualty_fleet_ship_id)
+        {
+            placement.fleet_ship_id = refill.fleet_ship_id;
+        }
+    }
 }
 
 impl CampaignSquadRetirementWithReserve {
@@ -1113,7 +1138,8 @@ impl CampaignProgress<'_> {
         Ok(())
     }
 
-    fn record_casualty_refills(&mut self, refills: Vec<CampaignCasualtyRefill>) {
+    fn record_casualty_refills(&mut self, side: i32, refills: Vec<CampaignCasualtyRefill>) {
+        inherit_refill_placements(side, &mut self.tactics, &refills);
         self.refilled_casualty_ids.extend(refills.iter().map(|refill| refill.casualty_fleet_ship_id));
         self.casualty_refills.extend(refills);
     }
@@ -2453,7 +2479,7 @@ impl BattleCatalog {
                 progress.spent_minerals = progress.spent_minerals
                     .checked_add(cost)
                     .ok_or_else(|| invalid("batch purchase total overflow"))?;
-                progress.record_casualty_refills(refills);
+                progress.record_casualty_refills(player_side, refills);
                 for ship in ships {
                     progress.fleet.entry(ship.fleet_ship_id)
                         .or_insert_with(|| FleetProgress {
@@ -2735,7 +2761,7 @@ impl BattleCatalog {
                 }
                 progress.casualty_refills.retain(|refill|
                     !purchased.contains(&refill.fleet_ship_id) && !authored.contains(&refill.fleet_ship_id));
-                progress.record_casualty_refills(edit.refills);
+                progress.record_casualty_refills(edit.side, edit.refills);
                 progress.transfer_count = progress.transfer_count
                     .checked_add(purchased.len() as u64)
                     .ok_or_else(|| invalid("saved squad transfer count overflow"))?;
