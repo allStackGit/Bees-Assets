@@ -1669,6 +1669,7 @@ impl NativePhysicalScene {
             source_vision,
             source_static_discovery_values: HashMap::new(),
             source_formation,
+            campaign_casualty_refill_slots: HashMap::new(),
         };
         scene.apply_native_layout(&raw.layout, boxes, polygons)?;
         // Discovery denominators are fixed at episode start by the Unity

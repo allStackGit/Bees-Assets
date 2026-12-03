@@ -1500,6 +1500,7 @@ pub struct NativePhysicalScene {
     /// and projectile collision remain owned by the canonical combat body.
     source_static_discovery_values: HashMap<i64, i32>,
     source_formation: HashMap<i64, NativeSourceFormation>,
+    campaign_casualty_refill_slots: HashMap<(i64, i64), i64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3016,6 +3017,30 @@ impl NativePhysicalScene {
         Ok((home[(side - 1) as usize], Vec2::ZERO))
     }
 
+    pub fn set_campaign_casualty_refill_slots(
+        &mut self, refills: impl Iterator<Item = (i64, i64, i64)>,
+    ) {
+        self.campaign_casualty_refill_slots = refills.map(|(ship, squad, casualty)|
+            ((ship, squad), casualty)).collect();
+    }
+
+    fn campaign_casualty_refill_slot(
+        &self, fleet_ship_id: i64, owner: usize, ship_type: u8, permanently_lost: &HashSet<i64>,
+    ) -> Option<(i64, Vec2, Vec2)> {
+        let squad = &self.source_squads[owner];
+        let casualty = self.campaign_casualty_refill_slots.get(&(fleet_ship_id, squad.saved_squad_id?))?;
+        if !permanently_lost.contains(casualty) { return None; }
+        self.entities.iter().find_map(|entity| match entity {
+            NativeAuthoredEntity::Ship(ship) if ship.ship_type == ship_type &&
+                ship.fleet_ship_id == Some(*casualty) && squad.members.contains(&ship.entity_id) &&
+                self.fleet.get(ship.entity_id).is_some_and(|hull| hull.has_persistent_fleet_value) =>
+            {
+                Some((ship.entity_id, ship.motion.position, self.authored_formation_offset(ship.entity_id)?))
+            }
+            _ => None,
+        })
+    }
+
     fn campaign_position_allowed(&self, anchor: Vec2, position: Vec2, radius: f32) -> bool {
         // Captured reinforcement waves may deliberately begin outside the
         // playable bounds, with their actual entry route owned by Level.
@@ -3123,6 +3148,15 @@ impl NativePhysicalScene {
                 ship_high_water(&entry.ship)))
             .max().unwrap_or(0);
         let mut filled_casualty_slots = HashSet::new();
+        let mut prioritized = Vec::new();
+        let purchases = if self.campaign_casualty_refill_slots.is_empty() {
+            purchases
+        } else {
+            prioritized.extend_from_slice(purchases);
+            prioritized.sort_by_key(|purchase| !self.campaign_casualty_refill_slots
+                .contains_key(&(purchase.fleet_ship_id, purchase.saved_squad_id)));
+            prioritized.as_slice()
+        };
         for purchase in purchases {
             if purchase.fleet_ship_id <= 0 || purchase.saved_squad_id <= 0 ||
                 purchase.price_tsv == 0 ||
@@ -3155,6 +3189,9 @@ impl NativePhysicalScene {
             // SquadShip.Offset when installing a matching-class
             // replacement. Prefer the exact authored casualty slot
             // rather than assigning an unrelated new formation position.
+            let refill_slot = self.campaign_casualty_refill_slot(
+                purchase.fleet_ship_id, owner, purchase.ship_type, permanently_lost,
+            ).filter(|(id, _, _)| !filled_casualty_slots.contains(id));
             let casualty_slot = self.source_squads[owner].members.iter()
                 .filter(|id| !filled_casualty_slots.contains(*id))
                 .find_map(|&id| {
@@ -3204,6 +3241,8 @@ impl NativePhysicalScene {
                         _ => false,
                     })
             });
+            let casualty_slot = refill_slot.filter(|&(_, position, _)| clear(position))
+                .or(casualty_slot);
             let mut placement = casualty_slot.map(|(_, position, _)| position)
                 .filter(|&position| clear(position));
             // Local squad-relative grid search, performed once at game
@@ -3602,10 +3641,10 @@ impl NativePhysicalScene {
                     if ship.fleet_ship_id == Some(fleet_id) &&
                         self.fleet.get(ship.entity_id)
                             .is_some_and(|value| value.has_persistent_fleet_value) =>
-                    Some((ship.side, ship.entity_id)),
+                    Some((ship.side, ship.entity_id, ship.ship_type)),
                 _ => None,
             });
-            let Some((source_side, parent_id)) = parent else {
+            let Some((source_side, parent_id, ship_type)) = parent else {
                 // A FleetShip introduced in a later authored mission has no
                 // physical body in an earlier, replayable Stage. Retain the
                 // durable account assignment, but do not manufacture its
@@ -3667,35 +3706,39 @@ impl NativePhysicalScene {
                 let cease_fire = self.source_squads[index].cease_fire;
                 let spacing = family_positions.iter().map(|(_, _, radius)| *radius)
                     .fold(1.0_f32, f32::max) * 3.0;
-                let mut translation = None;
-                'candidate: for ring in 1_i32..=32 {
-                    for x in -ring..=ring {
-                        for y in -ring..=ring {
-                            if x.abs().max(y.abs()) != ring { continue; }
-                            let delta = anchor_position +
-                                Vec2::new(x as f32 * spacing, y as f32 * spacing) -
-                                parent_position;
-                            let clear = family_positions.iter().all(|&(_, old_pos, radius)| {
-                                let pos = old_pos + delta;
-                                self.campaign_position_allowed(anchor_position, pos, radius) &&
-                                !self.entities.iter().any(|entity| match entity {
-                                    NativeAuthoredEntity::Ship(ship)
-                                        if !family.contains(&ship.entity_id) &&
-                                            !lost_parents.contains(&ship.entity_id) &&
-                                            !Self::authored_carrier_parent(ship)
-                                                .is_some_and(|id| lost_parents.contains(&id)) =>
-                                    {
-                                        let other_radius = ship.game_movement.half_width.max(
-                                            ship.game_movement.half_height);
-                                        (ship.motion.position - pos).length_squared() <
-                                            (radius + other_radius) * (radius + other_radius)
-                                    }
-                                    _ => false,
-                                })
-                            });
-                            if clear {
-                                translation = Some(delta);
-                                break 'candidate;
+                let clear = |delta: Vec2| family_positions.iter().all(|&(_, old_pos, radius)| {
+                    let pos = old_pos + delta;
+                    self.campaign_position_allowed(anchor_position, pos, radius) &&
+                        !self.entities.iter().any(|entity| match entity {
+                            NativeAuthoredEntity::Ship(ship)
+                                if !family.contains(&ship.entity_id) &&
+                                    !lost_parents.contains(&ship.entity_id) &&
+                                    !Self::authored_carrier_parent(ship)
+                                        .is_some_and(|id| lost_parents.contains(&id)) =>
+                            {
+                                let other_radius = ship.game_movement.half_width.max(
+                                    ship.game_movement.half_height);
+                                (ship.motion.position - pos).length_squared() <
+                                    (radius + other_radius) * (radius + other_radius)
+                            }
+                            _ => false,
+                        })
+                });
+                let refill = self.campaign_casualty_refill_slot(fleet_id, index, ship_type, permanently_lost)
+                    .filter(|&(_, position, _)| clear(position - parent_position));
+                let mut translation = refill.map(|(_, position, _)| position - parent_position);
+                if translation.is_none() {
+                    'candidate: for ring in 1_i32..=32 {
+                        for x in -ring..=ring {
+                            for y in -ring..=ring {
+                                if x.abs().max(y.abs()) != ring { continue; }
+                                let delta = anchor_position +
+                                    Vec2::new(x as f32 * spacing, y as f32 * spacing) -
+                                    parent_position;
+                                if clear(delta) {
+                                    translation = Some(delta);
+                                    break 'candidate;
+                                }
                             }
                         }
                     }
@@ -3725,8 +3768,9 @@ impl NativePhysicalScene {
                     let formation = self.source_formation.get_mut(&id)
                         .ok_or(invalid("FleetShip family member lacks formation data"))?;
                     if transferred_members.contains(&id) {
-                        formation.offset = anchor_offset +
-                            (ship.motion.position - anchor_position);
+                        let (position, slot) = refill.map_or((anchor_position, anchor_offset),
+                            |(_, position, offset)| (position, offset));
+                        formation.offset = slot + (ship.motion.position - position);
                     }
                 }
                 self.source_squads[index].members.extend(transferred_members.iter().copied());
@@ -6600,6 +6644,7 @@ impl NativePhysicalScene {
             source_policy_inputs,
             source_vision,
             source_static_discovery_values, source_formation,
+            campaign_casualty_refill_slots: HashMap::new(),
         })
     }
 }

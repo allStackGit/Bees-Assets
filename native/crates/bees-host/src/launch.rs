@@ -2321,6 +2321,7 @@ struct CampaignMission<'a> {
     created_squads: Option<&'a [NativeCreatedSquad]>,
     tactics: Option<&'a [NativeSavedSquadTactics]>,
     authored_roster: Option<&'a [(i64, i64, i64)]>,
+    casualty_refills: &'a [battle_catalog::CampaignCasualtyRefill],
     /// Exactly the unclaimed, source-priced hulls to award on the
     /// first winning completed battle, never on recorded playback.
     victory_grants: &'a [NativePurchasedShip],
@@ -2388,6 +2389,8 @@ struct CampaignReplaySetup {
     created_squads: Option<Vec<NativeCreatedSquad>>,
     tactics: Option<Vec<NativeSavedSquadTactics>>,
     authored_roster: Option<Vec<(i64, i64, i64)>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    casualty_refills: Vec<battle_catalog::CampaignCasualtyRefill>,
     // A live recovered battle must award exactly the rewards authorized
     // when its original career snapshot was frozen. Older replay-only
     // setups have no reward projection and remain valid for playback.
@@ -2436,6 +2439,7 @@ impl CampaignReplaySetup {
             created_squads: mission.created_squads.map(|squads| squads.to_vec()),
             tactics: mission.tactics.map(|tactics| tactics.to_vec()),
             authored_roster: mission.authored_roster.map(|roster| roster.to_vec()),
+            casualty_refills: mission.casualty_refills.to_vec(),
             victory_grants: Some(mission.victory_grants.to_vec()),
             victory_squads: Some(mission.victory_squads.to_vec()),
         })
@@ -2516,6 +2520,7 @@ impl CampaignReplaySetup {
             created_squads: self.created_squads.as_deref(),
             tactics: self.tactics.as_deref(),
             authored_roster: self.authored_roster.as_deref(),
+            casualty_refills: &self.casualty_refills,
             victory_grants: &[],
             victory_squads: &[],
         }
@@ -4995,6 +5000,7 @@ fn launch_catalog_battle(
             created_squads: created.as_deref(),
             tactics: tactics.as_deref(),
             authored_roster: authored.as_deref(),
+            casualty_refills: &progress.casualty_refills,
             victory_grants: &grants,
             victory_squads: &grant_squads,
         });
@@ -5345,6 +5351,7 @@ struct CampaignFleetState<'a> {
     roster: &'a [(i64, i64, i64)],
     purchases: &'a [NativePurchasedShip],
     casualties: Option<&'a HashSet<i64>>,
+    casualty_refills: &'a [battle_catalog::CampaignCasualtyRefill],
 }
 
 impl<'a> From<CampaignMission<'a>> for CampaignFleetState<'a> {
@@ -5356,8 +5363,17 @@ impl<'a> From<CampaignMission<'a>> for CampaignFleetState<'a> {
             roster: mission.authored_roster.unwrap_or(&[]),
             purchases: mission.purchased_ships.unwrap_or(&[]),
             casualties: mission.lost_fleet_ids,
+            casualty_refills: mission.casualty_refills,
         }
     }
+}
+
+fn apply_casualty_refill_slots<'a>(
+    source: &mut NativePhysicalScene,
+    refills: impl Iterator<Item = &'a battle_catalog::CampaignCasualtyRefill>,
+) {
+    source.set_campaign_casualty_refill_slots(refills.map(|refill|
+        (refill.fleet_ship_id, refill.destination_saved_squad_id, refill.casualty_fleet_ship_id)));
 }
 
 fn compose_campaign_player_fleet(
@@ -5369,6 +5385,7 @@ fn compose_campaign_player_fleet(
         .map_err(|error| contextual("saved native campaign squads", error))?;
     source.apply_saved_squad_tactics(fleet.side, fleet.tactics)
         .map_err(|error| contextual("restored SavedSquad tactics", error))?;
+    apply_casualty_refill_slots(source, fleet.casualty_refills.iter());
     let reassigned = source.apply_authored_fleet_roster(template, fleet.side, fleet.roster, casualties)
         .map_err(|error| contextual("saved authored FleetShip roster", error))?;
     let purchased = source.install_purchased_ships(template, fleet.side, fleet.purchases, casualties)
@@ -5752,6 +5769,7 @@ fn preflight_native_fleet_edit_with_squads_and_tactics(
             ).map_err(|error| contextual("shop created SavedSquads", error))?;
             source.apply_saved_squad_tactics(side, &projected_tactics)
                 .map_err(|error| contextual("shop saved squad tactics", error))?;
+            apply_casualty_refill_slots(&mut source, progress.casualty_refills.iter());
             source.apply_authored_fleet_roster(&source_archetypes, side, roster, casualties)
                 .map_err(|error| contextual("shop original FleetShip reassignment", error))?;
             source.install_purchased_ships(&source_archetypes, side, deployed, casualties)
@@ -6566,6 +6584,7 @@ fn run_duplicate_saved_squad(
         .map_err(|e| contextual("original SavedSquad templates", e))?;
     scene.apply_saved_squad_tactics(side, &progress.tactics_for_side(side))
         .map_err(|e| contextual("original SavedSquad tactics", e))?;
+    apply_casualty_refill_slots(&mut scene, progress.casualty_refills.iter());
     scene.apply_authored_fleet_roster(&archetypes, side, &original_deployed, casualties)
         .map_err(|e| contextual("original FleetShip owners", e))?;
     scene.install_purchased_ships(&archetypes, side, &purchased_deployed, casualties)
@@ -6782,6 +6801,7 @@ fn plan_campaign_casualty_refills(
     let purchases = progress.purchases_for_side(side).into_iter()
         .filter(|ship| ship.saved_squad_id > 0 && !dead.contains(&ship.fleet_ship_id))
         .collect::<Vec<_>>();
+    apply_casualty_refill_slots(&mut scene, progress.casualty_refills.iter());
     scene.apply_authored_fleet_roster(&archetypes, side, &authored, dead)
         .map_err(|error| contextual("casualty replacement authored fleet", error))?;
     scene.install_purchased_ships(&archetypes, side, &purchases, dead)
@@ -6920,6 +6940,7 @@ fn run_retire_saved_squad(
                 .map_err(|error| contextual("remaining SavedSquad templates", error))?;
             scene.apply_saved_squad_tactics(side, &tactics)
                 .map_err(|error| contextual("remaining SavedSquad tactics", error))?;
+            apply_casualty_refill_slots(&mut scene, progress.casualty_refills.iter().chain(&refills));
             scene.apply_authored_fleet_roster(
                 &original, side, &surviving_authored, casualties,
             ).map_err(|error| contextual("retired squad original roster", error))?;
@@ -7164,6 +7185,7 @@ fn run_set_saved_squad_tactics(
                 .map_err(|error| contextual("tactics created squad preflight", error))?;
             scene.apply_saved_squad_tactics(entry.side, &effective)
                 .map_err(|error| contextual("tactics native scene preflight", error))?;
+            apply_casualty_refill_slots(&mut scene, progress.casualty_refills.iter());
             scene.apply_authored_fleet_roster(
                 &source_archetypes, entry.side, &surviving_authored, &lost,
             )
@@ -11928,6 +11950,7 @@ fn run_campaign_practice(
         compose_campaign_player_fleet(&mut source, &template, CampaignFleetState {
             side, created: &created, tactics: &tactics, roster: &roster,
             purchases: &purchases, casualties: casualties.as_ref(),
+            casualty_refills: &progress.casualty_refills,
         })?;
         source.finalize_campaign_squad_tactics(side, &tactics, &assets)
             .map_err(|error| contextual("campaign practice formation", error))?;

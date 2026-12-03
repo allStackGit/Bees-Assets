@@ -656,6 +656,7 @@ pub struct CampaignProgress<'a> {
     created_squads: Vec<NativeCreatedSquad>,
     retired_squad_ids: HashSet<i64>,
     refilled_casualty_ids: HashSet<i64>,
+    pub(super) casualty_refills: Vec<CampaignCasualtyRefill>,
     squad_names: HashMap<i64, String>,
     fleet_names: HashMap<i64, String>,
     tactics: Vec<NativeSavedSquadTactics>,
@@ -2776,6 +2777,9 @@ impl BattleCatalog {
                 }
                 progress.refilled_casualty_ids.extend(edit.refills.iter()
                     .map(|refill| refill.casualty_fleet_ship_id));
+                progress.casualty_refills.retain(|refill|
+                    !purchased.contains(&refill.fleet_ship_id) && !authored.contains(&refill.fleet_ship_id));
+                progress.casualty_refills.extend(edit.refills);
                 progress.transfer_count = progress.transfer_count
                     .checked_add(purchased.len() as u64)
                     .ok_or_else(|| invalid("saved squad transfer count overflow"))?;
