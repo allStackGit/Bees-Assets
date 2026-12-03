@@ -36,6 +36,10 @@ pub struct NativeSavedSquadFormation {
     /// Applied to the complete physical Carrier family at scene setup only.
     #[serde(default)]
     pub translation: [i16; 2],
+    /// A copied squad keeps its relative slots and deploys as a unit in
+    /// clear space near its intended starting point.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub seek_clear_deployment: bool,
 }
 
 impl NativeSavedSquadFormation {
@@ -43,6 +47,7 @@ impl NativeSavedSquadFormation {
         Self {
             kind: NativeSquadFormationKind::Authored, max_width: 5,
             clockwise_quarters: 0, mirrored: false, translation: [0, 0],
+            seek_clear_deployment: false,
         }
     }
 
@@ -215,7 +220,64 @@ fn source_formation_slots(
     Ok(slots)
 }
 
+fn overlaps_formation_hull(left: Vec2, left_size: Vec2, right: Vec2, right_size: Vec2) -> bool {
+    (left.x - right.x).abs() < left_size.x + right_size.x &&
+        (left.y - right.y).abs() < left_size.y + right_size.y
+}
+
 impl NativePhysicalScene {
+    fn clear_formation_shift(
+        &self, squad: &HashMap<i64, Vec2>, placed: &HashMap<i64, Vec2>,
+        family_owners: &HashMap<i64, i64>,
+    ) -> Option<Vec2> {
+        let mut moving = Vec::with_capacity(squad.len());
+        let mut occupied = Vec::new();
+        for entity in &self.entities {
+            let NativeAuthoredEntity::Ship(ship) = entity else { continue };
+            let original = ship.motion.position;
+            let size = Vec2::new(
+                ship.game_movement.half_width.max(1.0),
+                ship.game_movement.half_height.max(1.0),
+            );
+            if let Some(&destination) = squad.get(&ship.entity_id) {
+                moving.push((family_owners.get(&ship.entity_id).copied(), original, destination, size));
+            } else {
+                occupied.push((placed.get(&ship.entity_id).copied().unwrap_or(original), size));
+            }
+        }
+        // Translation cannot repair a collision within the copied layout.
+        if moving.iter().enumerate().any(|(index, &(family, _, position, size))|
+            moving[..index].iter().any(|&(peer_family, _, peer, extent)|
+                (family.is_none() || family != peer_family) &&
+                    overlaps_formation_hull(position, size, peer, extent)))
+        {
+            return None;
+        }
+        let fits = |shift: Vec2| moving.iter().all(|&(_, original, destination, size)| {
+            let candidate = destination + shift;
+            self.campaign_position_allowed(original, candidate, size.x.max(size.y)) &&
+                occupied.iter().all(|&(peer, extent)|
+                    !overlaps_formation_hull(candidate, size, peer, extent))
+        });
+        if fits(Vec2::ZERO) {
+            return Some(Vec2::ZERO);
+        }
+        let spacing = moving.iter().map(|&(_, _, _, size)| size.x.max(size.y))
+            .fold(4.0_f32, f32::max).min(24.0);
+        for ring in 1_i32..=32 {
+            for x in -ring..=ring {
+                for y in -ring..=ring {
+                    if x.abs().max(y.abs()) != ring { continue; }
+                    let shift = Vec2::new(x as f32 * spacing, y as f32 * spacing);
+                    if fits(shift) {
+                        return Some(shift);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Reposition all selected SavedSquad hulls after purchases, original
     /// reassignment and death filtering. Parent Carriers move their authentic
     /// free children by the same displacement, without cloning or rebuilding
@@ -230,8 +292,13 @@ impl NativePhysicalScene {
         }
         let mut targets: HashMap<i64, Vec2> = HashMap::new();
         let mut offsets: HashMap<i64, Vec2> = HashMap::new();
+        let mut family_owners = HashMap::new();
         let mut changed_squads = 0;
-        for entry in settings {
+        let mut ordered = settings.iter().collect::<Vec<_>>();
+        ordered.sort_unstable_by_key(|entry| (
+            entry.formation.is_some_and(|form| form.seek_clear_deployment), entry.saved_squad_id,
+        ));
+        for entry in ordered {
             let formation = entry.formation.unwrap_or_else(NativeSavedSquadFormation::authored);
             if !formation.is_valid() || !entry.placements_valid() || entry.side != side {
                 return Err(invalid("invalid native formation settings or player ownership"));
@@ -287,9 +354,17 @@ impl NativePhysicalScene {
                 .fold(Vec2::ZERO, |sum, item| sum + item) * divisor.recip();
             let slot_center = slots.iter().copied()
                 .fold(Vec2::ZERO, |sum, item| sum + item) * divisor.recip();
+            let mut squad_targets = HashMap::new();
             for ((&id, original), slot) in squad.members.iter()
                 .zip(originals.into_iter()).zip(slots)
             {
+                // A copied Carrier's children belong to the parent move.
+                // They may share its FleetShip ID but own no copied slot.
+                if formation.seek_clear_deployment && !self.fleet.get(id)
+                    .is_some_and(|hull| hull.has_persistent_fleet_value)
+                {
+                    continue;
+                }
                 let fleet_id = self.entities.iter().find_map(|entity| match entity {
                     NativeAuthoredEntity::Ship(ship) if ship.entity_id == id => ship.fleet_ship_id,
                     _ => None,
@@ -321,7 +396,7 @@ impl NativePhysicalScene {
                 // An individual saved placement must not disturb the
                 // remaining source-authored ships. Skip untouched owners
                 // instead of revalidating/copying their entire families.
-                if authored && formation.translation == [0, 0] &&
+                if !formation.seek_clear_deployment && authored && formation.translation == [0, 0] &&
                     (custom.is_none() || (offset == base && destination == original)) {
                     continue;
                 }
@@ -334,12 +409,25 @@ impl NativePhysicalScene {
                             Some(ship.motion.position),
                         _ => None,
                     }).ok_or(invalid("formation Carrier family has no physical ship"))?;
-                    if targets.insert(family_id, current + delta).is_some() {
+                    if targets.contains_key(&family_id) ||
+                        squad_targets.insert(family_id, current + delta).is_some()
+                    {
                         return Err(invalid("formation moves a physical ship through two owners"));
+                    }
+                    if formation.seek_clear_deployment {
+                        family_owners.insert(family_id, id);
                     }
                 }
                 if !authored || custom.is_some() { offsets.insert(id, offset); }
             }
+            if formation.seek_clear_deployment {
+                let shift = self.clear_formation_shift(&squad_targets, &targets, &family_owners)
+                    .ok_or(invalid("no clear deployment space for the copied formation"))?;
+                for destination in squad_targets.values_mut() {
+                    *destination += shift;
+                }
+            }
+            targets.extend(squad_targets);
             changed_squads += 1;
         }
         if targets.is_empty() { return Ok(0); }
@@ -356,14 +444,17 @@ impl NativePhysicalScene {
             ) {
                 return Err(invalid("formation places a fleet hull outside the authored Level"));
             }
+            let family = family_owners.get(&ship.entity_id);
             if self.entities.iter().any(|other| match other {
-                NativeAuthoredEntity::Ship(peer) if peer.entity_id != ship.entity_id => {
+                NativeAuthoredEntity::Ship(peer) if peer.entity_id != ship.entity_id &&
+                    (family.is_none() || family != family_owners.get(&peer.entity_id)) => {
                     let peer_pos = targets.get(&peer.entity_id)
                         .copied().unwrap_or(peer.motion.position);
-                    (destination.x - peer_pos.x).abs() <
-                        half_width + peer.game_movement.half_width.max(1.0) &&
-                    (destination.y - peer_pos.y).abs() <
-                        half_height + peer.game_movement.half_height.max(1.0)
+                    overlaps_formation_hull(destination, Vec2::new(half_width, half_height),
+                        peer_pos, Vec2::new(
+                            peer.game_movement.half_width.max(1.0),
+                            peer.game_movement.half_height.max(1.0),
+                        ))
                 }
                 _ => false,
             }) {

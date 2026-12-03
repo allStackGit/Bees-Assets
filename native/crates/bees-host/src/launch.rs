@@ -6583,7 +6583,7 @@ fn run_duplicate_saved_squad(
         squad.saved_squad_id == Some(template_id) && squad.side == side &&
         squad.player_permissions.user_controlled
     ).ok_or_else(|| invalid("template is unavailable to the campaign player"))?;
-    let mut kinds = Vec::new();
+    let mut template_slots = Vec::new();
     for &member_id in &squad.members {
         if !scene.fleet.get(member_id)
             .is_some_and(|v| v.has_persistent_fleet_value) { continue; }
@@ -6592,7 +6592,9 @@ fn run_duplicate_saved_squad(
                 Some(ship.ship_type),
             _ => None,
         }).ok_or_else(|| invalid("template has a missing physical FleetShip"))?;
-        kinds.push(kind);
+        let offset = scene.authored_formation_offset(member_id)
+            .ok_or_else(|| invalid("template FleetShip has no finalized formation slot"))?;
+        template_slots.push((kind, offset));
     }
     // One unassigned FleetShip can be claimed only once; stable original
     // FleetShip IDs select the same first-available candidate on every host.
@@ -6610,13 +6612,18 @@ fn run_duplicate_saved_squad(
         if let Some(kind) = kind { reserve.push((id, kind, false)); }
     }
     reserve.sort_unstable_by_key(|&(id, _, _)| id);
-    let mut selected = Vec::with_capacity(kinds.len());
-    for kind in kinds {
+    let mut selected = Vec::with_capacity(template_slots.len());
+    let mut placements = Vec::with_capacity(template_slots.len());
+    for (kind, offset) in template_slots {
         let index = reserve.iter().position(|&(_, candidate, _)| candidate == kind)
             .ok_or_else(|| invalid(
                 "insufficient matching, live reserve FleetShips to duplicate squad",
             ))?;
-        selected.push(reserve.remove(index));
+        let hull = reserve.remove(index);
+        placements.push(NativeSavedShipPlacement {
+            fleet_ship_id: hull.0, offset: [offset.x, offset.y], absolute_slot: true,
+        });
+        selected.push(hull);
     }
     let mut projected_purchases = purchases;
     let mut projected_authored = original;
@@ -6635,7 +6642,9 @@ fn run_duplicate_saved_squad(
     // Unity duplicates the currently effective SavedSquad settings, not
     // just explicit user-edited tactics receipts. Source command defaults
     // matter when this template was never edited in the career menu.
-    let copied_tactics = vec![NativeSavedSquadTactics {
+    let translation = progress.tactics_for_squad(side, template_id)
+        .and_then(|saved| saved.formation).map_or([0, 0], |formation| formation.translation);
+    let copied_tactics = NativeSavedSquadTactics {
         side, saved_squad_id: new_id,
         shooting_strategy_id: squad.shooting.id,
         should_chase: Some(squad.should_chase),
@@ -6645,13 +6654,14 @@ fn run_duplicate_saved_squad(
             Some(rgb) => NativeSquadColorSetting::Custom(rgb),
             None => NativeSquadColorSetting::Clear,
         }),
-        formation: progress.tactics_for_squad(side, template_id)
-            .and_then(|saved| saved.formation),
-        placements: None,
-    }];
+        formation: Some(NativeSavedSquadFormation {
+            translation, seek_clear_deployment: true, ..NativeSavedSquadFormation::authored()
+        }),
+        placements: Some(placements),
+    };
     preflight_native_fleet_edit_with_squads_and_tactics(
         &catalog, root, &progress, side, &projected_purchases,
-        &projected_authored, new_id, &[created], &copied_tactics,
+        &projected_authored, new_id, &[created], std::slice::from_ref(&copied_tactics),
     )?;
     // Creation, matching reserve FleetShips and copied effective player
     // preferences publish together, after the complete native scene
@@ -6661,16 +6671,16 @@ fn run_duplicate_saved_squad(
         bought.then_some(id)).collect::<Vec<_>>();
     let authored = selected.iter().filter_map(|&(id, kind, bought)|
         (!bought).then_some((id, kind))).collect::<Vec<_>>();
-    let tactics = copied_tactics.into_iter().next()
-        .ok_or_else(|| invalid("duplicated squad is missing its copied tactics"))?;
+    let copied_slots = copied_tactics.placements.as_ref().map_or(0, Vec::len);
     catalog.duplicate_saved_squad(
-        &progress, output_root, created, &purchased_ids, &authored, tactics,
+        &progress, output_root, created, &purchased_ids, &authored, copied_tactics,
     )?;
     println!("{}", json!({
         "kind": "native_campaign_saved_squad_duplicated",
         "campaign_id": catalog.campaign_id, "side": side,
         "template_saved_squad_id": template_id, "saved_squad_id": new_id,
-        "assigned_reserve_ships": selected.len(), "cost_tsv": 0,
+        "assigned_reserve_ships": selected.len(), "copied_formation_slots": copied_slots,
+        "cost_tsv": 0,
     }));
     Ok(())
 }
@@ -6938,6 +6948,7 @@ fn parse_squad_formation_setting(value: &str) -> io::Result<NativeSavedSquadForm
     };
     let formation = NativeSavedSquadFormation {
         kind, max_width, clockwise_quarters, mirrored, translation,
+        seek_clear_deployment: false,
     };
     if !formation.is_valid() {
         return Err(invalid("formation width must be 1..32"));
