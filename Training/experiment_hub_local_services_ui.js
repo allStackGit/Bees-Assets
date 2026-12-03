@@ -234,6 +234,38 @@
         // Setup also reapproves a new immutable suite when Courier's
         // environment or evaluator runtime changes; keep it available.
         if(courierSetup)courierSetup.disabled=busy||!info?.courier_available;
+        if(selectedProject()==='bees_native') {
+            const heading=document.createElement('strong');
+            heading.textContent='Independent Bees evaluations';
+            evaluatorRows.append(heading);
+            const work=info?.bees_work||[];
+            for(const job of work) {
+                const line=document.createElement('p');
+                const status=job.lease_id
+                    ?'Evaluator capacity reserved · '+job.workers+' workers · '+job.cpus+' CPUs'
+                    :job.checkpoint_work_pending?'Checkpoint evaluation queued'
+                    :job.history_pending||job.failure_pending?'Awaiting receipt archive'
+                    :['running','start_requested','launch_requested'].includes(job.status)
+                        ?'Waiting for checkpoints':'Awaiting evaluator status';
+                line.textContent=job.name+' · '+job.job_id.slice(0,8)+' · '+status+
+                    (job.issue?' · '+job.issue:'');
+                evaluatorRows.append(line);
+            }
+            for(const issue of info?.automatic_schedule_issues?.bees_native||[]) {
+                const line=document.createElement('p');
+                line.setAttribute('role','status');
+                line.textContent=issue;
+                evaluatorRows.append(line);
+            }
+            if(!work.length) {
+                const line=document.createElement('p');
+                line.textContent=info?.bees_available
+                    ?'No active or reported pending Bees evaluation work.'
+                    :'No enrolled local Bees evaluator owner is available.';
+                evaluatorRows.append(line);
+            }
+            return;
+        }
         if(!info?.available) {
             evaluatorMessage.textContent=[info?.tinybrains_reason,info?.courier_reason]
                 .filter(Boolean).join('; ')||'Local evaluation services are unavailable.';
