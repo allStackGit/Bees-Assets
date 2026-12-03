@@ -153,7 +153,9 @@ function initialToolMetadata() {
         const standalone=externalDirs.some(dir=>name.startsWith('Training/'+dir+'/'));
         if(!standalone&&
             !/^Training\/[^/]+\.(?:js|py|md|svg|html|json|sh|cmd|ps1)$/i.test(name)&&
-            name!=='Training/Dockerfile.tinybrains-rocm-node')
+            !['Training/Dockerfile.tinybrains-rocm-node',
+                'Training/experiment_hub_bees_rocm.Dockerfile',
+                'Training/experiment_hub_tinybrains_gpu_evaluator.Dockerfile'].includes(name))
             continue;
         if(name.endsWith('.meta'))continue;
         const candidates=[name];
@@ -253,8 +255,9 @@ async function sourceSnapshot(ignoredMeta=new Set()) {
         for(const name of files.sort())await add(base,folder+'/',name);
     }
     hashes.sort((a,b)=>a[0]<b[0]?-1:a[0]>b[0]?1:0);
-    return crypto.createHash('sha256')
-        .update(JSON.stringify(hashes)).digest('hex');
+    return {sha256:crypto.createHash('sha256')
+        .update(JSON.stringify(hashes)).digest('hex'),
+        files:new Map(hashes.map(([name,...identity])=>[name,JSON.stringify(identity)]))};
 }
 
 async function build(argv = process.argv.slice(2)) {
@@ -290,7 +293,8 @@ async function build(argv = process.argv.slice(2)) {
     const sourceDirty = dirtySource(ignoredMeta);
     if(sourceDirty===null)
         throw Error('Cannot establish the Unity source status before building workers.');
-    const sourceFingerprint=await sourceSnapshot(ignoredMeta);
+    const initialSource=await sourceSnapshot(ignoredMeta);
+    const sourceFingerprint=initialSource.sha256;
     const packagesManifest = path.join(paths.beesRoot, 'Packages', 'manifest.json');
     const packagesSha = await sha256(packagesManifest);
     const timestamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
@@ -350,11 +354,22 @@ async function build(argv = process.argv.slice(2)) {
         runtime.archive_size_bytes!==fs.statSync(runtimeArchive).size)
         throw Error('Compiled Bees runtime ZIP failed immutable source provenance verification.');
 
-    if (getGitShortSha() !== commit ||
-        (await sha256(packagesManifest)) !== packagesSha ||
-        dirtySource(ignoredMeta) !== sourceDirty||
-        (await sourceSnapshot(ignoredMeta))!==sourceFingerprint) {
-        throw Error('Unity source or project packages changed during the worker build; artifacts were not published.');
+    const finalSource=await sourceSnapshot(ignoredMeta);
+    const changes=[];
+    if(getGitShortSha()!==commit)changes.push('Git HEAD changed');
+    if((await sha256(packagesManifest))!==packagesSha)changes.push('Packages/manifest.json changed');
+    if(dirtySource(ignoredMeta)!==sourceDirty)changes.push('Git dirty status changed');
+    if(finalSource.sha256!==sourceFingerprint) {
+        const names=new Set([...initialSource.files.keys(),...finalSource.files.keys()]);
+        for(const name of [...names].sort())
+            if(initialSource.files.get(name)!==finalSource.files.get(name))
+                changes.push(name);
+        if(!changes.length)changes.push('Source fingerprint changed');
+    }
+    if(changes.length) {
+        throw Error('Unity source or project packages changed during the worker build; artifacts were not published.\n'+
+            changes.slice(0,30).map(name=>'  '+name).join('\n')+
+            (changes.length>30?'\n  ... '+(changes.length-30)+' more changes':''));
     }
     const manifest = {
         schema_version: 1,
