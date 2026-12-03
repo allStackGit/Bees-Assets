@@ -138,7 +138,8 @@ def run_local_inference_owner(directory: Path) -> int:
     from mlagents.torch_utils import torch, set_torch_config
 
     torch.set_num_threads(1)
-    torch.set_num_interop_threads(1)
+    if torch.get_num_interop_threads() != 1:
+        torch.set_num_interop_threads(1)
     if not torch.cuda.is_available():
         raise RuntimeError("Shared local GPU inference requires its leased CUDA/ROCm device.")
     torch.set_default_device("cuda")
@@ -231,9 +232,13 @@ def run_local_inference_owner(directory: Path) -> int:
                                 raise RuntimeError("Shared local inference requires feed-forward policies.")
                             policy.load_weights(payload["weights"])
                             policy.set_step(payload["step"])
-                            policy.actor.eval()
                             policies[key] = policy
                         references.setdefault(owner, {})[key[1]] = key
+                        collect_unused()
+                        respond(result)
+                    elif command == "unregister":
+                        _, behavior = message
+                        references.get(owner, {}).pop(behavior, None)
                         collect_unused()
                         respond(result)
                     elif command == "infer":
@@ -263,15 +268,18 @@ def run_local_inference_owner(directory: Path) -> int:
                     requests += len(group)
                     agents += len(combined)
                     offset = 0
+                    replies = []
                     for steps, _, result in group:
                         end = offset + len(steps)
-                        respond(result, {name: _slice_local_inference(value, offset, end)
-                                         for name, value in output.items()})
+                        replies.append((result, {name: _slice_local_inference(value, offset, end)
+                                                 for name, value in output.items()}))
                         offset = end
                 except Exception as exc:
                     for _, _, result in group:
-                        if result.empty():
-                            respond(result, error=exc)
+                        respond(result, error=exc)
+                else:
+                    for result, output in replies:
+                        respond(result, output)
 
             now = time.monotonic()
             if now - window_start >= 30:
@@ -1152,6 +1160,8 @@ def _drain_inflight_without_training(manager: Any, worker_offset: int, timeout_s
             response = manager.step_queue.get(timeout=min(1.0, remaining))
         except queue.Empty:
             continue
+        if response.worker_id == getattr(manager, "_bees_resize_candidate_id", None):
+            continue
         if response.cmd == EnvironmentCommand.ENV_EXITED:
             raise RuntimeError(
                 f"Unity worker {response.worker_id} exited while synchronizing policy: {response.payload}"
@@ -1895,6 +1905,13 @@ class ActorSession:
             provider = payload.get("provider")
             if provider is not None and not isinstance(provider, str):
                 raise RuntimeError("Frozen WAN policy provider is malformed")
+            if self._local_inference is not None:
+                self._local_inference.request("unregister", behavior)
+                # Frozen ONNX opponents have their own deterministic runtime.
+                # CPU providers remain in the collector, with bounded threads;
+                # GPU providers must not silently fall back under a CPU mask.
+                if provider not in (None, "CPUExecutionProvider"):
+                    raise RuntimeError("Shared local inference does not support GPU ONNX opponents.")
             policy = _build_frozen_onnx_policy(template, path, provider)
         else:
             raise RuntimeError(f"Unsupported WAN policy kind {kind!r}")
