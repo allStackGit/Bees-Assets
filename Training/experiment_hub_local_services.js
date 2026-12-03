@@ -226,7 +226,16 @@ async function status(hub) {
         job.assigned_machine_id===localId&&activeEvaluation(job)&&job.dispatch_id);
     const beesAvailable=Boolean(localId&&snapshot.machines.some(machine=>
         machine.id===localId&&machine.installed_projects?.includes('bees_native')));
-    const beesWork=beesJobs.filter(job=>job.bees_evaluation_work_pending||
+    const eligibleBeesJobs=new Set();
+    if(beesAvailable) {
+        const suites=new Set(beesJobs.flatMap(job=>
+            evaluationRules(activeEvaluation(job)).map(rule=>rule.suite_id)));
+        for(const suite of suites)
+            for(const target of hub.evaluationTargets('bees_native',localId,suite))
+                eligibleBeesJobs.add(target.job_id);
+    }
+    const beesWork=beesJobs.filter(job=>eligibleBeesJobs.has(job.id)||
+        job.bees_evaluation_work_pending||
         job.bees_evaluation_history_pending||job.bees_evaluation_failure_pending||
         BUSY.has(job.status)||snapshot.reservations.some(lease=>
             lease.evaluator_owner==='bees-local'&&lease.evaluator_job_id===job.id&&
@@ -234,7 +243,8 @@ async function status(hub) {
         const lease=snapshot.reservations.find(item=>item.evaluator_owner==='bees-local'&&
             item.evaluator_job_id===job.id&&['offered','acknowledged'].includes(item.status));
         return {job_id:job.id,name:job.run_name||job.configuration_name||job.id,
-            status:job.status,checkpoint_work_pending:job.bees_evaluation_work_pending===true,
+            status:job.status,eligible:eligibleBeesJobs.has(job.id),
+            checkpoint_work_pending:job.bees_evaluation_work_pending===true,
             history_pending:job.bees_evaluation_history_pending===true,
             failure_pending:job.bees_evaluation_failure_pending===true,
             issue:job.live_execution?.evaluation_issue||null,
