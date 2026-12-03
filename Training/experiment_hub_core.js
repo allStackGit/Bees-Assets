@@ -3741,7 +3741,8 @@ class ExperimentHub {
             throw Error('Invalid local Bees evaluator request.');
         const next=copy(this.state);
         if(next.reservations.some(lease=>lease.machine_id===machineId&&
-            lease.evaluator_owner==='bees-local'&&['offered','acknowledged'].includes(lease.status)))
+            lease.evaluator_owner==='bees-local'&&lease.evaluator_job_id===jobId&&
+            ['offered','acknowledged'].includes(lease.status)))
             return null;
         const machine=this.snapshot().machines.find(m=>m.id===machineId);
         const target=this.evaluationTargets('bees_native',machineId,suiteId)

@@ -12,6 +12,7 @@ const {promisify}=require('node:util');
 const exec=promisify(execFile);
 const {SUITES,casesFor,hasPendingExternalEvaluation}=require('./experiment_hub_bees_evaluation');
 const {fileHash}=require('./experiment_hub_bees_immutable_runtime');
+const {unityWorkerTreeSha256}=require('./experiment_hub_bees_worker_identity');
 const UUID=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const SHA=/^[a-f0-9]{64}$/;
 const IMAGE=/^sha256:[a-f0-9]{64}$/;
@@ -113,6 +114,8 @@ function frozenJob(o,target,job) {
         !record.mounts.some(m=>m[0]===worker&&m[1]===worker&&m[2]===true)||
         !fs.existsSync(path.join(worker,'bees-training-settings.json')))
         throw Error('Independent Bees evaluator requires the approved offline player mount.');
+    if(unityWorkerTreeSha256(frozen.game_binary)!==frozen.game_payload_sha256)
+        throw Error('Independent Bees evaluator player identity changed.');
     const manifest=readJson(path.join(runtime,'bees-runtime-manifest.json'),1024*1024);
     const entries=manifest.files;
     if(manifest.schema_version!==1||manifest.runtime_version!==frozen.runtime_version||
@@ -174,12 +177,13 @@ async function launch(hub,o,lease,job) {
 }
 async function reconcile(hub,machine) {
     const snapshot=hub.snapshot();
-    const existing=snapshot.reservations.find(lease=>lease.machine_id===machine&&
+    const existing=snapshot.reservations.filter(lease=>lease.machine_id===machine&&
         lease.evaluator_owner==='bees-local'&&ACTIVE.has(lease.status));
     const host=snapshot.machines.find(m=>m.id===machine);
-    if(!existing&&!host?.installed_projects?.includes('bees_native'))return [];
+    if(!existing.length&&!host?.installed_projects?.includes('bees_native'))return [];
     const o=options(machine);
-    if(existing&&await reconcileLease(hub,o,existing))return [];
+    const activeJobs=new Set();
+    for(const lease of existing)if(await reconcileLease(hub,o,lease))activeJobs.add(lease.evaluator_job_id);
     if(host?.status!=='connected'||host.native_preflight_passed!==true)return [];
     const targets=new Map();
     for(const suite of Object.values(SUITES))
@@ -187,7 +191,7 @@ async function reconcile(hub,machine) {
             targets.set(target.job_id,{target,suite});
     // Keep each job's checkpoint sequence ordered. Separate cases within
     // the selected checkpoint run in parallel under its own CPU reservation.
-    for(const job of snapshot.jobs.filter(j=>targets.has(j.id))) {
+    for(const job of snapshot.jobs.filter(j=>targets.has(j.id)&&!activeJobs.has(j.id))) {
         const {target,suite}=targets.get(job.id);
         const root=path.join(o.artifacts,job.id);
         if(!fs.existsSync(path.join(root,'job.json')))continue;

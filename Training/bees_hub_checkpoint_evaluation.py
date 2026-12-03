@@ -159,7 +159,8 @@ def queue_final(root, receipt):
 def finalize_external_candidate(root, job):
     """Preserve the previous verified candidate export contract."""
     marker = root / "checkpoint-evaluations" / "final-request.json"
-    if not marker.is_file() or (root / "policy-candidate").is_dir():
+    if (not marker.is_file() or (root / "policy-candidate").is_dir() or
+        (marker.parent / "candidate-export-error.json").exists()):
         return
     identity = json.loads(marker.read_text(encoding="utf-8"))
     receipt = json.loads((root / "model.json").read_text(encoding="utf-8"))
@@ -181,7 +182,13 @@ def finalize_external_candidate(root, job):
             if temporary.exists():
                 shutil.rmtree(temporary)
     from experiment_hub_bees_native_train import publish_policy_candidate
-    publish_policy_candidate(root, job)
+    try:
+        publish_policy_candidate(root, job)
+    except (OSError, RuntimeError, ValueError) as error:
+        temporary = marker.parent / (".candidate-error-" + uuid.uuid4().hex)
+        temporary.write_text(json.dumps({"reason": str(error)[:160]}) + "\n", encoding="utf-8")
+        temporary.rename(marker.parent / "candidate-export-error.json")
+        print("[Bees Hub evaluation] Candidate export failed: " + str(error), file=sys.stderr, flush=True)
 
 
 def install_checkpoint_publisher():

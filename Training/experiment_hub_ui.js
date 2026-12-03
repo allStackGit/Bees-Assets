@@ -6636,11 +6636,15 @@ document.addEventListener('DOMContentLoaded', () => {
             field('Evaluate every N checkpoints',frequency);
             const message=document.createElement('p');
             message.className='muted';message.id='hub-bees-suite-message';
+            let refreshSerial=0;
             const refresh=async()=>{
+                const serial=++refreshSerial;
                 try {
                     const response=await fetch('/api/hub/progress?project_id=bees_native',{cache:'no-store'});
                     const data=await response.json();
                     if(!response.ok)throw Error(data.error||'Checkpoint history unavailable');
+                    if(serial!==refreshSerial)return;
+                    const payload=state.configurations.find(c=>c.id===target.value)?.parameters?.worker_payload_sha256;
                     const selected=new Set([...roster.selectedOptions].map(o=>o.value));
                     const choices=['pursuit','strafe','stationary'].map(name=>new Option('Scripted '+name,'scripted:'+name));
                     const seen=new Set();
@@ -6651,7 +6655,8 @@ document.addEventListener('DOMContentLoaded', () => {
                         const coordinate=step===0?'checkpoint 0 (untrained)':'checkpoint '+(step??'?');
                         choices.push(new Option(hubJobLabel(job)+' · '+coordinate+' · '+sha.slice(0,8)+' · '+job.assigned_machine_id,JSON.stringify(pin)));
                     };
-                    for(const job of state.jobs.filter(j=>j.project_id==='bees_native')) {
+                    for(const job of state.jobs.filter(j=>j.project_id==='bees_native'&&
+                        payload&&j.frozen_parameters?.worker_payload_sha256===payload)) {
                         const baseline=job.bees_baseline_checkpoint;
                         if(baseline)add(job,baseline.checkpoint_sha256,baseline.steps_completed);
                         if(job.checkpoint_ready_verified||job.checkpoint_stop_verified)
@@ -6663,9 +6668,11 @@ document.addEventListener('DOMContentLoaded', () => {
                     for(const option of roster.options)option.selected=selected.has(option.value);
                     message.textContent=seen.size
                         ?'Available checkpoint models are listed by run, original step and digest. Checkpoint 0 is an initialized, untrained policy.'
-                        :'No verified checkpoint models are available. Enable a baseline evaluation on a fresh Bees run to publish its untrained checkpoint 0.';
+                        :'No compatible verified checkpoint models are available. Enable a baseline evaluation on a fresh Bees run to publish its untrained checkpoint 0.';
                 }catch(error){message.textContent=String(error.message||error);}
             };
+            editor.beesRefresh=refresh;
+            target.addEventListener('change',refresh);
             editor.append(button('Refresh available checkpoints',refresh));
             editor.append(button('Save evaluation on selected Design',async()=>{
                 try {
@@ -6709,6 +6716,14 @@ document.addEventListener('DOMContentLoaded', () => {
         refreshSelectOptions(reuse,[new Option('Create new definition',''),...configs.filter(c=>
             c.parameters?.evaluation_profile==='design-v1').map(c=>new Option(c.name+' · revision '+c.revision,c.id))]);
         if([...reuse.options].some(o=>o.value===prior))reuse.value=prior;
+        const payload=configs.find(c=>c.id===$('hub-bees-suite-target').value)?.parameters?.worker_payload_sha256;
+        const inventory=JSON.stringify([payload,...state.jobs.filter(j=>j.project_id==='bees_native').map(j=>
+            [j.id,j.bees_baseline_checkpoint?.checkpoint_sha256,j.checkpoint_model_sha256,
+                j.checkpoint_ready_verified,j.checkpoint_stop_verified,j.evaluation_archive_ack])]);
+        if(editor.beesInventory!==inventory) {
+            editor.beesInventory=inventory;
+            void editor.beesRefresh();
+        }
         if(!available.has('bees_design_v1'))$('hub-bees-suite-message').textContent=
             'Rebuild and activate the new Bees worker release to enable saved Design evaluations.';
     }
@@ -6731,8 +6746,16 @@ document.addEventListener('DOMContentLoaded', () => {
         const title=document.createElement('h3');
         title.textContent='Bees checkpoint evaluations';
         const note=document.createElement('p');
-        note.textContent='Evaluate initialized and trained ONNX checkpoints against fixed scripted or frozen model opponents. The current Bees evaluator runs within the learner job’s reservation. Results appear in Monitor and Compare.';
+        note.textContent='Evaluate initialized and trained ONNX checkpoints against fixed scripted or frozen model opponents. Local offline evaluators reserve their own CPU and RAM, independently of training. Older or remote workers may still evaluate inside the learner reservation. Results appear in Monitor and Compare.';
         panel.append(title,note);
+        for(const lease of (state.reservations||[]).filter(r=>r.evaluator_owner==='bees-local'&&
+            ['offered','acknowledged'].includes(r.status))) {
+            const row=document.createElement('p');
+            const job=state.jobs.find(j=>j.id===lease.evaluator_job_id);
+            row.textContent='Evaluator reserved · '+(job?hubJobLabel(job):lease.evaluator_job_id)+' · '+
+                lease.machine_id+' · '+lease.resources.cpus+' CPUs · '+lease.evaluator_workers+' parallel cases';
+            panel.append(row);
+        }
         for(const id of ['bees_scripted_maps_v1','bees_scripted_coverage_v2','bees_design_v1']) {
             const line=document.createElement('p');
             line.textContent=evaluationSuiteLabel(id,available.get(id))+
