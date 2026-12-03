@@ -75,6 +75,7 @@ class LocalInferencePool:
         self.index = int(os.environ.get("BEES_LOCAL_INFERENCE_COLLECTOR_INDEX", "0"))
         self.routes = {}
         self.secondary_keys = {}
+        self.retry_secondary = {}
         self.next_read = 0.0
         self.enabled = False
 
@@ -102,6 +103,7 @@ class LocalInferencePool:
             # The portable snapshot is immutable and only the newest version
             # for each behavior is retained by this CPU-only collector.
             self.routes[key[1]] = message
+            self.retry_secondary.pop(key[1], None)
             return result
         if command == "unregister":
             behavior = message[1]
@@ -113,16 +115,23 @@ class LocalInferencePool:
         if command == "infer" and self._eligible():
             key = message[1]
             behavior = key[1]
-            if self.secondary_keys.get(behavior) != key:
-                registration = self.routes.get(behavior)
-                if registration is None or registration[1] != key:
-                    raise RuntimeError("Overflow inference lacks the exact policy snapshot.")
-                if self.secondary.request(*registration):
-                    self.secondary_keys[behavior] = key
-            if self.secondary_keys.get(behavior) == key:
-                result = self.secondary.request(*message)
-                if result is not None:
-                    return result
+            registration = self.routes.get(behavior)
+            if registration is None or registration[1] != key:
+                raise RuntimeError("Overflow inference lacks the exact policy snapshot.")
+            # The overflow allocator cap applies to Torch, not independent
+            # ONNX provider allocators. Keep those opponents on the primary.
+            now = time.monotonic()
+            if registration[-1].get("kind") != "frozen_onnx" and now >= self.retry_secondary.get(behavior, 0):
+                if self.secondary_keys.get(behavior) != key:
+                    if self.secondary.request(*registration):
+                        self.secondary_keys[behavior] = key
+                    else:
+                        self.retry_secondary[behavior] = now + 0.25
+                if self.secondary_keys.get(behavior) == key:
+                    result = self.secondary.request(*message)
+                    if result is not None:
+                        return result
+                    self.retry_secondary[behavior] = now + 0.05
         return self.primary.request(*message)
 
     def close(self):
@@ -472,6 +481,12 @@ def run_local_inference_owner(directory: Path) -> int:
                             replies.append((result, {name: _slice_local_inference(value, offset, end)
                                                      for name, value in output.items()}))
                             offset = end
+                except torch.cuda.OutOfMemoryError as exc:
+                    if overflow:
+                        total_refusals += len(group)
+                        torch.cuda.empty_cache()
+                    for _, _, result in group:
+                        respond(result, None, error=None if overflow else exc)
                 except Exception as exc:
                     for _, _, result in group:
                         respond(result, error=exc)
