@@ -150,6 +150,11 @@ def run_local_inference_owner(directory: Path) -> int:
     window_start = time.monotonic()
     batches = agents = requests = 0
     inference_seconds = 0.0
+    total_batches = total_agents = total_requests = total_loads = 0
+    total_inference_seconds = 0.0
+    metrics_path = os.environ.get("BEES_LOCAL_INFERENCE_METRICS_PATH")
+    metrics_job = os.environ.get("BEES_HUB_WAN_JOB_ID")
+    last_metric_at = 0.0
     listener = Listener(
         str(directory / "inference.sock"), family="AF_UNIX", backlog=16,
         authkey=(directory / "key").read_bytes(),
@@ -233,6 +238,7 @@ def run_local_inference_owner(directory: Path) -> int:
                             policy.load_weights(payload["weights"])
                             policy.set_step(payload["step"])
                             policies[key] = policy
+                            total_loads += 1
                         references.setdefault(owner, {})[key[1]] = key
                         collect_unused()
                         respond(result)
@@ -263,10 +269,15 @@ def run_local_inference_owner(directory: Path) -> int:
                     started = time.perf_counter()
                     with torch.inference_mode():
                         output = policy.evaluate(combined, ids)
-                    inference_seconds += time.perf_counter() - started
+                    duration = time.perf_counter() - started
+                    inference_seconds += duration
+                    total_inference_seconds += duration
                     batches += 1
+                    total_batches += 1
                     requests += len(group)
+                    total_requests += len(group)
                     agents += len(combined)
+                    total_agents += len(combined)
                     offset = 0
                     replies = []
                     for steps, _, result in group:
@@ -282,6 +293,20 @@ def run_local_inference_owner(directory: Path) -> int:
                         respond(result, output)
 
             now = time.monotonic()
+            if metrics_path and metrics_job and now - last_metric_at >= 5:
+                try:
+                    atomic_write_text(Path(metrics_path), json.dumps({
+                        "schema_version": 1, "job_id": metrics_job,
+                        "sampled_monotonic": now, "batches": total_batches,
+                        "requests": total_requests, "agents": total_agents,
+                        "forward_seconds": total_inference_seconds,
+                        "policy_loads": total_loads,
+                        "active_policy_versions": len(policies),
+                        "clients": len(references),
+                    }, sort_keys=True) + "\n", encoding="utf-8")
+                    last_metric_at = now
+                except OSError:
+                    pass
             if now - window_start >= 30:
                 print(f"[Bees local inference] window={now-window_start:.2f}s "
                       f"batches={batches} requests={requests} agents={agents} "
@@ -2193,7 +2218,7 @@ class ActorSession:
             maximum_worker = -1
             for trajectory in payload.get("trajectories", ()):
                 agent_id = getattr(trajectory, "agent_id", "")
-                prefix = agent_id.removeprefix("agent_").split("-", 1)[0]
+                prefix = agent_id.removeprefix("agent_").split("-", 1)[0] if isinstance(agent_id, str) else ""
                 if not isinstance(agent_id, str) or not agent_id.startswith("agent_") or not prefix.isdigit():
                     raise RuntimeError("Cannot track an upload with an invalid global worker identity.")
                 maximum_worker = max(maximum_worker, int(prefix))
