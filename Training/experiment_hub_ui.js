@@ -5671,6 +5671,7 @@ document.addEventListener('DOMContentLoaded', () => {
     let retiredLocalEvaluationSuites=new Set();
     let beesEvaluationWork=new Map(),beesEvaluationStatusReceived=false;
     let beesEvaluationMessage='',beesEvaluationBusy=false;
+    const beesEvaluationExpanded=new Set();
     document.addEventListener('hub-local-services-status',event=>{
         beesEvaluationWork=new Map((event.detail?.evaluators?.bees_work||[])
             .map(item=>[item.job_id,item]));
@@ -6836,7 +6837,8 @@ document.addEventListener('DOMContentLoaded', () => {
         note.className='muted';
         note.textContent=(controls.paused?'Automatic scheduling paused. ':'Automatic scheduling enabled. ')+
             'Pausing or changing priority prevents new evaluation leases, not an existing evaluation. '+
-            'Cancel current & pause run stops only the independent evaluation and retains its reservation until cleanup. Training is not stopped.';
+            'Cancel current & pause run stops only the independent evaluation and retains its reservation until cleanup. '+
+            'An interrupted checkpoint is retired when the run resumes evaluation. Training is not stopped; pausing may delay final evaluation or promotion.';
         mount.append(note);
         const message=document.createElement('p');
         message.setAttribute('role','status');message.className='hub-notice';
@@ -6850,6 +6852,18 @@ document.addEventListener('DOMContentLoaded', () => {
             job.bees_evaluation_paused||job.bees_evaluation_work_pending||
             beesEvaluationWork.get(job.id)?.checkpoint_work_pending?1:2;
         jobs.sort((a,b)=>rank(a)-rank(b));
+        const evaluationDetails=(key,label,content)=>{
+            const details=document.createElement('details');
+            details.open=beesEvaluationExpanded.has(key);
+            const summary=document.createElement('summary');
+            summary.textContent=label;
+            details.append(summary,content);
+            details.addEventListener('toggle',()=>{
+                if(details.open)beesEvaluationExpanded.add(key);
+                else beesEvaluationExpanded.delete(key);
+            });
+            return details;
+        };
         const duration=timestamp=>{
             const seconds=Math.max(0,Math.floor((Date.now()-Date.parse(timestamp))/1000));
             return Number.isFinite(seconds)?Math.floor(seconds/60)+'m '+seconds%60+'s':'unknown';
@@ -6895,13 +6909,11 @@ document.addEventListener('DOMContentLoaded', () => {
                     ' locally completed · '+inv.local_failed_count+' failed attempts';
                 row.append(line);
                 if(queued) {
-                    const details=document.createElement('details');
-                    const summary=document.createElement('summary');
-                    summary.textContent='Queued checkpoint steps (first '+inv.queued.length+')';
                     const list=document.createElement('p');
                     list.textContent=inv.queued.map(item=>item.step.toLocaleString()+' ('+
                         item.sha256.slice(0,8)+')').join(', ');
-                    details.append(summary,list);row.append(details);
+                    row.append(evaluationDetails(job.id+':queue',
+                        'Queued checkpoint steps (first '+inv.queued.length+')',list));
                 }
             }
             const receipt=job.last_evaluation||work?.latest_receipt;
@@ -6914,7 +6926,29 @@ document.addEventListener('DOMContentLoaded', () => {
                     '. Full recorded results in Monitor and Compare.';
                 row.append(result);
             }
-            const issue=inv?.issue||work?.issue;
+            if(work?.history) {
+                const history=work.history;
+                const list=document.createElement('ul');
+                for(const item of history.recent) {
+                    const line=document.createElement('li');
+                    line.textContent=(Number.isSafeInteger(item.step)?'Checkpoint '+item.step.toLocaleString()+' · ':'')+
+                        (item.sha256?item.sha256.slice(0,8)+' · ':'')+
+                        item.status+(item.status==='completed'&&Number.isSafeInteger(item.trials)
+                            ?' · '+item.trials+' trials, '+item.successes+' successes':'')+
+                        (item.reason?' · '+item.reason:'')+
+                        (item.observed_at?' · '+item.observed_at.replace('T',' ').slice(0,19)+' UTC':'');
+                    list.append(line);
+                }
+                row.append(evaluationDetails(job.id+':history',
+                    'Verified history: '+history.completed_count+' completed · '+history.failed_count+
+                    ' failed attempts (latest '+history.recent.length+' shown)',list));
+            }
+            if(work?.last_cancelled_at) {
+                const line=document.createElement('p');
+                line.textContent='Last requested cancellation: container cleanup verified '+work.last_cancelled_at.replace('T',' ').slice(0,19)+' UTC.';
+                row.append(line);
+            }
+            const issue=inv?.issue||work?.issue||work?.archive_issue;
             if(issue) {const line=document.createElement('p');line.className='muted';line.textContent=issue;row.append(line);}
             const buttons=document.createElement('div');buttons.className='hub-controls';
             if(lease) {
