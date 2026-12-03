@@ -13,6 +13,10 @@ use minifb::{Key, KeyRepeat, ScaleMode, Window, WindowOptions};
 use serde::{Deserialize, Serialize};
 use super::NativeSoftwareRenderer;
 
+pub(crate) fn battlefield_selection_dragged(start: Vec2, end: Vec2) -> bool {
+    (end - start).length_squared() > 16.0
+}
+
 /// Capture the action at press time so a cancelled tool cannot become a move.
 pub(crate) enum BattlefieldRightPress {
     Move(WorldMoveDrag),

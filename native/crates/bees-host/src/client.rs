@@ -10,7 +10,8 @@ use bees_sim::simulation::WorldId;
 use bees_hivemind::session::SquadLifetime;
 use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
 use crate::presentation::{squad_name_key, HudAction, NativeCamera, NativeControls,
-    BattlefieldRightPress, NativeRenderWorldView, NativeSoftwareRenderer, NativeSupportMode};
+    battlefield_selection_dragged, BattlefieldRightPress, NativeRenderWorldView, NativeSoftwareRenderer,
+    NativeSupportMode};
 use crate::game_audio::{NativeGameAudio, NativeAudioMeasurements};
 use crate::unity_scene_snapshot::{NativeMusicLocation, NativeMapBackdrop};
 use bees_gameplay::player_inputs::{NativeHeldFireAction, NativePlayerHeldFire, NativePlayerSquadMoves,
@@ -2364,7 +2365,7 @@ impl NativeClient {
             !menu_was_open {
             if let (Some((start, start_pixel)), Some((x, y))) = (self.selection_drag, mouse) {
                 let end = self.renderer.camera.screen_to_world(x, y, width, height);
-                let dragging = (Vec2::new(x, y) - start_pixel).length_squared() > 16.0;
+                let dragging = battlefield_selection_dragged(start_pixel, Vec2::new(x, y));
                 let rectangle = Aabb {
                     min: Vec2::new(start.x.min(end.x), start.y.min(end.y)),
                     max: Vec2::new(start.x.max(end.x), start.y.max(end.y)),
@@ -2389,19 +2390,20 @@ impl NativeClient {
                     } else if dragging {
                         self.last_left_press = None;
                         self.double_left_press = false;
+                        let additive = self.selection_additive();
                         if rectangle.min.x < rectangle.max.x && rectangle.min.y < rectangle.max.y {
-                            let additive = self.selection_additive();
                             if self.renderer.selection.select_box(&view, rectangle, additive).is_err() {
                                 self.input_feedback = "Selection box is unavailable";
                             }
-                        } else { self.renderer.selection.clear(); }
+                        } else if !additive { self.renderer.selection.clear(); }
                         self.renderer.selected_ship = self.renderer.selection
                             .representative_ships(&view).next();
                     } else {
                         self.renderer.selected_ship = self.renderer.pick_ship(&view, x, y);
                         if let Some(ship) = self.renderer.selected_ship {
                             let additive = self.selection_additive();
-                            if !additive && self.double_left_press &&
+                            let owned = view.roster.owning_squad(ship).is_some_and(|owner| view.is_local_player_squad(owner));
+                            if owned && !additive && self.double_left_press &&
                                 self.last_left_press.is_some_and(|pressed|
                                     now.duration_since(pressed) <= Duration::from_millis(250)) {
                                 if let Some(ship_type) = view.combat.ship(ship).map(|body| body.ship_type) {
@@ -2409,12 +2411,6 @@ impl NativeClient {
                                 }
                             } else {
                                 self.renderer.selection.select_ship(&view, ship, additive);
-                                if additive {
-                                    // Ctrl/Shift-click can remove the clicked squad.
-                                    // Do not keep its unselected ship highlighted.
-                                    self.renderer.selected_ship = self.renderer.selection
-                                        .representative_ships(&view).next();
-                                }
                             }
                         } else {
                             // Preserve the existing multi-selection when

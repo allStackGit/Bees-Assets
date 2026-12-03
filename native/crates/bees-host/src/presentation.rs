@@ -27,7 +27,7 @@ pub use campaign_dialogue::{NativeCampaignIntermission, NativeCampaignPreparatio
 #[cfg(feature = "client")]
 mod controls;
 #[cfg(feature = "client")]
-pub(crate) use controls::{BattlefieldRightPress, NativeControls};
+pub(crate) use controls::{battlefield_selection_dragged, BattlefieldRightPress, NativeControls};
 #[cfg(feature = "client")]
 pub use controls::{import_unity_controls, import_unity_controls_for_profile,
     show_control_settings, show_control_settings_for_profile};

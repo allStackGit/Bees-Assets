@@ -22,7 +22,8 @@ use bees_sim::simulation::WorldId;
 use minifb::{Key, KeyRepeat, MouseButton, ScaleMode, Window, WindowOptions};
 use serde_json::{json, Value};
 
-use super::{BattlefieldRightPress, NativeCamera, NativeSoftwareRenderer, NativeControls, text};
+use super::{battlefield_selection_dragged, BattlefieldRightPress, NativeCamera, NativeSoftwareRenderer,
+    NativeControls, text};
 use super::codex::{native_codex, codex_lines};
 use super::minimap::MiniMapLayout;
 use super::software::{append_fleet_career, draw_manual_fire_cursor, draw_movement_marker, RemoteShipArt};
@@ -3865,7 +3866,7 @@ pub fn connect_remote_with_trust(
     // Pure local presentation preference, never sent to the host.
     let mut show_minimap=true;
     // Explicit local override; otherwise use source Stage/user preference.
-    let mut drag_start:Option<(i32,i32)>=None;
+    let mut drag_start: Option<((i32, i32), Vec2)> = None;
     let mut last_middle:Option<(f32,f32)>=None;
     let mut dialogue_key:Option<(u64,u64,u64)>=None;
     let mut dialogue_line=0usize;
@@ -5265,9 +5266,10 @@ pub fn connect_remote_with_trust(
                     double_left_press=mode.is_none()&&last_selection_press.is_some_and(|previous|
                         now.duration_since(previous)<=Duration::from_millis(250));
                     last_selection_press=mode.is_none().then_some(now);
-                    drag_start=Some((x,y));
+                    let origin = cam.screen_to_world(x as f32, y as f32, FIELD, HEIGHT);
+                    drag_start = Some(((x, y), origin));
                     if mode == Some(TargetMode::Patrol) {
-                        patrol_start=Some(cam.screen_to_world(x as f32,y as f32,FIELD,HEIGHT));
+                        patrol_start = Some(origin);
                     }
                 }
                 if battlefield_input&&!left&&last_left&&!minimap_release&&within.is_some() {
@@ -5289,24 +5291,28 @@ pub fn connect_remote_with_trust(
                             peer.notice=error.to_string();
                         } else {mode=None;}
                     } else if mode.is_none() {
-                        if let Some((sx,sy))=drag_start.take() {
+                        if let Some(((sx, sy), origin)) = drag_start.take() {
                         if let Some(state)=peer.state.as_ref() {
                             let additive=window.is_key_down(Key::LeftShift)||
                                 window.is_key_down(Key::RightShift)||
                                 window.is_key_down(Key::LeftCtrl)||
                                 window.is_key_down(Key::RightCtrl);
                             let mut additions=Vec::new();
-                            let dragging=(x-sx).abs()+(y-sy).abs()>8;
+                            let mut replace_selection = !additive;
+                            let dragging = battlefield_selection_dragged(Vec2::new(sx as f32, sy as f32),
+                                Vec2::new(x as f32, y as f32));
                             if dragging {
                                 last_selection_press=None;
                                 double_left_press=false;
-                                let rectangle=Aabb {
-                                    min:cam.screen_to_world(
-                                        sx.min(x) as f32,sy.max(y) as f32,FIELD,HEIGHT),
-                                    max:cam.screen_to_world(
-                                        sx.max(x) as f32,sy.min(y) as f32,FIELD,HEIGHT),
+                                let end = cam.screen_to_world(x as f32, y as f32, FIELD, HEIGHT);
+                                let rectangle = Aabb {
+                                    min: Vec2::new(origin.x.min(end.x), origin.y.min(end.y)),
+                                    max: Vec2::new(origin.x.max(end.x), origin.y.max(end.y)),
                                 };
-                                for ship in state["ships"].as_array().into_iter().flatten(){
+                                let mut seen = HashSet::new();
+                                for ship in state["ships"].as_array().into_iter().flatten().filter(|_|
+                                    rectangle.min.x < rectangle.max.x && rectangle.min.y < rectangle.max.y)
+                                {
                                     if ship["owned"]!=true {continue;}
                                     let Some(p)=peer.visual.position(
                                         ship,0,peer.visual.fraction(),
@@ -5320,7 +5326,7 @@ pub fn connect_remote_with_trust(
                                             ship["side"].as_i64().unwrap_or(0))
                                             .filter(|squad| squad["controllable"]==true) {
                                             if let Some(id)=squad["owner"]["squad_id"].as_i64(){
-                                                if !additions.contains(&id){additions.push(id);}
+                                                if seen.insert(id) { additions.push(id); }
                                             }
                                         }
                                     }
@@ -5347,9 +5353,10 @@ pub fn connect_remote_with_trust(
                                         }
                                     }
                                 }
+                                replace_selection &= !additions.is_empty();
                             }
                             double_left_press=false;
-                            if !additive {selected.clear();}
+                            if replace_selection { selected.clear(); }
                             for id in additions {
                                 if !selected.contains(&id){selected.push(id);}
                             }
@@ -5809,16 +5816,15 @@ pub fn connect_remote_with_trust(
             !minimap_dragging && window.is_active() && !held_fire_active &&
             window.get_mouse_down(MouseButton::Left)
         {
-            if let (Some((sx,sy)),Some((mx,my)))=
-                (drag_start,super::virtual_window_mouse(&window, WIDTH, HEIGHT))
+            if let (Some(((start_x, start_y), origin)), Some((mx, my)), Some(cam)) =
+                (drag_start, super::virtual_window_mouse(&window, WIDTH, HEIGHT), camera)
             {
                 let (x,y)=(mx as i32,my as i32);
-                // Patrol's first corner is in World coordinates, so zoom
-                // or camera movement during the drag cannot move it.
-                let (sx,sy)=patrol_start.zip(camera)
-                    .map_or((sx,sy), |(point,cam)| screen(cam,point));
+                // Match the stored world corner used when the order is
+                // released, even if the camera pans during the drag.
+                let (sx, sy) = screen(cam, origin);
                 if x>=0&&x<FIELD as i32&&y>=0&&y<HEIGHT as i32 &&
-                    (x-sx).pow(2)+(y-sy).pow(2)>16
+                    battlefield_selection_dragged(Vec2::new(start_x as f32, start_y as f32), Vec2::new(x as f32, y as f32))
                 {
                     outline(&mut pixels,sx.min(x),sy.min(y),
                         (sx-x).abs(),(sy-y).abs(),0xe2c473);
