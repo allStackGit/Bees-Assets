@@ -687,6 +687,13 @@ class WanActorBroker:
                         actor_id = claim_actor(payload)
                         self._json({"status": "claimed", "actor_id": actor_id})
                         return
+                    if parsed.path == "/capacity-trial":
+                        operation = getattr(broker, "capacity_trial", None)
+                        if operation is None:
+                            self._error(404, "not-found", "Capacity tuning is not enabled.")
+                            return
+                        self._json({"granted": operation(payload)})
+                        return
                     if parsed.path == "/register":
                         broker.register_actor(payload)
                         self._json({"status": "registered"})
