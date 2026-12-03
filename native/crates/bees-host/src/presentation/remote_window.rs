@@ -242,6 +242,7 @@ struct WireCounts {
     weapon_obstructed_contact_draws: u64,
     command_target_draws: u64,
     destination_marker_draws: u64,
+    point_fire_marker_draws: u64,
     striker_bomb_indicator_draws: u64,
     scout_beacon_charge_bar_draws: u64,
     tactical_button_clicks: u64,
@@ -2749,7 +2750,7 @@ fn draw(pixels: &mut [u32], state: Option<&Value>, camera: Option<NativeCamera>,
     dialogue_elapsed_seconds: f32, show_campaign_tooltips: bool, carrier_tutorial: bool,
     artwork: &RemoteArtwork, show_art: bool, show_weapon_ranges: bool,
     show_minimap: bool, spectator: bool,
-    combat_hud_draws: &mut [u64; 12], obstacle_hull_draws: &mut u64,
+    combat_hud_draws: &mut [u64; 13], obstacle_hull_draws: &mut u64,
     map_object_health_bars: &mut u64,
     minimap_ship_markers: &mut u64, minimap_terrain_markers: &mut u64,
     minimap_objective_markers: &mut u64,
@@ -3021,6 +3022,23 @@ fn draw(pixels: &mut [u32], state: Option<&Value>, camera: Option<NativeCamera>,
         // The source texture work is measured separately from circle
         // visibility stamps and actual obscured presentation pixels.
         *fog_source_texture_pixels += source_textured;
+        if !selected.is_empty() {
+            let mut shown = HashSet::new();
+            for squad in state["squads"].as_array().into_iter().flatten().filter(|squad|
+                squad["controllable"] == true && squad["owner"]["squad_id"].as_i64()
+                    .is_some_and(|id| selected.contains(&id)))
+            {
+                for order in squad["fire_orders"].as_array().into_iter().flatten() {
+                    let (Some(point), Some(demolition)) = (point_from_wire(&order[0]), order[1].as_bool())
+                    else { continue };
+                    if shown.insert(super::fire_marker_key(point, demolition)) {
+                        combat_hud_draws[12] += u64::from(super::tactical_hud::draw_fire_order_marker(
+                            pixels, WIDTH, FIELD, screen(camera, point), demolition,
+                        ));
+                    }
+                }
+            }
+        }
         let dialogue = &state["campaign_dialogue"];
         if dialogue["scout_alarm"] == true {
             if let Some(id) = dialogue["camera_ship"].as_i64() {
@@ -5654,7 +5672,7 @@ pub fn connect_remote_with_trust(
         let mut map_objectives = 0_u64;
         let mut fog_masked = 0_u64;
         let mut fog_textured = 0_u64;
-        let mut combat_hud_draws = [0_u64; 12];
+        let mut combat_hud_draws = [0_u64; 13];
         let hud_started=Instant::now();
         draw(&mut pixels,peer.state.as_ref(),camera,&selected,squad_list_offset,&peer.notice,
             expected_side,mode,patrol_start,&peer.metrics,dialogue_line,
@@ -5906,6 +5924,7 @@ pub fn connect_remote_with_trust(
         peer.metrics.weapon_contact_draws += combat_hud_draws[5];
         peer.metrics.weapon_obstructed_contact_draws += combat_hud_draws[6];
         peer.metrics.destination_marker_draws += combat_hud_draws[7];
+        peer.metrics.point_fire_marker_draws += combat_hud_draws[12];
         peer.metrics.scout_alarm_frames += combat_hud_draws[8];
         peer.metrics.scout_beacon_charge_bar_draws += combat_hud_draws[9];
         peer.metrics.pluto_tutorial_control_highlights += combat_hud_draws[10];
@@ -6331,6 +6350,7 @@ pub fn connect_remote_with_trust(
         "weapon_obstructed_contact_draws":peer.metrics.weapon_obstructed_contact_draws,
         "command_target_draws":peer.metrics.command_target_draws,
         "destination_marker_draws":peer.metrics.destination_marker_draws,
+        "point_fire_marker_draws":peer.metrics.point_fire_marker_draws,
         "striker_bomb_indicator_draws":peer.metrics.striker_bomb_indicator_draws,
         "scout_beacon_charge_bar_draws":peer.metrics.scout_beacon_charge_bar_draws,
         "tactical_button_clicks":peer.metrics.tactical_button_clicks,

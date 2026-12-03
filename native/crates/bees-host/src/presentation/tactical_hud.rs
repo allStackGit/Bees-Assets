@@ -15,6 +15,26 @@ pub(super) const CONTEXT_ATTACK_RADIUS_SQUARED: f32 = 100.0;
 pub(super) const OBSTACLE_TARGET_TOLERANCE_PIXELS: f32 = 10.0;
 pub(super) const DESTINATION_MARKER_RADIUS_PIXELS: i32 = 3;
 
+/// Draw one selected fire order at the same pixel scale in both clients.
+pub(super) fn draw_fire_order_marker(pixels: &mut [u32], stride: usize, field_width: usize,
+    center: (i32, i32), demolition: bool,
+) -> bool {
+    const RADIUS: i32 = 6;
+    let (x, y) = center;
+    if stride == 0 || field_width > stride || x < RADIUS || y < RADIUS ||
+        x >= field_width as i32 - RADIUS || y >= (pixels.len() / stride) as i32 - RADIUS
+    {
+        return false;
+    }
+    let color = if demolition { 0xffbd76 } else { 0xededef };
+    for offset in [-6, -5, -4, -3, 3, 4, 5, 6] {
+        pixels[y as usize * stride + (x + offset) as usize] = color;
+        pixels[(y + offset) as usize * stride + x as usize] = color;
+    }
+    pixels[y as usize * stride + x as usize] = color;
+    true
+}
+
 /// World-anchored version of the source red Alarm Reaction panel and '!'.
 pub(super) fn draw_scout_alarm(
     pixels: &mut [u32], stride: usize, field_width: usize, x: i32, y: i32,

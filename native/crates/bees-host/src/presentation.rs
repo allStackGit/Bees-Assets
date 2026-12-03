@@ -348,9 +348,40 @@ pub struct NativeRenderWorldView<'a> {
     pub player_authority: &'a dyn NativePlayerAuthority,
     pub pending_notifications: &'a [NativeLevelNotification],
     pub player_attack_markers: &'a std::collections::BTreeMap<(i32, i64), u64>,
+    pub(crate) point_fire_ships: &'a std::collections::BTreeSet<i64>,
+}
+
+pub(crate) struct PointFireAim {
+    pub point: Vec2,
+    pub object_center: Option<Vec2>,
+}
+
+impl PointFireAim {
+    pub fn visible(&self, mut covers: impl FnMut(Vec2) -> bool) -> bool {
+        // Fixed points came from the player. A live moving object can
+        // reveal new information, so check both the hull and its aim point.
+        self.object_center.is_none_or(|center| covers(center) && covers(self.point))
+    }
+}
+
+pub(crate) fn fire_marker_key(point: Vec2, demolition: bool) -> (u32, u32, bool) {
+    ((point.x + 0.0).to_bits(), (point.y + 0.0).to_bits(), demolition)
 }
 
 impl<'a> NativeRenderWorldView<'a> {
+    pub(crate) fn point_fire_aim(&self, ship_id: i64) -> Option<PointFireAim> {
+        if self.terminal_result.is_some() || !self.point_fire_ships.contains(&ship_id) { return None; }
+        if let Some(target) = self.combat.game_map_object_fire_target(ship_id) {
+            Some(PointFireAim {
+                point: self.combat.map_object_aim_point(target)?,
+                object_center: Some(self.combat.obstacle_body(target)?.pose.position),
+            })
+        } else {
+            self.combat.game_manual_fire_point(ship_id).map(|point|
+                PointFireAim { point, object_center: None })
+        }
+    }
+
     pub(crate) fn ship_animation_phase(&self, ship_type: u8, ship_id: i64) -> Option<(u8, f32)> {
         match ship_type {
             4 | 9 => self.commands.ship_mining_animation_elapsed(self.roster.owning_squad(ship_id)?, ship_id)

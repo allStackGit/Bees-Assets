@@ -587,6 +587,10 @@ impl CombatWorld {
         self.ship_weapons.get(&ship_id)?.manual_map_object
     }
 
+    pub fn game_manual_fire_point(&self, ship_id: i64) -> Option<Vec2> {
+        self.ship_weapons.get(&ship_id)?.turrets.iter().flatten().find_map(|mount| mount.manual_target)
+    }
+
     /// Revoke the previous player's target even if this hull has since
     /// changed controller or retired from the physical battle.
     pub fn clear_game_manual_fire(&mut self, ship_id: i64) {

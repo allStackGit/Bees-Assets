@@ -1439,6 +1439,8 @@ impl<M, A> NativeLevelState<M, A> {
         self.command_input_measurements
     }
 
+    pub fn point_fire_ships(&self) -> &BTreeSet<i64> { &self.point_fire_ships }
+
     pub fn new(
         combat: CombatWorld,
         events: NativeLevelEventProcessor,

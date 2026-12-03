@@ -554,6 +554,8 @@ pub struct RemotePlayMeasurements {
     pub weapon_overlay_obstructed_contacts: u64,
     #[serde(default)]
     pub command_target_markers_projected: u64,
+    #[serde(default)]
+    pub point_fire_markers_projected: u64,
     /// Includes only enqueue and nonblocking write attempts made during
     /// snapshot broadcast, not later terminal drain or reliable replies.
     pub snapshot_socket_wall_seconds: f64,
@@ -3749,10 +3751,11 @@ fn current_state(
                 .into_iter().flat_map(|target| target.members.iter().copied())
                 .filter(|id| visible_ids.as_ref().map_or(true, |ids| ids.contains(id))).collect()
         } else { Vec::new() };
-        Some(json!({
+        let controllable = owned && permissions.is_some_and(|p| p.can_accept_input);
+        let mut projection = json!({
             "owner": owner, "side": squad.side, "owned": owned,
             "command_targets": command_targets,
-            "controllable": owned && permissions.is_some_and(|p| p.can_accept_input),
+            "controllable": controllable,
             "carrier_squad": owned && view.player_authority.player_carrier_squad(owner) == Some(true),
             "scout_beacon_enabled": owned && view.squad_has_beacon_enabled_scout(owner),
             // Source Ctrl+A selects only top-level player squads. A live
@@ -3781,7 +3784,23 @@ fn current_state(
             } else { None },
             "shooting": if owned { view.player_authority.player_shooting_strategy(owner)
                 .map(|strategy| strategy.id) } else { None },
-        }))
+        });
+        if controllable && !view.point_fire_ships.is_empty() {
+            let mut seen = HashSet::new();
+            let fire_orders: Vec<_> = squad.members.iter().filter_map(|&id| {
+                let aim = view.point_fire_aim(id)?;
+                let demolition = aim.object_center.is_some();
+                if !seen.insert(crate::presentation::fire_marker_key(aim.point, demolition)) ||
+                    (fog && !aim.visible(|point| sources.covers(point, measurements)))
+                { return None; }
+                Some(([aim.point.x, aim.point.y], demolition))
+            }).collect();
+            if !fire_orders.is_empty() {
+                measurements.point_fire_markers_projected += fire_orders.len() as u64;
+                projection["fire_orders"] = json!(fire_orders);
+            }
+        }
+        Some(projection)
     }).collect();
     // The commander receipt, squad command plan, turret internals, and
     // persistent career knowledge are never placed in observer JSON.

@@ -205,6 +205,7 @@ pub struct NativeRenderCounts {
     pub selected_command_rows: usize,
     pub command_target_markers: usize,
     pub destination_markers: usize,
+    pub point_fire_markers: usize,
     pub scout_alarm_markers: usize,
     /// Presentation-only pixel coverage; headless physics does no work.
     pub fog_sources: usize,
@@ -3841,6 +3842,7 @@ impl NativeSoftwareRenderer {
         // and the source-owned visibility caches remain unchanged.
         self.apply_player_fog(view, &mut counts);
         counts.destination_markers = self.draw_selected_destinations(view);
+        counts.point_fire_markers = self.draw_selected_fire_orders(view);
         if view.campaign_scout_alarm {
             if let Some((_, scout)) = view.player_authority.player_viewer_side()
                 .and_then(|side| view.campaign_camera_subject_for(side))
@@ -4277,6 +4279,28 @@ impl NativeSoftwareRenderer {
                 self.line(x - radius, y, x + radius, y, color);
                 self.line(x, y - radius, x, y + radius, color);
                 drawn += 1;
+            }
+        }
+        drawn
+    }
+
+    fn draw_selected_fire_orders(&mut self, view: &NativeRenderWorldView<'_>) -> usize {
+        if view.point_fire_ships.is_empty() { return 0; }
+        let mut shown = HashSet::new();
+        let mut drawn = 0;
+        for &owner in self.selection.squads() {
+            if !view.is_local_player_squad(owner) { continue; }
+            let Some(squad) = view.roster.get(owner) else { continue };
+            for aim in squad.members.iter().filter_map(|&id| view.point_fire_aim(id)) {
+                let demolition = aim.object_center.is_some();
+                if !shown.insert(super::fire_marker_key(aim.point, demolition)) ||
+                    !aim.visible(|point| self.fog_visible_at(view, point))
+                { continue; }
+                let (x, y) = self.project(aim.point);
+                drawn += usize::from(tactical_hud::draw_fire_order_marker(
+                    &mut self.pixels, self.width, self.width,
+                    (x.round() as i32, y.round() as i32), demolition,
+                ));
             }
         }
         drawn
