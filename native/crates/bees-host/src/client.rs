@@ -653,6 +653,10 @@ impl NativeClient {
         self.audio.measurements()
     }
 
+    pub fn fog_query_measurements(&self) -> serde_json::Value {
+        self.renderer.fog_query_measurements()
+    }
+
     /// Load user-local mixer preferences before attaching a Level soundtrack.
     /// A bad settings file never prevents the campaign from starting.
     pub fn set_audio_preferences(&mut self, path: std::path::PathBuf) {

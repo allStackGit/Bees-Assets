@@ -17154,6 +17154,7 @@ fn run_battle(
             "culled_ship_draws": client.culled_ship_draws,
             "ship_sprite_draws": client.ship_sprite_draws,
             "ship_animated_sprite_draws": client.ship_animated_sprite_draws,
+            "fog_visibility": client.fog_query_measurements(),
             "map_background_pixels": client.map_background_pixels,
             "map_background_cached_pixels": client.map_background_cached_pixels,
             "map_ring_layer_draws": client.map_ring_layer_draws,

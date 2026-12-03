@@ -1,6 +1,7 @@
 //! Small, window-independent tactical renderer of authoritative live geometry.
 //! Owns only pixels/camera/selection; it never mutates or steps a battle.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::sync::{Arc, OnceLock};
@@ -15,6 +16,7 @@ use crate::unity_scene_snapshot::NativeMapBackdrop;
 use super::{NativeFogFade, NativeRenderWorldView, NativeSquadSelection,
     battle_outcome_label, battle_outcome_reason, text};
 use super::minimap::MiniMapLayout;
+use super::fog_visibility::FogVisibility;
 use super::tactical_hud;
 
 #[derive(Clone, Copy, Debug)]
@@ -237,6 +239,8 @@ pub struct NativeSoftwareRenderer {
     /// UI lifecycle only: Unity FogOfWarVision remains after a ship death,
     /// shrinking its mask by 0.8 every 0.1 simulation seconds.
     fog_context: Option<(WorldId, u64, Option<i32>)>,
+    fog_visibility: RefCell<Option<(FogVisibilityFrame, FogVisibility)>>,
+    fog_visibility_measurements: Cell<FogVisibilityMeasurements>,
     fog_render_pass: u64,
     /// Original Codex discoveries are presentation-only until a career
     /// receipt explicitly owns them. Never share one commander's sightings
@@ -319,6 +323,22 @@ struct FogLiveSource {
     position: Vec2,
     radius: f32,
     seen_pass: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FogVisibilityFrame {
+    context: (WorldId, u64, Option<i32>),
+    tick: u64,
+}
+
+#[derive(Clone, Copy, Default, serde::Serialize)]
+struct FogVisibilityMeasurements {
+    views_built: u64,
+    indexed_sources: u64,
+    queries: u64,
+    grid_queries: u64,
+    candidate_checks: u64,
+    build_wall_seconds: f64,
 }
 
 /// The source ShipRemains is visible for five simulated seconds. This
@@ -1517,7 +1537,8 @@ impl NativeSoftwareRenderer {
             cached_map_background: Vec::new(),
             cached_map_key: None, last_drawn_map_key: None,
             fog_coverage: Vec::new(), fog_override_off: false,
-            fog_context: None, fog_render_pass: 0,
+            fog_context: None, fog_visibility: RefCell::new(None),
+            fog_visibility_measurements: Cell::default(), fog_render_pass: 0,
             codex_owner: None,
             codex_seen: [false; bees_sim::ship_assets::SHIP_TYPE_COUNT],
             codex_scan_tick: None,
@@ -2819,23 +2840,40 @@ impl NativeSoftwareRenderer {
         if self.fog_override_off ||
             !view.player_authority.player_fog_of_war_enabled() {return true;}
         if !point.is_finite() { return false; }
-        if view.combat.render_ships().any(|(ship, body)| {
-            let Some(radius) = Self::fog_source_radius(view, ship.entity_id)
-                else { return false };
-            let delta = body.motion.position - point;
-            delta.length_squared() <= radius * radius
-        }) {
-            return true;
+        let frame = FogVisibilityFrame {
+            context: (view.world_id, view.episode_revision, view.player_authority.player_viewer_side()),
+            tick: view.tick,
+        };
+        let mut cache = self.fog_visibility.borrow_mut();
+        let mut counts = self.fog_visibility_measurements.get();
+        if cache.as_ref().is_none_or(|(previous, _)| *previous != frame) {
+            let started = std::time::Instant::now();
+            let mut circles = view.combat.render_ships().filter_map(|(ship, body)|
+                Self::fog_source_radius(view, ship.entity_id).map(|radius| (body.motion.position, radius)))
+                .collect::<Vec<_>>();
+            if self.fog_context == Some(frame.context) {
+                circles.extend(self.fog_fades.iter().filter_map(|fade| {
+                    let radius = fade.current_radius(view.tick, view.fixed_step_seconds);
+                    (radius >= 1.5).then_some((fade.position, radius))
+                }));
+            }
+            let visibility = FogVisibility::new(circles);
+            counts.views_built += 1;
+            counts.indexed_sources += visibility.indexed_sources();
+            counts.build_wall_seconds += started.elapsed().as_secs_f64();
+            *cache = Some((frame, visibility));
         }
-        // This is the same transient SpriteMask fade the renderer paints.
-        // Never let a fade from a previous world/episode grant visibility.
-        self.fog_context == Some((view.world_id, view.episode_revision,
-            view.player_authority.player_viewer_side())) &&
-            self.fog_fades.iter().any(|fade| {
-                let radius = fade.current_radius(view.tick, view.fixed_step_seconds);
-                radius >= 1.5 &&
-                    (fade.position - point).length_squared() <= radius * radius
-            })
+        let probe = cache.as_ref().expect("fog visibility for the current frame").1.probe(point);
+        counts.queries += 1;
+        counts.grid_queries += u64::from(probe.used_grid);
+        counts.candidate_checks += probe.candidates;
+        self.fog_visibility_measurements.set(counts);
+        probe.covered
+    }
+
+    #[cfg(feature = "client")]
+    pub(crate) fn fog_query_measurements(&self) -> serde_json::Value {
+        serde_json::json!(self.fog_visibility_measurements.get())
     }
 
     /// Rasterize overlapping source sight discs into one reusable screen
@@ -2899,6 +2937,7 @@ impl NativeSoftwareRenderer {
             self.fog_live.clear();
             self.fog_fades.clear();
             self.fog_context = None;
+            self.fog_visibility.get_mut().take();
             return;
         }
         // A viewer-side switch in the same Level/episode must not inherit
@@ -2909,6 +2948,7 @@ impl NativeSoftwareRenderer {
             self.fog_live.clear();
             self.fog_fades.clear();
             self.fog_context = Some(context);
+            self.fog_visibility.get_mut().take();
             self.fog_render_pass = 0;
         }
         self.fog_render_pass = self.fog_render_pass.wrapping_add(1);
@@ -2943,7 +2983,10 @@ impl NativeSoftwareRenderer {
             }
             false
         });
-        self.fog_fades.append(&mut self.pending_fog_fades);
+        if !self.pending_fog_fades.is_empty() {
+            self.fog_visibility.get_mut().take();
+            self.fog_fades.append(&mut self.pending_fog_fades);
+        }
         self.fog_fades.retain(|fade|
             fade.current_radius(view.tick, view.fixed_step_seconds) >= 1.5);
         for fade in &self.fog_fades {

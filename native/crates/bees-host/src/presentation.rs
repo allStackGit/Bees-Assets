@@ -15,6 +15,7 @@ use bees_sim::geometry::Vec2;
 use bees_hivemind::session::SquadLifetime;
 
 mod software;
+pub(crate) mod fog_visibility;
 pub(crate) use software::{has_rocket_flare_art, weapon_mount_poses};
 mod selection;
 mod minimap;
