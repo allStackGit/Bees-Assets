@@ -295,6 +295,8 @@ pub struct NativeRenderWorldView<'a> {
     pub tick: u64,
     pub fixed_step_seconds: f32,
     pub terminal_result: Option<bees_sim::episode_terminal::EpisodeTerminalResult>,
+    #[cfg(feature = "client")]
+    pub(crate) local_held_fire_active: bool,
     pub campaign_allows_surrender: bool,
     pub campaign_dialogue: Option<(u32, bees_gameplay::campaign_dialogue::CampaignCue)>,
     /// The original CampaignDialogue player's side, not a mutable local

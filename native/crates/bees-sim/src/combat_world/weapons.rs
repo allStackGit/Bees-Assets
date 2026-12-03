@@ -565,6 +565,16 @@ impl CombatWorld {
         Ok(count)
     }
 
+    /// Revoke the previous player's target even if this hull has since
+    /// changed controller or retired from the physical battle.
+    pub fn clear_game_manual_fire(&mut self, ship_id: i64) {
+        if let Some(weapons) = self.ship_weapons.get_mut(&ship_id) {
+            for mount in weapons.turrets.iter_mut().flatten() {
+                mount.manual_target = None;
+            }
+        }
+    }
+
     /// Drop saved point-fire targets without a recovered player gesture.
     pub fn clear_unheld_game_manual_fire(&mut self, held: &std::collections::HashSet<i64>) {
         for (&id, weapons) in &mut self.ship_weapons {

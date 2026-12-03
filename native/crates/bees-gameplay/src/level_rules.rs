@@ -41,6 +41,7 @@ use crate::level_events::{
     NativeLevelEventRecoveryOwnersCheckpoint, NativeLevelEventRecoveryError,
     NativeLevelEventRecoveryPrepared,
 };
+use crate::player_inputs::NativePlayerAuthority;
 use crate::squads::{
     NativeSquadEntry, NativeSquadRoster, SquadRosterChange, SquadRosterError,
 };
@@ -462,7 +463,7 @@ impl NativeNavigationWorkerMeasurements {
     /// Must be refreshed after the combat/roster step from live Level
     /// geometry, preserving Level.State.Squads order. Command activation
     /// and timer callbacks use this same authoritative view.
-pub trait NativeLevelCommandContext {
+pub trait NativeLevelCommandContext: NativePlayerAuthority {
     /// Stage the live squad settings for Ship.MoveToTargetCoordinates,
     /// which applies them after writing this tick's physical velocity.
     fn prepare_player_match_speeds(
@@ -1056,6 +1057,9 @@ pub struct NativeCommandInputMeasurements {
     /// BombingRun has a live, ready Striker or Yellow Jacket with a target.
     pub bomber_contact_snapshots: u64,
     pub bomber_contacts_supplied: u64,
+    /// Held ship claims retired after death or a command authority change.
+    #[serde(default)]
+    pub held_fire_claims_retired: u64,
 }
 
 #[derive(Debug)]
@@ -1246,7 +1250,7 @@ pub struct NativeLevelState<M, A> {
     /// Retain capacity when mass casualties occur across multiple ticks.
     formation_changed_seen: HashSet<SquadLifetime>,
     survivor_offsets: Vec<SquadMemberOffset>,
-    command_input_measurements: NativeCommandInputMeasurements,
+    pub(crate) command_input_measurements: NativeCommandInputMeasurements,
     navigation_jobs_completed: u64,
     collision_asteroid_timer: Option<NativeCollisionAsteroidTimer>,
     /// Reused sparse per-ship mining credit transaction. Events may contain
@@ -2153,6 +2157,7 @@ where
                 );
             }
         }
+        state.prune_held_fire();
         // Count final physical outcomes once after scripted contact/timer
         // callbacks, using the same combat-world definition as the standalone
         // game/physics driver. No separate Level hit ledger is kept here.

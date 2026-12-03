@@ -17010,6 +17010,10 @@ fn run_battle(
         "navigation_raster_work_current_episodes": status.navigation_rasters,
         "scripted_command_work_current_episodes": status.scripted_queues,
         "guard_speed_changes_current_episodes": status.guard_speed_changes,
+        "held_fire_claims_retired_current_episodes": (0..host.simulation().world_count())
+            .filter_map(|index| host.simulation().world(index))
+            .map(|world| world.state.command_input_measurements().held_fire_claims_retired)
+            .sum::<u64>(),
         "scripted_command_plan": {
             "worlds_with_orders": config.levels.iter()
                 .filter(|level| !level.scripted_queues.is_empty()).count(),

@@ -926,6 +926,12 @@ impl NativeClient {
     ) -> Result<NativeClientAction, Box<dyn std::error::Error>> {
         self.pending_steps = 0;
         self.renderer.minimap_toggle_hovered = false;
+        if !view.local_held_fire_active &&
+            self.selection_owner == Some((view.world_id, view.episode_revision)) &&
+            self.held_fire_target.take().is_some()
+        {
+            self.input_feedback = "Manual fire ended: no controllable weapons";
+        }
         if !self.window.is_open() {
             return Ok(NativeClientAction::Quit);
         }

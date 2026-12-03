@@ -844,7 +844,38 @@ impl<M, A> NativeLevelState<M, A> {
     }
 }
 
+fn held_fire_owner(combat: &bees_sim::combat_world::CombatWorld,
+    roster: &crate::squads::NativeSquadRoster, authority: &impl NativePlayerAuthority, ship_id: i64,
+) -> Option<(SquadLifetime, i32)> {
+    if combat.validate_game_manual_fire(ship_id, None).is_err() { return None; }
+    let owner = roster.owning_squad(ship_id)?;
+    let permissions = authority.player_permissions(owner)?;
+    if !permissions.user_controlled || !permissions.can_accept_input { return None; }
+    Some((owner, roster.get(owner)?.side))
+}
+
 impl<M: NativePlayerAuthority, A> NativeLevelState<M, A> {
+    /// Keep only active, commandable ships from each original gesture.
+    /// The Level has no viewer override between ticks, so permission is
+    /// checked per squad here and authenticated per controller on input.
+    pub fn prune_held_fire(&mut self) {
+        if self.held_fire_ships.is_empty() { return; }
+        let combat = &mut self.combat;
+        let roster = self.events.roster();
+        let authority = &self.metadata;
+        let mut retired = 0;
+        self.held_fire_ships.retain(|_, ships| {
+            ships.retain(|&ship_id| {
+                if held_fire_owner(combat, roster, authority, ship_id).is_some() { return true; }
+                combat.clear_game_manual_fire(ship_id);
+                retired += 1;
+                false
+            });
+            !ships.is_empty()
+        });
+        self.command_input_measurements.held_fire_claims_retired += retired;
+    }
+
     /// Updates only this controller's original selected ships. Another
     /// controller's fire target never changes when one peer aims/releases.
     /// Every remaining ship still checks live roster, policy and permission
@@ -858,24 +889,20 @@ impl<M: NativePlayerAuthority, A> NativeLevelState<M, A> {
         let mut retained = 0;
         for index in 0..ships.len() {
             let id = ships[index];
-            if !self.combat.ship_body(id).is_some_and(|body| body.active) ||
-                !self.combat.ship(id).is_some_and(|ship| !ship.vitals.is_dead()) ||
-                self.combat.policy_frame(id).is_some() {
+            let next_target = target.filter(|_| held_fire_owner(
+                &self.combat, self.events.roster(), &self.metadata, id,
+            ).is_some_and(|(owner, side)| self.metadata.player_owns_squad(owner, side)));
+            let Some(point) = next_target else {
+                self.combat.clear_game_manual_fire(id);
+                if target.is_some() { self.command_input_measurements.held_fire_claims_retired += 1; }
                 continue;
-            }
-            let owned = self.events.roster().owning_squad(id)
-                .and_then(|owner| self.events.roster().get(owner).map(|squad|
-                    self.metadata.player_owns_squad(owner, squad.side)
-                )).unwrap_or(false);
-            let next_target = if owned { target } else { None };
-            if let Err(error) = self.combat.set_game_manual_fire(id, next_target) {
+            };
+            if let Err(error) = self.combat.set_game_manual_fire(id, Some(point)) {
                 self.events.fail_player_input();
                 return Err(NativePlayerInputError::Source(error.into()));
             }
-            if owned && target.is_some() {
-                ships[retained] = id;
-                retained += 1;
-            }
+            ships[retained] = id;
+            retained += 1;
         }
         ships.truncate(retained);
         if ships.is_empty() { self.held_fire_ships.remove(&controller_id); }

@@ -631,6 +631,7 @@ where
                     bees_gameplay::campaign_dialogue::CampaignCue::PlutoReinforcementsCombatReady,
                 );
             }
+            world.state.prune_held_fire();
             world.commit_owner_checkpoint(clock);
         }
         self.driver = driver;
@@ -2041,6 +2042,8 @@ where
             tick: world.tick(),
             fixed_step_seconds: self.simulation.world_fixed_step_seconds(index)?,
             terminal_result: world.state.events.latest_finalized_episode().map(|episode| episode.result),
+            #[cfg(feature = "client")]
+            local_held_fire_active: world.state.has_held_fire_for(0),
             campaign_allows_surrender: world.state.campaign_dialogue.as_ref()
                 .is_none_or(|dialogue| dialogue.allows_surrender()),
             campaign_dialogue: world.state.campaign_dialogue.as_ref().map(|dialogue| dialogue.current()),
