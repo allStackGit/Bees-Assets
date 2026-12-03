@@ -363,8 +363,8 @@ impl FleetBaseline {
             .filter(|battle| battle.mission.is_some()).flat_map(|battle| battle.configurations())
             .map(|config| resolve(root, config)).collect::<HashSet<_>>();
         let mut reserved_fleet_ids = HashSet::new();
-        let mut authored_squad_ids = HashSet::new();
-        let mut all_routes_have_templates = true;
+        let mut conflicting_squad_ids = HashSet::new();
+        let mut squads_on_routes_without_templates: Option<HashSet<i64>> = None;
         let mut prices = fleet.iter().map(|ship| ship.ship_type).filter(|&kind|
             restore_owned && usize::from(kind) < bees_sim::ship_assets::SHIP_TYPE_COUNT &&
             unity_faction(kind) == side)
@@ -376,16 +376,35 @@ impl FleetBaseline {
             if restore_owned && scene.gameplay_sides() != [1, 2] {
                 return Err(invalid("restoring owned Unity hulls requires the original faction IDs").into());
             }
+            let editable = |squad: &bees_host::unity_scene_snapshot::NativeSourceSquad| {
+                squad.side == side && squad.player_permissions.user_controlled &&
+                    !squad.hivemind.as_ref().is_some_and(|authority| authority.hivemind_controlled)
+            };
             if restore_owned {
                 reserved_fleet_ids.extend(scene.entities.iter().filter_map(|entity| match entity {
                     NativeAuthoredEntity::Ship(ship) => ship.fleet_ship_id,
                     _ => None,
                 }));
-                authored_squad_ids.extend(scene.source_squads.iter().filter_map(|squad| squad.saved_squad_id));
-                all_routes_have_templates &= scene.source_squads.iter().any(|squad|
-                    squad.side == side && squad.saved_squad_id.is_some_and(|id| id > 0) &&
-                    squad.player_permissions.user_controlled && squad.is_carrier_squad != Some(true) &&
-                    !squad.hivemind.as_ref().is_some_and(|authority| authority.hivemind_controlled));
+                let mut seen_ids = HashSet::new();
+                let mut editable_ids = HashSet::new();
+                let mut has_template = false;
+                for squad in &scene.source_squads {
+                    let Some(id) = squad.saved_squad_id.filter(|id| *id > 0) else { continue };
+                    if !seen_ids.insert(id) || !editable(squad) {
+                        conflicting_squad_ids.insert(id);
+                    }
+                    if editable(squad) {
+                        editable_ids.insert(id);
+                        has_template |= squad.is_carrier_squad != Some(true);
+                    }
+                }
+                if !has_template {
+                    if let Some(common) = &mut squads_on_routes_without_templates {
+                        common.retain(|id| editable_ids.contains(id));
+                    } else {
+                        squads_on_routes_without_templates = Some(editable_ids);
+                    }
+                }
             }
             prices.retain(|&kind, known| {
                 let price = scene.campaign_reserve_class_tsv(side, kind);
@@ -398,9 +417,7 @@ impl FleetBaseline {
                     ship.fleet_ship_id.map(|id| (ship.entity_id, (id, ship.ship_type))),
                 _ => None,
             }).collect::<HashMap<_, _>>();
-            for squad in scene.source_squads.iter().filter(|squad|
-                squad.side == side && squad.player_permissions.user_controlled)
-            {
+            for squad in scene.source_squads.iter().filter(|squad| editable(squad)) {
                 let Some(id) = squad.saved_squad_id else { continue };
                 let mut offsets = HashMap::new();
                 for entity_id in &squad.members {
@@ -486,12 +503,14 @@ impl FleetBaseline {
                 continue;
             }
             let proof = source_squads.get(&squad.id);
-            let created = restore_owned && squad.id > 0 && squad.id != i64::MAX &&
-                !authored_squad_ids.contains(&squad.id) && all_routes_have_templates;
-            if proof.is_none() && !created { continue; }
-            if created { created_squad_ids.push(squad.id); }
-            let deployable = created ||
-                proof.is_some_and(|proof| proof.sightings == variant_paths.len());
+            let authored_everywhere = proof.is_some_and(|proof| proof.sightings == variant_paths.len());
+            let insert_on_missing_routes = restore_owned && squad.id > 0 && squad.id != i64::MAX &&
+                !authored_everywhere && !conflicting_squad_ids.contains(&squad.id) &&
+                squads_on_routes_without_templates.as_ref().is_none_or(|ids| ids.contains(&squad.id));
+            if proof.is_none() && !insert_on_missing_routes { continue; }
+            if insert_on_missing_routes { created_squad_ids.push(squad.id); }
+            let deployable = (authored_everywhere || insert_on_missing_routes) &&
+                !conflicting_squad_ids.contains(&squad.id);
             let mut placements = Vec::new();
             for ship in squad.ships {
                 let verified = verified_ships.get(&ship.fleet_id)

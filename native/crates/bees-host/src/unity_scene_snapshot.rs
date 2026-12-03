@@ -1619,8 +1619,8 @@ struct NativeSourcePolicyInputs {
 #[serde(deny_unknown_fields)]
 pub struct NativeCreatedSquad {
     pub saved_squad_id: i64,
-    /// Zero is reserved for migrated Unity squads, which use the
-    /// authored input template of the current mission.
+    /// A migrated Unity squad uses zero. Keep its authored instance when
+    /// present, and use the current mission's input template when absent.
     pub template_saved_squad_id: i64,
     pub side: i32,
 }
@@ -2300,12 +2300,26 @@ impl NativePhysicalScene {
                 .filter(|(id, _)| *id > 0).min_by_key(|(id, _)| *id)
                 .map(|(_, squad)| (*squad).clone())
         } else { None };
+        let mut requested = HashSet::with_capacity(created.len());
+        let mut installed = 0;
         for new in created {
             if new.side != side || new.saved_squad_id <= 0 ||
                 new.template_saved_squad_id < 0 ||
-                !ids.insert(new.saved_squad_id)
+                !requested.insert(new.saved_squad_id)
             {
                 return Err(invalid("invalid or duplicate persistent SavedSquad identity"));
+            }
+            if !ids.insert(new.saved_squad_id) {
+                if new.template_saved_squad_id == 0 {
+                    let mut existing = self.source_squads.iter().filter(|squad|
+                        squad.saved_squad_id == Some(new.saved_squad_id));
+                    if existing.next().is_some_and(|squad| owned_template(&squad)) &&
+                        existing.next().is_none()
+                    {
+                        continue;
+                    }
+                }
+                return Err(invalid("SavedSquad conflicts with a physical mission squad"));
             }
             let template = if new.template_saved_squad_id == 0 {
                 route_template.as_ref()
@@ -2331,8 +2345,9 @@ impl NativePhysicalScene {
             squad.should_chase = false;
             squad.cease_fire = Some(false);
             self.source_squads.push(squad);
+            installed += 1;
         }
-        Ok(created.len())
+        Ok(installed)
     }
 
     /// Apply verified persistent tactics to the SAME source Squad used by
