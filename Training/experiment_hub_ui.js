@@ -1540,6 +1540,10 @@ document.addEventListener('DOMContentLoaded', () => {
             Array.isArray(value.seen)&&value.seen.length<=512&&
             value.seen.every(metric=>typeof metric==='string'&&
                 /^metric:eval_[a-z0-9_]{1,95}$/.test(metric))));
+    const jobMetricChoicesByProject=new Map();
+    if(Array.isArray(savedView.beesTrainMetrics)&&savedView.beesTrainMetrics.length<=96&&
+        savedView.beesTrainMetrics.every(key=>typeof key==='string'&&/^[a-z][a-z0-9_]{0,63}$/.test(key)))
+        jobMetricChoicesByProject.set('bees_native',new Set(savedView.beesTrainMetrics));
     function saveView() {
         try {
             sessionStorage.setItem(viewKey,JSON.stringify({
@@ -1547,6 +1551,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 designEditor:editing||draftId?{project,id:editing?.id||draftId}:
                     restoreDesign,
                 compareMetrics:Object.fromEntries(comparisonMetricOverrides),
+                beesTrainMetrics:jobMetricChoicesByProject.has('bees_native')
+                    ?[...jobMetricChoicesByProject.get('bees_native')]:undefined,
                 compareEvaluationDefaults:Object.fromEntries(comparisonEvaluationDefaults),
             }));
         }catch {} // Private browsing can disable session storage.
@@ -2347,14 +2353,21 @@ document.addEventListener('DOMContentLoaded', () => {
             search.type='search';
             search.placeholder='Search metric names or units';
             search.setAttribute('aria-label','Search metrics');
-            const defaultsButton=selectId==='hub-job-metrics'
-                ?document.createElement('button'):null;
+            const defaultsButton=document.createElement('button');
             if(defaultsButton) {
                 defaultsButton.type='button';
-                defaultsButton.textContent='Use project defaults';
+                defaultsButton.textContent=selectId==='hub-job-metrics'
+                    ?'Use project defaults':'Use saved run metrics';
                 defaultsButton.addEventListener('click',()=>{
-                    jobMetricChoicesByProject.delete(project);
-                    renderJobMetricSelection(true);
+                    if(selectId==='hub-job-metrics') {
+                        jobMetricChoicesByProject.delete(project);
+                        saveView();
+                        renderJobMetricSelection(true);
+                    }else {
+                        comparisonMetricOverrides.delete(project);
+                        saveView();
+                        renderComparison();
+                    }
                 });
             }
             const shownButton=document.createElement('button');
@@ -2530,12 +2543,13 @@ document.addEventListener('DOMContentLoaded', () => {
             search.addEventListener('input',()=>{rows.scrollTop=0;draw();});
             shownButton.addEventListener('click',()=>toggle(true,true));
             clearButton.addEventListener('click',()=>toggle(false,false));
-            panel._metricView={search,draw};
+            panel._metricView={search,draw,defaultsButton};
         }
         if(panel.dataset.metricProject!==project) {
             panel.dataset.metricProject=project;
             panel._metricView.search.value='';
         }
+        panel._metricView.defaultsButton.hidden=selectId==='hub-compare-metric'&&project!=='bees_native';
         panel._metricView.draw();
         source.classList.add('is-enhanced');
     }
@@ -6035,7 +6049,6 @@ document.addEventListener('DOMContentLoaded', () => {
         other:['active_training_time','job_cpu_cores','job_memory_mb',
             'host_cpu_busy_pct'],
     };
-    const jobMetricChoicesByProject=new Map();
     let metricDefaultsSaving=false;
     // Availability is adapter-driven. These are discoverable requests, not a
     // promise that every project provides every physical/game measurement.
@@ -6536,6 +6549,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     $('hub-job-metrics').addEventListener('change',()=>{
         jobMetricChoicesByProject.set(project,new Set(selectedJobMetrics()));
+        saveView();
         const stateLabel=$('hub-job-metric-default-status');
         if(stateLabel)stateLabel.textContent='This job has a temporary metric selection. '+
             'Save it as project defaults to reuse it for future jobs.';
@@ -6561,6 +6575,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 metric_selection:selection,
             });
             jobMetricChoicesByProject.delete(projectId);
+            saveView();
             outcome=reset
                 ?'Restored built-in project metric defaults. Existing jobs unchanged.'
                 :'Saved '+selection.length+
@@ -10308,6 +10323,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const availableMachine=[...$('hub-job-machine').options].some(o=>o.value===learner);
         $('hub-job-machine').value=availableMachine?learner:'';
         jobMetricChoicesByProject.set(project,new Set(job.metric_selection||[]));
+        saveView();
         renderJobMetricSelection();
         renderCurriculumChoice();
         renderDistributedGroup();
