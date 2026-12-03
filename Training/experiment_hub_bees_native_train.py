@@ -140,7 +140,7 @@ def inspect_job(filename: Path) -> dict:
     }
     wan_keys = {"wan_actors", "wan_broker_port", "wan_key_file",
                 "wan_key_fingerprint", "wan_release_sha256"}
-    optional_keys = {"checkpoint_interval", "evaluation_schedule", "evaluation_seed", "evaluation_definition",
+    optional_keys = {"checkpoint_interval", "evaluation_schedule", "evaluation_seed", "evaluation_definition", "evaluation_outcomes_only",
                      "game_payload_sha256", "game_identity_version"}
     actual_keys = set(job) - optional_keys if isinstance(job, dict) else set()
     if not isinstance(job, dict) or (
@@ -251,6 +251,8 @@ def inspect_job(filename: Path) -> dict:
         not 0 <= job.get("evaluation_seed", job["seed"]) <= 2147483647
     ):
         raise ValueError("Unsupported frozen post-training evaluation profile.")
+    if type(job.get("evaluation_outcomes_only", False)) is not bool:
+        raise ValueError("Invalid Bees evaluation outcome reporting preference.")
     if job["evaluation_profile"] == "design-v1":
         definition = job.get("evaluation_definition")
         if not isinstance(definition, dict) or set(definition) != {"environment_args", "opponents"}:
