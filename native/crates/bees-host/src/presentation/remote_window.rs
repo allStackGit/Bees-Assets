@@ -2070,6 +2070,21 @@ enum RemotePrimaryHull {
 }
 
 impl RemotePrimaryHull {
+    fn bounds_center(&self) -> Vec2 {
+        match self {
+            Self::Circle { center, .. } => *center,
+            Self::Polygon { vertices, len } => {
+                let mut min = vertices[0];
+                let mut max = min;
+                for &point in &vertices[1..*len] {
+                    min = Vec2::new(min.x.min(point.x), min.y.min(point.y));
+                    max = Vec2::new(max.x.max(point.x), max.y.max(point.y));
+                }
+                (min + max) * 0.5
+            }
+        }
+    }
+
     fn overlaps_cursor(&self, point: Vec2, radius: f32) -> bool {
         match self {
             Self::Circle { center, radius: hull_radius } =>
@@ -2166,10 +2181,7 @@ fn remote_primary_hull(item: &Value, center: Vec2,
     }
     // The authoritative primary AABB is the existing fallback for imported
     // polygon hulls too large to transmit. It is never an invented radius.
-    let bounds = item["collider_bounds"].as_array().filter(|b| b.len() == 2)?;
-    let min = point_from_wire(&bounds[0])?;
-    let max = point_from_wire(&bounds[1])?;
-    if min.x > max.x || min.y > max.y { return None; }
+    let Aabb { min, max } = remote_primary_bounds(item, center)?;
     let mut vertices = [Vec2::ZERO; 64];
     vertices[..4].copy_from_slice(&[
         Vec2::new(min.x, min.y), Vec2::new(max.x, min.y),
@@ -2178,19 +2190,39 @@ fn remote_primary_hull(item: &Value, center: Vec2,
     Some(RemotePrimaryHull::Polygon { vertices, len: 4 })
 }
 
+fn remote_primary_bounds(item: &Value, center: Vec2) -> Option<Aabb> {
+    let bounds = item["collider_bounds"].as_array().filter(|b| b.len() == 2)?;
+    let offset = center - position(item)?;
+    let min = point_from_wire(&bounds[0])? + offset;
+    let max = point_from_wire(&bounds[1])? + offset;
+    (min.is_finite() && max.is_finite() && min.x <= max.x && min.y <= max.y)
+        .then_some(Aabb { min, max })
+}
+
+fn displayed_demolition_aim(state: &Value, visual: &RemoteVisual, fraction: f32,
+    target_id: i64, point: Vec2, fog_enabled: bool,
+) -> Option<Vec2> {
+    let object = state["obstacles"].as_array()?.iter().find(|object|
+        object["id"].as_i64() == Some(target_id))?;
+    let center = visual.position(object, 2, fraction)?;
+    let aim = remote_primary_hull(object, center, visual.heading_for(object, 2, fraction))
+        .map(|hull| hull.bounds_center())
+        .or_else(|| Some(point + (center - position(object)?)))?;
+    if fog_enabled && visual.fog_for(state, false).is_some_and(|fog|
+        !fog.probe(center).covered || !fog.probe(aim).covered)
+    {
+        return None;
+    }
+    aim.is_finite().then_some(aim)
+}
+
 /// Draws the same collider the cursor can select. A cheap authoritative AABB
 /// cull avoids rasterizing large hulls outside the player's screen.
 fn draw_remote_primary_hull_colored(
     pixels: &mut [u32], item: &Value, camera: NativeCamera,
     center: Vec2, rotation_degrees: f32, color: u32,
 ) -> Option<bool> {
-    let bounds = item["collider_bounds"].as_array()
-        .filter(|points| points.len() == 2)
-        .and_then(|points| Some((
-            point_from_wire(&points[0])?,
-            point_from_wire(&points[1])?,
-        )));
-    if let Some((min, max)) = bounds {
+    if let Some(Aabb { min, max }) = remote_primary_bounds(item, center) {
         let top_left = screen(camera, Vec2::new(min.x, max.y));
         let bottom_right = screen(camera, Vec2::new(max.x, min.y));
         if bottom_right.0 < 0 || top_left.0 > FIELD as i32 ||
@@ -2248,12 +2280,8 @@ fn draw_remote_minimap(
         let Some((x,y)) = layout.project(point) else { continue };
         let mining = object["mining"] == true;
         let color = super::minimap::terrain_color(mining);
-        let outline_bounds = object["collider_bounds"].as_array()
-            .filter(|bounds| bounds.len() == 2)
-            .and_then(|bounds| layout.terrain_outline(Aabb {
-                min: point_from_wire(&bounds[0])?,
-                max: point_from_wire(&bounds[1])?,
-            }));
+        let outline_bounds = remote_primary_bounds(object, point)
+            .and_then(|bounds| layout.terrain_outline(bounds));
         if let Some((left, top, right, bottom)) = outline_bounds {
             outline(pixels, left, top, right - left, bottom - top, color);
             terrain_markers += 1;
@@ -3055,11 +3083,17 @@ fn draw(pixels: &mut [u32], state: Option<&Value>, camera: Option<NativeCamera>,
                 for order in squad["fire_orders"].as_array().into_iter().flatten() {
                     let (Some(point), Some(demolition)) = (point_from_wire(&order[0]), order[1].as_bool())
                     else { continue };
-                    if shown.insert(super::fire_marker_key(point, demolition)) {
-                        combat_hud_draws[12] += u64::from(super::tactical_hud::draw_fire_order_marker(
-                            pixels, WIDTH, FIELD, screen(camera, point), demolition,
-                        ));
-                    }
+                    if !shown.insert(super::fire_marker_key(point, demolition)) { continue; }
+                    let point = if demolition {
+                        match order[2].as_i64() {
+                            Some(id) => displayed_demolition_aim(state, visual, fraction, id, point, artwork.fog_enabled),
+                            None => Some(point),
+                        }
+                    } else { Some(point) };
+                    let Some(point) = point else { continue };
+                    combat_hud_draws[12] += u64::from(super::tactical_hud::draw_fire_order_marker(
+                        pixels, WIDTH, FIELD, screen(camera, point), demolition,
+                    ));
                 }
             }
         }

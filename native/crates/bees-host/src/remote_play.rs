@@ -3801,11 +3801,11 @@ fn current_state(
             let mut seen = HashSet::new();
             let fire_orders: Vec<_> = squad.members.iter().filter_map(|&id| {
                 let aim = view.point_fire_aim(id)?;
-                let demolition = aim.object_center.is_some();
+                let demolition = aim.object.is_some();
                 if !seen.insert(crate::presentation::fire_marker_key(aim.point, demolition)) ||
                     (fog && !aim.visible(|point| sources.covers(point, measurements)))
                 { return None; }
-                Some(([aim.point.x, aim.point.y], demolition))
+                Some(([aim.point.x, aim.point.y], demolition, aim.object.map(|(id, _)| id)))
             }).collect();
             if !fire_orders.is_empty() {
                 measurements.point_fire_markers_projected += fire_orders.len() as u64;

@@ -4292,7 +4292,7 @@ impl NativeSoftwareRenderer {
             if !view.is_local_player_squad(owner) { continue; }
             let Some(squad) = view.roster.get(owner) else { continue };
             for aim in squad.members.iter().filter_map(|&id| view.point_fire_aim(id)) {
-                let demolition = aim.object_center.is_some();
+                let demolition = aim.object.is_some();
                 if !shown.insert(super::fire_marker_key(aim.point, demolition)) ||
                     !aim.visible(|point| self.fog_visible_at(view, point))
                 { continue; }

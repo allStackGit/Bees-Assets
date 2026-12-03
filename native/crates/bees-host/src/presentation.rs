@@ -353,14 +353,14 @@ pub struct NativeRenderWorldView<'a> {
 
 pub(crate) struct PointFireAim {
     pub point: Vec2,
-    pub object_center: Option<Vec2>,
+    pub object: Option<(i64, Vec2)>,
 }
 
 impl PointFireAim {
     pub fn visible(&self, mut covers: impl FnMut(Vec2) -> bool) -> bool {
         // Fixed points came from the player. A live moving object can
         // reveal new information, so check both the hull and its aim point.
-        self.object_center.is_none_or(|center| covers(center) && covers(self.point))
+        self.object.is_none_or(|(_, center)| covers(center) && covers(self.point))
     }
 }
 
@@ -374,11 +374,11 @@ impl<'a> NativeRenderWorldView<'a> {
         if let Some(target) = self.combat.game_map_object_fire_target(ship_id) {
             Some(PointFireAim {
                 point: self.combat.map_object_aim_point(target)?,
-                object_center: Some(self.combat.obstacle_body(target)?.pose.position),
+                object: Some((target, self.combat.obstacle_body(target)?.pose.position)),
             })
         } else {
             self.combat.game_manual_fire_point(ship_id).map(|point|
-                PointFireAim { point, object_center: None })
+                PointFireAim { point, object: None })
         }
     }
 
