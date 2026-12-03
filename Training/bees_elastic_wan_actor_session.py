@@ -50,6 +50,17 @@ class ElasticActorSession(worker.ActorSession):
         self._pending_scale_up = None
         self._pending_retirement = None
 
+    def start(self) -> None:
+        super().start()
+        self.manager._bees_before_worker_restart = self._before_worker_restart
+
+    def _before_worker_restart(self) -> None:
+        # The upstream restart routine drains the shared response queue and
+        # assumes every worker ID is currently admitted. Reclaim any private
+        # resize process before handing control to that exceptional path.
+        self._cancel_pending_scale_up()
+        self._poll_retirement(force=True)
+
     def _throughput_extra_metrics(self) -> Mapping[str, object]:
         failure = self._resize_failure
         payload: dict[str, object] = {
