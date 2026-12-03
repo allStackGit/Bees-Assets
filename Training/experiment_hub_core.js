@@ -3833,6 +3833,66 @@ class ExperimentHub {
         this.commit(next);
         return copy(lease);
     }
+    // Operator scheduling controls are durable and do not mutate frozen evaluation
+    // policies, receipts, or native trainer state.
+    beesEvaluationControl(value) {
+        if(!object(value)||value.confirm_action!==true)
+            throw Error('Explicit Bees evaluator confirmation required.');
+        const next=copy(this.state);
+        const controls=next.bees_evaluation_control??={};
+        switch(value.action) {
+        case 'pause-scheduling':
+            controls.paused=true;break;
+        case 'resume-scheduling':
+            controls.paused=false;break;
+        case 'set-priority':
+            if(!['training','evaluation'].includes(value.priority))
+                throw Error('Select training or evaluation priority.');
+            controls.priority=value.priority;break;
+        case 'pause-job':
+        case 'resume-job':
+        case 'cancel-current': {
+            const job=next.jobs.find(j=>j.id===value.job_id&&
+                j.project_id==='bees_native'&&j.dispatch_id&&activeEvaluation(j));
+            if(!job)throw Error('Select a dispatched Bees job with a frozen evaluation policy.');
+            const leases=next.reservations.filter(l=>l.evaluator_owner==='bees-local'&&
+                l.evaluator_job_id===job.id&&['offered','acknowledged'].includes(l.status));
+            if(value.action==='resume-job'&&leases.some(l=>l.evaluator_cancel_requested_at))
+                throw Error('Wait for verified evaluator shutdown before resuming.');
+            if(value.action==='cancel-current') {
+                const lease=leases.find(l=>l.id===value.lease_id&&
+                    l.evaluator_dispatch_id===job.dispatch_id);
+                if(!lease)throw Error('The selected evaluation is no longer active. Refresh its status.');
+                lease.evaluator_cancel_requested_at??=now();
+            }
+            job.bees_evaluation_paused=value.action!=='resume-job';
+            break;
+        }
+        default:throw Error('Unknown Bees evaluator action.');
+        }
+        this.commit(next);
+        return {accepted:true};
+    }
+    beesEvaluationBlock(machineId,jobId) {
+        const controls=this.state.bees_evaluation_control||{};
+        if(controls.paused===true)return 'Automatic Bees evaluations are paused.';
+        if(this.state.jobs.find(j=>j.id===jobId)?.bees_evaluation_paused===true)
+            return 'Evaluation scheduling for this run is paused.';
+        // Do not consume capacity needed by a currently placeable training job.
+        // An already running evaluator is not preempted by a priority change.
+        if(controls.priority==='training') {
+            const snapshot=this.snapshot();
+            const machine=snapshot.machines.find(m=>m.id===machineId);
+            if(machine&&snapshot.jobs.some(job=>
+                ['bees_native','tinybrains','courier'].includes(job.project_id)&&
+                job.status==='waiting_adapter'&&!job.lease_id&&
+                !predecessorBlock(snapshot,job)&&
+                allocationChoice([machine],snapshot.reservations,job,machineId,
+                    [],()=>[machine],snapshot,this.throughputHistory)))
+                return 'Training priority: a pending training job fits this machine.';
+        }
+        return null;
+    }
     // Local coordinator-owned CPU evaluator. The reservation is separate
     // from the learner's job claim and survives coordinator restarts.
     reserveBeesEvaluator(machineId,jobId,suiteId,caseCount,imageId) {
@@ -3840,6 +3900,7 @@ class ExperimentHub {
             !ID.test(String(suiteId||''))||!Number.isSafeInteger(caseCount)||
             caseCount<1||caseCount>768||!/^sha256:[a-f0-9]{64}$/.test(imageId||''))
             throw Error('Invalid local Bees evaluator request.');
+        if(this.beesEvaluationBlock(machineId,jobId))return null;
         const next=copy(this.state);
         if(next.reservations.some(lease=>lease.machine_id===machineId&&
             lease.evaluator_owner==='bees-local'&&lease.evaluator_job_id===jobId&&
