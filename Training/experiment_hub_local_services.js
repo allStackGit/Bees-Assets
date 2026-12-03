@@ -242,8 +242,29 @@ async function status(hub) {
         job.bees_evaluation_paused||BUSY.has(job.status)||
         beesLeases.some(lease=>lease.evaluator_job_id===job.id));
     const inventory=await beesEvaluators.inventory(localId,workJobs,beesLeases);
-    const beesWork=beesJobs.filter(job=>workJobs.includes(job)||job.last_evaluation).map(job=>{
+    const workIds=new Set(workJobs.map(job=>job.id));
+    const beesWork=beesJobs.map(job=>{
         const lease=beesLeases.find(item=>item.evaluator_job_id===job.id);
+        let history=null,archiveIssue=null;
+        try {
+            const archive=hub.evaluationHistory.load(job.id,job.project_id);
+            const accepted=archive.records.filter(row=>row.dispatch_id===job.dispatch_id);
+            const failed=archive.diagnostics.filter(row=>row.dispatch_id===job.dispatch_id&&
+                row.evaluation_status==='failed');
+            const entries=[...accepted.slice(-25),...failed.slice(-25)].sort((a,b)=>
+                String(b.observed_at).localeCompare(String(a.observed_at)));
+            history={completed_count:accepted.length,failed_count:failed.length,
+                recent:entries.slice(0,25).map(row=>({
+                    step:row.steps_completed,sha256:row.checkpoint_sha256,
+                    observed_at:row.observed_at,status:row.evaluation_status==='failed'?'failed':'completed',
+                    trials:row.trials,successes:row.successes,reason:row.reason,
+                }))};
+        }catch(error){archiveIssue=String(error.message||error).slice(0,200);}
+        const cancelled=snapshot.reservations.findLast(l=>l.evaluator_owner==='bees-local'&&
+            l.evaluator_job_id===job.id&&l.evaluator_dispatch_id===job.dispatch_id&&
+            l.evaluator_cancel_requested_at&&l.status==='released');
+        if(!workIds.has(job.id)&&!job.last_evaluation&&!history?.recent.length&&!cancelled&&!archiveIssue)
+            return null;
         return {job_id:job.id,name:job.run_name||job.configuration_name||job.id,
             machine_id:job.assigned_machine_id,status:job.status,eligible:eligibleBeesJobs.has(job.id),
             paused:job.bees_evaluation_paused===true,
@@ -252,11 +273,13 @@ async function status(hub) {
             failure_pending:job.bees_evaluation_failure_pending===true,
             issue:job.live_execution?.evaluation_issue||null,
             latest_receipt:job.last_evaluation||null,
+            history,archive_issue:archiveIssue,
+            last_cancelled_at:cancelled?.released_at||null,
             inventory:inventory[job.id]||null,
             ...(lease?{lease_id:lease.id,workers:lease.evaluator_workers,cpus:lease.resources.cpus,
                 ram_mb:lease.resources.ram_mb,created_at:lease.created_at,
                 cancel_requested_at:lease.evaluator_cancel_requested_at||null}:{})};
-    });
+    }).filter(Boolean);
     const history=snapshot.evaluator_actions||[];
     const remoteActions=history.filter(action=>
         ['pending','dispatched','awaiting_restart','unverified'].includes(action.status)
