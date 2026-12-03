@@ -108,14 +108,14 @@ function normalize(parameters,context,approved) {
     if(typeof batching!=='boolean')
         throw Error('Bees batched cross-worker inference must be a boolean.');
     const wanActors=parameters.wan_actors??0;
-    if(!Number.isSafeInteger(wanActors)||wanActors<0||wanActors>8||wanActors+localCollectors>12||
+    if(!Number.isSafeInteger(wanActors)||wanActors<0||wanActors>64||wanActors+localCollectors>72||
         (wanActors>0&&(!approved.wan_key_fingerprint||
             parameters.wan_key_fingerprint!==approved.wan_key_fingerprint||
             parameters.worker_payload_sha256!==approved.worker_payload_sha256||
             parameters.wan_release_sha256!==approved.wan_release_sha256))||
         (wanActors===0&&parameters.wan_key_fingerprint!==undefined&&
             parameters.wan_key_fingerprint!==approved.wan_key_fingerprint))
-        throw Error('Bees native WAN actors require an approved private broker key and 1–8 remote actors.');
+        throw Error('Bees native WAN actors require an approved private broker key and 1–64 remote actors.');
     const interval=parameters.checkpoint_interval??2000000;
     if(!Number.isSafeInteger(interval)||interval<1000||interval>100000000000)
         throw Error('Invalid Bees checkpoint interval.');
@@ -150,7 +150,7 @@ const DESIGN_FIELDS=Object.freeze([
     {key:'batch_inference',label:'Batch policy inference across Unity environments',
         section:'training',type:'boolean',default:true},
     {key:'wan_actors',label:'Remote WAN simulation actor machines',
-        section:'environment',type:'integer',default:0,min:0,max:8},
+        section:'environment',type:'integer',default:0,min:0,max:64},
     {key:'evaluation_profile',label:'Independent evaluation profile',section:'training',
         type:'enum',default:'off',options:['off','scripted-maps-v1','scripted-coverage-v2']},
     {key:'evaluation_matches',label:'Matches per evaluation scenario',section:'training',
