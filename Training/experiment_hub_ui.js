@@ -1575,7 +1575,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const feedback=(id,message)=>{ $(id).textContent=message; };
     // Replacing native select nodes on each state poll closes an open menu and
     // can silently replace the user's selection, even when nothing changed.
-    function refreshSelectOptions(select,options) {
+    function refreshSelectOptions(select,options,force=false) {
         const current=[...select.options];
         if(current.length===options.length&&current.every((option,index)=>
             option.value===options[index].value&&
@@ -1588,8 +1588,8 @@ document.addEventListener('DOMContentLoaded', () => {
         const picker=select.id==='hub-compare-metric'
             ?$('hub-compare-metric-picker')
             :select.id==='hub-job-metrics' ? $('hub-job-metric-picker'):null;
-        if(document.activeElement===select||
-            picker?.contains(document.activeElement))return false;
+        if(!force&&(document.activeElement===select||
+            picker?.contains(document.activeElement)))return false;
         const previous=select.value;
         select.replaceChildren(...options);
         if(!select.multiple&&[...select.options].some(option=>option.value===previous))
@@ -1641,6 +1641,7 @@ document.addEventListener('DOMContentLoaded', () => {
         return Number.isFinite(place.observed_host_cpu_busy_pct)
             ?' · '+place.observed_host_cpu_busy_pct.toFixed(1)+'% host CPU busy':'';
     }
+    const capacityAllocationMessages=new Map();
     function allocationBlocks(results) {
         const blocked=results.filter(item=>item.status==='insufficient_capacity');
         const counts=new Map();
@@ -2353,7 +2354,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 defaultsButton.textContent='Use project defaults';
                 defaultsButton.addEventListener('click',()=>{
                     jobMetricChoicesByProject.delete(project);
-                    renderJobMetricSelection();
+                    renderJobMetricSelection(true);
                 });
             }
             const shownButton=document.createElement('button');
@@ -2823,11 +2824,14 @@ document.addEventListener('DOMContentLoaded', () => {
             .filter(key=>availableKeys.has(key));
         const override=comparisonMetricOverrides.get(project);
         const matchingOverride=override?.filter(key=>availableKeys.has(key));
-        const initial=keep.length?keep:preferred.length?preferred:learningDefaults.slice(0,5);
+        const initial=project==='bees_native'
+            ?(runs.some(run=>Array.isArray(run.job.metric_selection))?preferred:learningDefaults.slice(0,5))
+            :keep.length?keep:preferred.length?preferred:learningDefaults.slice(0,5);
         const trainingAvailable=[...new Set([...preferred,...learningDefaults])]
             .filter(key=>!key.startsWith('metric:eval_'));
         const automatic=[...initial];
-        if(!automatic.some(key=>!key.startsWith('metric:eval_')))
+        if(!(project==='bees_native'&&runs.some(run=>Array.isArray(run.job.metric_selection)))&&
+            !automatic.some(key=>!key.startsWith('metric:eval_')))
             automatic.unshift(...trainingAvailable.slice(0,5));
         const runIdentity=runs.map(run=>run.job.id).sort().join(',');
         const rememberedDefaults=comparisonEvaluationDefaults.get(project);
@@ -6365,7 +6369,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         return state.configurations.find(c=>c.project_id===wanted&&c.id===id)||null;
     }
-    function renderJobMetricSelection() {
+    function renderJobMetricSelection(force=false) {
         const select=$('hub-job-metrics');
         if(!select||!state)return;
         const configuration=selectedTrainConfiguration();
@@ -6491,21 +6495,26 @@ document.addEventListener('DOMContentLoaded', () => {
             }
             available.add(name);
         }
-        const all=[...available].filter(key=>/^[a-z][a-z0-9_]{0,63}$/.test(key))
-            .sort();
+        // A rebuilt worker can temporarily make an existing Design incompatible.
+        // Keep its selected metrics visible and removable instead of silently
+        // reducing the frozen job preference to the remaining host counters.
+        const all=[...new Set([...available,...(project==='bees_native'?requested:[])])]
+            .filter(key=>/^[a-z][a-z0-9_]{0,63}$/.test(key)).sort();
         const changed=refreshSelectOptions(select,all.map(key=>{
-            const option=new Option(key+(observed.has(key)
+            const unavailable=!available.has(key);
+            const option=new Option(key+(unavailable?' · currently unavailable':observed.has(key)
                 ?' · recorded':' · supported'),key);
             option.dataset.description=hubMetricDescription(key);
-            option.title=option.dataset.description+'\n'+(observed.has(key)
-                ?'Previously recorded by this saved configuration revision.'
+            option.title=option.dataset.description+'\n'+(unavailable
+                ?'Preserved selection; the current configuration has not advertised this metric.'
+                :observed.has(key)?'Previously recorded by this saved configuration revision.'
                 :'Supported for this configuration; an individual run may not emit it.');
             option.selected=requested.has(key);
             option.dataset.category=key.startsWith('eval_')||(knownLearningMetrics.includes(key)||key.startsWith('group_')&&knownLearningMetrics.includes(key.slice(6)))
                 ?'Learning outcomes':knownPerformanceMetrics.includes(key)
                     ?'Performance and resources':'Other supported metrics';
             return option;
-        }));
+        }),force===true);
         if(changed)renderMetricPicker('hub-job-metrics','hub-job-metric-picker');
         $('hub-job-save-metric-defaults').disabled=metricDefaultsSaving||!configuration;
         $('hub-job-reset-metric-defaults').disabled=metricDefaultsSaving||
@@ -8184,6 +8193,15 @@ document.addEventListener('DOMContentLoaded', () => {
             more.append(...[...actions.childNodes]);
             actions.replaceChildren();
             if(primary.childNodes.length)actions.append(primary);
+            if(j.status==='waiting_adapter'&&!j.lease_id) {
+                const reason=capacityAllocationMessages.get(j.id);
+                const message=document.createElement('p');
+                message.id='hub-capacity-result-'+j.id;
+                message.setAttribute('role','status');
+                message.textContent=reason||'';
+                message.hidden=!reason;
+                actions.append(message);
+            }else capacityAllocationMessages.delete(j.id);
             if(more.childNodes.length) {
                 const menu=document.createElement('details');
                 menu.className='hub-job-action-menu';
@@ -10407,8 +10425,14 @@ document.addEventListener('DOMContentLoaded', () => {
         }catch(e){feedback('hub-job-message',e.message);}
     });
     async function allocateJob(jobIds=null) {
-        const count=jobIds?.length||state.jobs.filter(j=>
-            j.project_id===project&&j.status==='waiting_adapter'&&!j.lease_id).length;
+        const requestedIds=jobIds||state.jobs.filter(j=>
+            j.project_id===project&&j.status==='waiting_adapter'&&!j.lease_id).map(j=>j.id);
+        const count=requestedIds.length;
+        const showResult=(id,message)=>{
+            capacityAllocationMessages.set(id,message);
+            const element=$('hub-capacity-result-'+id);
+            if(element){element.textContent=message;element.hidden=!message;}
+        };
         if(!count){
             feedback('hub-job-allocate-message','No unclaimed queued jobs.');
             return;
@@ -10423,12 +10447,17 @@ document.addEventListener('DOMContentLoaded', () => {
                 ...(chosen?{machine_id:chosen}:{}),
                 confirm_allocate:true,
             });
+            for(const item of result.results)showResult(item.job_id,
+                item.status==='insufficient_capacity'?'Capacity blocked: '+(item.reason||'No eligible placement.'):'');
             const allocated=result.results.filter(x=>x.status==='claimed').length;
             const blocked=allocationBlocks(result.results);
             feedback('hub-job-allocate-message',allocated+' coordination claims created'+
                 (blocked?' · '+blocked:'')+' · No execution.');
             await reload();
-        }catch(e){feedback('hub-job-allocate-message',e.message);}
+        }catch(e){
+            for(const id of requestedIds)showResult(id,'Capacity request failed: '+e.message);
+            feedback('hub-job-allocate-message',e.message);
+        }
     }
     $('hub-job-allocate-all').addEventListener('click',()=>allocateJob());
     $('hub-job-preview').addEventListener('click',async()=>{
