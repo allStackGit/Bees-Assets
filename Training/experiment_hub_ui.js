@@ -7550,7 +7550,12 @@ document.addEventListener('DOMContentLoaded', () => {
             }));
             if(j.status==='waiting_adapter'&&!j.lease_id)
                 actions.append(button('Coordinate capacity',()=>allocateJob([j.id])));
-            if(j.gpu_probe_block===null&&
+            const automaticBeesGpuProbe=j.project_id==='bees_native'&&
+                machine?.design_catalog?.bees_native?.docker_gpu_start===true;
+            if(automaticBeesGpuProbe&&j.status==='waiting_adapter'&&j.resources.gpu_count&&
+                !probeHoldsClaim)
+                actions.append(document.createTextNode('GPU access verified automatically at Start. '));
+            if(!automaticBeesGpuProbe&&j.gpu_probe_block===null&&
                 (proof?.status!=='requested'||proof.automation_paused))
                 actions.append(button(proof?.automation_paused?'Resume GPU access probe':
                     proof?.status==='verified'?'Recheck GPU device access':
@@ -7569,7 +7574,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         await reload();
                     }catch(e){feedback('hub-job-message',e.message);}
                 }));
-            if(j.gpu_probe_block&&machine?.agent_platform==='linux'&&
+            if(!automaticBeesGpuProbe&&j.gpu_probe_block&&machine?.agent_platform==='linux'&&
                 (proof?.status!=='requested'||proof.first_offered_at===null||proof.automation_paused))
                 actions.append(document.createTextNode(j.gpu_probe_block+' '));
             if(j.gpu_probe_cleanup_ready)

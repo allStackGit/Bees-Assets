@@ -171,7 +171,8 @@ const METRICS=Object.freeze(['training_steps','training_steps_this_job','elapsed
 
 function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifactRoot,
     wanKeyPath=null,wanBrokerPort=55051,releaseManifestPath=null,
-    runtimeArchive=null,runtimeSha256=null,runtimeVersion=null,runtimeBuildId=null}) {
+    runtimeArchive=null,runtimeSha256=null,runtimeVersion=null,runtimeBuildId=null,
+    dockerImage=null}) {
     if(process.platform!=='linux')
         throw Error('The first native Bees Unity training adapter requires the Linux ROCm supervisor.');
     const project=fs.realpathSync(projectRoot);
@@ -383,8 +384,25 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
         return {root,job,suite,definition,
             suiteHash:crypto.createHash('sha256').update(definition,'utf8').digest('hex')};
     }
+    // Keep all frozen job and player paths identical on both sides of the
+    // container boundary. The host interpreter only prepares/validates source
+    // artifacts; the learner and GPU proof use the approved image interpreter.
+    const docker=dockerImage?{
+        image:dockerImage,workdir:artifacts,uid:process.getuid(),gid:process.getgid(),
+        remote_host_network:true,
+        mounts:[
+            {host:artifacts,target:artifacts,readonly:false},
+            {host:path.dirname(worker),target:path.dirname(worker),readonly:true},
+            ...(key?[{host:key.path,target:key.path,readonly:true}]:[]),
+        ],
+        env:{HOME:'/tmp',XDG_CACHE_HOME:'/tmp/bees-cache',
+            XDG_CONFIG_HOME:'/tmp/bees-config',PYTHONDONTWRITEBYTECODE:'1',
+            MPLCONFIGDIR:'/tmp/bees-matplotlib'},
+    }:null;
     return {
-        executable:python,cwd:project,stop_policy:'interrupt-main',
+        executable:docker?'/opt/bees-venv/bin/python':python,
+        cwd:docker?artifacts:project,stop_policy:'interrupt-main',
+        ...(docker?{docker}:{}),
         checkpoint_stop_file(context) {
             return path.join(jobPath(artifacts,context),'stop.request');
         },
@@ -401,7 +419,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
         gpu_verify_args(parameters,context) {
             if(parameters?.device!=='cuda'||!PCI.test(String(context.gpu_pci_address||'')))
                 throw Error('Bees GPU qualification requires a pinned ROCm PCI identity.');
-            return ['-B',path.join(__dirname,
+            return ['-B',path.join(docker?pinned.root:__dirname,
                 'experiment_hub_tinybrains_rocm_verify.py'),context.gpu_pci_address];
         },
         // Both training and Unity worker hashes are carried in every saved

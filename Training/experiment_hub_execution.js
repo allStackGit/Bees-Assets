@@ -82,14 +82,18 @@ class LocalExecution {
         if(!result)return false;
         this.beesReleaseStatus=result.status;
         if(!result.replacements)return false;
-        const maps=[this.supervisor.adapters];
-        if(this.supervisor instanceof MixedLinuxSupervisor)
-            maps.push(this.supervisor.native.adapters);
-        for(const role of Object.keys(result.replacements)) {
-            if(!this.projects.includes(role)||maps.some(map=>!Object.hasOwn(map,role)))
+        for(const [role,replacement] of Object.entries(result.replacements)) {
+            const owner=this.supervisor instanceof MixedLinuxSupervisor
+                ?this.supervisor.ownerForProject(role):this.supervisor;
+            if(!this.projects.includes(role)||!owner||!Object.hasOwn(owner.adapters,role)||
+                Boolean(owner.adapters[role].docker)!==Boolean(replacement.docker))
                 throw Error('Bees release activation cannot change enrolled adapter ownership.');
         }
-        for(const map of maps)Object.assign(map,result.replacements);
+        for(const [role,replacement] of Object.entries(result.replacements)) {
+            this.supervisor.adapters[role]=replacement;
+            if(this.supervisor instanceof MixedLinuxSupervisor)
+                this.supervisor.ownerForProject(role).adapters[role]=replacement;
+        }
         return true;
     }
     advertisement(){
@@ -98,6 +102,11 @@ class LocalExecution {
         for(const role of ['bees_native','bees_rollout'])
             if(catalog[role]&&this.beesReleaseStatus)
                 catalog[role]={...catalog[role],...this.beesReleaseStatus};
+        if(catalog.bees_native&&this.supervisor.gpuEnabled===true&&
+            (this.supervisor instanceof DockerSupervisor||
+                this.supervisor instanceof MixedLinuxSupervisor&&
+                this.supervisor.ownerForProject('bees_native')===this.supervisor.docker))
+            catalog.bees_native={...catalog.bees_native,docker_gpu_start:true};
         return {local_executor:true,installed_projects:this.projects.slice(),
             evaluation_suites:this.refreshEvaluationSuites(),
             design_catalog:catalog,
@@ -641,6 +650,8 @@ function fromEnvironment(env=process.env,options={}) {
             !['native','docker','mixed'].includes(env.EXPERIMENT_HUB_LINUX_BACKEND))
             throw Error('Unknown local Linux execution backend.');
         if(!docker&&!mixed) {
+            if(Object.values(adapters).some(adapter=>adapter.docker))
+                throw Error('Container-backed adapters require the Docker or mixed Linux backend.');
             const journal=path.join(root,'docker-owner.json');
             if(fs.existsSync(journal)) {
                 const saved=JSON.parse(fs.readFileSync(journal,'utf8'));

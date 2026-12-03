@@ -785,6 +785,17 @@ function gpuStartBlock(job,lease,machine) {
         return 'Native GPU execution is unavailable on this operating system.';
     if(!linuxGpuQualificationSupported(machine,r.gpu_count))
         return 'Native GPU Start requires a supported device qualification on the observed GPU set.';
+    if(job.project_id==='bees_native'&&machine.design_catalog?.bees_native?.docker_gpu_start===true) {
+        if(job.gpu_qualification?.lease_id===lease.id&&
+            (job.gpu_qualification.cleanup_required||job.gpu_qualification.status==='requested'))
+            return 'Wait for the outstanding GPU probe or verified cleanup before Start.';
+        if(physicalGpuBindings(machine,{
+            gpu_inventory_source:machine.gpu_inventory_source,
+            gpu_devices:machine.observed_gpus||[],
+        },allocated,lease.gpu_bindings)?.length!==r.gpu_count)
+            return 'Docker GPU Start requires a fresh physical PCI lease.';
+        return null; // Docker verifies device denial and HIP before container creation.
+    }
     if(job.gpu_qualification?.current!==true)
         return 'Current device access and HIP runtime qualification for this exact GPU lease are required.';
     return null;
@@ -3430,6 +3441,7 @@ class ExperimentHub {
                     // Windows CUDA uses a PCI/UUID-pinned cooperative lease
                     // and must never dispatch a Linux-only probe.
                     if(machine?.agent_platform!=='linux'||
+                        job.project_id==='bees_native'&&machine.design_catalog?.bees_native?.docker_gpu_start===true||
                         !machine.gpu_projects?.includes(job.project_id)||
                         !linuxGpuQualificationSupported(machine,job.resources.gpu_count)||
                         !lease?.receipt_fresh)

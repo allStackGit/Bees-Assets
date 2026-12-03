@@ -25,14 +25,15 @@ class MixedLinuxSupervisor {
             !adapters.tinybrains?.docker||!adapters.courier||adapters.courier.docker||
             Object.keys(adapters).some(name=>
                 !['tinybrains','courier',...BEES_ROLES].includes(name))||
-            BEES_ROLES.some(role=>adapters[role]?.docker))
-            throw Error('Mixed Linux execution needs Docker TinyBrains, native Courier and optional native Bees Unity roles.');
+            adapters.bees_rollout?.docker)
+            throw Error('Mixed Linux execution needs Docker TinyBrains, native Courier and optional Bees Unity roles.');
         const nativeAdapters={courier:adapters.courier};
+        const dockerAdapters={tinybrains:adapters.tinybrains};
         for(const role of BEES_ROLES)
-            if(adapters[role])nativeAdapters[role]=adapters[role];
+            if(adapters[role])(adapters[role].docker?dockerAdapters:nativeAdapters)[role]=adapters[role];
         this.native=nativeFactory({root,machineId,adapters:nativeAdapters,
-            gpuEnabled:gpuEnabled&&BEES_ROLES.some(role=>Boolean(adapters[role]))});
-        this.docker=dockerFactory({root,machineId,adapters:{tinybrains:adapters.tinybrains},
+            gpuEnabled:gpuEnabled&&BEES_ROLES.some(role=>Boolean(nativeAdapters[role]))});
+        this.docker=dockerFactory({root,machineId,adapters:dockerAdapters,
             gpuEnabled,dockerSudo,allowNativePeer:true});
         this.root=fsApi.realpathSync(root);
         this.lock=path.join(this.root,'mixed-launch.lock');
@@ -51,7 +52,7 @@ class MixedLinuxSupervisor {
         const native=this.native.snapshot(),docker=this.docker.snapshot();
         if(!Array.isArray(native)||!Array.isArray(docker)||
             new Set([...native,...docker].map(r=>r.job_id)).size!==native.length+docker.length||
-            docker.some(r=>r.project_id!=='tinybrains'))
+            docker.some(r=>!['tinybrains','bees_native'].includes(r.project_id)))
             throw Error('Mixed Linux owner journals overlap or contain an unexpected Docker project.');
         return [...native,...docker];
     }
@@ -95,6 +96,10 @@ class MixedLinuxSupervisor {
                 throw Error('A selected physical GPU remains owned by the other mixed backend.');
         }
     }
+    ownerForProject(project) {
+        return Object.hasOwn(this.docker.adapters,project)?this.docker:
+            Object.hasOwn(this.native.adapters,project)?this.native:null;
+    }
     async qualifyGpuDeviceAccess(bindings,proof) {
         if(!this.qualifiedAt||!this.gpuEnabled||this.gpuProbeCleanupPending())
             throw Error('Mixed Linux GPU qualification requires ready owners and no pending probe.');
@@ -103,16 +108,14 @@ class MixedLinuxSupervisor {
             !this.adapters[role]||
             proof?.executable!==this.adapters[role].executable)
             throw Error('Mixed GPU proof must belong to an installed local adapter.');
-        const owner=role==='tinybrains'?this.docker:this.native;
+        const owner=this.ownerForProject(role);
         this.assertOtherBackendGpuAvailable(owner,bindings);
         return owner.qualifyGpuDeviceAccess(bindings,proof);
     }
     async start(job,lease) {
         if(!this.qualifiedAt||this.gpuProbeCleanupPending())
             throw Error('Mixed Linux owners must qualify before a new job can start.');
-        const owner=job?.project_id==='tinybrains'?this.docker:
-            job?.project_id==='courier'||BEES_ROLES.includes(job?.project_id)
-                ?this.native:null;
+        const owner=this.ownerForProject(job?.project_id);
         if(!owner||!this.adapters[job.project_id])
             throw Error('Unknown mixed Linux project.');
         if(job.project_id==='courier'&&(job.resources?.gpu_count??0)!==0)
@@ -156,7 +159,7 @@ class MixedLinuxSupervisor {
             return {state:'unverified',diagnostic:'Mixed launch lock may still own an unrecorded job.'};
         if(this.ownerForJob(jobId))
             return {state:'unverified',diagnostic:'Mixed ownership exists; reconcile the recorded owner.'};
-        return projectId==='tinybrains'
+        return this.ownerForProject(projectId)===this.docker
             ?this.docker.reconcileAbsent(jobId)
             :{state:'unverified',diagnostic:'Native absence cannot prove that no systemd service was launched.'};
     }

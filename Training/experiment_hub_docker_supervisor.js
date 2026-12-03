@@ -64,8 +64,10 @@ function fixedDockerSpec(adapter) {
         (d.remote_host_network!==undefined&&typeof d.remote_host_network!=='boolean'))
         throw Error('Untrusted Docker image, mount or environment configuration.');
     for(const m of d.mounts) {
-        if(fs.realpathSync(m.host)!==m.host||!fs.statSync(m.host).isDirectory())
-            throw Error('Docker bind mount must be an existing, non-redirected directory.');
+        const stat=fs.statSync(m.host);
+        if(fs.realpathSync(m.host)!==m.host||
+            !(stat.isDirectory()||m.readonly&&stat.isFile()&&!(stat.mode&0o077)))
+            throw Error('Docker bind must be a real directory or a private read-only file.');
     }
     for(let i=0;i<d.mounts.length;i++)
         for(let j=i+1;j<d.mounts.length;j++) {
@@ -184,8 +186,8 @@ class DockerSupervisor {
         this.gpuEnabled=gpuEnabled;
         this.gpuExecution='rocm';
         if(process.platform!=='linux'||!Object.keys(adapters).length||
-            Object.keys(adapters).some(key=>key!=='tinybrains'))
-            throw Error('The Docker backend currently supports only the Linux TinyBrains adapter.');
+            Object.keys(adapters).some(key=>!['tinybrains','bees_native'].includes(key)))
+            throw Error('The Docker backend supports the Linux TinyBrains and Bees learner adapters.');
         for(const adapter of Object.values(adapters))fixedDockerSpec(adapter);
         this.command=dockerSudo?'/usr/bin/sudo':'/usr/bin/docker';
         this.prefix=dockerSudo?['-n','/usr/bin/docker']:[];
@@ -300,7 +302,7 @@ class DockerSupervisor {
             '--memory-swap='+invocation.ram_mb+'m',
             // TinyBrains' persistent native engine pools and PyTorch both own threads.
             // Give its learners a bounded task envelope above the old 512 ceiling.
-            '--pids-limit='+(record.project_id==='tinybrains'?1024:512),
+            '--pids-limit='+(['tinybrains','bees_native'].includes(record.project_id)?1024:512),
             '--network='+(record.network_mode||'none'),'--restart=no',
             '--read-only','--cap-drop=ALL','--security-opt=no-new-privileges',
             // Full ROCm training may need substantial LLVM compilation scratch.
@@ -395,14 +397,16 @@ class DockerSupervisor {
             throw Error('Docker training command differs from the frozen launch.');
     }
     async qualifyGpuDeviceAccess(bindings,proof) {
-        if(!this.qualifiedAt||!this.gpuEnabled||!proof||
+        const project=proof?.project_id??'tinybrains';
+        const adapter=this.adapters[project];
+        if(!this.qualifiedAt||!this.gpuEnabled||!proof||!adapter||
             (proof.ram_mb!==undefined&&(!Number.isSafeInteger(proof.ram_mb)||
                 proof.ram_mb<128||proof.ram_mb>1000000))||
             !Array.isArray(bindings)||bindings.length<1||bindings.length>8||
             (bindings.length===2&&
-                this.adapters.tinybrains?.gpu_dual_execution!=='split-ppo')||
+                adapter.gpu_dual_execution!=='split-ppo')||
             (bindings.length>=3&&
-                this.adapters.tinybrains?.gpu_multi_execution!=='split-ppo-collectors')||
+                adapter.gpu_multi_execution!=='split-ppo-collectors')||
             this.gpuProbeCleanupPending())
             throw Error('Approved Docker GPU proof is unavailable.');
         if(bindings.length>=3) {
@@ -415,14 +419,14 @@ class DockerSupervisor {
                 throw Error('Multi-GPU Docker proof requires one immutable verification per PCI device.');
             for(let i=0;i<bindings.length;i++)
                 await this.qualifyGpuDeviceAccess(
-                    [bindings[i]],{...proof.singleProofs[i],ram_mb:proof.ram_mb});
+                    [bindings[i]],{...proof.singleProofs[i],ram_mb:proof.ram_mb,project_id:project});
         }
         const plan=resolveRocmDevices(bindings);
-        const d=fixedDockerSpec(this.adapters.tinybrains);
-        if(proof.executable!==this.adapters.tinybrains.executable)
+        const d=fixedDockerSpec(adapter);
+        if(proof.executable!==adapter.executable)
             throw Error('GPU proof Python differs from the approved Docker adapter.');
         const image=await this.imageId(d.image);
-        if(bindings.length===1&&!plan.unselected.length)
+        if(bindings.length===1&&(project==='bees_native'||!plan.unselected.length))
             await this.runGpuDeviceProbe(plan,d,image,proof,{denySelected:true});
         await this.runGpuDeviceProbe(plan,d,image,proof);
         const identity=deviceIdentity(plan);
@@ -492,10 +496,11 @@ class DockerSupervisor {
         const invocation=validateLocalInput(job,lease,this.machineId,
             this.adapters,os,this.gpuEnabled);
         const d=fixedDockerSpec(this.adapters[job.project_id]);
-        const remoteNetwork=job.frozen_parameters?.remote_rollouts===true;
-        if(remoteNetwork&&(job.project_id!=='tinybrains'||
-            d.remote_host_network!==true))
-            throw Error('Private tailnet access requires a trusted, opt-in TinyBrains Docker adapter.');
+        const remoteNetwork=job.project_id==='tinybrains'
+            ?job.frozen_parameters?.remote_rollouts===true
+            :job.project_id==='bees_native'&&(job.frozen_parameters?.wan_actors||0)>0;
+        if(remoteNetwork&&d.remote_host_network!==true)
+            throw Error('Private remote learner access requires a trusted, opt-in Docker adapter.');
         let gpuQualification=null;
         if(invocation.gpu) {
             const bindings=invocation.gpu.bindings;
@@ -508,7 +513,7 @@ class DockerSupervisor {
                         ?{gpu_pci_addresses:bindings.map(b=>b.pci_address)}
                         :{gpu_pci_address:bindings[0].pci_address})});
             gpuQualification=await this.qualifyGpuDeviceAccess(
-                bindings,{...proof,ram_mb:invocation.ram_mb});
+                bindings,{...proof,ram_mb:invocation.ram_mb,project_id:job.project_id});
         }
         const imageId=gpuQualification?.image_id??await this.imageId(d.image);
         const name=containerName(job.id);
@@ -607,6 +612,15 @@ class DockerSupervisor {
             state=record.stop_requested_at?'stop_requested':'running';
             if(record.stop_requested_at&&record.checkpoint_stop_file){
                 try {
+                    if(record.evaluation_stop_checkpoint_sha256) {
+                        const file=path.join(path.dirname(record.checkpoint_stop_file),'evaluation-stop.json');
+                        const value={schema_version:1,
+                            checkpoint_sha256:record.evaluation_stop_checkpoint_sha256,
+                            ...(record.evaluation_stop_kind?{kind:record.evaluation_stop_kind}:{})};
+                        if(!fs.existsSync(file))writeAtomic(file,value,{exclusive:true});
+                        if(JSON.stringify(JSON.parse(fs.readFileSync(file,'utf8')))!==JSON.stringify(value))
+                            throw Error('Conflicting Bees evaluation Stop provenance.');
+                    }
                     fs.writeFileSync(record.checkpoint_stop_file,'',{flag:'wx',mode:0o600});
                 }catch(error){
                     if(error.code!=='EEXIST')
@@ -632,9 +646,14 @@ class DockerSupervisor {
             ...(state==='failed'?{diagnostic:'Docker trainer exit code '+doc.State.ExitCode}:{}),
         };
     }
-    async stop(jobId) {
+    async stop(jobId,options={}) {
         const record=this.state.find(r=>r.job_id===jobId);
         if(!record)throw Error('Unknown Docker job.');
+        const evaluated=options.evaluationCheckpointSha256,kind=options.evaluationStopKind;
+        if(kind!==undefined&&(kind!=='regression'||evaluated===undefined)||
+            evaluated!==undefined&&(record.project_id!=='bees_native'||
+                !/^[0-9a-f]{64}$/.test(String(evaluated))))
+            throw Error('Invalid Bees evaluation-triggered checkpoint Stop identity.');
         if(!record.checkpoint_stop_file)
             throw Error('Docker jobs require checkpoint-aware STOP semantics.');
         const current=await this.reconcile(jobId);
@@ -642,7 +661,8 @@ class DockerSupervisor {
             return current;
         if(!record.stop_requested_at){
             const updated={...record,stop_requested_at:new Date().toISOString(),
-                state:'stop_requested'};
+                ...(evaluated?{evaluation_stop_checkpoint_sha256:evaluated}:{}),
+                ...(kind?{evaluation_stop_kind:kind}:{}),state:'stop_requested'};
             this.commit(this.state.map(r=>r.job_id===jobId?updated:r));
         }
         // Never docker stop/kill here: PPO must finish its current update.

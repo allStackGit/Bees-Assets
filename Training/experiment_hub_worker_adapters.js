@@ -229,6 +229,7 @@ function createBeesAdapters(approvedBeesRelease) {
             pythonPath:required('EXPERIMENT_HUB_BEES_PYTHON'),
             workerExecutable:beesWorker(),
             artifactRoot:artifactDirectory('bees_native'),
+            dockerImage:process.env.EXPERIMENT_HUB_BEES_DOCKER_IMAGE||null,
             wanKeyPath:process.env.EXPERIMENT_HUB_BEES_WAN_KEY||null,
             wanBrokerPort:Number(process.env.EXPERIMENT_HUB_BEES_WAN_BROKER_PORT||55051),
             releaseManifestPath:beesManifest(),
