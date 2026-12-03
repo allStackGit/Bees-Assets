@@ -258,7 +258,10 @@ function createBeesRolloutAdapter({
                 opponent_script:runtime.opponents,
                 actor_script:runtime.actor,actor_sha256:approved.actor_sha256,
                 envs:parameters.envs,
-                torch_threads:Math.min(context.cpu_quota,parameters.envs),
+                // GPU rollout uses a single inference owner; CPU rollout shares
+                // the lease with the Unity simulation population.
+                torch_threads:parameters.device==='cuda'?1:
+                    Math.max(1,Math.min(parameters.envs,Math.floor(context.cpu_quota/2))),
                 device:parameters.device,
                 expected_gpu_pci:context.gpu_pci_address??null,
                 expected_gpu_cuda_uuid:context.gpu_cuda_uuid??null,
