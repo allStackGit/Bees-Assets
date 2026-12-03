@@ -19,6 +19,35 @@ use super::minimap::MiniMapLayout;
 use super::fog_visibility::{player_fog_source_radius, FogSight, FogVisibility};
 use super::tactical_hud;
 
+/// Cosmetic time sampled between authoritative ticks by the LAN renderer.
+#[derive(Clone, Copy)]
+pub(super) struct VisualClock {
+    tick: u64,
+    fixed_dt: f32,
+    lag_ticks: f32,
+}
+
+impl VisualClock {
+    pub(super) fn new(tick: u64, fixed_dt: f32, lag_ticks: f32) -> Self {
+        Self { tick, fixed_dt, lag_ticks }
+    }
+
+    fn at_tick(tick: u64, fixed_dt: f32) -> Self {
+        Self::new(tick, fixed_dt, 0.0)
+    }
+
+    fn age(self, born_tick: u64) -> Option<f32> {
+        let ticks = self.tick.checked_sub(born_tick)?;
+        // A newly received cue can start immediately. Hold its first frame
+        // until interpolated time reaches its birth tick.
+        Some((ticks as f32 - self.lag_ticks).max(0.0) * self.fixed_dt)
+    }
+
+    fn is_valid(self) -> bool {
+        self.fixed_dt.is_finite() && self.fixed_dt > 0.0
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct NativeCamera {
     pub center: Vec2,
@@ -1799,10 +1828,10 @@ impl NativeSoftwareRenderer {
     /// A short fixed-step flash shared by local and authenticated LAN views.
     /// Nothing here changes collision, combat RNG or training state.
     pub(super) fn draw_combat_impact_visuals(&mut self,
-        tick: u64, fixed_dt: f32,
+        clock: VisualClock,
         ship_pose: impl Fn(i64) -> Option<Pose>,
     ) -> usize {
-        if !fixed_dt.is_finite() || fixed_dt <= 0.0 { return 0; }
+        if !clock.is_valid() { return 0; }
         if self.impact_effects.is_empty() { return 0; }
         static ATLAS: OnceLock<Option<SourceProjectileAtlas>> = OnceLock::new();
         let atlas = ATLAS.get_or_init(|| load_source_art(
@@ -1814,7 +1843,7 @@ impl NativeSoftwareRenderer {
         self.impact_effects.retain(|fx| {
             let duration = clip(fx.projectile_type)
                 .map_or(0.3, |art| art.frames.len() as f32 / art.frames_per_second);
-            tick >= fx.born_tick && (tick - fx.born_tick) as f32 * fixed_dt < duration
+            clock.age(fx.born_tick).is_some_and(|age| age < duration)
         });
         let mut drawn = 0;
         for i in 0..self.impact_effects.len() {
@@ -1825,7 +1854,7 @@ impl NativeSoftwareRenderer {
             } else {
                 (fx.position, 0.0)
             };
-            let elapsed = (tick - fx.born_tick) as f32 * fixed_dt;
+            let Some(elapsed) = clock.age(fx.born_tick) else { continue };
             if let Some(art) = clip(fx.projectile_type) {
                 drawn += usize::from(self.draw_sprite(art.frame(elapsed), position, rotation,
                     self.camera.pixels_per_unit / art.pixels_per_unit, 1.0));
@@ -1879,15 +1908,15 @@ impl NativeSoftwareRenderer {
     /// and expires at 2.5 seconds. The cosmetic spawn position uses a
     /// repeatable event-derived hash instead of consuming game RNG.
     pub(super) fn draw_healing_cross_visuals(
-        &mut self, tick: u64, fixed_dt: f32,
+        &mut self, clock: VisualClock,
     ) -> usize {
-        if !fixed_dt.is_finite() || fixed_dt <= 0.0 { return 0; }
-        self.healing_crosses.retain(|effect| tick >= effect.born_tick &&
-            (tick - effect.born_tick) as f32 * fixed_dt < 2.5);
+        if !clock.is_valid() { return 0; }
+        self.healing_crosses.retain(|effect| clock.age(effect.born_tick)
+            .is_some_and(|age| age < 2.5));
         let mut drawn = 0;
         for index in 0..self.healing_crosses.len() {
             let effect = self.healing_crosses[index];
-            let elapsed = (tick - effect.born_tick) as f32 * fixed_dt;
+            let Some(elapsed) = clock.age(effect.born_tick) else { continue };
             let seed = (effect.beehive_id as u64)
                 .wrapping_mul(0x9e3779b97f4a7c15) ^ effect.born_tick ^
                 (effect.source_ship_id as u64).rotate_left(23);
@@ -1934,19 +1963,17 @@ impl NativeSoftwareRenderer {
     /// The original 20-slice clips stop on their last sprite; no timer,
     /// corpse collider or new actor is added to physics or training.
     pub(super) fn draw_ship_death_visuals(
-        &mut self, tick: u64, fixed_dt: f32,
+        &mut self, clock: VisualClock,
     ) -> (usize, usize, usize, usize, usize, usize) {
-        if !fixed_dt.is_finite() || fixed_dt <= 0.0 {
+        if !clock.is_valid() {
             return (0, 0, 0, 0, 0, 0);
         }
-        self.death_effects.retain(|fx|
-            tick >= fx.born_tick &&
-            (tick - fx.born_tick) as f32 * fixed_dt <
-                match fx.ship_type {
-                    2 => 1.8, // Beehive shrink callback at 1.4s, then explosion flash
-                    17 => 9.0, // Queen 4s animation then five-second remains
-                    _ => 5.0,
-                });
+        self.death_effects.retain(|fx| clock.age(fx.born_tick).is_some_and(|age|
+            age < match fx.ship_type {
+                2 => 1.8, // Beehive shrink callback at 1.4s, then explosion flash
+                17 => 9.0, // Queen 4s animation then five-second remains
+                _ => 5.0,
+            }));
         let mut remains_drawn = 0;
         let mut flashes_drawn = 0;
         let mut source_frames_drawn = 0;
@@ -1963,7 +1990,7 @@ impl NativeSoftwareRenderer {
             .flatten();
         for index in 0..self.death_effects.len() {
             let fx = self.death_effects[index];
-            let seconds = (tick - fx.born_tick) as f32 * fixed_dt;
+            let Some(seconds) = clock.age(fx.born_tick) else { continue };
             if fx.ship_type == 2 {
                 // Beehive.DropExplosionAnimation does NOT call ShipRemains.Place.
                 // The original source Beehive Shrinking.anim has fifteen
@@ -3800,9 +3827,10 @@ impl NativeSoftwareRenderer {
         // view; retained battles with millions of shots cannot accumulate
         // stale animation state over time.
         self.projectile_art_ticks.retain(|_, &mut (_, seen)| seen == view.tick);
+        let clock = VisualClock::at_tick(view.tick, view.fixed_step_seconds);
         let (remains, explosions, source_frames, queen_layers,
             beehive_shrinking, beehive_blasts) =
-            self.draw_ship_death_visuals(view.tick, view.fixed_step_seconds);
+            self.draw_ship_death_visuals(clock);
         counts.ship_remains_draws = remains;
         counts.ship_explosion_visual_draws = explosions;
         counts.ship_remains_source_frame_draws = source_frames;
@@ -3813,14 +3841,14 @@ impl NativeSoftwareRenderer {
             loaded_ship_remains_art_classes();
         counts.ship_remains_color_cache_variants = self.colored_ship_remains.len();
         counts.combat_impact_visual_draws =
-            self.draw_combat_impact_visuals(view.tick, view.fixed_step_seconds, |id| {
+            self.draw_combat_impact_visuals(clock, |id| {
                 let body = view.combat.ship_body(id).filter(|body| body.active)?;
                 Some(Pose {
                     position: body.motion.position, rotation_degrees: body.motion.rotation_degrees,
                 })
             });
         counts.healing_crosses_drawn =
-            self.draw_healing_cross_visuals(view.tick, view.fixed_step_seconds);
+            self.draw_healing_cross_visuals(clock);
         // Overlay the selected weapons after all battle sprites and before fog.
         for index in 0..self.selection.squads().len() {
             let owner = self.selection.squads()[index];
@@ -5762,7 +5790,9 @@ impl NativeSoftwareRenderer {
                 }
             }
         }
-        let (pieces, culled) = self.draw_obstacle_debris(view.tick, view.fixed_step_seconds);
+        let (pieces, culled) = self.draw_obstacle_debris(
+            VisualClock::at_tick(view.tick, view.fixed_step_seconds),
+        );
         counts.pieces += pieces;
         counts.culled_pieces += culled;
     }
@@ -5813,8 +5843,8 @@ impl NativeSoftwareRenderer {
         }
     }
 
-    pub(super) fn draw_obstacle_debris(&mut self, tick: u64, dt: f32) -> (usize, usize) {
-        let age = |born| tick.saturating_sub(born) as f32 * dt;
+    pub(super) fn draw_obstacle_debris(&mut self, clock: VisualClock) -> (usize, usize) {
+        let age = |born| clock.age(born).unwrap_or(0.0);
         self.obstacle_debris.retain(|piece| age(piece.born) < piece.lifetime);
         let mut culled = 0;
         for index in 0..self.obstacle_debris.len() {

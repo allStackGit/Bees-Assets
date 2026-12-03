@@ -29,7 +29,7 @@ use super::{battlefield_selection_dragged, BattlefieldRightPress, NativeCamera, 
 use super::codex::{native_codex, codex_lines};
 use super::fog_visibility::FogVisibility;
 use super::minimap::MiniMapLayout;
-use super::software::{append_fleet_career, draw_manual_fire_cursor, draw_movement_marker, RemoteShipArt};
+use super::software::{append_fleet_career, draw_manual_fire_cursor, draw_movement_marker, RemoteShipArt, VisualClock};
 use super::tactical_hud::{hud_button_clicked, retreat_button_rect, draw_retreat_button, speed_button_rect,
     draw_speed_button, HudAction, HudRect, ACTIONS, CONTEXT_ATTACK_RADIUS_SQUARED,
     DESTINATION_MARKER_RADIUS_PIXELS, OBSTACLE_TARGET_TOLERANCE_PIXELS, battle_marker_color, shooting_hit, shooting_rect};
@@ -381,6 +381,7 @@ impl RemoteArtwork {
         self.raster.set_map_background(background);
         let tick = state["tick"].as_u64().unwrap_or(0);
         let dt = state["fixed_step_seconds"].as_f64().unwrap_or(0.0) as f32;
+        let clock = VisualClock::new(tick, dt, visual.lag_ticks_at(fraction));
         let (background_pixels, _, rings, cached_pixels) =
             self.raster.begin_remote_art(camera, tick, dt);
         stats.map_background_pixels_drawn += background_pixels as u64;
@@ -462,7 +463,7 @@ impl RemoteArtwork {
                 }
             }
         }
-        let (pieces, culled) = self.raster.draw_obstacle_debris(tick, dt);
+        let (pieces, culled) = self.raster.draw_obstacle_debris(clock);
         stats.obstacle_debris_sprite_draws += pieces.saturating_sub(culled) as u64;
         stats.obstacle_debris_culled += culled as u64;
         for shot in state["projectiles"].as_array().into_iter().flatten() {
@@ -618,7 +619,7 @@ impl RemoteArtwork {
         }
         let (remains, flashes, source_frames, queen_layers,
             beehive_shrinking, beehive_blasts) =
-            self.raster.draw_ship_death_visuals(tick, dt);
+            self.raster.draw_ship_death_visuals(clock);
         stats.ship_remains_draws += remains as u64;
         stats.ship_remains_source_frame_draws += source_frames as u64;
         stats.ship_explosion_visual_draws += flashes as u64;
@@ -629,10 +630,10 @@ impl RemoteArtwork {
             self.collect_attachment_ship_poses(state, visual, fraction);
         }
         let attachment_ship_poses = &self.attachment_ship_poses;
-        stats.combat_impact_visual_draws += self.raster.draw_combat_impact_visuals(tick, dt,
+        stats.combat_impact_visual_draws += self.raster.draw_combat_impact_visuals(clock,
             |id| attachment_ship_poses.get(&id).copied()) as u64;
         stats.healing_crosses_drawn +=
-            self.raster.draw_healing_cross_visuals(tick, dt) as u64;
+            self.raster.draw_healing_cross_visuals(clock) as u64;
         if !self.selected_ships.is_empty() {
             for ship in state["ships"].as_array().into_iter().flatten().filter(|ship|
                 ship["owned"] == true &&
@@ -722,6 +723,7 @@ struct RemoteVisual {
     next_previous_beams: HashMap<i64, RemoteBeamGeometry>,
     began: Option<Instant>,
     duration: Duration,
+    start_lag_ticks: f32,
     same_tick_snapshots: u64,
     interpolation_rebases: u64,
     beam_geometry_rebases: u64,
@@ -764,6 +766,9 @@ impl RemoteVisual {
         let began = Instant::now();
         let fraction = self.fraction_at(began);
         self.interpolation_rebases += u64::from(fraction < 1.0);
+        // Preserve the sampled tick when a new packet interrupts a blend,
+        // with the same lag bound used to reject stale snapshot pairs.
+        self.start_lag_ticks = (delta as f32 + self.lag_ticks_at(fraction)).min(60.0);
         for (kind, field) in [(0, "ships"), (1, "projectiles"), (2, "obstacles"),
             (3, "asteroid_pieces")] {
             for item in previous[field].as_array().into_iter().flatten() {
@@ -827,6 +832,10 @@ impl RemoteVisual {
         let Some(began) = self.began else { return 1.0 };
         (now.saturating_duration_since(began).as_secs_f32() / self.duration.as_secs_f32())
             .clamp(0.0, 1.0)
+    }
+
+    fn lag_ticks_at(&self, fraction: f32) -> f32 {
+        self.start_lag_ticks * (1.0 - fraction)
     }
 
     fn position(&self, item: &Value, kind: u8, fraction: f32) -> Option<Vec2> {
