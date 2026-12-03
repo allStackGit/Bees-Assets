@@ -529,6 +529,14 @@ pub struct CombatProjectile {
 }
 
 impl CombatProjectile {
+    /// Only a visible fuse inherits a live target's presentation pose.
+    pub fn display_bomb_attachment(&self) -> Option<(i64, Vec2, Option<f32>)> {
+        let ImpactBehavior::StrikerBomb(fuse) = &self.behavior else { return None };
+        (fuse.stage() == BombStage::Fuse).then(|| (
+            fuse.contacted_ship_id(), fuse.local_attachment_offset(), fuse.local_attachment_rotation(),
+        ))
+    }
+
     pub fn new(
         entity_id: i64,
         projectile_type: u8,
@@ -3048,11 +3056,23 @@ impl CombatWorld {
     pub fn projectile_display_position(
         &self, shot: &CombatProjectile, body: &ProjectileBody,
     ) -> Option<Vec2> {
+        self.projectile_display_pose(shot, body).map(|pose| pose.position)
+    }
+
+    pub fn projectile_display_pose(
+        &self, shot: &CombatProjectile, body: &ProjectileBody,
+    ) -> Option<Pose> {
         match &shot.behavior {
-            ImpactBehavior::StrikerBomb(fuse) if fuse.stage() == BombStage::Fuse =>
-                self.live_bomb_attachment(fuse),
+            ImpactBehavior::StrikerBomb(fuse) if fuse.stage() == BombStage::Fuse => {
+                let target = self.live_bomb_target_pose(fuse)?;
+                Some(Pose {
+                    position: target.transform_point(fuse.local_attachment_offset()),
+                    rotation_degrees: fuse.local_attachment_rotation().map_or(body.rotation_degrees,
+                        |rotation| target.rotation_degrees + rotation),
+                })
+            }
             ImpactBehavior::StrikerBomb(_) => None,
-            _ => Some(body.motion.position),
+            _ => Some(Pose { position: body.motion.position, rotation_degrees: body.rotation_degrees }),
         }
     }
 
@@ -4318,6 +4338,7 @@ impl CombatWorld {
         );
         if let ImpactBehavior::StrikerBomb(fuse) = &mut shot.behavior {
             fuse.set_attachment_offset(local_offset);
+            fuse.set_attachment_rotation(body.rotation_degrees - target_pose.rotation_degrees);
         }
         self.add_projectile(shot, body)
     }
@@ -5122,14 +5143,18 @@ impl CombatWorld {
         Ok(())
     }
 
-    fn live_bomb_attachment(&self, fuse: &StrikerBombFuse) -> Option<Vec2> {
+    fn live_bomb_target_pose(&self, fuse: &StrikerBombFuse) -> Option<Pose> {
         let index = *self.ship_by_id.get(&fuse.contacted_ship_id())?;
         let target = &self.physics.ships()[index];
         if !target.active || self.ships[index].vitals.is_dead() { return None; }
         Some(Pose {
             position: target.motion.position,
             rotation_degrees: target.motion.rotation_degrees,
-        }.transform_point(fuse.local_attachment_offset()))
+        })
+    }
+
+    fn live_bomb_attachment(&self, fuse: &StrikerBombFuse) -> Option<Vec2> {
+        self.live_bomb_target_pose(fuse).map(|pose| pose.transform_point(fuse.local_attachment_offset()))
     }
 
     /// Advance script-driven bombs. Their physics bodies have no collider

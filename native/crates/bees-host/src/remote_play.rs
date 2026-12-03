@@ -558,6 +558,8 @@ pub struct RemotePlayMeasurements {
     pub command_target_markers_projected: u64,
     #[serde(default)]
     pub point_fire_markers_projected: u64,
+    #[serde(default)]
+    pub attached_bombs_projected: u64,
     /// Includes only enqueue and nonblocking write attempts made during
     /// snapshot broadcast, not later terminal drain or reliable replies.
     pub snapshot_socket_wall_seconds: f64,
@@ -3696,8 +3698,10 @@ fn current_state(
     // world after the completed step, never simulated by the remote client.
     // The source fog restricts shots just as it restricts enemy hulls.
     let mut audible_beam_ids = Vec::new();
+    let mut has_bomb_attachments = false;
     let projectiles: Vec<_> = view.combat.render_projectiles().filter_map(|(shot, body)| {
-        let position = view.combat.projectile_display_position(shot, body)?;
+        let pose = view.combat.projectile_display_pose(shot, body)?;
+        let position = pose.position;
         let shot_visible = !fog || sources.covers(position, measurements);
         // Unity emits the sound at the cannon, even after the growing
         // beam's center leaves view. A hidden shot and hidden shooter do
@@ -3713,7 +3717,7 @@ fn current_state(
             "id": shot.entity_id,
             "type": shot.projectile_type,
             "x": position.x, "y": position.y,
-            "rotation": body.rotation_degrees,
+            "rotation": pose.rotation_degrees,
             // The shared CombatWorld owns each mutable projectile's true
             // collider, including stretched beams and growing explosions.
             // Never approximate combat range from a static projectile type.
@@ -3725,6 +3729,17 @@ fn current_state(
         });
         if let Some(age) = shot.artwork_elapsed_seconds(body, view.fixed_step_seconds) {
             snapshot["artwork_age_seconds"] = json!(age);
+        }
+        if let Some((target, offset, rotation)) = shot.display_bomb_attachment()
+            .filter(|(target, _, _)| visible_ids.as_ref().is_none_or(|ids| ids.contains(target)))
+        {
+            // Never reveal the identity or local frame of a hull whose
+            // current pose was withheld from this faction.
+            snapshot["bomb_attachment"] = json!({
+                "ship_id": target, "offset": [offset.x, offset.y], "rotation": rotation,
+            });
+            measurements.attached_bombs_projected += 1;
+            has_bomb_attachments = true;
         }
         if shot.projectile_type == 8 {
             if let Some(rgb) = view.beam_color(shot.owner.shooter_id) {
@@ -3829,6 +3844,7 @@ fn current_state(
         "camera_zoom": camera_zoom,
         "camera_edge_scrolling": camera_edge_scrolling, "audio_events": audio_events,
         "audible_beam_ids": audible_beam_ids,
+        "has_bomb_attachments": has_bomb_attachments,
         "viewer_side": viewer,
         "human_side": view.player_authority.player_human_side(),
         // Only the authenticated side's live scoreboard, projected with

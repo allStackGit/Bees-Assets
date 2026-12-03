@@ -3741,8 +3741,9 @@ impl NativeSoftwareRenderer {
             self.projectile_art_ticks.clear();
         }
         for (projectile, body) in view.combat.render_projectiles() {
-            let Some(position) = view.combat.projectile_display_position(projectile, body)
+            let Some(pose) = view.combat.projectile_display_pose(projectile, body)
                 else { continue };
+            let position = pose.position;
             counts.projectiles += 1;
             let center_visible = position.x >= viewport.min.x &&
                 position.x <= viewport.max.x &&
@@ -3778,7 +3779,7 @@ impl NativeSoftwareRenderer {
                     _ => None,
                 };
                 self.draw_projectile_sprite(art, projectile.projectile_type, position,
-                    body.rotation_degrees, age, beam_half_extents, beam_color)
+                    pose.rotation_degrees, age, beam_half_extents, beam_color)
             } else { false };
             if drew_art {
                 counts.projectile_sprite_draws += 1;
@@ -3789,8 +3790,7 @@ impl NativeSoftwareRenderer {
             } else {
                 counts.projectile_fallback_hulls += 1;
                 if let Some(shape) = body.shape() {
-                    self.shape(shape, Pose { position,
-                        rotation_degrees: body.rotation_degrees }, 0xffd580);
+                    self.shape(shape, pose, 0xffd580);
                 }
                 // Collider-less script entities remain inspectable.
                 self.cross(position, 1.0, 0xffd580);

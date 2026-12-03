@@ -34,6 +34,8 @@ pub struct StrikerBombFuse {
     contacted_ship_id: i64,
     shooter_fleet_ship_id: i64,
     local_attachment_offset: Vec2,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_attachment_rotation: Option<f32>,
     timer: ScaledTimer,
     stage: BombStage,
 }
@@ -44,6 +46,7 @@ impl StrikerBombFuse {
     pub fn valid_recovery(&self) -> bool {
         self.contacted_ship_id > 0 && self.shooter_fleet_ship_id != 0 &&
         self.local_attachment_offset.is_finite() &&
+            self.local_attachment_rotation.is_none_or(|rotation| rotation.is_finite()) &&
         self.timer.valid_recovery()
     }
 
@@ -52,6 +55,7 @@ impl StrikerBombFuse {
             contacted_ship_id,
             shooter_fleet_ship_id,
             local_attachment_offset: Vec2::ZERO,
+            local_attachment_rotation: None,
             timer: ScaledTimer::new(1.5, false, false),
             stage: BombStage::Fuse,
         }
@@ -78,6 +82,14 @@ impl StrikerBombFuse {
 
     pub fn local_attachment_offset(&self) -> Vec2 {
         self.local_attachment_offset
+    }
+
+    pub fn set_attachment_rotation(&mut self, rotation: f32) {
+        self.local_attachment_rotation = Some(rotation);
+    }
+
+    pub fn local_attachment_rotation(&self) -> Option<f32> {
+        self.local_attachment_rotation
     }
 
     pub fn advance(&mut self, dt: f32, original_target_alive: bool) -> BombAction {

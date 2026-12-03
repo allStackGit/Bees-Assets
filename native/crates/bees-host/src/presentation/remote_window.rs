@@ -186,6 +186,7 @@ struct WireCounts {
     striker_carried_bomb_draws: u64,
     queen_part_sprite_draws: u64,
     projectile_sprite_draws: u64,
+    attached_bomb_draws: u64,
     tinted_beam_draws: u64,
     asteroid_sprite_draws: u64,
     asteroid_piece_sprite_draws: u64,
@@ -269,7 +270,7 @@ struct RemoteArtwork {
     asteroids: HashSet<i64>,
     fire_tanks: HashSet<i64>,
     shot_first_seen: HashMap<i64, (u64, u64)>,
-    impact_ship_poses: HashMap<i64, Pose>,
+    attachment_ship_poses: HashMap<i64, Pose>,
     episode: Option<(u64, u64)>,
     fog_enabled: bool,
     fog_coverage: Vec<u8>,
@@ -287,10 +288,37 @@ impl RemoteArtwork {
             projectiles: HashSet::new(),
             asteroids: HashSet::new(), fire_tanks: HashSet::new(),
             shot_first_seen: HashMap::new(),
-            impact_ship_poses: HashMap::new(),
+            attachment_ship_poses: HashMap::new(),
             episode: None, fog_enabled: false,
             fog_coverage: vec![0; FIELD * HEIGHT],
         })
+    }
+
+    fn collect_attachment_ship_poses(&mut self, state: &Value, visual: &RemoteVisual, fraction: f32) {
+        self.attachment_ship_poses.extend(state["ships"].as_array().into_iter().flatten()
+            .filter_map(|ship| Some((ship["id"].as_i64()?, Pose {
+                position: visual.position(ship, 0, fraction)?,
+                rotation_degrees: visual.heading(ship, fraction),
+            }))));
+    }
+
+    fn projectile_pose(&self, shot: &Value, visual: &RemoteVisual, fraction: f32) -> Option<(Pose, bool)> {
+        let rotation = visual.heading_for(shot, 1, fraction);
+        if let Some(attachment) = shot.get("bomb_attachment") {
+            let attached = attachment["ship_id"].as_i64()
+                .and_then(|id| self.attachment_ship_poses.get(&id))
+                .zip(point_from_wire(&attachment["offset"]));
+            if let Some((target, offset)) = attached {
+                let position = target.transform_point(offset);
+                if position.is_finite() {
+                    let rotation_degrees = attachment["rotation"].as_f64()
+                        .map(|local| target.rotation_degrees + local as f32)
+                        .filter(|value| value.is_finite()).unwrap_or(rotation);
+                    return Some((Pose { position, rotation_degrees }, true));
+                }
+            }
+        }
+        Some((Pose { position: visual.position(shot, 1, fraction)?, rotation_degrees: rotation }, false))
     }
 
     /// One draw pass over currently authenticated, fog-filtered entities.
@@ -321,6 +349,10 @@ impl RemoteArtwork {
                 );
                 stats.fog_circle_stamps += 1;
             }
+        }
+        self.attachment_ship_poses.clear();
+        if state["has_bomb_attachments"] == true {
+            self.collect_attachment_ship_poses(state, visual, fraction);
         }
         if !show_art {
             // F6 skips the entire texture renderer (and framebuffer
@@ -419,10 +451,10 @@ impl RemoteArtwork {
         stats.obstacle_debris_sprite_draws += pieces.saturating_sub(culled) as u64;
         stats.obstacle_debris_culled += culled as u64;
         for shot in state["projectiles"].as_array().into_iter().flatten() {
-            let (Some(id), Some(kind), Some(point)) = (
+            let (Some(id), Some(kind), Some((pose, attached))) = (
                 shot["id"].as_i64(),
                 shot["type"].as_u64().and_then(|kind| u8::try_from(kind).ok()),
-                visual.position(shot, 1, fraction),
+                self.projectile_pose(shot, visual, fraction),
             ) else { continue };
             let age = shot["artwork_age_seconds"].as_f64()
                 .map(|seconds| seconds as f32)
@@ -434,13 +466,14 @@ impl RemoteArtwork {
                     *last = tick;
                     tick.saturating_sub(*first) as f32 * dt.max(0.0)
                 });
-            let angle = visual.heading_for(shot, 1, fraction);
             let beam_half_extents = (kind == 8 && shot["collider"]["kind"] == "box")
                 .then(|| point_from_wire(&shot["collider"]["half_extents"])).flatten();
             let beam_color = (kind == 8).then(|| rgb_from_wire(&shot["beam_color_rgb"])).flatten();
-            if self.raster.remote_projectile_art(kind, point, angle, age, beam_half_extents, beam_color) {
+            if self.raster.remote_projectile_art(kind, pose.position, pose.rotation_degrees,
+                age, beam_half_extents, beam_color) {
                 self.projectiles.insert(id);
                 stats.projectile_sprite_draws += 1;
+                stats.attached_bomb_draws += u64::from(attached);
                 stats.tinted_beam_draws += u64::from(beam_color.is_some_and(|rgb| rgb != [255, 255, 255]));
             }
         }
@@ -579,17 +612,12 @@ impl RemoteArtwork {
         stats.queen_explosion_layer_draws += queen_layers as u64;
         stats.beehive_shrinking_frame_draws += beehive_shrinking as u64;
         stats.beehive_final_blast_draws += beehive_blasts as u64;
-        self.impact_ship_poses.clear();
-        if self.raster.has_attached_combat_impacts() {
-            self.impact_ship_poses.extend(state["ships"].as_array().into_iter().flatten()
-                .filter_map(|ship| Some((ship["id"].as_i64()?, Pose {
-                    position: visual.position(ship, 0, fraction)?,
-                    rotation_degrees: visual.heading(ship, fraction),
-                }))));
+        if self.attachment_ship_poses.is_empty() && self.raster.has_attached_combat_impacts() {
+            self.collect_attachment_ship_poses(state, visual, fraction);
         }
-        let impact_ship_poses = &self.impact_ship_poses;
+        let attachment_ship_poses = &self.attachment_ship_poses;
         stats.combat_impact_visual_draws += self.raster.draw_combat_impact_visuals(tick, dt,
-            |id| impact_ship_poses.get(&id).copied()) as u64;
+            |id| attachment_ship_poses.get(&id).copied()) as u64;
         stats.healing_crosses_drawn +=
             self.raster.draw_healing_cross_visuals(tick, dt) as u64;
         if !self.selected_ships.is_empty() {
@@ -2802,7 +2830,7 @@ fn draw(pixels: &mut [u32], state: Option<&Value>, camera: Option<NativeCamera>,
     dialogue_elapsed_seconds: f32, show_campaign_tooltips: bool, carrier_tutorial: bool,
     artwork: &RemoteArtwork, show_art: bool, show_weapon_ranges: bool,
     show_minimap: bool, spectator: bool,
-    combat_hud_draws: &mut [u64; 13], obstacle_hull_draws: &mut u64,
+    combat_hud_draws: &mut [u64; 14], obstacle_hull_draws: &mut u64,
     map_object_health_bars: &mut u64,
     minimap_ship_markers: &mut u64, minimap_terrain_markers: &mut u64,
     minimap_objective_markers: &mut u64,
@@ -2903,17 +2931,18 @@ fn draw(pixels: &mut [u32], state: Option<&Value>, camera: Option<NativeCamera>,
         }
         for shot in state["projectiles"].as_array().into_iter().flatten() {
             if !artwork.projectiles.contains(&shot["id"].as_i64().unwrap_or(-1)) {
-                if let Some(point)=visual.position(shot, 1, fraction) {
+                if let Some((pose, attached))=artwork.projectile_pose(shot, visual, fraction) {
                     // Preserve the canonical, mutable projectile shape:
                     // real beams extend, rockets rotate and explosions
                     // grow. Only truly shapeless projectiles get a dot.
                     // Host fog has already removed undisclosed shots.
-                    if draw_remote_primary_hull_colored(
-                        pixels, shot, camera, point,
-                        visual.heading_for(shot, 1, fraction), 0xf8d798,
-                    ).is_none() {
-                        circle(pixels,screen(camera,point),2,0xf8d798);
-                    }
+                    let drawn = draw_remote_primary_hull_colored(
+                        pixels, shot, camera, pose.position, pose.rotation_degrees, 0xf8d798,
+                    ).unwrap_or_else(|| {
+                        circle(pixels,screen(camera,pose.position),2,0xf8d798);
+                        true
+                    });
+                    combat_hud_draws[13] += u64::from(drawn && attached);
                 }
             }
         }
@@ -5730,7 +5759,7 @@ pub fn connect_remote_with_trust(
         let mut map_objectives = 0_u64;
         let mut fog_masked = 0_u64;
         let mut fog_textured = 0_u64;
-        let mut combat_hud_draws = [0_u64; 13];
+        let mut combat_hud_draws = [0_u64; 14];
         let hud_started=Instant::now();
         draw(&mut pixels,peer.state.as_ref(),camera,&selected,squad_list_offset,&peer.notice,
             expected_side,mode,patrol_start,&peer.metrics,dialogue_line,
@@ -5983,6 +6012,7 @@ pub fn connect_remote_with_trust(
         peer.metrics.weapon_obstructed_contact_draws += combat_hud_draws[6];
         peer.metrics.destination_marker_draws += combat_hud_draws[7];
         peer.metrics.point_fire_marker_draws += combat_hud_draws[12];
+        peer.metrics.attached_bomb_draws += combat_hud_draws[13];
         peer.metrics.scout_alarm_frames += combat_hud_draws[8];
         peer.metrics.scout_beacon_charge_bar_draws += combat_hud_draws[9];
         peer.metrics.pluto_tutorial_control_highlights += combat_hud_draws[10];
@@ -6365,6 +6395,7 @@ pub fn connect_remote_with_trust(
         "beehive_shrinking_frame_draws":peer.metrics.beehive_shrinking_frame_draws,
         "beehive_final_blast_draws":peer.metrics.beehive_final_blast_draws,
         "projectile_sprite_draws":peer.metrics.projectile_sprite_draws,
+        "attached_bomb_draws":peer.metrics.attached_bomb_draws,
         "tinted_beam_draws":peer.metrics.tinted_beam_draws,
         "asteroid_sprite_draws":peer.metrics.asteroid_sprite_draws,
         "asteroid_piece_sprite_draws":peer.metrics.asteroid_piece_sprite_draws,
