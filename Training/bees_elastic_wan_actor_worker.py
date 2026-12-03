@@ -483,6 +483,15 @@ class ElasticBrokerClient(worker.BrokerClient):
         enriched["env_count"] = self.env_count
         super().register(enriched)
 
+    def capacity_trial(self, session_id: str, operation: str) -> bool:
+        status, _, body = self._request("POST", "/capacity-trial", payload=self._owned_payload({
+            "session_id": session_id, "operation": operation,
+        }))
+        value = json.loads(body.decode("utf-8"))
+        if status != 200 or type(value.get("granted")) is not bool:
+            raise RuntimeError("Invalid capacity trial response.")
+        return value["granted"]
+
     def trajectories(self, payload: Mapping[str, Any]) -> None:
         super().trajectories(self._owned_payload(payload))
 
