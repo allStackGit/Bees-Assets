@@ -5847,6 +5847,7 @@ fn run_import_unity_fleet_history(
         // Older baselines can still be compared using the same projected
         // career data. Leave the original immutable file in place.
         baseline.source = None;
+        if committed.casualty_slots.is_empty() { baseline.casualty_slots.clear(); }
         if committed == baseline { return Ok(()); }
         return Err(invalid("this campaign already has a different Unity fleet baseline").into());
     }
@@ -6708,6 +6709,7 @@ fn plan_campaign_casualty_refills(
         squad_id: i64,
         ship_type: u8,
         offset: Option<[f32; 2]>,
+        inherit_placement: bool,
         position: Vec2,
     }
     let mut recorded = progress.recorded_casualty_slots(side).collect::<Vec<_>>();
@@ -6725,14 +6727,14 @@ fn plan_campaign_casualty_refills(
             let Some(ship) = hulls.get(member) else { continue };
             let Some(id) = ship.fleet_ship_id else { continue };
             if dead.contains(&id) && !progress.casualty_was_refilled(id) &&
-                progress.authored_current_squad(id).is_none_or(|owner| owner == destination) &&
+                progress.casualty_current_squad(id).is_none_or(|owner| owner == destination) &&
                 progress.known_fleet_ship_type(id) == Some(ship.ship_type) &&
                 scene.fleet.get(*member).is_some_and(|hull| hull.has_persistent_fleet_value)
             {
                 authored_casualties.insert(id);
                 slots.push(Vacancy {
                     fleet_ship_id: id, squad_id: destination, ship_type: ship.ship_type,
-                    offset: None, position: ship.motion.position,
+                    offset: None, inherit_placement: true, position: ship.motion.position,
                 });
             }
         }
@@ -6747,6 +6749,8 @@ fn plan_campaign_casualty_refills(
                 slots.push(Vacancy {
                     fleet_ship_id: id, squad_id: destination, ship_type,
                     offset: Some(slot.offset), position,
+                    // Unity stores the absolute slot, including any saved nudge.
+                    inherit_placement: !progress.casualty_slot_is_imported(id),
                 });
             }
         }
@@ -6772,7 +6776,7 @@ fn plan_campaign_casualty_refills(
         refills.push(battle_catalog::CampaignCasualtyRefill {
             fleet_ship_id, casualty_fleet_ship_id: slot.fleet_ship_id,
             destination_saved_squad_id: slot.squad_id, formation_offset: slot.offset,
-            inherit_placement: true, reposition_existing: false,
+            inherit_placement: slot.inherit_placement, reposition_existing: false,
         });
     }
     Ok(refills)

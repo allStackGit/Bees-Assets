@@ -13,7 +13,7 @@ use bees_host::unity_scene_snapshot::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::battle_catalog::BattleCatalog;
+use super::battle_catalog::{BattleCatalog, CampaignCasualtySlot};
 use super::unity_library_progress::{decode_json, read_json, read_json_bytes};
 use super::{invalid, load_native_fleet_edit_scene, resolve};
 
@@ -38,6 +38,8 @@ pub(super) struct FleetBaseline {
     pub owned_hulls: Vec<ImportedHull>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub created_squad_ids: Vec<i64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub casualty_slots: BTreeMap<i64, CampaignCasualtySlot>,
 }
 
 /// The exact fleet and squad files used to build a committed import.
@@ -325,6 +327,8 @@ impl FleetBaseline {
             .collect::<HashMap<_, _>>();
         let live_ships = self.fleet.iter().filter(|ship| ship.dead == 0)
             .map(|ship| ship.id).collect::<HashSet<_>>();
+        let editable_squads = self.squads.iter().filter(|squad| squad.tactics.is_some())
+            .map(|squad| squad.id).collect::<HashSet<_>>();
         if self.campaign_id != campaign || !matches!(self.side, 1 | 2) ||
             self.fleet.len() > MAX_RECORDS || self.squads.len() > MAX_RECORDS ||
             self.assignments.len() > self.fleet.len() || self.owned_hulls.len() > self.fleet.len() ||
@@ -345,6 +349,10 @@ impl FleetBaseline {
                 plan.source_squad <= 0 || plan.target_squad < 0 ||
                 (plan.target_squad != 0 && !squads.contains(&plan.target_squad))) ||
             self.created_squad_ids.iter().any(|id| !created.insert(*id) || !squads.contains(id)) ||
+            self.casualty_slots.iter().any(|(id, slot)|
+                !ships.contains(id) || live_ships.contains(id) ||
+                !editable_squads.contains(&slot.saved_squad_id) ||
+                !slot.offset.iter().all(|coord| (-4096.0..=4096.0).contains(coord))) ||
             self.owned_hulls.iter().any(|hull|
                 assigned.contains(&hull.fleet_id) || !owned.insert(hull.fleet_id) ||
                 saved_classes.get(&hull.fleet_id) != Some(&hull.ship_type) ||
@@ -520,6 +528,7 @@ impl FleetBaseline {
         let mut saved = Vec::new();
         let mut unmatched_placements = 0;
         let mut restored_slots = 0;
+        let mut casualty_slots = BTreeMap::new();
         // Unity derives reserve ownership from absence in every SavedSquad.
         // A dead hull or an ambiguous membership never implies free reserve.
         let mut assignments = if restore_owned {
@@ -551,9 +560,18 @@ impl FleetBaseline {
                     .filter(|owned| assets.by_type(owned.ship_type)
                         .is_some_and(|kind| kind.name == ship.ship_type));
                 if let Some(owned) = verified {
-                    let owns_saved_slot = owned.dead == 0 && deployable &&
+                    let owns_saved_slot = deployable &&
                         memberships.get(&ship.fleet_id).copied().flatten()
                             .is_some_and(|(owner, _)| owner == squad.id);
+                    let offset = [ship.offset.x, ship.offset.y];
+                    if owned.dead == 1 && owns_saved_slot &&
+                        offset.iter().all(|coord| (-4096.0..=4096.0).contains(coord))
+                    {
+                        casualty_slots.insert(ship.fleet_id, CampaignCasualtySlot {
+                            saved_squad_id: squad.id, offset,
+                        });
+                    }
+                    let owns_saved_slot = owns_saved_slot && owned.dead == 0;
                     let source = source_fleet.get(&ship.fleet_id);
                     let mut placed_through_ownership = false;
                     if owns_saved_slot {
@@ -619,7 +637,7 @@ impl FleetBaseline {
         let baseline = Self {
             campaign_id: campaign.clone(), side, source: Some(identity),
             fleet, squads: saved, assignments, opening: None,
-            owned_hulls: owned_hulls.into_values().collect(), created_squad_ids,
+            owned_hulls: owned_hulls.into_values().collect(), created_squad_ids, casualty_slots,
         };
         baseline.validate(campaign)?;
         println!("{}", serde_json::json!({
@@ -631,6 +649,7 @@ impl FleetBaseline {
             "matched_tactics": baseline.squads.iter().filter(|squad| squad.tactics.is_some()).count(),
             "unmatched_placements": unmatched_placements,
             "restored_absolute_slots": restored_slots,
+            "restored_casualty_slots": baseline.casualty_slots.len(),
             "matched_reassignments": baseline.assignments.iter()
                 .filter(|plan| plan.source_squad != plan.target_squad).count(),
             "restored_authored_hulls_in_reserve": baseline.assignments.iter()

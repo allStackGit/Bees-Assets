@@ -707,6 +707,7 @@ struct FleetProgress {
     minerals_mined: u64,
     is_dead: bool,
     casualty_slot: Option<CampaignCasualtySlot>,
+    imported_casualty_slot: bool,
     loss_history_complete: bool,
     combat: NativeFleetCombatStats,
     combat_history_complete: bool,
@@ -810,7 +811,8 @@ impl CampaignProgress<'_> {
                 battles_won: ship.won,
                 minerals_mined: ship.minerals,
                 is_dead: ship.dead == 1,
-                casualty_slot: None,
+                casualty_slot: baseline.casualty_slots.get(&ship.id).copied(),
+                imported_casualty_slot: baseline.casualty_slots.contains_key(&ship.id),
                 loss_history_complete: true,
                 combat_history_complete: true,
                 special_history_complete: ship.fought == 0,
@@ -1101,18 +1103,32 @@ impl CampaignProgress<'_> {
                 return None;
             }
             let slot = ship.casualty_slot?;
-            let current = self.authored_current_squad(id)
-                .or_else(|| self.purchased_ship(id).map(|(_, ship)| ship.saved_squad_id));
+            let current = self.casualty_current_squad(id);
             if current.is_some_and(|squad| squad != slot.saved_squad_id) { return None; }
             Some((id, self.known_fleet_ship_type(id)?, slot))
         })
     }
 
+    pub(super) fn casualty_slot_is_imported(&self, id: i64) -> bool {
+        self.fleet.get(&id).is_some_and(|ship| ship.imported_casualty_slot)
+    }
+
+    pub(super) fn casualty_current_squad(&self, id: i64) -> Option<i64> {
+        // Imported dead acquisitions do not hold a deployable assignment.
+        // Their verified SavedSquad membership still identifies the vacancy.
+        if let Some(slot) = self.fleet.get(&id).filter(|ship| ship.imported_casualty_slot)
+            .and_then(|ship| ship.casualty_slot)
+        {
+            return Some(slot.saved_squad_id);
+        }
+        self.authored_current_squad(id)
+            .or_else(|| self.purchased_ship(id).map(|(_, ship)| ship.saved_squad_id))
+    }
+
     fn valid_casualty_refill(&self, side: i32, kind: Option<u8>, refill: &CampaignCasualtyRefill) -> bool {
         let id = refill.casualty_fleet_ship_id;
         let destination = refill.destination_saved_squad_id;
-        let current_squad = self.authored_current_squad(id)
-            .or_else(|| self.purchased_ship(id).map(|(_, ship)| ship.saved_squad_id));
+        let current_squad = self.casualty_current_squad(id);
         kind.is_some() && destination > 0 && !self.is_retired_saved_squad(destination) &&
             !self.casualty_was_refilled(id) &&
             self.fleet.get(&id).is_some_and(|fleet| fleet.side == side && fleet.is_dead &&
