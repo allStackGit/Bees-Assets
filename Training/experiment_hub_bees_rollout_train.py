@@ -307,12 +307,30 @@ def main(argv=None) -> int:
     episode_root = root / "rollout-logs"
     episode_root.mkdir(mode=0o700, exist_ok=True)
     episode_metrics = EpisodeMetrics(episode_root)
+    throughput_file = root / "actor-throughput.json"
+    os.environ["BEES_TRAINING_THROUGHPUT_FILE"] = str(throughput_file)
 
     def report_episodes():
         # Observational only: a telemetry error must not stop simulation.
         while True:
             try:
                 metrics = episode_metrics.refresh(drain=telemetry_stop.is_set())
+                # Export the actor's real broker counters, not a derived
+                # episode-to-step conversion. Keep gameplay evidence distinct.
+                if (throughput_file.is_file() and not throughput_file.is_symlink()
+                    and throughput_file.stat().st_size <= 262144
+                    and time.time()-throughput_file.stat().st_mtime <= 30):
+                    report = json.loads(throughput_file.read_text(encoding="utf-8"))
+                    for source, metric, unit in (
+                        ("learner_consumed_steps_total","actor_consumed_steps","count"),
+                        ("learner_consumed_steps_per_sec","actor_consumed_steps_per_second","rate"),
+                        ("accepted_steps_total","actor_accepted_steps","count"),
+                        ("accepted_steps_per_sec","actor_accepted_steps_per_second","rate"),
+                    ):
+                        value=report.get(source)
+                        if (type(value) in (int,float) and 0<=value<=10**12
+                            and (unit!="count" or type(value) is int)):
+                            metrics[metric]={"value":value,"unit":unit}
                 if metrics:
                     report = {
                         "schema_version": 1, "source": "hub-metrics-v1",

@@ -594,7 +594,57 @@ function tinyBrainsDesignParameters(parameters) {
 // Validate the persisted capability pin at configuration save and job freeze,
 // not only during placement. A stale Design page must not queue jobs that can
 // never be admitted by a worker supporting the requested PPO overrides.
-function resolveBeesResources(parameters,resources) {
+function medianPositive(values) {
+    const sorted=values.filter(n=>Number.isFinite(n)&&n>0).sort((a,b)=>a-b);
+    if(!sorted.length)return null;
+    const mid=Math.floor(sorted.length/2);
+    return sorted.length%2?sorted[mid]:(sorted[mid-1]+sorted[mid])/2;
+}
+function measuredBeesInference(parameters,resources,history,machineId=null) {
+    if(!parameters.local_collectors)return 'learner';
+    if(parameters.device!=='cuda')return 'cpu';
+    // Compare complete independent jobs using the same game/runtime, PPO
+    // settings, collection population, CPU/RAM budget, and physical host.
+    // Never infer inference speed from GPU utilization percentages.
+    const fields=['worker_payload_sha256','runtime_version','trainer_sha256',
+        'hyperparameters','environment_args','seed','max_steps','checkpoint_interval',
+        'evaluation_profile','evaluation_definition','evaluation_matches','evaluation_seed',
+        'local_collectors','envs','auto_envs','max_policy_lag','wan_actors','batch_inference'];
+    const byHost=new Map();
+    for(const job of history) {
+        const p=job.frozen_parameters||{}, m=job.final_progress?.metrics||{};
+        const mode=p.inference_device;
+        if(job.project_id!=='bees_native'||job.status!=='finished'||
+            job.continuation_of_job_id||!job.assigned_machine_id||
+            machineId&&machineId!==job.assigned_machine_id||
+            !['cpu','learner'].includes(mode)||p.device!=='cuda'||
+            job.resources?.gpu_count!==1||job.resources?.cpus!==resources.cpus||
+            job.resources?.ram_mb!==resources.ram_mb||
+            (resources.gpus?.length&&JSON.stringify(job.resources?.gpus)!==JSON.stringify(resources.gpus))||
+            fields.some(key=>JSON.stringify(p[key]??null)!==JSON.stringify(parameters[key]??null)))
+            continue;
+        const seconds=m.elapsed_training_seconds?.value;
+        const steps=m.training_steps_this_job?.value;
+        if(!Number.isFinite(seconds)||seconds<120||!Number.isFinite(steps)||steps<=0||
+            !(m.ppo_updates_this_job?.value>0))continue;
+        const host=job.assigned_machine_id;
+        if(!byHost.has(host))byHost.set(host,{cpu:[],learner:[]});
+        byHost.get(host)[mode].push(steps/seconds);
+    }
+    const ratios=[];
+    let cpuSeen=false, gpuSeen=false;
+    for(const values of byHost.values()) {
+        const c=medianPositive(values.cpu),g=medianPositive(values.learner);
+        cpuSeen ||= c!==null;gpuSeen ||= g!==null;
+        if(c!==null&&g!==null)ratios.push(g/c);
+    }
+    const relative=medianPositive(ratios);
+    if(relative!==null)return relative>1.05?'learner':'cpu';
+    // Only the explicitly automatic setting explores the unmeasured mode.
+    // On a first run keep inference off the learner's accelerator.
+    return cpuSeen&&!gpuSeen?'learner':'cpu';
+}
+function resolveBeesResources(parameters,resources,history=[],machineId=null) {
     const result={...parameters};
     if(result.local_collectors===-1) {
         // Initial topology is deliberately conservative; the live scaler
@@ -613,7 +663,7 @@ function resolveBeesResources(parameters,resources) {
     }
     if(result.inference_device==='auto')
         result.inference_device=resources.gpu_count===2?'separate':
-            result.local_collectors>0?'cpu':'learner';
+            measuredBeesInference(result,resources,history,machineId);
     return result;
 }
 function validateBeesNativeDefinition(projectId,parameters,resources=null) {
@@ -7489,8 +7539,9 @@ class ExperimentHub {
         const snapshot=this.snapshot();
         if(value?.auto_cpu_actors===true) {
             if(value.confirm_queue!==true||Object.keys(value).some(key=>
-                !['confirm_queue','learner','auto_cpu_actors'].includes(key)))
-                throw Error('Confirm the automatic CPU actor reservation.');
+                !['confirm_queue','learner','auto_cpu_actors','allow_actor_gpus'].includes(key))||
+                (value.allow_actor_gpus!==undefined&&typeof value.allow_actor_gpus!=='boolean'))
+                throw Error('Confirm the automatic actor reservation and permitted GPU use.');
             const selected=next.configurations.find(row=>row.id===value.learner?.configuration_id);
             const parameters=selected?.parameters;
             const owner=snapshot.machines.find(machine=>machine.id===value.learner?.machine_id);
@@ -7522,31 +7573,56 @@ class ExperimentHub {
                 const ram=Math.min(capacity.ram_mb,
                     Number.isSafeInteger(machine.reported_available_ram_mb)
                         ?machine.reported_available_ram_mb:capacity.ram_mb);
-                // Use completed measurements on this exact actor runtime and
-                // machine when available; otherwise keep the conservative
-                // first-run estimate. Do not extrapolate from failed jobs.
+                // Select at most one capacity-owning actor per host. GPU use
+                // requires explicit permission and a qualified native adapter.
                 const prior=snapshot.jobs.filter(job=>job.project_id==='bees_rollout'&&
                     job.assigned_machine_id===machine.id&&['finished','stopped'].includes(job.status)&&
                     job.frozen_parameters?.runtime_version===pin.runtime_version&&
                     job.frozen_parameters?.worker_payload_sha256===pin.worker_payload_sha256&&
-                    job.frozen_parameters?.device==='cpu'&&
                     Number.isSafeInteger(job.frozen_parameters?.envs)&&job.frozen_parameters.envs>0&&
                     job.final_progress?.steps_completed>0);
-                const observed=prior.map(job=>{
-                    const usage=job.final_resource_usage||{};
-                    const peak=Math.max(usage.peak_observed_memory_mb||0,
-                        (usage.peak_job_memory_bytes||0)/1048576);
-                    return peak>0?peak/job.frozen_parameters.envs:null;
-                }).filter(n=>Number.isFinite(n)&&n>0);
-                const perEnv=observed.length?Math.max(256,Math.ceil(Math.max(...observed)*1.25)):2048;
-                const envs=Math.min(64,capacity.cpus,Math.floor((ram-2048)/perEnv));
-                if(envs<1)continue;
-                const resources={cpus:envs,ram_mb:2048+perEnv*envs,gpu_count:0};
-                const placement=resourcePlacements([machine],snapshot.reservations,resources)[0];
-                if(!placement?.capacity_fits||placement.observed_headroom_block)continue;
-                const busy=placement.observed_host_cpu_busy_pct??0;
-                choices.push({score:envs*(1-busy/100),
-                    actor:{machine_id:machine.id,resources,envs,device:'cpu'}});
+                const allowed=['cpu'];
+                if(value.allow_actor_gpus===true&&machine.gpu_projects?.includes('bees_rollout')&&
+                    (machine.agent_platform==='win32'?
+                        pin.cuda_enabled===true&&machine.gpu_inventory_source==='nvidia-smi-v1':
+                        linuxGpuQualificationSupported(machine,1)))
+                    allowed.push('cuda');
+                const options=[];
+                for(const device of allowed) {
+                    const comparable=prior.filter(job=>job.frozen_parameters.device===device);
+                    const observed=comparable.map(job=>{
+                        const usage=job.final_resource_usage||{};
+                        const peak=Math.max(usage.peak_observed_memory_mb||0,
+                            (usage.peak_job_memory_bytes||0)/1048576);
+                        return peak>0?peak/job.frozen_parameters.envs:null;
+                    }).filter(n=>Number.isFinite(n)&&n>0);
+                    const perEnv=observed.length?Math.max(256,Math.ceil(Math.max(...observed)*1.25)):2048;
+                    const envs=Math.min(64,capacity.cpus,Math.floor((ram-2048)/perEnv));
+                    if(envs<1)continue;
+                    const resources={cpus:envs,ram_mb:2048+perEnv*envs,gpu_count:device==='cuda'?1:0};
+                    const placement=resourcePlacements([machine],snapshot.reservations,resources)[0];
+                    if(!placement?.capacity_fits||placement.observed_headroom_block)continue;
+                    const usefulPerEnv=medianPositive(comparable.map(job=>{
+                        const m=job.final_progress?.metrics||{};
+                        const rate=m.actor_consumed_steps_per_second?.value;
+                        return Number.isFinite(rate)&&rate>0?rate/job.frozen_parameters.envs:null;
+                    }));
+                    const busy=placement.observed_host_cpu_busy_pct??0;
+                    options.push({score:envs*(1-busy/100),usefulPerEnv,
+                        actor:{machine_id:machine.id,resources,envs,device}});
+                }
+                if(!options.length)continue;
+                const cpu=options.find(o=>o.actor.device==='cpu');
+                const gpu=options.find(o=>o.actor.device==='cuda');
+                let chosen=cpu||gpu;
+                // First qualified GPU trial is permitted only by the opt-in.
+                // Afterwards compare measured learner-consumed rates rather
+                // than preferring GPU execution just because it is available.
+                if(gpu&&(!cpu||gpu.usefulPerEnv===null||
+                    cpu.usefulPerEnv!==null&&gpu.usefulPerEnv*gpu.actor.envs>
+                        cpu.usefulPerEnv*cpu.actor.envs*1.05))chosen=gpu;
+                if(cpu&&gpu&&cpu.usefulPerEnv===null&&gpu.usefulPerEnv!==null)chosen=cpu;
+                choices.push(chosen);
             }
             choices.sort((a,b)=>b.score-a.score||b.actor.envs-a.actor.envs||
                 a.actor.machine_id.localeCompare(b.actor.machine_id));
@@ -7616,7 +7692,8 @@ class ExperimentHub {
             (configRow.parameters?.wan_actors??0)!==value.actors.length)
             throw Error('Saved Bees native learner must request exactly the selected number of WAN actor machines.');
         const learnerBudget=resourceRequest(value.learner.resources);
-        const resolvedLearner=resolveBeesResources({...configRow.parameters,...learnerOverrides},learnerBudget);
+        const resolvedLearner=resolveBeesResources({...configRow.parameters,...learnerOverrides},
+            learnerBudget,next.jobs,owner.id);
         if(!supportsJobRuntime(owner,{
             project_id:'bees_native',frozen_parameters:resolvedLearner,resources:learnerBudget,
         })||!owner.design_catalog?.bees_native?.wan_key_fingerprint)
@@ -8967,7 +9044,8 @@ class ExperimentHub {
             for(const candidate of jobs) {
                 const budget=resourceRequest(value.resources);
                 const parameters=resolveBeesResources(
-                    {...selected.parameters,...beesWinnerOptimizer(candidate,value)},budget);
+                    {...selected.parameters,...beesWinnerOptimizer(candidate,value)},budget,
+                    this.state.jobs,candidate.assigned_machine_id);
                 validateBeesNativeDefinition('bees_native',parameters,budget);
                 validateBeesContinuation(candidate,parameters);
                 if(reuseWan) {
@@ -9086,7 +9164,8 @@ class ExperimentHub {
             frozen.training_stage='full_multiplayer';
         requireCourierTrainingPin(project.id,frozen);
         const resources = resourceRequest(value.resources);
-        if(project.id==='bees_native')Object.assign(frozen,resolveBeesResources(frozen,resources));
+        if(project.id==='bees_native')Object.assign(frozen,resolveBeesResources(frozen,resources,
+            next.jobs,value.machine_id??null));
         validateBeesNativeDefinition(project.id,frozen,resources);
         validateBeesFinalEvaluation(project.id,frozen,selected);
         if(project.id==='bees_native'&&frozen.wan_actors>0&&

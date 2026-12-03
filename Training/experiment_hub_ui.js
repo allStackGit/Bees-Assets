@@ -1791,7 +1791,8 @@ document.addEventListener('DOMContentLoaded', () => {
             '<div id="hub-bees-wan-actors"></div>'+
             '<div class="hub-controls"><button type="button" id="hub-bees-wan-add">Add remote actor</button>'+
             '<button type="button" id="hub-bees-wan-reserve">Reserve Bees WAN group</button>'+
-            '<button type="button" id="hub-bees-wan-auto">Auto-reserve CPU actors</button></div>'+
+            '<button type="button" id="hub-bees-wan-auto">Auto-reserve actors</button>'+
+            '<label><input type="checkbox" id="hub-bees-wan-auto-gpus"> Allow qualified remote GPUs</label></div>'+
             '<p id="hub-bees-wan-result" class="hub-notice" role="status"></p>';
         $('hub-resource-bundle-rows').parentElement.insertAdjacentElement('beforebegin',panel);
         $('hub-bees-wan-add').addEventListener('click',()=>{
@@ -1804,9 +1805,10 @@ document.addEventListener('DOMContentLoaded', () => {
                 const machine_id=$('hub-bees-wan-learner').value;
                 if(!config||!machine_id)throw Error('Select a saved WAN learner and machine.');
                 if(!confirm('Automatically select and reserve '+config.parameters.wan_actors+
-                    ' compatible CPU actor machines using their available resources? No jobs will start.'))return;
+                    ' compatible actor machines using their available resources and the selected GPU permission? No jobs will start.'))return;
                 const result=await action('hub/distributed/bees',{
                     confirm_queue:true,auto_cpu_actors:true,
+                    allow_actor_gpus:$('hub-bees-wan-auto-gpus').checked,
                     learner:{configuration_id:config.id,expected_revision:config.revision,machine_id,
                         resources:{cpus:Number($('hub-bees-wan-learner-cpus').value),
                             ram_mb:Number($('hub-bees-wan-learner-ram').value),
