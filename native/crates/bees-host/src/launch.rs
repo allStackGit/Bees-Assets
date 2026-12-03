@@ -4731,7 +4731,7 @@ fn launch_catalog_battle(
     let _writer = battle_catalog::CampaignWriterLease::acquire(output_root)?;
     // Reconstruct progress after obtaining exclusive ownership so a menu
     // cannot launch a stale roster if another client edited the account.
-    let progress = catalog.load_progress(output_root)?;
+    let mut progress = catalog.load_progress(output_root)?;
     let config = resolve(catalog_root, entry.config_for(&progress));
     let fish_tank_unlock_path = if entry.mission.is_some() &&
         (interactive || env::var_os("BEES_NATIVE_REMOTE_LISTEN").is_some()) &&
@@ -4830,6 +4830,7 @@ fn launch_catalog_battle(
             mission.fish_tank_unlock_path = fish_tank_unlock_path.as_deref();
             run_session(&prior.source_config, interactive, interactive,
                 Some(output.clone()), None, None, Some(mission))?;
+            refill_reserve_after_battle(catalog, catalog_root, output_root, chosen, &output);
             return Ok(Some(output));
         }
     }
@@ -4865,6 +4866,17 @@ fn launch_catalog_battle(
             run_session(&start.source_config, interactive, interactive,
                 Some(output.clone()), None, None, None)?;
             return Ok(Some(output));
+        }
+    }
+    // A process can exit after the battle receipt but before replenishing
+    // reserve hulls. Recheck under the writer before freezing a new roster.
+    if let Some(mission) = entry.mission.as_ref().filter(|mission|
+        mission.persist_fleet_losses && !matches!(mode, CatalogBattleMode::ListDeployment))
+    {
+        match refill_campaign_from_reserve(catalog, catalog_root, output_root, &progress, mission.player_side) {
+            Ok(true) => progress = catalog.load_progress(output_root)?,
+            Ok(false) => (),
+            Err(error) => eprintln!("Could not refill campaign vacancies from reserve: {error}"),
         }
     }
     let enemy_lost = entry.mission.as_ref()
@@ -5095,6 +5107,9 @@ fn launch_catalog_battle(
         fs::File::open(path.parent().expect("campaign battle parent"))?.sync_all()?;
     }
     run_session(&config, interactive, interactive, Some(output.clone()), None, None, mission)?;
+    if let Some(mission) = &entry.mission {
+        refill_reserve_after_battle(catalog, catalog_root, output_root, mission, &output);
+    }
     Ok(Some(output))
 }
 
@@ -6675,6 +6690,12 @@ fn plan_campaign_casualty_refills(
     replacements: &[(i64, u8, Option<i64>)], dead: &HashSet<i64>,
 ) -> Result<Vec<battle_catalog::CampaignCasualtyRefill>, Box<dyn Error>> {
     if replacements.is_empty() || dead.is_empty() { return Ok(Vec::new()); }
+    let classes = replacements.iter().map(|&(_, kind, _)| kind).collect::<HashSet<_>>();
+    if !dead.iter().any(|&id| !progress.casualty_was_refilled(id) &&
+        progress.known_fleet_ship_type(id).is_some_and(|kind| classes.contains(&kind)))
+    {
+        return Ok(Vec::new());
+    }
     let mut playable = catalog.battles.iter().filter(|battle|
         battle.mission.as_ref().is_some_and(|mission|
             mission.player_side == side && mission.persist_fleet_losses && mission.unlocked(progress)));
@@ -6758,7 +6779,7 @@ fn plan_campaign_casualty_refills(
     slots.retain(|slot| !occupied.iter().any(|&position|
         (position - slot.position).length_squared() < 0.01));
     if slots.is_empty() { return Ok(Vec::new()); }
-    if retiring.is_some() {
+    if replacements.iter().any(|&(_, _, squad)| squad.is_none()) {
         let common_destinations = authored_menu_fleet(catalog, root, progress).destinations.into_iter()
             .filter_map(|(owner, id)| (owner == side).then_some(id)).collect::<HashSet<_>>();
         slots.retain(|slot| common_destinations.contains(&slot.squad_id));
@@ -6780,6 +6801,81 @@ fn plan_campaign_casualty_refills(
         });
     }
     Ok(refills)
+}
+
+/// Unity fulfils outstanding vacancies after settling a campaign battle.
+/// The terminal outcome is already durable. A failed refill can be retried
+/// at the next launch without replaying that battle or duplicating any hull.
+fn refill_reserve_after_battle(
+    catalog: &battle_catalog::BattleCatalog, root: &Path, output_root: &Path,
+    mission: &battle_catalog::Mission, run: &Path,
+) {
+    if !mission.persist_fleet_losses { return; }
+    let refill = || -> Result<(), Box<dyn Error>> {
+        let summary: Value = serde_json::from_reader(fs::File::open(run.join("rollout-summary.json"))?)?;
+        if summary["kind"] == "run_final" && summary["user_closed"] == false &&
+            summary["failed_window"].is_null() && summary["cleanup_errors"] == json!([]) &&
+            summary["campaign_outcome"]["mission_id"] == mission.id.as_str()
+        {
+            let progress = catalog.load_progress(output_root)?;
+            refill_campaign_from_reserve(catalog, root, output_root, &progress, mission.player_side)?;
+        }
+        Ok(())
+    };
+    if let Err(error) = refill() {
+        eprintln!("Could not refill campaign vacancies after the completed battle: {error}");
+    }
+}
+
+fn refill_campaign_from_reserve(
+    catalog: &battle_catalog::BattleCatalog, root: &Path, output: &Path,
+    progress: &battle_catalog::CampaignProgress<'_>, side: i32,
+) -> Result<bool, Box<dyn Error>> {
+    let mut purchases = progress.purchases_for_side(side);
+    let mut authored = progress.authored_roster_for_side(side);
+    if !purchases.iter().any(|ship| ship.saved_squad_id == 0) &&
+        !authored.iter().any(|&(_, _, squad)| squad == 0)
+    {
+        return Ok(false);
+    }
+    let started = Instant::now();
+    let dead = progress.lost_player_fleet_ids(side)?;
+    let mut replacements = purchases.iter().filter(|ship| ship.saved_squad_id == 0)
+        .map(|ship| (ship.fleet_ship_id, ship.ship_type, None))
+        .chain(authored.iter().filter(|&&(_, _, squad)| squad == 0).filter_map(|&(id, _, _)|
+            progress.known_fleet_ship_type(id).map(|kind| (id, kind, None))))
+        .filter(|(id, _, _)| !dead.contains(id)).collect::<Vec<_>>();
+    replacements.sort_unstable_by_key(|&(id, _, _)| id);
+    let mut refills = plan_campaign_casualty_refills(
+        catalog, root, progress, side, None, &replacements, &dead,
+    )?;
+    if refills.is_empty() { return Ok(false); }
+    for refill in &mut refills {
+        refill.reposition_existing = progress.authored_current_squad(refill.fleet_ship_id) == Some(0);
+    }
+    let destinations = refills.iter().map(|refill|
+        (refill.fleet_ship_id, refill.destination_saved_squad_id)).collect::<HashMap<_, _>>();
+    for ship in &mut purchases {
+        if let Some(&destination) = destinations.get(&ship.fleet_ship_id) {
+            ship.saved_squad_id = destination;
+        }
+    }
+    for (id, _, squad) in &mut authored {
+        if let Some(&destination) = destinations.get(id) {
+            *squad = destination;
+        }
+    }
+    preflight_native_fleet_edit_with_squads_and_tactics(
+        catalog, root, progress, side, &purchases, &authored, 0, &[], &[], &refills,
+    )?;
+    let count = refills.len();
+    catalog.refill_from_reserve(progress, output, side, refills)?;
+    println!("{}", json!({
+        "kind": "native_campaign_reserve_refilled",
+        "campaign_id": catalog.campaign_id, "player_side": side,
+        "casualty_slots_refilled": count, "wall_seconds": started.elapsed().as_secs_f64(),
+    }));
+    Ok(true)
 }
 
 fn run_retire_saved_squad(

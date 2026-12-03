@@ -466,6 +466,7 @@ enum CampaignSequencedEdit {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         refills: Vec<CampaignCasualtyRefill>,
     },
+    ReserveRefills { side: i32, refills: Vec<CampaignCasualtyRefill> },
     AuthoredAssignment(CampaignAuthoredAssignment),
     Tactics(CampaignTacticsEdit),
     SquadName(CampaignSquadNameEdit),
@@ -1160,6 +1161,24 @@ impl CampaignProgress<'_> {
             }
         }
         Ok(())
+    }
+
+    fn reserve_replacement_type(&self, side: i32, id: i64) -> Option<u8> {
+        let in_reserve = self.authored_roster.get(&id).is_some_and(|owner|
+            owner.side == side && owner.current_saved_squad_id == 0) ||
+            self.purchased_ship(id).is_some_and(|(owner, ship)|
+                owner == side && ship.saved_squad_id == 0);
+        in_reserve.then(|| self.known_fleet_ship_type(id)).flatten()
+    }
+
+    fn validate_reserve_refills(&self, side: i32, refills: &[CampaignCasualtyRefill]) -> io::Result<()> {
+        if !matches!(side, 1 | 2) || refills.is_empty() || refills.len() > 32768 {
+            return Err(invalid("invalid automatic reserve refill"));
+        }
+        self.validate_refills(side, refills, refills.iter().map(|refill| (
+            refill.fleet_ship_id, refill.destination_saved_squad_id,
+            self.reserve_replacement_type(side, refill.fleet_ship_id),
+        )))
     }
 
     fn record_casualty_refills(&mut self, side: i32, refills: Vec<CampaignCasualtyRefill>) {
@@ -1867,6 +1886,20 @@ impl BattleCatalog {
         })
     }
 
+    pub(super) fn refill_from_reserve(
+        &self, progress: &CampaignProgress<'_>, output: &Path,
+        side: i32, refills: Vec<CampaignCasualtyRefill>,
+    ) -> io::Result<()> {
+        let campaign = self.campaign_id.as_deref()
+            .ok_or_else(|| invalid("reserve refills require a native campaign"))?;
+        let lost = progress.lost_player_fleet_ids(side)?;
+        if refills.iter().any(|refill| lost.contains(&refill.fleet_ship_id)) {
+            return Err(invalid("reserve refills require surviving FleetShips"));
+        }
+        progress.validate_reserve_refills(side, &refills)?;
+        commit_sequenced_edit(output, campaign, CampaignSequencedEdit::ReserveRefills { side, refills })
+    }
+
     /// One immutable career rename. Caller verifies the source squad
     /// against the selected playable missions before committing.
     pub fn name_saved_squad(
@@ -2258,6 +2291,7 @@ impl BattleCatalog {
             CampaignSequencedEdit::Transfer(row) => row.campaign_id == campaign,
             CampaignSequencedEdit::BatchTransfer { .. } => true,
             CampaignSequencedEdit::BatchAuthoredAssignments { .. } => true,
+            CampaignSequencedEdit::ReserveRefills { .. } => true,
             CampaignSequencedEdit::AuthoredAssignment(row) => row.campaign_id == campaign,
             CampaignSequencedEdit::Tactics(row) => row.campaign_id == campaign,
             CampaignSequencedEdit::SquadName(row) => row.campaign_id == campaign,
@@ -2568,6 +2602,30 @@ impl BattleCatalog {
                 progress.authored_transfer_count = progress.authored_transfer_count
                     .checked_add(seen.len() as u64)
                     .ok_or_else(|| invalid("authored squad edit counter overflow"))?;
+            }
+            CampaignSequencedEdit::ReserveRefills { side, refills } => {
+                progress.validate_reserve_refills(side, &refills)?;
+                let destinations = refills.iter().map(|refill|
+                    (refill.fleet_ship_id, refill.destination_saved_squad_id)).collect::<HashMap<_, _>>();
+                let mut purchased = 0u64;
+                let mut authored = 0u64;
+                for (_, ship) in &mut progress.purchases {
+                    if let Some(&destination) = destinations.get(&ship.fleet_ship_id) {
+                        ship.saved_squad_id = destination;
+                        purchased += 1;
+                    }
+                }
+                for (id, ship) in &mut progress.authored_roster {
+                    if let Some(&destination) = destinations.get(id) {
+                        ship.current_saved_squad_id = destination;
+                        authored += 1;
+                    }
+                }
+                progress.transfer_count = progress.transfer_count.checked_add(purchased)
+                    .ok_or_else(|| invalid("reserve transfer count overflow"))?;
+                progress.authored_transfer_count = progress.authored_transfer_count.checked_add(authored)
+                    .ok_or_else(|| invalid("original reserve transfer count overflow"))?;
+                progress.record_casualty_refills(side, refills);
             }
             CampaignSequencedEdit::AuthoredAssignment(edit) => {
                 if !matches!(edit.player_side, 1 | 2) ||
