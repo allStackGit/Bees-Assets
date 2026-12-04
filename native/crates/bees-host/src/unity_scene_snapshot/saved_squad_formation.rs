@@ -369,18 +369,19 @@ impl NativePhysicalScene {
             for ((&id, original), slot) in squad.members.iter()
                 .zip(originals.into_iter()).zip(slots)
             {
-                // A copied Carrier's children belong to the parent move.
-                // They may share its FleetShip ID but own no copied slot.
-                if formation.seek_clear_deployment && !self.fleet.get(id)
-                    .is_some_and(|hull| hull.has_persistent_fleet_value)
+                let ship = self.entities.iter().find_map(|entity| match entity {
+                    NativeAuthoredEntity::Ship(ship) if ship.entity_id == id => Some(ship),
+                    _ => None,
+                }).ok_or(invalid("formation source squad contains a missing physical ship"))?;
+                // A Carrier's free children already move with the parent.
+                // A shared FleetShip ID never gives a child its own edit.
+                if Self::authored_carrier_parent(ship).is_some() ||
+                    (formation.seek_clear_deployment && !self.fleet.get(id)
+                        .is_some_and(|hull| hull.has_persistent_fleet_value))
                 {
                     continue;
                 }
-                let fleet_id = self.entities.iter().find_map(|entity| match entity {
-                    NativeAuthoredEntity::Ship(ship) if ship.entity_id == id => ship.fleet_ship_id,
-                    _ => None,
-                });
-                let custom = fleet_id.and_then(|key| overrides.get(&key)).copied();
+                let custom = ship.fleet_ship_id.and_then(|key| overrides.get(&key)).copied();
                 // An authored slot carries the real movement offset. Use
                 // it to recover the anchor from the current physical pose
                 // even after a purchase or transfer has placed the hull.
@@ -425,9 +426,7 @@ impl NativePhysicalScene {
                     {
                         return Err(invalid("formation moves a physical ship through two owners"));
                     }
-                    if formation.seek_clear_deployment {
-                        family_owners.insert(family_id, id);
-                    }
+                    family_owners.insert(family_id, id);
                 }
                 if !authored || custom.is_some() { offsets.insert(id, offset); }
             }
