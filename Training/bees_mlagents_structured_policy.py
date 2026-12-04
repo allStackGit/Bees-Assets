@@ -165,33 +165,33 @@ def reset_training_packed_entity_scope(token) -> None:
     _TRAINING_PACKED_ENTITY_SCOPE.reset(token)
 
 
-def _packed_training_indices(
+def _packed_training_slots(
     name: str,
     batch_size: int,
     slot_count: int,
     device,
 ):
     if torch.onnx.is_in_onnx_export():
-        return None
+        return None, False
     plan = _TRAINING_PACKED_ENTITY_PLAN.get()
     if not isinstance(plan, Mapping):
-        return None
+        return None, False
     scoped = plan.get(_TRAINING_PACKED_ENTITY_SCOPE.get())
     if isinstance(scoped, Mapping):
         plan = scoped
     entry = plan.get(name)
     if not isinstance(entry, Mapping):
-        return None
+        return None, False
     if int(entry.get("batch_size", -1)) != int(batch_size):
-        return None
+        return None, False
     if int(entry.get("slot_count", -1)) != int(slot_count):
-        return None
+        return None, False
     active = entry.get("active")
     if not isinstance(active, torch.Tensor):
-        return None
+        return None, False
     if active.device != device:
         active = active.to(device=device, non_blocking=True)
-    return active.to(dtype=torch.long)
+    return active.to(dtype=torch.long), bool(entry.get("single_occupied", False))
 
 
 def _slot_limit(name: str, full_count: int) -> int:
@@ -427,6 +427,8 @@ class _MaskedAttentionPool(nn.Module):
         flat_indices: torch.Tensor,
         slot_count: int,
         presence: torch.Tensor,
+        *,
+        single_occupied: bool = False,
     ) -> torch.Tensor:
         """Exact masked attention over only occupied rows."""
 
@@ -454,6 +456,17 @@ class _MaskedAttentionPool(nn.Module):
             / self.scale
         )
         masked_scores = scores + (1.0 - mask) * -10000.0
+
+        if slot_count == 1 or single_occupied:
+            # CPU packing guarantees unique output rows. Preserve the
+            # detached maximum and denominator clamp (including fractional
+            # presence and score gradients), but avoid segmented reductions.
+            exponentials = torch.exp(masked_scores - masked_scores.detach()) * mask
+            weighted = (entities * exponentials.unsqueeze(1)
+                        / exponentials.clamp_min(1.0e-6).unsqueeze(1))
+            return entities.new_zeros(
+                (batch_size, entities.shape[1])
+            ).index_copy_(0, rows, weighted)
 
         maxima = masked_scores.new_full(
             (batch_size,),
@@ -1292,7 +1305,7 @@ class BeesStructuredObservationEncoder(nn.Module):
             ALLY_START : ALLY_START + ALLY_COUNT * ALLY_SIZE,
         ].reshape(-1, ALLY_COUNT, ALLY_SIZE)[:, :ally_count, :]
         ally_norm = ally_raw
-        ally_active = _packed_training_indices(
+        ally_active, ally_single = _packed_training_slots(
             "allies",
             raw.shape[0],
             ally_count,
@@ -1305,7 +1318,7 @@ class BeesStructuredObservationEncoder(nn.Module):
             ENEMY_START : ENEMY_START + ENEMY_COUNT * ENEMY_SIZE,
         ].reshape(-1, ENEMY_COUNT, ENEMY_SIZE)[:, :enemy_count, :]
         enemy_norm = enemy_raw
-        enemy_active = _packed_training_indices(
+        enemy_active, enemy_single = _packed_training_slots(
             "enemies",
             raw.shape[0],
             enemy_count,
@@ -1323,7 +1336,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                 0.0,
                 1.0,
             )
-            parent_active = _packed_training_indices(
+            parent_active, _ = _packed_training_slots(
                 "parent", batch_size, 1, raw.device
             )
             if parent_active is None:
@@ -1405,6 +1418,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                 ally_active,
                 ally_count,
                 ally_presence,
+                single_occupied=ally_single,
             )
             offset += ally_size
 
@@ -1420,6 +1434,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                 enemy_active,
                 enemy_count,
                 enemy_presence,
+                single_occupied=enemy_single,
             )
         else:
             parent = self._encode_entities(
@@ -1441,6 +1456,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                     ally_active,
                     ally_count,
                     ally_presence,
+                    single_occupied=ally_single,
                 )
             else:
                 ally_embedding, ally_presence = self._encode_allies(
@@ -1467,6 +1483,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                     enemy_active,
                     enemy_count,
                     enemy_presence,
+                    single_occupied=enemy_single,
                 )
             else:
                 enemy_embedding = self._encode_entities(
@@ -1507,7 +1524,7 @@ class BeesStructuredObservationEncoder(nn.Module):
             MINING_START : MINING_START + MINING_COUNT * MINING_SIZE,
         ].reshape(-1, MINING_COUNT, MINING_SIZE)[:, :mining_count, :]
         mining_norm = mining_raw
-        mining_active = _packed_training_indices(
+        mining_active, mining_single = _packed_training_slots(
             "mining",
             raw.shape[0],
             mining_count,
@@ -1529,6 +1546,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                 mining_active,
                 mining_count,
                 mining_presence,
+                single_occupied=mining_single,
             )
         else:
             mining_entities, mining_presence = self._encode_set(
@@ -1550,7 +1568,7 @@ class BeesStructuredObservationEncoder(nn.Module):
             MAP_OBJECT_START + MAP_OBJECT_COUNT * MAP_OBJECT_SIZE,
         ].reshape(-1, MAP_OBJECT_COUNT, MAP_OBJECT_SIZE)[:, :map_count, :]
         map_norm = map_raw
-        map_active = _packed_training_indices(
+        map_active, map_single = _packed_training_slots(
             "map_objects",
             raw.shape[0],
             map_count,
@@ -1572,6 +1590,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                 map_active,
                 map_count,
                 map_presence,
+                single_occupied=map_single,
             )
         else:
             map_entities, map_presence = self._encode_set(
@@ -1596,7 +1615,7 @@ class BeesStructuredObservationEncoder(nn.Module):
             COLLISION_START + COLLISION_COUNT * COLLISION_SIZE,
         ].reshape(-1, COLLISION_COUNT, COLLISION_SIZE)[:, :collision_count, :]
         collision_norm = collision_raw
-        collision_active = _packed_training_indices(
+        collision_active, collision_single = _packed_training_slots(
             "collisions",
             raw.shape[0],
             collision_count,
@@ -1618,6 +1637,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                 collision_active,
                 collision_count,
                 collision_presence,
+                single_occupied=collision_single,
             )
         else:
             collision_entities, collision_presence = self._encode_set(
