@@ -82,6 +82,7 @@ class ElasticActorSession(worker.ActorSession):
             # Optimizer-visible capacity must not move until Exeter has accepted the
             # corresponding worker range. Local downscale can lead this value while
             # pre-downscale trajectory uploads finish.
+            "actor_id": int(self.actor_id),
             "env_count": int(self._registered_env_count),
             "local_env_count": int(self.env_count),
             "resize_in_progress": bool(self._pending_scale_up is not None or
