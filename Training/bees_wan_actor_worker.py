@@ -890,6 +890,7 @@ class BrokerClient:
         # Every uploader thread owns its own persistent connection. State/control
         # long polls use their independent urllib connections.
         self._upload_connections = threading.local()
+        self._raw_trajectory_upload = False
         self.token = token
         self.timeout = timeout
         self._traffic_enabled = os.environ.get("BEES_DIAGNOSTICS_NETWORK", "1") != "0"
@@ -1027,7 +1028,10 @@ class BrokerClient:
         query: Optional[Mapping[str, object]] = None,
         payload: Any = None,
         encoded_upload: Optional[bytes] = None,
+        raw_upload: bool = False,
     ) -> Tuple[int, Mapping[str, str], bytes]:
+        if raw_upload and encoded_upload is None:
+            raise ValueError("Raw upload requires an encoded trajectory body.")
         if encoded_upload is not None and (path != "/trajectories" or payload is not None):
             raise ValueError("Encoded body is only valid for trajectory uploads.")
         if query:
@@ -1045,6 +1049,8 @@ class BrokerClient:
             "Authorization": "Bearer " + self.token,
             "Content-Type": "application/octet-stream",
         }
+        if raw_upload:
+            headers["X-Bees-Trajectory-Encoding"] = "raw"
         if profiler is not None:
             headers["X-Bees-Upload-Diagnostics"] = "1"
             profiler.observe_upload_payload(len(body) if body is not None else 0)
@@ -1140,6 +1146,11 @@ class BrokerClient:
         value = wan.decode_payload(body)
         if not isinstance(value, Mapping):
             raise RuntimeError("WAN broker session payload is malformed")
+        self._raw_trajectory_upload = (
+            self._host in ("127.0.0.1", "localhost", "::1")
+            and os.environ.get("BEES_LOCAL_TRAJECTORY_UPLOAD") == "1"
+            and value.get("raw_trajectory_upload") is True
+        )
         return value
 
     def state(
@@ -1217,17 +1228,19 @@ class BrokerClient:
         # traversal and compression of tens of MiB of observations.
         cached = getattr(self._upload_connections, "encoded_cohort", None)
         if cached is not None and cached[0] is payload:
-            body = cached[1]
+            body, raw = cached[1:]
         else:
             self._upload_connections.encoded_cohort = None
             started = time.perf_counter()
-            body = wan.encode_payload(self._trajectory_payload(payload))
+            body, raw = wan.encode_trajectory_upload(
+                self._trajectory_payload(payload), allow_raw=self._raw_trajectory_upload
+            )
             profiler = getattr(self, "_rollout_profiler", None)
             if profiler is not None:
                 profiler.observe("upload_encode", time.perf_counter() - started)
-            self._upload_connections.encoded_cohort = (payload, body)
+            self._upload_connections.encoded_cohort = (payload, body, raw)
         try:
-            self._request("POST", "/trajectories", encoded_upload=body)
+            self._request("POST", "/trajectories", encoded_upload=body, raw_upload=raw)
         except (BrokerBackpressure, BrokerUnavailable):
             raise
         except BaseException:
