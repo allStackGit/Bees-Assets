@@ -4388,6 +4388,136 @@ def _poca_prepare_parallel_max_agents(optimizer, groupmate_counts) -> None:
         current.copy_(torch.maximum(current, candidate))
 
 
+def _poca_dual_device_forward(
+    optimizer, current_obs, actions, act_masks, groupmate_obs, groupmate_actions, cached, share,
+):
+    """Differentiable second-device shard, with one full-minibatch loss on GPU 0.
+
+    Functional parameter copies connect the second forward to the original
+    parameters through autograd. No second optimizer, stale model, local loss
+    reduction, or independently updated critic normalizer is introduced.
+    """
+    from mlagents.torch_utils import torch
+    from mlagents.trainers.torch_entities.agent_action import AgentAction
+    from mlagents.trainers.torch_entities.action_log_probs import ActionLogProbs
+    from bees_mlagents_structured_policy import (
+        set_training_faction_rows, reset_training_faction_rows,
+        set_training_packed_entity_plan, reset_training_packed_entity_plan,
+    )
+
+    primary = current_obs[0].device
+    secondary = torch.device("cuda", 1)
+    size = int(current_obs[0].shape[0])
+    split = size - max(1, min(size - 1, size * share // 100))
+    if primary != torch.device("cuda", 0) or split <= 0:
+        raise RuntimeError("Invalid two-device PPO minibatch placement.")
+
+    class Shard(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.actor = optimizer.policy.actor
+            self.critic = optimizer.critic
+
+        def forward(self, observations, action, masks, group, group_actions):
+            actor = self.actor.get_stats(observations, action, masks=masks,
+                                         memories=[], sequence_length=1)
+            values, _ = self.critic.critic_pass(
+                [observations] + group, memories=[], sequence_length=1)
+            baselines, _ = self.critic.baseline(
+                observations, (group, group_actions), memories=[], sequence_length=1)
+            return actor["log_probs"], actor["entropy"], values, baselines
+
+    shard = Shard()
+    # Both critic passes see the same set of present agents. Advance the
+    # shared normalization maximum using the complete logical minibatch,
+    # exactly once before either shard evaluates it.
+    body = optimizer.critic.network_body
+    with torch.no_grad():
+        mask = body._get_masks_from_nans([current_obs] + groupmate_obs)
+        maximum = torch.sum(1 - mask, dim=1).max().to(body._current_max_agents)
+        body._current_max_agents.copy_(torch.maximum(body._current_max_agents, maximum))
+
+    valid_rows = _POCA_GROUP_BATCH_STATE.valid_rows
+    encoded_cache = _POCA_GROUP_BATCH_STATE.encoded_cache
+    frozen = getattr(_POCA_GROUP_BATCH_STATE, "freeze_max_agents", False)
+    dimension_mask = _POLICY_DIMENSION_MASK_STATE.mask
+    faction_rows = cached["faction_rows"]
+
+    def run(start, end, device, secondary_shard):
+        def move(value):
+            return value[start:end].to(device=device, non_blocking=True)
+
+        def move_action(value):
+            return AgentAction(
+                None if value.continuous_tensor is None else move(value.continuous_tensor),
+                None if value.discrete_list is None else [move(t) for t in value.discrete_list],
+            )
+
+        # Explicit device context also covers vendor operations that allocate
+        # implicit tensors. All per-minibatch metadata must refer to this shard.
+        with torch.cuda.device(device), torch.device(device):
+            _POCA_GROUP_BATCH_STATE.valid_rows = (
+                [_poca_remap_rows(rows, start, end) for rows in valid_rows]
+                if valid_rows is not None else None)
+            _POCA_GROUP_BATCH_STATE.encoded_cache = {}
+            _POCA_GROUP_BATCH_STATE.freeze_max_agents = True
+            _POLICY_DIMENSION_MASK_STATE.mask = (
+                None if dimension_mask is None else move(dimension_mask))
+            faction = set_training_faction_rows(_poca_shard_faction_rows(faction_rows, start, end))
+            packed = set_training_packed_entity_plan(None)
+            try:
+                args = ([move(t) for t in current_obs], move_action(actions), move(act_masks),
+                        [[move(t) for t in member] for member in groupmate_obs],
+                        [move_action(a) for a in groupmate_actions])
+                if secondary_shard:
+                    # Copy differentiably, not through state_dict/load_weights.
+                    # functional_call restores authoritative parameters even
+                    # if a forward raises; registered buffers remain private.
+                    state = {name: p.to(device=device, non_blocking=True)
+                             for name, p in shard.named_parameters()}
+                    state.update({name: b.to(device=device, non_blocking=True)
+                                  for name, b in shard.named_buffers()})
+                    return torch.func.functional_call(shard, state, args)
+                return shard(*args)
+            finally:
+                reset_training_packed_entity_plan(packed)
+                reset_training_faction_rows(faction)
+
+    try:
+        # Queue the smaller device shard first. Its device kernels can run
+        # concurrently while the main GPU submits the remaining rows.
+        right = run(split, size, secondary, True)
+        left = run(0, split, primary, False)
+
+        def join(a, b):
+            if a is None and b is None:
+                return None
+            if a is None or b is None:
+                raise RuntimeError("POCA shard output schema differs.")
+            return torch.cat((a, b.to(primary, non_blocking=True)), dim=0)
+
+        def join_list(a, b):
+            if a is None and b is None:
+                return None
+            if a is None or b is None or len(a) != len(b):
+                raise RuntimeError("POCA shard action schema differs.")
+            return [join(x, y) for x, y in zip(a, b)]
+
+        probs = ActionLogProbs(
+            join(left[0].continuous_tensor, right[0].continuous_tensor),
+            join_list(left[0].discrete_list, right[0].discrete_list),
+            join_list(left[0].all_discrete_list, right[0].all_discrete_list),
+        )
+        return (probs, join(left[1], right[1]),
+                {name: join(value, right[2][name]) for name, value in left[2].items()},
+                {name: join(value, right[3][name]) for name, value in left[3].items()})
+    finally:
+        _POCA_GROUP_BATCH_STATE.valid_rows = valid_rows
+        _POCA_GROUP_BATCH_STATE.encoded_cache = encoded_cache
+        _POCA_GROUP_BATCH_STATE.freeze_max_agents = frozen
+        _POLICY_DIMENSION_MASK_STATE.mask = dimension_mask
+
+
 def _poca_parallel_forward(
     optimizer,
     current_obs,
@@ -7235,6 +7365,11 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
 
         completed_minibatches = 0
         _POCA_UPDATE_CACHE_STATE.cache = tensor_cache
+        _POCA_UPDATE_CACHE_STATE.dual_minibatches = 0
+        _POCA_UPDATE_CACHE_STATE.dual_rows = 0
+        _POCA_UPDATE_CACHE_STATE.dual_attempts = 0
+        from bees_hub_live_metrics import secondary_learner_share
+        _POCA_UPDATE_CACHE_STATE.dual_share = secondary_learner_share()
         # Only the complete trainer update owns these detached statistics;
         # direct optimizer.update callers retain their existing float API.
         _POCA_UPDATE_CACHE_STATE.defer_stats = True
@@ -7730,7 +7865,13 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     if position is not None and id(position.values) not in seen:
                         seen.add(id(position.values))
                         gpu_group_bytes += position.values.numel() * position.values.element_size()
+        dual_share = getattr(_POCA_UPDATE_CACHE_STATE, "dual_share", 0)
+        _POCA_UPDATE_CACHE_STATE.dual_share = 0
         return completed_minibatches, {
+            "secondary_share": dual_share,
+            "secondary_minibatches": int(getattr(_POCA_UPDATE_CACHE_STATE, "dual_minibatches", 0)),
+            "secondary_rows": int(getattr(_POCA_UPDATE_CACHE_STATE, "dual_rows", 0)),
+            "secondary_attempts": int(getattr(_POCA_UPDATE_CACHE_STATE, "dual_attempts", 0)),
             "fixed_cache_bytes": int(device_cache["bytes"]),
             "gpu_fixed_cache_bytes": int(device_cache["bytes"]) if device_cache["storage"] == "cuda" else 0,
             "group_cache_bytes": int(device_cache["group_bytes"]),
@@ -8251,8 +8392,12 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 _POCA_TIMING_STATE.parallel_streams = ()
                 return graph_update
 
+        share = getattr(_POCA_UPDATE_CACHE_STATE, "admitted_dual_share", 0)
         parallel_forward = (
-            _poca_parallel_forward(
+            _poca_dual_device_forward(
+                self, current_obs, actions, act_masks, groupmate_obs,
+                groupmate_actions, cached, share,
+            ) if share else _poca_parallel_forward(
                 self,
                 current_obs,
                 actions,
@@ -8362,6 +8507,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
 
         graph_eligible = bool(
             actor_update
+            and not share
             and not getattr(self, "_bees_factorized_poca", False)
             and _poca_cuda_graph_minibatch_eligible(cached)
         )
@@ -8546,6 +8692,47 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         cuda_timing = _poca_cuda_timing_begin("optimizer_total")
 
         try:
+            from bees_hub_live_metrics import try_gpu_slot
+            from mlagents.torch_utils import torch
+            share = getattr(_POCA_UPDATE_CACHE_STATE, "dual_share", 0)
+            eligible = (
+                share and cached is not None and self.policy.sequence_length == 1
+                and cached["current_obs"][0].device == torch.device("cuda", 0)
+                and cached["current_obs"][0].shape[0] >= 2
+                and not getattr(self, "_bees_factorized_poca", False)
+                and not _POCA_OPTIMIZATIONS.effective_sync_cleanup
+                and not _POCA_OPTIMIZATIONS.minibatch_prefetch
+                and cached.get("observation_dedup") is None
+                and torch.cuda.device_count() == 2
+                and isinstance(self.policy.actor, torch.nn.Module)
+                and isinstance(self.critic, torch.nn.Module)
+                and hasattr(getattr(self.critic, "network_body", None), "_current_max_agents")
+            )
+            if eligible:
+                _POCA_UPDATE_CACHE_STATE.dual_attempts += 1
+                with try_gpu_slot(os.environ.get("BEES_SECONDARY_LEARNER_GPU_LOCK"), 1) as admitted:
+                    if admitted:
+                        free, total = torch.cuda.mem_get_info(1)
+                        # Require measured primary workspace headroom; never
+                        # borrow an inference GPU just because it is idle.
+                        workspace = getattr(self, "_bees_workspace", None)
+                        cache = getattr(_POCA_UPDATE_CACHE_STATE, "cache", None)
+                        shape = _poca_workspace_shape(cache, cached["current_obs"][0].shape[0])
+                        reserve, comparable = _poca_workspace_reserve(workspace, shape, total)
+                        model_bytes = sum(p.numel() * p.element_size()
+                                          for module in (self.policy.actor, self.critic)
+                                          for p in module.parameters())
+                        input_bytes = _poca_tensor_cache_nbytes(cached)
+                        if comparable and free >= reserve + 3 * model_bytes + input_bytes:
+                            _POCA_UPDATE_CACHE_STATE.admitted_dual_share = share
+                            try:
+                                result = profiled_poca_update(self, batch, num_sequences)
+                                _POCA_UPDATE_CACHE_STATE.dual_minibatches += 1
+                                size = cached["current_obs"][0].shape[0]
+                                _POCA_UPDATE_CACHE_STATE.dual_rows += max(1, min(size-1, size*share//100))
+                                return result
+                            finally:
+                                _POCA_UPDATE_CACHE_STATE.admitted_dual_share = 0
             return profiled_poca_update(self, batch, num_sequences)
         finally:
             _poca_cuda_timing_end(cuda_timing)
