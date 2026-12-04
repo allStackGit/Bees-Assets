@@ -641,15 +641,15 @@ if _PACKED_ATTENTION_TRITON:
         tl.store(Weights + i, e / d, valid)
         tl.store(Unclamped + row, (denominator >= 1.0e-6).to(tl.float32))
 
-    @triton.jit(do_not_specialize=["CAPACITY"])
+    @triton.jit(do_not_specialize=["CAPACITY","ROWS"])
     def _packed_attention_backward(
         X, Q, K, Offsets, Out, Weights, Unclamped, Grad, DX, DQ, DK,
         WIDTH: tl.constexpr, ATTENTION: tl.constexpr, Q_STRIDE: tl.constexpr,
         INV_SCALE: tl.constexpr, S: tl.constexpr, F: tl.constexpr, A: tl.constexpr,
-        CAPACITY, PAD_GROUPS: tl.constexpr,
+        CAPACITY, ROWS, PAD_GROUPS: tl.constexpr,
     ):
         row = tl.program_id(0)
-        rows = tl.num_programs(0) - PAD_GROUPS
+        rows = ROWS
         if PAD_GROUPS == 0 or row < rows:
             start = tl.load(Offsets + row)
             end = tl.load(Offsets + row + 1)
@@ -691,6 +691,33 @@ if _PACKED_ATTENTION_TRITON:
                      (i[:, None] < CAPACITY) & (f[None, :] < WIDTH))
             tl.store(DK + i[:, None] * ATTENTION + a[None, :], 0.0,
                      (i[:, None] < CAPACITY) & (a[None, :] < ATTENTION))
+
+    @triton.jit
+    def _paired_attention_forward(
+        X0,Q0,K0,P0,O0,Y0,W0,C0,X1,Q1,K1,P1,O1,Y1,W1,C1,
+        WIDTH:tl.constexpr,ATT:tl.constexpr,QS0:tl.constexpr,QS1:tl.constexpr,
+        SCALE:tl.constexpr,S0:tl.constexpr,S1:tl.constexpr,F:tl.constexpr,A:tl.constexpr):
+        if tl.program_id(1)==0:
+            _packed_attention_forward(X0,Q0,K0,P0,O0,Y0,W0,C0,WIDTH,ATT,QS0,SCALE,S0,F,A)
+        else:
+            _packed_attention_forward(X1,Q1,K1,P1,O1,Y1,W1,C1,WIDTH,ATT,QS1,SCALE,S1,F,A)
+
+    @triton.jit(do_not_specialize=["CAP0","CAP1","ROWS"])
+    def _paired_attention_backward(
+        X0,Q0,K0,O0,Y0,W0,C0,G0,DX0,DQ0,DK0,
+        X1,Q1,K1,O1,Y1,W1,C1,G1,DX1,DQ1,DK1,
+        CAP0,CAP1,ROWS,WIDTH:tl.constexpr,ATT:tl.constexpr,
+        QS0:tl.constexpr,QS1:tl.constexpr,SCALE:tl.constexpr,
+        S0:tl.constexpr,S1:tl.constexpr,F:tl.constexpr,A:tl.constexpr,
+        PAD0:tl.constexpr,PAD1:tl.constexpr):
+        if tl.program_id(1)==0:
+            if tl.program_id(0)<ROWS+PAD0:
+                _packed_attention_backward(X0,Q0,K0,O0,Y0,W0,C0,G0,DX0,DQ0,DK0,
+                    WIDTH,ATT,QS0,SCALE,S0,F,A,CAP0,ROWS,PAD0)
+        else:
+            if tl.program_id(0)<ROWS+PAD1:
+                _packed_attention_backward(X1,Q1,K1,O1,Y1,W1,C1,G1,DX1,DQ1,DK1,
+                    WIDTH,ATT,QS1,SCALE,S1,F,A,CAP1,ROWS,PAD1)
 
     @triton.jit
     def _fixed_pool_forward(X, Scores, Presence, Out, Prob, Weight, Unclamped,Q,K,
@@ -858,9 +885,42 @@ if _PACKED_ATTENTION_TRITON:
                     entities, q, k, offsets, out, weights, unclamped,
                     grad.contiguous(), dx, dq, dk,
                     entities.shape[1], q.shape[1], q.stride(0), inv_scale, s, f, a,
-                    entities.shape[0], pad_groups, num_warps=4,
+                    entities.shape[0], out.shape[0], pad_groups, num_warps=4,
                 )
             return dx, dq, dk, None, None, None, None, None
+
+    class _PairedPackedAttention(torch.autograd.Function):
+        """Independent CSR families on one grid, with no entity packing copies."""
+        @staticmethod
+        def forward(ctx,x0,q0,k0,p0,o0,x1,q1,k1,p1,o1,s0,s1,scale,pad0,pad1):
+            rows,attention = q0.shape
+            width = x0.shape[1]
+            y0,y1 = x0.new_empty((rows,width)),x1.new_empty((rows,width))
+            w0,w1 = x0.new_empty((x0.shape[0],)),x1.new_empty((x1.shape[0],))
+            c0,c1 = x0.new_empty((rows,)),x1.new_empty((rows,))
+            s0,s1,f,a = (triton.next_power_of_2(n) for n in (s0,s1,width,attention))
+            with torch.cuda.device(x0.device):
+                _paired_attention_forward[(rows,2)](
+                    x0,q0,k0,p0,o0,y0,w0,c0,x1,q1,k1,p1,o1,y1,w1,c1,
+                    width,attention,q0.stride(0),q1.stride(0),scale,s0,s1,f,a,num_warps=4)
+            ctx.save_for_backward(x0,q0,k0,o0,y0,w0,c0,x1,q1,k1,o1,y1,w1,c1)
+            ctx.tile = s0,s1,f,a,scale,triton.cdiv(pad0,16),triton.cdiv(pad1,16)
+            return y0,y1
+
+        @staticmethod
+        def backward(ctx,g0,g1):
+            x0,q0,k0,o0,y0,w0,c0,x1,q1,k1,o1,y1,w1,c1 = ctx.saved_tensors
+            dx0,dq0,dk0 = torch.empty_like(x0),q0.new_empty(q0.shape),torch.empty_like(k0)
+            dx1,dq1,dk1 = torch.empty_like(x1),q1.new_empty(q1.shape),torch.empty_like(k1)
+            s0,s1,f,a,scale,pad0,pad1 = ctx.tile
+            rows,attention = q0.shape
+            with torch.cuda.device(x0.device):
+                _paired_attention_backward[(rows+max(pad0,pad1),2)](
+                    x0,q0,k0,o0,y0,w0,c0,g0.contiguous(),dx0,dq0,dk0,
+                    x1,q1,k1,o1,y1,w1,c1,g1.contiguous(),dx1,dq1,dk1,
+                    x0.shape[0],x1.shape[0],rows,x0.shape[1],attention,
+                    q0.stride(0),q1.stride(0),scale,s0,s1,f,a,pad0,pad1,num_warps=4)
+            return dx0,dq0,dk0,None,None,dx1,dq1,dk1,None,None,None,None,None,None,None
 
 
 def _packed_training_slots(
@@ -2496,6 +2556,26 @@ class BeesStructuredObservationEncoder(nn.Module):
                     combined.split([layer.out_features for _, layer in layers], dim=1),
                 ))
 
+        # Delay compatible occupied families until both independent inputs
+        # are available. Ineligible or absent families retain their original
+        # path and never participate in a new trainable projection.
+        pending_pools = {}
+        def packed_pool(name,pool,query,entities,indices,slots,presence,**kwargs):
+            segments = kwargs.get("segments")
+            q = kwargs.get("projected_query")
+            if (_PACKED_ATTENTION_TRITON and entities.device.type=="cuda"
+                    and segments is not None and segments[1]>0
+                    and (not kwargs.get("padded") or segments[2]>0)
+                    and entities.shape[0]>0 and q is not None
+                    and entities.dtype==q.dtype==presence.dtype==torch.float32
+                    and not presence.requires_grad and q.stride(1)==1
+                    and entities.is_contiguous() and presence.is_contiguous()):
+                k = learner_linear(entities,pool.key.weight,pool.key.bias)
+                if k.dtype==torch.float32 and k.is_contiguous():
+                    pending_pools[name] = (entities,q,k,presence,segments,1.0/pool.scale)
+                    return None
+            return pool.forward_packed(query,entities,indices,slots,presence,**kwargs)
+
         capability, objective, tail = _group_fixed_encoders(
             (self.capability_encoder, self.objective_encoder, self.tail_encoder),
             (fixed_features[1], fixed_features[2],
@@ -2626,7 +2706,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                 ally_embedding = raw.new_zeros(
                     (0, ENTITY_EMBED)
                 )
-            allies = self.ally_pool.forward_packed(
+            allies = packed_pool("allies",self.ally_pool,
                 self_embedding,
                 ally_embedding,
                 ally_active,
@@ -2645,7 +2725,7 @@ class BeesStructuredObservationEncoder(nn.Module):
             enemy_presence = merged_presence[
                 offset : offset + enemy_size
             ]
-            enemies = self.enemy_pool.forward_packed(
+            enemies = packed_pool("enemies",self.enemy_pool,
                 self_embedding,
                 enemy_embedding,
                 enemy_active,
@@ -2673,7 +2753,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                         padded=graph_padded,
                     )
                 )
-                allies = self.ally_pool.forward_packed(
+                allies = packed_pool("allies",self.ally_pool,
                     self_embedding,
                     ally_embedding,
                     ally_active,
@@ -2705,7 +2785,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                         padded=graph_padded,
                     )
                 )
-                enemies = self.enemy_pool.forward_packed(
+                enemies = packed_pool("enemies",self.enemy_pool,
                     self_embedding,
                     enemy_embedding,
                     enemy_active,
@@ -2847,7 +2927,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                 )
             )
         if map_active is not None:
-            map_objects = self.map_object_pool.forward_packed(
+            map_objects = packed_pool("map_objects",self.map_object_pool,
                 self_embedding,
                 map_entities,
                 map_active,
@@ -2910,7 +2990,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                 )
             )
         if collision_active is not None:
-            collisions = self.collision_pool.forward_packed(
+            collisions = packed_pool("collisions",self.collision_pool,
                 self_embedding,
                 collision_entities,
                 collision_active,
@@ -2934,6 +3014,26 @@ class BeesStructuredObservationEncoder(nn.Module):
                 collision_presence,
                 projected_query=projected_queries.get("collisions"),
             )
+
+        pooled = {}
+        for first,second in (("allies","enemies"),("map_objects","collisions")):
+            if first not in pending_pools or second not in pending_pools:
+                continue
+            x0,q0,k0,p0,(o0,s0,pad0),scale0 = pending_pools[first]
+            x1,q1,k1,p1,(o1,s1,pad1),scale1 = pending_pools[second]
+            if (x0.shape[1]==x1.shape[1] and q0.shape==q1.shape and scale0==scale1):
+                pooled[first],pooled[second] = _PairedPackedAttention.apply(
+                    x0,q0,k0,p0,o0,x1,q1,k1,p1,o1,s0,s1,scale0,pad0,pad1)
+                del pending_pools[first],pending_pools[second]
+                record_kernel_dispatch("paired_packed_attention",x0.device)
+                record_kernel_dispatch("packed_attention",x0.device)
+        for name,(x,q,k,p,(offsets,max_count,padding),scale) in pending_pools.items():
+            pooled[name] = _FusedPackedAttention.apply(x,q,k,p,offsets,max_count,scale,padding)
+            record_kernel_dispatch("packed_attention",x.device)
+        allies = pooled.get("allies",allies)
+        enemies = pooled.get("enemies",enemies)
+        map_objects = pooled.get("map_objects",map_objects)
+        collisions = pooled.get("collisions",collisions)
 
         navigation = self.navigation_encoder(
             fixed_features[3]
