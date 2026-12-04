@@ -6504,25 +6504,34 @@ def _poca_full_cuda_graph_update(
             **_entropy_coefficient_stats(decay_bet),
         }
 
-    # Avoid pinning a large graph allocation when the current workload already
-    # leaves too little physical VRAM headroom. Release only unused allocator
-    # blocks first, then ask the CUDA driver for true physical free VRAM. On
-    # Windows/WDDM, reserved virtual memory must not be added to driver-free
-    # memory because it can exceed physical VRAM. Active tensors remain intact.
-    # This is memory-based rather than ship-count based; any 1-64 workload
-    # remains valid and falls back to eager PPO.
+    # Do not probe/trim the allocator for every changing packed layout.
+    if state["candidate_signature"] != signature:
+        state["candidate_signature"] = signature
+        state["candidate_hits"] = 1
+        state["capture_warmed"] = False
+        return None
+    state["candidate_hits"] += 1
+
+    # Graphs pin private allocations. Account for the newly owned input
+    # buffers and a measured, comparable eager workspace, not just a
+    # fixed free-memory threshold. Unknown workspace stays eager.
     device_index = current_obs[0].device.index
     if device_index is None:
         device_index = torch.cuda.current_device()
-    device_index = int(device_index)
-    # A repeated empty_cache() on each of 48 minibatches can force WDDM
-    # allocator churn precisely when graph capture is already memory-limited.
-    # Probe a fresh driver-free budget once per PPO update, then reuse it.
+    previous = getattr(poca_optimizer, "_bees_single_device_workspace", None)
+    shape = _poca_workspace_shape(cached, int(current_obs[0].shape[0]))
+    # Only one optimizer graph should own a private pool. Release the
+    # Adam-only graph before asking how much physical memory is available.
+    optimizer._bees_cuda_graph_state = None
     if not getattr(optimizer, "_bees_graph_cache_trimmed", False):
         torch.cuda.empty_cache()
         optimizer._bees_graph_cache_trimmed = True
-    free_bytes, _total_bytes = torch.cuda.mem_get_info(device_index)
-    if int(free_bytes) < 768 * 1024 * 1024:
+    free_bytes, total_bytes = torch.cuda.mem_get_info(device_index)
+    reserve, comparable = _poca_workspace_reserve(previous, shape, total_bytes)
+    static_bytes = sum(t.numel() * t.element_size() for t in live_tensors)
+    if not comparable or int(free_bytes) < reserve + static_bytes:
+        _poca_release_full_cuda_graph(optimizer)
+        optimizer._bees_full_cuda_graph_disabled = True
         _POCA_TIMING_STATE.graph_skips = int(
             getattr(_POCA_TIMING_STATE, "graph_skips", 0)
         ) + 1
@@ -6531,22 +6540,7 @@ def _poca_full_cuda_graph_update(
         ) + 1
         return None
 
-    # Once a full graph has sufficient physical headroom, keep all its warmup
-    # and capture steps on the same optimizer ownership path. Do not create
-    # a separate Adam-only graph whose private pool would compete for VRAM.
     optimizer._bees_full_cuda_graph_managed = True
-    # Do not retain an Adam-only private pool when full capture owns the step.
-    optimizer._bees_cuda_graph_state = None
-
-    # A full graph has to remain useful long enough to repay its capture
-    # cost and pinned private pool. Observe the same bucketed layout twice
-    # before warming it; eager steps continue meanwhile.
-    if state["candidate_signature"] != signature:
-        state["candidate_signature"] = signature
-        state["candidate_hits"] = 1
-        state["capture_warmed"] = False
-        return None
-    state["candidate_hits"] += 1
 
     # Do not synthesize zero gradients for inactive parameters. Doing so
     # would change Adam's momentum, step counters, and checkpoint lineage.
