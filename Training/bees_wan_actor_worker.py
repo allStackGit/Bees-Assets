@@ -86,9 +86,9 @@ class LocalInferencePool:
         self.retry_secondary = {}
         self.next_read = 0.0
 
-    def _eligible(self):
+    def _refresh_route(self):
         if self.secondary is None or self.control is None:
-            return False
+            return
         now = time.monotonic()
         if now >= self.next_read:
             self.next_read = now + 0.25
@@ -101,6 +101,10 @@ class LocalInferencePool:
                 for behavior in list(self.secondary_keys):
                     self.secondary.request("unregister", behavior)
                 self.secondary_keys.clear()
+    def _eligible(self):
+        if self.secondary is None or self.control is None:
+            return False
+        self._refresh_route()
         # Allocate a fraction of arriving requests, not a permanent subset
         # of collectors. Faster simulations naturally receive more turns.
         # The destination still admits only immediately available GPU work.
@@ -182,6 +186,20 @@ class LocalInferencePool:
                         return result
                     self.retry_secondary[behavior] = now + 0.05
         return self.primary.request(*message)
+
+    def request_many(self, requests):
+        """Submit all ready exact-policy cohorts before awaiting GPU results.
+
+        Preserve the existing request-level overflow admission and refusal
+        semantics whenever the route uses the learner GPU. On the dedicated
+        route, avoid one blocking IPC round trip per behavior.
+        """
+        self._refresh_route()
+        if len(requests)==1 or self.route_slots or len(requests)>16:
+            return [self.request("infer",*request) for request in requests]
+        if not requests:
+            return []
+        return self.primary.request("infer-many",tuple(requests))
 
     def close(self):
         try:
@@ -380,7 +398,25 @@ def run_local_inference_owner(directory: Path) -> int:
         try:
             while True:
                 message = pickle.loads(connection.recv_bytes(wan.MAX_DECOMPRESSED_PAYLOAD_BYTES))
-                reply = submit(owner, message)
+                if message[0] == "infer-many":
+                    cohorts = message[1]
+                    # Enqueue every cohort from this collector before
+                    # waiting for any result. The sole GPU owner still
+                    # groups by the exact installed policy key.
+                    if not isinstance(cohorts,tuple) or not 1<=len(cohorts)<=16:
+                        reply = (False,"Invalid shared inference cohort count.")
+                    else:
+                        waiting = []
+                        for cohort in cohorts:
+                            result = queue.Queue(maxsize=1)
+                            pending.put((owner,("infer",*cohort),result))
+                            waiting.append(result)
+                        outcomes = [result.get() for result in waiting]
+                        error = next((value for ok,value in outcomes if not ok),None)
+                        reply = ((False,error) if error is not None else
+                                 (True,[value for _,value in outcomes]))
+                else:
+                    reply = submit(owner, message)
                 connection.send_bytes(pickle.dumps(reply, protocol=5))
         except (EOFError, OSError):
             pass
@@ -2875,6 +2911,7 @@ class ActorSession:
                     def shared_evaluate(decisions, global_ids, _key=key, _client=client):
                         return _client.request("infer", _key, decisions, global_ids)
                     template.evaluate = shared_evaluate
+                    template._bees_shared_inference = (client,key)
                     template.set_step(bound["step"])
                     policy = template
                 elif bound["kind"] == "frozen_onnx":
@@ -2918,6 +2955,7 @@ class ActorSession:
                 def shared_evaluate(decisions, global_ids, _key=key, _client=client):
                     return _client.request("infer", _key, decisions, global_ids)
                 template.evaluate = shared_evaluate
+                template._bees_shared_inference = (client,key)
             template.set_step(step)
             policy = template
         elif kind == "frozen_onnx":
