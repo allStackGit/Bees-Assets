@@ -7901,6 +7901,8 @@ struct AuthoredMenuFleet {
     destinations: Vec<(i32, i64)>,
     templates: Vec<(i32, i64)>,
     tactics: Vec<(i32, i64)>,
+    #[cfg(feature = "client")]
+    tactic_defaults: BTreeMap<(i32, i64), NativeSavedSquadTactics>,
     reservable: HashSet<(i32, u8)>,
     failed_scenes: usize,
 }
@@ -7962,6 +7964,8 @@ fn authored_menu_fleet(
     let mut common_destinations = HashMap::<i32, HashSet<i64>>::new();
     let mut common_templates = HashMap::<i32, HashSet<i64>>::new();
     let mut common_tactics = HashMap::<i32, HashSet<i64>>::new();
+    #[cfg(feature = "client")]
+    let mut tactic_defaults = BTreeMap::new();
     let upcoming_sides = catalog.battles.iter().filter_map(|entry|
         entry.mission.as_ref().filter(|mission|
             !progress.completed(&mission.id)).map(|mission| mission.player_side))
@@ -8014,6 +8018,22 @@ fn authored_menu_fleet(
                             {
                                 templates.insert(saved_id);
                                 tactics.insert(saved_id);
+                                // Use the first selected mission with tactics
+                                // settings for this squad.
+                                #[cfg(feature = "client")]
+                                if config == selected {
+                                    if let Some(cease_fire) = squad.cease_fire {
+                                        tactic_defaults.entry((side, saved_id)).or_insert(
+                                            NativeSavedSquadTactics {
+                                                side, saved_squad_id: saved_id,
+                                                shooting_strategy_id: squad.shooting.id,
+                                                should_chase: None, cease_fire,
+                                                match_speed: Some(squad.matching_speed.is_some()),
+                                                color_setting: None, formation: None, placements: None,
+                                            },
+                                        );
+                                    }
+                                }
                             }
                             if !active || config != selected { continue; }
                             for &entity_id in &squad.members {
@@ -8084,6 +8104,8 @@ fn authored_menu_fleet(
     tactics.sort_unstable();
     AuthoredMenuFleet {
         editable: listed, owned: source_owned, destinations, templates, tactics,
+        #[cfg(feature = "client")]
+        tactic_defaults,
         reservable: common_reserve.into_iter()
             .flat_map(|(side, types)| types.into_iter().map(move |kind| (side, kind)))
             .collect(),
@@ -12611,11 +12633,6 @@ fn run_campaign_game_menu(
     // a different physical Level after the preceding result.
     let mut supply_caps =
         HashMap::<(PathBuf, i32), Option<SourceSupplyCapacity>>::new();
-    // These defaults come from the active authored mission configurations.
-    // A victory route can change those source squads without creating any
-    // new SavedSquad. Keep the parsed menu cache until either the player's
-    // squad roster or the selected mission routes actually change.
-    let mut tactic_source_cache: Option<(Vec<(i32, i64)>, Vec<&Path>, Vec<NativeSavedSquadTactics>)> = None;
     loop {
         // The interrupted physical World owns the original HiveMind
         // requests, fleet inventory and frozen victory rewards. Offer one
@@ -12731,7 +12748,7 @@ fn run_campaign_game_menu(
         let AuthoredMenuFleet {
             editable: original_choices, owned: source_owned,
             destinations: authored_squads, templates: squad_templates,
-            tactics: editable_tactics, reservable, ..
+            tactics: editable_tactics, tactic_defaults, reservable, ..
         } = authored_menu_fleet(&catalog, root, &progress);
         let fleet_rows = progress.fleet_rows_with_source(&source_owned);
         let fleet_rankings = progress.fleet_ranking_rows_with_source(&source_owned);
@@ -12966,55 +12983,6 @@ fn run_campaign_game_menu(
                 squad_capacity: catalog.max_squad_ships.unwrap_or(0) as usize,
             }
         }).collect::<Vec<_>>();
-        // Read actual source squad preferences rather than inventing
-        // defaults for a campaign that has not yet recorded a battle.
-        // The saved edit, when present, supersedes the scene default.
-        let mut created_ids = [1, 2].into_iter().flat_map(|side|
-            progress.created_squads_for_side(side).into_iter().map(move |squad|
-                (side, squad.saved_squad_id))
-        ).collect::<Vec<_>>();
-        created_ids.sort_unstable();
-        let selected_routes = catalog.battles.iter().filter(|entry| entry.mission.is_some())
-            .map(|entry| entry.config_for(&progress)).collect::<Vec<_>>();
-        if tactic_source_cache.as_ref()
-            .is_none_or(|(ids, routes, _)|
-                *ids != created_ids || *routes != selected_routes)
-        {
-            let mut tactic_defaults = HashMap::new();
-            for entry in &catalog.battles {
-                let Some(mission) = entry.mission.as_ref() else { continue };
-                let run_path = resolve(root, entry.config_for(&progress));
-                let mut source = load_native_fleet_edit_scene(&run_path)?;
-                source.install_created_squads(
-                    mission.player_side, &progress.created_squads_for_side(mission.player_side),
-                ).map_err(|error| contextual("menu created squad tactics", error))?;
-                for squad in &source.source_squads {
-                    if let (Some(saved_id), Some(cease_fire)) =
-                        (squad.saved_squad_id, squad.cease_fire)
-                    {
-                        if squad.side == mission.player_side &&
-                            squad.player_permissions.user_controlled &&
-                            !squad.hivemind.as_ref()
-                                .is_some_and(|hivemind| hivemind.hivemind_controlled)
-                        {
-                            tactic_defaults.entry((squad.side, saved_id))
-                                .or_insert(NativeSavedSquadTactics {
-                                    side: squad.side, saved_squad_id: saved_id,
-                                    shooting_strategy_id: squad.shooting.id,
-                                    should_chase: None, cease_fire,
-                                    match_speed: Some(squad.matching_speed.is_some()),
-                                    color_setting: None,
-                                    formation: None,
-                                    placements: None,
-                                });
-                        }
-                    }
-                }
-            }
-            let mut tactic_defaults = tactic_defaults.into_values().collect::<Vec<_>>();
-            tactic_defaults.sort_unstable_by_key(|row| (row.side, row.saved_squad_id));
-            tactic_source_cache = Some((created_ids, selected_routes, tactic_defaults));
-        }
         let mut name_rows = editable_tactics.iter().filter_map(|&(side, id)| {
             (!progress.is_retired_saved_squad(id)).then(|| NativeNameMenuRow {
                 title: format!("Side {}  {}", side, progress.squad_label(id)),
@@ -13051,11 +13019,9 @@ fn run_campaign_game_menu(
                 Err(error) => eprintln!("Could not prepare campaign formation previews for side {side}: {error}"),
             }
         }
-        let tactics_rows = tactic_source_cache.as_ref()
-            .expect("saved tactics source cache initialized").2
-            .iter().cloned()
-            .filter(|original| editable_tactics.binary_search(
-                &(original.side, original.saved_squad_id)).is_ok())
+        let tactics_rows = tactic_defaults.into_iter()
+            .filter_map(|(key, original)|
+                editable_tactics.binary_search(&key).is_ok().then_some(original))
             .map(|original| {
             let tactics = progress.tactics_for_squad(original.side, original.saved_squad_id)
                 .unwrap_or_else(|| original.clone());
