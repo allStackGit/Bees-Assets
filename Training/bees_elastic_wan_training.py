@@ -1272,15 +1272,40 @@ class ElasticWanBroker(base.WanActorBroker):
         self,
         policy_versions: Mapping[str, int],
         control_epoch: int,
+        learning_team_epoch: Optional[int] = None,
     ) -> Optional[int]:
         """Return current lag for queued threaded data, or None once it has expired."""
         with self._condition:
-            if int(control_epoch) != self._control_epoch:
+            if int(control_epoch) != self._control_epoch or (
+                learning_team_epoch is not None and learning_team_epoch != self._learning_team_epoch
+            ):
                 return None
             try:
                 return self._policy_lag_locked(policy_versions)
             except base.StaleActorStateError:
                 return None
+
+    def consume_versioned_trajectory(
+        self, policy_versions, control_epoch, learning_team_epoch,
+        actor_id, step_count, consumed, released, delivered, ghost,
+    ) -> Optional[int]:
+        """Validate and account one dequeue atomically, under one broker RPC."""
+        with self._condition:
+            lag = self.validate_versioned_trajectory(
+                policy_versions, control_epoch, learning_team_epoch
+            )
+            if lag is None:
+                self.record_versioned_trajectory_discarded(
+                    step_count, already_released=released
+                )
+                return None
+            if not consumed:
+                self.record_versioned_trajectory_consumed(actor_id, step_count, lag)
+            if delivered and not released:
+                self.record_ppo_trajectory_delivered(step_count)
+            elif ghost and not released:
+                self.release_trajectory_reservation(step_count)
+            return lag
 
     def record_versioned_trajectory_consumed(
         self,
