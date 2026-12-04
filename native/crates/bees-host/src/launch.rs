@@ -2249,6 +2249,7 @@ const USAGE: &str = "Usage: bees [play|run|serve] <run.json> [--output-dir <new-
        bees transfer-batch <catalog.json> --output-dir <battle-runs> --side <1|2> --squad <saved-id|0> --ships <id,id,...>
        bees reassign <catalog.json> --output-dir <battle-runs> --side <n> --ship <fleet-id> --from <saved-id> --squad <saved-id>
        bees reassign-batch <catalog.json> --output-dir <battle-runs> --side <1|2> --from <saved-id> --squad <saved-id|0> --ships <id,id,...>
+       bees move-squad-ships <catalog.json> --output-dir <battle-runs> --side <1|2> --from <saved-id|0> --squad <saved-id|0> --ships <id,id,...>
        bees squad-create <catalog.json> --output-dir <battle-runs> --side <n> --template <saved-id>
        bees squad-duplicate <catalog.json> --output-dir <battle-runs> --side <n> --template <saved-id>
        bees squad-delete <catalog.json> --output-dir <battle-runs> --side <n> --squad <saved-id>
@@ -3371,7 +3372,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             match_speed, color_setting, formation, placements,
         }, false);
     }
-    if first == "reassign-batch" {
+    if first == "reassign-batch" || first == "move-squad-ships" {
         let catalog = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
         if args.next().is_none_or(|flag| flag != "--output-dir") {
             return Err(invalid(USAGE).into());
@@ -3405,9 +3406,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         }
         let ids = ships.split(',').map(str::parse::<i64>)
             .collect::<Result<Vec<_>, _>>()?;
-        return run_reassign_authored_ships(
-            &catalog, &output, side, &ids, from, destination,
-        );
+        let order = if first == "move-squad-ships" { SquadMove::Mixed } else { SquadMove::OriginalBatch };
+        return move_campaign_squad_ships(&catalog, &output, side, &ids, from, destination, order);
     }
     if first == "reassign" {
         let catalog = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
@@ -6317,30 +6317,30 @@ fn original_fleet_source_squads(
     Ok(source_identities)
 }
 
-/// Reassign several original authored hulls through one verified campaign
-/// edit, including their source identity on the first durable claim.
-fn run_reassign_authored_ships(
-    catalog_path: &Path, output_root: &Path, side: i32,
-    fleet_ship_ids: &[i64], from_squad: i64, to_squad: i64,
-) -> Result<(), Box<dyn Error>> {
-    reassign_campaign_originals(catalog_path, output_root, side, fleet_ship_ids, from_squad, to_squad, false)
+enum SquadMove {
+    OriginalSingle,
+    OriginalBatch,
+    Mixed,
 }
 
 fn run_reassign_authored_ship(
     catalog_path: &Path, output_root: &Path, side: i32,
     fleet_ship_id: i64, from_squad: i64, to_squad: i64,
 ) -> Result<(), Box<dyn Error>> {
-    reassign_campaign_originals(catalog_path, output_root, side, &[fleet_ship_id], from_squad, to_squad, true)
+    move_campaign_squad_ships(catalog_path, output_root, side,
+        &[fleet_ship_id], from_squad, to_squad, SquadMove::OriginalSingle)
 }
 
-fn reassign_campaign_originals(
+/// Move a squad's selected hulls together, allowing acquired and original
+/// ships to keep their existing identities in one validated career edit.
+fn move_campaign_squad_ships(
     catalog_path: &Path, output_root: &Path, side: i32,
-    fleet_ship_ids: &[i64], from_squad: i64, to_squad: i64, single: bool,
+    fleet_ship_ids: &[i64], from_squad: i64, to_squad: i64, order: SquadMove,
 ) -> Result<(), Box<dyn Error>> {
     if !matches!(side, 1 | 2) || from_squad < 0 || to_squad < 0 ||
         from_squad == to_squad || fleet_ship_ids.is_empty() ||
         fleet_ship_ids.len() > 32768 {
-        return Err(invalid("invalid native original-fleet batch request").into());
+        return Err(invalid("invalid native squad move").into());
     }
     let catalog_path = catalog_path.canonicalize()?;
     let catalog: battle_catalog::BattleCatalog =
@@ -6354,17 +6354,31 @@ fn reassign_campaign_originals(
     let lost = progress.lost_player_fleet_ids(side)?;
     let mut seen = HashSet::with_capacity(fleet_ship_ids.len());
     let mut first_claims = HashSet::new();
+    let mut original_ids = Vec::new();
+    let mut purchases = progress.purchases_for_side(side);
+    let purchased_indices = purchases.iter().enumerate().map(|(index, ship)| (ship.fleet_ship_id, index))
+        .collect::<HashMap<_, _>>();
+    let mut transfers = Vec::new();
     for &id in fleet_ship_ids {
-        if id <= 0 || !seen.insert(id) || lost.contains(&id) ||
-            progress.purchased_ship(id).is_some() ||
-            progress.authored_current_squad(id)
-                .is_some_and(|current| current != from_squad)
-        {
-            return Err(invalid("original fleet batch contains lost or unowned hulls").into());
+        if id <= 0 || !seen.insert(id) || lost.contains(&id) {
+            return Err(invalid("squad move contains invalid, duplicate or lost ships").into());
         }
-        if progress.authored_current_squad(id).is_none() {
-            first_claims.insert(id);
+        if let Some(&index) = purchased_indices.get(&id) {
+            let ship = &mut purchases[index];
+            if !matches!(order, SquadMove::Mixed) || ship.saved_squad_id != from_squad {
+                return Err(invalid("acquired ship is outside the requested move or source squad").into());
+            }
+            ship.saved_squad_id = to_squad;
+            transfers.push((id, from_squad, to_squad));
+            continue;
         }
+        match progress.authored_current_squad(id) {
+            Some(current) if current != from_squad =>
+                return Err(invalid("original ship belongs to a different saved squad").into()),
+            None => { first_claims.insert(id); }
+            _ => (),
+        }
+        original_ids.push(id);
     }
     let proof_started = Instant::now();
     let source_identities = original_fleet_source_squads(
@@ -6372,8 +6386,8 @@ fn reassign_campaign_originals(
     )?;
     let source_proof_wall_seconds = proof_started.elapsed().as_secs_f64();
     let mut projected = progress.authored_roster_for_side(side);
-    let mut moves = Vec::with_capacity(fleet_ship_ids.len());
-    for &id in fleet_ship_ids {
+    let mut moves = Vec::with_capacity(original_ids.len());
+    for &id in &original_ids {
         let source_type = if progress.authored_current_squad(id).is_none() {
             let &(source_squad, kind) = source_identities.get(&id)
                 .ok_or_else(|| invalid("original hull missing from native source scene"))?;
@@ -6390,17 +6404,20 @@ fn reassign_campaign_originals(
         moves.push((id, from_squad, to_squad, source_type));
     }
     let preflight_started = Instant::now();
-    let replacements = moves.iter().filter(|&&(_, _, to, _)| to > 0)
-        .filter_map(|&(id, _, to, kind)|
-            kind.or_else(|| progress.known_fleet_ship_type(id)).map(|kind| (id, kind, Some(to))))
-        .collect::<Vec<_>>();
+    let mut replacements = Vec::new();
+    if to_squad > 0 {
+        replacements.extend(moves.iter().filter_map(|&(id, _, _, kind)| kind
+            .or_else(|| progress.known_fleet_ship_type(id)).map(|kind| (id, kind, Some(to_squad)))));
+        replacements.extend(transfers.iter().map(|&(id, _, _)|
+            (id, purchases[purchased_indices[&id]].ship_type, Some(to_squad))));
+        replacements.sort_unstable_by_key(|&(id, _, _)| id);
+    }
     let mut refills = plan_campaign_casualty_refills(
         &catalog, root, &progress, side, None, &replacements, &lost,
     )?;
     for refill in &mut refills {
-        refill.reposition_existing = true;
+        refill.reposition_existing = !purchased_indices.contains_key(&refill.fleet_ship_id);
     }
-    let purchases = progress.purchases_for_side(side);
     let mut cache = (!refills.is_empty()).then(CampaignFleetPreflightCache::default);
     let (_, fallback) = preflight_campaign_refills(&mut refills, |refills| {
         preflight_native_fleet_edit_with_squads_and_tactics(
@@ -6410,11 +6427,14 @@ fn reassign_campaign_originals(
     let preflight_wall_seconds = preflight_started.elapsed().as_secs_f64();
     let claimed = refills.len();
     let commit_started = Instant::now();
-    let count = catalog.reassign_authored_ships(&progress, output_root, side, &moves, refills)?;
+    let count = catalog.move_squad_ships(&progress, output_root, side, &moves, transfers, refills)?;
     let receipt_wall_seconds = commit_started.elapsed().as_secs_f64();
     let mut result = json!({
-        "kind": if single { "native_campaign_original_ship_reassigned" }
-            else { "native_campaign_original_fleet_batch_reassigned" },
+        "kind": match order {
+            SquadMove::OriginalSingle => "native_campaign_original_ship_reassigned",
+            SquadMove::OriginalBatch => "native_campaign_original_fleet_batch_reassigned",
+            SquadMove::Mixed => "native_campaign_squad_ships_moved",
+        },
         "campaign_id": catalog.campaign_id,
         "player_side": side,
         "from_saved_squad_id": from_squad,
@@ -6427,7 +6447,7 @@ fn reassign_campaign_originals(
         "casualty_refill_fallback": fallback,
         "cost_tsv": 0,
     });
-    if single {
+    if matches!(order, SquadMove::OriginalSingle) {
         result["fleet_ship_id"] = json!(fleet_ship_ids[0]);
     } else {
         result["fleet_ship_ids"] = json!(fleet_ship_ids);
@@ -12479,6 +12499,8 @@ fn run_campaign_game_menu(
             }
         }
         let mut transfer_rows = Vec::new();
+        let mut squad_batches = BTreeMap::<(i32, i64), Vec<i64>>::new();
+        let mut reserve_classes = BTreeMap::<(i32, u8), Vec<i64>>::new();
         // The shop can contain classes from both player sides. Build the
         // transfer picker once per side rather than taking only the first
         // class's side or repeating its purchased FleetShips.
@@ -12490,6 +12512,13 @@ fn run_campaign_game_menu(
             let Ok(lost) = progress.lost_player_fleet_ids(side) else { continue };
             for purchased in progress.purchases_for_side(side) {
                 if lost.contains(&purchased.fleet_ship_id) { continue; }
+                if purchased.saved_squad_id > 0 {
+                    squad_batches.entry((side, purchased.saved_squad_id)).or_default()
+                        .push(purchased.fleet_ship_id);
+                } else {
+                    reserve_classes.entry((side, purchased.ship_type)).or_default()
+                        .push(purchased.fleet_ship_id);
+                }
                 let label = match progress.fleet_ship_name(purchased.fleet_ship_id) {
                     Some(name) => format!("Fleet #{} ({name})", purchased.fleet_ship_id),
                     None => format!("Fleet #{}", purchased.fleet_ship_id),
@@ -12528,80 +12557,24 @@ fn run_campaign_game_menu(
                 }
             }
         }
-        // The source game's fleet editor also needs a practical way to
-        // move a whole purchased squad in one gesture. One preflight and
-        // one career receipt cover all living purchased hulls, rather than
-        // publishing a partially relocated fleet if the game closes.
-        for side in [1, 2] {
-            let Ok(lost) = progress.lost_player_fleet_ids(side) else { continue };
-            let mut squads = HashMap::<i64, Vec<i64>>::new();
-            for ship in progress.purchases_for_side(side) {
-                if ship.saved_squad_id > 0 && !lost.contains(&ship.fleet_ship_id) {
-                    squads.entry(ship.saved_squad_id).or_default()
-                        .push(ship.fleet_ship_id);
-                }
-            }
-            let mut groups = squads.into_iter().collect::<Vec<_>>();
-            groups.sort_unstable_by_key(|(id, _)| *id);
-            for (source, mut ids) in groups {
-                if ids.len() < 2 { continue; }
-                ids.sort_unstable();
-                // Moving a complete squad into reserve or another saved
-                // squad uses the same atomic transaction. The shared
-                // physical preflight decides whether the destination has
-                // enough capacity in every authored mission variant.
-                let destinations = std::iter::once(0).chain(
-                    squad_destinations.get(&side).into_iter().flatten().copied(),
-                );
-                for destination in destinations {
-                    if source == destination { continue; }
-                    let target = if destination == 0 {
-                        "Reserve".to_string()
-                    } else { progress.squad_label(destination) };
-                    transfer_rows.push(NativeTransferMenuRow {
-                        title: format!(
-                            "All {} purchased ships: {} -> {} (atomic)",
-                            ids.len(), progress.squad_label(source), target,
-                        ),
-                        fleet_ship_id: 0,
-                        to_saved_squad_id: destination,
-                        authored_from: None,
-                        batch: Some((side, ids.clone())),
-                    });
-                }
-            }
-            // Reserve ships are a persistent fleet, not an unordered pool
-            // of fresh hulls. Let the player move multiple matching owned
-            // classes into an existing squad without one save per hull.
-            let mut reserve_classes = HashMap::<u8, Vec<i64>>::new();
-            for ship in progress.purchases_for_side(side) {
-                if ship.saved_squad_id == 0 && !lost.contains(&ship.fleet_ship_id) {
-                    reserve_classes.entry(ship.ship_type).or_default()
-                        .push(ship.fleet_ship_id);
-                }
-            }
-            let mut classes = reserve_classes.into_iter().collect::<Vec<_>>();
-            classes.sort_unstable_by_key(|(kind, _)| *kind);
-            for (kind, mut ids) in classes {
-                if ids.len() < 2 { continue; }
-                ids.sort_unstable();
-                for &destination in squad_destinations.get(&side).into_iter().flatten() {
-                    transfer_rows.push(NativeTransferMenuRow {
-                        title: format!(
-                            "{} reserve Type {} ships -> {} (atomic)",
-                            ids.len(), kind, progress.squad_label(destination),
-                        ),
-                        fleet_ship_id: 0,
-                        to_saved_squad_id: destination,
-                        authored_from: None,
-                        batch: Some((side, ids.clone())),
-                    });
-                }
+        for ((side, kind), mut ids) in reserve_classes {
+            if ids.len() < 2 { continue; }
+            ids.sort_unstable();
+            let class = ship_classes.by_type(kind).map(|ship| ship.name.as_str()).unwrap_or("ships");
+            for &destination in squad_destinations.get(&side).into_iter().flatten() {
+                transfer_rows.push(NativeTransferMenuRow {
+                    title: format!("{} reserve {} -> {}", ids.len(), class, progress.squad_label(destination)),
+                    fleet_ship_id: 0,
+                    to_saved_squad_id: destination,
+                    authored_from: None,
+                    batch: Some((side, ids.clone())),
+                });
             }
         }
         for &(side, fleet_id, original_squad, ship_type) in &original_choices {
             let current_squad = progress.authored_current_squad(fleet_id)
                 .unwrap_or(original_squad);
+            squad_batches.entry((side, current_squad)).or_default().push(fleet_id);
             let label = match progress.fleet_ship_name(fleet_id) {
                 Some(name) => format!("Original Fleet #{fleet_id} ({name}, Type {ship_type})"),
                 None => format!("Original Fleet #{fleet_id} (Type {ship_type})"),
@@ -12640,40 +12613,21 @@ fn run_campaign_game_menu(
                 });
             }
         }
-        // Original source-authored hulls share the same canonical
-        // persistent fleet and scene preflight as their individual editor.
-        // Group only live members of the same currently owned SavedSquad;
-        // their first durable claims still carry the source class.
-        let mut authored_batches = HashMap::<(i32, i64), Vec<i64>>::new();
-        for &(side, id, original_squad, _) in &original_choices {
-            let Ok(lost) = progress.lost_player_fleet_ids(side) else { continue };
-            if lost.contains(&id) { continue; }
-            let current = progress.authored_current_squad(id).unwrap_or(original_squad);
-            authored_batches.entry((side, current)).or_default().push(id);
-        }
-        let mut authored_groups = authored_batches.into_iter().collect::<Vec<_>>();
-        authored_groups.sort_unstable_by_key(|((side, source), _)| (*side, *source));
-        for ((side, source), mut ids) in authored_groups {
-            if ids.len() < 2 { continue; }
+        let mut squad_moves = Vec::new();
+        for ((side, source), mut ids) in squad_batches {
             ids.sort_unstable();
             ids.dedup();
             if ids.len() < 2 { continue; }
             let destinations = std::iter::once(0).chain(
                 squad_destinations.get(&side).into_iter().flatten().copied(),
             );
-            for destination in destinations {
-                if source == destination { continue; }
-                let from_label = if source == 0 {
-                    "Reserve".to_string()
-                } else { progress.squad_label(source) };
-                let to_label = if destination == 0 {
-                    "Reserve".to_string()
-                } else { progress.squad_label(destination) };
-                transfer_rows.push(NativeTransferMenuRow {
-                    title: format!(
-                        "All {} original ships: {} -> {} (atomic)",
-                        ids.len(), from_label, to_label,
-                    ),
+            for destination in destinations.filter(|&id| id != source) {
+                let from_label = if source == 0 { "Reserve".to_owned() }
+                    else { progress.squad_label(source) };
+                let to_label = if destination == 0 { "Reserve".to_owned() }
+                    else { progress.squad_label(destination) };
+                squad_moves.push(NativeTransferMenuRow {
+                    title: format!("Move {} ships: {} -> {}", ids.len(), from_label, to_label),
                     fleet_ship_id: 0,
                     to_saved_squad_id: destination,
                     authored_from: Some((side, source)),
@@ -12681,6 +12635,8 @@ fn run_campaign_game_menu(
                 });
             }
         }
+        squad_moves.append(&mut transfer_rows);
+        let transfer_rows = squad_moves;
         let mut delete_rows = Vec::new();
         for side in [1, 2] {
             for squad in progress.created_squads_for_side(side) {
@@ -12995,18 +12951,18 @@ fn run_campaign_game_menu(
                 }
                 continue;
             }
-            NativeBattleMenuAction::ReassignBatch {
+            NativeBattleMenuAction::MoveSquadShips {
                 side, fleet_ship_ids, from_saved_squad_id, to_saved_squad_id,
             } => {
-                let result = run_reassign_authored_ships(
+                let result = move_campaign_squad_ships(
                     &catalog_path, output_root, side, &fleet_ship_ids,
-                    from_saved_squad_id, to_saved_squad_id,
+                    from_saved_squad_id, to_saved_squad_id, SquadMove::Mixed,
                 );
                 progress = catalog.load_progress(output_root)?;
                 launch_failed = result.is_err();
                 feedback = result.is_ok().then_some(NativeUiFeedback::Saved);
                 if let Err(error) = result {
-                    eprintln!("Could not reassign original squad fleet: {error}");
+                    eprintln!("Could not move squad ships: {error}");
                 }
                 continue;
             }

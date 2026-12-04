@@ -466,6 +466,13 @@ enum CampaignSequencedEdit {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         refills: Vec<CampaignCasualtyRefill>,
     },
+    BatchFleetMove {
+        side: i32,
+        assignments: Vec<CampaignAuthoredAssignment>,
+        transfers: Vec<(i64, i64, i64)>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        refills: Vec<CampaignCasualtyRefill>,
+    },
     ReserveRefills { side: i32, refills: Vec<CampaignCasualtyRefill> },
     AuthoredAssignment(CampaignAuthoredAssignment),
     Tactics(CampaignTacticsEdit),
@@ -1179,6 +1186,53 @@ impl CampaignProgress<'_> {
             refill.fleet_ship_id, refill.destination_saved_squad_id,
             self.reserve_replacement_type(side, refill.fleet_ship_id),
         )))
+    }
+
+    fn validate_acquired_transfers(
+        &self, side: i32, transfers: &[(i64, i64, i64)], ids: &mut HashSet<i64>,
+    ) -> io::Result<()> {
+        if transfers.is_empty() { return Ok(()); }
+        let current = self.purchases.iter()
+            .map(|(owner, ship)| (ship.fleet_ship_id, (*owner, ship.saved_squad_id)))
+            .collect::<HashMap<_, _>>();
+        // First validate the complete edit against the current
+        // folded career. No partial assignment is ever exposed.
+        for &(id, from, to) in transfers {
+            if id <= 0 || from < 0 || to < 0 || from == to ||
+                !ids.insert(id) ||
+                self.is_retired_saved_squad(to) ||
+                current.get(&id) != Some(&(side, from)) ||
+                self.fleet.get(&id).is_some_and(|fleet|
+                    fleet.side != side) ||
+                (to > 0 && (
+                    self.squads.get(&to).is_some_and(|squad|
+                        squad.side != side) ||
+                    self.created_squads.iter().any(|squad|
+                        squad.saved_squad_id == to && squad.side != side) ||
+                    self.tactics.iter().any(|tactics|
+                        tactics.saved_squad_id == to && tactics.side != side)))
+            {
+                return Err(invalid("stale, foreign or unavailable batch FleetShip"));
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_acquired_transfers(&mut self, side: i32, transfers: &[(i64, i64, i64)]) -> io::Result<()> {
+        if transfers.is_empty() { return Ok(()); }
+        let destinations = transfers.iter().map(|&(id, _, to)| (id, to))
+            .collect::<HashMap<_, _>>();
+        for (owner, ship) in &mut self.purchases {
+            if *owner == side {
+                if let Some(&new_squad) = destinations.get(&ship.fleet_ship_id) {
+                    ship.saved_squad_id = new_squad;
+                }
+            }
+        }
+        self.transfer_count = self.transfer_count
+            .checked_add(transfers.len() as u64)
+            .ok_or_else(|| invalid("native fleet transfer count overflow"))?;
+        Ok(())
     }
 
     fn validate_shipyard_refills(
@@ -2178,17 +2232,17 @@ impl BattleCatalog {
         Ok(moves.len())
     }
 
-    /// Publish an entire original-hull reassignment after the scene owner
-    /// has preflighted the projected physical roster. Requiring original
-    /// provenance for first claims prevents an unobserved hull from being
-    /// introduced by an otherwise well-formed batch receipt.
-    pub fn reassign_authored_ships(
+    /// Publish acquired and original hull assignments as one roster edit.
+    /// A first claim of an original hull still needs its source class.
+    pub fn move_squad_ships(
         &self, progress: &CampaignProgress<'_>, output: &Path,
-        side: i32, moves: &[(i64, i64, i64, Option<u8>)], refills: Vec<CampaignCasualtyRefill>,
+        side: i32, moves: &[(i64, i64, i64, Option<u8>)], transfers: Vec<(i64, i64, i64)>,
+        refills: Vec<CampaignCasualtyRefill>,
     ) -> io::Result<usize> {
         let campaign = self.campaign_id.as_deref()
             .ok_or_else(|| invalid("original fleet batch requires a native campaign"))?;
-        if !matches!(side, 1 | 2) || moves.is_empty() || moves.len() > 32768 {
+        let count = moves.len().saturating_add(transfers.len());
+        if !matches!(side, 1 | 2) || count == 0 || count > 32768 {
             return Err(invalid("invalid original fleet batch size or faction"));
         }
         let mut seen = HashSet::with_capacity(moves.len());
@@ -2220,11 +2274,21 @@ impl BattleCatalog {
                 to_saved_squad_id: to, ship_type: kind,
             });
         }
-        progress.validate_refills(side, &refills, moves.iter().map(|&(id, _, to, kind)|
-            (id, to, kind.or_else(|| progress.known_fleet_ship_type(id)))))?;
-        commit_sequenced_edit(output, campaign,
-            CampaignSequencedEdit::BatchAuthoredAssignments { side, assignments, refills })?;
-        Ok(moves.len())
+        progress.validate_acquired_transfers(side, &transfers, &mut seen)?;
+        if transfers.iter().any(|&(id, _, _)| progress.fleet.get(&id).is_some_and(|ship| ship.is_dead)) {
+            return Err(invalid("cannot move lost acquired ships in a squad edit"));
+        }
+        let replacements = moves.iter().map(|&(id, _, to, kind)|
+            (id, to, kind.or_else(|| progress.known_fleet_ship_type(id))))
+            .chain(transfers.iter().map(|&(id, _, to)| (id, to, progress.known_fleet_ship_type(id))));
+        progress.validate_refills(side, &refills, replacements)?;
+        let edit = if transfers.is_empty() {
+            CampaignSequencedEdit::BatchAuthoredAssignments { side, assignments, refills }
+        } else {
+            CampaignSequencedEdit::BatchFleetMove { side, assignments, transfers, refills }
+        };
+        commit_sequenced_edit(output, campaign, edit)?;
+        Ok(count)
     }
 
     /// Retire a vacant user-created or earned squad without rewriting
@@ -2336,6 +2400,11 @@ impl BattleCatalog {
     fn apply_sequenced_edit(
         &self, progress: &mut CampaignProgress<'_>, edit: CampaignSequencedEdit,
     ) -> io::Result<()> {
+        let edit = match edit {
+            CampaignSequencedEdit::BatchAuthoredAssignments { side, assignments, refills } =>
+                CampaignSequencedEdit::BatchFleetMove { side, assignments, transfers: Vec::new(), refills },
+            other => other,
+        };
         // The outer career receipt is bound to the active campaign by the
         // reader. Also authenticate embedded legacy-format edit payloads:
         // they must not claim a different career under an otherwise valid
@@ -2347,7 +2416,8 @@ impl BattleCatalog {
             CampaignSequencedEdit::BatchPurchase { .. } => true,
             CampaignSequencedEdit::Transfer(row) => row.campaign_id == campaign,
             CampaignSequencedEdit::BatchTransfer { .. } => true,
-            CampaignSequencedEdit::BatchAuthoredAssignments { .. } => true,
+            CampaignSequencedEdit::BatchAuthoredAssignments { .. } |
+            CampaignSequencedEdit::BatchFleetMove { .. } => true,
             CampaignSequencedEdit::ReserveRefills { .. } => true,
             CampaignSequencedEdit::AuthoredAssignment(row) => row.campaign_id == campaign,
             CampaignSequencedEdit::Tactics(row) => row.campaign_id == campaign,
@@ -2563,53 +2633,20 @@ impl BattleCatalog {
                     .ok_or_else(|| invalid("saved squad transfer count overflow"))?;
             }
             CampaignSequencedEdit::BatchTransfer { side, transfers, refills } => {
-                if !matches!(side, 1 | 2) || transfers.is_empty() ||
-                    transfers.len() > 32768 {
+                if !matches!(side, 1 | 2) || transfers.is_empty() || transfers.len() > 32768 {
                     return Err(invalid("invalid native fleet batch assignment"));
                 }
-                let mut ids = HashSet::with_capacity(transfers.len());
-                let current = progress.purchases.iter()
-                    .map(|(owner, ship)| (ship.fleet_ship_id, (*owner, ship.saved_squad_id)))
-                    .collect::<HashMap<_, _>>();
-                // First validate the complete edit against the current
-                // folded career. No partial assignment is ever exposed.
-                for &(id, from, to) in &transfers {
-                    if id <= 0 || from < 0 || to < 0 || from == to ||
-                        !ids.insert(id) ||
-                        progress.is_retired_saved_squad(to) ||
-                        current.get(&id) != Some(&(side, from)) ||
-                        progress.fleet.get(&id).is_some_and(|fleet|
-                            fleet.side != side) ||
-                        (to > 0 && (
-                            progress.squads.get(&to).is_some_and(|squad|
-                                squad.side != side) ||
-                            progress.created_squads.iter().any(|squad|
-                                squad.saved_squad_id == to && squad.side != side) ||
-                            progress.tactics.iter().any(|tactics|
-                                tactics.saved_squad_id == to && tactics.side != side)))
-                    {
-                        return Err(invalid("stale, foreign or unavailable batch FleetShip"));
-                    }
-                }
+                progress.validate_acquired_transfers(side, &transfers, &mut HashSet::new())?;
                 progress.validate_refills(side, &refills, transfers.iter().map(|&(id, _, to)|
                     (id, to, progress.known_fleet_ship_type(id))))?;
+                progress.apply_acquired_transfers(side, &transfers)?;
                 progress.record_casualty_refills(side, refills);
-                let destinations = transfers.iter().map(|&(id, _, to)| (id, to))
-                    .collect::<HashMap<_, _>>();
-                for (owner, ship) in &mut progress.purchases {
-                    if *owner == side {
-                        if let Some(&new_squad) = destinations.get(&ship.fleet_ship_id) {
-                            ship.saved_squad_id = new_squad;
-                        }
-                    }
-                }
-                progress.transfer_count = progress.transfer_count
-                    .checked_add(transfers.len() as u64)
-                    .ok_or_else(|| invalid("native fleet transfer count overflow"))?;
             }
-            CampaignSequencedEdit::BatchAuthoredAssignments { side, assignments, refills } => {
-                if !matches!(side, 1 | 2) || assignments.is_empty() ||
-                    assignments.len() > 32768 {
+            CampaignSequencedEdit::BatchAuthoredAssignments { .. } =>
+                unreachable!("legacy assignments are normalized before replay"),
+            CampaignSequencedEdit::BatchFleetMove { side, assignments, transfers, refills } => {
+                let count = assignments.len().saturating_add(transfers.len());
+                if !matches!(side, 1 | 2) || count == 0 || count > 32768 {
                     return Err(invalid("invalid original FleetShip batch assignment"));
                 }
                 let mut seen = HashSet::with_capacity(assignments.len());
@@ -2642,10 +2679,15 @@ impl BattleCatalog {
                         return Err(invalid("invalid or stale original FleetShip batch assignment"));
                     }
                 }
-                progress.validate_refills(side, &refills, assignments.iter().map(|edit|
+                progress.validate_acquired_transfers(side, &transfers, &mut seen)?;
+                let replacements = assignments.iter().map(|edit|
                     (edit.fleet_ship_id, edit.to_saved_squad_id, edit.ship_type
-                        .or_else(|| progress.known_fleet_ship_type(edit.fleet_ship_id)))))?;
+                        .or_else(|| progress.known_fleet_ship_type(edit.fleet_ship_id))))
+                    .chain(transfers.iter().map(|&(id, _, to)| (id, to, progress.known_fleet_ship_type(id))));
+                progress.validate_refills(side, &refills, replacements)?;
+                progress.apply_acquired_transfers(side, &transfers)?;
                 progress.record_casualty_refills(side, refills);
+                let authored_count = assignments.len() as u64;
                 for edit in assignments {
                     let owner = progress.authored_roster.entry(edit.fleet_ship_id)
                         .or_insert(AuthoredRosterOwner {
@@ -2657,7 +2699,7 @@ impl BattleCatalog {
                     if owner.ship_type.is_none() { owner.ship_type = edit.ship_type; }
                 }
                 progress.authored_transfer_count = progress.authored_transfer_count
-                    .checked_add(seen.len() as u64)
+                    .checked_add(authored_count)
                     .ok_or_else(|| invalid("authored squad edit counter overflow"))?;
             }
             CampaignSequencedEdit::ReserveRefills { side, refills } => {

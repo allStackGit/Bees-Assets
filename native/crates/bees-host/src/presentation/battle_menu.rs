@@ -219,11 +219,9 @@ pub struct NativeTransferMenuRow {
     pub title: String,
     pub fleet_ship_id: i64,
     pub to_saved_squad_id: i64,
-    /// Original hulls need source-faction and current SavedSquad
-    /// provenance; purchased hulls use the existing transfer ledger.
+    /// Original hulls and whole-squad moves carry their source squad.
     pub authored_from: Option<(i32, i64)>,
-    /// A complete purchased-hull squad move; individual rows leave this
-    /// absent and continue using their original one-hull command path.
+    /// IDs for a whole-squad or acquired reserve-class move.
     pub batch: Option<(i32, Vec<i64>)>,
 }
 
@@ -288,7 +286,7 @@ pub enum NativeBattleMenuAction {
     Transfer { fleet_ship_id: i64, to_saved_squad_id: i64 },
     TransferBatch { side: i32, fleet_ship_ids: Vec<i64>,
         to_saved_squad_id: i64 },
-    ReassignBatch { side: i32, fleet_ship_ids: Vec<i64>,
+    MoveSquadShips { side: i32, fleet_ship_ids: Vec<i64>,
         from_saved_squad_id: i64, to_saved_squad_id: i64 },
     Reassign { side: i32, fleet_ship_id: i64,
         from_saved_squad_id: i64, to_saved_squad_id: i64 },
@@ -1697,7 +1695,7 @@ fn select_battle_inner(
                 if show_transfer {
                     transfer_rows.get(index).map(|row| match (&row.batch, row.authored_from) {
                         (Some((side, ids)), Some((_, from))) =>
-                            NativeBattleMenuAction::ReassignBatch {
+                            NativeBattleMenuAction::MoveSquadShips {
                                 side: *side,
                                 fleet_ship_ids: ids.clone(),
                                 from_saved_squad_id: from,
