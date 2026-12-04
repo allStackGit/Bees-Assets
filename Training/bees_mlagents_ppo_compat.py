@@ -675,13 +675,20 @@ def _masked_action_log_probs_and_entropy(action_model, actions, dists, masks,
                                   and special_probs.dtype == fire_probs.dtype
                                   and special_probs.device == fire_probs.device)
                 if combined_stats:
-                    probs = torch.cat((fire_probs.flatten(1), special_probs), dim=1)
-                    logs = torch.log(probs + ACTION_ENTROPY_EPSILON)
-                    products = probs * logs
+                    from bees_poca_fused_losses import categorical_stats
+                    fused = categorical_stats(fire_probs, special_probs, ACTION_ENTROPY_EPSILON)
+                    if fused is not None:
+                        logs, branch_entropy = fused
+                        fire_entropy = branch_entropy[:, :BEES_WEAPON_SLOTS]
+                        special_entropy = branch_entropy[:, BEES_WEAPON_SLOTS:]
+                    else:
+                        probs = torch.cat((fire_probs.flatten(1), special_probs), dim=1)
+                        logs = torch.log(probs + ACTION_ENTROPY_EPSILON)
+                        products = probs * logs
+                        fire_entropy = -products[:, :10].reshape_as(fire_probs).sum(dim=2)
+                        special_entropy = -products[:, 10:].sum(dim=1, keepdim=True)
                     fire_log_probs = logs[:, :10].reshape_as(fire_probs)
                     special_logs = logs[:, 10:]
-                    fire_entropy = -products[:, :10].reshape_as(fire_probs).sum(dim=2)
-                    special_entropy = -products[:, 10:].sum(dim=1, keepdim=True)
                 else:
                     fire_log_probs = torch.log(fire_probs + ACTION_ENTROPY_EPSILON)
                     fire_entropy = -(fire_probs * fire_log_probs).sum(dim=2)
@@ -10277,6 +10284,15 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             # dimension. All shards share the original total row mass.
             multiplicity = 1 if tensor.ndim == 0 else tensor.numel() // masks.numel()
             denominator = global_mass * multiplicity
+        elif (tensor.ndim > 0 and masks.ndim == 1
+              and tensor.shape[0] == masks.numel()
+              and tensor.dtype == torch.float32
+              and masks.dtype in (torch.bool, torch.float32)):
+            # A row mask is broadcast over the nonbatch dimensions. Its
+            # total mass does not require a tensor-sized ones allocation
+            # or a second elementwise multiplication.
+            multiplicity = math.prod(tensor.shape[1:])
+            denominator = masks.sum(dtype=torch.float32) * multiplicity
         else:
             denominator = (torch.ones_like(permuted) * masks).float().sum()
         return weighted.sum() / torch.clamp(denominator, min=1.0)
