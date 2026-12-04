@@ -8150,6 +8150,47 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         self_attn_masks = []
         self_attn_inputs = []
 
+        def projection_indices(member_rows, reference):
+            """Skip entirely padded member embeddings before the attention MLP.
+
+            The original attention mask remains authoritative. The CPU
+            validity arrays only identify storage padding; do not use them
+            to reinterpret NaN masks or change the logical member order.
+            """
+            if (graph_plan is not None or reference.device.type != "cuda"
+                    or batch_size < 64 or not member_rows):
+                return None
+            width = len(member_rows)
+            count = sum(batch_size if rows is None else len(rows) for rows in member_rows)
+            if not count or count * 4 > batch_size * width * 3:
+                return None
+            import numpy as np
+            key = ("member-projection-indices", id(self), width,
+                   tuple(i for i, rows in enumerate(member_rows) if rows is None),
+                   reference.device)
+            indices = cache.get(key)
+            if indices is None:
+                parts = [(np.arange(batch_size, dtype=np.int64) if rows is None
+                          else np.asarray(rows, dtype=np.int64)) * width + i
+                         for i, rows in enumerate(member_rows)]
+                indices = torch.as_tensor(np.concatenate(parts), dtype=torch.long,
+                                          device=reference.device)
+                cache[key] = indices
+            return indices
+
+        def select_members(values, indices):
+            if indices is None:
+                return values
+            return values.reshape(-1, values.shape[-1]).index_select(0, indices).unsqueeze(1)
+
+        def project_members(encoder, values, indices, width):
+            result = encoder(None, values)
+            if indices is None:
+                return result
+            return result.new_zeros((batch_size * width, result.shape[-1])).index_copy(
+                0, indices, result.squeeze(1)
+            ).reshape(batch_size, width, result.shape[-1])
+
         group_dedup_mappings = (
             dedup_plan.get("group_inverse", ())
             if dedup_plan is not None
@@ -8177,10 +8218,12 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             # every group position independently. Stack the group dimension first
             # so each discrete branch needs one one-hot kernel, not one per agent.
             encoded_tensor = torch.stack(encoded_obs, dim=1)
-            continuous_actions = torch.stack(
+            member_indices = projection_indices(valid_rows[:len(obs)], encoded_tensor)
+            encoded_tensor = select_members(encoded_tensor, member_indices)
+            continuous_actions = select_members(torch.stack(
                 [action.continuous_tensor for action in actions],
                 dim=1,
-            )
+            ), member_indices)
             if tuple(self.action_spec.discrete_branches) == BEES_DISCRETE_BRANCHES:
                 # One stack and two one-hot operations irrespective of
                 # fleet size. Preserve the vendor's invalid-index checks.
@@ -8188,6 +8231,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     branch.reshape(batch_size)
                     for action in actions for branch in action.discrete_list
                 ], dim=1).reshape(batch_size, len(actions), len(BEES_DISCRETE_BRANCHES)).long()
+                discrete = select_members(discrete, member_indices)
                 fire = torch.nn.functional.one_hot(discrete[:, :, :-1], 2).flatten(start_dim=2)
                 special = torch.nn.functional.one_hot(discrete[:, :, -1], 5)
                 flat_actions = torch.cat((
@@ -8200,6 +8244,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     branch_actions = torch.stack(
                         [a.discrete_list[branch_index] for a in actions], dim=1
                     ).reshape(batch_size, len(actions))
+                    branch_actions = select_members(
+                        branch_actions.unsqueeze(-1), member_indices
+                    ).squeeze(-1)
                     discrete_one_hot.append(torch.nn.functional.one_hot(
                         branch_actions.long(), int(branch_size)
                     ).to(dtype=continuous_actions.dtype))
@@ -8209,7 +8256,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 dim=2,
             )
             self_attn_masks.append(obs_attn_mask)
-            self_attn_inputs.append(self.obs_action_encoder(None, f_inp))
+            self_attn_inputs.append(project_members(
+                self.obs_action_encoder, f_inp, member_indices, len(obs)
+            ))
 
         if obs_only:
             obs_only_attn_mask = self._get_masks_from_nans(obs_only)
@@ -8231,8 +8280,12 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 obs_only_dedup_mappings,
             )
             g_inp = torch.stack(encoded_obs_only, dim=1)
+            member_indices = projection_indices(obs_only_valid_rows, g_inp)
             self_attn_masks.append(obs_only_attn_mask)
-            self_attn_inputs.append(self.obs_encoder(None, g_inp))
+            self_attn_inputs.append(project_members(
+                self.obs_encoder, select_members(g_inp, member_indices),
+                member_indices, len(obs_only)
+            ))
 
         if not self_attn_inputs:
             return original_multi_agent_forward(
@@ -8273,21 +8326,21 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         ):
             import numpy as np
 
-            row_counts = np.ones((batch_size,), dtype=np.int32)
-            for rows in valid_rows:
-                row_counts[np.asarray(rows, dtype=np.int64)] += 1
-
             dense_width = int(encoded_entity.shape[1])
-            bucket_rows = {}
-            packed_slots = 0
-            for row_index, count in enumerate(row_counts):
-                count = max(1, min(int(count), dense_width))
-                width = min(
-                    dense_width,
-                    max(4, ((count + 3) // 4) * 4),
-                )
-                bucket_rows.setdefault(width, []).append(row_index)
-                packed_slots += width
+            layout_key = ("attention-width-layout", id(self), batch_size, dense_width)
+            layout = cache.get(layout_key)
+            if layout is None:
+                row_counts = np.ones((batch_size,), dtype=np.int32)
+                for rows in valid_rows:
+                    row_counts[np.asarray(rows, dtype=np.int64)] += 1
+                widths = np.minimum(dense_width,
+                    np.maximum(4, ((np.clip(row_counts, 1, dense_width) + 3) // 4) * 4))
+                bucket_rows = {int(width): np.flatnonzero(widths == width)
+                               for width in np.unique(widths)}
+                packed_slots = int(widths.sum(dtype=np.int64))
+                layout = (row_counts, bucket_rows, packed_slots)
+                cache[layout_key] = layout
+            row_counts, bucket_rows, packed_slots = layout
 
             dense_slots = batch_size * dense_width
             if packed_slots * 4 <= dense_slots * 3:
