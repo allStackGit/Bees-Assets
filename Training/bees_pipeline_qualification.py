@@ -841,6 +841,7 @@ def adaptive_lifecycle(job, seconds):
         samples = []
         stable_populations = set()
         routes = set()
+        learner_shares = set()
         actor_pids = {}
         actor_restarts = False
         last_ppo = None
@@ -958,6 +959,10 @@ def adaptive_lifecycle(job, seconds):
                     routes.add(route)
                 except (OSError, ValueError):
                     pass
+                try:
+                    learner_shares.add(int((root/"secondary-learner-share").read_text()))
+                except (OSError, ValueError):
+                    pass
                 if first_update_at is not None:
                     capacity = read("capacity-live.json")
                     if (capacity and capacity.get("job_id")==identity and
@@ -976,12 +981,14 @@ def adaptive_lifecycle(job, seconds):
                             if gpu["enabled"]:
                                 expected_rate=max(expected_rate,gpu["rates"][str(gpu["route"])]["rate"])
                             key=(population,gpu["route"],expected_rate)
+                            if last_ppo.get("secondary_share",0)!=gpu.get("secondary_share",0):
+                                key=None
                             if key!=confirmation_key:
                                 confirmation_key=key
                                 confirmation_started=now
                                 confirmation_baseline=None
                                 confirmation=None
-                            if last_ppo["sampled_monotonic"]>confirmation_started:
+                            if key is not None and last_ppo["sampled_monotonic"]>confirmation_started:
                                 if confirmation_baseline is None:
                                     confirmation_baseline=last_ppo
                                 else:
@@ -990,6 +997,10 @@ def adaptive_lifecycle(job, seconds):
                                     update_delta=last_ppo["updates"]-confirmation_baseline["updates"]
                                     if span>=120 and update_delta>=2:
                                         confirmation={"population":population,"gpu_route":gpu["route"],
+                                            "secondary_share":gpu.get("secondary_share",0),
+                                            "overflow_collectors":gpu.get("overflow_collectors",0),
+                                            "secondary_minibatches":last_ppo.get("total_secondary_minibatches",0)-
+                                                confirmation_baseline.get("total_secondary_minibatches",0),
                                             "seconds":span,"updates":update_delta,
                                             "measured_rate":delta/span,"search_rate":expected_rate,
                                             "rate_ratio":delta/span/expected_rate}
@@ -1017,9 +1028,13 @@ def adaptive_lifecycle(job, seconds):
                             "update_seconds","cpu_preparation_seconds","gpu_wait_seconds",
                             "gpu_phase_seconds","gpu_fixed_cache_bytes","gpu_group_cache_bytes",
                             "peak_workspace_bytes","group_cache_copy_seconds",
+                            "secondary_share","secondary_minibatches","secondary_attempts",
+                            "secondary_rows","secondary_busy","secondary_memory_rejections",
+                            "secondary_forward_oom",
                         ) if key in last_ppo},
                         "stable_populations":sorted(stable_populations),
                         "gpu_routes_seen":sorted(routes),
+                        "secondary_learner_shares_seen":sorted(learner_shares),
                         "capacity":capacity_state,"confirmation":confirmation,
                         "resources":sample}), flush=True)
                     last_report=now
@@ -1052,6 +1067,9 @@ def adaptive_lifecycle(job, seconds):
         # These are wall-clock phase durations, not GPU kernel utilization.
         # The elapsed denominator includes collection and all inter-update gaps.
         phase_fractions={key:phase_deltas[key]/elapsed for key in phase_deltas if elapsed>0}
+        secondary_work={key:last_ppo.get("total_"+key,0)-first_ppo.get("total_"+key,0)
+                        for key in ("secondary_minibatches","secondary_attempts","secondary_rows",
+                                    "secondary_busy","secondary_memory_rejections","secondary_forward_oom")}
         broker_deltas = {}
         if first_broker is not None and last_broker is not None:
             broker_deltas = {key:last_broker[key]-first_broker[key] for key in (
@@ -1083,6 +1101,9 @@ def adaptive_lifecycle(job, seconds):
             "completed_minibatches_per_second":minibatches/elapsed if elapsed>0 else None,
             "stable_populations":sorted(stable_populations),
             "gpu_routes_seen":sorted(routes),
+            "secondary_learner_shares_seen":sorted(learner_shares),
+            "secondary_optimizer_work":secondary_work,
+            "dual_gpu_optimizer_observed":secondary_work["secondary_minibatches"]>0,
             "actor_restarts":actor_restarts, "resources":resources,
             "disposable_lineage":True, "policy_promoted":False,
             "full_requested_window":window_complete,
@@ -1098,14 +1119,16 @@ def adaptive_lifecycle(job, seconds):
             "cpu_capacity_complete":cpu_capacity_complete,"oom_kills":oom_kills,
             "capacity_state":capacity_state,
             "last_confirmed_operating_point":latest_confirmation,
-            "final_operating_point_confirmed":bool(confirmation and confirmation["rate_ratio"]>=0.90),
+            "final_operating_point_confirmed":bool(confirmation and confirmation["rate_ratio"]>=0.90
+                and (not confirmation["secondary_share"] or confirmation["secondary_minibatches"]>0)),
             "population_change_observed":len(stable_populations)>1,
             "gpu_route_change_observed":len(routes)>1}
         print(json.dumps(report), flush=True)
         if (actor_restarts or not report["sufficient_completed_work"] or
                 not report["full_requested_window"] or not report["policy_publication_observed"]
                 or not gpu_telemetry_complete or not cpu_capacity_complete or oom_kills>0
-                or not report["final_operating_point_confirmed"]):
+                or not report["final_operating_point_confirmed"]
+                or (len(expected)==2 and not report["dual_gpu_optimizer_observed"])):
             raise RuntimeError("Adaptive qualification lacks sustained optimizer, publication, resource or final operating-point evidence.")
         # A successful run is evidence, not proof of a global throughput maximum.
         return report
