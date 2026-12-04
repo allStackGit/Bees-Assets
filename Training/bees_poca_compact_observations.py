@@ -295,6 +295,156 @@ class CompactObservationPool:
         return target.reshape(len(self), self.blocks * BLOCK)[:, :self.width]
 
 
+
+class PreparedObservationChunks:
+    """CPU-only compact observation staging for a growing, unshuffled buffer.
+
+    Each chunk contains its focal rows first and locally interned group rows
+    afterwards. Cross-chunk interning uses exact compact bit keys; the final
+    pool retains every focal row in original order, including duplicates.
+    """
+    def __init__(self):
+        self.chunks = []
+        self.candidates = {}
+        self.canonical = []
+        self.focal = []
+        self.rows = 0
+        self.nbytes = 0
+
+    @staticmethod
+    def fingerprints(pool):
+        import hashlib
+        values = pool.values.detach().numpy()
+        result = []
+        for lo, hi in zip(pool.offsets[:-1], pool.offsets[1:]):
+            digest = hashlib.blake2b(digest_size=16)
+            digest.update(pool.positions[lo:hi].tobytes())
+            digest.update(values[lo:hi].tobytes())
+            result.append(digest.digest())
+        return result
+
+    @staticmethod
+    def _equal(first, i, second, j):
+        a,b = first.offsets[i:i+2]
+        c,d = second.offsets[j:j+2]
+        return (b-a == d-c and
+                np.array_equal(first.positions[a:b], second.positions[c:d]) and
+                np.array_equal(first.values[a:b].numpy().view(np.uint32),
+                               second.values[c:d].numpy().view(np.uint32)))
+
+    def append(self, chunk):
+        pool = chunk["pool"]
+        index = len(self.chunks)
+        self.chunks.append(chunk)
+        ids = np.empty(len(pool), dtype=np.int64)
+        for row,key in enumerate(chunk.pop("fingerprints")):
+            candidates = self.candidates.setdefault(key, [])
+            identity = None
+            for candidate in candidates:
+                prior_chunk, prior_row = self.canonical[candidate]
+                if self._equal(self.chunks[prior_chunk]["pool"], prior_row, pool, row):
+                    identity = candidate
+                    break
+            if identity is None:
+                identity = len(self.canonical)
+                self.canonical.append((index,row))
+                self.focal.append(-1)
+                candidates.append(identity)
+            ids[row] = identity
+            if row < chunk["rows"] and self.focal[identity] < 0:
+                self.focal[identity] = self.rows+row
+        chunk["canonical"] = ids
+        self.rows += chunk["rows"]
+        self.nbytes += (pool.nbytes + chunk["groups"].nbytes + ids.nbytes
+                        + sum(mask.nbytes for mask in chunk["presence"].values())
+                        + chunk["movement"].nbytes + chunk["faction"].nbytes)
+
+    def finish(self):
+        """Copy compact blocks once; never allocate a full-width observation matrix."""
+        if not self.chunks:
+            return None
+        # All focal rows remain distinct PPO samples. Interned group rows
+        # resolve to the first equal focal row if present, otherwise an extra.
+        remap = np.asarray(self.focal, dtype=np.int64)
+        extras = [[] for _ in self.chunks]
+        next_row = self.rows
+        # Order extras by backing chunk so block copies are vectorized.
+        for identity,(chunk,row) in enumerate(self.canonical):
+            if remap[identity] < 0:
+                extras[chunk].append((identity,row))
+        selections = [(chunk,np.arange(part["rows"],dtype=np.int64))
+                      for chunk,part in enumerate(self.chunks)]
+        for chunk,items in enumerate(extras):
+            if items:
+                identities,rows = np.asarray(items,dtype=np.int64).T
+                remap[identities] = np.arange(next_row,next_row+len(rows),dtype=np.int64)
+                next_row += len(rows)
+                selections.append((chunk,rows))
+
+        width = self.chunks[0]["pool"].width
+        counts = np.concatenate([np.diff(self.chunks[i]["pool"].offsets)[rows]
+                                 for i,rows in selections])
+        offsets = np.empty(len(counts)+1,dtype=np.int64)
+        offsets[0] = 0
+        np.cumsum(counts,out=offsets[1:])
+        positions = np.empty(int(offsets[-1]),dtype=np.uint16)
+        values = np.empty((len(positions)+1,BLOCK),dtype=np.float32)
+        values[-1].fill(0)
+        presence_parts = {name:[] for name in self.chunks[0]["presence"]}
+        cursor = 0
+        for i,rows in selections:
+            part = self.chunks[i]
+            pool = part["pool"]
+            _,_,indices = pool._selection(rows)
+            end = cursor+len(indices)
+            positions[cursor:end] = pool.positions[indices]
+            values[cursor:end] = pool.values.numpy()[indices]
+            cursor = end
+            for name,mask in part["presence"].items():
+                presence_parts[name].append(mask[rows])
+        presence = {name:np.concatenate(parts,axis=0) for name,parts in presence_parts.items()}
+        pool = CompactObservationPool(width,offsets,positions,torch.from_numpy(values))
+
+        limits = {name:max(part["limits"][name] for part in self.chunks)
+                  for name in self.chunks[0]["limits"]}
+        for name in presence:
+            if name in limits:
+                presence[name] = np.ascontiguousarray(presence[name][:,:limits[name]])
+        pool.prepare_feature_counts(presence)
+
+        # Preserve per-chunk exact weapon reuse metadata without comparing
+        # wide observations again. IDs are disjoint across chunks; this may
+        # forgo cross-chunk reuse, but can never alias different weapon sets.
+        indices = [part.get("weapons") for part in self.chunks]
+        if all(index is not None for index in indices):
+            bases = np.cumsum([0]+[len(index.active) for index in indices[:-1]],dtype=np.int64)
+            weapon_ids = {}
+            for name in indices[0].ids:
+                parts = []
+                for i,rows in selections:
+                    ids = indices[i].ids[name][rows].copy()
+                    valid = ids>=0
+                    ids[valid] += bases[i]
+                    if name in limits:
+                        ids = ids[:,:limits[name]]
+                    parts.append(ids)
+                weapon_ids[name] = np.concatenate(parts,axis=0)
+            pool.weapon_index = WeaponSetIndex(weapon_ids,np.concatenate([index.active for index in indices]))
+
+        maximum = max(part["groups"].shape[1] for part in self.chunks)
+        groups = np.full((self.rows,maximum),-1,dtype=np.int32)
+        start = 0
+        for part in self.chunks:
+            local = part["groups"]
+            dest = groups[start:start+part["rows"],:local.shape[1]]
+            valid = local>=0
+            dest[valid] = remap[part["canonical"][local[valid]]]
+            start += part["rows"]
+        return {"pool":pool,"presence":presence,"groups":groups,"limits":limits,
+                "movement":np.concatenate([part["movement"] for part in self.chunks]),
+                "faction":np.concatenate([part["faction"] for part in self.chunks])}
+
+
 class WeaponSetIndex:
     """Exact observed weapon-set IDs, interned once per immutable pool."""
 
