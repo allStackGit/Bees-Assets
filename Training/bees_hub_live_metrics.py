@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import threading
 import time
 
 ROOT_ENV = "BEES_HUB_LIVE_METRICS_ROOT"
@@ -42,6 +43,22 @@ _update_phases = {"cpu_preparation_seconds": 0.0,
 # One immutable snapshot for the controller thread and async optimizer.
 _completed_ppo = (0, 0, 0)
 _failed = False
+_kernel_dispatches = {}
+
+
+def record_kernel_dispatch(name, device):
+    """Count actual opt-in Python dispatches, not graph replay launches."""
+    key = (name, int(device.index or 0), threading.get_ident())
+    _kernel_dispatches[key] = _kernel_dispatches.get(key, 0) + 1
+
+
+def kernel_dispatch_counts():
+    # Call at completed-update boundaries after submission threads have joined.
+    totals = {}
+    for (name, index, _), count in tuple(_kernel_dispatches.items()):
+        key = f"{name}:cuda{index}"
+        totals[key] = totals.get(key, 0) + count
+    return totals
 
 
 def configured() -> bool:
