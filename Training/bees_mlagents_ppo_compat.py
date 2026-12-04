@@ -6025,6 +6025,7 @@ def _poca_dual_device_forward(
     from bees_mlagents_structured_policy import set_training_slot_limits, reset_training_slot_limits
     slot_limits = None if cached is None else cached.get("slot_limits")
     timings = {}
+    packed_secondary_gradients = None
     # Sample real device work without adding a device synchronization.
     # Only PPO uses the timing model; no-grad value work has different costs.
     sample_timing = (
@@ -6034,6 +6035,8 @@ def _poca_dual_device_forward(
     )
 
     def run(start, end, device, secondary_shard, replica=None, replica_state=None):
+        nonlocal packed_secondary_gradients
+
         def move(value):
             return value[start:end].to(device=device, non_blocking=True)
 
@@ -6149,6 +6152,11 @@ def _poca_dual_device_forward(
                     work = float((cached["groupmate_counts"][start:end]+1).sum()
                                  if estimated is None else estimated[start:end].sum())
                     timings[secondary_shard] = (work,event_start,event_end)
+                if secondary_shard and targets is not None:
+                    # Local backward is complete on this submission stream.
+                    # Queue the coalescing kernel now, rather than after
+                    # both shards have finished submitting their backwards.
+                    packed_secondary_gradients = exchange.pack_gradients(pairs)
                 return output
             finally:
                 _POCA_GROUP_BATCH_STATE.dedup_plan = prior_dedup
@@ -6180,7 +6188,7 @@ def _poca_dual_device_forward(
         with torch.cuda.device(secondary):
             state, pairs = exchange.state(shard, secondary)
         if pairs:
-            _POCA_UPDATE_CACHE_STATE.secondary_gradients = pairs
+            _POCA_UPDATE_CACHE_STATE.secondary_gradients = (pairs, None)
 
         graph_states = getattr(optimizer, "_bees_dual_graphs", {})
         graph_setup_possible = (
@@ -6235,6 +6243,9 @@ def _poca_dual_device_forward(
             optimizer._bees_dual_timing = (timings[False],timings[True])
 
         if shard_loss is not None:
+            # The producing submission stream has already queued the pack.
+            # Reduce only after both backwards, on the owning update thread.
+            _POCA_UPDATE_CACHE_STATE.secondary_gradients = (pairs, packed_secondary_gradients)
             # These are contributions to one objective, not averages of
             # independently normalized shard losses. Transfer only scalars.
             return tuple(a + b.to(primary, non_blocking=True) for a, b in zip(left, right))
@@ -11024,10 +11035,11 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             if share:
                 # Reduce only gradients that participated in the secondary
                 # graph. An unused faction head must retain grad=None.
-                pairs = _POCA_UPDATE_CACHE_STATE.secondary_gradients
-                if not pairs:
+                ownership = _POCA_UPDATE_CACHE_STATE.secondary_gradients
+                if ownership is None or not ownership[0]:
                     raise RuntimeError("Secondary PPO shard lost its gradient ownership.")
-                self._bees_secondary_exchange.reduce(pairs)
+                pairs, packed = ownership
+                self._bees_secondary_exchange.reduce(pairs, packed_groups=packed)
         finally:
             _POCA_UPDATE_CACHE_STATE.secondary_gradients = None
             _poca_nsight_end(nvtx)
