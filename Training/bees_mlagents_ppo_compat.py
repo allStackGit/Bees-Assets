@@ -4190,6 +4190,24 @@ def _poca_stage_dual_plan_cpu(plan, snapshot, budget):
         bytes_used += size
         return target
 
+    # Compact shared inputs need a single union staging buffer, not
+    # separate focal/group copies that will be gathered again on use.
+    import numpy as np
+    from bees_poca_compact_observations import CompactObservationPool
+    pool = focal_cpu[0] if len(focal_cpu) == 1 else None
+    dedup = plan["dedup"]
+    counts = snapshot[2][local]
+    common = len(snapshot) > 10 and snapshot[10]
+    if (isinstance(pool, CompactObservationPool) and plan["actor"] is not None
+            and (not counts.any() or (common and dedup is not None
+                 and dedup["packed_entity_plan"] is not None))):
+        union = local if dedup is None else np.concatenate(
+            (local, *(ids for _, ids in dedup["pools"])))
+        value = stage(pool, union)
+        if value is not None:
+            plan["staged_cpu"] = {"union": value}
+        return bytes_used
+
     for index,tensor in enumerate(focal_cpu):
         value = stage(tensor,local)
         if value is not None:
@@ -4253,7 +4271,9 @@ def _poca_materialize_forward_plan(source, local, device, plan):
             (local, *(rows for _, rows in dedup["pools"]))
         )
         packed_plan = actor_plan if dedup is None else dedup["packed_entity_plan"]
-        selected = staged.get(("focal", 0)) if len(ids) == len(local) else None
+        selected = staged.get("union")
+        if selected is None and len(ids) == len(local):
+            selected = staged.get(("focal", 0))
         if not isinstance(selected, CompactObservationPool):
             selected = pool.subset(ids, pin=device.type == "cuda")
         features = selected.encoder_features(packed_plan, device)
