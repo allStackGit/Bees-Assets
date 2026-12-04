@@ -5836,7 +5836,9 @@ fn preflight_native_fleet_edit_with_squads_and_tactics(
     // Preflight every authored configuration, not only unfinished missions;
     // otherwise a purchase or victory reward could make an older Stage
     // unloadable despite having passed its original account transaction.
-    for entry in &catalog.battles {
+    let remaining = catalog.battles.iter().filter(|entry|
+        reference.is_none_or(|active| !std::ptr::eq(active, *entry)));
+    for entry in reference.into_iter().chain(remaining) {
         let Some(mission) = entry.mission.as_ref().filter(|mission|
             mission.player_side == side) else { continue };
         // Mirror launch_catalog_battle: a mission without persistent
@@ -5851,7 +5853,10 @@ fn preflight_native_fleet_edit_with_squads_and_tactics(
         let casualties = if mission.persist_fleet_losses {
             &dead
         } else { &no_casualties };
-        for config in entry.configurations() {
+        let active_config = reference.filter(|active| std::ptr::eq(*active, entry))
+            .map(|active| active.config_for(progress));
+        let remaining = entry.configurations().filter(|config| Some(*config) != active_config);
+        for config in active_config.into_iter().chain(remaining) {
             let run_path = resolve(root, config).canonicalize()?;
             let uncached;
             let route = if let Some(cache) = cache.as_deref_mut() {
@@ -5892,9 +5897,7 @@ fn preflight_native_fleet_edit_with_squads_and_tactics(
                 .map_err(|error| contextual("shop original FleetShip reassignment", error))?;
             source.install_purchased_ships(source_archetypes, side, deployed, casualties, Some(assets))
                 .map_err(|error| contextual("shop purchased FleetShip placement", error))?;
-            if reference.is_some_and(|battle|
-                std::ptr::eq(battle, entry) && config == entry.config_for(progress))
-            {
+            if Some(config) == active_config {
                 require_campaign_refill_placements(&source, new_refills)?;
             }
             source.omit_killed_fleet_ships(side, casualties)
@@ -6142,17 +6145,17 @@ fn purchase_campaign_fleet(
     replacements.extend(campaign_reserve_candidates(&progress, owned, &authored, &dead));
     replacements.extend(order_hulls.iter().filter(|ship| ship.saved_squad_id == 0)
         .map(|ship| (ship.fleet_ship_id, ship.ship_type, None)));
-    let mut refills = plan_campaign_casualty_refills(
+    let mut refill_plan = plan_campaign_casualty_refills(
         &catalog, root, &progress, side, None, &replacements, &dead,
     )?;
-    for refill in &mut refills {
+    for refill in &mut refill_plan.refills {
         refill.reposition_existing = progress.authored_current_squad(refill.fleet_ship_id) == Some(0);
     }
     let target = match order {
         ShipyardOrder::Single | ShipyardOrder::Batch => requisition[0].1,
         ShipyardOrder::Requisition => 0,
     };
-    let mut cache = (!refills.is_empty()).then(CampaignFleetPreflightCache::default);
+    let mut cache = (!refill_plan.refills.is_empty()).then(CampaignFleetPreflightCache::default);
     let validate = |refills: &[battle_catalog::CampaignCasualtyRefill]| {
         if refills.is_empty() {
             return preflight_native_fleet_edit_with_squads_and_tactics(
@@ -6172,7 +6175,8 @@ fn purchase_campaign_fleet(
             },
         )
     };
-    let (highest_authored, skipped_refills) = preflight_campaign_refills(&mut refills, validate)?;
+    let (highest_authored, skipped_refills) = preflight_campaign_refills(&mut refill_plan, validate)?;
+    let mut refills = refill_plan.refills;
     let preflight_wall_seconds = preflight_started.elapsed().as_secs_f64();
     let mut highest = highest_authored.max(progress.highest_fleet_id());
     let mut ships = projected.split_off(existing_count);
@@ -6296,12 +6300,12 @@ fn transfer_campaign_ships(
     let root = catalog_path.parent()
         .ok_or_else(|| invalid("missing native campaign catalog root"))?;
     let preflight_started = Instant::now();
-    let mut refills = plan_campaign_casualty_refills(
+    let mut refill_plan = plan_campaign_casualty_refills(
         &catalog, root, &progress, side, None, &replacements, &casualties,
     )?;
     let authored = progress.authored_roster_for_side(side);
-    let mut cache = (!refills.is_empty()).then(CampaignFleetPreflightCache::default);
-    let (_, fallback) = preflight_campaign_refills(&mut refills, |refills| {
+    let mut cache = (!refill_plan.refills.is_empty()).then(CampaignFleetPreflightCache::default);
+    let (_, fallback) = preflight_campaign_refills(&mut refill_plan, |refills| {
         preflight_native_fleet_edit_with_squads_and_tactics(
             &catalog, root, &progress, side, &projected, &authored,
             CampaignFleetPreflight {
@@ -6310,6 +6314,7 @@ fn transfer_campaign_ships(
             },
         )
     })?;
+    let refills = refill_plan.refills;
     let preflight_wall_seconds = preflight_started.elapsed().as_secs_f64();
     let claimed = refills.len();
     let commit_started = Instant::now();
@@ -6490,14 +6495,14 @@ fn move_campaign_squad_ships(
             (id, purchases[purchased_indices[&id]].ship_type, Some(to_squad))));
         replacements.sort_unstable_by_key(|&(id, _, _)| id);
     }
-    let mut refills = plan_campaign_casualty_refills(
+    let mut refill_plan = plan_campaign_casualty_refills(
         &catalog, root, &progress, side, None, &replacements, &lost,
     )?;
-    for refill in &mut refills {
+    for refill in &mut refill_plan.refills {
         refill.reposition_existing = !purchased_indices.contains_key(&refill.fleet_ship_id);
     }
-    let mut cache = (!refills.is_empty()).then(CampaignFleetPreflightCache::default);
-    let (_, fallback) = preflight_campaign_refills(&mut refills, |refills| {
+    let mut cache = (!refill_plan.refills.is_empty()).then(CampaignFleetPreflightCache::default);
+    let (_, fallback) = preflight_campaign_refills(&mut refill_plan, |refills| {
         preflight_native_fleet_edit_with_squads_and_tactics(
             &catalog, root, &progress, side, &purchases, &projected,
             CampaignFleetPreflight {
@@ -6505,6 +6510,7 @@ fn move_campaign_squad_ships(
             },
         )
     })?;
+    let refills = refill_plan.refills;
     let preflight_wall_seconds = preflight_started.elapsed().as_secs_f64();
     let claimed = refills.len();
     let commit_started = Instant::now();
@@ -6924,14 +6930,60 @@ fn run_create_saved_squad(
     Ok(())
 }
 
+struct CampaignRefillVacancy {
+    fleet_ship_id: i64,
+    squad_id: i64,
+    ship_type: u8,
+    offset: Option<[f32; 2]>,
+    inherit_placement: bool,
+    position: Vec2,
+}
+
+impl CampaignRefillVacancy {
+    fn replacement(&self, fleet_ship_id: i64) -> battle_catalog::CampaignCasualtyRefill {
+        battle_catalog::CampaignCasualtyRefill {
+            fleet_ship_id,
+            casualty_fleet_ship_id: self.fleet_ship_id,
+            destination_saved_squad_id: self.squad_id,
+            formation_offset: self.offset,
+            inherit_placement: self.inherit_placement,
+            reposition_existing: false,
+        }
+    }
+
+    fn shares_slot(&self, other: &Self) -> bool {
+        self.fleet_ship_id == other.fleet_ship_id ||
+            (self.position - other.position).length_squared() < 0.01
+    }
+}
+
+#[derive(Default)]
+struct CampaignRefillPlan<'a> {
+    refills: Vec<battle_catalog::CampaignCasualtyRefill>,
+    vacancies: Vec<CampaignRefillVacancy>,
+    replacements: &'a [(i64, u8, Option<i64>)],
+    automatic_destinations: HashSet<i64>,
+}
+
+impl CampaignRefillPlan<'_> {
+    fn can_assign(&self, slot: &CampaignRefillVacancy, ship_type: u8, destination: Option<i64>)
+        -> bool
+    {
+        slot.ship_type == ship_type && destination.map_or_else(
+            || self.automatic_destinations.contains(&slot.squad_id),
+            |id| id == slot.squad_id,
+        )
+    }
+}
+
 /// Automatic refills are contingent on the full fleet working on every route.
 fn preflight_campaign_refills<T>(
-    refills: &mut Vec<battle_catalog::CampaignCasualtyRefill>,
+    plan: &mut CampaignRefillPlan<'_>,
     mut validate: impl FnMut(&[battle_catalog::CampaignCasualtyRefill]) -> Result<T, Box<dyn Error>>,
 ) -> Result<(T, Option<String>), Box<dyn Error>> {
-    let failure = match validate(refills) {
+    let failure = match validate(&plan.refills) {
         Ok(value) => return Ok((value, None)),
-        Err(error) if refills.is_empty() => return Err(error),
+        Err(error) if plan.refills.is_empty() => return Err(error),
         Err(error) => error,
     };
 
@@ -6939,19 +6991,20 @@ fn preflight_campaign_refills<T>(
     // Try contiguous batches before individual slots to keep the usual
     // one-invalid-slot case to a logarithmic number of route rebuilds.
     let mut validated = validate(&[]);
-    let candidates = std::mem::take(refills);
+    let candidates = std::mem::take(&mut plan.refills);
+    let mut accepted = Vec::with_capacity(candidates.len());
     let mut pending = Vec::new();
     if candidates.len() > 1 {
         let (first, rest) = candidates.split_at(candidates.len() / 2);
         pending.extend([rest, first]);
     }
     while let Some(group) = pending.pop() {
-        let retained = refills.len();
-        refills.extend_from_slice(group);
-        match validate(refills) {
+        let retained = accepted.len();
+        accepted.extend_from_slice(group);
+        match validate(&accepted) {
             Ok(value) => validated = Ok(value),
             Err(_) => {
-                refills.truncate(retained);
+                accepted.truncate(retained);
                 if group.len() > 1 {
                     let (first, rest) = group.split_at(group.len() / 2);
                     pending.extend([rest, first]);
@@ -6959,6 +7012,40 @@ fn preflight_campaign_refills<T>(
             }
         }
     }
+    // The first slot may be obstructed on the active route or may break a
+    // different route's fleet limits. Reuse the normal deployment checks
+    // for each alternative, with every already accepted refill in place.
+    let mut occupied = plan.vacancies.iter().filter(|slot| accepted.iter().any(|refill|
+        refill.casualty_fleet_ship_id == slot.fleet_ship_id &&
+        refill.destination_saved_squad_id == slot.squad_id)).collect::<Vec<_>>();
+    for original in &candidates {
+        if accepted.iter().any(|item| item.fleet_ship_id == original.fleet_ship_id) {
+            continue;
+        }
+        let Some(&(_, ship_type, destination)) = plan.replacements.iter()
+            .find(|(fleet_id, _, _)| *fleet_id == original.fleet_ship_id)
+        else { continue };
+        for slot in &plan.vacancies {
+            if slot.fleet_ship_id == original.casualty_fleet_ship_id ||
+                !plan.can_assign(slot, ship_type, destination) ||
+                occupied.iter().any(|other| slot.shares_slot(other))
+            {
+                continue;
+            }
+            let mut refill = slot.replacement(original.fleet_ship_id);
+            refill.reposition_existing = original.reposition_existing;
+            accepted.push(refill);
+            match validate(&accepted) {
+                Ok(value) => {
+                    validated = Ok(value);
+                    occupied.push(slot);
+                    break;
+                }
+                Err(_) => { accepted.pop(); }
+            }
+        }
+    }
+    plan.refills = accepted;
     validated.map(|value| (value, Some(failure.to_string())))
 }
 
@@ -6990,20 +7077,20 @@ fn require_campaign_refill_placements(
 
 /// Find physically vacant slots in the upcoming route. A purchase is
 /// bound to its ordered squad; releasing a hull may use any common squad.
-fn plan_campaign_casualty_refills(
+fn plan_campaign_casualty_refills<'a>(
     catalog: &battle_catalog::BattleCatalog, root: &Path,
     progress: &battle_catalog::CampaignProgress<'_>, side: i32, retiring: Option<i64>,
-    replacements: &[(i64, u8, Option<i64>)], dead: &HashSet<i64>,
-) -> Result<Vec<battle_catalog::CampaignCasualtyRefill>, Box<dyn Error>> {
-    if replacements.is_empty() || dead.is_empty() { return Ok(Vec::new()); }
+    replacements: &'a [(i64, u8, Option<i64>)], dead: &HashSet<i64>,
+) -> Result<CampaignRefillPlan<'a>, Box<dyn Error>> {
+    if replacements.is_empty() || dead.is_empty() { return Ok(CampaignRefillPlan::default()); }
     let classes = replacements.iter().map(|&(_, kind, _)| kind).collect::<HashSet<_>>();
     if !dead.iter().any(|&id| !progress.casualty_was_refilled(id) &&
         progress.known_fleet_ship_type(id).is_some_and(|kind| classes.contains(&kind)))
     {
-        return Ok(Vec::new());
+        return Ok(CampaignRefillPlan::default());
     }
     let Some(battle) = campaign_refill_reference(catalog, progress, side)
-        else { return Ok(Vec::new()); };
+        else { return Ok(CampaignRefillPlan::default()); };
     let (archetypes, _, assets) =
         load_native_fleet_edit_source(&resolve(root, battle.config_for(progress)))?;
     let mut scene = archetypes.clone();
@@ -7028,14 +7115,6 @@ fn plan_campaign_casualty_refills(
     let occupied = hulls.values().filter(|ship| {
         !ship.vitals.is_dead() && ship.fleet_ship_id.is_none_or(|id| !dead.contains(&id))
     }).map(|ship| ship.motion.position).collect::<Vec<_>>();
-    struct Vacancy {
-        fleet_ship_id: i64,
-        squad_id: i64,
-        ship_type: u8,
-        offset: Option<[f32; 2]>,
-        inherit_placement: bool,
-        position: Vec2,
-    }
     let mut recorded = progress.recorded_casualty_slots(side).collect::<Vec<_>>();
     recorded.sort_unstable_by_key(|&(id, _, slot)| (slot.saved_squad_id, id));
     let mut slots = Vec::new();
@@ -7056,7 +7135,7 @@ fn plan_campaign_casualty_refills(
                 scene.fleet.get(*member).is_some_and(|hull| hull.has_persistent_fleet_value)
             {
                 authored_casualties.insert(id);
-                slots.push(Vacancy {
+                slots.push(CampaignRefillVacancy {
                     fleet_ship_id: id, squad_id: destination, ship_type: ship.ship_type,
                     offset: None, inherit_placement: true, position: ship.motion.position,
                 });
@@ -7070,7 +7149,7 @@ fn plan_campaign_casualty_refills(
                 .map_err(|error| contextual("recorded casualty SavedSquad anchor", error))?;
             for &(id, ship_type, slot) in recorded_for_squad {
                 let position = anchor + (vec2(slot.offset) - anchor_offset);
-                slots.push(Vacancy {
+                slots.push(CampaignRefillVacancy {
                     fleet_ship_id: id, squad_id: destination, ship_type,
                     offset: Some(slot.offset), position,
                     // Unity stores the absolute slot, including any saved nudge.
@@ -7081,29 +7160,26 @@ fn plan_campaign_casualty_refills(
     }
     slots.retain(|slot| !occupied.iter().any(|&position|
         (position - slot.position).length_squared() < 0.01));
-    if slots.is_empty() { return Ok(Vec::new()); }
-    if replacements.iter().any(|&(_, _, squad)| squad.is_none()) {
-        let common_destinations = authored_menu_fleet(catalog, root, progress).destinations.into_iter()
-            .filter_map(|(owner, id)| (owner == side).then_some(id)).collect::<HashSet<_>>();
-        slots.retain(|slot| common_destinations.contains(&slot.squad_id));
-    }
+    if slots.is_empty() { return Ok(CampaignRefillPlan::default()); }
+    let automatic_destinations = if replacements.iter().any(|&(_, _, squad)| squad.is_none()) {
+        authored_menu_fleet(catalog, root, progress).destinations.into_iter()
+            .filter_map(|(owner, id)| (owner == side).then_some(id)).collect()
+    } else { HashSet::new() };
+    let mut plan = CampaignRefillPlan {
+        refills: Vec::new(), vacancies: slots, replacements, automatic_destinations,
+    };
+    let mut available = plan.vacancies.iter().collect::<Vec<_>>();
     let mut refills = Vec::new();
     for &(fleet_ship_id, kind, destination) in replacements {
-        let Some(index) = slots.iter().position(|slot|
-            slot.ship_type == kind && destination.is_none_or(|id| id == slot.squad_id))
-        else { continue };
-        let slot = slots.remove(index);
-        // Later acquisitions can have died at the same physical slot.
-        // One release can consume that vacancy once.
-        slots.retain(|other| other.fleet_ship_id != slot.fleet_ship_id &&
-            (other.position - slot.position).length_squared() >= 0.01);
-        refills.push(battle_catalog::CampaignCasualtyRefill {
-            fleet_ship_id, casualty_fleet_ship_id: slot.fleet_ship_id,
-            destination_saved_squad_id: slot.squad_id, formation_offset: slot.offset,
-            inherit_placement: slot.inherit_placement, reposition_existing: false,
-        });
+        if let Some(slot) = available.iter().copied()
+            .find(|slot| plan.can_assign(slot, kind, destination))
+        {
+            available.retain(|other| !slot.shares_slot(other));
+            refills.push(slot.replacement(fleet_ship_id));
+        }
     }
-    Ok(refills)
+    plan.refills = refills;
+    Ok(plan)
 }
 
 /// Unity fulfils outstanding vacancies after settling a campaign battle.
@@ -7193,16 +7269,16 @@ fn plan_campaign_reserve_refills(
     let started = Instant::now();
     let dead = progress.lost_player_fleet_ids(side)?;
     let replacements = campaign_reserve_candidates(progress, &purchases, &authored, &dead);
-    let mut refills = plan_campaign_casualty_refills(
+    let mut refill_plan = plan_campaign_casualty_refills(
         catalog, root, progress, side, None, &replacements, &dead,
     )?;
-    if refills.is_empty() { return Ok(Vec::new()); }
-    for refill in &mut refills {
+    if refill_plan.refills.is_empty() { return Ok(Vec::new()); }
+    for refill in &mut refill_plan.refills {
         refill.reposition_existing = progress.authored_current_squad(refill.fleet_ship_id) == Some(0);
     }
-    let planned = refills.len();
-    let mut cache = (!refills.is_empty()).then(CampaignFleetPreflightCache::default);
-    let (_, fallback) = preflight_campaign_refills(&mut refills, |refills| {
+    let planned = refill_plan.refills.len();
+    let mut cache = (!refill_plan.refills.is_empty()).then(CampaignFleetPreflightCache::default);
+    let (_, fallback) = preflight_campaign_refills(&mut refill_plan, |refills| {
         // No reserve assignments means no edit. The fleet may be
         // undeployable until one valid replacement is found.
         if refills.is_empty() { return Ok(0); }
@@ -7214,6 +7290,7 @@ fn plan_campaign_reserve_refills(
             CampaignFleetPreflight { new_refills: refills, cache: cache.as_mut(), ..Default::default() },
         )
     })?;
+    let refills = refill_plan.refills;
     println!("{}", json!({
         "kind": "native_campaign_reserve_refill_plan",
         "campaign_id": catalog.campaign_id, "player_side": side,
@@ -7279,14 +7356,14 @@ fn run_retire_saved_squad(
             progress.known_fleet_ship_type(id).map(|kind| (id, kind, None)))
         .collect::<Vec<_>>();
     replacements.sort_unstable_by_key(|&(id, _, _)| id);
-    let mut refills = plan_campaign_casualty_refills(
+    let mut refill_plan = plan_campaign_casualty_refills(
         &catalog, root, &progress, side, Some(saved_squad_id), &replacements, &dead,
     )?;
-    for refill in &mut refills {
+    for refill in &mut refill_plan.refills {
         refill.reposition_existing = progress.authored_current_squad(refill.fleet_ship_id).is_some();
     }
     let reference = campaign_refill_reference(&catalog, &progress, side);
-    let mut cache = (!refills.is_empty()).then(CampaignFleetPreflightCache::default);
+    let mut cache = (!refill_plan.refills.is_empty()).then(CampaignFleetPreflightCache::default);
     let validate = |refills: &[battle_catalog::CampaignCasualtyRefill]| {
         let mut purchases = purchases.clone();
         let mut authored = authored.clone();
@@ -7382,7 +7459,8 @@ fn run_retire_saved_squad(
     };
     // The automatic reassignment must work on older and alternate
     // routes too. If it fails, validate the reserve roster on its own.
-    let (checked, skipped_refills) = preflight_campaign_refills(&mut refills, validate)?;
+    let (checked, skipped_refills) = preflight_campaign_refills(&mut refill_plan, validate)?;
+    let refills = refill_plan.refills;
 
     let preflight_wall_seconds = preflight_started.elapsed().as_secs_f64();
     // Commit the fully preflighted reserve roster and retirement as one
