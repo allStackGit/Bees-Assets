@@ -29,6 +29,14 @@ class CircularAimDistribution:
         self.location = wrap_angle(location.float())
         self.concentration = torch.sigmoid(concentration_logits.float()) * MAX_CONCENTRATION
 
+    @classmethod
+    def from_parameters(cls, location, concentration):
+        """Already wrapped and bounded parameters from the fused GPU path."""
+        instance = cls.__new__(cls)
+        instance.location = location
+        instance.concentration = concentration
+        return instance
+
     def deterministic_sample(self):
         return self.location
 
