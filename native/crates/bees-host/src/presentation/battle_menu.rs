@@ -230,10 +230,54 @@ fn shipyard_checkout_error(
     cost.is_none_or(|total| total > bank).then_some("Insufficient TSV for this order")
 }
 
+#[derive(Clone, Copy)]
+struct ShipyardButton {
+    left: usize,
+    right: usize,
+    top: usize,
+    label: &'static str,
+}
+
+impl ShipyardButton {
+    const HEIGHT: usize = 30;
+
+    const fn new(left: usize, right: usize, top: usize, label: &'static str) -> Self {
+        Self { left, right, top, label }
+    }
+
+    fn hit(self, pointer: Option<(f32, f32)>) -> bool {
+        pointer.is_some_and(|(x, y)|
+            (self.left as f32..self.right as f32).contains(&x) &&
+            (self.top as f32..(self.top + Self::HEIGHT) as f32).contains(&y))
+    }
+
+    fn draw(self, pixels: &mut [u32], pointer: Option<(f32, f32)>, enabled: bool) {
+        let background = if !enabled { 0x142235 }
+            else if self.hit(pointer) { 0x38698c }
+            else { 0x294a66 };
+        for y in self.top..self.top + Self::HEIGHT {
+            pixels[y * WIDTH + self.left..y * WIDTH + self.right].fill(background);
+        }
+        let x = (self.left + self.right - text::width(self.label, 1)) / 2;
+        let y = self.top + (Self::HEIGHT - text::HEIGHT) / 2;
+        text::draw_at(pixels, WIDTH, x, y, self.label, 1,
+            if enabled { TEXT } else { MUTED });
+    }
+}
+
+const OPEN_SHIPYARD: ShipyardButton = ShipyardButton::new(566, 700, 24, "Shipyard (B)");
+const SHIPYARD_BACK: ShipyardButton = ShipyardButton::new(100, 180, 452, "Back");
+const SHIPYARD_LESS: ShipyardButton = ShipyardButton::new(196, 260, 452, "- Qty");
+const SHIPYARD_MORE: ShipyardButton = ShipyardButton::new(272, 336, 452, "+ Qty");
+const SHIPYARD_ADD: ShipyardButton = ShipyardButton::new(352, 500, 452, "Add to cart (Space)");
+const SHIPYARD_REMOVE: ShipyardButton = ShipyardButton::new(352, 492, 452, "Remove line (Del)");
+const SHIPYARD_REVIEW: ShipyardButton = ShipyardButton::new(540, 700, 452, "Review order (Tab)");
+const SHIPYARD_BUY: ShipyardButton = ShipyardButton::new(500, 700, 452, "Confirm purchase (Enter)");
+
 fn draw_shipyard_review(
     pixels: &mut [u32], cart: &[ShipyardCartLine], rows: &[NativeShopMenuRow],
     selected: usize, first: usize, bank: u64, ships: u32, price: Option<u64>,
-    message: Option<&str>, can_purchase: bool,
+    message: Option<&str>, can_purchase: bool, pointer: Option<(f32, f32)>,
 ) {
     pixels.fill(0x080e19);
     text::draw_centered(pixels, WIDTH, 24, "Review Shipyard order", 2, TEXT);
@@ -267,11 +311,12 @@ fn draw_shipyard_review(
         text::draw_centered(pixels, WIDTH, 417,
             text::fit(message.lines().next().unwrap_or(message), 714), 1, [254, 170, 150]);
     }
-    text::draw_centered(pixels, WIDTH, 441,
-        "Left / Right adjust quantity   Delete removes line   Tab / Esc back", 1, MUTED);
-    if can_purchase {
-        text::draw_centered(pixels, WIDTH, 464, "Enter confirms purchase", 1, TEXT);
-    }
+    let selected = cart.get(selected);
+    SHIPYARD_BACK.draw(pixels, pointer, true);
+    SHIPYARD_LESS.draw(pixels, pointer, selected.is_some_and(|line| line.quantity > 1));
+    SHIPYARD_MORE.draw(pixels, pointer, selected.is_some() && ships < 256);
+    SHIPYARD_REMOVE.draw(pixels, pointer, selected.is_some());
+    SHIPYARD_BUY.draw(pixels, pointer, can_purchase);
 }
 
 /// Read-only projection from the committed source campaign ledger. No
@@ -1441,6 +1486,7 @@ fn select_battle_inner(
     let mut cart_selected = 0;
     let mut cart_first = 0;
     let mut shop_quantity = 1u32;
+    let mut purchase_pressed = false;
     let mut fleet_selected = 0_usize;
     let mut fleet_first = 0_usize;
     if let (Some(index), Some((edit, _))) = (rejected_row, rejected_tactics) {
@@ -1537,44 +1583,54 @@ fn select_battle_inner(
             continue;
         }
         if shop_review {
-            if window.is_key_pressed(Key::Tab, KeyRepeat::No) {
+            let pointer = super::virtual_window_mouse(&window, WIDTH, HEIGHT);
+            let pressed = window.get_mouse_down(MouseButton::Left);
+            let click = if pressed && !mouse_down { pointer } else { None };
+            let released = !pressed && mouse_down;
+            mouse_down = pressed;
+            if window.is_key_pressed(Key::Tab, KeyRepeat::No) || SHIPYARD_BACK.hit(click) {
                 shop_review = false;
                 window.update();
                 continue;
             }
             navigate_rows(&window, &mut cart_selected, &mut cart_first, shop_cart.len());
-            let pressed = window.get_mouse_down(MouseButton::Left);
-            if pressed && !mouse_down {
-                if let Some((x, y)) = super::virtual_window_mouse(&window, WIDTH, HEIGHT) {
-                    let y = y as usize;
-                    if (100.0..700.0).contains(&x) &&
-                        (LIST_TOP..LIST_TOP + PAGE_SIZE * ROW_HEIGHT).contains(&y) {
-                        let index = cart_first + (y - LIST_TOP) / ROW_HEIGHT;
-                        if index < shop_cart.len() { cart_selected = index; }
-                    }
+            if let Some((x, y)) = click {
+                let y = y as usize;
+                if (100.0..700.0).contains(&x) &&
+                    (LIST_TOP..LIST_TOP + PAGE_SIZE * ROW_HEIGHT).contains(&y) {
+                    let index = cart_first + (y - LIST_TOP) / ROW_HEIGHT;
+                    if index < shop_cart.len() { cart_selected = index; }
                 }
             }
-            mouse_down = pressed;
             let (ships, _) = shipyard_cart_total(&shop_cart, shop_rows);
             if let Some(line) = shop_cart.get_mut(cart_selected) {
                 if window.is_key_pressed(Key::Delete, KeyRepeat::No) ||
-                    window.is_key_pressed(Key::Backspace, KeyRepeat::No)
+                    window.is_key_pressed(Key::Backspace, KeyRepeat::No) || SHIPYARD_REMOVE.hit(click)
                 {
                     shop_cart.remove(cart_selected);
                     cart_selected = cart_selected.min(shop_cart.len().saturating_sub(1));
                     cart_first = cart_first.min(cart_selected);
                     shop_error = None;
-                } else if window.is_key_pressed(Key::Left, KeyRepeat::Yes) && line.quantity > 1 {
+                } else if line.quantity > 1 &&
+                    (window.is_key_pressed(Key::Left, KeyRepeat::Yes) || SHIPYARD_LESS.hit(click))
+                {
                     line.quantity -= 1;
                     shop_error = None;
-                } else if window.is_key_pressed(Key::Right, KeyRepeat::Yes) && ships < 256 {
+                } else if ships < 256 &&
+                    (window.is_key_pressed(Key::Right, KeyRepeat::Yes) || SHIPYARD_MORE.hit(click))
+                {
                     line.quantity += 1;
                     shop_error = None;
                 }
             }
             let (ships, price) = shipyard_cart_total(&shop_cart, shop_rows);
             let unavailable = shipyard_checkout_error(&shop_cart, shop_rows, banked_tsv, ships, price);
-            if unavailable.is_none() && window.is_key_pressed(Key::Enter, KeyRepeat::No) {
+            if click.is_some() {
+                purchase_pressed = unavailable.is_none() && SHIPYARD_BUY.hit(click);
+            }
+            let confirm_click = released && purchase_pressed && SHIPYARD_BUY.hit(pointer);
+            if released { purchase_pressed = false; }
+            if unavailable.is_none() && (window.is_key_pressed(Key::Enter, KeyRepeat::No) || confirm_click) {
                 return Ok(Some(NativeBattleMenuAction::BuyFleet {
                     side: shop_cart[0].side,
                     requisition: shop_cart.iter()
@@ -1582,7 +1638,7 @@ fn select_battle_inner(
                 }));
             }
             draw_shipyard_review(&mut pixels, &shop_cart, shop_rows, cart_selected, cart_first,
-                banked_tsv, ships, price, unavailable.or(shop_error), unavailable.is_none());
+                banked_tsv, ships, price, unavailable.or(shop_error), unavailable.is_none(), pointer);
             window.update_with_buffer(&pixels, WIDTH, HEIGHT)?;
             continue;
         }
@@ -1968,12 +2024,21 @@ fn select_battle_inner(
             cart_first = 0;
         }
         if show_shop || show_transfer || show_create || show_tactics || show_delete {
+            let pressed = window.get_mouse_down(MouseButton::Left);
+            let pointer = super::virtual_window_mouse(&window, WIDTH, HEIGHT);
+            let click = if pressed && !mouse_down { pointer } else { None };
+            mouse_down = pressed;
             if show_shop {
-                if window.is_key_pressed(Key::Left, KeyRepeat::No) {
+                if SHIPYARD_BACK.hit(click) {
+                    show_shop = false;
+                    window.update();
+                    continue;
+                }
+                if window.is_key_pressed(Key::Left, KeyRepeat::No) || SHIPYARD_LESS.hit(click) {
                     shop_quantity = match shop_quantity {
                         1 => 10, 2 => 1, 5 => 2, _ => 5,
                     };
-                } else if window.is_key_pressed(Key::Right, KeyRepeat::No) {
+                } else if window.is_key_pressed(Key::Right, KeyRepeat::No) || SHIPYARD_MORE.hit(click) {
                     shop_quantity = match shop_quantity {
                         1 => 2, 2 => 5, 5 => 10, _ => 1,
                     };
@@ -2190,7 +2255,7 @@ fn select_battle_inner(
                     shop_cart.pop();
                     shop_error = None;
                 }
-                if window.is_key_pressed(Key::Space, KeyRepeat::No) ||
+                if window.is_key_pressed(Key::Space, KeyRepeat::No) || SHIPYARD_ADD.hit(click) ||
                     (shop_cart.is_empty() && window.is_key_pressed(Key::Enter, KeyRepeat::No))
                 {
                     let (ships, spent) = shipyard_cart_total(&shop_cart, shop_rows);
@@ -2227,9 +2292,10 @@ fn select_battle_inner(
             }
             let enter = window.is_key_pressed(Key::Enter, KeyRepeat::No);
             if show_shop && !shop_cart.is_empty() &&
-                (enter || window.is_key_pressed(Key::Tab, KeyRepeat::No))
+                (enter || window.is_key_pressed(Key::Tab, KeyRepeat::No) || SHIPYARD_REVIEW.hit(click))
             {
                 shop_review = true;
+                purchase_pressed = false;
                 window.update();
                 continue;
             }
@@ -2241,35 +2307,31 @@ fn select_battle_inner(
                     return Ok(Some(action));
                 }
             }
-            let pressed = window.get_mouse_down(MouseButton::Left);
-            if pressed && !mouse_down {
-                if let Some((x, y)) = super::virtual_window_mouse(&window, WIDTH, HEIGHT) {
-                    let y = y as usize;
-                    if (100.0..700.0).contains(&x) &&
-                        (LIST_TOP..LIST_TOP + PAGE_SIZE * ROW_HEIGHT).contains(&y)
-                    {
-                        let index = shop_first + (y - LIST_TOP) / ROW_HEIGHT;
-                        if index < count {
-                            shop_selected = index;
-                            if (y - LIST_TOP) % ROW_HEIGHT < ROW_HEIGHT - 4 {
-                                if show_tactics || show_delete || show_shop || show_transfer {
-                                    // Fleet edits ask for Enter after selection.
-                                    if show_tactics && tactic_edit_index != Some(index) {
-                                        tactic_edit_index = None;
-                                    }
-                                } else if let Some(action) = choose(index, tactic_edit_index,
-                                    tactic_strategy, tactic_chase, tactic_cease_fire,
-                                    tactic_match_speed, tactic_color, tactic_formation,
-                                    &tactic_placements)
-                                {
-                                    return Ok(Some(action));
+            if let Some((x, y)) = click {
+                let y = y as usize;
+                if (100.0..700.0).contains(&x) &&
+                    (LIST_TOP..LIST_TOP + PAGE_SIZE * ROW_HEIGHT).contains(&y)
+                {
+                    let index = shop_first + (y - LIST_TOP) / ROW_HEIGHT;
+                    if index < count {
+                        shop_selected = index;
+                        if (y - LIST_TOP) % ROW_HEIGHT < ROW_HEIGHT - 4 {
+                            if show_tactics || show_delete || show_shop || show_transfer {
+                                // Fleet edits ask for Enter after selection.
+                                if show_tactics && tactic_edit_index != Some(index) {
+                                    tactic_edit_index = None;
                                 }
+                            } else if let Some(action) = choose(index, tactic_edit_index,
+                                tactic_strategy, tactic_chase, tactic_cease_fire,
+                                tactic_match_speed, tactic_color, tactic_formation,
+                                &tactic_placements)
+                            {
+                                return Ok(Some(action));
                             }
                         }
                     }
                 }
             }
-            mouse_down = pressed;
             pixels.fill(0x080e19);
             text::draw_centered(&mut pixels, WIDTH, 24,
                 if show_transfer { "Assign fleet" }
@@ -2427,29 +2489,34 @@ fn select_battle_inner(
                     (shop_first + PAGE_SIZE).min(count), count);
                 text::draw_centered(&mut pixels, WIDTH, 417, &page, 1, MUTED);
             }
-            text::draw_centered(&mut pixels, WIDTH, 441,
-                if show_tactics {
-                    if placing_ship {
-                        "Ship: arrows move 8, Shift+arrows .25 | PgUp/PgDn ship | Del reset | J done"
+            if !show_shop {
+                text::draw_centered(&mut pixels, WIDTH, 441,
+                    if show_tactics {
+                        if placing_ship {
+                            "Ship: arrows move 8, Shift+arrows .25 | PgUp/PgDn ship | Del reset | J done"
+                        } else {
+                            "Arrows strategy | Shift+arrows move squad | G drag | J nudge | F form W width O turn X mirror"
+                        }
+                    } else if show_delete {
+                        "Up/Down select   Enter delete   D close   Esc back"
+                    } else if show_transfer {
+                        "Up/Down select   Enter move   T close   Esc back"
                     } else {
-                        "Arrows strategy | Shift+arrows move squad | G drag | J nudge | F form W width O turn X mirror"
-                    }
-                } else if show_delete {
-                    "Up/Down select   Enter delete   D close   Esc back"
-                } else if show_transfer {
-                    "Up/Down select   Enter move   T close   Esc back"
-                } else if show_shop {
-                    "Arrows select and set quantity   Space add to cart   Backspace undo"
-                } else {
-                    "Enter select   B build   T transfer   N new   D delete   P tactics"
-                }, 1, MUTED);
+                        "Enter select   B build   T transfer   N new   D delete   P tactics"
+                    }, 1, MUTED);
+            }
             if show_tactics {
                 text::draw_centered(&mut pixels, WIDTH, 464,
                     "C cycle chase | V fire M speed | R color H RGB | Enter saves", 1, MUTED);
             } else if show_shop {
-                text::draw_centered(&mut pixels, WIDTH, 464,
-                    if shop_cart.is_empty() { "Enter reviews selected ships   B close   Esc back" }
-                    else { "Enter / Tab review cart   B close   Esc back" }, 1, MUTED);
+                let can_add = shop_rows.get(shop_selected).is_some_and(|row|
+                    cart_tsv.is_some_and(|spent| row.cart_error(shop_quantity, banked_tsv,
+                        shop_cart.first().map(|line| line.side), cart_ships, spent).is_none()));
+                SHIPYARD_BACK.draw(&mut pixels, pointer, true);
+                SHIPYARD_LESS.draw(&mut pixels, pointer, !shop_rows.is_empty());
+                SHIPYARD_MORE.draw(&mut pixels, pointer, !shop_rows.is_empty());
+                SHIPYARD_ADD.draw(&mut pixels, pointer, can_add);
+                SHIPYARD_REVIEW.draw(&mut pixels, pointer, !shop_cart.is_empty());
             }
             window.update_with_buffer(&pixels, WIDTH, HEIGHT)?;
             continue;
@@ -2523,8 +2590,15 @@ fn select_battle_inner(
             return Ok(Some(NativeBattleMenuAction::Play(*selected)));
         }
         let pressed = window.get_mouse_down(MouseButton::Left);
+        let pointer = super::virtual_window_mouse(&window, WIDTH, HEIGHT);
         if pressed && !mouse_down {
-            if let Some((x, y)) = super::virtual_window_mouse(&window, WIDTH, HEIGHT) {
+            if !library_mode && OPEN_SHIPYARD.hit(pointer) {
+                show_shop = true;
+                mouse_down = pressed;
+                window.update();
+                continue;
+            }
+            if let Some((x, y)) = pointer {
                 let y = y as usize;
                 if practice_available && (220.0..580.0).contains(&x) && (68..94).contains(&y) {
                     return Ok(Some(NativeBattleMenuAction::Practice(*selected)));
@@ -2545,6 +2619,9 @@ fn select_battle_inner(
         pixels.fill(0x080e19);
         text::draw_centered(&mut pixels, WIDTH, 24,
             text::fit(library_title.unwrap_or("Battles"), (WIDTH - 60) / 2), 2, TEXT);
+        if !library_mode {
+            OPEN_SHIPYARD.draw(&mut pixels, pointer, true);
+        }
         let subtitle = match library_title {
             Some("Bees Native") => "Campaigns and quick battles",
             Some(_) => "",
@@ -2586,7 +2663,7 @@ fn select_battle_inner(
         }
         text::draw_centered(&mut pixels, WIDTH, 441,
             if library_mode { "Enter open   Wheel / arrows / PageUp / PageDown browse   Esc exit" }
-            else { "Enter play  B build  T transfer  N new  D delete  P tactics  R name  F2 codex  F fleet  S squads" },
+            else { "Enter play  T transfer  N new  D delete  P tactics  R name  F2 codex  F fleet  S squads" },
             1, MUTED);
         if launch_failed {
             text::draw_centered(&mut pixels, WIDTH, 468,
