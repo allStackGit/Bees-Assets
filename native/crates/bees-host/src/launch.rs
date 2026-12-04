@@ -5690,6 +5690,7 @@ struct CampaignFleetRouteSource {
     assets: NativeSceneAssets,
     fleet_ids: HashSet<i64>,
     highest_fleet_id: i64,
+    highest_saved_squad_id: i64,
 }
 
 impl CampaignFleetRouteSource {
@@ -5705,12 +5706,14 @@ impl CampaignFleetRouteSource {
             _ => None,
         }).collect::<HashSet<_>>();
         let highest_fleet_id = fleet_ids.iter().copied().max().unwrap_or(0);
-        Ok(Self { scene, assets, fleet_ids, highest_fleet_id })
+        let highest_saved_squad_id = scene.source_squads.iter()
+            .filter_map(|squad| squad.saved_squad_id).max().unwrap_or(0);
+        Ok(Self { scene, assets, fleet_ids, highest_fleet_id, highest_saved_squad_id })
     }
 }
 
-/// Only transactions with provisional refills retain multiple route
-/// snapshots. The cache is dropped before releasing the career writer.
+/// A multi-pass fleet edit can reuse immutable routes for the lifetime of
+/// its career writer lease.
 #[derive(Default)]
 struct CampaignFleetPreflightCache {
     routes: HashMap<PathBuf, CampaignFleetRouteSource>,
@@ -6642,27 +6645,25 @@ fn create_populated_campaign_squad(
         .max(catalog.reserved_saved_squad_id_ceiling());
     let mut representative = None;
     let mut fallback = None;
+    let mut cache = CampaignFleetPreflightCache::default();
     for battle in &catalog.battles {
         let Some(mission) = battle.mission.as_ref().filter(|m| m.player_side == side)
             else { continue };
-        fallback.get_or_insert(battle.config_for(&progress));
+        let active = (battle.config_for(&progress), mission.persist_fleet_losses);
+        fallback.get_or_insert(active);
         if !progress.completed(&mission.id) {
-            representative.get_or_insert(battle.config_for(&progress));
+            representative.get_or_insert(active);
         }
         for config in battle.configurations() {
-            let source = load_native_fleet_edit_scene(
-                &resolve(root, config).canonicalize()?)?;
-            for squad in &source.source_squads {
-                if let Some(id) = squad.saved_squad_id {
-                    highest = highest.max(id);
-                }
-            }
+            let source = cache.route(resolve(root, config).canonicalize()?, side)?;
+            highest = highest.max(source.highest_saved_squad_id);
         }
     }
-    let config = representative.or(fallback)
+    let (config, persist_losses) = representative.or(fallback)
         .ok_or_else(|| invalid("campaign has no player-owned source Level"))?;
-    let (archetypes, _, assets) = load_native_fleet_edit_source(
-        &resolve(root, config).canonicalize()?)?;
+    let template_route = cache.route(resolve(root, config).canonicalize()?, side)?;
+    let archetypes = &template_route.scene;
+    let assets = &template_route.assets;
     let new_id = highest.checked_add(1).filter(|&id| id < i64::MAX)
         .ok_or_else(|| invalid("SavedSquad IDs exhausted"))?;
     let created = NativeCreatedSquad {
@@ -6672,14 +6673,9 @@ fn create_populated_campaign_squad(
     let dead = progress.lost_player_fleet_ids(side)?;
     let original = progress.authored_roster_for_side(side);
     let purchases = progress.purchases_for_side(side);
-    let mission = catalog.battles.iter().filter_map(|battle|
-        battle.mission.as_ref().map(|mission| (battle, mission))
-    ).find(|(battle, _)| battle.config_for(&progress) == config)
-        .map(|(_, mission)| mission);
     let empty = HashSet::new();
-    let casualties = if mission.is_some_and(|m| m.persist_fleet_losses) {
-        &dead
-    } else { &empty };
+    let casualties = if persist_losses { &dead } else { &empty };
+    let saved_tactics = progress.tactics_for_side(side);
     let original_deployed = original.iter().copied()
         .filter(|(id, _, _)| !casualties.contains(id)).collect::<Vec<_>>();
     let purchased_deployed = purchases.iter().copied()
@@ -6687,12 +6683,12 @@ fn create_populated_campaign_squad(
             !casualties.contains(&ship.fleet_ship_id)).collect::<Vec<_>>();
     scene.install_created_squads(side, &progress.created_squads_for_side(side))
         .map_err(|e| contextual("original SavedSquad templates", e))?;
-    scene.apply_saved_squad_tactics(side, &progress.tactics_for_side(side))
+    scene.apply_saved_squad_tactics(side, &saved_tactics)
         .map_err(|e| contextual("original SavedSquad tactics", e))?;
     apply_casualty_refill_slots(&mut scene, progress.casualty_refills.iter());
-    scene.apply_authored_fleet_roster(&archetypes, side, &original_deployed, casualties)
+    scene.apply_authored_fleet_roster(archetypes, side, &original_deployed, casualties)
         .map_err(|e| contextual("original FleetShip owners", e))?;
-    scene.install_purchased_ships(&archetypes, side, &purchased_deployed, casualties)
+    scene.install_purchased_ships(archetypes, side, &purchased_deployed, casualties)
         .map_err(|e| contextual("purchased FleetShip owners", e))?;
     scene.omit_killed_fleet_ships(side, casualties)
         .map_err(|e| contextual("template fleet casualties", e))?;
@@ -6701,7 +6697,7 @@ fn create_populated_campaign_squad(
     // Copy the same live Squad state that the next native battle will use,
     // not an unfinalized SavedSquad command-default snapshot.
     scene.finalize_campaign_squad_tactics(
-        side, &progress.tactics_for_side(side), &assets,
+        side, &saved_tactics, assets,
     ).map_err(|e| contextual("template effective command settings", e))?;
     let squad = scene.source_squads.iter().find(|squad|
         squad.saved_squad_id == Some(template_id) && squad.side == side &&
@@ -6806,6 +6802,7 @@ fn create_populated_campaign_squad(
             required_roster: Some(CampaignRequiredSquadRoster {
                 active_config: config, fleet_ship_ids: &selected_ids,
             }),
+            cache: Some(&mut cache),
             ..Default::default()
         },
     )?;
@@ -6830,6 +6827,8 @@ fn create_populated_campaign_squad(
         "assigned_reserve_ships": selected.len(), "copied_formation_slots": copied_slots,
         "fleet_ship_ids": selected_ids,
         "preflight_wall_seconds": preflight_wall_seconds,
+        "preflight_routes_loaded": cache.routes.len(),
+        "preflight_route_reuses": cache.reuses,
         "cost_tsv": 0,
     }));
     Ok(())
