@@ -5876,7 +5876,8 @@ def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, 
     parameters = tuple(t for t in tensors.values() if t.requires_grad)
     signature = (
         _poca_graph_inputs_layout(live, leaves),
-        tuple((name, id(tensor), tensor.data_ptr(), tuple(tensor.shape), tensor.dtype,
+        tuple((name, id(tensor), tensor.data_ptr(), tuple(tensor.shape),
+               tuple(tensor.stride()), tensor.dtype, tensor.device,
                tensor.requires_grad) for name, tensor in sorted(tensors.items())),
         tuple(module.training for module in modules.modules()),
     )
@@ -5887,6 +5888,8 @@ def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, 
             _poca_release_dual_graphs(optimizer, device)
             return None
         if state["signature"] != signature:
+            _POCA_TIMING_STATE.graph_layout_skips = int(
+                getattr(_POCA_TIMING_STATE, "graph_layout_skips", 0)) + 1
             # One graph per shard, retained across compatible updates.
             # A different minibatch shape is not a reason to discard a
             # reusable capture. The eager path resets and computes its own
@@ -10290,15 +10293,12 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             _POCA_UPDATE_CACHE_STATE.actor_update = True
 
         _poca_flush_cuda_timings()
-        if not diagnostics_enabled:
-            # Preserve the pre-existing update-completion barrier when CUDA timing
-            # events are disabled. The async PPO future publishes policy weights
-            # to the main trainer thread only after this update returns.
-            from mlagents.torch_utils import default_device, torch
-
-            if getattr(default_device(), "type", None) == "cuda":
-                torch.cuda.synchronize()
-        # The timing flush or completion barrier above has finished the
+        if getattr(default_device(), "type", None) == "cuda":
+            # The completed-update boundary is authoritative even if a
+            # diagnostic event could not be sampled. No retained graph may
+            # be released or handed to trajectory processing before it.
+            torch.cuda.synchronize()
+        # The completion barrier above has finished the
         # primary work, and each secondary lease has already been returned.
         _poca_update_graph_lifetime(
             self.optimizer, workspace_shape, requested_secondary_share, finished=True)
