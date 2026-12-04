@@ -122,7 +122,8 @@ def publish_ppo_update(seconds: float, materialize_seconds: float,
                     "device_cache_copy_seconds", "group_cache_copy_seconds",
                     "secondary_share", "secondary_minibatches", "secondary_attempts", "secondary_rows",
                     "secondary_busy", "secondary_memory_rejections", "secondary_forward_oom",
-                    "secondary_shrunk_minibatches"):
+                    "secondary_shrunk_minibatches", "secondary_admission_budget_bytes",
+                    "secondary_inference_growth_reserve_bytes"):
             value = cache_metrics.get(key)
             if type(value) in (int, float) and math.isfinite(value) and value >= 0:
                 cache[key] = value
