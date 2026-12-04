@@ -492,8 +492,8 @@ class ElasticBrokerClient(worker.BrokerClient):
             raise RuntimeError("Invalid capacity trial response.")
         return value["granted"]
 
-    def trajectories(self, payload: Mapping[str, Any]) -> None:
-        super().trajectories(self._owned_payload(payload))
+    def _trajectory_payload(self, payload: Mapping[str, Any]) -> Mapping[str, Any]:
+        return self._owned_payload(payload)
 
     def reset_ack(self, payload: Mapping[str, Any]) -> None:
         super().reset_ack(self._owned_payload(payload))
