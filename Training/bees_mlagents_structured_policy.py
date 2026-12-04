@@ -482,7 +482,7 @@ def _pool_single_occupied_entity(
     return torch.sum(entities * mask.unsqueeze(2), dim=1)
 
 
-def _gather_occupied_slots(values, indices):
+def _gather_occupied_slots(values, indices, *, padded=False):
     """Gather from a strided [batch, slots, features] observation view.
 
     Flattening a family sliced out of a wide observation can materialize
@@ -490,13 +490,17 @@ def _gather_occupied_slots(values, indices):
     instead, retaining the exact flattened-slot order.
     """
     slots = int(values.shape[1])
+    safe = indices.clamp_min(0) if padded else indices
     if slots == 1:
-        return values[:, 0, :].index_select(0, indices)
-    if values.stride(0) == slots * values.stride(1):
-        return values.reshape(-1, values.shape[2]).index_select(0, indices)
-    rows = torch.div(indices, slots, rounding_mode="floor")
-    columns = indices.remainder(slots)
-    return values[rows, columns]
+        selected = values[:, 0, :].index_select(0, safe)
+    elif values.stride(0) == slots * values.stride(1):
+        selected = values.reshape(-1, values.shape[2]).index_select(0, safe)
+    else:
+        rows = torch.div(safe, slots, rounding_mode="floor")
+        columns = safe.remainder(slots)
+        selected = values[rows, columns]
+    # A graph-only sentinel is a finite zero row, never a real observation.
+    return selected.masked_fill((indices < 0).unsqueeze(1), 0.0) if padded else selected
 
 
 def _attention_weighted_sum(entities, weights):
@@ -561,6 +565,7 @@ class _MaskedAttentionPool(nn.Module):
         *,
         single_occupied: bool = False,
         segments=None,
+        padded: bool = False,
     ) -> torch.Tensor:
         """Exact masked attention over only occupied rows."""
 
@@ -574,6 +579,7 @@ class _MaskedAttentionPool(nn.Module):
         k = self.key(entities)
         if (
             _PACKED_ATTENTION_TRITON
+            and not padded
             and segments is not None
             and entities.device.type == "cuda"
             and entities.dtype == q.dtype == k.dtype == presence.dtype == torch.float32
@@ -585,8 +591,9 @@ class _MaskedAttentionPool(nn.Module):
                 entities, q, k, presence, offsets, max_count, 1.0 / self.scale
             )
 
-        rows = (flat_indices if int(slot_count) == 1 else torch.div(
-            flat_indices, int(slot_count), rounding_mode="floor"
+        safe_indices = flat_indices.clamp_min(0) if padded else flat_indices
+        rows = (safe_indices if int(slot_count) == 1 else torch.div(
+            safe_indices, int(slot_count), rounding_mode="floor"
         )).to(dtype=torch.long)
         mask = torch.clamp(
             presence.to(dtype=entities.dtype),
@@ -602,7 +609,7 @@ class _MaskedAttentionPool(nn.Module):
         )
         masked_scores = scores + (1.0 - mask) * -10000.0
 
-        if slot_count == 1 or single_occupied:
+        if not padded and (slot_count == 1 or single_occupied):
             # CPU packing guarantees unique output rows. Preserve the
             # detached maximum and denominator clamp (including fractional
             # presence and score gradients), but avoid segmented reductions.
@@ -613,6 +620,12 @@ class _MaskedAttentionPool(nn.Module):
                 (batch_size, entities.shape[1])
             ).index_copy_(0, rows, weighted)
 
+        # Sentinels must not participate in the segmented maximum. A
+        # dummy key with a finite score could otherwise dominate a real key.
+        valid = flat_indices >= 0 if padded else None
+        if padded:
+            masked_scores = masked_scores.masked_fill(~valid, float("-inf"))
+            mask = mask.masked_fill(~valid, 0.0)
         maxima = masked_scores.new_full(
             (batch_size,),
             float("-inf"),
@@ -627,9 +640,12 @@ class _MaskedAttentionPool(nn.Module):
         # The per-row maximum is only a numerical-stability shift. Detaching it
         # preserves the exact softmax gradient while keeping packed attention
         # independent of scatter-reduce backward behavior.
-        exponentials = torch.exp(
-            masked_scores - maxima.index_select(0, rows)
-        ) * mask
+        shifted = masked_scores - maxima.index_select(0, rows)
+        if padded:
+            # Entirely empty rows have max=-inf. Avoid exp(NaN) even
+            # though the sentinel would subsequently receive zero weight.
+            shifted = torch.where(valid, shifted, torch.zeros_like(shifted))
+        exponentials = torch.exp(shifted) * mask
         denominator = exponentials.new_zeros((batch_size,))
         denominator.index_add_(0, rows, exponentials)
         # The denominator is shared by all occupied slots in a row.
@@ -850,6 +866,7 @@ class BeesStructuredObservationEncoder(nn.Module):
         raw: torch.Tensor,
         active_indices=None,
         self_common=None,
+        active_padded=False,
     ):
         batch = normalized.shape[0]
         entity_count = normalized.shape[1]
@@ -928,16 +945,20 @@ class BeesStructuredObservationEncoder(nn.Module):
             else torch.nonzero(flat_presence > 0.0, as_tuple=False).squeeze(1)
         )
         if active.numel() > 0 or self_common is not None:
-            active_embedding = encode_common(flat.index_select(0, active))
-            active_embedding = active_embedding * flat_presence.index_select(
-                0,
-                active,
-            ).unsqueeze(1)
-            embedded_flat = embedded_flat.index_copy(
-                0,
-                active,
-                active_embedding,
-            )
+            safe = active.clamp_min(0) if active_padded else active
+            selected = flat.index_select(0, safe)
+            selected_presence = flat_presence.index_select(0, safe)
+            if active_padded:
+                valid = active >= 0
+                selected = selected.masked_fill(~valid.unsqueeze(1), 0.0)
+                selected_presence = selected_presence.masked_fill(~valid, 0.0)
+            active_embedding = encode_common(selected) * selected_presence.unsqueeze(1)
+            # Padded entries all reference a safe index but contribute zero.
+            # index_copy would overwrite a real weapon at that index.
+            if active_padded:
+                embedded_flat = embedded_flat.index_add(0, safe, active_embedding)
+            else:
+                embedded_flat = embedded_flat.index_copy(0, safe, active_embedding)
         embedded = embedded_flat.reshape(
             batch,
             entity_count,
@@ -1276,6 +1297,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                 active_raw.index_select(0, unique).unsqueeze(1),
                 active_indices=weapon_plan["active"],
                 self_common=self_common,
+                active_padded=bool(weapon_plan.get("active_padded", False)),
             )
         else:
             inverse = None
@@ -1307,6 +1329,7 @@ class BeesStructuredObservationEncoder(nn.Module):
         normalized: torch.Tensor,
         raw: torch.Tensor,
         active_indices: torch.Tensor,
+        *, padded=False,
     ):
         if int(active_indices.numel()) == 0:
             return (
@@ -1315,9 +1338,9 @@ class BeesStructuredObservationEncoder(nn.Module):
                 ),
                 normalized.new_zeros((0,)),
             )
-        active_normalized = _gather_occupied_slots(normalized, active_indices)
+        active_normalized = _gather_occupied_slots(normalized, active_indices, padded=padded)
         active_raw = (active_normalized if raw is normalized else
-                      _gather_occupied_slots(raw, active_indices))
+                      _gather_occupied_slots(raw, active_indices, padded=padded))
         return self._encode_entity_rows(active_normalized, active_raw)
 
     def _encode_allies_packed(
@@ -1325,6 +1348,7 @@ class BeesStructuredObservationEncoder(nn.Module):
         normalized: torch.Tensor,
         raw: torch.Tensor,
         active_indices: torch.Tensor,
+        *, padded=False,
     ):
         if int(active_indices.numel()) == 0:
             return (
@@ -1334,9 +1358,9 @@ class BeesStructuredObservationEncoder(nn.Module):
                 normalized.new_zeros((0,)),
             )
 
-        active_normalized = _gather_occupied_slots(normalized, active_indices)
+        active_normalized = _gather_occupied_slots(normalized, active_indices, padded=padded)
         active_raw = (active_normalized if raw is normalized else
-                      _gather_occupied_slots(raw, active_indices))
+                      _gather_occupied_slots(raw, active_indices, padded=padded))
         entity, presence = self._encode_entity_rows(
             active_normalized[:, :ENEMY_SIZE],
             active_raw[:, :ENEMY_SIZE],
@@ -1356,6 +1380,7 @@ class BeesStructuredObservationEncoder(nn.Module):
         encoder,
         output_size: int,
         active_indices: torch.Tensor,
+        *, padded=False,
     ):
         if int(active_indices.numel()) == 0:
             return (
@@ -1364,11 +1389,11 @@ class BeesStructuredObservationEncoder(nn.Module):
                 ),
                 normalized.new_zeros((0,)),
             )
-        selected = _gather_occupied_slots(normalized, active_indices)
+        selected = _gather_occupied_slots(normalized, active_indices, padded=padded)
         if raw is normalized:
             presence = selected[:, 0].clamp(0.0, 1.0)
         else:
-            presence = _gather_occupied_slots(raw[:, :, :1], active_indices)[:, 0].clamp(0.0, 1.0)
+            presence = _gather_occupied_slots(raw[:, :, :1], active_indices, padded=padded)[:, 0].clamp(0.0, 1.0)
         embedded = encoder(selected)
         return embedded * presence.unsqueeze(1), presence
 
@@ -1448,6 +1473,10 @@ class BeesStructuredObservationEncoder(nn.Module):
             :, SELF_WEAPON_START:SELF_WEAPON_START + BEES_WEAPON_SLOTS * SELF_WEAPON_SIZE
         ].reshape(-1, BEES_WEAPON_SLOTS, SELF_WEAPON_SIZE)
         self_common_embedding = None
+        scope_plan = (_training_packed_entity_plan(raw) or {}).get(
+            _TRAINING_PACKED_ENTITY_SCOPE.get(), {}
+        )
+        graph_padded = bool(scope_plan.get("graph_padded", False))
 
         # Variable slots are already emitted as bounded semantic features by Unity.
         # Feed those raw values to the shared encoders so an identical entity or weapon
@@ -1517,11 +1546,11 @@ class BeesStructuredObservationEncoder(nn.Module):
             # Variable entity features are already normalized by Unity.
             # Gather each occupied row once; reuse the ally rows for its
             # communication encoder instead of selecting them a third time.
-            ally_rows = _gather_occupied_slots(ally_raw, ally_active)
+            ally_rows = _gather_occupied_slots(ally_raw, ally_active, padded=graph_padded)
             parts = [
-                parent_raw[:, 0, :].index_select(0, parent_active),
+                _gather_occupied_slots(parent_raw, parent_active, padded=graph_padded),
                 ally_rows[:, :ENEMY_SIZE],
-                _gather_occupied_slots(enemy_raw, enemy_active),
+                _gather_occupied_slots(enemy_raw, enemy_active, padded=graph_padded),
             ]
             part_sizes = [int(part.shape[0]) for part in parts]
             occupied_parts = [part for part in parts if part.shape[0] > 0]
@@ -1539,11 +1568,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                 )
                 encoded = self._encode_entity_rows(
                     merged, merged,
-                    weapon_plan=(
-                        (_training_packed_entity_plan(raw) or {}).get(
-                            _TRAINING_PACKED_ENTITY_SCOPE.get(), {}
-                        ).get("entity_weapon_sets")
-                    ),
+                    weapon_plan=scope_plan.get("entity_weapon_sets"),
                     self_common=self_common,
                 )
                 if self_common is not None:
@@ -1564,11 +1589,10 @@ class BeesStructuredObservationEncoder(nn.Module):
                 parent_values = merged_entities[
                     offset : offset + parent_size
                 ]
-                parent = parent.index_copy(
-                    0,
-                    parent_active,
-                    parent_values,
-                )
+                if graph_padded:
+                    parent = parent.index_add(0, parent_active.clamp_min(0), parent_values)
+                else:
+                    parent = parent.index_copy(0, parent_active, parent_values)
             offset += parent_size
 
             ally_entity = merged_entities[
@@ -1603,6 +1627,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                 ally_presence,
                 single_occupied=ally_single,
                 segments=ally_segments,
+                padded=graph_padded,
             )
             offset += ally_size
 
@@ -1620,6 +1645,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                 enemy_presence,
                 single_occupied=enemy_single,
                 segments=enemy_segments,
+                padded=graph_padded,
             )
         else:
             parent = self._encode_entities(
@@ -1633,6 +1659,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                         ally_norm,
                         ally_raw,
                         ally_active,
+                        padded=graph_padded,
                     )
                 )
                 allies = self.ally_pool.forward_packed(
@@ -1643,6 +1670,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                     ally_presence,
                     single_occupied=ally_single,
                     segments=ally_segments,
+                    padded=graph_padded,
                 )
             else:
                 ally_embedding, ally_presence = self._encode_allies(
@@ -1661,6 +1689,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                         enemy_norm,
                         enemy_raw,
                         enemy_active,
+                        padded=graph_padded,
                     )
                 )
                 enemies = self.enemy_pool.forward_packed(
@@ -1671,6 +1700,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                     enemy_presence,
                     single_occupied=enemy_single,
                     segments=enemy_segments,
+                    padded=graph_padded,
                 )
             else:
                 enemy_embedding = self._encode_entities(
@@ -1720,6 +1750,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                     self.mining_encoder,
                     48,
                     mining_active,
+                    padded=graph_padded,
                 )
             )
             mining = self.mining_pool.forward_packed(
@@ -1730,6 +1761,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                 mining_presence,
                 single_occupied=mining_single,
                 segments=mining_segments,
+                padded=graph_padded,
             )
         else:
             mining_entities, mining_presence = self._encode_set(
@@ -1765,6 +1797,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                     self.map_object_encoder,
                     64,
                     map_active,
+                    padded=graph_padded,
                 )
             )
             map_objects = self.map_object_pool.forward_packed(
@@ -1775,6 +1808,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                 map_presence,
                 single_occupied=map_single,
                 segments=map_segments,
+                padded=graph_padded,
             )
         else:
             map_entities, map_presence = self._encode_set(
@@ -1813,6 +1847,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                     self.collision_encoder,
                     64,
                     collision_active,
+                    padded=graph_padded,
                 )
             )
             collisions = self.collision_pool.forward_packed(
@@ -1823,6 +1858,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                 collision_presence,
                 single_occupied=collision_single,
                 segments=collision_segments,
+                padded=graph_padded,
             )
         else:
             collision_entities, collision_presence = self._encode_set(
