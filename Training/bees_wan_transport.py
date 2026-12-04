@@ -107,7 +107,10 @@ def curriculum_stage_at(plan, step):
 
 def encode_curriculum_argument(plan, seed, initial_step):
     validate_curriculum(plan)
-    payload = {"seed": seed, "initial_stage": curriculum_stage_at(plan, initial_step),
+    stage = curriculum_stage_at(plan, initial_step)
+    probability = plan["stages"][stage - 1]["replay_fraction"]
+    probability = min(0.999, max(0.001, probability)) if probability else 0.0
+    payload = {"seed": seed, "initial_stage": stage, "initial_replay_probability": probability,
                "total_steps": plan["total_steps"], "stages": plan["stages"]}
     return _encode_curriculum_payload(payload)
 
@@ -127,23 +130,46 @@ def curriculum_from_options(run_options):
     if len(matches) != 1:
         raise ValueError("Duplicate Bees curriculum argument.")
     payload = json.loads(matches[0][len(CURRICULUM_FLAG):])
-    if not isinstance(payload, dict) or set(payload) != {"seed", "initial_stage", "total_steps", "stages"}:
+    if not isinstance(payload, dict) or set(payload) != {"seed", "initial_stage", "initial_replay_probability", "total_steps", "stages"}:
         raise ValueError("Invalid Bees curriculum payload.")
     validate_curriculum({key: payload[key] for key in ("total_steps", "stages")})
     if (type(payload["seed"]) is not int or not 0 <= payload["seed"] <= 2147483647
             or type(payload["initial_stage"]) is not int
             or not 1 <= payload["initial_stage"] <= len(payload["stages"])):
         raise ValueError("Invalid initial Bees curriculum stage or seed.")
+    validate_curriculum_assignment(payload, payload["initial_stage"], payload["initial_replay_probability"])
     return payload
 
 
-def curriculum_actor_args(run_options, stage):
+def validate_curriculum_assignment(plan, stage, probability):
+    if (type(stage) is not int or not plan["initial_stage"] <= stage <= len(plan["stages"])
+            or type(probability) not in (int, float) or not math.isfinite(probability)
+            or not 0 <= probability < 1):
+        raise ValueError("Invalid learner-owned curriculum assignment.")
+    target = plan["stages"][stage - 1]["replay_fraction"]
+    if bool(target) != bool(probability):
+        raise ValueError("Curriculum assignment conflicts with the frozen replay target.")
+
+
+def curriculum_env_config(run_options, config, state):
+    plan = curriculum_from_options(run_options)
+    if plan is None:
+        return config
+    from mlagents.trainers.settings import ConstantSettings
+    stage = state.get("curriculum_stage")
+    probability = state.get("curriculum_replay_probability")
+    validate_curriculum_assignment(plan, stage, probability)
+    return {**(config or {}), CURRICULUM_STAGE_PARAMETER: ConstantSettings(value=float(stage)),
+            CURRICULUM_REPLAY_PARAMETER: ConstantSettings(value=float(probability))}
+
+
+def curriculum_actor_args(run_options, stage, probability):
     plan = curriculum_from_options(run_options)
     if plan is None:
         return run_options.env_settings.env_args
-    if type(stage) is not int or not plan["initial_stage"] <= stage <= len(plan["stages"]):
-        raise ValueError("Invalid learner-owned actor curriculum stage.")
+    validate_curriculum_assignment(plan, stage, probability)
     plan["initial_stage"] = stage
+    plan["initial_replay_probability"] = probability
     return [_encode_curriculum_payload(plan) if arg.startswith(CURRICULUM_FLAG) else arg
             for arg in run_options.env_settings.env_args]
 

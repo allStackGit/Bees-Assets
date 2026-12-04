@@ -43,6 +43,7 @@ internal static class RlOneVsOneTrainingBootstrap
     private static RlOneVsOneTrainingOptions _runtimeOptions;
 
     internal const string CurriculumStageParameter = "bees_curriculum_stage";
+    internal const string CurriculumReplayParameter = "bees_curriculum_replay_probability";
     private const string CurriculumArgument = "--rl-curriculum-json=";
 
     [Serializable]
@@ -58,6 +59,7 @@ internal static class RlOneVsOneTrainingBootstrap
     {
         public int seed;
         public int initial_stage;
+        public float initial_replay_probability;
         public CurriculumStage[] stages;
     }
 
@@ -141,12 +143,22 @@ internal static class RlOneVsOneTrainingBootstrap
             stageArgs.AddRange(stage.environment_args);
             options[i] = RlOneVsOneTrainingOptions.Parse(stageArgs.ToArray());
         }
+        ValidateReplayProbability(plan.stages[plan.initial_stage - 1], plan.initial_replay_probability);
         _curriculumOptions = options;
         _curriculum = plan;
         _curriculumScenario = plan.initial_stage;
         _curriculumScheduledStage = plan.initial_stage;
         _runtimeOptions = options[_curriculumScenario - 1];
         _curriculumRandom = new System.Random(RlOneVsOneScenarioSeed.DeriveProcessRoot(plan.seed, args));
+    }
+
+    private static void ValidateReplayProbability(CurriculumStage stage, float probability)
+    {
+        if (float.IsNaN(probability) || probability < 0f || probability >= 1f ||
+            ((stage.replay_fraction > 0f) != (probability > 0f)))
+        {
+            throw new ArgumentException("Invalid learner-owned Bees curriculum replay probability.");
+        }
     }
 
     // SetupLevel is called after the previous battle has terminated and before
@@ -165,9 +177,13 @@ internal static class RlOneVsOneTrainingBootstrap
             throw new InvalidOperationException("Invalid learner-owned Bees curriculum stage.");
         }
         CurriculumStage definition = _curriculum.stages[current - 1];
+        float probability = Academy.Instance.EnvironmentParameters.GetWithDefault(
+            CurriculumReplayParameter, current == _curriculum.initial_stage
+                ? _curriculum.initial_replay_probability : definition.replay_fraction);
+        ValidateReplayProbability(definition, probability);
         int selected = current;
         if (definition.replay_stages.Length > 0 &&
-            _curriculumRandom.NextDouble() < definition.replay_fraction)
+            _curriculumRandom.NextDouble() < probability)
         {
             selected = definition.replay_stages[_curriculumRandom.Next(definition.replay_stages.Length)];
         }

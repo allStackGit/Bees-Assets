@@ -2435,7 +2435,8 @@ class ActorSession:
         from bees_wan_transport import curriculum_from_options, curriculum_actor_args
         if curriculum_from_options(options) is not None:
             options.env_settings.env_args = curriculum_actor_args(
-                options, self.session.get("curriculum_stage"))
+                options, self.session.get("curriculum_stage"),
+                self.session.get("curriculum_replay_probability"))
         options.env_settings.env_path = str(self.env_path)
         options.env_settings.base_port = self.local_base_port
         options.env_settings.num_envs = self.env_count
@@ -2633,7 +2634,9 @@ class ActorSession:
             label="initial control",
         )
         self.control_epoch = int(control["epoch"])
-        self._current_env_config = control.get("config")
+        from bees_wan_transport import curriculum_env_config
+        self._current_env_config = curriculum_env_config(
+            self.central_run_options, control.get("config"), self.session)
         print(
             f"[Bees WAN actor] launching {self.env_count} Unity environments "
             f"base_port={options.env_settings.base_port} logs={run_logs_dir}.",
@@ -3003,7 +3006,8 @@ class ActorSession:
                 self._state_changed.set()
                 return False
             kind = record.get("kind")
-            config = record.get("config")
+            from bees_wan_transport import curriculum_env_config
+            config = curriculum_env_config(self.central_run_options, record.get("config"), state)
             if kind == "reset":
                 self._current_env_config = config
                 self.manager.reset(config=config)
