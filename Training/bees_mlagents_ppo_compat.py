@@ -4120,7 +4120,7 @@ def _poca_dual_input_plan(snapshot):
         pool.update(ids=extra, all_ids=ids, inverse=lookup)
         offset += len(extra)
     input_rows = len(local) + int(counts.sum())
-    if input_rows-offset < POCA_DEDUP_MIN_SAVED_ROWS:
+    if not common_backing and input_rows-offset < POCA_DEDUP_MIN_SAVED_ROWS:
         return plan
     masks = ({name:[mask[local]] for name,mask in presence.items()} if presence is not None else None)
     for pool in pools.values():
@@ -4226,9 +4226,66 @@ def _poca_dual_forward_inputs(cache, indices, device, plan=None):
 
 
 def _poca_materialize_forward_plan(source, local, device, plan):
+    import numpy as np
     from mlagents.torch_utils import torch
+    from bees_poca_compact_observations import CompactObservationPool
     counts = source["groupmate_counts"][local]
     staged = plan.get("staged_cpu", {})
+    group = source.get("groupmate_obs")
+    dedup = plan["dedup"]
+    actor_plan = plan["actor"]
+    pool = source["current_obs"][0]
+    direct = (
+        isinstance(pool, CompactObservationPool)
+        and actor_plan is not None
+        and (not counts.any() or (
+            dedup is not None and dedup["packed_entity_plan"] is not None
+            and all(group.fields[0][position].values is pool
+                    for position, _ in dedup["pools"])
+        ))
+    )
+    if direct:
+        # The compact shared union starts with the focal rows, including
+        # repeated focal IDs. Reuse the selected fixed/entity features for
+        # the actor and critic without encoding either network's activations
+        # with the other's parameters.
+        ids = local if dedup is None else np.concatenate(
+            (local, *(rows for _, rows in dedup["pools"]))
+        )
+        packed_plan = actor_plan if dedup is None else dedup["packed_entity_plan"]
+        selected = staged.get(("focal", 0)) if len(ids) == len(local) else None
+        if not isinstance(selected, CompactObservationPool):
+            selected = pool.subset(ids, pin=device.type == "cuda")
+        features = selected.encoder_features(packed_plan, device)
+        def bind(base, values):
+            return {"full": {**base["full"], "features": values}}
+        n = len(local)
+        focal_features = {
+            name: values[:(n if name in ("fixed", "self_weapons", "faction")
+                            else actor_plan["full"][name]["active"].numel())]
+            for name, values in features.items()
+        }
+        focal = [focal_features["fixed"][:, :1].contiguous()]
+        actor_plan = bind(actor_plan, focal_features)
+        if dedup is None:
+            return focal, [], actor_plan, None
+        groups, mappings = [], []
+        unique = features["fixed"][:, :1].contiguous()
+        for rows, ids in dedup["groups"]:
+            mapping = torch.as_tensor(ids, dtype=torch.long, device=device)
+            mappings.append(mapping)
+            placeholder = unique.new_full((n, 1), float("nan"))
+            # Match the original first feature's NaN semantics, not merely
+            # the presence of a group reference in the ragged buffer.
+            placeholder.index_copy_(0, torch.as_tensor(rows, dtype=torch.long, device=device),
+                                    unique.index_select(0, mapping))
+            groups.append([placeholder])
+        return focal, groups, actor_plan, {
+            "unique_obs": [unique], "current_inverse": torch.arange(n, device=device),
+            "group_inverse": mappings, "packed_entity_plan": bind(packed_plan, features),
+            "input_rows": dedup["input_rows"], "unique_rows": dedup["unique_rows"],
+        }
+
     def select(tensor, ids, key):
         value = staged.get(key)
         from bees_poca_compact_observations import CompactObservationPool
@@ -6800,6 +6857,14 @@ def _poca_graph_bucket_packed_plan(plan, quantum, *, batch_size=None):
         return torch.cat((tensor, tensor.new_full((size - tensor.numel(),), fill)))
 
     scope = {"graph_padded": True}
+    features = source.get("features")
+    if features is not None:
+        scope["features"] = {}
+        for name in ("fixed", "self_weapons", "faction"):
+            value = features[name]
+            if batch_size is not None and len(value) < batch_size:
+                value = torch.cat((value, value.new_zeros((batch_size-len(value), *value.shape[1:]))), dim=0)
+            scope["features"][name] = value
     old_sizes, new_sizes = {}, {}
     for name in names:
         entry = dict(source[name])
@@ -6808,6 +6873,12 @@ def _poca_graph_bucket_packed_plan(plan, quantum, *, batch_size=None):
         size = capacity(count)
         old_sizes[name], new_sizes[name] = count, size
         entry["active"] = pad(active, size, -1)
+        if features is not None:
+            value = features[name]
+            if len(value) != count:
+                raise RuntimeError("Compact graph features do not match occupied slots.")
+            scope["features"][name] = (value if size == count else
+                torch.cat((value, value.new_zeros((size-count, *value.shape[1:]))), dim=0))
         if batch_size is not None:
             entry["batch_size"] = int(batch_size)
         # The sentinel-aware Torch reduction is used for graph buckets.
