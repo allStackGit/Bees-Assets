@@ -1628,9 +1628,17 @@ def main():
             # actor rates, and other resource demands can change.
             state.update(settled=False,best_rate=None,best_count=None,
                          baseline=None,peak_ratio=0.0,peak_vram=0.0,
-                         direction=1,start_count=None,trial_started=None)
+                         direction=1,start_count=None,trial_started=None,
+                         deadline=now+30)
         if vram_ratio is None:
-            state.update(baseline=None,peak_ratio=0.0,peak_vram=0.0)
+            # A missing sensor must not retain the shared local/remote trial
+            # lock indefinitely. Retain the measured safe topology if known.
+            state.update(baseline=None,peak_ratio=0.0,peak_vram=0.0,
+                         settled=True,retry_at=now+1800,trial_started=None)
+            if state["best_count"] is not None and state["best_count"]!=count:
+                set_count(state["best_count"],"GPU memory telemetry unavailable")
+            return
+        if now<state["deadline"]:
             return
         state["peak_ratio"]=max(state["peak_ratio"],memory_ratio)
         state["peak_vram"]=max(state["peak_vram"],vram_ratio)
@@ -1748,7 +1756,8 @@ def main():
             # Re-establish the dedicated-only baseline at the new topology.
             if state["count"]:
                 route(0,"re-establish baseline")
-            state.update(best_count=0,best_rate=None,best_cost=None,settled=False,sample=None,trial_started=now)
+            state.update(best_count=0,best_rate=None,best_cost=None,settled=False,
+                         sample=None,trial_started=now,deadline=now+30)
         if now<state["deadline"]:
             return
         if state["trial_started"] is None:
@@ -1766,7 +1775,7 @@ def main():
             state["sample"]=sample
             return
         previous=state["sample"]
-        elapsed=now-previous[0]
+        elapsed=sample[0]-previous[0]
         # Use the same completed optimizer work objective as population search.
         if elapsed<120 or sample[1]-previous[1]<2:
             return
@@ -1816,7 +1825,8 @@ def main():
             # GPU assignment. Re-open population search at the retained route.
             adaptive_state.update(settled=False,best_rate=None,best_count=None,
                                   baseline=None,direction=1,start_count=None,
-                                  trial_started=None,measured_route=gpu_trial["best_count"])
+                                  trial_started=None,deadline=now+30,
+                                  measured_route=gpu_trial["best_count"])
             due_env=True
             gpu_active=False
         if not gpu_active and due_env:
