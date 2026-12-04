@@ -1193,6 +1193,19 @@ class ElasticActorSession(worker.ActorSession):
         if not isinstance(registered, Mapping) or str(self.actor_id) not in registered:
             return
         actual = registered[str(self.actor_id)]
+        # A rejected scale-up can also occur while restoring a previously
+        # measured allocation. Such a target will never become stable until
+        # it is rewritten: the rollout loop deliberately stops retrying it.
+        # Recover before the stability gate (including lease release), so
+        # retained environments regain early dispatch and tuning can resume.
+        if (self._resize_failed_target == desired and desired > self.env_count
+                and (capacity.get("releasing") or
+                     (not capacity["local_discovery"] and not capacity["granted"]))):
+            target(self.env_count, "restore live capacity after rejected scale-up")
+            capacity.update(best_count=self.env_count, best_rate=None,
+                            global_best=None, rates={}, other_topology=None,
+                            retry_at=now+60+(self.actor_id%16)*5)
+            return
         stable = (actual == desired == self._registered_env_count == self.env_count
                   and self._requested_inference_threads==self._actual_inference_threads
                   and self._requested_gather_index==self._actual_gather_index
