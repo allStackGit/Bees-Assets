@@ -541,6 +541,10 @@ class ElasticWanBroker(base.WanActorBroker):
         self._accepted_steps_by_team: Dict[str, int] = collections.defaultdict(int)
         self._accepted_ghost_steps_total = 0
         self._ppo_delivered_steps_total = 0
+        # One receipt per sequential upload lane, bounded by actor slots.
+        # Preserve the last acknowledgement over capacity re-registration.
+        self._upload_receipts = {}
+        self._duplicate_uploads_total = 0
         # Include all admitted, not-yet-dequeued remote experiences, including
         # batches already transferred to ML-Agents' unbounded trajectory queues.
         # Limiting only the HTTP broker queue left gigabytes queued downstream.
@@ -569,6 +573,7 @@ class ElasticWanBroker(base.WanActorBroker):
             "protocol_version": base.WAN_PROTOCOL_VERSION,
             "raw_trajectory_upload": True,
             "adaptive_trajectory_upload": True,
+            "idempotent_trajectory_upload": True,
             "mlagents_version": base.EXPECTED_MLAGENTS_VERSION,
             "session_id": self.session_id,
             "max_actors": self.options.max_actors,
@@ -874,6 +879,7 @@ class ElasticWanBroker(base.WanActorBroker):
                 "trajectory_queue_depth": self._trajectory_batches.qsize(),
                 "trajectory_queue_capacity": self.options.max_queued_batches,
                 "broker_backpressure_total": self.diagnostics._backpressure_total,
+                "duplicate_uploads_total": self._duplicate_uploads_total,
                 **self.upload_admission_snapshot(),
                 "accepted_stale_steps_total": self._accepted_stale_steps,
                 "consumed_stale_steps_total": self._consumed_stale_steps,
@@ -1113,6 +1119,28 @@ class ElasticWanBroker(base.WanActorBroker):
                 return "pending_experiences"
             return None
 
+    def _upload_receipt_locked(self, actor_id, payload):
+        lane=payload.get("upload_lane")
+        sequence=payload.get("upload_sequence")
+        if lane is None and sequence is None:
+            return None,None
+        if (type(lane) is not int or not 0<=lane<4
+                or type(sequence) is not int or not 0<sequence<2**63):
+            raise ValueError("Invalid upload receipt identity")
+        instance=payload.get("actor_instance_id")
+        registered=self._registrations[actor_id].get("actor_instance_id")
+        if not isinstance(instance,str) or not instance or instance!=registered:
+            raise base.StaleActorStateError("Upload receipt is outside its registered actor instance")
+        key=(actor_id,lane)
+        receipt=self._upload_receipts.get(key)
+        if receipt is not None and receipt[0]==instance:
+            if sequence<receipt[1]:
+                raise base.StaleActorStateError("Upload sequence preceded its acknowledged lane")
+            if sequence==receipt[1]:
+                self._duplicate_uploads_total += 1
+                return key,receipt[2]
+        return key,None
+
     def submit_trajectory_batch(
         self, payload: Mapping[str, Any], *,
         timings: Optional[Dict[str, float]] = None,
@@ -1125,6 +1153,11 @@ class ElasticWanBroker(base.WanActorBroker):
                 raise ValueError("actor lease expired; re-register before uploading trajectories")
             self._validate_dynamic_owner_locked(actor_id, payload)
             self._registrations[actor_id]["last_seen"] = time.monotonic()
+            receipt_key,ack=self._upload_receipt_locked(actor_id,payload)
+            if ack is not None:
+                if timings is not None:
+                    timings["queue"]=0.0
+                return ack
             env_count = int(self._registrations[actor_id]["env_count"])
         if payload.get("control_epoch") != self.control_epoch:
             raise base.StaleActorStateError(
@@ -1222,6 +1255,13 @@ class ElasticWanBroker(base.WanActorBroker):
                 if actor_id not in active:
                     raise base.StaleActorStateError("actor lease expired during upload validation")
                 self._validate_dynamic_owner_locked(actor_id, payload)
+                # A retransmission may have raced the original request's
+                # admission after our first receipt lookup.
+                receipt_key,ack=self._upload_receipt_locked(actor_id,payload)
+                if ack is not None:
+                    if timings is not None:
+                        timings["queue"]=time.perf_counter()-queue_started
+                    return ack
                 if active[actor_id] != env_count or item["control_epoch"] != self._control_epoch:
                     raise base.StaleActorStateError("actor capacity or control changed during upload validation")
                 if supplied_team_epoch is not None and supplied_team_epoch != self._learning_team_epoch:
@@ -1236,6 +1276,9 @@ class ElasticWanBroker(base.WanActorBroker):
                         pending_experience_limited = True
                         raise queue.Full
                 self._trajectory_batches.put_nowait(item)
+                if receipt_key is not None:
+                    self._upload_receipts[receipt_key]=(payload["actor_instance_id"],
+                                                       payload["upload_sequence"],len(trajectories))
                 if self.threaded_mode and self.max_policy_lag > 0:
                     self._pending_experiences += step_count
                 for team_id, accepted_steps in team_steps.items():
