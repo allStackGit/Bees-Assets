@@ -2431,49 +2431,8 @@ class _PocaPreparedGroupObs:
 
 
 def _poca_cpu_resources():
-    """Return effective CPU capacity and available RAM, honoring Linux cgroups."""
-    import os
-    from pathlib import Path
-
-    cpus = float(os.cpu_count() or 1)
-    if hasattr(os, "sched_getaffinity"):
-        cpus = min(cpus, len(os.sched_getaffinity(0)))
-    available = None
-    try:
-        import psutil
-        available = int(psutil.virtual_memory().available)
-    except (ImportError, AttributeError, OSError):
-        pass
-
-    # Check ancestors too: containers may have an unlimited leaf with a
-    # finite parent. A private cgroup namespace may expose the leaf as /.
-    try:
-        base = Path("/sys/fs/cgroup")
-        relative = next(line.split(":", 2)[2]
-                        for line in Path("/proc/self/cgroup").read_text().splitlines()
-                        if line.startswith("0::"))
-        candidate = base / relative.lstrip("/")
-        cg = candidate if (candidate / "cpu.max").is_file() else base
-        while True:
-            try:
-                quota, period = (cg / "cpu.max").read_text().split()
-                if quota != "max":
-                    cpus = min(cpus, int(quota) / int(period))
-            except (OSError, ValueError, ZeroDivisionError):
-                pass
-            try:
-                maximum = (cg / "memory.max").read_text().strip()
-                if maximum != "max":
-                    headroom = max(0, int(maximum) - int((cg / "memory.current").read_text()))
-                    available = headroom if available is None else min(available, headroom)
-            except (OSError, ValueError):
-                pass
-            if cg == base:
-                break
-            cg = cg.parent
-    except (OSError, ValueError, StopIteration):
-        pass
-    return max(1, int(cpus)), available
+    from bees_runtime_capacity import cpu_and_memory
+    return cpu_and_memory()
 
 
 def _build_poca_group_obs_cache(
