@@ -952,7 +952,8 @@ def _trust_region_policy_loss_with_dimension_mask(
     advantage = advantages.unsqueeze(-1)
     r_theta = torch.exp(log_probs - old_log_probs)
     p_opt_a = r_theta * advantage
-    p_opt_b = torch.clamp(r_theta, 1.0 - epsilon, 1.0 + epsilon) * advantage
+    low, high = (epsilon[0], epsilon[1]) if torch.is_tensor(epsilon) else (1.0-epsilon, 1.0+epsilon)
+    p_opt_b = torch.clamp(r_theta, low, high) * advantage
     element_loss = -torch.min(p_opt_a, p_opt_b)
 
     valid_steps = loss_masks.to(element_loss.dtype).unsqueeze(-1)
@@ -978,6 +979,9 @@ def _poca_value_losses(values, baselines, old_values, old_baselines, returns,
     )
     if fused is not None:
         return fused
+    from mlagents.torch_utils import torch
+    if torch.is_tensor(epsilon):
+        epsilon = epsilon[2]
     baseline = ModelUtils.trust_region_value_loss(baselines, old_baselines, returns, epsilon, masks)
     value = ModelUtils.trust_region_value_loss(values, old_values, returns, epsilon, masks)
     return value, baseline
@@ -7519,6 +7523,36 @@ def _poca_release_full_cuda_graph(optimizer) -> None:
     optimizer._bees_full_cuda_graph_managed = False
 
 
+def _poca_graph_coefficients(reference, epsilon, beta):
+    """Immutable scheduled values shared by graph inputs on each device.
+
+    Round the clipping endpoints on the host as in the scalar reference.
+    Copy the four values only when the schedule changes, not per minibatch.
+    """
+    from mlagents.torch_utils import torch
+
+    key = (reference.device, float(epsilon), float(beta))
+    cache = getattr(_POCA_UPDATE_CACHE_STATE, "graph_coefficients", None)
+    if cache is None:
+        cache = _POCA_UPDATE_CACHE_STATE.graph_coefficients = {}
+    if key not in cache:
+        cache[key] = reference.new_tensor(
+            (1.0-float(epsilon), 1.0+float(epsilon), float(epsilon),
+             float(_entropy_loss_scale(beta))), dtype=torch.float32)
+    return cache[key]
+
+
+def _poca_module_storage_signature(*modules):
+    """Captured operations must still address the live model and buffers."""
+    return tuple(
+        (tuple((name, id(t), t.data_ptr(), tuple(t.shape), tuple(t.stride()),
+                t.dtype, t.device, t.requires_grad)
+               for name, t in (*module.named_parameters(), *module.named_buffers())),
+         tuple(m.training for m in module.modules()))
+        for module in modules
+    )
+
+
 def _poca_full_cuda_graph_update(
     poca_optimizer,
     *,
@@ -7648,6 +7682,7 @@ def _poca_full_cuda_graph_update(
         "advantages": advantages,
         "dimension_mask": dimension_mask,
         "sample_weights": sample_weights,
+        "coefficients": _poca_graph_coefficients(current_obs[0], decay_eps, decay_bet),
         "group_plan": group_plan,
         "packed_plan": packed,
         "dedup_plan": _poca_graph_bucket_dedup(dedup, quantum),
@@ -7656,8 +7691,7 @@ def _poca_full_cuda_graph_update(
     signature = (
         _poca_graph_inputs_layout(live, live_tensors),
         tuple(sorted((cached.get("slot_limits") or {}).items())),
-        tuple(float(group["lr"]) for group in optimizer.param_groups),
-        float(decay_lr), float(decay_eps), float(decay_bet),
+        _poca_module_storage_signature(poca_optimizer.policy.actor, poca_optimizer.critic),
     )
     state = getattr(
         optimizer,
@@ -7684,19 +7718,11 @@ def _poca_full_cuda_graph_update(
         for parameter in group["params"]
         if parameter.requires_grad
     ]
-    # Adam has no optimizer state for unused POCA modules (for example,
-    # groupmate-only paths when every episode is 1v1). Require state only
-    # for parameters that actually participated in the preceding backward.
-    active = [
-        parameter for parameter in trainable
-        if parameter.grad is not None
-    ]
-    if not active or any(
-        not optimizer.state.get(parameter) for parameter in active
-    ):
-        _POCA_TIMING_STATE.graph_warmups = int(
-            getattr(_POCA_TIMING_STATE, "graph_warmups", 0)
-        ) + 1
+    # Capture forward/backward, not Adam. A fresh eager fused Adam step
+    # consumes the captured gradients at the currently scheduled rate.
+    # No optimizer state address or learning rate is baked into the graph.
+    if state["graph"] is not None and state["signature"][-1] != signature[-1]:
+        _poca_release_full_cuda_graph(optimizer)
         return None
 
     if state["graph"] is not None:
@@ -7734,6 +7760,7 @@ def _poca_full_cuda_graph_update(
         for parameter, grad in state["grads"]:
             parameter.grad = grad
         state["graph"].replay()
+        _poca_optimizer_step(optimizer, graph_eligible=False)
         _POCA_TIMING_STATE.graph_replays = int(
             getattr(_POCA_TIMING_STATE, "graph_replays", 0)
         ) + 1
@@ -7763,12 +7790,6 @@ def _poca_full_cuda_graph_update(
         return None
     if not ready:
         return None
-    if state["capture_warmed"] and tuple(id(p) for p in active) != state["warm_active"]:
-        # The last eager minibatch may have had a different active set.
-        # Run this occurrence eagerly rather than capture an Adam step
-        # whose state initialization has not been qualified.
-        return None
-
     # Graphs pin private allocations. Account for the newly owned input
     # buffers and a measured, comparable eager workspace, not just a
     # fixed free-memory threshold. Unknown workspace stays eager.
@@ -7826,7 +7847,7 @@ def _poca_full_cuda_graph_update(
     previous_dimension_mask = dimension_mask
     previous_sample_weights = sample_weights
 
-    def graph_body(*, optimizer_step: bool):
+    def graph_body():
         run_out = poca_optimizer.policy.actor.get_stats(
             static["current_obs"],
             static["actions"],
@@ -7852,27 +7873,20 @@ def _poca_full_cuda_graph_update(
         )
         value_loss, baseline_loss = _poca_value_losses(
             values, baselines, static["old_values"], static["old_baselines"],
-            static["returns"], decay_eps, static["loss_masks"],
+            static["returns"], static["coefficients"], static["loss_masks"],
         )
-        policy_loss = ModelUtils.trust_region_policy_loss(
-            static["advantages"],
-            log_probs,
-            static["old_log_probs"],
-            static["loss_masks"],
-            decay_eps,
+        policy_loss = _trust_region_policy_loss_with_dimension_mask(
+            static["advantages"], log_probs, static["old_log_probs"],
+            static["loss_masks"], static["coefficients"],
+            static["dimension_mask"], static["sample_weights"],
         )
         loss = (
             policy_loss
             + 0.5 * (value_loss + 0.5 * baseline_loss)
-            - _entropy_loss_scale(decay_bet)
-            * ModelUtils.masked_mean(
-                entropy,
-                static["loss_masks"],
-            )
+            - static["coefficients"][3]
+            * ModelUtils.masked_mean(entropy, static["loss_masks"])
         )
         loss.backward()
-        if optimizer_step:
-            optimizer.step()
         return policy_loss, value_loss, baseline_loss
 
     from bees_mlagents_structured_policy import (
@@ -7900,11 +7914,11 @@ def _poca_full_cuda_graph_update(
             torch.cuda.synchronize()
             optimizer.zero_grad(set_to_none=True)
             with torch.cuda.stream(capture_stream):
-                policy_loss, value_loss, baseline_loss = graph_body(optimizer_step=False)
-            capture_stream.synchronize()
+                policy_loss, value_loss, baseline_loss = graph_body()
+            torch.cuda.current_stream(device).wait_stream(capture_stream)
             state["warm_active"] = tuple(id(parameter) for parameter in trainable
                                          if parameter.grad is not None)
-            optimizer.step()
+            _poca_optimizer_step(optimizer, graph_eligible=False)
             state["capture_warmed"] = True
             _POCA_TIMING_STATE.graph_warmups = int(
                 getattr(_POCA_TIMING_STATE, "graph_warmups", 0)
@@ -7918,12 +7932,6 @@ def _poca_full_cuda_graph_update(
                 **_entropy_coefficient_stats(decay_bet),
             }
 
-        # The preceding warmup/eager step must have initialized the
-        # identical active parameter set.
-        if tuple(id(parameter) for parameter in active) != state.get("warm_active"):
-            _poca_release_full_cuda_graph(optimizer)
-            optimizer._bees_full_cuda_graph_disabled = True
-            return None
         torch.cuda.synchronize()
         optimizer.zero_grad(set_to_none=True)
         graph = torch.cuda.CUDAGraph()
@@ -7932,9 +7940,7 @@ def _poca_full_cuda_graph_update(
             stream=capture_stream,
             capture_error_mode="thread_local",
         ):
-            policy_loss, value_loss, baseline_loss = graph_body(
-                optimizer_step=True
-            )
+            policy_loss, value_loss, baseline_loss = graph_body()
     finally:
         reset_training_packed_entity_plan(packed_token)
         _POCA_GROUP_BATCH_STATE.graph_plan = previous_group_plan
@@ -7943,9 +7949,15 @@ def _poca_full_cuda_graph_update(
         _POLICY_DIMENSION_MASK_STATE.mask = previous_dimension_mask
         _POLICY_DIMENSION_MASK_STATE.sample_weights = previous_sample_weights
 
-    # Stream capture records work; the first real optimizer step is the
-    # first replay, not capture itself.
+    # Capture records backward without running it. The active set must
+    # match the warmed layout before the first real optimizer step.
+    if tuple(id(p) for p in trainable if p.grad is not None) != state["warm_active"]:
+        optimizer.zero_grad(set_to_none=True)
+        _poca_release_full_cuda_graph(optimizer)
+        optimizer._bees_full_cuda_graph_disabled = True
+        return None
     graph.replay()
+    _poca_optimizer_step(optimizer, graph_eligible=False)
     state["graph"] = graph
     state["signature"] = signature
     state["static"] = static
@@ -8004,8 +8016,11 @@ def _poca_optimizer_step(optimizer, *, graph_eligible: bool = False) -> None:
         optimizer.step()
         return
 
-    if getattr(optimizer, "_bees_full_cuda_graph_managed", False):
-        _poca_prepare_cuda_capturable_adam(optimizer)
+    if (getattr(optimizer, "_bees_full_cuda_graph_managed", False)
+            or all(group.get("fused") is True for group in optimizer.param_groups)):
+        # Native fused Adam already coalesces the work. Copying all gradients
+        # into a second Adam-only graph adds memory traffic and capture cost.
+        optimizer._bees_cuda_graph_state = None
         optimizer.step()
         return
     if not opts.cuda_graphs:
@@ -9329,8 +9344,6 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         adam = getattr(optimizer, "optimizer", None)
         if not isinstance(adam, torch.optim.Adam):
             return "not-adam"
-        if _POCA_OPTIMIZATIONS.cuda_graphs:
-            return "cuda-graphs-enabled"
         groups = adam.param_groups
         parameters = [param for group in groups for param in group["params"]]
         trainable = [param for param in parameters if param.requires_grad]
@@ -9425,6 +9438,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         _POCA_TIMING_STATE.dual_graph_replays = 0
         self.optimizer.optimizer._bees_full_cuda_graph_disabled = False
         self.optimizer.optimizer._bees_graph_cache_trimmed = False
+        _POCA_UPDATE_CACHE_STATE.graph_coefficients = {}
         _POCA_TIMING_STATE.parallel_streams = ()
         _POCA_TIMING_STATE.dedup_input_rows = 0
         _POCA_TIMING_STATE.dedup_unique_rows = 0
