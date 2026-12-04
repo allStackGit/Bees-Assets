@@ -7657,10 +7657,12 @@ class ExperimentHub {
                 // Match game/trainer settings and actual hardware lease.
                 const supplyProfile=job=>{
                     const learner=snapshot.jobs.find(row=>row.id===job.frozen_parameters.learner_job_id);
+                    const defaults={environment_args:[],hyperparameters:{},seed:null,
+                        batch_inference:true,max_policy_lag:1};
                     if(!learner||learner.assigned_machine_id!==owner.id||
-                        ['environment_args','hyperparameters','seed','batch_inference','max_policy_lag']
-                            .some(key=>JSON.stringify(learner.frozen_parameters?.[key]??null)!==
-                                JSON.stringify(parameters[key]??null))||
+                        Object.keys(defaults).some(key=>
+                            JSON.stringify(learner.frozen_parameters?.[key]??defaults[key])!==
+                            JSON.stringify(parameters[key]??defaults[key]))||
                         job.resources?.cpus!==capacity.cpus||
                         (job.frozen_parameters.device==='cuda'&&
                             (machine.verified_gpus?.length!==1||

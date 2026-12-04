@@ -1015,20 +1015,26 @@ class ElasticActorSession(worker.ActorSession):
         if not valid:
             capacity.pop("supply_profile_baseline", None)
             return
-        signature = (state.get("control_epoch"), tuple(
+        # Remote topology revisions also detect an intervening change on
+        # another machine, even when its final population returns to the
+        # original count. A missing observation interval cannot be treated
+        # as a continuous, uncongested sample.
+        signature = (state.get("control_epoch"), state.get("topology_epoch"),
+                     tuple(sorted(revisions.items())), tuple(
             (key, counts[key], revisions[key], tuple(profiles[key])) for key in siblings
         ))
         totals = (sum(accepted[key] for key in siblings), sum(consumed[key] for key in siblings))
         sample = capacity.get("supply_profile_baseline")
         if (sample is None or sample["signature"] != signature
                 or sample["pressure"] != pressure
-                or clock < sample["clock"]
+                or not 0 <= clock - sample["last_clock"] <= 35 * 10**9
                 or any(value < previous for value, previous in zip(totals, sample["totals"]))):
             capacity["supply_profile_baseline"] = {
-                "signature": signature, "clock": clock, "totals": totals,
-                "pressure": pressure, "peak_memory": used,
+                "signature": signature, "clock": clock, "last_clock": clock,
+                "totals": totals, "pressure": pressure, "peak_memory": used,
             }
             return
+        sample["last_clock"] = clock
         sample["peak_memory"] = max(sample["peak_memory"], used)
         elapsed = (clock - sample["clock"]) / 1e9
         if elapsed < 120:
