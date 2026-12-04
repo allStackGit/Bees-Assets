@@ -49,8 +49,11 @@ NATIVE_GPU_KERNEL_FLAGS = (
 
 def native_gpu_kernel_environment(device, inherited):
     enabled = "1" if device == "cuda" else "0"
-    return {key: inherited.get(key,enabled) if device == "cuda" else "0"
-            for key in NATIVE_GPU_KERNEL_FLAGS}
+    flags = {key: inherited.get(key,enabled) if device == "cuda" else "0"
+             for key in NATIVE_GPU_KERNEL_FLAGS}
+    if any(value not in ("0","1") for value in flags.values()):
+        raise ValueError("Native GPU execution flags must be 0 or 1.")
+    return flags
 
 MAX_EVENT_FILES = 64
 MAX_METRIC_BYTES = 256 * 1024
@@ -1816,7 +1819,8 @@ def main():
         if state["telemetry_lost_at"] is not None:
             state.update(telemetry_lost_at=None,telemetry_retry_at=0.0,
                          baseline=None,settled=False,best_rate=None,best_count=None,
-                         rates={},direction=1,trial_started=None,deadline=now+30,reason=None)
+                         rates={},direction=1,trial_started=None,deadline=now+30,reason=None,
+                         bootstrap_sample=None,bootstrap_rates={},bootstrap_finished=False)
         count=sum(targets)
         vram_ratio=leased_vram_ratio(leased_pcis)
         if vram_ratio is None:
@@ -1874,17 +1878,24 @@ def main():
         if memory_ratio>=0.85 and count>collectors and now-state["last_resize"]>=15:
             set_count(max(collectors,count*3//4),"memory headroom",emergency=True)
             state.update(best_rate=None,best_count=None,settled=False,
-                         direction=1,start_count=None,rates={},reason="RAM headroom")
+                         direction=1,start_count=None,rates={},reason="RAM headroom",
+                         bootstrap_sample=None,bootstrap_rates={},bootstrap_finished=True)
             return
         # Roll back a GPU-memory-heavy trial before waiting for its full
         # throughput window. Do not repeatedly shrink a known baseline:
         # resident model/allocator memory may not depend on environment count.
-        if (vram_ratio is not None and vram_ratio>=0.95 and
-            state["best_count"] is not None and state["best_count"]<count and
-            now-state["last_resize"]>=15):
-            state.update(settled=True,retry_at=now+1800,reason="GPU memory headroom")
-            set_count(state["best_count"],"leased GPU memory headroom")
-            return
+        if vram_ratio is not None and vram_ratio>=0.95 and now-state["last_resize"]>=15:
+            best = state["best_count"]
+            if not state["bootstrap_done"] and state["bootstrap_rates"]:
+                provisional = {n:rate for n,rate in state["bootstrap_rates"].items() if n<count}
+                if provisional:
+                    state.update(bootstrap_finished=True,bootstrap_sample=None)
+                    set_count(best_population(provisional),"bootstrap leased GPU memory headroom")
+                    return
+            if best is not None and best<count:
+                state.update(settled=True,retry_at=now+1800,reason="GPU memory headroom")
+                set_count(best,"leased GPU memory headroom")
+                return
         if safety_only:
             return
         rejected=[index for index,(sample,target) in enumerate(zip(samples,targets))
