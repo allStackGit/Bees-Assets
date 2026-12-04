@@ -5856,7 +5856,7 @@ def _poca_graph_candidate_ready(state, signature):
     return False, False
 
 
-def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, execute):
+def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, execute, *, allow_capture=True):
     """Capture one device-local forward/backward, never the optimizer step.
 
     The caller serializes graph setup across devices and holds both GPU
@@ -5880,8 +5880,13 @@ def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, 
         tuple(module.training for module in modules.modules()),
     )
     if state.get("graph") is not None:
+        if state["signature"][1:] != signature[1:]:
+            # A changed replica or parameter address can never replay the
+            # old capture. Drop it before discovering a new layout.
+            _poca_release_dual_graphs(optimizer, device)
+            return None
         if state["signature"] != signature:
-            # One graph per shard, for the lifetime of this frozen update.
+            # One graph per shard, retained across compatible updates.
             # A different minibatch shape is not a reason to discard a
             # reusable capture. The eager path resets and computes its own
             # gradients. Secondary memory admission already includes the
@@ -5905,6 +5910,7 @@ def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, 
         for parameter, grad in state["gradients"]:
             parameter.grad = grad
         state["graph"].replay()
+        state["used_in_update"] = True
         _POCA_TIMING_STATE.graph_replays = int(
             getattr(_POCA_TIMING_STATE, "graph_replays", 0)
         ) + 1
@@ -5917,7 +5923,7 @@ def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, 
     if exhausted:
         states[device.index] = {"disabled": True}
         return None
-    if not ready:
+    if not ready or not allow_capture:
         return None
 
     if "warm_active" not in state:
@@ -5992,6 +5998,7 @@ def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, 
     state.update(
         graph=graph, static=static, inputs=static_leaves, outputs=outputs,
         gradients=tuple((p, p.grad) for p in parameters if p.grad is not None),
+        used_in_update=True,
     )
     _POCA_TIMING_STATE.graph_captures = int(
         getattr(_POCA_TIMING_STATE, "graph_captures", 0)
@@ -6234,7 +6241,8 @@ def _poca_dual_device_forward(
                                 _POLICY_DIMENSION_MASK_STATE.mask = live["dimension_mask"]
 
                         output = _poca_device_shard_graph(
-                            optimizer, device, live, tensors, module, counts, execute
+                            optimizer, device, live, tensors, module, counts, execute,
+                            allow_capture=(executor is None or graph_setup_possible),
                         )
                     else:
                         # A plan that cannot be safely bucketed remains
@@ -6310,6 +6318,7 @@ def _poca_dual_device_forward(
             shard_loss is not None and _POCA_OPTIMIZATIONS.cuda_graphs
             and any(not graph_states.get(index, {}).get("disabled")
                     and graph_states.get(index, {}).get("graph") is None
+                    and graph_states.get(index, {}).get("candidate_signature") is not None
                     for index in (0, 1))
         )
         if executor is None or graph_setup_possible:
@@ -6341,7 +6350,8 @@ def _poca_dual_device_forward(
                 # are thread-local. Adopt the owning update's exact context.
                 # Replay counters also live on this persistent thread; return
                 # only this invocation's increment to the owning PPO update.
-                names = ("graph_replays", "dual_graph_replays")
+                names = ("graph_replays", "dual_graph_replays",
+                         "graph_layout_skips", "graph_memory_skips")
                 before = tuple(int(getattr(_POCA_TIMING_STATE, name, 0)) for name in names)
                 with torch.inference_mode(inference_mode), torch.set_grad_enabled(grad_enabled):
                     with torch.cuda.stream(exchange_stream or primary_stream), torch.cuda.stream(secondary_stream):
@@ -7624,6 +7634,8 @@ def _poca_full_cuda_graph_update(
         or sample_weights is None
         or dimension_mask.device.type != "cuda"
         or sample_weights.device.type != "cuda"
+        or dimension_mask.shape != old_log_probs.shape
+        or sample_weights.shape != loss_masks.shape
     ):
         if (
             existing_state is not None
@@ -7760,6 +7772,7 @@ def _poca_full_cuda_graph_update(
         for parameter, grad in state["grads"]:
             parameter.grad = grad
         state["graph"].replay()
+        state["used_in_update"] = True
         _poca_optimizer_step(optimizer, graph_eligible=False)
         _POCA_TIMING_STATE.graph_replays = int(
             getattr(_POCA_TIMING_STATE, "graph_replays", 0)
@@ -7915,7 +7928,15 @@ def _poca_full_cuda_graph_update(
             optimizer.zero_grad(set_to_none=True)
             with torch.cuda.stream(capture_stream):
                 policy_loss, value_loss, baseline_loss = graph_body()
-            torch.cuda.current_stream(device).wait_stream(capture_stream)
+            # Side-stream gradients are subsequently consumed by Adam on
+            # the owning stream. Keep their allocation lifetime ordered.
+            consumer = torch.cuda.current_stream(device)
+            consumer.wait_stream(capture_stream)
+            for parameter in trainable:
+                if parameter.grad is not None:
+                    parameter.grad.record_stream(consumer)
+            for output in (policy_loss, value_loss, baseline_loss):
+                output.record_stream(consumer)
             state["warm_active"] = tuple(id(parameter) for parameter in trainable
                                          if parameter.grad is not None)
             _poca_optimizer_step(optimizer, graph_eligible=False)
@@ -7959,6 +7980,7 @@ def _poca_full_cuda_graph_update(
     graph.replay()
     _poca_optimizer_step(optimizer, graph_eligible=False)
     state["graph"] = graph
+    state["used_in_update"] = True
     state["signature"] = signature
     state["static"] = static
     state["static_tensors"] = []
@@ -11085,6 +11107,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     mean_mass = row_weights.float().sum()
                     policy_mass = (row_weights.unsqueeze(-1) * dimension_mask).sum()
                 self.optimizer.zero_grad(set_to_none=True)
+                graph_coefficients = (_poca_graph_coefficients(old_log_probs, decay_eps, decay_bet)
+                                      if _POCA_OPTIMIZATIONS.cuda_graphs else None)
 
                 def shard_targets(start, end, device):
                     def select(tensor):
@@ -11099,7 +11123,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         "returns": {name: select(value) for name, value in returns.items()},
                         "old_values": {name: select(value) for name, value in old_values.items()},
                         "old_baselines": {name: select(value) for name, value in old_baseline_values.items()},
-                        "epsilon": decay_eps, "beta": decay_bet,
+                        "epsilon": (decay_eps if graph_coefficients is None else
+                                    graph_coefficients.to(device, non_blocking=True)),
+                        "beta": decay_bet if graph_coefficients is None else None,
                     }
 
                 def shard_loss(output, targets):
@@ -11112,15 +11138,18 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     _POLICY_DIMENSION_MASK_STATE.global_policy_mass = targets["policy_mass"]
                     try:
                         masks, epsilon = targets["masks"], targets["epsilon"]
-                        policy = ModelUtils.trust_region_policy_loss(
-                            targets["advantages"], probs.flatten(), targets["old_log_probs"], masks, epsilon
+                        policy = _trust_region_policy_loss_with_dimension_mask(
+                            targets["advantages"], probs.flatten(), targets["old_log_probs"],
+                            masks, epsilon, _POLICY_DIMENSION_MASK_STATE.mask,
+                            targets["sample_weights"],
                         )
                         value, baseline = _poca_value_losses(
                             values, baselines, targets["old_values"], targets["old_baselines"],
                             targets["returns"], epsilon, masks,
                         )
                         objective = policy + 0.5 * (value + 0.5 * baseline) - (
-                            _entropy_loss_scale(targets["beta"]) * ModelUtils.masked_mean(entropy, masks)
+                            (epsilon[3] if torch.is_tensor(epsilon) else
+                             _entropy_loss_scale(targets["beta"])) * ModelUtils.masked_mean(entropy, masks)
                         )
                         objective.backward()
                         return policy.detach(), value.detach(), baseline.detach()
