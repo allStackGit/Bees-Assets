@@ -16358,7 +16358,7 @@ fn run_battle(
                 }
             }
             let observed = if let Some((tick, action)) = recovered_release {
-                Some((tick, Ok(bees_host::client::NativeClientAction::Input { action, step: false })))
+                Some((tick, Ok(bees_host::client::NativeClientAction::input(action, false))))
             } else {
                 host.render_world(client.selected_world()).map(|current| {
                     let tick = current.tick;
@@ -16380,36 +16380,6 @@ fn run_battle(
                 failed_window = Some("selected Level disappeared".to_owned());
                 break;
             };
-            // A window shows one status message. Coalesce uncommitted
-            // success feedback without rejecting a held-fire transition:
-            // its gestures are already owned by the native game window.
-            if let (Some(trace), Ok(bees_host::client::NativeClientAction::Input { action: input, .. })) =
-                (&mut input_trace, &action)
-            {
-                // The existing native trace format already stores a
-                // per-input authenticated side for remote play. Reusing
-                // that contract allows a local two-commander battle to
-                // replay both players' commands without recording F9's
-                // purely visual selection state.
-                let mut entry = json!({
-                    "kind": "player_input", "round": rounds,
-                    "tick": tick, "action": input,
-                });
-                if let Some(side) = side { entry["remote_side"] = json!(side); }
-                let committed = writeln!(trace, "{entry}");
-                let committed = if committed.is_ok() {
-                    let started = Instant::now();
-                    let synced = trace.sync_data();
-                    trace_input_sync_wall_seconds += started.elapsed().as_secs_f64();
-                    trace_input_syncs += 1;
-                    synced
-                } else { committed };
-                if let Err(error) = committed {
-                    failed_window = Some(format!("persisting player input: {error}"));
-                    break;
-                }
-                recorded_player_inputs += 1;
-            }
             match action {
                 Ok(bees_host::client::NativeClientAction::Wait |
                     bees_host::client::NativeClientAction::WorldChanged |
@@ -16418,22 +16388,54 @@ fn run_battle(
                 Ok(bees_host::client::NativeClientAction::Step) => {
                     client_step_budget = client.pending_steps();
                 },
-                Ok(bees_host::client::NativeClientAction::Input { action: input, step }) => {
-                    let result = if let Some(side) = side {
-                        apply_remote_side_input(&mut host, input, side)
-                    } else { apply_player_input(&mut host, input) };
-                    if releasing_recovered_fire && result.as_ref().is_ok_and(|feedback| feedback.accepted) {
-                        recovered_local_fire_releases += 1;
+                Ok(bees_host::client::NativeClientAction::Inputs { actions, step }) => {
+                    let mut frame_feedback = None;
+                    for input in actions.into_iter().flatten() {
+                        if let Some(trace) = &mut input_trace {
+                            // Journal each real input before applying it.
+                            // Paired selection and tactical actions use the
+                            // same tick and keep their order in playback.
+                            let mut entry = json!({
+                                "kind": "player_input", "round": rounds,
+                                "tick": tick, "action": &input,
+                            });
+                            if let Some(side) = side { entry["remote_side"] = json!(side); }
+                            let committed = writeln!(trace, "{entry}").and_then(|()| {
+                                let started = Instant::now();
+                                let synced = trace.sync_data();
+                                trace_input_sync_wall_seconds += started.elapsed().as_secs_f64();
+                                trace_input_syncs += 1;
+                                synced
+                            });
+                            if let Err(error) = committed {
+                                failed_window = Some(format!("persisting player input: {error}"));
+                                break 'battle;
+                            }
+                            recorded_player_inputs += 1;
+                        }
+                        let result = if let Some(side) = side {
+                            apply_remote_side_input(&mut host, input, side)
+                        } else { apply_player_input(&mut host, input) };
+                        match result {
+                            Ok(feedback) => {
+                                if releasing_recovered_fire && feedback.accepted {
+                                    recovered_local_fire_releases += 1;
+                                }
+                                frame_feedback = Some(feedback);
+                            }
+                            Err(error) => {
+                                failed_window = Some(error);
+                                break 'battle;
+                            }
+                        }
                     }
-                    match result {
-                        Ok(feedback) if feedback.accepted && host_checkpoint_file.is_some() => {
+                    if let Some(feedback) = frame_feedback {
+                        if feedback.accepted && host_checkpoint_file.is_some() {
                             pending_local_feedback = Some(feedback.message);
-                        },
-                        Ok(feedback) => client.report_move(feedback.message),
-                        Err(error) => {
-                            failed_window = Some(error);
-                            break;
-                        },
+                        } else {
+                            pending_local_feedback = None;
+                            client.report_move(feedback.message);
+                        }
                     }
                     if !step { continue; }
                     client_step_budget = client.pending_steps();
@@ -17980,6 +17982,8 @@ fn run_battle(
             "hotseat_final_side": client.hotseat_side(),
             "audio": client.audio_measurements(),
             "fixed_steps_executed": client.fixed_steps_executed,
+            "frames_with_multiple_inputs": client.frames_with_multiple_inputs,
+            "input_frames_with_steps_due": client.input_frames_with_steps_due,
             "multi_step_frames": client.multi_step_frames,
             "max_steps_per_frame": client.max_steps_per_frame,
             "pacing_lag_clamps": client.pacing_lag_clamps,

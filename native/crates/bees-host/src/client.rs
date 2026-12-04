@@ -30,7 +30,13 @@ pub enum NativeClientAction {
     WorldChanged, SideChanged, SwitchToFishTank,
     SaveLevel { name: String, supply_capacity: Option<u64> },
     Result(NativeResultAction),
-    Input { action: NativePlayerInput, step: bool },
+    Inputs { actions: [Option<NativePlayerInput>; 2], step: bool },
+}
+
+impl NativeClientAction {
+    pub fn input(action: NativePlayerInput, step: bool) -> Self {
+        Self::Inputs { actions: [Some(action), None], step }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -358,6 +364,8 @@ pub struct NativeClient {
     pub rendered_frames: u64,
     pub hotseat_switches: u64,
     pub fixed_steps_executed: u64,
+    pub frames_with_multiple_inputs: u64,
+    pub input_frames_with_steps_due: u64,
     pub multi_step_frames: u64,
     pub max_steps_per_frame: u32,
     pub pacing_lag_clamps: u64,
@@ -526,6 +534,7 @@ impl NativeClient {
             shooting_focus: 1, support_mode: None,
             rendered_frames: 0, hotseat_switches: 0,
             fixed_steps_executed: 0, multi_step_frames: 0,
+            frames_with_multiple_inputs: 0, input_frames_with_steps_due: 0,
             max_steps_per_frame: 0, pacing_lag_clamps: 0,
             rendered_pixels: 0, render_wall_seconds: 0.0,
             ui_wall_seconds: 0.0, window_update_wall_seconds: 0.0,
@@ -931,15 +940,12 @@ impl NativeClient {
         }
         self.held_fire_target.take()?;
         self.held_fire_interruption_releases += 1;
-        Some(NativeClientAction::Input {
-            action: NativePlayerInput::HeldFire(NativePlayerHeldFire {
-                world_id: view.world_id,
-                episode_revision: view.episode_revision,
-                controller_id: 0,
-                action: NativeHeldFireAction::End,
-            }),
-            step: false,
-        })
+        Some(NativeClientAction::input(NativePlayerInput::HeldFire(NativePlayerHeldFire {
+            world_id: view.world_id,
+            episode_revision: view.episode_revision,
+            controller_id: 0,
+            action: NativeHeldFireAction::End,
+        }), false))
     }
 
     fn poll_frame(
@@ -1068,12 +1074,9 @@ impl NativeClient {
                     self.surrender_confirmation = None;
                     self.paused = false;
                     self.pending_steps = 1;
-                    return Ok(NativeClientAction::Input {
-                        action: NativePlayerInput::Surrender {
-                            world_id: world, episode_revision: revision, side,
-                        },
-                        step: true,
-                    });
+                    return Ok(NativeClientAction::input(NativePlayerInput::Surrender {
+                        world_id: world, episode_revision: revision, side,
+                    }, true));
                 }
                 return Ok(NativeClientAction::Wait);
             }
@@ -1582,7 +1585,7 @@ impl NativeClient {
                 .map(|(speaker, line)| (cue, speaker, line))
         });
         if let Some(action) = fleet_practice_input {
-            return Ok(NativeClientAction::Input { action, step: false });
+            return Ok(NativeClientAction::input(action, false));
         }
         if let (Some((sequence, _)), Some(_)) = (
             view.campaign_dialogue.filter(|_| dialogue_for_viewer), dialogue,
@@ -1655,14 +1658,11 @@ impl NativeClient {
                 self.retreat_button_clicks += 1;
                 self.audio.click_ui();
             }
-            return Ok(NativeClientAction::Input {
-                action: NativePlayerInput::ActivateRetreat {
-                    world_id: view.world_id,
-                    episode_revision: view.episode_revision,
-                    side,
-                },
-                step: false,
-            });
+            return Ok(NativeClientAction::input(NativePlayerInput::ActivateRetreat {
+                world_id: view.world_id,
+                episode_revision: view.episode_revision,
+                side,
+            }, false));
         }
         if !self.playback && !self.show_controls_help && !briefing &&
             self.held_fire_target.is_none() && view.terminal_result.is_none() &&
@@ -3067,8 +3067,27 @@ impl NativeClient {
         self.window.update_with_buffer(self.renderer.pixels(), width, height)?;
         self.window_update_wall_seconds += window_update_started.elapsed().as_secs_f64();
         if !self.window.is_open() { return Ok(NativeClientAction::Quit); }
-        if allows_input && held_fire.is_none() {
-            let action = shooting_input.map(NativePlayerInput::Shooting)
+        let mut selection = None;
+        let mut action = None;
+        if let Some(held_action) = held_fire {
+            action = Some(NativePlayerInput::HeldFire(NativePlayerHeldFire {
+                world_id: view.world_id, episode_revision: view.episode_revision,
+                controller_id: 0, action: held_action,
+            }));
+        } else if allows_input {
+            let selected = self.renderer.selection.squads();
+            if selected != self.submitted_selection.as_slice() {
+                self.submitted_selection.clear();
+                self.submitted_selection.extend_from_slice(selected);
+                // Source selection drives tutorial progress and must be
+                // applied before any order that used it in this frame.
+                selection = Some(NativePlayerInput::Select(NativePlayerSquadSelection {
+                    world_id: view.world_id,
+                    episode_revision: view.episode_revision,
+                    squads: self.submitted_selection.clone(),
+                }));
+            }
+            action = shooting_input.map(NativePlayerInput::Shooting)
                 .or_else(|| lock_on_input.map(NativePlayerInput::LockOn))
                 .or_else(|| chase_input.map(NativePlayerInput::Chase))
                 .or_else(|| special_input.map(NativePlayerInput::Special))
@@ -3077,22 +3096,6 @@ impl NativeClient {
                 .or_else(|| manual_fire.map(NativePlayerInput::Fire))
                 .or_else(|| support_command.map(NativePlayerInput::Support))
                 .or_else(|| player_move.map(NativePlayerInput::Move));
-            if let Some(action) = action { return Ok(NativeClientAction::Input { action, step: false }); }
-            let selected = self.renderer.selection.squads();
-            if selected != self.submitted_selection.as_slice() {
-                self.submitted_selection.clear();
-                self.submitted_selection.extend_from_slice(selected);
-                // Only genuine source-authorized selection changes are
-                // replayable; pointer movement and hovering remain UI-only.
-                return Ok(NativeClientAction::Input {
-                    action: NativePlayerInput::Select(NativePlayerSquadSelection {
-                        world_id: view.world_id,
-                        episode_revision: view.episode_revision,
-                        squads: self.submitted_selection.clone(),
-                    }),
-                    step: false,
-                });
-            }
         }
         let after_frame = Instant::now();
         // Render and fixed-tick simulation have independent cadences. Catch
@@ -3116,9 +3119,10 @@ impl NativeClient {
             } else { 0 };
         self.pending_steps = due;
         let step = due > 0;
-        if let Some(action) = held_fire {
-            let input = NativePlayerHeldFire { world_id: view.world_id, episode_revision: view.episode_revision, controller_id: 0, action };
-            Ok(NativeClientAction::Input { action: NativePlayerInput::HeldFire(input), step })
+        if selection.is_some() || action.is_some() {
+            self.frames_with_multiple_inputs += u64::from(selection.is_some() && action.is_some());
+            self.input_frames_with_steps_due += u64::from(step);
+            Ok(NativeClientAction::Inputs { actions: [selection, action], step })
         } else if step {
             Ok(NativeClientAction::Step)
         } else {
