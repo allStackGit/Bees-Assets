@@ -3617,7 +3617,7 @@ def _poca_resident_observation_shard(cache, indices, device, budget):
         sort = np.argsort(ordered)
         sorted_ids = ordered[sort]
         try:
-            local_pool = backing.subset(ordered, device)
+            local_pool = backing.subset(ordered, device, keep_metadata=True)
         except torch.cuda.OutOfMemoryError:
             return None
         presence = next(iter(pools.values()))["presence"] if pools else None
@@ -3670,7 +3670,7 @@ def _poca_resident_observation_shard(cache, indices, device, budget):
 
     def copy_rows(tensor, rows):
         if isinstance(tensor, CompactObservationPool):
-            return tensor.subset(rows, device)
+            return tensor.subset(rows, device, keep_metadata=True)
         # Do not allocate a second full-width temporary on the source GPU.
         result = torch.empty((len(rows), *tensor.shape[1:]), dtype=tensor.dtype, device=device)
         for start in range(0, len(rows), 1024):
@@ -3913,7 +3913,7 @@ def _poca_estimate_row_work(cache):
 def _poca_compact_frozen_observations(cache):
     """Replace wide focal/group copies by one exact shared compact pool."""
     import numpy as np
-    from bees_poca_compact_observations import CompactObservationPool
+    from bees_poca_compact_observations import CompactObservationPool, WeaponSetIndex
 
     if cache is None or cache.get("factorized_group_obs") or len(cache.get("current_obs", ())) != 1:
         return
@@ -3945,8 +3945,9 @@ def _poca_compact_frozen_observations(cache):
         return
     if pool is None:
         return
+    presence = cache.get("_dual_focal_presence")
     if shared:
-        focal_presence = cache.get("_dual_focal_presence")
+        focal_presence = presence
         group_presence = positions[0].presence
         presence = (None if focal_presence is None or group_presence is None else
                     {name: np.concatenate((mask, group_presence[name][extras]), axis=0)
@@ -3970,6 +3971,15 @@ def _poca_compact_frozen_observations(cache):
             fields, metadata_bytes + focal_ids.nbytes,
             input_rows=group.input_rows, unique_rows=len(pool),
             focal_ids=focal_ids)
+    # Global exact weapon identities survive promotion and resident subset
+    # creation. Do not repeat the full-width bitwise sort every minibatch.
+    _, available = _poca_cpu_resources()
+    if available is not None:
+        metadata_budget = min(256 * 1024**2, max(0, available - POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES))
+        try:
+            pool.weapon_index = WeaponSetIndex.build(sources, presence, max_bytes=metadata_budget)
+        except MemoryError:
+            pass
     cache["current_obs"] = [pool]
 
 
@@ -4038,7 +4048,11 @@ def _poca_dual_plan_source(cache, indices, device):
     return (id(source), local.copy(), source["groupmate_counts"],
             source.get("_dual_focal_presence"), source.get("faction_values"), field,
             focal_cpu, group_cpu,
-            group.focal_ids if isinstance(group, _PocaPackedGroupObs) else None)
+            group.focal_ids if isinstance(group, _PocaPackedGroupObs) else None,
+            getattr(source["current_obs"][0], "weapon_index", None),
+            bool(isinstance(group, _PocaPackedGroupObs)
+                 and all(p is None or p.values is source["current_obs"][0]
+                         for field in group.fields for p in field)))
 
 
 def _poca_dual_input_plan(snapshot):
@@ -4046,8 +4060,12 @@ def _poca_dual_input_plan(snapshot):
     import numpy as np
     source_id, local, counts, presence, factions, field, _, _, *shared = snapshot
     focal_ids = shared[0] if shared else None
+    weapon_index = shared[1] if len(shared) > 1 else None
+    common_backing = bool(shared[2]) if len(shared) > 2 else False
     counts = counts[local]
     actor_plan = _poca_plan_from_presence(presence, local, factions)
+    if weapon_index is not None:
+        weapon_index.add_plan(actor_plan, local)
     plan = {"source_id":source_id, "local":local, "actor":actor_plan, "dedup":None}
     max_groups = int(counts.max()) if len(counts) else 0
     if not max_groups or field is None:
@@ -4105,6 +4123,9 @@ def _poca_dual_input_plan(snapshot):
         packed_plan = _poca_plan_from_presence(
             {name:np.concatenate(parts, axis=0) for name,parts in masks.items()},
             np.arange(offset, dtype=np.int64))
+        if weapon_index is not None and common_backing:
+            union_rows = np.concatenate([local, *(p["ids"] for p in pools.values())])
+            weapon_index.add_plan(packed_plan, union_rows)
     plan["dedup"] = {
         "pools":tuple((p["position"],p["ids"]) for p in pools.values() if len(p["ids"])),
         "groups":tuple((rows,pools[key]["inverse"][np.searchsorted(pools[key]["all_ids"], ids)])
