@@ -845,6 +845,11 @@ def adaptive_lifecycle(job, seconds):
         actor_restarts = False
         last_ppo = None
         first_ppo = None
+        last_observed_update = 0
+        observed_cache_updates = 0
+        gpu_group_cache_observations = 0
+        peak_optimizer_workspace = 0
+        peak_gpu_group_cache = 0
         first_update_at = None
         last_report = 0.0
         launched = time.monotonic()
@@ -930,6 +935,13 @@ def adaptive_lifecycle(job, seconds):
                         first_update_at = now
                         samples = [sample]
                     last_ppo = ppo
+                    if ppo["updates"] > last_observed_update:
+                        last_observed_update = ppo["updates"]
+                        if "gpu_group_cache_bytes" in ppo:
+                            observed_cache_updates += 1
+                            gpu_group_cache_observations += int(ppo["gpu_group_cache_bytes"] > 0)
+                            peak_gpu_group_cache = max(peak_gpu_group_cache, ppo["gpu_group_cache_bytes"])
+                        peak_optimizer_workspace = max(peak_optimizer_workspace, ppo.get("peak_workspace_bytes",0))
                 actors = [read(f"collector-{index}-throughput.json")
                           for index in range(scratch["local_collectors"])]
                 if all(row and type(row.get("pid")) is int for row in actors):
@@ -1001,6 +1013,11 @@ def adaptive_lifecycle(job, seconds):
                         "seconds_since_first_update":now-first_update_at,
                         "ppo_updates":last_ppo["updates"],
                         "ppo_minibatches":last_ppo["total_minibatches"],
+                        "ppo_last_update":{key:last_ppo[key] for key in (
+                            "update_seconds","cpu_preparation_seconds","gpu_wait_seconds",
+                            "gpu_phase_seconds","gpu_fixed_cache_bytes","gpu_group_cache_bytes",
+                            "peak_workspace_bytes","group_cache_copy_seconds",
+                        ) if key in last_ppo},
                         "stable_populations":sorted(stable_populations),
                         "gpu_routes_seen":sorted(routes),
                         "capacity":capacity_state,"confirmation":confirmation,
@@ -1028,6 +1045,13 @@ def adaptive_lifecycle(job, seconds):
         elapsed = last_ppo["sampled_monotonic"]-first_ppo["sampled_monotonic"]
         resources = summarize_resources(samples)
         observed_seconds = samples[-1]["monotonic"]-samples[0]["monotonic"]
+        phase_fields=("total_seconds","total_cpu_preparation_seconds",
+                      "total_gpu_wait_seconds","total_gpu_phase_seconds")
+        phase_deltas={key:last_ppo[key]-first_ppo[key] for key in phase_fields
+                      if key in first_ppo and key in last_ppo}
+        # These are wall-clock phase durations, not GPU kernel utilization.
+        # The elapsed denominator includes collection and all inter-update gaps.
+        phase_fractions={key:phase_deltas[key]/elapsed for key in phase_deltas if elapsed>0}
         broker_deltas = {}
         if first_broker is not None and last_broker is not None:
             broker_deltas = {key:last_broker[key]-first_broker[key] for key in (
@@ -1065,6 +1089,11 @@ def adaptive_lifecycle(job, seconds):
             "sufficient_completed_work":updates>=2 and minibatches>0 and elapsed>=120,
             "policy_publication_observed":broker_deltas.get("policy_epoch",0)>0,
             "broker_deltas":broker_deltas, "inference_deltas":inference_deltas,
+            "ppo_phase_seconds":phase_deltas,"ppo_phase_wall_fractions":phase_fractions,
+            "ppo_cache_observations":{"sampled_updates":observed_cache_updates,
+                "with_gpu_group_cache":gpu_group_cache_observations,
+                "peak_gpu_group_cache_bytes":peak_gpu_group_cache,
+                "peak_optimizer_workspace_bytes":peak_optimizer_workspace},
             "gpu_telemetry_complete":gpu_telemetry_complete,
             "cpu_capacity_complete":cpu_capacity_complete,"oom_kills":oom_kills,
             "capacity_state":capacity_state,
