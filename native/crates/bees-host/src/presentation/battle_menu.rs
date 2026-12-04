@@ -182,7 +182,7 @@ impl NativeShopMenuRow {
     fn cart_error(&self, quantity: u32, bank: u64, cart_side: Option<i32>, ships: u32, spent: u64)
         -> Option<&'static str>
     {
-        self.purchase_error(quantity, bank - spent).or_else(|| {
+        self.purchase_error(quantity, bank.saturating_sub(spent)).or_else(|| {
             if cart_side.is_some_and(|side| side != self.side) { Some("Other faction in cart") }
             else if ships + quantity > 256 { Some("Cart is full") }
             else { None }
@@ -190,18 +190,88 @@ impl NativeShopMenuRow {
     }
 }
 
+pub struct NativeShipyardDraft {
+    pub side: i32,
+    pub requisition: Vec<(u8, i64, u32)>,
+    pub error: String,
+}
+
 struct ShipyardCartLine {
     side: i32,
     ship_type: u8,
     destination: i64,
     quantity: u32,
-    unit_price: u64,
+    catalog_row: Option<usize>,
 }
 
-fn shipyard_cart_total(cart: &[ShipyardCartLine]) -> (u32, u64) {
-    // Each appended line is bounded by the remaining balance and hull cap.
-    cart.iter().fold((0, 0), |(ships, tsv), line|
-        (ships + line.quantity, tsv + u64::from(line.quantity) * line.unit_price))
+impl ShipyardCartLine {
+    fn cost(&self, rows: &[NativeShopMenuRow]) -> Option<u64> {
+        let row = &rows[self.catalog_row?];
+        row.unit_price_tsv.checked_mul(u64::from(self.quantity))
+    }
+}
+
+fn shipyard_cart_total(cart: &[ShipyardCartLine], rows: &[NativeShopMenuRow]) -> (u32, Option<u64>) {
+    let ships = cart.iter().map(|line| line.quantity).sum();
+    let cost = cart.iter().try_fold(0u64, |sum, line| sum.checked_add(line.cost(rows)?));
+    (ships, cost)
+}
+
+fn shipyard_checkout_error(
+    cart: &[ShipyardCartLine], rows: &[NativeShopMenuRow],
+    bank: u64, ships: u32, cost: Option<u64>,
+) -> Option<&'static str> {
+    if cart.is_empty() { return Some("Cart is empty"); }
+    for line in cart {
+        let Some(index) = line.catalog_row else { return Some("A cart item is no longer listed"); };
+        if let Some(reason) = rows[index].unavailable_reason { return Some(reason); }
+    }
+    if ships > 256 { return Some("An order can contain up to 256 ships"); }
+    cost.is_none_or(|total| total > bank).then_some("Insufficient TSV for this order")
+}
+
+fn draw_shipyard_review(
+    pixels: &mut [u32], cart: &[ShipyardCartLine], rows: &[NativeShopMenuRow],
+    selected: usize, first: usize, bank: u64, ships: u32, price: Option<u64>,
+    message: Option<&str>, can_purchase: bool,
+) {
+    pixels.fill(0x080e19);
+    text::draw_centered(pixels, WIDTH, 24, "Review Shipyard order", 2, TEXT);
+    let price = price.map_or_else(|| "price unavailable".to_owned(), |cost| format!("{cost} TSV"));
+    text::draw_centered(pixels, WIDTH, 62,
+        &format!("Balance {bank} TSV  |  {ships} ships  |  Total {price}"), 1, TEXT);
+    for (x, heading) in [(116, "Ship class"), (285, "Destination"), (467, "Qty"), (545, "Line total")] {
+        text::draw_at(pixels, WIDTH, x, 101, heading, 1, MUTED);
+    }
+    for (index, line) in cart.iter().enumerate().skip(first).take(PAGE_SIZE) {
+        let top = LIST_TOP + (index - first) * ROW_HEIGHT;
+        for y in top..top + ROW_HEIGHT - 4 {
+            pixels[y * WIDTH + 100..y * WIDTH + 700].fill(
+                if index == selected { 0x294a66 } else { 0x142235 });
+        }
+        let row = line.catalog_row.map(|index| &rows[index]);
+        let fallback_class = format!("Ship {}", line.ship_type);
+        let fallback_destination = format!("Squad #{}", line.destination);
+        let quantity = line.quantity.to_string();
+        let cost = line.cost(rows).map_or_else(|| "Unavailable".to_owned(), |cost| format!("{cost} TSV"));
+        for (x, width, label) in [
+            (116, 160, row.map_or(fallback_class.as_str(), |row| row.class_name.as_str())),
+            (285, 173, row.map_or(fallback_destination.as_str(), |row| row.destination.as_str())),
+            (467, 68, quantity.as_str()),
+            (545, 145, cost.as_str()),
+        ] {
+            text::draw_at(pixels, WIDTH, x, top + 8, text::fit(label, width), 1, TEXT);
+        }
+    }
+    if let Some(message) = message {
+        text::draw_centered(pixels, WIDTH, 417,
+            text::fit(message.lines().next().unwrap_or(message), 714), 1, [254, 170, 150]);
+    }
+    text::draw_centered(pixels, WIDTH, 441,
+        "Left / Right adjust quantity   Delete removes line   Tab / Esc back", 1, MUTED);
+    if can_purchase {
+        text::draw_centered(pixels, WIDTH, 464, "Enter confirms purchase", 1, TEXT);
+    }
 }
 
 /// Read-only projection from the committed source campaign ledger. No
@@ -364,7 +434,6 @@ pub enum NativeBattleMenuAction {
         match_speed: bool, color_setting: NativeSquadColorSetting,
         formation: NativeSavedSquadFormation,
         placements: Vec<NativeSavedShipPlacement> },
-    Buy { side: i32, ship_type: u8, saved_squad_id: i64, quantity: u32 },
     BuyFleet { side: i32, requisition: Vec<(u8, i64, u32)> },
     Transfer { fleet_ship_id: i64, to_saved_squad_id: i64 },
     MoveSquadShips { side: i32, fleet_ship_ids: Vec<i64>,
@@ -687,11 +756,13 @@ pub fn select_battle(
     practice_missions: &[bool],
     career_stats: NativeCampaignMenuStats,
     rejected_tactics: Option<(&NativeSavedSquadTactics, &str)>,
+    rejected_purchase: Option<&NativeShipyardDraft>,
 ) -> Result<Option<NativeBattleMenuAction>, minifb::Error> {
     select_battle_inner(rows, selected, launch_failed, fleet_rows, squad_rows,
         ranking_rows, squad_ranking_rows, shop_rows, banked_tsv,
         transfer_rows, create_rows, tactics_rows,
-        delete_rows, name_rows, codex_types, practice_missions, Some(career_stats), None, rejected_tactics)
+        delete_rows, name_rows, codex_types, practice_missions, Some(career_stats), None,
+        rejected_tactics, rejected_purchase)
 }
 
 /// The packaged-game launcher uses the same list renderer without exposing
@@ -706,7 +777,7 @@ pub fn select_library_list(
     title: &str, rows: &[BattleMenuRow<'_>], selected: &mut usize, launch_failed: bool,
 ) -> Result<Option<usize>, minifb::Error> {
     match select_battle_inner(rows, selected, launch_failed,
-        &[], &[], None, None, &[], 0, &[], &[], &[], &[], &[], None, &[], None, Some(title), None)? {
+        &[], &[], None, None, &[], 0, &[], &[], &[], &[], &[], None, &[], None, Some(title), None, None)? {
         Some(NativeBattleMenuAction::Play(index)) => Ok(Some(index)),
         _ => Ok(None),
     }
@@ -1299,6 +1370,7 @@ fn select_battle_inner(
     career_stats: Option<NativeCampaignMenuStats>,
     library_title: Option<&str>,
     rejected_tactics: Option<(&NativeSavedSquadTactics, &str)>,
+    rejected_purchase: Option<&NativeShipyardDraft>,
 ) -> Result<Option<NativeBattleMenuAction>, minifb::Error> {
     let library_mode = library_title.is_some();
     if rows.is_empty() { return Ok(None); }
@@ -1328,7 +1400,7 @@ fn select_battle_inner(
     let mut codex_rendered_type: Option<u8> = None;
     let mut codex_description_lines = Vec::<String>::new();
     let mut codex_description_scroll = 0_usize;
-    let mut show_shop = false;
+    let mut show_shop = rejected_purchase.is_some();
     let mut show_transfer = false;
     let mut show_create = false;
     let mut reserve_draft: Option<ReserveSquadDraft> = None;
@@ -1358,9 +1430,16 @@ fn select_battle_inner(
     let mut name_input = String::new();
     let mut shop_selected = rejected_row.unwrap_or(0);
     let mut shop_first = (shop_selected / PAGE_SIZE) * PAGE_SIZE;
-    // A local, unpublished shop selection, not another career inventory.
-    // Only the resulting BuyFleet action can reach the native ledger.
-    let mut shop_cart = Vec::<ShipyardCartLine>::new();
+    let mut shop_cart = rejected_purchase.map_or_else(Vec::new, |draft|
+        draft.requisition.iter().map(|&(ship_type, destination, quantity)| ShipyardCartLine {
+            side: draft.side, ship_type, destination, quantity,
+            catalog_row: shop_rows.iter().position(|row| row.side == draft.side &&
+                row.ship_type == ship_type && row.saved_squad_id == destination),
+        }).collect());
+    let mut shop_review = rejected_purchase.is_some();
+    let mut shop_error = rejected_purchase.map(|draft| draft.error.as_str());
+    let mut cart_selected = 0;
+    let mut cart_first = 0;
     let mut shop_quantity = 1u32;
     let mut fleet_selected = 0_usize;
     let mut fleet_first = 0_usize;
@@ -1424,7 +1503,9 @@ fn select_battle_inner(
         // ships, changing tactics or renaming a squad should not have to
         // abandon the entire battle launcher to reach mission selection.
         if window.is_key_pressed(Key::Escape, KeyRepeat::No) {
-            if reserve_draft.take().is_some() {
+            if shop_review {
+                shop_review = false;
+            } else if reserve_draft.take().is_some() {
                 // The template view remains selected behind the draft.
             } else if show_codex {
                 show_codex = false;
@@ -1453,6 +1534,56 @@ fn select_battle_inner(
             // Otherwise one keypress would close the submenu and immediately
             // exit the parent battle launcher on the same stale input state.
             window.update();
+            continue;
+        }
+        if shop_review {
+            if window.is_key_pressed(Key::Tab, KeyRepeat::No) {
+                shop_review = false;
+                window.update();
+                continue;
+            }
+            navigate_rows(&window, &mut cart_selected, &mut cart_first, shop_cart.len());
+            let pressed = window.get_mouse_down(MouseButton::Left);
+            if pressed && !mouse_down {
+                if let Some((x, y)) = super::virtual_window_mouse(&window, WIDTH, HEIGHT) {
+                    let y = y as usize;
+                    if (100.0..700.0).contains(&x) &&
+                        (LIST_TOP..LIST_TOP + PAGE_SIZE * ROW_HEIGHT).contains(&y) {
+                        let index = cart_first + (y - LIST_TOP) / ROW_HEIGHT;
+                        if index < shop_cart.len() { cart_selected = index; }
+                    }
+                }
+            }
+            mouse_down = pressed;
+            let (ships, _) = shipyard_cart_total(&shop_cart, shop_rows);
+            if let Some(line) = shop_cart.get_mut(cart_selected) {
+                if window.is_key_pressed(Key::Delete, KeyRepeat::No) ||
+                    window.is_key_pressed(Key::Backspace, KeyRepeat::No)
+                {
+                    shop_cart.remove(cart_selected);
+                    cart_selected = cart_selected.min(shop_cart.len().saturating_sub(1));
+                    cart_first = cart_first.min(cart_selected);
+                    shop_error = None;
+                } else if window.is_key_pressed(Key::Left, KeyRepeat::Yes) && line.quantity > 1 {
+                    line.quantity -= 1;
+                    shop_error = None;
+                } else if window.is_key_pressed(Key::Right, KeyRepeat::Yes) && ships < 256 {
+                    line.quantity += 1;
+                    shop_error = None;
+                }
+            }
+            let (ships, price) = shipyard_cart_total(&shop_cart, shop_rows);
+            let unavailable = shipyard_checkout_error(&shop_cart, shop_rows, banked_tsv, ships, price);
+            if unavailable.is_none() && window.is_key_pressed(Key::Enter, KeyRepeat::No) {
+                return Ok(Some(NativeBattleMenuAction::BuyFleet {
+                    side: shop_cart[0].side,
+                    requisition: shop_cart.iter()
+                        .map(|line| (line.ship_type, line.destination, line.quantity)).collect(),
+                }));
+            }
+            draw_shipyard_review(&mut pixels, &shop_cart, shop_rows, cart_selected, cart_first,
+                banked_tsv, ships, price, unavailable.or(shop_error), unavailable.is_none());
+            window.update_with_buffer(&pixels, WIDTH, HEIGHT)?;
             continue;
         }
         if let Some(draft) = &mut reserve_draft {
@@ -1831,7 +1962,10 @@ fn select_battle_inner(
         }
         if !show_shop {
             shop_cart.clear();
+            shop_error = None;
             shop_quantity = 1;
+            cart_selected = 0;
+            cart_first = 0;
         }
         if show_shop || show_transfer || show_create || show_tactics || show_delete {
             if show_shop {
@@ -1911,14 +2045,7 @@ fn select_battle_inner(
                         } else { row.placements.clone() },
                     })
                 } else {
-                    shop_rows.get(index).filter(|row|
-                        row.purchase_error(shop_quantity, banked_tsv).is_none())
-                        .map(|row| NativeBattleMenuAction::Buy {
-                            side: row.side,
-                            ship_type: row.ship_type,
-                            saved_squad_id: row.saved_squad_id,
-                            quantity: shop_quantity,
-                        })
+                    None
                 }
             };
             if !show_tactics || !placing_ship {
@@ -2061,17 +2188,21 @@ fn select_battle_inner(
             if show_shop {
                 if window.is_key_pressed(Key::Backspace, KeyRepeat::No) {
                     shop_cart.pop();
+                    shop_error = None;
                 }
-                if window.is_key_pressed(Key::Space, KeyRepeat::No) {
-                    let (ships, spent) = shipyard_cart_total(&shop_cart);
+                if window.is_key_pressed(Key::Space, KeyRepeat::No) ||
+                    (shop_cart.is_empty() && window.is_key_pressed(Key::Enter, KeyRepeat::No))
+                {
+                    let (ships, spent) = shipyard_cart_total(&shop_cart, shop_rows);
                     if let Some(row) = shop_rows.get(shop_selected).filter(|row|
-                        row.cart_error(shop_quantity, banked_tsv,
-                            shop_cart.first().map(|line| line.side), ships, spent).is_none())
+                        spent.is_some_and(|spent| row.cart_error(shop_quantity, banked_tsv,
+                            shop_cart.first().map(|line| line.side), ships, spent).is_none()))
                     {
                         shop_cart.push(ShipyardCartLine {
                             side: row.side, ship_type: row.ship_type, destination: row.saved_squad_id,
-                            quantity: shop_quantity, unit_price: row.unit_price_tsv,
+                            quantity: shop_quantity, catalog_row: Some(shop_selected),
                         });
+                        shop_error = None;
                     }
                 }
             }
@@ -2094,16 +2225,15 @@ fn select_battle_inner(
                     }));
                 }
             }
-            if window.is_key_pressed(Key::Enter, KeyRepeat::No) {
-                if show_shop && !shop_cart.is_empty() {
-                    let side = shop_cart[0].side;
-                    let requisition = shop_cart.iter()
-                        .map(|line| (line.ship_type, line.destination, line.quantity))
-                        .collect::<Vec<_>>();
-                    return Ok(Some(NativeBattleMenuAction::BuyFleet {
-                        side, requisition,
-                    }));
-                }
+            let enter = window.is_key_pressed(Key::Enter, KeyRepeat::No);
+            if show_shop && !shop_cart.is_empty() &&
+                (enter || window.is_key_pressed(Key::Tab, KeyRepeat::No))
+            {
+                shop_review = true;
+                window.update();
+                continue;
+            }
+            if enter {
                 if let Some(action) = choose(shop_selected, tactic_edit_index,
                         tactic_strategy, tactic_chase, tactic_cease_fire,
                         tactic_match_speed, tactic_color, tactic_formation,
@@ -2198,12 +2328,14 @@ fn select_battle_inner(
                     }
                     else { "Released ships can fill matching vacancies or return to reserve" }, 1, MUTED);
             }
-            let (cart_ships, cart_tsv) = shipyard_cart_total(&shop_cart);
+            let (cart_ships, cart_tsv) = shipyard_cart_total(&shop_cart, shop_rows);
             if show_shop {
+                let cart_total = cart_tsv.map_or_else(|| "price unavailable".to_owned(),
+                    |cost| format!("{cost} TSV"));
                 text::draw_centered(&mut pixels, WIDTH, 55,
                     "Matching reserve ships fill available squad vacancies after an order", 1, MUTED);
                 text::draw_centered(&mut pixels, WIDTH, 74,
-                    &format!("Balance {banked_tsv} TSV   |   Quantity x{shop_quantity}   |   Cart {cart_ships} ships, {cart_tsv} TSV"),
+                    &format!("Balance {banked_tsv} TSV   |   Quantity x{shop_quantity}   |   Cart {cart_ships} ships, {cart_total}"),
                     1, TEXT);
                 if !shop_rows.is_empty() {
                     for (x, heading) in [(116, "Ship class"), (275, "Destination"), (453, "TSV / ship"), (545, "Availability")] {
@@ -2228,8 +2360,11 @@ fn select_battle_inner(
                 }
                 if show_shop {
                     let row = &shop_rows[index];
-                    let status = row.cart_error(shop_quantity, banked_tsv,
-                        shop_cart.first().map(|line| line.side), cart_ships, cart_tsv);
+                    let status = match cart_tsv {
+                        Some(cost) => row.cart_error(shop_quantity, banked_tsv,
+                            shop_cart.first().map(|line| line.side), cart_ships, cost),
+                        None => Some("Review cart"),
+                    };
                     let color = if status.is_none() { TEXT } else { MUTED };
                     let price = row.unit_price_tsv.to_string();
                     for (x, width, label) in [
@@ -2313,8 +2448,8 @@ fn select_battle_inner(
                     "C cycle chase | V fire M speed | R color H RGB | Enter saves", 1, MUTED);
             } else if show_shop {
                 text::draw_centered(&mut pixels, WIDTH, 464,
-                    if shop_cart.is_empty() { "Enter buys selected ships   B close   Esc back" }
-                    else { "Enter buys cart   B close   Esc back" }, 1, MUTED);
+                    if shop_cart.is_empty() { "Enter reviews selected ships   B close   Esc back" }
+                    else { "Enter / Tab review cart   B close   Esc back" }, 1, MUTED);
             }
             window.update_with_buffer(&pixels, WIDTH, HEIGHT)?;
             continue;

@@ -51,7 +51,7 @@ pub use remote_window::{connect_remote, connect_remote_with_trust};
 #[cfg(feature = "client")]
 pub(crate) use battle_menu::squad_name_key;
 pub use battle_menu::{
-    SQUAD_COLORS, BattleMenuRow, NativeBattleMenuAction, NativeShopMenuRow,
+    SQUAD_COLORS, BattleMenuRow, NativeBattleMenuAction, NativeShopMenuRow, NativeShipyardDraft,
     NativeTransferMenuRow, NativeCreateSquadMenuRow, NativeDeleteSquadMenuRow,
     NativeTacticsMenuRow, NativeTacticsFormationPreview, NativeTacticsFormationShip,
     NativeNameMenuRow, NativeNameTarget,

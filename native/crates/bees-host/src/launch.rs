@@ -12490,7 +12490,7 @@ fn run_campaign_game_menu(
 ) -> Result<Option<(String, i32)>, Box<dyn Error>> {
     use bees_host::game_audio::NativeUiFeedback;
     use bees_host::presentation::{
-        BattleMenuRow, NativeBattleMenuAction, NativeShopMenuRow,
+        BattleMenuRow, NativeBattleMenuAction, NativeShopMenuRow, NativeShipyardDraft,
         NativeTransferMenuRow, NativeCreateSquadMenuRow,
         NativeDeleteSquadMenuRow, NativeTacticsMenuRow,
         NativeNameMenuRow, NativeNameTarget, NativeCampaignMenuStats,
@@ -12513,6 +12513,7 @@ fn run_campaign_game_menu(
     let mut menu_audio = bees_host::game_audio::NativeGameAudio::new();
     let mut feedback = None;
     let mut rejected_tactics = None::<(NativeSavedSquadTactics, String)>;
+    let mut rejected_purchase = None::<NativeShipyardDraft>;
     let audio_preferences = career_saves::profile_root(output_root)
         .map(Path::to_owned).unwrap_or_else(|| default_native_user_save_root(root))
         .join("audio-settings.json");
@@ -13045,8 +13046,10 @@ fn run_campaign_game_menu(
                     total_mined_tsv: counts.player_minerals_mined,
                     match_history_complete,
                 }
-            }, rejected_tactics.as_ref().map(|(edit, error)| (edit, error.as_str())));
+            }, rejected_tactics.as_ref().map(|(edit, error)| (edit, error.as_str())),
+            rejected_purchase.as_ref());
         rejected_tactics = None;
+        rejected_purchase = None;
         menu_audio.set_paused(true);
         let Some(action) = action? else { break };
         let index = match action {
@@ -13161,28 +13164,10 @@ fn run_campaign_game_menu(
                 launch_failed = result.is_err();
                 feedback = result.is_ok().then_some(NativeUiFeedback::Saved);
                 if let Err(error) = result {
-                    eprintln!("Could not purchase the selected mixed fleet: {error}");
-                }
-                continue;
-            }
-            NativeBattleMenuAction::Buy {
-                side, ship_type, saved_squad_id, quantity,
-            } => {
-                let result = if quantity == 1 {
-                    run_build_ship(
-                        &catalog_path, output_root, side, ship_type, saved_squad_id,
-                    )
-                } else {
-                    run_build_ships(
-                        &catalog_path, output_root, side, ship_type,
-                        saved_squad_id, quantity,
-                    )
-                };
-                progress = catalog.load_progress(output_root)?;
-                launch_failed = result.is_err();
-                feedback = result.is_ok().then_some(NativeUiFeedback::Saved);
-                if let Err(error) = result {
-                    eprintln!("Could not build ship type {ship_type}: {error}");
+                    eprintln!("Could not purchase the selected fleet: {error}");
+                    rejected_purchase = Some(NativeShipyardDraft {
+                        side, requisition, error: error.to_string(),
+                    });
                 }
                 continue;
             }
