@@ -4582,37 +4582,71 @@ def _poca_dual_device_forward(
 
 
 def _poca_secondary_memory_admitted(optimizer, shape, input_bytes):
-    """Shared admission check for optimizer and no-grad value shards.
+    """Admit borrowed work using the inference owner's measured memory demand.
 
-    Called only while owning the secondary-device slot. Keep the
-    independent inference allocator at least half the physical device.
+    The caller owns the secondary GPU slot. Unknown or stale inference
+    memory evidence never grants a learner allocation.
     """
+    import json
+    from pathlib import Path
     from mlagents.torch_utils import torch
+    from bees_hub_live_metrics import ROOT_ENV, JOB_ENV
 
-    if not getattr(optimizer, "_bees_secondary_allocator_capped", False):
-        torch.cuda.set_per_process_memory_fraction(0.50, 1)
-        optimizer._bees_secondary_allocator_capped = True
+    root, job = os.environ.get(ROOT_ENV), os.environ.get(JOB_ENV)
+    if not root or not job:
+        return False
+    try:
+        path = Path(root) / "inference-live.json"
+        if path.stat().st_size > 8192:
+            return False
+        inference = json.loads(path.read_text())
+        peak = inference["gpu_allocator_peak_bytes"]
+        resident = inference["gpu_allocator_reserved_bytes"]
+        if (inference["job_id"] != job or inference["schema_version"] != 1
+                or not 0 <= time.monotonic()-inference["sampled_monotonic"] <= 15
+                or inference["unmanaged_gpu_provider"]
+                or type(peak) is not int or peak <= 0
+                or type(resident) is not int or resident < 0):
+            return False
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+
     free, total = torch.cuda.mem_get_info(1)
-    # A split update measures only the primary's reduced workspace; it
-    # cannot replace the full-device reference used to admit later shards.
+    if peak > total or resident > total:
+        return False
+    # Keep the measured inference working set plus growth headroom available.
+    # Already resident inference memory is included in the driver's used
+    # bytes, so reserve only the additional demand, not the whole working set.
+    inference_reserve = max(2*1024**3, peak//2) + max(0, peak-resident)
+    allocated = torch.cuda.memory_allocated(1)
+    reserved = torch.cuda.memory_reserved(1)
+    budget = min(total, max(0, free+reserved-inference_reserve))
+    # The single-device workspace is the reference, not a previous reduced
+    # primary shard. Require comparable shapes and use its conservative peak.
     workspace = getattr(optimizer, "_bees_single_device_workspace", None)
-    reserve, comparable = _poca_workspace_reserve(workspace, shape, total)
+    _, comparable = _poca_workspace_reserve(workspace, shape, total)
     if not comparable:
         return False
     model_bytes = getattr(optimizer, "_bees_secondary_model_bytes", None)
     if model_bytes is None:
-        model_bytes = sum(p.numel() * p.element_size()
+        model_bytes = sum(p.numel()*p.element_size()
                           for module in (optimizer.policy.actor, optimizer.critic)
                           for p in module.parameters())
         optimizer._bees_secondary_model_bytes = model_bytes
-    allocated = torch.cuda.memory_allocated(1)
-    reserved = torch.cuda.memory_reserved(1)
-    reusable = max(0, reserved - allocated)
-    workspace_bytes = int(1.5 * workspace["peak_extra_bytes"])
-    request_bytes = workspace_bytes + 3 * model_bytes + input_bytes
-    return (free + reusable >= reserve + 3 * model_bytes + input_bytes
-            and request_bytes <= int(total * 0.50) - allocated)
-
+    request_bytes = int(1.5*workspace["peak_extra_bytes"]) + 3*model_bytes + input_bytes
+    if allocated+request_bytes > budget:
+        # If a previously borrowed allocator cache is holding back inference,
+        # return unused blocks even when this new request cannot be admitted.
+        if free < inference_reserve and reserved > allocated:
+            torch.cuda.empty_cache()
+        return False
+    if reserved > budget:
+        torch.cuda.empty_cache()
+    previous = getattr(optimizer, "_bees_secondary_budget", None)
+    if previous != budget:
+        torch.cuda.set_per_process_memory_fraction(budget/total, 1)
+        optimizer._bees_secondary_budget = budget
+    return True
 
 def _poca_try_dual_values(optimizer, current_obs, group_obs, group_actions, counts, slot_limits):
     """Borrow the inference accelerator for exact no-grad value/bootstrap rows."""
