@@ -4970,16 +4970,36 @@ document.addEventListener('DOMContentLoaded', () => {
             preview.style.whiteSpace='pre-wrap';details.append(summary,preview);row.append(details);
             stages.append(row);
         }
+        const initialEnvironment=['--rl-ships-per-side=1','--rl-bee-ship-types=Wasp',
+            '--rl-human-ship-types=Gunship','--rl-matchup-mode=sampled','--rl-map-size=24',
+            '--rl-health-ratio=0.00001','--rl-episode-timeout=5','--rl-decision-period=5',
+            '--rl-disable-movement=true','--rl-disable-agent-movement=true',
+            '--rl-disable-opponent-movement=true','--rl-collision-asteroid-spawn-seconds=0',
+            '--rl-static-obstacles=false','--rl-mining-asteroids=false','--rl-log-communications=false',
+            '--rl-initial-engagement-distance=12'];
         for(const stage of parameters.curriculum?.stages||[
             {name:'Stationary Wasp / Gunship',steps:parameters.max_steps??100000,
-                environment_args:['--rl-ships-per-side=1','--rl-bee-ship-types=Wasp',
-                    '--rl-human-ship-types=Gunship','--rl-matchup-mode=sampled','--rl-map-size=24',
-                    '--rl-health-ratio=0.00001','--rl-episode-timeout=5','--rl-decision-period=5',
-                    '--rl-disable-movement=true','--rl-disable-agent-movement=true',
-                    '--rl-disable-opponent-movement=true','--rl-collision-asteroid-spawn-seconds=0',
-                    '--rl-static-obstacles=false','--rl-mining-asteroids=false','--rl-log-communications=false'],
-                self_play_latest_ratio:1},
+                environment_args:initialEnvironment,self_play_latest_ratio:1},
         ])addStage(stage);
+        // An editable starting proposal, not a competency gate or a change
+        // to any previously saved Design. Use the existing stage editor.
+        const aimingPreset=button('Replace draft with suggested aiming curriculum',()=>{
+            const proposed=[
+                {name:'Stationary · short range',environment_args:initialEnvironment,self_play_latest_ratio:1},
+                {name:'Stationary · longer range',environment_args:['--rl-map-size=40','--rl-initial-engagement-distance=28']},
+                {name:'Moving · short range',environment_args:['--rl-initial-engagement-distance=12','--rl-episode-timeout=10',
+                    '--rl-disable-movement=false','--rl-disable-agent-movement=false','--rl-disable-opponent-movement=false']},
+                {name:'Moving · longer range',environment_args:['--rl-initial-engagement-distance=28']},
+                {name:'Moving · near weapon range',environment_args:['--rl-map-size=64','--rl-initial-engagement-distance=36'],
+                    self_play_latest_ratio:0.8},
+                {name:'Moving · approach from beyond range',environment_args:['--rl-initial-engagement-distance=48']},
+            ];
+            stages.replaceChildren();
+            replay.value='20';
+            for(const [i,stage] of proposed.entries())
+                addStage({...stage,steps:20000000,replay_stages:Array.from({length:i},(_,j)=>j+1)});
+            changed();
+        });
         const add=button('Add stage',()=>{
             addStage({name:'Stage '+(stages.children.length+1),
                 steps:Number(stages.lastElementChild.querySelector('[data-stage-steps]').value)||100000,
@@ -4989,7 +5009,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const remove=button('Remove last stage',()=>{
             if(stages.children.length>1){stages.lastElementChild.remove();changed();}
         });
-        body.append(add,remove);panel.append(body);
+        body.append(add,remove,aimingPreset);panel.append(body);
         enabled.addEventListener('change',()=>{body.hidden=!enabled.checked;changed();});
         replay.addEventListener('change',changed);
         $('hub-design-environment').append(panel);
