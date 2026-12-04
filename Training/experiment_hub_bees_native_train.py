@@ -687,6 +687,7 @@ class EventProgress:
                                "ppo_delivered_steps_total","pending_remote_experiences",
                                "pending_remote_experience_limit","broker_backpressure_total",
                                "upload_decoder_capacity","upload_decoder_waits_total",
+                               "duplicate_uploads_total",
                                "upload_rejected_queue_full_total","upload_rejected_pending_full_total",
                                "upload_rejected_body_budget_total","upload_buffered_body_bytes",
                                "upload_buffered_body_limit_bytes"):
