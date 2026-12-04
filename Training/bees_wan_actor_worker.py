@@ -2206,7 +2206,13 @@ class ActorSession:
             max(1.0, float(self.central_run_options.env_settings.timeout_wait)),
         )
         _clear_partial_trajectories(self.manager)
-        self._discard_queued_uploads()
+        # Completed upload cohorts already carry immutable policy versions.
+        # In elastic mode a policy-only publication does not invalidate a
+        # cohort within the configured lag. The broker remains authoritative
+        # for lag, learning-team epoch, worker range and control validation.
+        # Legacy/strictly on-policy actors and control changes still discard.
+        if control_changed or self.session.get("max_policy_lag", 0) <= 0:
+            self._discard_queued_uploads()
 
         if control_changed:
             record = self.client.control(self.session_id, self.control_epoch)
