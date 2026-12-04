@@ -5086,7 +5086,7 @@ def _poca_dual_device_forward(
             self.critic = optimizer.critic
 
         def forward(self, observations, action, masks, group, group_actions, actor_plan=None):
-            token = set_training_packed_entity_plan(actor_plan)
+            token = set_training_packed_entity_plan(actor_plan, observations[0])
             try:
                 actor = (self.actor.get_stats(observations, action, masks=masks,
                                               memories=[], sequence_length=1)
@@ -6199,7 +6199,9 @@ def _poca_build_group_cuda_graph_plan(groupmate_counts, group_count, reference):
             POCA_CUDA_GRAPH_GROUP_BUCKET_ROWS,
             batch_size,
         )
-        padded = np.zeros(bucket, dtype=np.int64)
+        # Pad with a real observation. An absent group row contains NaNs;
+        # multiplying its encoded value by a zero mask would not erase them.
+        padded = np.full(bucket, rows[0], dtype=np.int64)
         padded[:count] = rows
         mask = np.zeros((bucket, 1), dtype=np.float32)
         mask[:count, 0] = 1.0
@@ -7084,7 +7086,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     )
 
                     plan_token = set_training_packed_entity_plan(
-                        packed_plan
+                        packed_plan, unique_obs[0]
                     )
                     scope_token = set_training_packed_entity_scope(
                         "full"
@@ -9962,10 +9964,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         faction_token = set_training_faction_rows(
             None if cached is None else cached["faction_rows"]
         )
+        focal_observations = () if cached is None else cached.get("current_obs", ())
         packed_entity_token = set_training_packed_entity_plan(
-            None
-            if cached is None
-            else cached.get("packed_entity_plan")
+            cached.get("packed_entity_plan") if focal_observations else None,
+            focal_observations[0] if focal_observations else None,
         )
         _poca_record_timing(
             "prepare",
