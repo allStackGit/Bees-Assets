@@ -168,7 +168,7 @@ class DeviceExchange:
                 replica.grad = None
 
 
-def secondary_row_count(groupmate_counts, share):
+def secondary_row_count(groupmate_counts, share, *, work=None):
     """Choose a contiguous suffix by estimated encoding work, not row count.
 
     Each focal row and each actual group observation needs encoding. Keep
@@ -180,8 +180,13 @@ def secondary_row_count(groupmate_counts, share):
     counts = np.asarray(groupmate_counts, dtype=np.int64)
     if counts.ndim != 1 or counts.size < 2 or not 0 < share < 100:
         return 0
-    work = 1 + np.maximum(counts, 0)
-    cumulative = np.cumsum(work[::-1], dtype=np.int64)[:-1]
+    if work is None:
+        work = 1 + np.maximum(counts, 0)
+    else:
+        work = np.asarray(work, dtype=np.float64)
+        if work.shape != counts.shape or not np.all(np.isfinite(work) & (work > 0)):
+            raise ValueError("Invalid estimated POCA row work.")
+    cumulative = np.cumsum(work[::-1], dtype=np.float64)[:-1]
     target = float(work.sum()) * share / 100.0
     return int(np.argmin(np.abs(cumulative-target))) + 1
 
