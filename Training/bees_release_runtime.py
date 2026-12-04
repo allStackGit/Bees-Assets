@@ -44,6 +44,7 @@ REQUIRED_RUNTIME_FILES = (
     "bees_capacity_search.py",
     "bees_poca_device_exchange.py",
     "bees_poca_compact_observations.py",
+    "bees_poca_fused_losses.py",
     "bees_remote_requirements.txt",
     "rl_1v1_config.yaml",
     "continual_learning_config.json",
