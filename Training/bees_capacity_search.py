@@ -54,3 +54,38 @@ def next_population_probe(rates, current, minimum, upper, direction, step_floor=
         # Refine the widest adjacent measured interval first.
         return max(candidates, key=lambda item: (item[0], -item[1]))[1], 0
     return None, 0
+
+
+def next_supply_probe(rates, current, minimum, upper):
+    """Explore a sparse full-domain grid, then refine around its best point.
+
+    Initial worker discovery need not assume that a starting population or
+    thread count lies near a good operating point. A plateau near the start
+    must not hide a better, more distant allocation. Bounds are supplied
+    by measured resource headroom and the worker's explicit lease.
+    """
+    if current not in rates:
+        raise ValueError("Supply search requires a measured current point.")
+    if upper < minimum:
+        return None
+    feasible = {point: rate for point, rate in rates.items()
+                if minimum <= point <= upper}
+    if not feasible:
+        return None
+    if upper-minimum <= 7:
+        anchors = set(range(minimum,upper+1))
+    else:
+        anchors = {minimum,upper}
+        distance = 1
+        while minimum+distance < upper:
+            anchors.add(minimum+distance)
+            distance *= 2
+    unmeasured = anchors.difference(feasible)
+    if unmeasured:
+        return min(unmeasured,key=lambda point:(abs(point-current),-point))
+    best = best_population(feasible)
+    below = max((point for point in feasible if point<best),default=best)
+    above = min((point for point in feasible if point>best),default=best)
+    intervals = [(right-left,(left+right)//2)
+                 for left,right in ((below,best),(best,above)) if right-left>1]
+    return max(intervals,key=lambda item:(item[0],-item[1]))[1] if intervals else None
