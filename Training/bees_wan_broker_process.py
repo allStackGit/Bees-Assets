@@ -415,7 +415,11 @@ class IsolatedElasticWanBroker:
                     raise ValueError("WAN shared-memory trajectory frame is invalid")
                 fragment = view[first:last]
                 try:
-                    decoded = pickle.loads(fragment)
+                    if is_worker_payload:
+                        from bees_wan_transport import decode_trajectory_frame
+                        decoded = decode_trajectory_frame(fragment, own_buffers=True)
+                    else:
+                        decoded = pickle.loads(fragment)
                 finally:
                     fragment.release()
                 if is_worker_payload:

@@ -585,6 +585,7 @@ class ElasticWanBroker(base.WanActorBroker):
             "adaptive_trajectory_upload": True,
             "idempotent_trajectory_upload": True,
             "prepared_poca_trajectories": self.threaded_mode,
+            "external_trajectory_buffers": True,
             "mlagents_version": base.EXPECTED_MLAGENTS_VERSION,
             "session_id": self.session_id,
             "max_actors": self.options.max_actors,

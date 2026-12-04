@@ -1051,6 +1051,7 @@ class BrokerClient:
         self._adaptive_trajectory_upload = False
         self._upload_receipts_enabled = False
         self._prepared_poca_behaviors = frozenset()
+        self._external_trajectory_buffers = False
         self._upload_sequence = 0
         self._encoding_session = None
         self._encoding_lock = threading.Lock()
@@ -1321,6 +1322,7 @@ class BrokerClient:
         if self._encoding_session != value.get("session_id"):
             self._encoding_session = value.get("session_id")
         self._upload_receipts_enabled = value.get("idempotent_trajectory_upload") is True
+        self._external_trajectory_buffers = value.get("external_trajectory_buffers") is True
         self._adaptive_trajectory_upload = (
             not self._raw_trajectory_upload
             and value.get("adaptive_trajectory_upload") is True
@@ -1437,7 +1439,11 @@ class BrokerClient:
                     self._upload_sequence += 1
                     sequence=self._upload_sequence
                 wire=dict(wire,upload_lane=int(getattr(local,"lane",0)),upload_sequence=sequence)
-            serialized = pickle.dumps(wire,protocol=pickle.HIGHEST_PROTOCOL)
+            if self._external_trajectory_buffers:
+                from bees_wan_transport import encode_trajectory_frame
+                serialized = encode_trajectory_frame(wire)
+            else:
+                serialized = pickle.dumps(wire,protocol=pickle.HIGHEST_PROTOCOL)
             size = len(serialized)
             raw = size<=wan.MAX_COMPRESSED_PAYLOAD_BYTES and (
                 self._raw_trajectory_upload or (self._adaptive_trajectory_upload and

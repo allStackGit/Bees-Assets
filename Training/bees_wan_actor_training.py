@@ -258,8 +258,10 @@ def decode_payload(data: bytes, *, return_serialized: bool = False) -> Any:
     raw += decompressor.flush()
     if len(raw) > MAX_DECOMPRESSED_PAYLOAD_BYTES:
         raise ValueError("WAN actor payload exceeds decompressed size limit")
-    payload = pickle.loads(raw)
-    return (payload, raw) if return_serialized else payload
+    if return_serialized:
+        from bees_wan_transport import decode_trajectory_frame
+        return decode_trajectory_frame(raw), raw
+    return pickle.loads(raw)
 
 
 def _behavior_spec_signature(spec: Any) -> Tuple[Any, ...]:
@@ -595,7 +597,8 @@ class WanActorBroker:
                 # and the same bounded Content-Length and decoder admission.
                 decode_started = time.perf_counter() if timings is not None else 0.0
                 if raw_trajectory:
-                    value = pickle.loads(data)
+                    from bees_wan_transport import decode_trajectory_frame
+                    value = decode_trajectory_frame(data)
                     payload = (value, data) if return_serialized else value
                 else:
                     payload = decode_payload(data, return_serialized=return_serialized)

@@ -5,8 +5,78 @@ cohort during retries or choose raw on an unmeasured slow link.
 """
 from __future__ import annotations
 
+import pickle
+import struct
 from dataclasses import dataclass
 from typing import Any, NamedTuple
+
+
+# Protocol 5 separates large contiguous observation buffers from pickle's
+# object graph. The broker can validate arrays directly over the received
+# frame. The learner takes independently owned writable buffers; it does not
+# retain shared-memory mappings or entire batches through a single array.
+_FRAME_MAGIC = b"BEESBUF1"
+_FRAME_HEADER = struct.Struct("!8sQQ")
+_FRAME_LENGTH = struct.Struct("!Q")
+_MIN_EXTERNAL_BUFFER = 4096
+
+
+def encode_trajectory_frame(payload):
+    chunks = []
+
+    def externalize(buffer):
+        view = buffer.raw()
+        if view.nbytes < _MIN_EXTERNAL_BUFFER:
+            return True
+        chunks.append(view)
+        return False
+
+    metadata = pickle.dumps(payload, protocol=5, buffer_callback=externalize)
+    if not chunks:
+        return metadata
+    table = b"".join(_FRAME_LENGTH.pack(chunk.nbytes) for chunk in chunks)
+    return b"".join((
+        _FRAME_HEADER.pack(_FRAME_MAGIC, len(metadata), len(chunks)),
+        table, metadata, *chunks,
+    ))
+
+
+def decode_trajectory_frame(data, *, own_buffers=False):
+    view = memoryview(data)
+    if len(view) < len(_FRAME_MAGIC) or view[:len(_FRAME_MAGIC)] != _FRAME_MAGIC:
+        return pickle.loads(view)
+    if len(view) < _FRAME_HEADER.size:
+        raise ValueError("Truncated WAN trajectory frame.")
+    _, metadata_bytes, count = _FRAME_HEADER.unpack_from(view)
+    table_end = _FRAME_HEADER.size + count * _FRAME_LENGTH.size
+    data_start = table_end + metadata_bytes
+    if not count or not metadata_bytes or data_start > len(view):
+        raise ValueError("Invalid WAN trajectory frame header.")
+    # Validate the complete frame before invoking pickle. No length-driven
+    # allocations are made until the total is known to fit the received body.
+    lengths = view[_FRAME_HEADER.size:table_end]
+    total = data_start
+    for (size,) in _FRAME_LENGTH.iter_unpack(lengths):
+        if size < _MIN_EXTERNAL_BUFFER or total + size > len(view):
+            raise ValueError("Invalid WAN trajectory external buffer length.")
+        total += size
+    if total != len(view):
+        raise ValueError("Unexpected trailing WAN trajectory frame bytes.")
+
+    def buffers():
+        offset = data_start
+        for (size,) in _FRAME_LENGTH.iter_unpack(lengths):
+            chunk = view[offset:offset + size]
+            # Only the learner mutates its own data or retains it after IPC
+            # release. Admission is read-only and retains the original frame.
+            yield bytearray(chunk) if own_buffers else chunk.toreadonly()
+            offset += size
+
+    external = buffers()
+    value = pickle.loads(view[table_end:data_start], buffers=external)
+    if next(external, None) is not None:
+        raise ValueError("Unused external buffers in WAN trajectory frame.")
+    return value
 
 
 class TerminalExperience(NamedTuple):
