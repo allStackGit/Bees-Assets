@@ -694,10 +694,74 @@ def install_elastic_wan_env_manager(
             except queue.Empty:
                 break
 
+    def advance_current_self_play(trainer):
+        # Both faction queues contain decisions from the same current learner.
+        # Never mark one as ghost traffic or announce a learning-team epoch.
+        # Keep GhostTrainer's single wrapped trainer and its snapshot storage.
+        from bees_mlagents_learn import _strip_explicit_outcome_marker
+
+        ghost_context.queues = {id(q): None for q in trainer.trajectory_queues}
+        ghost_context.cohorts = {}
+        try:
+            # Interleave queues rather than filling the next PPO buffer from
+            # one faction before reading any available opposing experience.
+            ready = deque(
+                (q, q.qsize()) for q in trainer.trajectory_queues
+            )
+            while ready:
+                source, remaining = ready.popleft()
+                if not remaining:
+                    continue
+                parsed = trainer._name_to_parsed_behavior_id[source.behavior_id]
+                if parsed.team_id not in (0, 1):
+                    raise RuntimeError("Current Bees self-play requires faction IDs 0 and 1.")
+                try:
+                    trajectory = source.get_nowait()
+                except AgentManagerQueue.Empty:
+                    continue
+                _strip_explicit_outcome_marker(trajectory)
+                trainer._internal_trajectory_queues[parsed.brain_name].put(trajectory)
+                if remaining > 1:
+                    ready.append((source, remaining - 1))
+        finally:
+            ghost_context.queues = {}
+            ghost_context.cohorts = {}
+
+        trainer._next_summary_step = trainer.trainer._next_summary_step
+        trainer.trainer.advance()
+        for brain_name, source in trainer._internal_policy_queues.items():
+            try:
+                policy = source.get_nowait()
+            except AgentManagerQueue.Empty:
+                continue
+            weights = policy.get_weights()
+            trainer.current_policy_snapshot[brain_name] = weights
+            for team_id, queues in trainer._team_to_name_to_policy_queue.items():
+                if brain_name not in queues:
+                    continue
+                if team_id not in (0, 1):
+                    raise RuntimeError("Current Bees self-play requires faction IDs 0 and 1.")
+                from mlagents.trainers.behavior_id_utils import create_name_behavior_id
+                target = trainer.get_policy(create_name_behavior_id(brain_name, team_id))
+                target.load_weights(weights)
+                queues[brain_name].put(target)
+        if trainer.get_step - trainer.last_save > trainer.steps_between_save:
+            trainer._save_snapshot()
+            trainer.last_save = trainer.get_step
+        # Self-matches cannot update a meaningful rating relative to the same
+        # policy. No historical policy is selected or used in this mode.
+
     def ghost_advance(trainer):
         nonlocal published_team
         if manager is None:
             return original_ghost_advance(trainer)
+        if (force_zero_local
+                and trainer.play_against_latest_model_ratio == 1.0
+                and not getattr(GhostTrainer, "_bees_historical_opponent_patch", None)):
+            # The explicit all-current configuration is safe without
+            # per-match opponent provenance. Mixed/historical configurations
+            # continue through stock self-play until that routing exists.
+            return advance_current_self_play(trainer)
         team = trainer._learning_team
         broker = manager._bees_wan_broker
         if team in (0, 1) and team != published_team:
@@ -726,7 +790,7 @@ def install_elastic_wan_env_manager(
             if not delivered and id(queue_self) in queues:
                 team = item.trajectory.behavior_id.partition("?team=")[2]
                 learning_team = queues[id(queue_self)]
-                ghost = team in ("0", "1") and int(team) != learning_team
+                ghost = learning_team in (0, 1) and team in ("0", "1") and int(team) != learning_team
             return delivered, ghost
 
         def version_checked_get_nowait(queue_self: Any) -> Any:

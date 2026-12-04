@@ -80,29 +80,31 @@ def _decode_explicit_outcome_marker(reward: float):
     return None, value
 
 
+def _strip_explicit_outcome_marker(trajectory):
+    """Remove a terminal rating marker before handing experience to POCA."""
+    if not trajectory.steps:
+        return None
+    result, reward = _decode_explicit_outcome_marker(
+        trajectory.steps[-1].group_reward
+    )
+    if result is not None:
+        replace_terminal = getattr(trajectory, "replace_terminal_group_reward", None)
+        if replace_terminal is not None:
+            replace_terminal(reward)
+        else:
+            trajectory.steps[-1] = trajectory.steps[-1]._replace(group_reward=reward)
+    return result
+
+
 def _install_explicit_outcome_elo():
     from mlagents.trainers.ghost.trainer import GhostTrainer
 
     original = GhostTrainer._process_trajectory
 
     def process_trajectory_from_explicit_outcome(self, trajectory):
-        if not trajectory.steps:
-            return original(self, trajectory)
-
-        explicit_result, stripped_reward = _decode_explicit_outcome_marker(
-            trajectory.steps[-1].group_reward
-        )
+        explicit_result = _strip_explicit_outcome_marker(trajectory)
         if explicit_result is None:
             return original(self, trajectory)
-
-        # Trajectory is a NamedTuple containing a mutable steps list; replacing the final
-        # AgentExperience here also changes the same trajectory already queued for the inner
-        # trainer, ensuring PPO never trains on the ELO-only group marker.
-        replace_terminal = getattr(trajectory, "replace_terminal_group_reward", None)
-        if replace_terminal is not None:
-            replace_terminal(stripped_reward)
-        else:
-            trajectory.steps[-1] = trajectory.steps[-1]._replace(group_reward=stripped_reward)
 
         if (
             trajectory.done_reached
