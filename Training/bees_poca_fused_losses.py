@@ -26,10 +26,13 @@ BLOCK = 256
 
 
 if triton is not None:
-    @triton.jit
+    # Batch extents and scheduled clipping bounds are launch arguments, not
+    # compile-time constants. Otherwise changing the minibatch or epsilon
+    # can trigger a new kernel compilation in the learner's hot path.
+    @triton.jit(do_not_specialize=["N", "LOW", "HIGH"])
     def _policy_forward(LOGP, OLD, ADV, MASK, DIM, SAMPLE, PART_LOSS,
-                        PART_MASS, DERIV, N: tl.constexpr, D: tl.constexpr,
-                        EPS: tl.constexpr, HAS_SAMPLE: tl.constexpr,
+                        PART_MASS, DERIV, N, D: tl.constexpr,
+                        LOW, HIGH, HAS_SAMPLE: tl.constexpr,
                         B: tl.constexpr):
         i = tl.program_id(0) * B + tl.arange(0, B)
         valid = i < N
@@ -41,8 +44,10 @@ if triton is not None:
         if HAS_SAMPLE:
             weight = weight * tl.load(SAMPLE+row, valid, 0.0)
         ratio = tl.exp(lp-old)
-        low = 1.0-EPS
-        high = 1.0+EPS
+        # Compute the bounds on the host before conversion to FP32, as in
+        # the reference torch.clamp, rather than rounding epsilon first.
+        low = LOW
+        high = HIGH
         clipped = tl.minimum(tl.maximum(ratio, low), high)
         a = ratio*adv
         b = clipped*adv
@@ -62,19 +67,20 @@ if triton is not None:
         tl.store(PART_LOSS+tl.program_id(0), tl.sum(tl.where(valid, loss, 0.0), 0))
         tl.store(PART_MASS+tl.program_id(0), tl.sum(tl.where(valid, weight, 0.0), 0))
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["ROWS", "BLOCKS", "EPS"])
     def _value_forward(VALUES, OLD, RETURNS, WEIGHT, PART, DERIV,
-                       N: tl.constexpr, TOTAL: tl.constexpr, BLOCKS: tl.constexpr,
-                       EPS: tl.constexpr, B: tl.constexpr):
+                       ROWS, HEADS: tl.constexpr, BLOCKS,
+                       EPS, B: tl.constexpr):
         block = tl.program_id(0)
-        role = tl.program_id(1)
+        head = tl.program_id(1)
+        role = tl.program_id(2)
         i = block*B + tl.arange(0, B)
-        valid = i < TOTAL
-        offset = role*TOTAL+i
+        valid = i < ROWS
+        offset = (role*HEADS+head)*ROWS+i
         pred = tl.load(VALUES+offset, valid, 0.0)
         old = tl.load(OLD+offset, valid, 0.0)
-        target = tl.load(RETURNS+i, valid, 0.0)
-        weight = tl.load(WEIGHT+i%N, valid, 0.0)
+        target = tl.load(RETURNS+head*ROWS+i, valid, 0.0)
+        weight = tl.load(WEIGHT+i, valid, 0.0)
         change = pred-old
         clipped = old+tl.minimum(tl.maximum(change, -EPS), EPS)
         da = target-pred
@@ -90,11 +96,11 @@ if triton is not None:
         loss = tl.where(bad, a+b, loss)
         derivative = tl.where(bad, a+b, derivative)
         tl.store(DERIV+offset, derivative, valid)
-        tl.store(PART+role*BLOCKS+block, tl.sum(tl.where(valid, loss, 0.0), 0))
+        tl.store(PART+(role*HEADS+head)*BLOCKS+block, tl.sum(tl.where(valid, loss, 0.0), 0))
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["N"])
     def _gaussian_forward(MEAN, STD, ACTION, ACTIVE, LOGP, ENT,
-                          N: tl.constexpr, EPS: tl.constexpr,
+                          N, EPS: tl.constexpr,
                           C: tl.constexpr, LOG_C: tl.constexpr, B: tl.constexpr):
         i = tl.program_id(0)*B + tl.arange(0, B)
         valid = i < N
@@ -109,9 +115,9 @@ if triton is not None:
         tl.store(LOGP+i, logp*mask, valid)
         tl.store(ENT+i, ent*mask, valid)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["N"])
     def _gaussian_backward(MEAN, STD, ACTION, ACTIVE, DLOGP, DENT, DMU, DSTD,
-                           N: tl.constexpr, EPS: tl.constexpr,
+                           N, EPS: tl.constexpr,
                            C: tl.constexpr, B: tl.constexpr):
         i = tl.program_id(0)*B + tl.arange(0, B)
         valid = i < N
@@ -141,7 +147,7 @@ class _PolicyLoss(torch.autograd.Function):
         _policy_forward[grid](
             current, old, advantages, mask, dimensions,
             current if sample is None else sample, partial, masses, derivative,
-            n, current.shape[1], epsilon, sample is not None, BLOCK,
+            n, current.shape[1], 1.0-epsilon, 1.0+epsilon, sample is not None, BLOCK,
             enable_fp_fusion=False,
         )
         denominator = (masses.sum() if global_mass is None else global_mass).clamp_min(1.0)
@@ -158,17 +164,18 @@ class _ValueLosses(torch.autograd.Function):
     @staticmethod
     def forward(ctx, predictions, old, returns, weights, mass, epsilon):
         _, heads, rows = predictions.shape
-        total = heads*rows
-        blocks = triton.cdiv(total, BLOCK)
-        partial = predictions.new_empty((2, blocks))
+        # One grid axis per reward head avoids runtime modulo/division
+        # when minibatch row counts change.
+        blocks = triton.cdiv(rows, BLOCK)
+        partial = predictions.new_empty((2, heads, blocks))
         derivative = torch.empty_like(predictions)
-        _value_forward[(blocks, 2)](
+        _value_forward[(blocks, heads, 2)](
             predictions, old, returns, weights, partial, derivative,
-            rows, total, blocks, epsilon, BLOCK, enable_fp_fusion=False,
+            rows, heads, blocks, epsilon, BLOCK, enable_fp_fusion=False,
         )
         denominator = mass.clamp_min(1.0)*heads
         ctx.save_for_backward(derivative, denominator)
-        return partial.sum(dim=1)/denominator
+        return partial.sum(dim=(1, 2))/denominator
 
     @staticmethod
     def backward(ctx, grad):
