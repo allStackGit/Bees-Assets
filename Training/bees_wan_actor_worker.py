@@ -74,6 +74,7 @@ class LocalInferencePool:
         self.control = Path(control) if control else None
         self.index = int(os.environ.get("BEES_LOCAL_INFERENCE_COLLECTOR_INDEX", "0"))
         self.routes = {}
+        self.primary_only = set()
         self.secondary_keys = {}
         self.retry_secondary = {}
         self.next_read = 0.0
@@ -106,6 +107,13 @@ class LocalInferencePool:
                 # in every collector. Include its exact digest in the request.
                 self.routes[key[1]] = (*message[:-1], key[3])
                 self.retry_secondary.pop(key[1], None)
+                if result["kind"] == "frozen_onnx":
+                    self.primary_only.add(key[1])
+                    if key[1] in self.secondary_keys:
+                        self.secondary.request("unregister", key[1])
+                        self.secondary_keys.pop(key[1], None)
+                else:
+                    self.primary_only.discard(key[1])
             return result
         if command == "register":
             result = self.primary.request(*message)
@@ -114,10 +122,18 @@ class LocalInferencePool:
             # for each behavior is retained by this CPU-only collector.
             self.routes[key[1]] = message
             self.retry_secondary.pop(key[1], None)
+            if message[-1].get("kind") == "frozen_onnx":
+                self.primary_only.add(key[1])
+                if key[1] in self.secondary_keys:
+                    self.secondary.request("unregister", key[1])
+                    self.secondary_keys.pop(key[1], None)
+            else:
+                self.primary_only.discard(key[1])
             return result
         if command == "unregister":
             behavior = message[1]
             self.routes.pop(behavior, None)
+            self.primary_only.discard(behavior)
             if behavior in self.secondary_keys:
                 self.secondary.request(*message)
                 self.secondary_keys.pop(behavior, None)
@@ -125,6 +141,8 @@ class LocalInferencePool:
         if command == "infer" and self._eligible():
             key = message[1]
             behavior = key[1]
+            if behavior in self.primary_only:
+                return self.primary.request(*message)
             registration = self.routes.get(behavior)
             if registration is None:
                 raise RuntimeError("Overflow inference lacks the exact policy snapshot.")
@@ -133,10 +151,9 @@ class LocalInferencePool:
                 not bound and registration[1] != key
             ):
                 raise RuntimeError("Overflow inference lacks the exact policy snapshot.")
-            # A bound ONNX snapshot is refused by the overflow owner before
-            # model creation. Legacy direct ONNX registrations stay primary.
+            # ONNX policies are kept primary-only before arriving here.
             now = time.monotonic()
-            if (bound or registration[-1].get("kind") != "frozen_onnx") and now >= self.retry_secondary.get(behavior, 0):
+            if now >= self.retry_secondary.get(behavior, 0):
                 if self.secondary_keys.get(behavior) != key:
                     attached = self.secondary.request(*registration)
                     ready = (attached["status"] == "ready" and attached["key"] == key
@@ -159,6 +176,7 @@ class LocalInferencePool:
             if self.secondary is not None:
                 self.secondary.close()
             self.routes.clear()
+            self.primary_only.clear()
 
 
 class LocalInferenceClient:
@@ -299,6 +317,9 @@ def run_local_inference_owner(directory: Path) -> int:
     pending = queue.Queue(maxsize=32)
     policies = {}
     metadata = {}
+    # Dedicated inference may recycle one retired Torch model per live
+    # session/behavior. Never retain spare models on the learner GPU.
+    spares = {}
     references = {}
     configured = False
     window_start = time.monotonic()
@@ -308,6 +329,8 @@ def run_local_inference_owner(directory: Path) -> int:
     total_refusals = 0
     total_snapshot_fetches = 0
     total_snapshot_reuses = 0
+    total_model_reuses = 0
+    total_snapshot_fetch_seconds = 0.0
     total_inference_seconds = 0.0
     recent_forward_seconds = 0.004
     metrics_path = os.environ.get("BEES_LOCAL_INFERENCE_METRICS_PATH")
@@ -351,11 +374,18 @@ def run_local_inference_owner(directory: Path) -> int:
     def collect_unused():
         used = {key for mapping in references.values() for key in mapping.values()}
         removed = False
+        active_behaviors = {key[:2] for key in used
+                            if metadata.get(key, {}).get("kind") == "torch"}
         for key in list(policies):
             if key not in used:
-                del policies[key]
-                metadata.pop(key, None)
+                policy = policies.pop(key)
+                kind = metadata.pop(key, {}).get("kind")
+                if not overflow and kind == "torch" and key[:2] in active_behaviors:
+                    spares[key[:2]] = policy
                 removed = True
+        for identity in list(spares):
+            if identity not in active_behaviors:
+                del spares[identity]
         if overflow and removed:
             # Release unused cached allocator blocks to the learner. This
             # does not launch a model forward on the borrowed device.
@@ -373,6 +403,9 @@ def run_local_inference_owner(directory: Path) -> int:
             "refusals": total_refusals,
             "snapshot_fetches": total_snapshot_fetches,
             "snapshot_reuses": total_snapshot_reuses,
+            "model_reuses": total_model_reuses,
+            "snapshot_fetch_seconds": total_snapshot_fetch_seconds,
+            "spare_models": len(spares),
         }
 
     threading.Thread(target=accept, daemon=True, name="bees-local-inference-listener").start()
@@ -434,6 +467,7 @@ def run_local_inference_owner(directory: Path) -> int:
                                         respond(result, {"status": "retry"})
                                         continue
                             broker = BrokerClient(host, port, token)
+                            fetch_started = time.perf_counter()
                             try:
                                 payload = broker.policy(session_id, behavior, -1)
                                 total_snapshot_fetches += 1
@@ -445,6 +479,7 @@ def run_local_inference_owner(directory: Path) -> int:
                                 continue
                             finally:
                                 broker.close()
+                                total_snapshot_fetch_seconds += time.perf_counter() - fetch_started
                             if (payload is None or payload.get("_bees_wire_version") != version or
                                     (digest is not None and payload.get("_bees_wire_sha256") != digest)):
                                 respond(result, {"status": "retry"})
@@ -468,7 +503,14 @@ def run_local_inference_owner(directory: Path) -> int:
                                         set_torch_config(options.torch_settings)
                                         torch.set_default_device("cuda")
                                         configured = True
-                                    policy = _build_template_policy(key[1], spec, options, seed)
+                                    kind = payload.get("kind", "torch")
+                                    if kind not in ("torch", "frozen_onnx"):
+                                        raise RuntimeError("Unsupported inference policy kind.")
+                                    policy = spares.pop(key[:2], None) if kind == "torch" else None
+                                    if policy is None:
+                                        policy = _build_template_policy(key[1], spec, options, seed)
+                                    else:
+                                        total_model_reuses += 1
                                     if policy.use_recurrent:
                                         raise RuntimeError("Shared local inference requires feed-forward policies.")
                                     if payload.get("kind") == "frozen_onnx":
@@ -1262,7 +1304,8 @@ class BrokerClient:
         if status != 200:
             raise RuntimeError(f"Unexpected WAN broker policy status {status}")
         expected_hash = headers.get("X-Bees-Policy-Sha256")
-        if expected_hash and hashlib.sha256(body).hexdigest() != expected_hash:
+        actual_hash = hashlib.sha256(body).hexdigest()
+        if expected_hash and actual_hash != expected_hash:
             raise RuntimeError("WAN policy payload failed transport SHA-256 verification")
         value = wan.decode_payload(body)
         if not isinstance(value, Mapping):
@@ -1274,7 +1317,7 @@ class BrokerClient:
         except (KeyError, ValueError) as exc:
             raise RuntimeError("WAN policy response lacks its version identity.") from exc
         return {**value, "_bees_wire_version": actual_version,
-                "_bees_wire_sha256": hashlib.sha256(body).hexdigest()}
+                "_bees_wire_sha256": actual_hash}
 
     def control(self, session_id: str, epoch: int) -> Optional[Mapping[str, Any]]:
         status, _headers, body = self._request(
