@@ -1276,6 +1276,7 @@ def main():
     args=parser.parse_args()
     root=Path(args.job).absolute().parent
     job=inspect_job(Path(args.job).absolute())
+    kernel_environment = native_gpu_kernel_environment(job["device"],os.environ)
     learner_gpu_env = {}
     collector_gpu_env = {}
     dual_learner_env = {}
@@ -1285,22 +1286,25 @@ def main():
         ids = expected if isinstance(expected, list) else [expected]
         leased_pcis = ids
         verifier = Path(job["training_script"]).with_name("experiment_hub_tinybrains_rocm_verify.py")
-        def probe_gpu(pcis, selector=None):
+        def probe_gpu(pcis, selector=None, *, kernels=False):
             # Use a short-lived interpreter: the supervisor must not keep a
             # third HIP allocator alive on the two training devices.
             env = os.environ.copy()
             if selector:
                 env.pop("CUDA_VISIBLE_DEVICES", None)
                 env.update(selector)
+            if kernels:
+                env.update(kernel_environment)
             output = subprocess.check_output(
-                [sys.executable, "-B", str(verifier), *pcis],
-                env=env, text=True, timeout=90)
+                [sys.executable, "-B", str(verifier),
+                 *(["--bees-kernels"] if kernels else []), *pcis],
+                env=env, text=True, timeout=300 if kernels else 90)
             result = json.loads(output.strip().splitlines()[-1])
             observed = result.get("runtime_pci_ordinals", [])
             if result.get("pci_addresses") != pcis or len(observed) != len(pcis) or set(observed) != set(pcis):
                 raise RuntimeError("Bees process GPU visibility does not match its lease.")
             return observed
-        observed = probe_gpu(ids)
+        observed = probe_gpu(ids, kernels="1" in kernel_environment.values())
         if len(ids) == 2:
             # The HIP enumeration can differ from Hub lease order. Select
             # exactly the observed ordinal for each separate child process.
@@ -1389,7 +1393,6 @@ def main():
         *(["--env-args",*environment_args] if environment_args else []),
     ]
     child_env = os.environ.copy()
-    kernel_environment = native_gpu_kernel_environment(job["device"],child_env)
     child_env.update(kernel_environment)
     print("[Bees native GPU execution] "+json.dumps(kernel_environment,sort_keys=True),flush=True)
     child_env.pop("BEES_ACTION_GROUP_ENTROPY", None)
