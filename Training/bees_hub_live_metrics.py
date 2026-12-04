@@ -21,6 +21,8 @@ _last_step_sample = 0.0
 _update_count = 0
 _update_seconds = 0.0
 _minibatches = 0
+# One immutable snapshot for the controller thread and async optimizer.
+_completed_ppo = (0, 0, 0)
 _failed = False
 
 
@@ -73,11 +75,16 @@ def publish_learner_step(step: int) -> None:
     _publish("learner-live", {"step": step}, now)
 
 
+def completed_ppo_work() -> dict:
+    updates, minibatches, completed_ns = _completed_ppo
+    return {"completed_ppo_updates": updates,
+            "completed_ppo_minibatches": minibatches,
+            "completed_ppo_monotonic_ns": completed_ns}
+
+
 def publish_ppo_update(seconds: float, materialize_seconds: float,
                        minibatches: int, experiences: int) -> None:
-    global _update_count, _update_seconds, _minibatches
-    if not configured():
-        return
+    global _update_count, _update_seconds, _minibatches, _completed_ppo
     if (not math.isfinite(seconds) or seconds <= 0 or
             not math.isfinite(materialize_seconds) or materialize_seconds < 0 or
             type(minibatches) is not int or minibatches < 1 or
@@ -86,12 +93,16 @@ def publish_ppo_update(seconds: float, materialize_seconds: float,
     _update_count += 1
     _update_seconds += seconds
     _minibatches += minibatches
+    completed_ns = time.monotonic_ns()
+    _completed_ppo = (_update_count, _minibatches, completed_ns)
+    if not configured():
+        return
     _publish("ppo-live", {
         "updates": _update_count, "total_seconds": _update_seconds,
         "total_minibatches": _minibatches, "update_seconds": seconds,
         "materialize_seconds": materialize_seconds,
         "minibatches": minibatches, "experiences": experiences,
-    }, time.monotonic())
+    }, completed_ns / 1e9)
 
 
 @contextmanager
