@@ -508,17 +508,25 @@ def run_local_inference_owner(directory: Path) -> int:
                 publish_statistics(time.monotonic())
                 continue
             items = [first]
-            # A short bounded gather window permits simultaneous collectors
-            # to form one forward without waiting for slow Unity workers.
-            expected = max(1, len(references))
-            gather = min(0.001, max(0.0001, recent_forward_seconds * 0.15)) if (
-                first[1][0] == "infer" and expected > 1
-            ) else 0.0
+            # Amortize a measured forward across all ready collector clients.
+            # The former <=1 ms window was shorter than the 4-5 ms forward
+            # and produced mostly one-request batches. Wait at most one
+            # forward's worth of time, and stop immediately when all
+            # clients bound to the first request's exact policy are ready.
+            # Control messages must not count as inference participants.
+            first_key = first[1][1] if first[1][0] == "infer" else None
+            expected = (sum(first_key in mapping.values() for mapping in references.values())
+                        if first_key is not None else 0)
+            gathered = {first[0]} if first_key is not None else set()
+            gather = min(0.005, max(0.001, recent_forward_seconds * 0.8)) if expected > 1 else 0.0
             deadline = time.monotonic() + gather
             while len(items) < 16:
                 try:
-                    remaining = deadline - time.monotonic() if len(items) < expected else 0
-                    items.append(pending.get(timeout=remaining) if remaining > 0 else pending.get_nowait())
+                    remaining = deadline - time.monotonic() if len(gathered) < expected else 0
+                    item = pending.get(timeout=remaining) if remaining > 0 else pending.get_nowait()
+                    items.append(item)
+                    if item[1][0] == "infer" and item[1][1] == first_key:
+                        gathered.add(item[0])
                 except queue.Empty:
                     break
 
