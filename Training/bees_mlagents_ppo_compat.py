@@ -9354,7 +9354,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         if before==0:
             chunks = PreparedObservationChunks()
         part = getattr(trajectory_buffer,"_bees_prepared_observations",None)
-        if chunks is not None and part is None:
+        if chunks is not None and not hasattr(trajectory_buffer,"_bees_prepared_observations"):
             part = _stage_compact_observations(self,trajectory_buffer)
         trajectory_buffer._bees_prepared_observations = None
         result = original_poca_append_update_buffer(self, trajectory_buffer)
@@ -9436,7 +9436,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         # CPU-only preparation is safe while the previous
                         # frozen update owns the model. Store the result with
                         # this trajectory until policy-lag admission.
-                        buffer._bees_prepared_observations = _stage_compact_observations(trainer,buffer)
+                        if (trainer.update_buffer.num_experiences==0
+                                or getattr(trainer.update_buffer,"_bees_observation_chunks",None) is not None):
+                            buffer._bees_prepared_observations = _stage_compact_observations(trainer,buffer)
                     staged.append((trajectory, buffer))
                     staged_experiences += len(trajectory.steps)
         trainer._bees_poca_staged_experiences = staged_experiences
@@ -10945,6 +10947,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             "compact_observation_dense_bytes": (tensor_cache or {}).get("compact_observation_dense_bytes"),
             "compact_observation_packed_bytes": (tensor_cache or {}).get("compact_observation_packed_bytes"),
             "compact_observation_unique_rows": (tensor_cache or {}).get("compact_observation_unique_rows"),
+            "compact_observations_staged": int(bool((tensor_cache or {}).get("compact_observations_staged"))),
             "dual_graph_captures": int(getattr(_POCA_TIMING_STATE, "dual_graph_captures", 0)),
             "dual_graph_replays": int(getattr(_POCA_TIMING_STATE, "dual_graph_replays", 0)),
             "secondary_resident_rows": int(_POCA_UPDATE_CACHE_STATE.secondary_resident_rows),
