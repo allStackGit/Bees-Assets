@@ -3285,9 +3285,13 @@ def _poca_select_observation_rows(pool, ids, device, *, non_blocking=False):
 
     if isinstance(pool, CompactObservationPool):
         return pool.select(ids, device, non_blocking=non_blocking)
-    return pool.index_select(
+    selected = pool.index_select(
         0, torch.as_tensor(ids, dtype=torch.long, device=pool.device)
-    ).to(device=device, non_blocking=non_blocking)
+    )
+    if non_blocking and selected.device.type == "cpu" and device.type == "cuda":
+        if not selected.is_pinned():
+            selected = selected.pin_memory()
+    return selected.to(device=device, non_blocking=non_blocking)
 
 
 def _poca_tensor_cache_nbytes(value) -> int:
@@ -3980,6 +3984,15 @@ def _poca_compact_frozen_observations(cache):
             pool.weapon_index = WeaponSetIndex.build(sources, presence, max_bytes=metadata_budget)
         except MemoryError:
             pass
+    dense_bytes = focal.numel() * focal.element_size()
+    if shared:
+        dense_bytes += original.numel() * original.element_size()
+    weapon_bytes = (0 if pool.weapon_index is None else
+                    sum(ids.nbytes for ids in pool.weapon_index.ids.values())
+                    + pool.weapon_index.active.nbytes)
+    cache["compact_observation_dense_bytes"] = int(dense_bytes)
+    cache["compact_observation_packed_bytes"] = int(pool.nbytes + weapon_bytes)
+    cache["compact_observation_unique_rows"] = len(pool)
     cache["current_obs"] = [pool]
 
 
@@ -4289,13 +4302,12 @@ class _PocaDualPlanPrefetcher:
             previous = getattr(self.optimizer, "_bees_single_device_workspace", None)
             free, total = torch.cuda.mem_get_info(0)
             reserve, comparable = _poca_workspace_reserve(previous, shape, total)
-            maximum = int(counts.max()) if len(counts) else 0
-            required = len(local) * (1 + maximum) * (BEES_OBSERVATION_SIZE * 8 + 4096)
-            if comparable and required <= min(512*1024**2, max(0, free-reserve)):
+            room = min(2*1024**3, max(0, free-reserve))
+            if comparable and room >= len(local) * (BEES_OBSERVATION_SIZE * 4 + 4096):
                 if self.stream is None:
                     self.stream = torch.cuda.Stream(device=devices[0])
                 self.stream.wait_stream(torch.cuda.current_stream(devices[0]))
-                gpu_source = (source, local, devices[0], self.stream)
+                gpu_source = (source, local, devices[0], self.stream, room)
         self.pending = self.executor.submit(self._build, snapshots, budget, gpu_source)
 
     @staticmethod
@@ -4307,15 +4319,26 @@ class _PocaDualPlanPrefetcher:
             if budget > used:
                 used += _poca_stage_dual_plan_cpu(plan, snapshot, budget-used)
         if gpu_source is not None:
-            source, local, device, stream = gpu_source
-            # Source ownership extends through the producer stream barrier.
-            try:
-                with torch.no_grad(), torch.cuda.device(device), torch.cuda.stream(stream):
-                    ready = _poca_materialize_forward_plan(source, local, device, plans[0])
-                stream.synchronize()
-                plans[0]["primary_ready"] = ready
-            except torch.cuda.OutOfMemoryError:
-                stream.synchronize()
+            source, local, device, stream, room = gpu_source
+            counts = source["groupmate_counts"][local]
+            maximum = int(counts.max()) if len(counts) else 0
+            dedup = plans[0]["dedup"]
+            if dedup is not None:
+                # Focal/extra rows, the concatenated unique matrix and
+                # reconstruction workspace; group placeholders are narrow.
+                required = (int(dedup["unique_rows"]) * BEES_OBSERVATION_SIZE * 12
+                            + len(local) * (maximum * 32 + 4096))
+            else:
+                required = len(local) * (1 + maximum) * (BEES_OBSERVATION_SIZE * 8 + 4096)
+            if required <= room:
+                # Source ownership extends through the producer barrier.
+                try:
+                    with torch.no_grad(), torch.cuda.device(device), torch.cuda.stream(stream):
+                        ready = _poca_materialize_forward_plan(source, local, device, plans[0])
+                    stream.synchronize()
+                    plans[0]["primary_ready"] = ready
+                except torch.cuda.OutOfMemoryError:
+                    stream.synchronize()
         return plans, used
 
     def consume(self, cache, indices, rows):
@@ -4388,6 +4411,8 @@ def _select_poca_update_tensor_cache(
 
     indices = np.asarray(indices, dtype=np.int64)
     device = default_device() if device_override is None else device_override
+    if device.type == "cuda" and device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
     cache_storage = str(cache.get("storage", "cpu"))
     index_device = (
         device if cache_storage == "cuda"
@@ -9665,6 +9690,11 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             "secondary_plan_prefetch_wait_seconds": dual_prefetcher.wait_seconds if dual_prefetcher is not None else 0.0,
             "secondary_plan_prefetch_staged_bytes": dual_prefetcher.staged_bytes if dual_prefetcher is not None else 0,
             "primary_plan_prefetch_ready": dual_prefetcher.primary_ready if dual_prefetcher is not None else 0,
+            "compact_observation_dense_bytes": (tensor_cache or {}).get("compact_observation_dense_bytes"),
+            "compact_observation_packed_bytes": (tensor_cache or {}).get("compact_observation_packed_bytes"),
+            "compact_observation_unique_rows": (tensor_cache or {}).get("compact_observation_unique_rows"),
+            "dual_graph_captures": int(getattr(_POCA_TIMING_STATE, "dual_graph_captures", 0)),
+            "dual_graph_replays": int(getattr(_POCA_TIMING_STATE, "dual_graph_replays", 0)),
             "secondary_resident_rows": int(_POCA_UPDATE_CACHE_STATE.secondary_resident_rows),
             "secondary_resident_bytes": int(_POCA_UPDATE_CACHE_STATE.secondary_resident_bytes),
             "secondary_minibatches": int(getattr(_POCA_UPDATE_CACHE_STATE, "dual_minibatches", 0)),
