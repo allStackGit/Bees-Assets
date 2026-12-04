@@ -2217,8 +2217,33 @@ class BeesStructuredActionModel(_OriginalActionModel):
                 device=inputs.device,
             )
 
-        movement = self.movement(shared_input)
-        communication = self.communication(shared_input)
+        projected_std = getattr(GaussianDistribution.forward, "_bees_projected_std", None)
+        distributions = (self.movement, self.weapon_aim, self.communication)
+        packed_heads = (
+            inputs.device.type == "cuda" and inputs.dtype == torch.float32
+            and not torch.onnx.is_in_onnx_export()
+            and projected_std is not None
+            and all(type(dist) is GaussianDistribution and not dist.conditional_sigma
+                    for dist in distributions)
+            and all(type(layer) is nn.Linear and layer.bias is not None
+                    for layer in (self.movement.mu, self.communication.mu,
+                                  self.weapon_aim.mu, self.weapon_fire, self.special))
+        )
+
+        def project(values, layers):
+            return torch.nn.functional.linear(
+                values, torch.cat([layer.weight for layer in layers], dim=0),
+                torch.cat([layer.bias for layer in layers], dim=0)
+            )
+
+        if packed_heads:
+            movement_mean, communication_mean, special_logits = project(
+                shared_input, (self.movement.mu, self.communication.mu, self.special)
+            ).split((2, 4, 5), dim=1)
+        else:
+            movement = self.movement(shared_input)
+            communication = self.communication(shared_input)
+            special_logits = self.special(shared_input)
 
         # Exactly one weapon aim/fire head is shared across all five slots
         # and both factions; capability masks are preserved unchanged.
@@ -2236,14 +2261,24 @@ class BeesStructuredActionModel(_OriginalActionModel):
             -1,
             FACTION_TRUNK_SIZE + 1 + WEAPON_SLOT_EMBED,
         )
-        aim = self.weapon_aim(weapon_input)
-        weapon_means = aim.mean.reshape(inputs.shape[0], -1)
-        weapon_stds = aim.std.reshape(inputs.shape[0], -1)
-
-        fire_logits = self.weapon_fire(weapon_input).reshape(
-            inputs.shape[0],
-            BEES_WEAPON_SLOTS,
-            BEES_DISCRETE_BRANCHES[0],
+        if packed_heads:
+            aim_mean, fire = project(
+                weapon_input, (self.weapon_aim.mu, self.weapon_fire)
+            ).split((2, 2), dim=1)
+            mean = torch.cat((movement_mean, aim_mean.reshape(inputs.shape[0], -1),
+                              communication_mean), dim=1)
+            continuous = GaussianDistInstance(mean, projected_std(distributions, mean))
+        else:
+            aim = self.weapon_aim(weapon_input)
+            weapon_means = aim.mean.reshape(inputs.shape[0], -1)
+            weapon_stds = aim.std.reshape(inputs.shape[0], -1)
+            fire = self.weapon_fire(weapon_input)
+            continuous = GaussianDistInstance(
+                torch.cat([movement.mean, weapon_means, communication.mean], dim=1),
+                torch.cat([movement.std, weapon_stds, communication.std], dim=1),
+            )
+        fire_logits = fire.reshape(
+            inputs.shape[0], BEES_WEAPON_SLOTS, BEES_DISCRETE_BRANCHES[0]
         )
         fire_mask_width = sum(BEES_DISCRETE_BRANCHES[:BEES_WEAPON_SLOTS])
         fire_masks = masks[:, :fire_mask_width].reshape(
@@ -2264,17 +2299,6 @@ class BeesStructuredActionModel(_OriginalActionModel):
                 _BatchedFireDist(masked_fire_logits, fire_probs, slot)
                 for slot in range(BEES_WEAPON_SLOTS)
             ]
-        continuous = GaussianDistInstance(
-            torch.cat(
-                [movement.mean, weapon_means, communication.mean],
-                dim=1,
-            ),
-            torch.cat(
-                [movement.std, weapon_stds, communication.std],
-                dim=1,
-            ),
-        )
-
         special_size = BEES_DISCRETE_BRANCHES[-1]
         special_allow = masks[
             :,
@@ -2283,7 +2307,7 @@ class BeesStructuredActionModel(_OriginalActionModel):
         discrete.append(
             CategoricalDistInstance(
                 self._masked_logits(
-                    self.special(shared_input),
+                    special_logits,
                     special_allow,
                 )
             )
