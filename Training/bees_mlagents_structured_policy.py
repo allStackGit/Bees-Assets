@@ -250,56 +250,63 @@ if _PACKED_ATTENTION_TRITON:
                     MAX_CONCENTRATION,True,block,num_warps=warps,enable_fp_fusion=False)
             return dd,dc
 
-    @triton.jit(do_not_specialize=["ROWS"])
-    def _categorical_mask_softmax(Fire, Special, Mask, FireLogits, SpecialLogits,
-                                  FireProb, SpecialProb, DFireLogits, DSpecialLogits,
-                                  DFireProb, DSpecialProb, DFire, DSpecial, ROWS,
-                                  S0: tl.constexpr, S1: tl.constexpr,
-                                  M0: tl.constexpr, M1: tl.constexpr,
-                                  BINARY: tl.constexpr, BACKWARD: tl.constexpr,
-                                  R: tl.constexpr):
-        row = tl.program_id(0)*R + tl.arange(0,R)
-        branch = tl.program_id(1)
-        col = tl.arange(0,8)
-        if branch<BINARY:
-            width = 2
-            offset = branch*2
-            ix = row[:,None]*(2*BINARY)+offset+col[None,:]
-        else:
-            width = 5
+    @triton.jit
+    def _categorical_mask_softmax_tile(
+        X,Mask,Logits,Prob,DLogits,DProb,DX,ROWS,
+        X0:tl.constexpr,X1:tl.constexpr,M0:tl.constexpr,M1:tl.constexpr,
+        BINARY:tl.constexpr,SPECIAL:tl.constexpr,BACKWARD:tl.constexpr,
+        R:tl.constexpr,C:tl.constexpr,BLOCK):
+        index = BLOCK*R + tl.arange(0,R)
+        col = tl.arange(0,C)
+        if SPECIAL:
+            row = index
             offset = 2*BINARY
-            ix = row[:,None]*5+col[None,:]
-        valid = (row[:,None]<ROWS)&(col[None,:]<width)
-        allow = tl.load(Mask+row[:,None]*M0+(offset+col[None,:])*M1,valid,0.0)
-        if BACKWARD:
-            if branch<BINARY:
-                p = tl.load(FireProb+ix,valid,0.0)
-                dl = tl.load(DFireLogits+ix,valid,0.0)
-                dp = tl.load(DFireProb+ix,valid,0.0)
-            else:
-                p = tl.load(SpecialProb+ix,valid,0.0)
-                dl = tl.load(DSpecialLogits+ix,valid,0.0)
-                dp = tl.load(DSpecialProb+ix,valid,0.0)
-            grad = (dl+p*(dp-tl.sum(p*dp,1)[:,None]))*allow
-            if branch<BINARY:
-                tl.store(DFire+ix,grad,valid)
-            else:
-                tl.store(DSpecial+ix,grad,valid)
+            width = 5
         else:
-            if branch<BINARY:
-                x = tl.load(Fire+ix,valid,0.0)
+            row = index//BINARY
+            offset = (index%BINARY)*2
+            width = 2
+        valid = (row[:,None]<ROWS)&(col[None,:]<width)
+        ix = index[:,None]*width+col[None,:]
+        if SPECIAL:
+            mi = row[:,None]*M0+(offset+col[None,:])*M1
+        else:
+            mi = row[:,None]*M0+(offset[:,None]+col[None,:])*M1
+        allow = tl.load(Mask+mi,valid,0.0)
+        if BACKWARD:
+            p = tl.load(Prob+ix,valid,0.0)
+            dl = tl.load(DLogits+ix,valid,0.0)
+            dp = tl.load(DProb+ix,valid,0.0)
+            grad = (dl+p*(dp-tl.sum(p*dp,1)[:,None]))*allow
+            tl.store(DX+ix,grad,valid)
+        else:
+            if SPECIAL:
+                x = tl.load(X+row[:,None]*X0+col[None,:]*X1,valid,0.0)
             else:
-                x = tl.load(Special+row[:,None]*S0+col[None,:]*S1,valid,0.0)
+                x = tl.load(X+ix,valid,0.0)
             masked = x*allow-1.0e8*(1.0-allow)
             z = tl.where(valid,masked,float("-inf"))
             exp = tl.exp(z-tl.max(z,1)[:,None])
             prob = exp/tl.sum(exp,1)[:,None]
-            if branch<BINARY:
-                tl.store(FireLogits+ix,masked,valid)
-                tl.store(FireProb+ix,prob,valid)
-            else:
-                tl.store(SpecialLogits+ix,masked,valid)
-                tl.store(SpecialProb+ix,prob,valid)
+            tl.store(Logits+ix,masked,valid)
+            tl.store(Prob+ix,prob,valid)
+
+    @triton.jit(do_not_specialize=["ROWS"])
+    def _categorical_mask_softmax(Fire,Special,Mask,FireLogits,SpecialLogits,
+                                  FireProb,SpecialProb,DFireLogits,DSpecialLogits,
+                                  DFireProb,DSpecialProb,DFire,DSpecial,ROWS,
+                                  S0:tl.constexpr,S1:tl.constexpr,
+                                  M0:tl.constexpr,M1:tl.constexpr,
+                                  BINARY:tl.constexpr,BACKWARD:tl.constexpr):
+        block = tl.program_id(0)
+        binary_blocks = tl.cdiv(ROWS*BINARY,128)
+        if block<binary_blocks:
+            _categorical_mask_softmax_tile(Fire,Mask,FireLogits,FireProb,
+                DFireLogits,DFireProb,DFire,ROWS,0,0,M0,M1,BINARY,False,BACKWARD,128,2,block)
+        else:
+            _categorical_mask_softmax_tile(Special,Mask,SpecialLogits,SpecialProb,
+                DSpecialLogits,DSpecialProb,DSpecial,ROWS,S0,S1,M0,M1,BINARY,True,BACKWARD,32,8,
+                block-binary_blocks)
 
     class _MaskedCategoricalSoftmax(torch.autograd.Function):
         @staticmethod
@@ -308,9 +315,9 @@ if _PACKED_ATTENTION_TRITON:
             fl,fp = torch.empty_like(fire),torch.empty_like(fire)
             sl,sp = special.new_empty(special.shape),special.new_empty(special.shape)
             with torch.cuda.device(fire.device):
-                _categorical_mask_softmax[(triton.cdiv(rows,32),branches+1)](
+                _categorical_mask_softmax[(triton.cdiv(rows*branches,128)+triton.cdiv(rows,32),)](
                     fire,special,masks,fl,sl,fp,sp,fl,sl,fp,sp,fl,sl,rows,
-                    *special.stride(),*masks.stride(),branches,False,32,
+                    *special.stride(),*masks.stride(),branches,False,
                     num_warps=4,enable_fp_fusion=False)
             ctx.save_for_backward(fp,sp,masks)
             return fl,sl,fp,sp
@@ -321,10 +328,10 @@ if _PACKED_ATTENTION_TRITON:
             rows,branches,_ = fp.shape
             df,ds = torch.empty_like(fp),torch.empty_like(sp)
             with torch.cuda.device(fp.device):
-                _categorical_mask_softmax[(triton.cdiv(rows,32),branches+1)](
+                _categorical_mask_softmax[(triton.cdiv(rows*branches,128)+triton.cdiv(rows,32),)](
                     fp,sp,masks,fp,sp,fp,sp,dfl.contiguous(),dsl.contiguous(),
                     dfp.contiguous(),dsp.contiguous(),df,ds,rows,
-                    *sp.stride(),*masks.stride(),branches,True,32,
+                    *sp.stride(),*masks.stride(),branches,True,
                     num_warps=4,enable_fp_fusion=False)
             return df,ds,None
 
