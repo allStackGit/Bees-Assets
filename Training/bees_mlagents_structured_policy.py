@@ -187,8 +187,8 @@ if _PACKED_ATTENTION_TRITON:
     @triton.jit
     def _packed_attention_forward(
         X, Q, K, Presence, Offsets, Out, Weights, Unclamped,
-        WIDTH: tl.constexpr, ATTENTION: tl.constexpr, INV_SCALE: tl.constexpr,
-        S: tl.constexpr, F: tl.constexpr, A: tl.constexpr,
+        WIDTH: tl.constexpr, ATTENTION: tl.constexpr, Q_STRIDE: tl.constexpr,
+        INV_SCALE: tl.constexpr, S: tl.constexpr, F: tl.constexpr, A: tl.constexpr,
     ):
         row = tl.program_id(0)
         start = tl.load(Offsets + row)
@@ -197,7 +197,7 @@ if _PACKED_ATTENTION_TRITON:
         a = tl.arange(0, A)
         f = tl.arange(0, F)
         valid = i < end
-        q = tl.load(Q + row * ATTENTION + a, a < ATTENTION, other=0.0)
+        q = tl.load(Q + row * Q_STRIDE + a, a < ATTENTION, other=0.0)
         k = tl.load(K + i[:, None] * ATTENTION + a[None, :],
                     valid[:, None] & (a[None, :] < ATTENTION), other=0.0)
         presence = tl.load(Presence + i, valid, other=0.0)
@@ -221,8 +221,8 @@ if _PACKED_ATTENTION_TRITON:
     @triton.jit
     def _packed_attention_backward(
         X, Q, K, Offsets, Out, Weights, Unclamped, Grad, DX, DQ, DK,
-        WIDTH: tl.constexpr, ATTENTION: tl.constexpr, INV_SCALE: tl.constexpr,
-        S: tl.constexpr, F: tl.constexpr, A: tl.constexpr,
+        WIDTH: tl.constexpr, ATTENTION: tl.constexpr, Q_STRIDE: tl.constexpr,
+        INV_SCALE: tl.constexpr, S: tl.constexpr, F: tl.constexpr, A: tl.constexpr,
     ):
         row = tl.program_id(0)
         start = tl.load(Offsets + row)
@@ -245,7 +245,7 @@ if _PACKED_ATTENTION_TRITON:
         ds = tl.where(valid, ds, 0.0)
         tl.store(DX + i[:, None] * WIDTH + f[None, :],
                  w[:, None] * g[None, :], valid[:, None] & feature[None, :])
-        q = tl.load(Q + row * ATTENTION + a, a < ATTENTION, other=0.0)
+        q = tl.load(Q + row * Q_STRIDE + a, a < ATTENTION, other=0.0)
         k = tl.load(K + i[:, None] * ATTENTION + a[None, :],
                     valid[:, None] & (a[None, :] < ATTENTION), other=0.0)
         tl.store(DQ + row * ATTENTION + a,
@@ -267,7 +267,7 @@ if _PACKED_ATTENTION_TRITON:
             with torch.cuda.device(entities.device):
                 _packed_attention_forward[(batch_size,)](
                     entities, q, k, presence, offsets, out, weights, unclamped,
-                    width, attention, inv_scale, s, f, a, num_warps=4,
+                    width, attention, q.stride(0), inv_scale, s, f, a, num_warps=4,
                 )
             ctx.save_for_backward(entities, q, k, offsets, out, weights, unclamped)
             ctx.tile = (s, f, a, inv_scale)
@@ -277,14 +277,16 @@ if _PACKED_ATTENTION_TRITON:
         def backward(ctx, grad):
             entities, q, k, offsets, out, weights, unclamped = ctx.saved_tensors
             dx = torch.empty_like(entities)
-            dq = torch.empty_like(q)
+            # The gradient is dense even when q is a column slice of a
+            # wider combined projection. Autograd maps it back to the view.
+            dq = torch.empty_like(q, memory_format=torch.contiguous_format)
             dk = torch.empty_like(k)
             s, f, a, inv_scale = ctx.tile
             with torch.cuda.device(entities.device):
                 _packed_attention_backward[(out.shape[0],)](
                     entities, q, k, offsets, out, weights, unclamped,
                     grad.contiguous(), dx, dq, dk,
-                    entities.shape[1], q.shape[1], inv_scale, s, f, a,
+                    entities.shape[1], q.shape[1], q.stride(0), inv_scale, s, f, a,
                     num_warps=4,
                 )
             return dx, dq, dk, None, None, None, None
@@ -673,10 +675,6 @@ class _MaskedAttentionPool(nn.Module):
 
         q = self.query(query) if projected_query is None else projected_query
         k = self.key(entities)
-        if _PACKED_ATTENTION_TRITON and not padded and segments is not None:
-            # A slice of the combined query projection is strided; preserve
-            # eligibility for the existing fused packed attention kernel.
-            q = q.contiguous()
         if (
             _PACKED_ATTENTION_TRITON
             and not padded
@@ -684,7 +682,10 @@ class _MaskedAttentionPool(nn.Module):
             and entities.device.type == "cuda"
             and entities.dtype == q.dtype == k.dtype == presence.dtype == torch.float32
             and not presence.requires_grad
-            and all(t.is_contiguous() for t in (entities, q, k, presence))
+            # Combined query projections have a strided row layout but
+            # contiguous features. The kernel reads that view directly.
+            and q.stride(1) == 1
+            and all(t.is_contiguous() for t in (entities, k, presence))
         ):
             offsets, max_count = segments
             return _FusedPackedAttention.apply(
