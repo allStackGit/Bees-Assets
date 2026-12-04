@@ -11,7 +11,8 @@ class DeviceExchange:
         self.storage = {}
         self.layouts = {}
         self.views = {}
-        self.dirty = set()
+        self.revisions = {}
+        self.revision = 0
         self.transferred_bytes = 0
         self.skipped_bytes = 0
         self.gradient_transfer_bytes = 0
@@ -19,7 +20,8 @@ class DeviceExchange:
     def invalidate(self):
         """A mutation outside tracked Adam steps invalidates all cached layouts."""
         self.layouts.clear()
-        self.dirty.clear()
+        self.revisions.clear()
+        self.revision = 0
 
     def clear(self):
         self.views.clear()
@@ -29,8 +31,9 @@ class DeviceExchange:
     def mark_updated(self, parameter_groups):
         # Adam updates exactly the participating leaves. A None gradient
         # means neither its weight nor its optimizer state advances.
-        self.dirty.update(id(value) for group in parameter_groups
-                          for value in group["params"] if value.grad is not None)
+        self.revision += 1
+        self.revisions.update((id(value), self.revision) for group in parameter_groups
+                              for value in group["params"] if value.grad is not None)
 
     def state(self, module, device):
         """Return functional-call state and original/replica gradient pairs.
@@ -57,15 +60,19 @@ class DeviceExchange:
         pairs = []
         for (source, dtype), entries in groups.items():
             length = sum(value.numel() for _, value, _ in entries)
-            key = (source, dtype, device)
+            # Value-only and actor/critic calls alternate between PPO
+            # updates. Give each stable shard its own flat backing instead
+            # of overwriting the training graph's parameter views.
+            key = (id(module), source, dtype, device)
             target = self.storage.get(key)
-            # Include identities and versions: the explicit Adam dirty set
-            # covers fused updates; versions additionally detect ordinary
+            # Include identities and versions: an Adam revision is shared
+            # by every cached replica; versions additionally detect ordinary
             # in-place changes. Retain no references to obsolete parameters.
             layout = tuple((name,id(value),tuple(value.shape),parameter,
                             value.requires_grad)
                            for name,value,parameter in entries)
-            versions = tuple(None if torch.is_inference(value) else value._version
+            versions = tuple(None if torch.is_inference(value) else
+                             (value._version, self.revisions.get(id(value), 0))
                              for _,value,_ in entries)
             previous = self.layouts.get(key)
             with torch.no_grad():
@@ -84,7 +91,7 @@ class DeviceExchange:
                 for i,(name,value,parameter) in enumerate(entries):
                     end = offset+value.numel()
                     if (not same_layout or not parameter or not value.requires_grad
-                            or id(value) in self.dirty or versions[i] is None
+                            or versions[i] is None
                             or previous[1][i]!=versions[i]):
                         changed.append((offset,end,value))
                     offset = end
@@ -109,7 +116,6 @@ class DeviceExchange:
                 self.transferred_bytes += copied*item_size
                 self.skipped_bytes += (length-copied)*item_size
                 self.layouts[key] = (layout,versions)
-                self.dirty.difference_update(id(value) for _,value,_ in entries)
             cached = self.views.get(key)
             if cached is None or cached[0] != layout:
                 views = []
