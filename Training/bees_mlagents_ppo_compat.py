@@ -4009,6 +4009,8 @@ def _poca_residual_attention(module, inp, mask):
                 q, k, v, attn_mask=(mask[:, None, None, :] == 0),
                 dropout_p=0.0, is_causal=False, scale=1.0/math.sqrt(embedding),
             )
+            from bees_hub_live_metrics import record_kernel_dispatch
+            record_kernel_dispatch("sdpa_api", inp.device)
         else:
             # Explicit contiguous head layout avoids separate implicit copies
             # when matmul flattens the batch and head dimensions.
