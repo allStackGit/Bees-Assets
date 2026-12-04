@@ -32,7 +32,8 @@ use super::minimap::MiniMapLayout;
 use super::software::{append_fleet_career, draw_manual_fire_cursor, draw_movement_marker, RemoteShipArt, VisualClock};
 use super::tactical_hud::{hud_button_clicked, retreat_button_rect, draw_retreat_button, speed_button_rect,
     draw_speed_button, HudAction, HudRect, ACTIONS, CONTEXT_ATTACK_RADIUS_SQUARED,
-    DESTINATION_MARKER_RADIUS_PIXELS, OBSTACLE_TARGET_TOLERANCE_PIXELS, battle_marker_color, shooting_hit, shooting_rect};
+    DESTINATION_MARKER_RADIUS_PIXELS, OBSTACLE_TARGET_TOLERANCE_PIXELS, SQUAD_SELECTION_RADIUS_SQUARED,
+    battle_marker_color, shooting_hit, shooting_rect};
 use bees_hivemind::protocol::SHOOTING_STRATEGIES;
 use crate::game_audio::NativeGameAudio;
 use crate::remote_tls::{client_tls_from_environment, client_tls_from_file, RemoteSocket};
@@ -2621,7 +2622,7 @@ fn squad_for_ship<'a>(state: &'a Value, id: i64, side: i64) -> Option<&'a Value>
             members.iter().any(|member| member.as_i64() == Some(id))))
 }
 #[derive(Clone, Copy)]
-enum HitTolerance { Screen, Exact, EnemyProximity }
+enum HitTolerance { Screen, Exact, CenterProximity(f32) }
 
 fn hit<'a>(state: &'a Value, camera: NativeCamera, x: f32, y: f32,
     visual: &RemoteVisual, fraction: f32, finale_reveal: bool,
@@ -2632,6 +2633,21 @@ fn hit<'a>(state: &'a Value, camera: NativeCamera, x: f32, y: f32,
     if !visual.pointer_visible(state, cursor, finale_reveal) { return None; }
     hit_with_tolerance(state, cursor, camera.pixels_per_unit, visual, fraction, HitTolerance::Screen,
         ship_filter, obstacle_filter)
+}
+
+fn selection_hit<'a>(
+    state: &'a Value, visual: &RemoteVisual, camera: NativeCamera, (x, y): (f32, f32),
+) -> Option<(&'a Value, bool)> {
+    let point = camera.screen_to_world(x, y, FIELD, HEIGHT);
+    if !visual.pointer_visible(state, point, false) { return None; }
+    let fraction = visual.fraction();
+    hit_with_tolerance(state, point, camera.pixels_per_unit, visual, fraction,
+        HitTolerance::Exact, |_| true, |_| false)
+        .map(|(_, ship)| (ship, true))
+        .or_else(|| hit_with_tolerance(state, point, camera.pixels_per_unit, visual, fraction,
+            HitTolerance::CenterProximity(SQUAD_SELECTION_RADIUS_SQUARED),
+            |ship| ship["owned"] == true, |_| false)
+            .map(|(_, ship)| (ship, false)))
 }
 
 fn hit_with_tolerance<'a>(state: &'a Value, cursor: Vec2, pixels_per_unit: f32,
@@ -2652,8 +2668,8 @@ fn hit_with_tolerance<'a>(state: &'a Value, cursor: Vec2, pixels_per_unit: f32,
         let distance = (point - cursor).length_squared();
         let id = ship["id"].as_i64().unwrap_or(i64::MAX);
         if (ShipInputHit::Hull, distance, id) >= best_ship { continue; }
-        let hit = if matches!(tolerance, HitTolerance::EnemyProximity) {
-            (distance <= CONTEXT_ATTACK_RADIUS_SQUARED).then_some(ShipInputHit::Hull)
+        let hit = if let HitTolerance::CenterProximity(radius_squared) = tolerance {
+            (distance <= radius_squared).then_some(ShipInputHit::Hull)
         } else {
             let heading = visual.heading_for(ship, 0, fraction);
             let hull = remote_primary_hull(ship, point, heading);
@@ -2670,7 +2686,7 @@ fn hit_with_tolerance<'a>(state: &'a Value, cursor: Vec2, pixels_per_unit: f32,
             }
         }
     }
-    if ship_hit.is_some() || matches!(tolerance, HitTolerance::EnemyProximity) {
+    if ship_hit.is_some() || matches!(tolerance, HitTolerance::CenterProximity(_)) {
         return ship_hit;
     }
 
@@ -3953,7 +3969,7 @@ fn order_at(peer: &mut PeerClient, selected: &[i64], camera: NativeCamera,
             };
             mode.map(|action| (Some(action), direct))
         } else {
-            pick(Some(TargetMode::Attack), HitTolerance::EnemyProximity)
+            pick(Some(TargetMode::Attack), HitTolerance::CenterProximity(CONTEXT_ATTACK_RADIUS_SQUARED))
                 .map(|enemy| (Some(TargetMode::Attack), Some(enemy)))
         };
         target.or_else(|| pick(Some(TargetMode::Mine), HitTolerance::Exact)
@@ -5748,29 +5764,27 @@ pub fn connect_remote_with_trust(
                                         }
                                     }
                                 }
-                            } else if let Some(("ship",ship))=hit(
-                                state,cam,x,y,&peer.visual,peer.visual.fraction(),false,
-                                |_| true, |_| true,
+                            } else if let Some((ship, direct)) = selection_hit(
+                                state, &peer.visual, cam, (x, y),
                             ) {
-                                if ship["owned"]==true {
-                                    if double_left_press && !additive &&
-                                        last_selection_press.is_some_and(|pressed|
-                                            now.duration_since(pressed)<=Duration::from_millis(250))
-                                    {
-                                        if let Some(ship_type)=ship["ship_type"].as_u64() {
-                                            additions=squads_with_ship_type(state,ship_type);
-                                            peer.metrics.ship_type_multiselections+=1;
-                                        }
-                                    } else if let Some(squad)=squad_for_ship(state,
-                                        ship["id"].as_i64().unwrap_or(-1),
-                                        ship["side"].as_i64().unwrap_or(0))
-                                        .filter(|squad| squad["controllable"]==true) {
-                                        if let Some(id)=squad["owner"]["squad_id"].as_i64() {
+                                let select_type = (direct || !additive) && double_left_press &&
+                                    last_selection_press.is_some_and(|pressed|
+                                        now.duration_since(pressed) <= Duration::from_millis(250));
+                                if let Some(ship_type) = ship["ship_type"].as_u64().filter(|_| select_type) {
+                                    additions = squads_with_ship_type(state, ship_type);
+                                    replace_selection = true;
+                                    peer.metrics.ship_type_multiselections += 1;
+                                } else {
+                                    if ship["owned"] == true {
+                                        let squad = ship["id"].as_i64().zip(ship["side"].as_i64())
+                                            .and_then(|(id, side)| squad_for_ship(state, id, side))
+                                            .filter(|squad| squad["controllable"] == true);
+                                        if let Some(id) = squad.and_then(|squad| squad["owner"]["squad_id"].as_i64()) {
                                             additions.push(id);
                                         }
                                     }
+                                    replace_selection &= !additions.is_empty();
                                 }
-                                replace_selection &= !additions.is_empty();
                             }
                             double_left_press=false;
                             if replace_selection { selected.clear(); }

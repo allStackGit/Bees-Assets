@@ -3171,6 +3171,29 @@ impl NativeSoftwareRenderer {
             .map(|(_, _, id)| id)
     }
 
+    /// Command selection uses exact hulls first and the source five-unit
+    /// friendly centre fallback. Inspection keeps its separate pixel tolerance.
+    pub(crate) fn pick_selection_ship(
+        &self, view: &NativeRenderWorldView<'_>, point: Vec2,
+    ) -> Option<(i64, bool)> {
+        if !point.is_finite() || !self.fog_visible_at(view, point) { return None; }
+        view.combat.render_ships().filter_map(|(ship, body)| {
+            let position = body.motion.position;
+            let distance = (position - point).length_squared();
+            let hit = body.input_hit(point, 0.0);
+            if hit.is_none() && (distance > tactical_hud::SQUAD_SELECTION_RADIUS_SQUARED ||
+                !view.roster.owning_squad(ship.entity_id)
+                    .is_some_and(|owner| view.is_local_player_squad(owner)))
+            {
+                return None;
+            }
+            self.pointer_ship_visible(view, ship.entity_id, position)
+                .then_some((hit.is_none(), hit, distance, ship.entity_id))
+        }).min_by(|a, b| {
+            a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.total_cmp(&b.2)).then(a.3.cmp(&b.3))
+        }).map(|(nearby, _, _, id)| (id, !nearby))
+    }
+
     fn pointer_ship_visible(&self, view: &NativeRenderWorldView<'_>, ship_id: i64, position: Vec2) -> bool {
         view.roster.owning_squad(ship_id).is_some_and(|owner| view.is_local_player_squad(owner)) ||
             self.fog_visible_at(view, position)

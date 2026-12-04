@@ -2569,11 +2569,10 @@ impl NativeClient {
                         self.renderer.selected_ship = self.renderer.selection
                             .representative_ships(&view).next();
                     } else {
-                        self.renderer.selected_ship = self.renderer.pick_ship(&view, x, y);
-                        if let Some(ship) = self.renderer.selected_ship {
+                        if let Some((ship, direct)) = self.renderer.pick_selection_ship(&view, end) {
+                            self.renderer.selected_ship = Some(ship);
                             let additive = self.selection_additive();
-                            let owned = view.roster.owning_squad(ship).is_some_and(|owner| view.is_local_player_squad(owner));
-                            if owned && !additive && self.double_left_press &&
+                            if (direct || !additive) && self.double_left_press &&
                                 self.last_left_press.is_some_and(|pressed|
                                     now.duration_since(pressed) <= Duration::from_millis(250)) {
                                 if let Some(ship_type) = view.combat.ship(ship).map(|body| body.ship_type) {
