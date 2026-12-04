@@ -9961,7 +9961,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         _POCA_UPDATE_CACHE_STATE.dual_forward_oom = 0
         _POCA_UPDATE_CACHE_STATE.secondary_resident_rows = 0
         _POCA_UPDATE_CACHE_STATE.secondary_resident_bytes = 0
-        from bees_hub_live_metrics import try_gpu_slot
+        from bees_hub_live_metrics import try_gpu_slot, SecondaryLearnerLease
+        _POCA_UPDATE_CACHE_STATE.dual_lease = SecondaryLearnerLease() if dual_enabled else None
         _POCA_UPDATE_CACHE_STATE.dual_share = requested_secondary_share
         _POCA_UPDATE_CACHE_STATE.dual_executor = None
         _POCA_UPDATE_CACHE_STATE.dual_plan_prefetcher = None
@@ -10275,6 +10276,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             if executor is not None:
                 executor.shutdown(wait=True)
                 _POCA_UPDATE_CACHE_STATE.dual_executor = None
+            lease = getattr(_POCA_UPDATE_CACHE_STATE, "dual_lease", None)
+            if lease is not None:
+                lease.close()
+                _POCA_UPDATE_CACHE_STATE.dual_lease = None
             if cpu_preparer is not None:
                 cpu_preparer.close()
             if prefetcher is not None:
@@ -11253,6 +11258,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 torch.cuda.synchronize(1)
                 torch.cuda.synchronize(0)
                 torch.cuda.empty_cache()
+                lease = getattr(_POCA_UPDATE_CACHE_STATE, "dual_lease", None)
+                if lease is not None:
+                    lease.close()
                 if cached.get("observations_deferred"):
                     current_obs, groupmate_obs = _poca_select_forward_observations(
                         _POCA_UPDATE_CACHE_STATE.cache, _POCA_UPDATE_CACHE_STATE.indices,
@@ -11492,6 +11500,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             and isinstance(self.critic, torch.nn.Module)
             and hasattr(getattr(self.critic, "network_body", None), "_current_max_agents")
         )
+        lease = getattr(_POCA_UPDATE_CACHE_STATE, "dual_lease", None)
         if eligible:
             _POCA_UPDATE_CACHE_STATE.dual_attempts += 1
             estimated = cache.get("row_work")
@@ -11505,7 +11514,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 cache["groupmate_counts"][indices], balanced,
                 work=None if estimated is None else estimated[indices],
                 alignment=alignment)
-            with secondary_learner_slot() as admitted:
+            with secondary_learner_slot(lease) as admitted:
                 if not admitted:
                     _POCA_UPDATE_CACHE_STATE.dual_busy += 1
                 else:
@@ -11573,6 +11582,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         cache.pop("_dual_observation_shards", None)
                         _POCA_UPDATE_CACHE_STATE.indices = original_indices
                         _POCA_UPDATE_CACHE_STATE.dual_memory_rejections += 1
+        # A primary-only minibatch cannot use a retained second-device lease.
+        if lease is not None:
+            lease.close()
         plan_prefetcher = getattr(_POCA_UPDATE_CACHE_STATE, "dual_plan_prefetcher", None)
         if plan_prefetcher is not None and cache is not None and indices is not None:
             _POCA_UPDATE_CACHE_STATE.indices = indices
