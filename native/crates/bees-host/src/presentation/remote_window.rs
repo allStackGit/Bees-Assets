@@ -32,8 +32,9 @@ use super::minimap::MiniMapLayout;
 use super::software::{append_fleet_career, draw_manual_fire_cursor, draw_movement_marker, RemoteShipArt, VisualClock};
 use super::tactical_hud::{hud_button_clicked, retreat_button_rect, draw_retreat_button, speed_button_rect,
     draw_speed_button, HudAction, HudRect, ACTIONS, CONTEXT_ATTACK_RADIUS_SQUARED,
-    DESTINATION_MARKER_RADIUS_PIXELS, OBSTACLE_TARGET_TOLERANCE_PIXELS, SQUAD_SELECTION_RADIUS_SQUARED,
-    battle_marker_color, shooting_hit, shooting_rect};
+    DESTINATION_MARKER_RADIUS_PIXELS, INSPECT_SHIP_TOLERANCE_PIXELS, OBSTACLE_TARGET_TOLERANCE_PIXELS,
+    SQUAD_SELECTION_RADIUS_SQUARED, SUPPORT_SHIP_TOLERANCE_PIXELS, battle_marker_color,
+    shooting_hit, shooting_rect};
 use bees_hivemind::protocol::SHOOTING_STRATEGIES;
 use crate::game_audio::NativeGameAudio;
 use crate::remote_tls::{client_tls_from_environment, client_tls_from_file, RemoteSocket};
@@ -2622,7 +2623,7 @@ fn squad_for_ship<'a>(state: &'a Value, id: i64, side: i64) -> Option<&'a Value>
             members.iter().any(|member| member.as_i64() == Some(id))))
 }
 #[derive(Clone, Copy)]
-enum HitTolerance { Screen, Exact, CenterProximity(f32) }
+enum HitTolerance { Screen(f32), Exact, CenterProximity(f32) }
 
 fn hit<'a>(state: &'a Value, camera: NativeCamera, x: f32, y: f32,
     visual: &RemoteVisual, fraction: f32, finale_reveal: bool,
@@ -2631,8 +2632,8 @@ fn hit<'a>(state: &'a Value, camera: NativeCamera, x: f32, y: f32,
 {
     let cursor = camera.screen_to_world(x, y, FIELD, HEIGHT);
     if !visual.pointer_visible(state, cursor, finale_reveal) { return None; }
-    hit_with_tolerance(state, cursor, camera.pixels_per_unit, visual, fraction, HitTolerance::Screen,
-        ship_filter, obstacle_filter)
+    hit_with_tolerance(state, cursor, camera.pixels_per_unit, visual, fraction,
+        HitTolerance::Screen(INSPECT_SHIP_TOLERANCE_PIXELS), ship_filter, obstacle_filter)
 }
 
 fn selection_hit<'a>(
@@ -2657,7 +2658,7 @@ fn hit_with_tolerance<'a>(state: &'a Value, cursor: Vec2, pixels_per_unit: f32,
 {
     let ppu = pixels_per_unit.max(0.001);
     let ship_radius = match tolerance {
-        HitTolerance::Screen => 18.0 / ppu,
+        HitTolerance::Screen(pixels) => pixels / ppu,
         _ => 0.0,
     };
     let mut ship_hit = None;
@@ -3935,7 +3936,7 @@ fn order_at(peer: &mut PeerClient, selected: &[i64], camera: NativeCamera,
             |ship| match target_mode {
                 Some(TargetMode::Attack | TargetMode::Circle | TargetMode::RightSwipe |
                     TargetMode::LeftSwipe | TargetMode::InAndOut) => ship["friendly"] == false,
-                Some(TargetMode::Guard) => ship["friendly"] == true,
+                Some(TargetMode::Guard) => ship["friendly"] == true && ship["owned"] == true,
                 Some(TargetMode::Heal) => ship["friendly"] == true &&
                     ship["ship_type"].as_u64() == Some(u64::from(bees_sim::combat_world::BEEHIVE_TYPE)),
                 Some(TargetMode::Retreat) => ship["friendly"] == true &&
@@ -3974,9 +3975,11 @@ fn order_at(peer: &mut PeerClient, selected: &[i64], camera: NativeCamera,
         };
         target.or_else(|| pick(Some(TargetMode::Mine), HitTolerance::Exact)
             .map(|rock| (Some(TargetMode::Mine), Some(rock))))
-            .unwrap_or_else(|| (None, pick(None, HitTolerance::Screen)))
+            .unwrap_or_else(|| (None, pick(None, HitTolerance::Screen(0.0))))
     } else {
-        (mode, pick(mode, HitTolerance::Screen))
+        let tolerance = if mode == Some(TargetMode::Guard) { HitTolerance::Exact }
+            else { HitTolerance::Screen(SUPPORT_SHIP_TOLERANCE_PIXELS) };
+        (mode, pick(mode, tolerance))
     };
     let action=match (mode,hit) {
         (Some(TargetMode::Attack | TargetMode::Circle | TargetMode::RightSwipe |
@@ -5721,9 +5724,12 @@ pub fn connect_remote_with_trust(
                                     peer.notice=error.to_string();
                                 } else { mode=None; }
                             }
-                        } else if let Err(error)=order_at(&mut peer,&selected,cam,x,y,mode) {
-                            peer.notice=error.to_string();
-                        } else {mode=None;}
+                        } else if mode != Some(TargetMode::Guard) {
+                            match order_at(&mut peer, &selected, cam, x, y, mode) {
+                                Ok(()) => mode = None,
+                                Err(error) => peer.notice = error.to_string(),
+                            }
+                        }
                     } else if mode.is_none() {
                         if let Some((start, origin)) = drag_start.take() {
                         if let Some(state)=peer.state.as_ref() {

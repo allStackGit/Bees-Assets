@@ -3159,7 +3159,7 @@ impl NativeSoftwareRenderer {
         if !x.is_finite() || !y.is_finite() { return None; }
         let point = self.camera.screen_to_world(x, y, self.width, self.height);
         if !self.fog_visible_at(view, point) { return None; }
-        let radius = 18.0 / self.camera.pixels_per_unit;
+        let radius = tactical_hud::INSPECT_SHIP_TOLERANCE_PIXELS / self.camera.pixels_per_unit;
         view.combat.render_ships()
             .filter_map(|(ship, body)| {
                 let hit = body.input_hit(point, radius)?;
@@ -3219,7 +3219,8 @@ impl NativeSoftwareRenderer {
             let radius = tactical_hud::OBSTACLE_TARGET_TOLERANCE_PIXELS / self.camera.pixels_per_unit;
             return Some(Action::Mining { asteroid_id: self.pick_mining_asteroid(view, point, radius)? });
         }
-        let radius = 5.0 / self.camera.pixels_per_unit;
+        let radius = if mode == Mode::Guard { 0.0 }
+            else { tactical_hud::SUPPORT_SHIP_TOLERANCE_PIXELS / self.camera.pixels_per_unit };
         let selected_side = self.selection.squads().first()
             .and_then(|owner| view.roster.get(*owner)).map(|squad| squad.side);
         let id = view.combat.render_ships()
@@ -3232,6 +3233,8 @@ impl NativeSoftwareRenderer {
                         } else {
                             ship.side != side
                         }) ||
+                    (mode == Mode::Guard && !view.roster.owning_squad(ship.entity_id)
+                        .is_some_and(|owner| view.is_local_player_squad(owner))) ||
                     (mode == Mode::Heal && ship.ship_type != bees_sim::combat_world::BEEHIVE_TYPE) ||
                     (mode == Mode::FullRetreat && ship.ship_type != bees_sim::combat_world::WARP_GATE_TYPE) {
                     return None;

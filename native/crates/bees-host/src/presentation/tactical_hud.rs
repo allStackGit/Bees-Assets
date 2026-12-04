@@ -14,6 +14,8 @@ pub enum HudAction {
 pub(super) const CONTEXT_ATTACK_RADIUS_SQUARED: f32 = 100.0;
 pub(super) const SQUAD_SELECTION_RADIUS_SQUARED: f32 = 25.0;
 pub(super) const OBSTACLE_TARGET_TOLERANCE_PIXELS: f32 = 10.0;
+pub(super) const INSPECT_SHIP_TOLERANCE_PIXELS: f32 = 18.0;
+pub(super) const SUPPORT_SHIP_TOLERANCE_PIXELS: f32 = 5.0;
 pub(super) const DESTINATION_MARKER_RADIUS_PIXELS: i32 = 3;
 
 /// Draw one selected fire order at the same pixel scale in both clients.

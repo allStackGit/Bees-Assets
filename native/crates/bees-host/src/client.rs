@@ -2552,10 +2552,13 @@ impl NativeClient {
                                 controller_id: 0, target: Some(end), target_map_object_id: None });
                             self.support_mode = None;
                         } else if let NativeTargetMode::Support(mode) = mode {
-                            if let Some(action) = self.renderer.pick_support_action(&view, mode, end, Some(start)) {
-                                support_command = self.renderer.selection.support_command(&view, action);
-                                self.support_mode = None;
-                            } else { self.input_feedback = "Choose a valid target; Backspace cancels"; }
+                            // Guard consumes a right release on the target hull.
+                            if mode != NativeSupportMode::Guard {
+                                if let Some(action) = self.renderer.pick_support_action(&view, mode, end, Some(start)) {
+                                    support_command = self.renderer.selection.support_command(&view, action);
+                                    self.support_mode = None;
+                                } else { self.input_feedback = "Choose a valid target; Backspace cancels"; }
+                            }
                         }
                     } else if dragging {
                         self.last_left_press = None;
