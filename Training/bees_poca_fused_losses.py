@@ -1,0 +1,189 @@
+"""Opt-in FP32 Triton kernels for Bees PPO.
+
+These kernels deliberately retain the reference PyTorch fallbacks. A
+hardware-qualified job may request them with BEES_LEARNER_FUSED_LOSSES=1.
+Targets and masks are immutable; only current log probabilities and
+Gaussian parameters receive gradients.
+"""
+from __future__ import annotations
+
+import math
+import os
+
+from mlagents.torch_utils import torch
+
+REQUESTED = os.environ.get("BEES_LEARNER_FUSED_LOSSES") == "1"
+if REQUESTED:
+    try:
+        import triton
+        import triton.language as tl
+    except ImportError:
+        triton = None
+else:
+    triton = None
+
+BLOCK = 256
+
+
+if triton is not None:
+    @triton.jit
+    def _policy_forward(LOGP, OLD, ADV, MASK, DIM, SAMPLE, PART_LOSS,
+                        PART_MASS, DERIV, N: tl.constexpr, D: tl.constexpr,
+                        EPS: tl.constexpr, HAS_SAMPLE: tl.constexpr,
+                        B: tl.constexpr):
+        i = tl.program_id(0) * B + tl.arange(0, B)
+        valid = i < N
+        row = i // D
+        lp = tl.load(LOGP+i, valid, 0.0)
+        old = tl.load(OLD+i, valid, 0.0)
+        adv = tl.load(ADV+row, valid, 0.0)
+        weight = tl.load(MASK+row, valid, 0).to(tl.float32) * tl.load(DIM+i, valid, 0.0)
+        if HAS_SAMPLE:
+            weight = weight * tl.load(SAMPLE+row, valid, 0.0)
+        ratio = tl.exp(lp-old)
+        low = 1.0-EPS
+        high = 1.0+EPS
+        clipped = tl.minimum(tl.maximum(ratio, low), high)
+        a = ratio*adv
+        b = clipped*adv
+        # torch.minimum splits the upstream gradient equally on a tie.
+        # torch.clamp includes both endpoints in its derivative.
+        choose_a = tl.where(a < b, 1.0, tl.where(a == b, 0.5, 0.0))
+        choose_b = tl.where(b < a, 1.0, tl.where(a == b, 0.5, 0.0))
+        inside = ((ratio >= low) & (ratio <= high)).to(tl.float32)
+        derivative = -(choose_a + choose_b*inside)*adv*ratio*weight
+        loss = -tl.minimum(a, b)*weight
+        # Retain NaN propagation rather than treating nonfinite log ratios
+        # as masked successes.
+        bad = (a != a) | (b != b)
+        loss = tl.where(bad, a+b, loss)
+        derivative = tl.where(bad, a+b, derivative)
+        tl.store(DERIV+i, derivative, valid)
+        tl.store(PART_LOSS+tl.program_id(0), tl.sum(tl.where(valid, loss, 0.0), 0))
+        tl.store(PART_MASS+tl.program_id(0), tl.sum(tl.where(valid, weight, 0.0), 0))
+
+    @triton.jit
+    def _gaussian_forward(MEAN, STD, ACTION, ACTIVE, LOGP, ENT,
+                          N: tl.constexpr, EPS: tl.constexpr,
+                          C: tl.constexpr, LOG_C: tl.constexpr, B: tl.constexpr):
+        i = tl.program_id(0)*B + tl.arange(0, B)
+        valid = i < N
+        mu = tl.load(MEAN+i, valid, 0.0)
+        std = tl.load(STD+i, valid, 1.0)
+        act = tl.load(ACTION+i, valid, 0.0)
+        mask = tl.load(ACTIVE+i, valid, 0.0)
+        var = std*std
+        delta = act-mu
+        logp = -(delta*delta)/(2.0*var+EPS)-tl.log(std+EPS)-LOG_C
+        ent = 0.5*tl.log(C*var+EPS)
+        tl.store(LOGP+i, logp*mask, valid)
+        tl.store(ENT+i, ent*mask, valid)
+
+    @triton.jit
+    def _gaussian_backward(MEAN, STD, ACTION, ACTIVE, DLOGP, DENT, DMU, DSTD,
+                           N: tl.constexpr, EPS: tl.constexpr,
+                           C: tl.constexpr, B: tl.constexpr):
+        i = tl.program_id(0)*B + tl.arange(0, B)
+        valid = i < N
+        mu = tl.load(MEAN+i, valid, 0.0)
+        std = tl.load(STD+i, valid, 1.0)
+        act = tl.load(ACTION+i, valid, 0.0)
+        mask = tl.load(ACTIVE+i, valid, 0.0)
+        dl = tl.load(DLOGP+i, valid, 0.0)*mask
+        de = tl.load(DENT+i, valid, 0.0)*mask
+        var = std*std
+        delta = act-mu
+        denom = 2.0*var+EPS
+        # Match the ordinary autograd chain through the variance term.
+        dvar = (dl*(delta*delta)/denom)/denom*2.0 + de*0.5/(C*var+EPS)*C
+        tl.store(DMU+i, dl*2.0*delta/denom, valid)
+        tl.store(DSTD+i, dvar*(2.0*std)-dl/(std+EPS), valid)
+
+
+class _PolicyLoss(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, current, old, advantages, mask, dimensions, sample, global_mass, epsilon):
+        n = current.numel()
+        grid = (triton.cdiv(n, BLOCK),)
+        partial = current.new_empty(grid)
+        masses = current.new_empty(grid)
+        derivative = torch.empty_like(current)
+        _policy_forward[grid](
+            current, old, advantages, mask, dimensions,
+            current if sample is None else sample, partial, masses, derivative,
+            n, current.shape[1], epsilon, sample is not None, BLOCK,
+            enable_fp_fusion=False,
+        )
+        denominator = (masses.sum() if global_mass is None else global_mass).clamp_min(1.0)
+        ctx.save_for_backward(derivative, denominator)
+        return partial.sum()/denominator
+
+    @staticmethod
+    def backward(ctx, grad):
+        derivative, denominator = ctx.saved_tensors
+        return derivative*(grad/denominator), None, None, None, None, None, None, None
+
+
+class _GaussianStats(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, mean, std, actions, activity, epsilon):
+        logp, entropy = torch.empty_like(mean), torch.empty_like(mean)
+        grid = (triton.cdiv(mean.numel(), BLOCK),)
+        _gaussian_forward[grid](
+            mean, std, actions, activity, logp, entropy,
+            mean.numel(), epsilon, 2*math.pi*math.e, math.log(math.sqrt(2*math.pi)),
+            BLOCK, enable_fp_fusion=False,
+        )
+        ctx.save_for_backward(mean, std, actions, activity)
+        ctx.epsilon = epsilon
+        return logp, entropy
+
+    @staticmethod
+    def backward(ctx, dlogp, dentropy):
+        mean, std, actions, activity = ctx.saved_tensors
+        dmu, dstd = torch.empty_like(mean), torch.empty_like(std)
+        grid = (triton.cdiv(mean.numel(), BLOCK),)
+        _gaussian_backward[grid](
+            mean, std, actions, activity, dlogp.contiguous(), dentropy.contiguous(),
+            dmu, dstd, mean.numel(), ctx.epsilon, 2*math.pi*math.e,
+            BLOCK, enable_fp_fusion=False,
+        )
+        return dmu, dstd, None, None, None
+
+
+def _eligible(reference, tensors):
+    return (triton is not None and reference.device.type == "cuda"
+            and reference.dtype == torch.float32 and reference.numel() > 0
+            and torch.is_grad_enabled() and not torch.onnx.is_in_onnx_export()
+            and all(t.device == reference.device and t.is_contiguous()
+                    for t in tensors))
+
+
+def policy_loss(current, old, advantages, mask, dimensions, sample, global_mass, epsilon):
+    tensors = (current, old, advantages, mask, dimensions)
+    if sample is not None:
+        tensors += (sample,)
+    if global_mass is not None:
+        tensors += (global_mass,)
+    if (not _eligible(current, tensors) or not current.requires_grad
+            or current.ndim != 2 or old.shape != current.shape
+            or dimensions.shape != current.shape
+            or advantages.shape != mask.shape or mask.shape != (current.shape[0],)
+            or (sample is not None and sample.shape != mask.shape)
+            or (global_mass is not None and global_mass.ndim != 0)
+            or any(t.requires_grad for t in tensors[1:])
+            or any(t.dtype != torch.float32 for t in (old, advantages, dimensions))
+            or mask.dtype not in (torch.bool, torch.float32)
+            or (sample is not None and sample.dtype != torch.float32)
+            or (global_mass is not None and global_mass.dtype != torch.float32)):
+        return None
+    return _PolicyLoss.apply(current, old, advantages, mask, dimensions, sample, global_mass, float(epsilon))
+
+
+def gaussian_stats(mean, std, actions, activity, epsilon):
+    tensors = (mean, std, actions, activity)
+    if (not _eligible(mean, tensors)
+            or any(t.dtype != torch.float32 or t.shape != mean.shape for t in tensors)
+            or actions.requires_grad or activity.requires_grad):
+        return None
+    return _GaussianStats.apply(mean, std, actions, activity, float(epsilon))
