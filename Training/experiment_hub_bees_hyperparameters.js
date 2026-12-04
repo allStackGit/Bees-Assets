@@ -6,7 +6,7 @@ const SCHEMA=[
   [
     "batch_size",
     "PPO minibatch size",
-    4096,
+    8192,
     1,
     65536,
     true,
@@ -15,7 +15,7 @@ const SCHEMA=[
   [
     "buffer_size",
     "PPO buffer size",
-    65536,
+    262144,
     64,
     4194304,
     true,
@@ -24,7 +24,7 @@ const SCHEMA=[
   [
     "learning_rate",
     "PPO learning rate",
-    0.001,
+    0.0001,
     0.000001,
     0.1,
     false,
@@ -33,7 +33,7 @@ const SCHEMA=[
   [
     "beta",
     "Legacy entropy coefficient (fallback)",
-    0.01,
+    0.005,
     0,
     0.5,
     false,
@@ -51,7 +51,7 @@ const SCHEMA=[
   [
     "lambd",
     "GAE lambda",
-    0.99,
+    1,
     0.7,
     1,
     false,
@@ -60,7 +60,7 @@ const SCHEMA=[
   [
     "num_epoch",
     "PPO epochs",
-    3,
+    2,
     1,
     32,
     true,
@@ -87,7 +87,7 @@ const SCHEMA=[
   [
     "self_play_save_steps",
     "Self-play snapshot interval",
-    1000000,
+    1048576,
     1,
     100000000000,
     true,
@@ -105,7 +105,7 @@ const SCHEMA=[
   [
     "self_play_swap_steps",
     "Self-play historical opponent swap interval (opponent decisions)",
-    500000,
+    65536,
     1,
     100000000000,
     true,

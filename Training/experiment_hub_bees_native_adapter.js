@@ -132,7 +132,7 @@ function normalize(parameters,context,approved) {
         (wanActors===0&&parameters.wan_key_fingerprint!==undefined&&
             parameters.wan_key_fingerprint!==approved.wan_key_fingerprint))
         throw Error('Bees native WAN actors require an approved private broker key and 1–64 remote actors.');
-    const interval=parameters.checkpoint_interval??2000000;
+    const interval=parameters.checkpoint_interval??1048576;
     if(!Number.isSafeInteger(interval)||interval<1000||interval>100000000000)
         throw Error('Invalid Bees checkpoint interval.');
     const profile=parameters.evaluation_profile??'off';
@@ -159,7 +159,7 @@ const DESIGN_FIELDS=Object.freeze([
     {key:'max_steps',label:'Training environment steps',section:'training',
         type:'integer',default:100000,min:1000,max:100000000000},
     {key:'checkpoint_interval',label:'Checkpoint interval (environment steps)',
-        section:'training',type:'integer',default:2000000,min:1000,max:100000000000},
+        section:'training',type:'integer',default:1048576,min:1000,max:100000000000},
     {key:'envs',label:'Parallel Unity environments',section:'environment',
         type:'integer',default:8,min:1,max:64},
     {key:'seed',label:'Training random seed',section:'training',
@@ -222,7 +222,8 @@ const METRICS=Object.freeze(['training_steps','training_steps_this_job','elapsed
         ['accepted_total','delivered_total','discarded_total'].map(suffix=>'policy_lag_duration_'+bucket+'_'+suffix)),
     ...[...Array.from({length:9},(_,i)=>String(i)),'9_15','16_31','32_plus','unknown'].flatMap(bucket=>[
         'accepted_total','delivered_total','discarded_total','ppo_experiences',
-        ...(bucket==='unknown'?[]:['probe_rows','probe_components','sampled_kl','clip_fraction','effective_clip_fraction','gradient_cosine'])
+        ...(bucket==='unknown'?[]:['probe_rows','probe_components','sampled_kl','clip_fraction','effective_clip_fraction','gradient_cosine',
+            'aim_circular_variance','aim_change_probability','aim_probe_slots'])
     ].map(suffix=>'policy_lag_'+bucket+'_'+suffix)),
     'shared_inference_batches','shared_inference_requests','shared_inference_agents',
     'shared_inference_forward_seconds','shared_inference_policy_loads',
