@@ -339,6 +339,13 @@ def resource_sample(job):
         maximum = (cg/"memory.max").read_text().strip()
         result["memory_limit_bytes"] = None if maximum=="max" else int(maximum)
         result["tasks"] = int((cg/"pids.current").read_text())
+        quota,period=(cg/"cpu.max").read_text().split()
+        affinity=len(os.sched_getaffinity(0))
+        result["effective_cpu_capacity"]=min(affinity,int(quota)/int(period)) if quota!="max" else affinity
+        maximum=(cg/"pids.max").read_text().strip()
+        result["tasks_limit"]=None if maximum=="max" else int(maximum)
+        memory_events=dict(line.split() for line in (cg/"memory.events").read_text().splitlines())
+        result["oom_kills"]=int(memory_events.get("oom_kill",0))
     except (OSError, ValueError, KeyError, StopIteration):
         pass
     ids = job.get("expected_gpu_pci") if job["device"]=="cuda" else []
@@ -781,6 +788,8 @@ def adaptive_lifecycle(job, seconds):
     initial = resource_sample(job)
     if not initial.get("memory_limit_bytes") or "cpu_usec" not in initial:
         raise RuntimeError("Adaptive qualification requires a finite, exclusive training cgroup.")
+    if initial.get("effective_cpu_capacity")!=job.get("cpu_quota"):
+        raise RuntimeError("Qualification CPU capacity differs from the frozen job lease.")
     runtime = Path(job["training_script"]).parent
     source = Path(__file__).resolve().parent
     # Do not accidentally qualify an older immutable runtime with a new tool.
@@ -790,6 +799,7 @@ def adaptive_lifecycle(job, seconds):
         "bees_elastic_wan_actor_session.py", "bees_elastic_wan_actor_worker.py",
         "bees_elastic_wan_zero_local.py", "bees_wan_broker_process.py",
         "bees_mlagents_ppo_compat.py", "bees_hub_live_metrics.py",
+        "bees_capacity_search.py",
     ):
         if sha256_file(source/name) != sha256_file(runtime/name):
             raise RuntimeError("Qualification runtime differs from current source: " + name)
@@ -843,6 +853,12 @@ def adaptive_lifecycle(job, seconds):
         first_broker = last_broker = None
         first_inference = {}
         last_inference = {}
+        capacity_state = None
+        confirmation = None
+        confirmation_key = None
+        confirmation_started = None
+        confirmation_baseline = None
+        latest_confirmation = None
 
         def read(name):
             try:
@@ -931,6 +947,45 @@ def adaptive_lifecycle(job, seconds):
                 except (OSError, ValueError):
                     pass
                 if first_update_at is not None:
+                    capacity = read("capacity-live.json")
+                    if (capacity and capacity.get("job_id")==identity and
+                            0<=now-capacity.get("sampled_monotonic",0)<=15):
+                        capacity_state=capacity
+                    else:
+                        capacity_state=None
+                    if (capacity_state and capacity_state.get("search_complete") and
+                            all(row and row.get("resize_in_progress") is False and
+                                row.get("env_count")==row.get("local_env_count") for row in actors)):
+                        population=sum(row["env_count"] for row in actors)
+                        environment=capacity_state["environment"]
+                        gpu=capacity_state["gpu"]
+                        if population==environment["target"]==environment["best"]:
+                            expected_rate=environment["rates"][str(population)]
+                            if gpu["enabled"]:
+                                expected_rate=max(expected_rate,gpu["rates"][str(gpu["route"])]["rate"])
+                            key=(population,gpu["route"],expected_rate)
+                            if key!=confirmation_key:
+                                confirmation_key=key
+                                confirmation_started=now
+                                confirmation_baseline=None
+                                confirmation=None
+                            if last_ppo["sampled_monotonic"]>confirmation_started:
+                                if confirmation_baseline is None:
+                                    confirmation_baseline=last_ppo
+                                else:
+                                    span=last_ppo["sampled_monotonic"]-confirmation_baseline["sampled_monotonic"]
+                                    delta=last_ppo["total_minibatches"]-confirmation_baseline["total_minibatches"]
+                                    update_delta=last_ppo["updates"]-confirmation_baseline["updates"]
+                                    if span>=120 and update_delta>=2:
+                                        confirmation={"population":population,"gpu_route":gpu["route"],
+                                            "seconds":span,"updates":update_delta,
+                                            "measured_rate":delta/span,"search_rate":expected_rate,
+                                            "rate_ratio":delta/span/expected_rate}
+                                        latest_confirmation=confirmation
+                        else:
+                            confirmation_key=confirmation_baseline=confirmation=None
+                    else:
+                        confirmation_key=confirmation_baseline=confirmation=None
                     broker = read("wan-status.json")
                     if broker and broker.get("job_id")==identity and "policy_epoch" in broker:
                         if first_broker is None:
@@ -948,6 +1003,7 @@ def adaptive_lifecycle(job, seconds):
                         "ppo_minibatches":last_ppo["total_minibatches"],
                         "stable_populations":sorted(stable_populations),
                         "gpu_routes_seen":sorted(routes),
+                        "capacity":capacity_state,"confirmation":confirmation,
                         "resources":sample}), flush=True)
                     last_report=now
                 if first_update_at is None and now-launched>900:
@@ -985,13 +1041,16 @@ def adaptive_lifecycle(job, seconds):
             last = last_inference[name]
             delta = {key:last[key]-first[key] for key in (
                 "batches","agents","requests","forward_seconds","policy_loads","refusals",
-            )}
+                "snapshot_fetches","snapshot_reuses","model_reuses","snapshot_fetch_seconds",
+            ) if key in last and key in first}
             delta["agents_per_batch"] = delta["agents"]/delta["batches"] if delta["batches"] else None
             delta["requests_per_batch"] = delta["requests"]/delta["batches"] if delta["batches"] else None
             inference_deltas[name] = delta
         expected = scratch["expected_gpu_pci"] if scratch["device"]=="cuda" else []
         expected = expected if isinstance(expected,list) else [expected]
-        gpu_telemetry_complete = set(expected)==set(resources.get("gpus",{}))
+        gpu_telemetry_complete = all(set(expected)==set(sample["gpus"]) for sample in samples)
+        oom_kills= samples[-1].get("oom_kills",0)-initial.get("oom_kills",0)
+        cpu_capacity_complete=all(row.get("effective_cpu_capacity")==scratch["cpu_quota"] for row in samples)
         report = {"component":"adaptive_lifecycle_result",
             "runtime_version":scratch["runtime_version"],
             "observed_seconds":observed_seconds,
@@ -1007,13 +1066,18 @@ def adaptive_lifecycle(job, seconds):
             "policy_publication_observed":broker_deltas.get("policy_epoch",0)>0,
             "broker_deltas":broker_deltas, "inference_deltas":inference_deltas,
             "gpu_telemetry_complete":gpu_telemetry_complete,
+            "cpu_capacity_complete":cpu_capacity_complete,"oom_kills":oom_kills,
+            "capacity_state":capacity_state,
+            "last_confirmed_operating_point":latest_confirmation,
+            "final_operating_point_confirmed":bool(confirmation and confirmation["rate_ratio"]>=0.90),
             "population_change_observed":len(stable_populations)>1,
             "gpu_route_change_observed":len(routes)>1}
         print(json.dumps(report), flush=True)
         if (actor_restarts or not report["sufficient_completed_work"] or
                 not report["full_requested_window"] or not report["policy_publication_observed"]
-                or not gpu_telemetry_complete):
-            raise RuntimeError("Adaptive qualification lacks sustained optimizer, publication or resource evidence.")
+                or not gpu_telemetry_complete or not cpu_capacity_complete or oom_kills>0
+                or not report["final_operating_point_confirmed"]):
+            raise RuntimeError("Adaptive qualification lacks sustained optimizer, publication, resource or final operating-point evidence.")
         # A successful run is evidence, not proof of a global throughput maximum.
         return report
 
