@@ -608,7 +608,12 @@ def _masked_action_log_probs_and_entropy(action_model, actions, dists, masks,
             # gate activity rather than the observed categorical action.
             start = BEES_MOVEMENT_CONTINUOUS_ACTIONS
             end = start + BEES_WEAPON_SLOTS
-            changed = actions.discrete_tensor[:, BEES_AIM_CHANGE_BRANCH_START:BEES_SPECIAL_BRANCH]
+            # ML-Agents samples categorical branches as [rows, 1, branches],
+            # while AgentAction.from_buffer supplies [rows, branches].
+            discrete = actions.discrete_tensor.reshape(
+                actions.continuous_tensor.shape[0], len(BEES_DISCRETE_BRANCHES)
+            )
+            changed = discrete[:, BEES_AIM_CHANGE_BRANCH_START:BEES_SPECIAL_BRANCH]
             activity = torch.cat((activity[:, :start], activity[:, start:end] * changed,
                                   activity[:, end:]), dim=1)
             binary_probs = getattr(dists.discrete[0], "batched_probs", None)
