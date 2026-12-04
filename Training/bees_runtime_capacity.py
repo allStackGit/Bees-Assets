@@ -1,0 +1,58 @@
+"""Effective resource capacity of the current worker/job, not its host model."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+
+def cpu_and_memory():
+    """Return usable logical CPU capacity and available memory in bytes.
+
+    CPU quotas and memory ceilings can live at any visible cgroup ancestor.
+    On other platforms, use the process affinity where it is available.
+    """
+    cpus = float(os.cpu_count() or 1)
+    available = None
+    try:
+        import psutil
+        available = int(psutil.virtual_memory().available)
+        try:
+            cpus = min(cpus, len(psutil.Process().cpu_affinity()))
+        except (AttributeError, NotImplementedError, OSError, psutil.Error):
+            pass
+    except (ImportError, AttributeError, OSError):
+        pass
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            cpus = min(cpus, len(os.sched_getaffinity(0)))
+        except OSError:
+            pass
+    try:
+        base = Path("/sys/fs/cgroup")
+        relative = next(line.split(":", 2)[2]
+                        for line in Path("/proc/self/cgroup").read_text().splitlines()
+                        if line.startswith("0::"))
+        candidate = (base / relative.lstrip("/")).resolve()
+        if candidate != base and base not in candidate.parents:
+            candidate = base
+        cg = candidate if (candidate / "cpu.max").is_file() else base
+        while True:
+            try:
+                quota, period = (cg / "cpu.max").read_text().split()
+                if quota != "max":
+                    cpus = min(cpus, int(quota) / int(period))
+            except (OSError, ValueError, ZeroDivisionError):
+                pass
+            try:
+                maximum = (cg / "memory.max").read_text().strip()
+                if maximum != "max":
+                    headroom = max(0, int(maximum) - int((cg / "memory.current").read_text()))
+                    available = headroom if available is None else min(available, headroom)
+            except (OSError, ValueError):
+                pass
+            if cg == base:
+                break
+            cg = cg.parent
+    except (OSError, ValueError, StopIteration):
+        pass
+    return max(1, int(cpus)), available
