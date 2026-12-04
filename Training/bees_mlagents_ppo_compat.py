@@ -333,7 +333,7 @@ def _build_bees_continuous_activity_mask(action_spec, masks, reference):
     return activity
 
 
-def _bees_movement_activity(policy, batch):
+def _bees_movement_activity(policy, batch, *, current_observations_cpu=None):
     """Return 1 where the ship can use the policy movement outputs."""
 
     import numpy as np
@@ -344,8 +344,13 @@ def _bees_movement_activity(policy, batch):
     if len(policy.behavior_spec.observation_specs) != 1:
         return None
 
-    observations = ObsUtil.from_buffer(batch, 1)
-    raw = np.asarray(observations[0].to_ndarray(), dtype=np.float32)
+    if current_observations_cpu is None:
+        observations = ObsUtil.from_buffer(batch, 1)
+        raw = np.asarray(observations[0].to_ndarray(), dtype=np.float32)
+    else:
+        if current_observations_cpu.device.type != "cpu":
+            raise ValueError("Movement activity source must be a CPU tensor.")
+        raw = current_observations_cpu.numpy()
     if raw.ndim != 2 or raw.shape[1] != BEES_OBSERVATION_SIZE:
         return None
 
@@ -3040,7 +3045,9 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
                 torch.float32,
             )
 
-    movement_activity = _bees_movement_activity(policy, buffer)
+    movement_activity = _bees_movement_activity(
+        policy, buffer, current_observations_cpu=current_obs[0]
+    )
     movement_tensor = (
         None
         if movement_activity is None
@@ -3081,6 +3088,7 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
             policy,
             buffer,
             include_group_observations=not factorized_group_obs,
+            current_observations_cpu=current_obs[0],
         ),
         "storage": "cpu",
     }
@@ -6355,19 +6363,21 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         freeze_max_agents = bool(
             getattr(_POCA_GROUP_BATCH_STATE, "freeze_max_agents", False)
         )
+        normalization_max = self._current_max_agents
         if not freeze_max_agents:
-            if _POCA_OPTIMIZATIONS.effective_sync_cleanup:
-                # Keep the running POCA normalization maximum entirely on-device. Calling
-                # Tensor.item() here forces a host/device rendezvous twice per minibatch
-                # (value + baseline) and drains CUDA's launch queue.
+            if (_POCA_OPTIMIZATIONS.effective_sync_cleanup or
+                    (num_agents.device.type == "cuda" and
+                     self._current_max_agents.device == num_agents.device)):
+                # Retain the exact running maximum without a host scalar read.
+                # Use a separate value for this forward: a later critic branch
+                # may update the stored parameter before backward.
                 with torch.no_grad():
                     candidate = torch.max(num_agents).to(
                         dtype=self._current_max_agents.dtype,
                         device=self._current_max_agents.device,
                     )
-                    self._current_max_agents.copy_(
-                        torch.maximum(self._current_max_agents, candidate)
-                    )
+                    normalization_max = torch.maximum(self._current_max_agents, candidate)
+                    self._current_max_agents.copy_(normalization_max)
             else:
                 max_agents = torch.max(num_agents).item()
                 if max_agents > self._current_max_agents:
@@ -6375,8 +6385,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         torch.as_tensor(max_agents),
                         requires_grad=False,
                     )
+                normalization_max = self._current_max_agents
 
-        num_agents = num_agents * 2.0 / self._current_max_agents - 1
+        num_agents = num_agents * 2.0 / normalization_max - 1
         encoding = self.linear_encoder(encoded_state)
         if self.use_lstm:
             encoding = encoding.reshape([-1, sequence_length, self.h_size])
@@ -6865,29 +6876,17 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
     def weighted_poca_update_policy(self):
         """ML-Agents 1.1.0 on-policy update with cached feed-forward minibatch tensors."""
 
-        import numpy as np
-        from collections import defaultdict
-
         async_buffer = _poca_async_update_buffer()
         update_buffer = self.update_buffer if async_buffer is None else async_buffer
         buffer_length = update_buffer.num_experiences
         if async_buffer is None:
             self.cumulative_returns_since_policy_update.clear()
 
-        fused_adam = configure_fused_cuda_adam(self.optimizer)
-        if fused_adam not in ("enabled", "already-enabled"):
-            print(
-                "[Bees PPO kernel] fused CUDA Adam inactive "
-                f"reason={fused_adam}",
-                flush=True,
-            )
-
         # The Bees learner installs the stock MA-POCA critic. The retired
         # factorized-critic experiment must never silently change PPO semantics.
         if getattr(self.optimizer, "_bees_factorized_poca", False):
             raise RuntimeError("Retired factorized MA-POCA critic is not supported")
         factorized_poca = False
-        group_observation_width = BEES_OBSERVATION_SIZE
 
         batch_size = (
             self.hyperparameters.batch_size
@@ -6953,6 +6952,49 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             _poca_record_timing(
                 "diagnostic_profile",
                 diagnostic_profile_seconds,
+            )
+
+        # The frozen buffer and CPU tensor cache do not require the GPU
+        # lease. Optional inference may continue during their construction.
+        # Keep GPU ownership across promotion, all optimizer steps, and
+        # finalization, so another process never races with queued kernels.
+        from bees_hub_live_metrics import learner_gpu_priority, publish_ppo_update
+        cpu_preparation_seconds = time.perf_counter() - update_started
+        wait_started = time.perf_counter()
+        with learner_gpu_priority():
+            lock_wait_seconds = time.perf_counter() - wait_started
+            gpu_started = time.perf_counter()
+            completed_minibatches = _execute_poca_update(
+                self, update_buffer, buffer_length, batch_size, update_started,
+                diagnostics_enabled, tensor_cache, materialize_seconds,
+                workload_profile, diagnostic_profile_seconds,
+            )
+        gpu_phase_seconds = time.perf_counter() - gpu_started
+        total_seconds = time.perf_counter() - update_started
+        _record_poca_update_busy_seconds(total_seconds)
+        publish_ppo_update(total_seconds, materialize_seconds,
+                           int(completed_minibatches), int(buffer_length),
+                           cpu_preparation_seconds=cpu_preparation_seconds,
+                           gpu_wait_seconds=lock_wait_seconds,
+                           gpu_phase_seconds=gpu_phase_seconds)
+        return True
+
+    def _execute_poca_update(
+        self, update_buffer, buffer_length, batch_size, update_started,
+        diagnostics_enabled, tensor_cache, materialize_seconds,
+        workload_profile, diagnostic_profile_seconds,
+    ):
+        import numpy as np
+        from collections import defaultdict
+
+        factorized_poca = False
+        group_observation_width = BEES_OBSERVATION_SIZE
+        fused_adam = configure_fused_cuda_adam(self.optimizer)
+        if fused_adam not in ("enabled", "already-enabled"):
+            print(
+                "[Bees PPO kernel] fused CUDA Adam inactive "
+                f"reason={fused_adam}",
+                flush=True,
             )
 
         with learner_stage("ppo.device_cache_promotion"):
@@ -7358,7 +7400,6 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             getattr(self.optimizer, "optimizer", None)
         )
         update_seconds = time.perf_counter() - update_started
-        _record_poca_update_busy_seconds(update_seconds)
         if diagnostics_enabled:
             print(
                 "[Bees PPO timing] update end "
@@ -7557,12 +7598,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 )
 
         update_buffer.reset_agent()
-        # Publish only after statistics, optional BC and buffer retirement
-        # succeed. Capacity decisions must not count a partial update.
-        from bees_hub_live_metrics import publish_ppo_update
-        publish_ppo_update(time.perf_counter() - update_started, materialize_seconds,
-                           int(completed_minibatches), int(buffer_length))
-        return True
+        return completed_minibatches
 
     def masked_forward(self, inputs, masks):
         dists = self._get_dists(inputs, masks)
@@ -8393,12 +8429,6 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
     ActionModel.evaluate = masked_evaluate
     TorchPPOOptimizer.update = masked_ppo_update
     TorchPOCAOptimizer.update = masked_poca_update
-    def learner_priority_update(self):
-        from bees_hub_live_metrics import learner_gpu_priority
-
-        with learner_gpu_priority():
-            return weighted_poca_update_policy(self)
-
     def learner_priority_values(self, *args, **kwargs):
         from bees_hub_live_metrics import learner_gpu_priority
 
@@ -8408,7 +8438,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
     TorchPOCAOptimizer.get_trajectory_and_baseline_value_estimates = (
         learner_priority_values
     )
-    POCATrainer._update_policy = learner_priority_update
+    POCATrainer._update_policy = weighted_poca_update_policy
     POCATrainer.advance = batched_poca_advance
     POCATrainer.save_model = pipelined_poca_save_model
     POCATrainer._append_to_update_buffer = compact_poca_append_update_buffer
