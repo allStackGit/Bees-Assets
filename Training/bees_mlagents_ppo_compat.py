@@ -591,18 +591,17 @@ def _masked_action_log_probs_and_entropy(action_model, actions, dists, masks,
 
         gaussian = type(dists.continuous) is GaussianDistInstance
         dist = dists.continuous
-        # For the ordinary Gaussian, the activity mask only needs the
-        # shape/device/dtype of its mean. Delay log-probability evaluation
-        # until the shared variance or fused statistics path is selected.
-        if not gaussian:
+        circular = hasattr(dist, "entropy_per_dimension") and _is_bees_action_spec(action_model.action_spec)
+        # Both supported Bees distributions already have the action
+        # shape/device. Do not run a reference log-density computation
+        # before deciding whether the fused statistics kernel is eligible.
+        if not gaussian and not circular:
             continuous_log_prob = dist.log_prob(actions.continuous_tensor)
         activity = _build_bees_continuous_activity_mask(
-            action_model.action_spec,
-            masks,
-            dist.mean if gaussian else continuous_log_prob,
+            action_model.action_spec, masks,
+            dist.mean if gaussian else (actions.continuous_tensor if circular else continuous_log_prob),
         )
         entropy_activity = activity
-        circular = hasattr(dist, "entropy_per_dimension") and _is_bees_action_spec(action_model.action_spec)
         if circular and activity is not None:
             # Marginalize angles when retain is selected; entropy uses expected
             # gate activity rather than the observed categorical action.
@@ -655,7 +654,7 @@ def _masked_action_log_probs_and_entropy(action_model, actions, dists, masks,
         if activity is None:
             if entropy_coefficients is not None:
                 raise ValueError("Action-group entropy requires valid Bees action masks.")
-            if gaussian:
+            if gaussian or circular:
                 continuous_log_prob = dist.log_prob(actions.continuous_tensor)
             entropies.append(dist.entropy())
         else:
@@ -664,10 +663,14 @@ def _masked_action_log_probs_and_entropy(action_model, actions, dists, masks,
                 from bees_poca_fused_losses import gaussian_stats
                 fused = gaussian_stats(dist.mean, dist.std, actions.continuous_tensor,
                                        activity, EPSILON)
+            elif circular and EPSILON == ACTION_ENTROPY_EPSILON:
+                from bees_poca_fused_losses import mixed_continuous_stats
+                fused = mixed_continuous_stats(dist, actions.continuous_tensor,
+                                               activity, entropy_activity, EPSILON)
             if fused is not None:
                 continuous_log_prob, active_entropy = fused
             elif circular:
-                continuous_log_prob = continuous_log_prob * activity
+                continuous_log_prob = dist.log_prob(actions.continuous_tensor) * activity
                 active_entropy = dist.entropy_per_dimension() * entropy_activity
             else:
                 variance = dist.std**2
