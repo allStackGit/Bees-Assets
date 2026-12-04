@@ -17,6 +17,7 @@ All other ML-Agents behaviors retain the upstream implementation.
 from __future__ import annotations
 
 import contextvars
+from contextlib import contextmanager
 import math
 import os
 from typing import Mapping, Optional
@@ -434,8 +435,92 @@ def _slot_limit(name: str, full_count: int) -> int:
     return max(1, min(full_count, value))
 
 
+def _gpu_inference_plan_active():
+    binding = _TRAINING_PACKED_ENTITY_PLAN.get()
+    return bool(binding is not None and isinstance(binding[0], Mapping)
+                and binding[0].get("gpu_inference", False))
+
+
+@contextmanager
+def packed_gpu_inference(policy, observations):
+    """Use CPU decision presence to avoid GPU nonzero synchronization.
+
+    Bind only for one feed-forward structured Torch actor evaluation. The
+    incoming DecisionSteps order is exactly the actor's observation order.
+    Frozen ONNX policies and unrelated observation contracts remain unchanged.
+    """
+    import numpy as np
+    actor = getattr(policy, "actor", None)
+    body = getattr(actor, "network_body", None)
+    encoder = getattr(body, "observation_encoder", None)
+    if (not isinstance(encoder, BeesStructuredObservationEncoder)
+            or not encoder._bees or getattr(policy, "use_recurrent", False)
+            or len(observations) != 1):
+        yield
+        return
+    parameter = next(actor.parameters(), None)
+    values = np.asarray(observations[0])
+    if (parameter is None or parameter.device.type != "cuda"
+            or values.dtype != np.float32 or values.ndim != 2
+            or values.shape[1] != BEES_OBSERVATION_SIZE or not len(values)):
+        yield
+        return
+    device = parameter.device
+    batch_size = len(values)
+    families = (
+        ("parent", PARENT_START, 1, PARENT_SIZE),
+        ("allies", ALLY_START, ALLY_COUNT, ALLY_SIZE),
+        ("enemies", ENEMY_START, ENEMY_COUNT, ENEMY_SIZE),
+        ("mining", MINING_START, MINING_COUNT, MINING_SIZE),
+        ("map_objects", MAP_OBJECT_START, MAP_OBJECT_COUNT, MAP_OBJECT_SIZE),
+        ("collisions", COLLISION_START, COLLISION_COUNT, COLLISION_SIZE),
+    )
+    scope = {}
+    arrays = []
+    weapons = []
+    for name, start, count, width in families:
+        family = values[:, start:start+count*width].reshape(batch_size, count, width)
+        presence = family[:, :, 0]
+        if not np.isfinite(presence).all():
+            yield
+            return
+        rows, slots = np.nonzero(presence > 0.0)
+        active = rows.astype(np.int64, copy=False)*count+slots
+        arrays.append((name, active))
+        scope[name] = {"batch_size":batch_size, "slot_count":count,
+                       "single_occupied":bool(len(rows)<2 or np.all(rows[1:]!=rows[:-1]))}
+        if name in ("parent","allies","enemies"):
+            weapons.append(family[rows,slots,ENTITY_BASE_SIZE:ENEMY_SIZE:OBSERVED_WEAPON_SIZE])
+    observed = np.concatenate(weapons, axis=0)
+    if not np.isfinite(observed).all():
+        yield
+        return
+    if len(observed):
+        active = np.flatnonzero(observed.reshape(-1)>0.0)
+        if len(active)*2 <= observed.size:
+            scope["entity_weapon_sets"] = {"input_rows":len(observed)}
+            arrays.append(("entity_weapon_sets",active))
+    # One small host-to-device transfer for all occupied-index metadata.
+    # No device scalar reads or data-dependent CUDA allocations are needed.
+    indices = torch.from_numpy(np.concatenate([a for _,a in arrays])).to(
+        device=device, non_blocking=True)
+    offset = 0
+    for name,array in arrays:
+        scope[name]["active"] = indices[offset:offset+len(array)]
+        offset += len(array)
+    token = set_training_packed_entity_plan({"full":scope,"gpu_inference":True})
+    scope_token = set_training_packed_entity_scope("full")
+    limits_token = set_training_slot_limits(None)
+    try:
+        yield
+    finally:
+        reset_training_slot_limits(limits_token)
+        reset_training_packed_entity_scope(scope_token)
+        reset_training_packed_entity_plan(token)
+
+
 def _use_dense_structured_path() -> bool:
-    """Use fixed-shape work only for gradient updates and ONNX export.
+    """Use fixed-shape work for gradient updates, packed GPU inference and export.
 
     Gradient updates deliberately avoid torch.nonzero() because CUDA must synchronize the host to
     discover dynamic indices. No-grad trajectory/value inference is different: it is dominated by
@@ -447,6 +532,7 @@ def _use_dense_structured_path() -> bool:
     return bool(
         torch.is_grad_enabled()
         or torch.onnx.is_in_onnx_export()
+        or _gpu_inference_plan_active()
     )
 
 
@@ -1763,7 +1849,8 @@ class BeesStructuredObservationEncoder(nn.Module):
         self_embedding = self.self_encoder(self_obs)
         projected_queries = {}
         if (raw.device.type == "cuda" and raw.dtype == torch.float32
-                and torch.is_grad_enabled() and not torch.onnx.is_in_onnx_export()):
+                and (torch.is_grad_enabled() or (_gpu_inference_plan_active() and raw.shape[0]>=64))
+                and not torch.onnx.is_in_onnx_export()):
             # All pools read the same query input. Select only participating
             # packed families, preserving grad=None for wholly absent pools.
             candidates = (
