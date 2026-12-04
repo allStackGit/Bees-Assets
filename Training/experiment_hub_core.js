@@ -673,7 +673,7 @@ function validateBeesNativeDefinition(projectId,parameters,resources=null) {
         'environment_args','worker_sha256','trainer_sha256','runtime_version',
         'evaluation_profile','evaluation_matches','evaluation_seed','evaluation_definition','batch_inference','checkpoint_interval',
         'wan_actors','wan_key_fingerprint','worker_payload_sha256',
-        'wan_release_sha256','local_collectors','inference_device','max_policy_lag','auto_envs']);
+        'wan_release_sha256','local_collectors','inference_device','max_policy_lag','auto_envs','wan_actor_slots']);
     if(!object(parameters)||Object.keys(parameters).some(key=>!keys.has(key))||
         !SHA256.test(String(parameters.worker_sha256||''))||
         !SHA256.test(String(parameters.worker_payload_sha256||''))||
@@ -702,7 +702,10 @@ function validateBeesNativeDefinition(projectId,parameters,resources=null) {
         (!local&&inference==='cpu'&&parameters.batch_inference===false))
         throw Error('Bees collectors need automatic (-1), inline (0) or 1–8 isolated actors, at most 64 environments per actor, valid inference placement and policy lag 1–32.');
     const actors=parameters.wan_actors??0;
-    if(!Number.isSafeInteger(actors)||actors<0||actors>64||actors+Math.max(0,local)>72||
+    const slots=parameters.wan_actor_slots??actors;
+    if(!Number.isSafeInteger(actors)||actors<0||actors>64||
+        !Number.isSafeInteger(slots)||slots<actors||slots>64||(!actors&&slots!==0)||
+        slots+Math.max(0,local)>72||
         actors>0&&(!SHA256.test(String(parameters.wan_key_fingerprint||''))||
             !SHA256.test(String(parameters.worker_payload_sha256||''))||
             !SHA256.test(String(parameters.wan_release_sha256||'')))||
@@ -1307,6 +1310,7 @@ function beesCandidateWanRequest(snapshot,parent,value) {
     },actors:members.slice(1).map(job=>({
         machine_id:job.assigned_machine_id,resources:resourceRequest(job.resources),
         envs:job.frozen_parameters.envs,device:job.frozen_parameters.device,
+        actor_processes:job.frozen_parameters.actor_processes??1,
         ...(job.frozen_parameters.auto_envs===true?{auto_envs:true}:{}),
     }))};
     const released=members.every(job=>
@@ -1520,7 +1524,9 @@ function beesWanGroupBlock(snapshot,job) {
     const members=snapshot.jobs.filter(item=>
         item.resource_bundle?.id===bundle.id);
     const children=members.filter(item=>item.project_id==='bees_rollout');
+    const processSlots=children.reduce((sum,item)=>sum+(item.frozen_parameters?.actor_processes??1),0);
     if(members.length!==actors+1||children.length!==actors||
+        processSlots!==(learner.frozen_parameters.wan_actor_slots??actors)||
         children.some(item=>item.status!=='waiting_adapter'||item.dispatch_id)||
         learner.status!=='waiting_adapter'||learner.dispatch_id)
         return 'All Bees WAN members must be reserved and unstarted before bundle authorization.';
@@ -7742,8 +7748,10 @@ class ExperimentHub {
             !Array.isArray(value.actors)||value.actors.length<1||
             value.actors.length>64||
             value.actors.some(item=>!object(item)||Object.keys(item).some(key=>
-                !['machine_id','resources','envs','device','auto_envs'].includes(key))||
+                !['machine_id','resources','envs','device','auto_envs','actor_processes'].includes(key))||
                 (item.auto_envs!==undefined&&typeof item.auto_envs!=='boolean')||
+                (item.actor_processes!==undefined&&(!Number.isSafeInteger(item.actor_processes)||
+                    item.actor_processes<1||item.actor_processes>8||item.actor_processes>item.envs))||
                 !ID.test(String(item.machine_id||''))||
                 !Number.isSafeInteger(item.envs)||item.envs<1||item.envs>MAX_NATIVE_REMOTE_ENVS||
                 !['cpu','cuda'].includes(item.device))||
@@ -7815,7 +7823,26 @@ class ExperimentHub {
                 throw Error('Bees WAN actor '+actor.machine_id+
                     ' does not approve the learner Unity, PPO runtime or private broker key.');
         }
-        const learner=this.queueIn(next,value.learner,learnerOverrides,false,true);
+        // Machine leases and tunnels remain one per host. Independent
+        // actors are implementation slots, not Hub jobs. This conservative
+        // startup layout can subsequently tune each actor's population.
+        const processCounts=value.actors.map(actor=>actor.actor_processes??1);
+        const desiredCounts=value.actors.map(actor=>actor.actor_processes??Math.max(1,
+            Math.min(8,Math.ceil(resourceRequest(actor.resources).cpus/16),Math.floor(actor.envs/4))));
+        let processSlots=processCounts.reduce((a,b)=>a+b,0);
+        if(processSlots>64)throw Error('Bees remote actor process layout exceeds the broker slot budget.');
+        while(processSlots<64) {
+            let choice=-1;
+            for(let i=0;i<processCounts.length;i++)
+                if(processCounts[i]<desiredCounts[i]&&(choice<0||
+                    value.actors[i].envs/processCounts[i]>value.actors[choice].envs/processCounts[choice]))choice=i;
+            if(choice<0)break;
+            processCounts[choice]++;
+            processSlots++;
+        }
+        const learner=this.queueIn(next,value.learner,{
+            ...learnerOverrides,wan_actor_slots:processSlots,
+        },false,true);
         if(learner.project_id!=='bees_native'||learner.status!=='waiting_adapter'||
             learner.frozen_parameters.wan_actors!==value.actors.length)
             throw Error('Bees WAN learner is not an unstarted native Hub job.');
@@ -7839,6 +7866,7 @@ class ExperimentHub {
                 parameters:{
                     learner_job_id:learner.id,lineage_root_id:root,
                     slot:index,envs:actor.envs,device:actor.device,
+                    actor_processes:processCounts[index],
                     ...(actor.auto_envs===true?{auto_envs:true}:{}),
                     worker_sha256:machine.design_catalog.bees_rollout.worker_sha256,
                     worker_payload_sha256:machine.design_catalog.bees_rollout.worker_payload_sha256,
@@ -9312,7 +9340,7 @@ class ExperimentHub {
             const learner=next.jobs.find(j=>j.id===frozen.learner_job_id);
             const fields=['learner_job_id','lineage_root_id','worker_sha256',
                 'trainer_sha256','runtime_version','wan_key_fingerprint',
-                'worker_payload_sha256','wan_release_sha256','envs','device','slot','auto_envs'];
+                'worker_payload_sha256','wan_release_sha256','envs','device','slot','auto_envs','actor_processes'];
             if(internalBeesRollout!==true||
                 (frozen.auto_envs!==undefined&&typeof frozen.auto_envs!=='boolean')||
                 Object.keys(frozen).some(key=>!fields.includes(key))||
@@ -9321,6 +9349,8 @@ class ExperimentHub {
                 !Number.isSafeInteger(frozen.slot)||frozen.slot<0||frozen.slot>63||
                 !Number.isSafeInteger(frozen.envs)||frozen.envs<1||
                 frozen.envs>MAX_NATIVE_REMOTE_ENVS||frozen.envs>resources.cpus||
+                !Number.isSafeInteger(frozen.actor_processes??1)||(frozen.actor_processes??1)<1||
+                (frozen.actor_processes??1)>Math.min(8,frozen.envs)||
                 !['cpu','cuda'].includes(frozen.device)||
                 (frozen.device==='cuda'
                     ?resources.gpu_count!==1||resources.gpu_mode!=='exclusive'

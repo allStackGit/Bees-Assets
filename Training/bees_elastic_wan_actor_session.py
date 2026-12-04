@@ -55,6 +55,7 @@ class ElasticActorSession(worker.ActorSession):
         self._pending_retirement = None
         ram = os.environ.get("BEES_REMOTE_ADAPT_RAM_MB")
         self._remote_capacity = None
+        self._group_capacity = os.environ.get("BEES_REMOTE_GROUP_ADAPT") == "1"
         if ram and self._env_target_path is not None:
             limit = int(ram) * 1048576
             if limit <= 0:
@@ -66,7 +67,7 @@ class ElasticActorSession(worker.ActorSession):
                 "start_count": int(self.env_count), "deadline": 0.0,
                 "memory": {}, "memory_bytes": None, "peak_memory": 0,
                 "other_topology": None, "completion_seen": None,"rates":{},
-                "local_discovery": True, "local_sample": None, "local_rates": {},
+                "local_discovery": not self._group_capacity, "local_sample": None, "local_rates": {},
                 "local_direction": 1, "local_deadline": time.monotonic()+15,
                 "local_pressure": None, "local_reason": "initial worker calibration",
                 "local_selected_rate": None, "local_selected_count": None,
@@ -920,8 +921,27 @@ class ElasticActorSession(worker.ActorSession):
         _,available=cpu_and_memory()
         if available is None:
             raise ValueError("Remote memory headroom unavailable.")
+        if self._group_capacity:
+            # Estimate marginal cost from this actor's process tree while
+            # enforcing the actual shared job limit using the sample above.
+            root = psutil.Process()
+            actor_bytes = 0
+            for process in [root, *root.children(recursive=True)]:
+                try:
+                    memory = process.memory_info()
+                    actor_bytes += int(memory.private if os.name == "nt" else memory.rss)
+                except psutil.NoSuchProcess:
+                    continue
+            capacity["actor_memory_bytes"] = actor_bytes
         vram = 0.0
-        if self.torch_device != "cpu":
+        shared_metrics = os.environ.get("BEES_REMOTE_SHARED_INFERENCE_METRICS")
+        if shared_metrics:
+            import json
+            record = json.loads(Path(shared_metrics).read_text(encoding="utf-8"))
+            vram = float(record["gpu_memory_used_fraction"])
+            if not (0 <= vram <= 1 and 0 <= time.monotonic()-record["sampled_monotonic"] <= 20):
+                raise ValueError("Shared inference GPU capacity telemetry is stale or invalid.")
+        elif self.torch_device != "cpu":
             # Query the exact device used by the actor, through PyTorch's
             # CUDA/ROCm interface. No assumption about GPU manufacturer or
             # external command availability on a particular OS.
@@ -1299,6 +1319,7 @@ class ElasticActorSession(worker.ActorSession):
         if capacity["other_topology"] is None:
             capacity["other_topology"] = others
         elif capacity["other_topology"] != others:
+            capacity["memory"].clear()
             settle(capacity["global_best"], "another actor's topology changed")
             return
         capacity["peak_memory"] = max(capacity["peak_memory"], used)
@@ -1334,7 +1355,7 @@ class ElasticActorSession(worker.ActorSession):
         slopes = [(memory[desired]-value)/(desired-count)
                   for count,value in memory.items()
                   if count<desired and value<memory[desired]]
-        marginal = max(slopes, default=memory[desired]/desired)
+        marginal = max(slopes, default=capacity.get("actor_memory_bytes", memory[desired])/desired)
         room = int(max(0, min(0.75*limit-peak, available-512*1048576))/max(1,marginal))
         print(f"[Bees remote capacity] measured {axis}={allocation} completed_minibatches_per_second={rate:.2f} "
               f"ram={peak/limit:.1%} vram={vram:.1%}",flush=True)

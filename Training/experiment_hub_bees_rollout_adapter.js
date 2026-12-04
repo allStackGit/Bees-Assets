@@ -191,7 +191,7 @@ function createBeesRolloutAdapter({
                 Object.keys(parameters).some(key=>![
                     'learner_job_id','lineage_root_id','worker_sha256',
                     'trainer_sha256','runtime_version','wan_key_fingerprint',
-                    'worker_payload_sha256','wan_release_sha256','envs','device','slot','auto_envs',
+                    'worker_payload_sha256','wan_release_sha256','envs','device','slot','auto_envs','actor_processes',
                 ].includes(key))||
                 (parameters.auto_envs!==undefined&&typeof parameters.auto_envs!=='boolean')||
                 (parameters.auto_envs===true&&(!Number.isSafeInteger(context.ram_quota_mb)||
@@ -205,6 +205,8 @@ function createBeesRolloutAdapter({
                 context.project_id!=='bees_rollout'||
                 !Number.isSafeInteger(parameters.envs)||parameters.envs<1||
                 parameters.envs>MAX_NATIVE_REMOTE_ENVS||
+                !Number.isSafeInteger(parameters.actor_processes??1)||(parameters.actor_processes??1)<1||
+                (parameters.actor_processes??1)>Math.min(8,parameters.envs)||
                 !Number.isSafeInteger(context.cpu_quota)||context.cpu_quota<1||
                 parameters.envs>context.cpu_quota||
                 !['cpu','cuda'].includes(parameters.device)||
@@ -264,13 +266,14 @@ function createBeesRolloutAdapter({
                 evaluator_core:runtime.evaluatorCore,
                 opponent_script:runtime.opponents,
                 actor_script:runtime.actor,actor_sha256:approved.actor_sha256,
-                envs:parameters.envs,
+                envs:parameters.envs,actor_processes:parameters.actor_processes??1,
                 ...(parameters.auto_envs===true?{auto_envs:true,
                     cpu_quota:context.cpu_quota,ram_quota_mb:context.ram_quota_mb}:{}),
                 // GPU rollout uses a single inference owner; CPU rollout shares
                 // the lease with the Unity simulation population.
                 torch_threads:parameters.device==='cuda'?1:
-                    Math.max(1,Math.min(64,parameters.envs,Math.floor(context.cpu_quota/2))),
+                    Math.max(1,Math.min(64,Math.floor(parameters.envs/(parameters.actor_processes??1)),
+                        Math.floor(context.cpu_quota/(2*(parameters.actor_processes??1))))),
                 device:parameters.device,
                 expected_gpu_pci:context.gpu_pci_address??null,
                 expected_gpu_cuda_uuid:context.gpu_cuda_uuid??null,

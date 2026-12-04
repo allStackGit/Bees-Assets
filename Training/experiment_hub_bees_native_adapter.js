@@ -62,7 +62,7 @@ function normalize(parameters,context,approved) {
         'max_steps','envs','device','seed','hyperparameters','environment_args',
         'worker_sha256','trainer_sha256','runtime_version','evaluation_profile','evaluation_matches','evaluation_seed','evaluation_definition','batch_inference','checkpoint_interval',
         'wan_actors','wan_key_fingerprint','worker_payload_sha256',
-        'wan_release_sha256','local_collectors','inference_device','max_policy_lag','auto_envs',
+        'wan_release_sha256','local_collectors','inference_device','max_policy_lag','auto_envs','wan_actor_slots',
     ]);
     if(!parameters||typeof parameters!=='object'||Array.isArray(parameters)||
         Object.keys(parameters).some(key=>!allowed.has(key)))
@@ -108,7 +108,10 @@ function normalize(parameters,context,approved) {
     if(typeof batching!=='boolean')
         throw Error('Bees batched cross-worker inference must be a boolean.');
     const wanActors=parameters.wan_actors??0;
-    if(!Number.isSafeInteger(wanActors)||wanActors<0||wanActors>64||wanActors+localCollectors>72||
+    const wanActorSlots=parameters.wan_actor_slots??wanActors;
+    if(!Number.isSafeInteger(wanActors)||wanActors<0||wanActors>64||
+        !Number.isSafeInteger(wanActorSlots)||wanActorSlots<wanActors||wanActorSlots>64||
+        (!wanActors&&wanActorSlots!==0)||wanActorSlots+localCollectors>72||
         (wanActors>0&&(!approved.wan_key_fingerprint||
             parameters.wan_key_fingerprint!==approved.wan_key_fingerprint||
             parameters.worker_payload_sha256!==approved.worker_payload_sha256||
@@ -130,7 +133,7 @@ function normalize(parameters,context,approved) {
         throw Error('Bees evaluation profile must be off, scripted-maps-v1 or scripted-coverage-v2, with 1–100 matches per scenario.');
     const evaluationDefinition=validateDefinition(parameters);
     if(evaluationDefinition&&!approved.design_evaluation)throw Error('Rebuild the Unity worker to enable saved Design evaluations.');
-    return {maxSteps,envs,seed,device,profile,matches,evaluationSeed,evaluationDefinition,batching,wanActors,interval,
+    return {maxSteps,envs,seed,device,profile,matches,evaluationSeed,evaluationDefinition,batching,wanActors,wanActorSlots,interval,
         localCollectors,inferenceDevice,maxPolicyLag,autoEnvs,
         environmentArgs:envArgs.slice(),hyperparameters:{...overrides}};
 }
@@ -780,7 +783,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                 hyperparameters:frozen.hyperparameters,
                 environment_args:frozen.environmentArgs,
                 expected_gpu_pci:context.gpu_pci_addresses??context.gpu_pci_address??null,
-                ...(wan?{wan_actors:frozen.wanActors,
+                ...(wan?{wan_actors:frozen.wanActors,wan_actor_slots:frozen.wanActorSlots,
                     wan_release_sha256:approved.wan_release_sha256,
                     wan_broker_port:port,
                     wan_key_file:key.path,

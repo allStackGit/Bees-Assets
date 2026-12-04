@@ -148,7 +148,7 @@ def inspect_job(filename: Path, *, evaluation_only=False) -> dict:
                 "wan_key_fingerprint", "wan_release_sha256"}
     optional_keys = {"checkpoint_interval", "evaluation_schedule", "evaluation_seed", "evaluation_definition", "evaluation_outcomes_only",
                      "game_payload_sha256", "game_identity_version", "local_collectors",
-                     "inference_device", "max_policy_lag", "cpu_quota", "auto_envs"}
+                     "inference_device", "max_policy_lag", "cpu_quota", "auto_envs", "wan_actor_slots"}
     actual_keys = set(job) - optional_keys if isinstance(job, dict) else set()
     if not isinstance(job, dict) or (
         job.get("schema_version") == 1 and actual_keys != keys
@@ -194,10 +194,17 @@ def inspect_job(filename: Path, *, evaluation_only=False) -> dict:
     inference_device = job.get("inference_device", "learner")
     policy_lag = job.get("max_policy_lag", 1)
     cpu_quota = job.get("cpu_quota")
+    wan_actors = job.get("wan_actors", 0)
+    wan_slots = job.get("wan_actor_slots", wan_actors)
+    if (type(wan_actors) is not int or type(wan_slots) is not int
+            or not 0 <= wan_actors <= wan_slots <= 64
+            or (not wan_actors and wan_slots)
+            or ("wan_actor_slots" in job and job["schema_version"] != 3)):
+        raise ValueError("Invalid frozen WAN actor process layout.")
     if type(job.get("auto_envs", False)) is not bool or (job.get("auto_envs") and not local_collectors):
         raise ValueError("Adaptive environment scaling requires isolated local collectors.")
     if (type(local_collectors) is not int or not 0 <= local_collectors <= 8
-        or local_collectors + job.get("wan_actors", 0) > 72
+        or local_collectors + wan_slots > 72
         or inference_device not in ("learner", "cpu", "separate")
         or (inference_device == "separate" and (not local_collectors or job["device"] != "cuda"))
         or type(policy_lag) is not int or not 1 <= policy_lag <= 32
@@ -1187,7 +1194,7 @@ def main():
             os.chmod(key_path, 0o600)
             handle.write(secrets.token_hex(32) + "\n")
         key_file = str(key_path)
-    actor_slots = job.get("wan_actors", 0) + collectors
+    actor_slots = job.get("wan_actor_slots", job.get("wan_actors", 0)) + collectors
     training_script = (Path(job["training_script"]).with_name(
         "bees_elastic_wan_mlagents_learn.py"
     ) if broker_enabled else Path(job["training_script"]))

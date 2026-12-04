@@ -325,7 +325,9 @@ def run_local_inference_owner(directory: Path) -> int:
     torch.set_num_threads(1)
     if torch.get_num_interop_threads() != 1:
         torch.set_num_interop_threads(1)
-    if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
+    remote_group = os.environ.get("BEES_REMOTE_GROUP_INFERENCE") == "1"
+    legacy_group = remote_group and os.environ.get("BEES_HUB_REMOTE_LEASE") != "1"
+    if not torch.cuda.is_available() or (not legacy_group and torch.cuda.device_count() != 1):
         raise RuntimeError("Shared local GPU inference requires exactly one visible leased CUDA/ROCm device.")
     torch.set_default_device("cuda")
     overflow = bool(os.environ.get("BEES_INFERENCE_GPU_LOCK"))
@@ -416,7 +418,14 @@ def run_local_inference_owner(directory: Path) -> int:
         result.put((error is None, value if error is None else str(error)[:1000]))
 
     def statistics(now):
+        gpu_capacity = {}
+        if remote_group:
+            free, total = torch.cuda.mem_get_info(0)
+            if not 0 <= free <= total or total <= 0:
+                raise RuntimeError("Invalid remote inference GPU memory sample.")
+            gpu_capacity["gpu_memory_used_fraction"] = (total-free)/total
         return {
+            **gpu_capacity,
             "schema_version": 1, "job_id": metrics_job, "sampled_monotonic": now,
             "batches": total_batches, "requests": total_requests, "agents": total_agents,
             "forward_seconds": total_inference_seconds, "policy_loads": total_loads,

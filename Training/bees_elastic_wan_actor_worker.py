@@ -631,8 +631,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("error: --torch-threads must be in 1-64", file=sys.stderr)
         return 2
     if (not 1 <= args.env_capacity <= elastic.MAX_NATIVE_REMOTE_ENVS
-            or not args.actors <= args.envs <= args.env_capacity
-            or (args.actors > 1 and args.env_capacity != elastic.MAX_ENVS_PER_ACTOR)):
+            or not args.actors <= args.envs <= args.env_capacity):
         print("error: initial environment count must fit the reserved actor capacity", file=sys.stderr)
         return 2
     if not 1 <= args.broker_port <= 65535:
@@ -644,7 +643,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not 1 <= args.local_base_port <= 65535:
         print("error: --local-base-port must be in 1-65535", file=sys.stderr)
         return 2
-    if args.local_base_port + (args.actors * args.env_capacity) - 1 > 65535:
+    if args.local_base_port + args.env_capacity - 1 > 65535:
         print("error: local ML-Agents worker ports would exceed 65535", file=sys.stderr)
         return 2
     if (args.reconnect_seconds <= 0 or args.upload_queue <= 0

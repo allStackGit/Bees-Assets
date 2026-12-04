@@ -194,6 +194,8 @@ def inspect_job(filename: Path) -> dict:
     adaptive_fields = {"auto_envs", "cpu_quota", "ram_quota_mb"}
     adaptive = isinstance(job, dict) and job.get("auto_envs") is True
     expected = FIELDS | (adaptive_fields if adaptive else set())
+    if isinstance(job, dict) and "actor_processes" in job:
+        expected = expected | {"actor_processes"}
     if not isinstance(job, dict) or (
         job.get("schema_version") == 1 and set(job) != expected
     ) or (
@@ -209,6 +211,8 @@ def inspect_job(filename: Path) -> dict:
         raise ValueError("A Bees remote actor cannot own the learner job.")
     if Path(job["output_root"]) != filename.parent or (
         type(job["envs"]) is not int or not 1 <= job["envs"] <= MAX_NATIVE_REMOTE_ENVS or
+        type(job.get("actor_processes", 1)) is not int or
+        not 1 <= job.get("actor_processes", 1) <= min(8, job["envs"]) or
         not 1 <= job["torch_threads"] <= 64 or
         job["torch_threads"] > job["envs"] or
         type(job["slot"]) is not int or not 0 <= job["slot"] <= 63
@@ -304,6 +308,7 @@ def main(argv=None) -> int:
             .encode("ascii")
         ).hexdigest(),
         "BEES_TRAINING_ENVIRONMENT_ID": build,
+        "BEES_HUB_REMOTE_LEASE": "1",
     })
     # Lock one machine-local communicator port block for the actor lifetime.
     root = Path(job["output_root"])
@@ -400,6 +405,7 @@ def main(argv=None) -> int:
             "--actor-key", "hub-" + job["learner_job_id"] + "-" + str(job["slot"]),
             "--envs", str(job["envs"]),
             "--env-capacity", str(env_capacity),
+            "--actors", str(job.get("actor_processes", 1)),
             "--broker-host", "127.0.0.1",
             "--broker-port", str(job["broker_port"]),
             "--env", str(live_binary),
