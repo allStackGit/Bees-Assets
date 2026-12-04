@@ -70,6 +70,7 @@ class ElasticActorSession(worker.ActorSession):
                 "local_selected_rate": None, "local_selected_count": None,
                 "local_axis": None, "local_choices": {},
                 "local_pass": 0, "cpu_profiles": None, "cpu_profile_index": 0,
+                "global_axis_index":0,"global_best":None,
             }
             self._active_upload_workers=1
 
@@ -119,6 +120,8 @@ class ElasticActorSession(worker.ActorSession):
             payload["adaptive_local_discovery"] = capacity["local_discovery"]
             payload["adaptive_local_reason"] = capacity["local_reason"]
             payload["adaptive_local_axis"] = capacity["local_axis"]
+            if capacity.get("global_axis") is not None:
+                payload["adaptive_global_axis"]=capacity["global_axis"]
             if capacity["local_selected_rate"] is not None:
                 payload["adaptive_local_accepted_steps_per_sec"] = capacity["local_selected_rate"]
                 payload["adaptive_local_selected_envs"] = capacity["local_selected_count"]
@@ -693,6 +696,7 @@ class ElasticActorSession(worker.ActorSession):
             ("upload_rejected_closed_total", "broker_upload_rejected_closed_total"),
             ("upload_decoder_waits_total", "broker_upload_decoder_waits_total"),
             ("upload_decoder_capacity", "broker_upload_decoder_capacity"),
+            ("duplicate_uploads_total", "broker_duplicate_uploads_total"),
             ("upload_buffered_body_bytes", "broker_upload_buffered_body_bytes"),
             ("upload_buffered_body_limit_bytes", "broker_upload_buffered_body_limit_bytes"),
             ("accepted_stale_steps_total", "broker_accepted_stale_steps_total"),
@@ -1133,6 +1137,20 @@ class ElasticActorSession(worker.ActorSession):
             return
         capacity["next_poll"] = now + 10
         desired = self._desired_env_count()
+        axes=["environments"]
+        if (self.torch_device=="cpu" and self.torch_threads is None
+                and self._local_inference is None and (self._effective_actor_cpus or 1)>1):
+            axes.append("inference_threads")
+        if self.upload_workers>1:
+            axes.append("upload_lanes")
+        axes.append("gather_window")
+        index=capacity["global_axis_index"]%len(axes)
+        axis=axes[index]
+        capacity["global_axis"]=axis
+        allocation=(desired if axis=="environments" else
+                    self._requested_inference_threads if axis=="inference_threads" else
+                    self._requested_gather_index if axis=="gather_window" else
+                    self._active_upload_workers)
 
         def target(count, reason):
             count = max(1, min(MAX_DYNAMIC_ENVS, int(count)))
@@ -1140,20 +1158,42 @@ class ElasticActorSession(worker.ActorSession):
             capacity.update(sample=None, completion_seen=None, peak_memory=0, deadline=now+30)
             print(f"[Bees remote capacity] envs={desired}->{count}: {reason}", flush=True)
 
-        def settle(count, reason):
-            if count != desired:
-                target(count, reason)
-            capacity.update(retry_at=now+1800, sample=None, peak_memory=0,
-                            best_count=count,best_rate=None,direction=1,other_topology=None,
-                            completion_seen=None,rates={})
-            # Retain the grant through rollback, until registration matches.
-            capacity["releasing"] = True
+        def set_allocation(value,reason):
+            if value is None or value==allocation:
+                return
+            if axis=="environments":
+                target(value,reason)
+            else:
+                if axis=="inference_threads":
+                    self._requested_inference_threads=value
+                elif axis=="gather_window":
+                    self._requested_gather_index=value
+                else:
+                    self._active_upload_workers=value
+                capacity.update(sample=None,completion_seen=None,peak_memory=0,deadline=now+30)
+                print(f"[Bees remote capacity] {axis}={allocation}->{value}: {reason}",flush=True)
+
+        def settle(value, reason, *, advance=False):
+            set_allocation(value,reason)
+            if axis=="environments" and value is not None:
+                capacity["best_count"]=value
+            next_index=(index+1)%len(axes) if advance else index
+            # Release the global lock after each coordinate. Other workers
+            # can refine their allocation before this machine's next axis.
+            delay=1800 if advance and next_index==0 else 60+(self.actor_id%16)*5
+            capacity.update(retry_at=now+delay,sample=None,peak_memory=0,
+                            global_axis_index=next_index,global_best=None,best_rate=None,
+                            direction=1,other_topology=None,completion_seen=None,rates={})
+            capacity["releasing"]=True
 
         registered = state.get("registered_env_counts", {})
         if not isinstance(registered, Mapping) or str(self.actor_id) not in registered:
             return
         actual = registered[str(self.actor_id)]
-        stable = actual == desired == self._registered_env_count == self.env_count
+        stable = (actual == desired == self._registered_env_count == self.env_count
+                  and self._requested_inference_threads==self._actual_inference_threads
+                  and self._requested_gather_index==self._actual_gather_index
+                  and self._upload_inflight<=self._active_upload_workers)
         # Release/rollback must remain possible when the resource probe itself
         # is unavailable (including nvidia-smi timeout or driver loss).
         if capacity.get("releasing"):
@@ -1169,7 +1209,7 @@ class ElasticActorSession(worker.ActorSession):
         except (OSError, ValueError, KeyError, AttributeError, ImportError, StopIteration,
                 RuntimeError, subprocess.SubprocessError):
             if capacity["granted"]:
-                settle(capacity["best_count"], "resource telemetry unavailable")
+                settle(capacity["global_best"], "resource telemetry unavailable")
             elif capacity["local_discovery"]:
                 capacity.update(local_sample=None,local_reason="waiting for resource telemetry")
             return
@@ -1178,35 +1218,49 @@ class ElasticActorSession(worker.ActorSession):
         # invalidates any other actor's measurement via the topology epoch.
         if used >= 0.85*limit and desired > 1:
             count = max(1, desired*3//4)
+            if axis!="environments" and capacity["granted"]:
+                set_allocation(capacity["global_best"],"RAM safety rollback")
             target(count, "RAM headroom")
             capacity.update(best_count=count,best_rate=None,sample=None,
                             retry_at=now+1800,releasing=True,rates={},
                             local_discovery=False,local_reason="RAM safety contraction",
-                            local_sample=None)
+                            local_sample=None,global_best=None)
             return
         if capacity["local_discovery"]:
+            if state.get("capacity_trial_active") is True:
+                # Do not perturb an exclusive end-to-end comparison. Existing
+                # in-flight targets may settle, but no new local probe starts.
+                capacity.update(local_sample=None,local_deadline=now+15)
+                return
             self._discover_remote_population(state,capacity,desired,stable,
                                              used,limit,available,vram,now,target)
             return
         if now < capacity["retry_at"]:
             return
+        if not capacity["granted"] and (not stable or allocation is None):
+            return
         granted = self.client.capacity_trial(self.session_id, "acquire")
         if not granted:
             if capacity["granted"]:
                 # A lost grant cannot authorize further growth.
-                settle(capacity["best_count"], "capacity trial expired")
+                settle(capacity["global_best"], "capacity trial expired")
             capacity["granted"] = False
             return
         if not capacity["granted"]:
             capacity["trial_started"] = now
+            capacity["global_best"]=allocation
+            capacity["deadline"]=now+30
         capacity["granted"] = True
         if capacity.get("trial_started") is None:
             capacity["trial_started"] = now
         if now-capacity["trial_started"]>900:
-            settle(capacity["best_count"], "capacity comparison exceeded its measurement window")
+            settle(capacity["global_best"], "capacity comparison exceeded its measurement window",advance=True)
             return
         if self._resize_failed_target == desired:
-            settle(self.env_count, "Unity rejected the requested environment count")
+            if axis=="environments":
+                settle(self.env_count,"Unity rejected the requested environment count",advance=True)
+            else:
+                settle(capacity["global_best"],"Unity environment capacity is unstable")
             return
         if not stable or now < capacity["deadline"]:
             capacity.update(sample=None, completion_seen=None)
@@ -1217,7 +1271,7 @@ class ElasticActorSession(worker.ActorSession):
         if capacity["other_topology"] is None:
             capacity["other_topology"] = others
         elif capacity["other_topology"] != others:
-            settle(capacity["best_count"], "another actor's topology changed")
+            settle(capacity["global_best"], "another actor's topology changed")
             return
         capacity["peak_memory"] = max(capacity["peak_memory"], used)
         # Compare only completed learner work, on the learner's clock.
@@ -1254,26 +1308,35 @@ class ElasticActorSession(worker.ActorSession):
                   if count<desired and value<memory[desired]]
         marginal = max(slopes, default=memory[desired]/desired)
         room = int(max(0, min(0.75*limit-peak, available-512*1048576))/max(1,marginal))
-        print(f"[Bees remote capacity] measured envs={desired} completed_minibatches_per_second={rate:.2f} "
-              f"ram={peak/limit:.1%} vram={vram:.1%}", flush=True)
+        print(f"[Bees remote capacity] measured {axis}={allocation} completed_minibatches_per_second={rate:.2f} "
+              f"ram={peak/limit:.1%} vram={vram:.1%}",flush=True)
         from bees_capacity_search import best_population, next_population_probe
         rates = capacity["rates"]
         if vram>=0.95 and rates:
-            settle(capacity["best_count"], "GPU memory headroom")
+            settle(capacity["global_best"],"GPU memory headroom",advance=True)
             return
-        rates[desired]=rate
-        best_count=best_population(rates)
-        capacity.update(best_rate=rates[best_count],best_count=best_count,trial_started=now)
-        upper=min(MAX_DYNAMIC_ENVS,desired+room)
-        if vram>=0.90:
-            upper=desired
-        next_count,direction=next_population_probe(
-            rates,desired,1,upper,capacity["direction"])
-        capacity["direction"]=direction
-        if next_count is None:
-            settle(best_count, "measured neighboring populations exhausted")
+        rates[allocation]=rate
+        best=best_population(rates)
+        capacity.update(best_rate=rates[best],global_best=best)
+        if axis=="environments":
+            capacity["best_count"]=best
+            upper=min(MAX_DYNAMIC_ENVS,desired+room)
+            if vram>=0.90:
+                upper=desired
+        elif axis=="inference_threads":
+            upper=self._effective_actor_cpus
+        elif axis=="gather_window":
+            upper=len(worker.READY_GATHER_MICROSECONDS)-1 if desired>1 else 0
         else:
-            target(next_count, "measure coarse-to-fine optimizer throughput")
+            upper=self.upload_workers
+        minimum=0 if axis=="gather_window" else 1
+        candidate,direction=next_population_probe(
+            rates,allocation,minimum,upper,capacity["direction"])
+        capacity["direction"]=direction
+        if candidate is None:
+            settle(best,"measured neighboring allocations exhausted",advance=True)
+        else:
+            set_allocation(candidate,"measure completed optimizer throughput")
 
     def _watch_loop(self) -> None:
         while not self._upload_stop.is_set() and not self.stop.is_set():
