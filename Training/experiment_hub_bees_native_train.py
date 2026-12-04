@@ -1325,8 +1325,10 @@ def main():
     inference_directory=None
     overflow_route=None
     capacity_handle=None
+    from bees_capacity_search import best_population, next_population_probe
     gpu_trial={"count":0,"best_count":0,"best_rate":None,"best_cost":None,
-               "sample":None,"deadline":0.0,"settled":False,"retry_at":0.0,"trial_started":None}
+               "sample":None,"deadline":0.0,"settled":False,"retry_at":0.0,"trial_started":None,
+               "rates":{},"reason":None}
     local_workers=[]
     adaptive_targets=[]
     adaptive_state={"baseline":None,"best_rate":None,"best_count":None,
@@ -1335,7 +1337,8 @@ def main():
                     "vram_warning":False,"retry_at":0.0,
                     "direction":1,"start_count":None,"planned_targets":None,
                     "transition_started":None,"transition_seconds":0.0,
-                    "measured_route":0,"trial_started":None}
+                    "measured_route":0,"trial_started":None,
+                    "rates":{},"reason":None}
     stopped=False
     target_stop_sha=None
     ignore_stop_marker=False
@@ -1505,7 +1508,7 @@ def main():
             local_workers[-1]=(process,staged,reservation)
             print(f"[Bees Hub collector] {index+1}/{collectors} envs={envs} inference={'shared-gpu' if shared_gpu else actor_device} threads={threads}",flush=True)
 
-    def adapt_environments():
+    def adapt_environments(safety_only=False):
         # Probe stable populations against learner-consumed experience.
         # CPU utilization is diagnostic, not a reason by itself to stop
         # scaling. The actor runtime owns every individual resize.
@@ -1588,7 +1591,7 @@ def main():
         if memory_ratio>=0.85 and count>collectors and now-state["last_resize"]>=15:
             set_count(max(collectors,count*3//4),"memory headroom",emergency=True)
             state.update(best_rate=None,best_count=None,settled=False,
-                         direction=1,start_count=None)
+                         direction=1,start_count=None,rates={},reason="RAM headroom")
             return
         # Roll back a GPU-memory-heavy trial before waiting for its full
         # throughput window. Do not repeatedly shrink a known baseline:
@@ -1596,8 +1599,10 @@ def main():
         if (vram_ratio is not None and vram_ratio>=0.95 and
             state["best_count"] is not None and state["best_count"]<count and
             now-state["last_resize"]>=15):
-            state.update(settled=True,retry_at=now+1800)
+            state.update(settled=True,retry_at=now+1800,reason="GPU memory headroom")
             set_count(state["best_count"],"leased GPU memory headroom")
+            return
+        if safety_only:
             return
         rejected=[index for index,(sample,target) in enumerate(zip(samples,targets))
                   if sample.get("env_resize_failed_target")==target]
@@ -1612,7 +1617,7 @@ def main():
                 os.replace(tmp,path)
             state.update(planned_targets=None,transition_started=None,
                          baseline=None,settled=True,retry_at=now+1800,
-                         best_rate=None,best_count=None)
+                         best_rate=None,best_count=None,rates={},reason="resize rejected")
             return
         if state["planned_targets"] is not None:
             advance_transition()
@@ -1630,12 +1635,13 @@ def main():
             state.update(settled=False,best_rate=None,best_count=None,
                          baseline=None,peak_ratio=0.0,peak_vram=0.0,
                          direction=1,start_count=None,trial_started=None,
-                         deadline=now+30)
+                         deadline=now+30,rates={},reason=None)
         if vram_ratio is None:
             # A missing sensor must not retain the shared local/remote trial
             # lock indefinitely. Retain the measured safe topology if known.
             state.update(baseline=None,peak_ratio=0.0,peak_vram=0.0,
-                         settled=True,retry_at=now+1800,trial_started=None)
+                         settled=True,retry_at=now+1800,trial_started=None,
+                         reason="GPU memory telemetry unavailable")
             if state["best_count"] is not None and state["best_count"]!=count:
                 set_count(state["best_count"],"GPU memory telemetry unavailable")
             return
@@ -1646,7 +1652,8 @@ def main():
         if state["trial_started"] is None:
             state["trial_started"]=now
         if now-state["trial_started"]>900:
-            state.update(settled=True,retry_at=now+1800,trial_started=None,baseline=None)
+            state.update(settled=True,retry_at=now+1800,trial_started=None,baseline=None,
+                         reason="insufficient completed optimizer evidence")
             if state["best_count"] is not None:
                 set_count(state["best_count"],"insufficient completed PPO evidence")
             else:
@@ -1690,42 +1697,28 @@ def main():
               f"updates_per_hour={update_rate*3600:.2f} cpu={utilization:.1%} "
               f"optimizer_busy={optimizer_busy:.1%} peak_ram={peak:.1%} "
               f"peak_vram={peak_vram:.1%}",flush=True)
-        def try_below_start():
-            # If upward probing never improved on the starting topology,
-            # it is not evidence that the starting population was optimal.
-            # Check the smaller side once, then continue only while it wins.
-            if (state["direction"]!=1 or state["best_count"]!=state["start_count"]
-                or state["best_count"]<=collectors):
-                return False
-            previous=state["best_count"]
-            state["direction"]=-1
-            set_count(max(collectors,previous-max(collectors,previous//4)),
-                      "probe smaller collector population")
-            return True
-
-        if best is not None and (rate<best*1.05 or peak_vram>=0.95):
-            if try_below_start():
-                return
-            state.update(settled=True,retry_at=now+1800)
-            set_count(state["best_count"],"leased GPU memory headroom" if peak_vram>=0.95 else
-                      "trial did not improve completed optimizer throughput")
+        rates=state["rates"]
+        if peak_vram>=0.95 and rates:
+            state.update(settled=True,retry_at=now+1800,reason="GPU memory headroom")
+            set_count(state["best_count"],"leased GPU memory headroom")
             return
-        state.update(best_rate=rate,best_count=count,trial_started=None)
-        if state["start_count"] is None:
-            state["start_count"]=count
-        if state["direction"]<0:
-            target=max(collectors,count-max(collectors,count//4))
-            if target==count:
-                state.update(settled=True,retry_at=now+1800)
-            else:
-                set_count(target,"smaller population improved learner throughput")
-            return
-        increment=min(max(collectors,count//4),room,64*collectors-count)
-        if increment<1 or peak>=0.75 or peak_vram>=0.90 or optimizer_busy>=0.95:
-            if not try_below_start():
-                state.update(settled=True,retry_at=now+1800)
-            return
-        set_count(count+increment,"measured completed optimizer throughput and memory headroom")
+        rates[count]=rate
+        best_count=best_population(rates)
+        state.update(best_rate=rates[best_count],best_count=best_count,trial_started=None)
+        # No CPU-busy or optimizer-busy proxy decides optimality. Only
+        # completed optimizer work and measured memory headroom do.
+        upper=min(64*collectors,count+room)
+        if peak>=0.75 or peak_vram>=0.90:
+            upper=count
+        target,direction=next_population_probe(
+            rates,count,collectors,upper,state["direction"],step_floor=collectors)
+        state["direction"]=direction
+        if target is None:
+            state.update(settled=True,retry_at=now+1800,
+                         reason="measured neighboring populations exhausted")
+            set_count(best_count,"retain best measured population")
+        else:
+            set_count(target,"measure coarse-to-fine optimizer throughput")
 
     def adapt_gpu_placement():
         # Coordinate with the population search: never attribute a simultaneous
@@ -1746,7 +1739,7 @@ def main():
             if state["count"]:
                 route(0,"learner VRAM headroom unavailable")
             state.update(best_count=0,best_rate=None,best_cost=None,
-                         settled=True,retry_at=now+1800)
+                         settled=True,retry_at=now+1800,rates={},reason="learner VRAM headroom")
             return
         if not adaptive_state["settled"] or adaptive_state["planned_targets"] is not None:
             state["sample"]=None
@@ -1758,14 +1751,15 @@ def main():
             if state["count"]:
                 route(0,"re-establish baseline")
             state.update(best_count=0,best_rate=None,best_cost=None,settled=False,
-                         sample=None,trial_started=now,deadline=now+30)
+                         sample=None,trial_started=now,deadline=now+30,rates={},reason=None)
         if now<state["deadline"]:
             return
         if state["trial_started"] is None:
             state["trial_started"]=now
         if now-state["trial_started"]>900:
             route(state["best_count"],"insufficient completed PPO evidence for GPU placement")
-            state.update(settled=True,retry_at=now+1800,trial_started=None)
+            state.update(settled=True,retry_at=now+1800,trial_started=None,
+                         reason="insufficient completed optimizer evidence")
             return
         ppo=progress._live_sample("ppo-live")
         if ppo is None or ppo["sampled_monotonic"]<=state["deadline"]:
@@ -1790,17 +1784,20 @@ def main():
         state["sample"]=None
         print(f"[Bees GPU placement] count={state['count']} completed_minibatches_per_second={rate:.2f} "
               f"ppo_seconds_per_minibatch={cost:.6f} learner_vram={ratio:.1%}",flush=True)
-        best=state["best_rate"]
-        if best is not None and (rate<best*1.05 or cost>state["best_cost"]*1.05):
-            route(state["best_count"],"trial failed throughput/PPO protection")
-            state.update(settled=True,retry_at=now+1800)
+        state["rates"][state["count"]]={"rate":rate,"cost":cost}
+        best_count=max(state["rates"],key=lambda n:(state["rates"][n]["rate"],-n))
+        best=state["rates"][best_count]
+        state.update(best_count=best_count,best_rate=best["rate"],best_cost=best["cost"])
+        # A mixed GPU route can be worse than the dedicated-only baseline
+        # even when a larger mixed route wins. Measure all feasible routes
+        # rather than assuming the first negative marginal result is final.
+        if state["count"]>=collectors or ratio>=0.85:
+            if state["count"]!=best_count:
+                route(best_count,"retain best measured GPU placement")
+            state.update(settled=True,retry_at=now+1800,
+                         reason="measured feasible GPU routes exhausted")
             return
-        state.update(best_count=state["count"],best_rate=rate,
-                     best_cost=cost if state["best_cost"] is None else min(cost,state["best_cost"]))
-        if state["count"]>=collectors or ratio>=0.60:
-            state.update(settled=True,retry_at=now+1800)
-            return
-        route(state["count"]+1,"measure marginal learner-GPU inference capacity")
+        route(state["count"]+1,"measure learner-GPU inference capacity")
 
     def tune_capacity():
         if not adaptive_targets:
@@ -1815,6 +1812,15 @@ def main():
             not gpu_trial["settled"] or now>=gpu_trial["retry_at"])
         if (not due_env and not due_gpu
                 and adaptive_state["measured_route"]==gpu_trial["best_count"]):
+            # Settled is not permission to ignore pressure for 30 minutes.
+            # Safety contractions are allowed even when another actor owns a trial.
+            adapt_environments(safety_only=True)
+            if overflow_route is not None and gpu_trial["count"]:
+                ratio=leased_vram_ratio([leased_pcis[0]])
+                if ratio is None or ratio>=0.85:
+                    adapt_gpu_placement()
+            if adaptive_state["planned_targets"] is not None:
+                return
             if now>=max(adaptive_state["deadline"],gpu_trial["deadline"]):
                 release_capacity_trial()
             return
@@ -1826,7 +1832,7 @@ def main():
             # GPU assignment. Re-open population search at the retained route.
             adaptive_state.update(settled=False,best_rate=None,best_count=None,
                                   baseline=None,direction=1,start_count=None,
-                                  trial_started=None,deadline=now+30,
+                                  trial_started=None,deadline=now+30,rates={},reason=None,
                                   measured_route=gpu_trial["best_count"])
             due_env=True
             gpu_active=False
