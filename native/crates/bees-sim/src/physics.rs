@@ -990,6 +990,15 @@ impl ObstacleBody {
         self.active && self.collider.overlaps_circle(center, radius)
     }
 
+    /// Test the rendered deployment pose against this terrain body's
+    /// primary collider without adding a ship or contact to a World.
+    pub fn primary_overlaps_ship(&self, ship: &ShipBody) -> bool {
+        self.active && ship.active && ship.collider.overlaps_at_pose(&self.collider, Pose {
+            position: ship.motion.position,
+            rotation_degrees: ship.motion.rotation_degrees,
+        })
+    }
+
     /// A conservative, rotation-independent preflight for far obstacle
     /// vision. Returns true ONLY when even the farthest point of the
     /// authoritative hull cannot reach the observer's sight circle.

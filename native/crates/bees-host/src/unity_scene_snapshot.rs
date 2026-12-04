@@ -1075,6 +1075,7 @@ pub enum NativeSnapshotError {
     InvalidObstacle(i64),
     /// Invalid native-authored map modification, rejected before scene mutation.
     InvalidNativeLayout(&'static str),
+    CampaignTerrainOverlap { ship_id: i64, obstacle_id: i64 },
     InvalidMapObject(i64),
     DuplicateEntity(i64),
     InvalidSquad(i64),
@@ -3051,25 +3052,47 @@ impl NativePhysicalScene {
                 .filter(|slot| slot.casualty == casualty)?.replacement_entity)
             .collect::<HashSet<_>>();
         if replacements.is_empty() { return Ok(()); }
+        self.validate_campaign_ship_terrain(assets, self.entities.iter().filter_map(|entity| match entity {
+            NativeAuthoredEntity::Ship(ship) if replacements.contains(&ship.entity_id) ||
+                Self::authored_carrier_parent(ship).is_some_and(|id| replacements.contains(&id)) =>
+                    Some(ship),
+            _ => None,
+        }))
+    }
 
+    /// Validate a proposed edit against the previous effective layout.
+    /// An unchanged legacy position does not become an obstacle error
+    /// simply because the player opens or edits another part of a squad.
+    pub fn validate_campaign_formation_terrain(
+        &self, previous: &Self, assets: &NativeSceneAssets,
+    ) -> Result<(), NativeSnapshotError> {
+        let previous_positions = previous.entities.iter().filter_map(|entity| match entity {
+            NativeAuthoredEntity::Ship(ship) => Some((ship.entity_id, ship.motion.position)),
+            _ => None,
+        }).collect::<HashMap<_, _>>();
+        self.validate_campaign_ship_terrain(assets, self.entities.iter().filter_map(|entity| match entity {
+            NativeAuthoredEntity::Ship(ship) if
+                previous_positions.get(&ship.entity_id) != Some(&ship.motion.position) => Some(ship),
+            _ => None,
+        }))
+    }
+
+    fn validate_campaign_ship_terrain<'a>(
+        &self, assets: &NativeSceneAssets, ships: impl Iterator<Item = &'a NativeAuthoredShip>,
+    ) -> Result<(), NativeSnapshotError> {
+        let mut ships = ships.filter(|ship| !ship.vitals.is_dead()).peekable();
+        if ships.peek().is_none() { return Ok(()); }
         let obstacles = self.deployment_obstacles(assets)?;
-        for entity in &self.entities {
-            let NativeAuthoredEntity::Ship(ship) = entity else { continue };
-            if !replacements.contains(&ship.entity_id) &&
-                !Self::authored_carrier_parent(ship).is_some_and(|id| replacements.contains(&id))
-            {
-                continue;
-            }
-            let half_size = Vec2::new(
-                ship.game_movement.half_width.max(1.0),
-                ship.game_movement.half_height.max(1.0),
-            );
-            if obstacles.iter().any(|obstacle|
-                obstacle.primary_overlaps_circle(ship.motion.position, half_size.length()))
-            {
-                return Err(NativeSnapshotError::InvalidNativeLayout(
-                    "a campaign casualty replacement overlaps authored terrain",
-                ));
+        if obstacles.is_empty() { return Ok(()); }
+        for ship in ships {
+            let asset = assets.ship_catalog().by_type(ship.ship_type)
+                .ok_or(NativeSnapshotError::InvalidShip(ship.entity_id))?;
+            let hull = asset.spawn_physics_body(ship.entity_id, ship.motion.clone())
+                .map_err(|_| NativeSnapshotError::InvalidShip(ship.entity_id))?;
+            if let Some(obstacle) = obstacles.iter().find(|obstacle| obstacle.primary_overlaps_ship(&hull)) {
+                return Err(NativeSnapshotError::CampaignTerrainOverlap {
+                    ship_id: ship.entity_id, obstacle_id: obstacle.id,
+                });
             }
         }
         Ok(())

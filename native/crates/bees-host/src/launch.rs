@@ -7469,53 +7469,25 @@ fn run_set_saved_squad_tactics(
     ensure_no_interrupted_campaign_edit(&catalog, output_root)?;
     let progress = catalog.load_progress(output_root)?;
     let mut entry = entry;
-    // Old CLI invocations and historical receipts do not contain this
-    // option. Preserve the last explicit preference rather than clearing
-    // it whenever the user changes a shooting or chase setting.
+    // Missing fields on older callers preserve the previous saved values.
+    let prior = progress.tactics_for_squad(entry.side, entry.saved_squad_id);
     if entry.match_speed.is_none() {
-        entry.match_speed = progress.tactics_for_squad(entry.side, entry.saved_squad_id)
-            .and_then(|saved| saved.match_speed);
+        entry.match_speed = prior.as_ref().and_then(|saved| saved.match_speed);
     }
     if entry.color_setting.is_none() {
-        entry.color_setting = progress.tactics_for_squad(entry.side, entry.saved_squad_id)
-            .and_then(|saved| saved.color_setting);
+        entry.color_setting = prior.as_ref().and_then(|saved| saved.color_setting);
     }
-    if entry.formation.is_none() {
-        entry.formation = progress.tactics_for_squad(entry.side, entry.saved_squad_id)
-            .and_then(|saved| saved.formation);
-    }
+    let prior_formation = prior.as_ref().and_then(|saved| saved.formation);
+    if entry.formation.is_none() { entry.formation = prior_formation; }
     if entry.formation.is_some_and(|form| !form.is_valid()) || !entry.placements_valid() {
         return Err(invalid("invalid saved squad formation or FleetShip placements").into());
     }
-    // New CLI-specified FleetShip identities must be present in this
-    // player's selected SavedSquad in at least one real current mission.
-    // Existing saved offsets may be dormant after casualties or transfers;
-    // they are kept, not mistaken for authorization to move other hulls.
-    let requested_ids: HashSet<i64> = if replace_placements {
-        HashSet::new()
-    } else {
-        entry.placements.as_ref().into_iter().flatten()
-            .map(|place| place.fleet_ship_id).collect()
-    };
-    let dead_requested = if requested_ids.is_empty() {
-        HashSet::new()
-    } else {
-        progress.lost_player_fleet_ids(entry.side)?
-    };
-    if requested_ids.iter().any(|id| dead_requested.contains(id)) {
-        return Err(invalid("cannot place a permanently lost FleetShip").into());
-    }
-    let mut matched_requested_ids = HashSet::new();
-    // Explicit incoming FleetShip edits update only those persistent IDs.
-    // Old commands and UI tactics changes retain the existing layout.
-    let prior = progress.tactics_for_squad(entry.side, entry.saved_squad_id)
-        .and_then(|saved| saved.placements).unwrap_or_default();
+    let prior_placements = prior.as_ref().and_then(|saved| saved.placements.as_deref()).unwrap_or(&[]);
     let merged = match entry.placements.take() {
-        None => prior,
-        Some(incoming) if replace_placements => incoming,
-        Some(incoming) if incoming.is_empty() => Vec::new(),
+        None => prior_placements.to_vec(),
+        Some(incoming) if replace_placements || incoming.is_empty() => incoming,
         Some(incoming) => {
-            let mut all = prior;
+            let mut all = prior_placements.to_vec();
             for placement in incoming {
                 if let Some(existing) = all.iter_mut()
                     .find(|old| old.fleet_ship_id == placement.fleet_ship_id) {
@@ -7528,26 +7500,42 @@ fn run_set_saved_squad_tactics(
             all
         }
     };
+    // Unchanged offsets can remain dormant after losses or transfers.
+    // Both GUI and CLI must prove ownership for any newly edited position.
+    let requested_ids = merged.iter().filter(|place| !prior_placements.contains(place))
+        .map(|place| place.fleet_ship_id).collect::<HashSet<_>>();
+    let geometry_changed = entry.formation.unwrap_or_else(NativeSavedSquadFormation::authored) !=
+        prior_formation.unwrap_or_else(NativeSavedSquadFormation::authored) ||
+        merged.as_slice() != prior_placements;
     entry.placements = Some(merged);
     if !entry.placements_valid() {
         return Err(invalid("invalid merged FleetShip placements").into());
     }
+    let mut matched_requested_ids = HashSet::new();
     let root = catalog_path.parent().ok_or_else(|| invalid("missing campaign directory"))?;
     // Qualify the entire authored campaign, including its alternate
     // victory route and newly created vacant squads, before publishing.
-    let mut effective = progress.tactics_for_side(entry.side);
+    let previous_tactics = progress.tactics_for_side(entry.side);
+    let mut effective = previous_tactics.clone();
     effective.retain(|tactic| tactic.saved_squad_id != entry.saved_squad_id);
     effective.push(entry.clone());
     let mut checked = 0usize;
+    let mut terrain_checked = 0usize;
     let created = progress.created_squads_for_side(entry.side);
     let purchases = progress.purchases_for_side(entry.side);
     let authored = progress.authored_roster_for_side(entry.side);
+    let needs_losses = !requested_ids.is_empty() || catalog.battles.iter().any(|battle|
+        battle.mission.as_ref().is_some_and(|mission|
+            mission.player_side == entry.side && mission.persist_fleet_losses));
+    let dead = if needs_losses { progress.lost_player_fleet_ids(entry.side)? } else { HashSet::new() };
+    if requested_ids.iter().any(|id| dead.contains(id)) {
+        return Err(invalid("cannot place a permanently lost FleetShip").into());
+    }
+    let empty = HashSet::new();
     for battle in &catalog.battles {
         let Some(mission) = battle.mission.as_ref().filter(|mission|
             mission.player_side == entry.side) else { continue };
-        let lost = if mission.persist_fleet_losses {
-            progress.lost_player_fleet_ids(entry.side)?
-        } else { HashSet::new() };
+        let lost = if mission.persist_fleet_losses { &dead } else { &empty };
         let deployed = purchases.iter().copied()
             .filter(|ship| !lost.contains(&ship.fleet_ship_id) &&
                 ship.saved_squad_id > 0).collect::<Vec<_>>();
@@ -7566,17 +7554,41 @@ fn run_set_saved_squad_tactics(
                 .map_err(|error| contextual("tactics native scene preflight", error))?;
             apply_casualty_refill_slots(&mut scene, progress.casualty_refills.iter());
             scene.apply_authored_fleet_roster(
-                &source_archetypes, entry.side, &surviving_authored, &lost,
+                &source_archetypes, entry.side, &surviving_authored, lost,
             )
                 .map_err(|error| contextual("tactics authored fleet preflight", error))?;
-            scene.install_purchased_ships(&source_archetypes, entry.side, &deployed, &lost)
+            scene.install_purchased_ships(&source_archetypes, entry.side, &deployed, lost)
                 .map_err(|error| contextual("tactics purchased fleet preflight", error))?;
-            scene.omit_killed_fleet_ships(entry.side, &lost)
+            scene.omit_killed_fleet_ships(entry.side, lost)
                 .map_err(|error| contextual("tactics saved casualties preflight", error))?;
             scene.validate_campaign_deployment(entry.side)
                 .map_err(|error| contextual("tactics final campaign deployment", error))?;
+            let previous = geometry_changed.then(|| {
+                let mut previous = scene.clone();
+                // A legacy formation can be invalid with a changed roster.
+                // Its unsaved source poses still provide the comparison for
+                // an edit that repairs it.
+                let _ = previous.apply_campaign_formations(entry.side, &previous_tactics, &assets);
+                previous
+            });
             scene.finalize_campaign_squad_tactics(entry.side, &effective, &assets)
                 .map_err(|error| contextual("tactics matching-speed preflight", error))?;
+            if let Some(previous) = &previous {
+                scene.validate_campaign_formation_terrain(previous, &assets)
+                    .map_err(|error| match error {
+                        bees_host::unity_scene_snapshot::NativeSnapshotError::CampaignTerrainOverlap { ship_id, .. } => {
+                            let fleet_id = scene.entities.iter().find_map(|entity| match entity {
+                                NativeAuthoredEntity::Ship(ship) if ship.entity_id == ship_id => ship.fleet_ship_id,
+                                _ => None,
+                            });
+                            let hull = fleet_id.map_or_else(|| format!("Ship #{ship_id}"),
+                                |id| format!("FleetShip #{id}"));
+                            invalid(format!("{hull} overlaps terrain on {}", config.display()))
+                        }
+                        other => contextual(&format!("formation terrain on {}", config.display()), other),
+                    })?;
+                terrain_checked += 1;
+            }
             if !requested_ids.is_empty() {
                 if let Some(squad) = scene.source_squads.iter().find(|squad|
                     squad.side == entry.side &&
@@ -7585,7 +7597,9 @@ fn run_set_saved_squad_tactics(
                     let members = squad.members.iter().copied().collect::<HashSet<_>>();
                     for entity in &scene.entities {
                         if let NativeAuthoredEntity::Ship(ship) = entity {
-                            if members.contains(&ship.entity_id) {
+                            if members.contains(&ship.entity_id) && !ship.vitals.is_dead() &&
+                                scene.fleet.get(ship.entity_id).is_some_and(|hull| hull.has_persistent_fleet_value)
+                            {
                                 if let Some(id) = ship.fleet_ship_id {
                                     if requested_ids.contains(&id) {
                                         matched_requested_ids.insert(id);
@@ -7608,8 +7622,7 @@ fn run_set_saved_squad_tactics(
     if matched_requested_ids.len() != requested_ids.len() {
         return Err(invalid("FleetShip placement is not owned by the selected SavedSquad in any playable mission").into());
     }
-    catalog.set_saved_squad_tactics(&progress, output_root, entry)?;
-    println!("{}", json!({
+    let result = json!({
         "kind": "native_campaign_saved_squad_tactics_updated",
         "campaign_id": catalog.campaign_id,
         "side": entry.side,
@@ -7625,7 +7638,10 @@ fn run_set_saved_squad_tactics(
         "formation": entry.formation,
         "placements": entry.placements,
         "validated_configs": checked,
-    }));
+        "terrain_validated_configs": terrain_checked,
+    });
+    catalog.set_saved_squad_tactics(&progress, output_root, entry)?;
+    println!("{result}");
     Ok(())
 }
 
