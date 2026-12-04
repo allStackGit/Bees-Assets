@@ -1328,7 +1328,7 @@ def main():
     from bees_capacity_search import best_population, next_population_probe
     gpu_trial={"count":0,"best_count":0,"best_rate":None,"best_cost":None,
                "sample":None,"deadline":0.0,"settled":False,"retry_at":0.0,"trial_started":None,
-               "rates":{},"reason":None}
+               "rates":{},"reason":None,"population":None}
     local_workers=[]
     adaptive_targets=[]
     adaptive_state={"baseline":None,"best_rate":None,"best_count":None,
@@ -1338,7 +1338,7 @@ def main():
                     "direction":1,"start_count":None,"planned_targets":None,
                     "transition_started":None,"transition_seconds":0.0,
                     "measured_route":0,"trial_started":None,
-                    "rates":{},"reason":None}
+                    "rates":{},"reason":None,"external_topology":None}
     stopped=False
     target_stop_sha=None
     ignore_stop_marker=False
@@ -1692,7 +1692,6 @@ def main():
         marginal=max(slopes,default=memory_samples[count]/count)
         headroom=max(0,0.75*memory_limit-memory_samples[count])
         room=int(headroom/max(marginal,1))
-        best=state["best_rate"]
         print(f"[Bees adaptive sample] envs={count} completed_minibatches_per_second={rate:.2f} "
               f"updates_per_hour={update_rate*3600:.2f} cpu={utilization:.1%} "
               f"optimizer_busy={optimizer_busy:.1%} peak_ram={peak:.1%} "
@@ -1744,14 +1743,23 @@ def main():
         if not adaptive_state["settled"] or adaptive_state["planned_targets"] is not None:
             state["sample"]=None
             return
+        population=adaptive_state["best_count"]
+        if population is None:
+            # No population baseline means GPU-route comparisons are not
+            # meaningful yet; leave dedicated inference in place.
+            state.update(settled=True,retry_at=now+1800,reason="no measured population")
+            return
         if state["settled"]:
-            if now<state["retry_at"]:
+            if now<state["retry_at"] and state["population"]==population:
                 return
             # Re-establish the dedicated-only baseline at the new topology.
             if state["count"]:
                 route(0,"re-establish baseline")
             state.update(best_count=0,best_rate=None,best_cost=None,settled=False,
-                         sample=None,trial_started=now,deadline=now+30,rates={},reason=None)
+                         sample=None,trial_started=now,deadline=now+30,rates={},reason=None,
+                         population=population)
+        if state["population"] is None:
+            state["population"]=population
         if now<state["deadline"]:
             return
         if state["trial_started"] is None:
@@ -1799,17 +1807,65 @@ def main():
             return
         route(state["count"]+1,"measure learner-GPU inference capacity")
 
+    def external_topology():
+        if not native_wan:
+            return ()
+        try:
+            snapshot=json.loads((root/"wan-status.json").read_text())
+            if (snapshot.get("job_id")!=job["job_id"] or
+                not 0<=time.time()*1000-snapshot["reported_at_unix_ms"]<=30000):
+                return None
+            registered=snapshot["registered_env_counts"]
+            local_ids=set()
+            for index in range(collectors):
+                report=root/f"collector-{index}-throughput.json"
+                if time.time()-report.stat().st_mtime>30:
+                    return None
+                local_ids.add(str(json.loads(report.read_text())["actor_id"]))
+            if len(local_ids)!=collectors or not local_ids.issubset(registered):
+                return None
+            return tuple(sorted((key,value) for key,value in registered.items()
+                                if key not in local_ids))
+        except (OSError,ValueError,KeyError,TypeError):
+            return None
+
     def tune_capacity():
         if not adaptive_targets:
             return
         now=time.monotonic()
+        topology=external_topology()
+        if topology is None:
+            # Do not compare rates from unknown remote topology. Safety
+            # pressure is handled independently of optimization evidence.
+            adapt_environments(safety_only=True)
+            adaptive_state.update(baseline=None)
+            gpu_trial.update(sample=None)
+            release_capacity_trial()
+            return
+        if adaptive_state["external_topology"]!=topology:
+            # A remote actor may join, leave, or shrink for safety even
+            # during a local trial. All previous marginal rates are invalid.
+            adaptive_state.update(external_topology=topology,settled=False,
+                best_rate=None,best_count=None,rates={},baseline=None,
+                direction=1,trial_started=None,deadline=now+30,
+                measured_route=gpu_trial["count"],reason=None)
+            gpu_trial.update(settled=True,best_count=gpu_trial["count"],
+                best_rate=None,best_cost=None,rates={},sample=None,
+                retry_at=0.0,population=None,reason=None)
+        # Check learner VRAM even during the environment phase.
+        if overflow_route is not None and gpu_trial["count"]:
+            ratio=leased_vram_ratio([leased_pcis[0]])
+            if ratio is None or ratio>=0.85:
+                adapt_gpu_placement()
         # Keep the trial lock through rollback and the final settling period.
         # The remote broker may not measure a competing topology in that time.
         env_transition=adaptive_state["planned_targets"] is not None
         gpu_active=overflow_route is not None and adaptive_state["settled"] and not gpu_trial["settled"]
         due_env=env_transition or not adaptive_state["settled"] or now>=adaptive_state["retry_at"]
         due_gpu=overflow_route is not None and (
-            not gpu_trial["settled"] or now>=gpu_trial["retry_at"])
+            not gpu_trial["settled"] or now>=gpu_trial["retry_at"] or
+            (adaptive_state["settled"] and adaptive_state["best_count"] is not None and
+             gpu_trial["population"]!=adaptive_state["best_count"]))
         if (not due_env and not due_gpu
                 and adaptive_state["measured_route"]==gpu_trial["best_count"]):
             # Settled is not permission to ignore pressure for 30 minutes.
@@ -1845,6 +1901,38 @@ def main():
                 and adaptive_state["measured_route"]==gpu_trial["best_count"]
                 and now>=max(adaptive_state["deadline"],gpu_trial["deadline"])):
             release_capacity_trial()
+
+    def publish_capacity_state():
+        if not adaptive_targets:
+            return
+        # Diagnostic only: qualification reads the exact rates and whether
+        # the retained configuration was measured at the current placement.
+        try:
+            now=time.monotonic()
+            targets=[int(path.read_text()) for path in adaptive_targets]
+            environment={"settled":adaptive_state["settled"],
+                "transitioning":adaptive_state["planned_targets"] is not None,
+                "target":sum(targets),"best":adaptive_state["best_count"],
+                "rates":adaptive_state["rates"],"reason":adaptive_state["reason"],
+                "measured_route":adaptive_state["measured_route"],
+                "transition_seconds":adaptive_state["transition_seconds"]}
+            gpu={"enabled":overflow_route is not None,
+                 "settled":gpu_trial["settled"],"route":gpu_trial["count"],
+                 "best":gpu_trial["best_count"],"population":gpu_trial["population"],
+                 "rates":gpu_trial["rates"],"reason":gpu_trial["reason"]}
+            settled=bool(environment["settled"] and not environment["transitioning"] and
+                environment["target"]==environment["best"] and now>=adaptive_state["deadline"] and
+                (not gpu["enabled"] or (gpu["settled"] and gpu["route"]==gpu["best"] and
+                    gpu["route"]==environment["measured_route"] and
+                    gpu["population"]==environment["best"] and now>=gpu_trial["deadline"])))
+            record={"schema_version":1,"job_id":job["job_id"],"sampled_monotonic":now,
+                    "settled":settled,"environment":environment,"gpu":gpu,
+                    "external_topology":adaptive_state["external_topology"]}
+            temporary=root/"capacity-live.tmp"
+            temporary.write_text(json.dumps(record,separators=(",",":"),allow_nan=False)+"\n")
+            os.replace(temporary,root/"capacity-live.json")
+        except (OSError,ValueError,TypeError):
+            pass
 
     def evaluation_stop_identity():
         if schedule is None:
@@ -1964,6 +2052,7 @@ def main():
                 telemetry_error = False
                 if not stopped:
                     tune_capacity()
+                    publish_capacity_state()
             time.sleep(5)
         progress.training_finished_at=time.monotonic()
         close_local_workers()
