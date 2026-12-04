@@ -6112,7 +6112,8 @@ def _poca_dual_device_forward(
         scopy.wait_stream(torch.cuda.current_stream(secondary))
         try:
             with torch.cuda.stream(pcopy), torch.cuda.stream(scopy), torch.cuda.device(secondary):
-                state, pairs = exchange.state(shard, secondary)
+                state, pairs = exchange.state(
+                    shard, secondary, defer_names=("critic.network_body._current_max_agents",))
         except BaseException:
             pcopy.synchronize()
             scopy.synchronize()
@@ -6175,8 +6176,9 @@ def _poca_dual_device_forward(
             # masks have been inspected. Refresh this tiny scalar after
             # the overlapped bulk model copy; all other state is unchanged.
             with torch.no_grad():
-                state["critic.network_body._current_max_agents"].copy_(
-                    body._current_max_agents, non_blocking=True)
+                maximum_replica = state["critic.network_body._current_max_agents"]
+                maximum_replica.copy_(body._current_max_agents, non_blocking=True)
+                exchange.transferred_bytes += maximum_replica.numel()*maximum_replica.element_size()
     except BaseException:
         if transfer_streams is not None:
             for stream in transfer_streams:
