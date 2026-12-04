@@ -63,6 +63,36 @@ if triton is not None:
         tl.store(PART_MASS+tl.program_id(0), tl.sum(tl.where(valid, weight, 0.0), 0))
 
     @triton.jit
+    def _value_forward(VALUES, OLD, RETURNS, WEIGHT, PART, DERIV,
+                       N: tl.constexpr, TOTAL: tl.constexpr, BLOCKS: tl.constexpr,
+                       EPS: tl.constexpr, B: tl.constexpr):
+        block = tl.program_id(0)
+        role = tl.program_id(1)
+        i = block*B + tl.arange(0, B)
+        valid = i < TOTAL
+        offset = role*TOTAL+i
+        pred = tl.load(VALUES+offset, valid, 0.0)
+        old = tl.load(OLD+offset, valid, 0.0)
+        target = tl.load(RETURNS+i, valid, 0.0)
+        weight = tl.load(WEIGHT+i%N, valid, 0.0)
+        change = pred-old
+        clipped = old+tl.minimum(tl.maximum(change, -EPS), EPS)
+        da = target-pred
+        db = target-clipped
+        a = da*da
+        b = db*db
+        choose_a = tl.where(a > b, 1.0, tl.where(a == b, 0.5, 0.0))
+        choose_b = tl.where(b > a, 1.0, tl.where(a == b, 0.5, 0.0))
+        inside = ((change >= -EPS) & (change <= EPS)).to(tl.float32)
+        derivative = -2.0*(choose_a*da+choose_b*db*inside)*weight
+        loss = tl.maximum(a, b)*weight
+        bad = (a != a) | (b != b)
+        loss = tl.where(bad, a+b, loss)
+        derivative = tl.where(bad, a+b, derivative)
+        tl.store(DERIV+offset, derivative, valid)
+        tl.store(PART+role*BLOCKS+block, tl.sum(tl.where(valid, loss, 0.0), 0))
+
+    @triton.jit
     def _gaussian_forward(MEAN, STD, ACTION, ACTIVE, LOGP, ENT,
                           N: tl.constexpr, EPS: tl.constexpr,
                           C: tl.constexpr, LOG_C: tl.constexpr, B: tl.constexpr):
@@ -122,6 +152,28 @@ class _PolicyLoss(torch.autograd.Function):
     def backward(ctx, grad):
         derivative, denominator = ctx.saved_tensors
         return derivative*(grad/denominator), None, None, None, None, None, None, None
+
+
+class _ValueLosses(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, predictions, old, returns, weights, mass, epsilon):
+        _, heads, rows = predictions.shape
+        total = heads*rows
+        blocks = triton.cdiv(total, BLOCK)
+        partial = predictions.new_empty((2, blocks))
+        derivative = torch.empty_like(predictions)
+        _value_forward[(blocks, 2)](
+            predictions, old, returns, weights, partial, derivative,
+            rows, total, blocks, epsilon, BLOCK, enable_fp_fusion=False,
+        )
+        denominator = mass.clamp_min(1.0)*heads
+        ctx.save_for_backward(derivative, denominator)
+        return partial.sum(dim=1)/denominator
+
+    @staticmethod
+    def backward(ctx, grad):
+        derivative, denominator = ctx.saved_tensors
+        return derivative*(grad/denominator).reshape(2, 1, 1), None, None, None, None, None
 
 
 class _GaussianStats(torch.autograd.Function):
@@ -187,3 +239,40 @@ def gaussian_stats(mean, std, actions, activity, epsilon):
             or actions.requires_grad or activity.requires_grad):
         return None
     return _GaussianStats.apply(mean, std, actions, activity, float(epsilon))
+
+
+def paired_value_losses(values, baselines, old_values, old_baselines, returns,
+                        mask, sample, global_mass, epsilon):
+    """Both value objectives, with a shared row mass and head count."""
+    if triton is None or not torch.is_grad_enabled() or not values:
+        return None
+    names = tuple(values)
+    if any(set(d) != set(names) for d in (baselines, old_values, old_baselines, returns)):
+        return None
+    reference = values[names[0]]
+    current = tuple(d[k] for d in (values, baselines) for k in names)
+    targets = tuple(d[k] for d in (old_values, old_baselines, returns) for k in names)
+    tensors = current + targets + (mask,)
+    if sample is not None:
+        tensors += (sample,)
+    if global_mass is not None:
+        tensors += (global_mass,)
+    if (not _eligible(reference, tensors)
+            or reference.ndim != 1 or reference.shape != mask.shape
+            or any(t.dtype != torch.float32 or t.shape != reference.shape
+                   for t in current + targets)
+            or not any(t.requires_grad for t in current)
+            or any(t.requires_grad for t in targets + tensors[len(current)+len(targets):])
+            or mask.dtype not in (torch.bool, torch.float32)
+            or (sample is not None and (sample.shape != mask.shape or sample.dtype != torch.float32))
+            or (global_mass is not None and (global_mass.ndim != 0 or global_mass.dtype != torch.float32))):
+        return None
+    heads, rows = len(names), reference.numel()
+    weights = mask.float()
+    if sample is not None:
+        weights = weights*sample
+    mass = weights.sum() if global_mass is None else global_mass
+    predictions = torch.stack(current).reshape(2, heads, rows)
+    old = torch.stack(targets[:2*heads]).reshape(2, heads, rows)
+    target = torch.stack(targets[2*heads:])
+    return tuple(_ValueLosses.apply(predictions, old, target, weights, mass, float(epsilon)).unbind(0))
