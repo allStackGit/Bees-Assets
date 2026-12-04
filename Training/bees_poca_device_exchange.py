@@ -13,6 +13,7 @@ class DeviceExchange:
         self.dirty = set()
         self.transferred_bytes = 0
         self.skipped_bytes = 0
+        self.gradient_transfer_bytes = 0
 
     def invalidate(self):
         """A mutation outside tracked Adam steps invalidates all cached layouts."""
@@ -58,7 +59,8 @@ class DeviceExchange:
             # in-place changes. Retain no references to obsolete parameters.
             layout = tuple((name,id(value),tuple(value.shape),parameter)
                            for name,value,parameter in entries)
-            versions = tuple(value._version for _,value,_ in entries)
+            versions = tuple(None if torch.is_inference(value) else value._version
+                             for _,value,_ in entries)
             previous = self.layouts.get(key)
             with torch.no_grad():
                 if target is None or target.numel() < length:
@@ -71,7 +73,8 @@ class DeviceExchange:
                 for i,(name,value,parameter) in enumerate(entries):
                     end = offset+value.numel()
                     if (not same_layout or not parameter or not value.requires_grad
-                            or id(value) in self.dirty or previous[1][i]!=versions[i]):
+                            or id(value) in self.dirty or versions[i] is None
+                            or previous[1][i]!=versions[i]):
                         changed.append((offset,end,value))
                     offset = end
                 copied = sum(end-start for start,end,_ in changed)
@@ -104,8 +107,7 @@ class DeviceExchange:
                 state[name] = replica
         return state, pairs
 
-    @staticmethod
-    def reduce(pairs):
+    def reduce(self, pairs):
         """Return only participating gradients to their authoritative leaves."""
         import torch
 
@@ -118,6 +120,7 @@ class DeviceExchange:
             for (destination, _, _), entries in groups.items():
                 packed = torch.cat([grad.detach().reshape(-1)
                                     for _, grad in entries]).to(destination, non_blocking=True)
+                self.gradient_transfer_bytes += packed.numel()*packed.element_size()
                 offset = 0
                 for original, grad in entries:
                     end = offset + grad.numel()
