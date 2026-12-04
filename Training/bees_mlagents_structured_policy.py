@@ -649,17 +649,26 @@ if _PACKED_ATTENTION_TRITON:
                      (i[:, None] < CAPACITY) & (a[None, :] < ATTENTION))
 
     @triton.jit
-    def _fixed_pool_forward(X, Scores, Presence, Out, Prob, Weight, Unclamped,
+    def _fixed_pool_forward(X, Scores, Presence, Out, Prob, Weight, Unclamped,Q,K,
                             WIDTH: tl.constexpr, SLOTS: tl.constexpr,
                             P0: tl.constexpr, P1: tl.constexpr,
-                            S: tl.constexpr, F: tl.constexpr):
+                            S: tl.constexpr, F: tl.constexpr,
+                            ATTENTION: tl.constexpr,A: tl.constexpr,Q0: tl.constexpr,
+                            INV_SCALE: tl.constexpr):
         row = tl.program_id(0)
         i = tl.arange(0, S)
         f = tl.arange(0, F)
         valid = i < SLOTS
         m = tl.load(Presence + row*P0 + i*P1, valid, 0.0)
         m = tl.minimum(tl.maximum(m, 0.0), 1.0)
-        score = tl.load(Scores + row*SLOTS + i, valid, 0.0)
+        if ATTENTION:
+            a = tl.arange(0,A)
+            q = tl.load(Q+row*Q0+a,a<ATTENTION,0.0)
+            k = tl.load(K+(row*SLOTS+i[:,None])*ATTENTION+a[None,:],
+                        valid[:,None]&(a[None,:]<ATTENTION),0.0)
+            score = tl.sum(k*q[None,:],1)*INV_SCALE
+        else:
+            score = tl.load(Scores + row*SLOTS + i, valid, 0.0)
         logit = tl.where(valid, score+(1.0-m)*-10000.0, -float("inf"))
         e = tl.exp(logit-tl.max(logit, 0))
         p = e/tl.sum(e, 0)
@@ -674,9 +683,11 @@ if _PACKED_ATTENTION_TRITON:
         tl.store(Unclamped+row, (mass>=1.0e-6).to(tl.float32))
 
     @triton.jit
-    def _fixed_pool_backward(X, Out, Prob, Weight, Unclamped, Grad, DX, DS,
+    def _fixed_pool_backward(X, Out, Prob, Weight, Unclamped, Grad, DX, DS,Q,K,DQ,DK,
                              WIDTH: tl.constexpr, SLOTS: tl.constexpr,
-                             S: tl.constexpr, F: tl.constexpr):
+                             S: tl.constexpr, F: tl.constexpr,
+                             ATTENTION: tl.constexpr,A: tl.constexpr,Q0: tl.constexpr,
+                             INV_SCALE: tl.constexpr):
         row = tl.program_id(0)
         i = tl.arange(0, S)
         f = tl.arange(0, F)
@@ -696,7 +707,17 @@ if _PACKED_ATTENTION_TRITON:
         ds = w*(tl.sum(x*g[None, :], 1)-c*correction)-p*(1.0-c)*correction
         tl.store(DX+(row*SLOTS+i[:, None])*WIDTH+f[None, :],
                  w[:, None]*g[None, :], valid[:, None] & feature[None, :])
-        tl.store(DS+row*SLOTS+i, ds, valid)
+        if ATTENTION:
+            a = tl.arange(0,A)
+            q = tl.load(Q+row*Q0+a,a<ATTENTION,0.0)
+            k = tl.load(K+(row*SLOTS+i[:,None])*ATTENTION+a[None,:],
+                        valid[:,None]&(a[None,:]<ATTENTION),0.0)
+            ds = tl.where(valid,ds*INV_SCALE,0.0)
+            tl.store(DQ+row*ATTENTION+a,tl.sum(k*ds[:,None],0),a<ATTENTION)
+            tl.store(DK+(row*SLOTS+i[:,None])*ATTENTION+a[None,:],
+                     q[None,:]*ds[:,None],valid[:,None]&(a[None,:]<ATTENTION))
+        else:
+            tl.store(DS+row*SLOTS+i, ds, valid)
 
     class _FusedFixedPool(torch.autograd.Function):
         @staticmethod
@@ -709,8 +730,8 @@ if _PACKED_ATTENTION_TRITON:
             s, f = triton.next_power_of_2(slots), triton.next_power_of_2(width)
             with torch.cuda.device(entities.device):
                 _fixed_pool_forward[(rows,)](
-                    entities, scores, presence, out, prob, weight, unclamped,
-                    width, slots, *presence.stride(), s, f, num_warps=4)
+                    entities, scores, presence, out, prob, weight, unclamped,scores,scores,
+                    width, slots, *presence.stride(), s, f,0,1,0,1.0,num_warps=4)
             ctx.save_for_backward(entities, out, prob, weight, unclamped)
             ctx.tile = s, f
             return out
@@ -723,8 +744,41 @@ if _PACKED_ATTENTION_TRITON:
             with torch.cuda.device(entities.device):
                 _fixed_pool_backward[(rows,)](
                     entities, out, prob, weight, unclamped, grad.contiguous(),
-                    dx, ds, width, slots, *ctx.tile, num_warps=4)
+                    dx, ds,ds,ds,ds,ds,width, slots, *ctx.tile,0,1,0,1.0,num_warps=4)
             return dx, ds, None
+
+    class _FusedDenseAttention(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx,entities,q,k,presence,inv_scale):
+            rows,slots,width = entities.shape
+            attention = q.shape[1]
+            out = entities.new_empty((rows,width))
+            prob,weight = entities.new_empty((rows,slots)),entities.new_empty((rows,slots))
+            unclamped = entities.new_empty((rows,))
+            tile = tuple(triton.next_power_of_2(n) for n in (slots,width,attention))
+            s,f,a = tile
+            with torch.cuda.device(entities.device):
+                _fixed_pool_forward[(rows,)](
+                    entities,prob,presence,out,prob,weight,unclamped,q,k,
+                    width,slots,*presence.stride(),s,f,attention,a,q.stride(0),inv_scale,
+                    num_warps=4,enable_fp_fusion=False)
+            ctx.save_for_backward(entities,q,k,out,prob,weight,unclamped)
+            ctx.tile = tile
+            ctx.inv_scale = inv_scale
+            return out
+
+        @staticmethod
+        def backward(ctx,grad):
+            entities,q,k,out,prob,weight,unclamped = ctx.saved_tensors
+            rows,slots,width = entities.shape
+            dx,dq,dk = torch.empty_like(entities),q.new_empty(q.shape),torch.empty_like(k)
+            s,f,a = ctx.tile
+            with torch.cuda.device(entities.device):
+                _fixed_pool_backward[(rows,)](
+                    entities,out,prob,weight,unclamped,grad.contiguous(),dx,prob,q,k,dq,dk,
+                    width,slots,s,f,q.shape[1],a,q.stride(0),ctx.inv_scale,
+                    num_warps=4,enable_fp_fusion=False)
+            return dx,dq,dk,None,None
 
     class _FusedPackedAttention(torch.autograd.Function):
         @staticmethod
@@ -1332,8 +1386,18 @@ class _MaskedAttentionPool(nn.Module):
             return singleton
 
         q = (learner_linear(query, self.query.weight, self.query.bias)
-             if projected_query is None else projected_query).unsqueeze(1)
+             if projected_query is None else projected_query)
         k = learner_linear(entities, self.key.weight, self.key.bias)
+        if (_PACKED_ATTENTION_TRITON and q.device.type=="cuda"
+                and q.dtype==k.dtype==entities.dtype==presence.dtype==torch.float32
+                and not presence.requires_grad and q.stride(1)==1
+                and entities.is_contiguous() and k.is_contiguous()
+                and entities.shape[0]>0 and 0<entities.shape[1]<=8
+                and not torch.onnx.is_in_onnx_export()):
+            result = _FusedDenseAttention.apply(entities,q,k,presence,1.0/self.scale)
+            record_kernel_dispatch("fused_dense_attention",entities.device)
+            return result
+        q = q.unsqueeze(1)
         if q.device.type == "cuda" and not torch.onnx.is_in_onnx_export():
             # No [batch, slots, attention_width] product temporary.
             scores = torch.bmm(q, k.transpose(1, 2)).squeeze(1) / self.scale
