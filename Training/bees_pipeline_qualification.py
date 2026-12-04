@@ -1267,6 +1267,15 @@ def adaptive_lifecycle(job, seconds, target_sps=None):
                                             if name in last_ppo and name in confirmation_baseline:
                                                 confirmation[field+"_per_second"] = (
                                                     last_ppo[name]-confirmation_baseline[name])/span
+                                        old_dispatches = confirmation_baseline.get("kernel_python_dispatches", {})
+                                        confirmation["kernel_python_dispatch_deltas"] = {
+                                            name: count-old_dispatches.get(name, 0)
+                                            for name, count in last_ppo.get("kernel_python_dispatches", {}).items()
+                                            if count>old_dispatches.get(name, 0)}
+                                        confirmation["graph_replay_deltas"] = {
+                                            name: last_ppo["total_"+name]-confirmation_baseline["total_"+name]
+                                            for name in ("graph_full_replays", "graph_adam_replays", "dual_graph_replays")
+                                            if "total_"+name in last_ppo and "total_"+name in confirmation_baseline}
                                         latest_confirmation=confirmation
                         else:
                             confirmation_key=confirmation_baseline=confirmation=None
@@ -1398,6 +1407,10 @@ def adaptive_lifecycle(job, seconds, target_sps=None):
             "completed_minibatches_per_second":minibatches/elapsed if elapsed>0 else None,
             "optimizer_counter_deltas":optimizer_deltas,
             "optimizer_rows_per_second":optimizer_rates,
+            "learner_kernel_requests":learner_kernel_requests(),
+            # Python dispatches include capture-time submissions. Replay
+            # counters separately identify work executed from cached graphs.
+            "kernel_python_dispatches_since_launch":last_ppo.get("kernel_python_dispatches", {}),
             "broker_steps_per_second":broker_rates,
             "target_first_epoch_sps":target_sps,
             "target_measured_first_epoch_sps":target_rate,
