@@ -26,13 +26,23 @@ def read_managed_allocation(path, max_envs):
     except OSError:
         return None
     if (not isinstance(value, dict)
-            or set(value) != {"revision", "env_limit", "cpus", "group_size", "paused"}
+            or set(value) != {"revision", "env_limit", "cpus", "group_size", "paused", "process_probe", "profile"}
             or type(value["revision"]) is not int or value["revision"] < 0
             or type(value["env_limit"]) is not int or not 1 <= value["env_limit"] <= max_envs
             or type(value["cpus"]) is not int or value["cpus"] < 1
             or type(value["group_size"]) is not int or not 1 <= value["group_size"] <= 8
-            or type(value["paused"]) is not bool):
+            or type(value["paused"]) is not bool
+            or type(value["process_probe"]) is not bool
+            or (value["process_probe"] and not value["paused"])):
         raise ValueError("Invalid managed actor allocation.")
+    profile = value["profile"]
+    if profile is not None and (not isinstance(profile, list) or len(profile) != 4
+            or any(type(n) is not int for n in profile)
+            or not 1 <= profile[0] <= value["env_limit"]
+            or not 1 <= profile[1] <= value["cpus"]
+            or not 1 <= profile[2] <= min(4, value["cpus"])
+            or not 0 <= profile[3] < len(worker.READY_GATHER_MICROSECONDS)):
+        raise ValueError("Invalid managed actor execution profile.")
     return value
 
 
@@ -62,6 +72,8 @@ class ElasticActorSession(worker.ActorSession):
         self._last_consumed_sample = None
         self._group_sample = None
         self._group_rate = None
+        self._process_probe_granted = False
+        self._process_measurement = None
         target_path = os.environ.get(WORKER_ENVS_TARGET_ENV, "").strip()
         self._env_target_path = (
             Path(target_path).expanduser().resolve() if target_path else None
@@ -143,6 +155,9 @@ class ElasticActorSession(worker.ActorSession):
         if value["revision"] <= self._allocation["revision"]:
             raise ValueError("Managed actor allocation revision did not advance.")
         previous = self._remote_capacity
+        if self._process_probe_granted and not value["process_probe"]:
+            self.client.capacity_trial(self.session_id, "release")
+            self._process_probe_granted = False
         if previous is not None:
             if previous["supply_granted"]:
                 self.client.capacity_trial(self.session_id, "supply-release")
@@ -158,15 +173,39 @@ class ElasticActorSession(worker.ActorSession):
         if self._requested_inference_threads is not None:
             self._requested_inference_threads = min(self._requested_inference_threads, value["cpus"])
         self._supply_group_size = value["group_size"]
+        changed_budget = any(value[key] != self._allocation[key] for key in ("cpus", "env_limit", "group_size"))
         self._allocation = value
+        profile = value["profile"]
+        if profile is not None:
+            envs, threads, lanes, gather = profile
+            worker.atomic_write_text(self._env_target_path, str(envs)+"\n", encoding="ascii")
+            self._requested_inference_threads = min(threads, value["cpus"])
+            self._active_upload_workers = min(lanes, self._allocation_upload_limit)
+            self._requested_gather_index = gather
         if previous is not None:
+            # Discard incompatible coordinate evidence; pausing a stable layout
+            # alone does not require repeating its full local discovery.
             self._remote_capacity = self._new_remote_capacity(previous["limit"])
+            if not changed_budget and not previous["local_discovery"]:
+                self._remote_capacity.update(local_discovery=False, retry_at=time.monotonic()+60)
+            if changed_budget:
+                self._remote_capacity["layout_changed"] = True
+            elif previous.get("layout_changed"):
+                self._remote_capacity["layout_changed"] = True
+                if not value["paused"]:
+                    self._remote_capacity["local_discovery"] = True
         self._write_throughput_metrics(force=True)
 
     def start(self) -> None:
         if self._allocation is not None:
             os.environ["BEES_ACTOR_CPU_BUDGET"] = str(self._allocation["cpus"])
         super().start()
+        if self._allocation is not None and self._allocation["profile"] is not None:
+            envs, threads, lanes, gather = self._allocation["profile"]
+            worker.atomic_write_text(self._env_target_path, str(envs)+"\n", encoding="ascii")
+            self._requested_inference_threads = threads
+            self._active_upload_workers = min(lanes, self._allocation_upload_limit)
+            self._requested_gather_index = gather
         self.manager._bees_before_worker_restart = self._before_worker_restart
 
     def _before_worker_restart(self) -> None:
@@ -194,6 +233,9 @@ class ElasticActorSession(worker.ActorSession):
             if self._group_rate is not None:
                 payload["group_consumed_steps_per_sec"] = self._group_rate
         if self._allocation is not None:
+            payload["process_probe_granted"] = self._process_probe_granted
+            if self._process_measurement is not None:
+                payload["process_measurement"] = self._process_measurement
             payload["allocation_revision"] = self._allocation["revision"]
             payload["allocation_env_limit"] = self._allocation["env_limit"]
             payload["allocation_paused"] = self._allocation["paused"]
@@ -1392,6 +1434,13 @@ class ElasticActorSession(worker.ActorSession):
         if now < capacity["next_poll"]:
             return
         capacity["next_poll"] = now + 10
+        if self._allocation is not None:
+            if self._allocation["process_probe"]:
+                # The permanent first actor is the machine trial owner. The
+                # ordinary capacity lock excludes other machines and learners.
+                self._process_probe_granted = self.client.capacity_trial(self.session_id, "acquire")
+            else:
+                self._process_probe_granted = False
         desired = self._desired_env_count()
         axes=["environments"]
         if (self.torch_device=="cpu" and self.torch_threads is None
@@ -1496,6 +1545,32 @@ class ElasticActorSession(worker.ActorSession):
                                     retry_at=now+30)
             return
         capacity["memory_bytes"] = used
+        if self._allocation is not None:
+            groups = state.get("registered_supply_groups", {})
+            revisions = state.get("registered_execution_revisions", {})
+            profiles = state.get("registered_execution_profiles", {})
+            counts = state.get("registered_env_counts", {})
+            # Capture one broker-clock observation of the complete topology.
+            # Measurements must not span a changed execution profile or control epoch.
+            if all(k in revisions and k in profiles and profiles[k] and k in counts for k in groups):
+                self._process_measurement = {
+                    "session": self.session_id, "clock": state.get("sampled_monotonic_ns"),
+                    "control": state.get("control_epoch"), "topology": state.get("topology_epoch"),
+                    "other": [[k, counts[k], revisions[k], profiles[k]] for k in sorted(groups)
+                              if groups[k] != self._supply_group],
+                    "members": [[k, counts[k], revisions[k], profiles[k]] for k in sorted(groups)
+                                if groups[k] == self._supply_group],
+                    "exclusive": state.get("capacity_trial_actor") == self.actor_id and self._process_probe_granted,
+                    "idle": not state.get("capacity_trial_active") and state.get("supply_trial_count")==0,
+                    "completed": state.get("completed_ppo_monotonic_ns"),
+                    "updates": state.get("completed_ppo_updates"),
+                    "minibatches": state.get("completed_ppo_minibatches"),
+                    "consumed": state.get("consumed_steps_by_group", {}).get(self._supply_group, 0),
+                    "accepted": state.get("accepted_steps_by_group", {}).get(self._supply_group, 0),
+                    "ram": used/limit, "vram": vram, "stable": stable,
+                }
+            else:
+                self._process_measurement = None
         if self._parallel_supply and not paused:
             self._record_measured_supply_profile(state, capacity, stable, used, limit, vram)
         # Lease pressure always wins over trial ownership. A safety shrink

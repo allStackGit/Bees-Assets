@@ -931,6 +931,7 @@ class ElasticWanBroker(base.WanActorBroker):
                 "session_id": self.session_id,
                 "policy_epoch": self._policy_epoch,
                 "capacity_trial_active": self._capacity_trial is not None,
+                "capacity_trial_actor": self._capacity_trial[0] if self._capacity_trial is not None else None,
                 "supply_trial_count": len(self._supply_trials),
                 "sampled_monotonic_ns": time.monotonic_ns(),
                 "registered_supply_groups": {

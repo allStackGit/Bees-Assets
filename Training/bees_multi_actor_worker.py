@@ -169,6 +169,9 @@ def run_group(args: Any) -> int:
     maximum_actors = max(args.actors, min(8, available_cpus, args.env_capacity))
     revision = 0
     transition = None
+    probe = None
+    probe_after = time.monotonic()+120
+    attempted = set()
     port_reservations = {}
     port_by_index = {0: args.local_base_port}
     counter_totals = {}
@@ -192,18 +195,97 @@ def run_group(args: Any) -> int:
     def cpu_budget(index, count):
         return max(1, available_cpus//count + (index<available_cpus%count))
 
-    def allocation(index, count, paused):
+    def allocation(index, count, paused, profiles=None):
         return {"revision": revision, "group_size": count, "paused": paused,
                 "env_limit": partition_environments(args.env_capacity, count, args.env_capacity)[index],
-                "cpus": cpu_budget(index, count)}
+                "cpus": cpu_budget(index, count),
+                "process_probe": probe is not None and paused and index == 0,
+                "profile": None if profiles is None else profiles[index]}
 
-    def publish_layout(count, paused):
+    def publish_layout(count, paused, profiles=None):
         nonlocal revision
         revision += 1
         for child in children:
-            value = allocation(child["index"], count, paused)
+            value = allocation(child["index"], count, paused, profiles)
             atomic_write_text(child["allocation_file"], json.dumps(value)+"\n", encoding="ascii")
             child["allocation"] = value
+
+    def live_profiles(values):
+        profiles = []
+        for v in values:
+            try:
+                gather = worker.READY_GATHER_MICROSECONDS.index(v["inference_gather_microseconds"])
+                p = [v["env_count"], v["inference_threads"], v["active_upload_workers"], gather]
+            except (KeyError, ValueError):
+                return None
+            if any(type(n) is not int for n in p) or min(p[:3]) < 1:
+                return None
+            profiles.append(p)
+        return profiles
+
+    def candidate_profiles(baseline, count):
+        total = max(count, sum(p[0] for p in baseline))
+        envs = partition_environments(total, count, args.env_capacity)
+        threads = sum(p[1] for p in baseline)
+        lanes = sum(p[2] for p in baseline)
+        gather = min(p[3] for p in baseline)
+        return [[envs[i], min(cpu_budget(i,count), max(1, threads//count+(i<threads%count))),
+                 min(args.upload_workers, cpu_budget(i,count), max(1, lanes//count+(i<lanes%count))),
+                 gather] for i in range(count)]
+
+    def probe_window(p, sample, count):
+        """Measure nonoverlapping completed optimizer work on the broker clock."""
+        if (not isinstance(sample, dict) or not sample.get("exclusive") or not sample.get("stable")
+                or len(sample.get("members", [])) != count
+                or sample.get("ram", 1) >= 0.85 or sample.get("vram", 1) >= 0.95
+                or any(type(sample.get(k)) is not int or sample[k] <= 0
+                       for k in ("clock", "completed", "updates", "minibatches"))):
+            p.pop("window", None)
+            return None
+        context = [sample["session"], sample["control"], sample["other"]]
+        if p.get("context") is not None and p["context"] != context:
+            return False
+        signature = [context, sample["topology"], sample["members"]]
+        old = p.get("window")
+        if (old is None or old["signature"] != signature
+                or sample["clock"] < old["last_clock"]
+                or sample["clock"]-old["last_clock"] > 35*10**9):
+            p["window"] = {"signature": signature, "sample": sample, "last_clock": sample["clock"]}
+            return None
+        old["last_clock"] = sample["clock"]
+        first = old["sample"]
+        elapsed = (sample["completed"]-first["completed"])/1e9
+        if elapsed < 120 or sample["updates"]-first["updates"] < 2:
+            return None
+        if sample["minibatches"] <= first["minibatches"] or sample["consumed"] < first["consumed"]:
+            p.pop("window", None)
+            return None
+        p["context"] = context
+        p.pop("window", None)
+        return {"optimizer": (sample["minibatches"]-first["minibatches"])/elapsed,
+                "consumed": (sample["consumed"]-first["consumed"])/((sample["clock"]-first["clock"])/1e9),
+                "seconds": elapsed}
+
+    def begin_restore(reason):
+        if probe["phase"] == "restore":
+            return
+        print(f"[Bees WAN process search] restoring {probe['original']} actors: {reason}", flush=True)
+        probe.update(phase="restore", deadline=time.monotonic()+900)
+        probe.pop("window", None)
+        atomic_write_text(process_target, f"{probe['original']}\n", encoding="ascii")
+
+    def finish_probe(count):
+        nonlocal probe, probe_after
+        attempted.add(probe["candidate"])
+        if len(attempted | {count}) >= maximum_actors:
+            attempted.clear()
+            delay = 1800
+        else:
+            delay = 300
+        probe = None
+        probe_after = time.monotonic()+delay
+        publish_layout(count, False)
+        atomic_write_text(process_target, f"{count}\n", encoding="ascii")
 
     def is_running(h):
         return (isinstance(h, dict) and h.get("state") == "ready"
@@ -390,19 +472,82 @@ def run_group(args: Any) -> int:
             if dynamic:
                 count = len(children)
                 now = time.monotonic()
-                if transition is None and all(is_running(h) for h in health) and all(
-                        allocation_applied(c, v) for c, v in zip(children, values)):
+                ready = all(is_running(h) for h in health) and all(
+                        allocation_applied(c, v) for c, v in zip(children, values))
+                sample = values[0].get("process_measurement") if values else None
+                if transition is None and probe is None and ready and now >= probe_after and maximum_actors > 1:
+                    baseline = live_profiles(values)
+                    if (baseline is not None and isinstance(sample, dict) and sample.get("idle")
+                            and all(v.get("adaptive_local_discovery") is False for v in values)
+                            and len(sample.get("members", [])) == count):
+                        choices = [n for n in range(1,maximum_actors+1) if n != count and n not in attempted]
+                        if not choices:
+                            attempted.clear()
+                            choices = [n for n in range(1,maximum_actors+1) if n != count]
+                        candidate = min(choices, key=lambda n:(abs(n-count),-n))
+                        probe = {"phase":"baseline", "original":count, "candidate":candidate,
+                                 "baseline_profiles":baseline, "candidate_profiles":candidate_profiles(baseline,candidate),
+                                 "deadline":now+900}
+                        publish_layout(count, True, baseline)
+                        print(f"[Bees WAN process search] compare {count}->{candidate} actors", flush=True)
+                        ready = False
+                if transition is None and probe is not None:
+                    phase = probe["phase"]
+                    if phase == "baseline" and ready:
+                        rate = probe_window(probe, sample, count)
+                        if isinstance(rate, dict):
+                            probe.update(phase="candidate", baseline=rate, deadline=now+1500, profile_applied=False)
+                            atomic_write_text(process_target, f"{probe['candidate']}\n", encoding="ascii")
+                        elif now >= probe["deadline"] or rate is False:
+                            finish_probe(count)
+                    elif phase == "baseline" and now >= probe["deadline"]:
+                        finish_probe(count)
+                    elif phase == "candidate":
+                        if now >= probe["deadline"] or (count == probe["candidate"] and ready and not values[0].get("process_probe_granted")):
+                            begin_restore("measurement or exclusive trial unavailable")
+                        elif count == probe["candidate"] and ready:
+                            if not probe["profile_applied"]:
+                                publish_layout(count, True, probe["candidate_profiles"])
+                                probe["profile_applied"] = True
+                                ready = False
+                            elif live_profiles(values) == probe["candidate_profiles"]:
+                                rate = probe_window(probe, sample, count)
+                                if rate is False:
+                                    begin_restore("another machine or control epoch changed")
+                                elif isinstance(rate, dict):
+                                    base = probe["baseline"]["optimizer"]
+                                    improved = rate["optimizer"] > base*1.05
+                                    equivalent = rate["optimizer"] >= base*0.95 and count < probe["original"]
+                                    print(f"[Bees WAN process search] {probe['original']}={base:.3f} "
+                                          f"{count}={rate['optimizer']:.3f} completed minibatches/sec; "
+                                          f"machine consumption={rate['consumed']:.1f}/sec", flush=True)
+                                    if improved or equivalent:
+                                        finish_probe(count)
+                                    else:
+                                        begin_restore("no measured throughput improvement")
+                    elif phase == "restore":
+                        if now >= probe["deadline"]:
+                            finish_probe(count)
+                        elif count == probe["original"] and ready:
+                            if not probe.get("restore_profile_applied"):
+                                publish_layout(count, True, probe["baseline_profiles"])
+                                probe["restore_profile_applied"] = True
+                                ready = False
+                            elif live_profiles(values) == probe["baseline_profiles"]:
+                                finish_probe(count)
+                if transition is None and ready:
                     try:
                         requested = int(process_target.read_text(encoding="ascii").strip())
                     except (OSError, ValueError):
                         requested = count
-                    if count < requested <= maximum_actors:
+                    authorized = probe is None or probe["phase"] == "restore" or (values and values[0].get("process_probe_granted"))
+                    if authorized and count < requested <= maximum_actors:
                         # First reduce incumbent logical budgets. Their ports,
                         # live policy and remaining Unity environments stay owned.
                         publish_layout(count+1, True)
                         transition = {"phase": "shrinking-budgets", "original": count,
                                       "deadline": now+180}
-                    elif 1 <= requested < count:
+                    elif authorized and 1 <= requested < count:
                         publish_layout(count, True)
                         request_retirement(children[-1])
                         transition = {"phase": "retiring", "original": count}
@@ -411,6 +556,8 @@ def run_group(args: Any) -> int:
                     phase = transition["phase"]
                     original = transition["original"]
                     if phase == "shrinking-budgets":
+                        if probe is not None and probe["phase"] != "restore" and not values[0].get("process_probe_granted"):
+                            transition["deadline"] = now
                         settled = all(allocation_applied(c, v) for c, v in zip(children, values))
                         if settled:
                             memory = [v.get("adaptive_memory_bytes") for v in values]
@@ -430,28 +577,43 @@ def run_group(args: Any) -> int:
                                     else:
                                         transition.update(phase="starting", deadline=now+240)
                             if transition["phase"] == "shrinking-budgets" and now >= transition["deadline"]:
-                                publish_layout(original, False)
-                                atomic_write_text(process_target, f"{original}\n", encoding="ascii")
+                                if probe is not None and probe["phase"] != "restore":
+                                    begin_restore("actor admission unavailable")
+                                elif probe is not None:
+                                    finish_probe(original)
+                                else:
+                                    atomic_write_text(process_target, f"{original}\n", encoding="ascii")
+                                publish_layout(original, probe is not None)
                                 transition = None
                         elif now >= transition["deadline"]:
-                            publish_layout(original, False)
-                            atomic_write_text(process_target, f"{original}\n", encoding="ascii")
+                            if probe is not None and probe["phase"] != "restore":
+                                begin_restore("incumbent allocation did not settle")
+                            elif probe is not None:
+                                finish_probe(original)
+                            else:
+                                atomic_write_text(process_target, f"{original}\n", encoding="ascii")
+                            publish_layout(original, probe is not None)
                             transition = None
                     elif phase == "starting":
                         candidate = children[-1]
                         # A broker claim, Unity startup and one actual simulation
                         # step must complete before treating the new actor as live.
                         if len(health)==len(children) and is_running(health[-1]) and allocation_applied(candidate, values[-1]):
-                            publish_layout(len(children), False)
+                            publish_layout(len(children), probe is not None)
                             transition = None
                         elif candidate["process"].poll() is not None or now >= transition["deadline"]:
                             request_retirement(candidate)
                             transition["phase"] = "rollback"
                     elif phase in ("retiring", "rollback") and retirement_complete(children[-1]):
                         children.pop()
-                        publish_layout(len(children), False)
+                        publish_layout(len(children), probe is not None)
                         if phase == "rollback":
-                            atomic_write_text(process_target, f"{len(children)}\n", encoding="ascii")
+                            if probe is not None and probe["phase"] != "restore":
+                                begin_restore("candidate actor failed to start")
+                            elif probe is not None:
+                                finish_probe(len(children))
+                            else:
+                                atomic_write_text(process_target, f"{len(children)}\n", encoding="ascii")
                         transition = None
                 # Re-read after membership changes; never include a starting
                 # or retiring process in the retained collectors' health.
@@ -462,7 +624,7 @@ def run_group(args: Any) -> int:
             else:
                 retained = children
 
-            if total_target_value and transition is None:
+            if total_target_value and transition is None and probe is None:
                 try:
                     raw = Path(total_target_value).read_text(encoding="ascii").strip()
                     desired = int(raw)
@@ -524,7 +686,7 @@ def run_group(args: Any) -> int:
                         aggregated["learner_consumed_steps_total"] = latest["group_consumption_sample"]["steps"]
                         if "group_consumed_steps_per_sec" in latest:
                             aggregated["learner_consumed_steps_per_sec"] = latest["group_consumed_steps_per_sec"]
-                    if transition is not None or not all(allocation_applied(c,v) for c,v in zip(retained,values)):
+                    if transition is not None or probe is not None or not all(allocation_applied(c,v) for c,v in zip(retained,values)):
                         aggregated.pop("measured_supply_profile", None)
                 if parent_metrics is not None:
                     try:
