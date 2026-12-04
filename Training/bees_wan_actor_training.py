@@ -224,14 +224,26 @@ def load_auth_token(path: str | Path) -> str:
     return token
 
 
-def encode_payload(value: Any) -> bytes:
-    raw = pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL)
+def _compress_payload(raw: bytes) -> bytes:
     if len(raw) > MAX_DECOMPRESSED_PAYLOAD_BYTES:
         raise ValueError("WAN actor payload exceeds decompressed size limit")
     encoded = zlib.compress(raw, level=1)
     if len(encoded) > MAX_COMPRESSED_PAYLOAD_BYTES:
         raise ValueError("WAN actor payload exceeds compressed size limit")
     return encoded
+
+
+def encode_payload(value: Any) -> bytes:
+    return _compress_payload(pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL))
+
+
+def encode_trajectory_upload(value: Any, *, allow_raw: bool) -> Tuple[bytes, bool]:
+    raw = pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL)
+    # Keep the same HTTP body and buffered admission limit. If a large
+    # local cohort does not fit, use the normal compressed wire format.
+    if allow_raw and len(raw) <= MAX_COMPRESSED_PAYLOAD_BYTES:
+        return raw, True
+    return _compress_payload(raw), False
 
 
 def decode_payload(data: bytes, *, return_serialized: bool = False) -> Any:
@@ -434,6 +446,7 @@ class WanActorBroker:
     def session_payload(self) -> Mapping[str, Any]:
         return {
             "protocol_version": WAN_PROTOCOL_VERSION,
+            "raw_trajectory_upload": True,
             "mlagents_version": EXPECTED_MLAGENTS_VERSION,
             "session_id": self.session_id,
             "actor_count": self.options.actor_count,
@@ -570,11 +583,16 @@ class WanActorBroker:
 
             def _decode_body(
                 self, data: bytes, timings: Optional[Dict[str, float]] = None,
-                *, return_serialized: bool = False,
+                *, return_serialized: bool = False, raw_trajectory: bool = False,
             ) -> Any:
-                # Pickle is protected by the private forward and bearer credential.
+                # Both wire formats use the same authenticated pickle contract
+                # and the same bounded Content-Length and decoder admission.
                 decode_started = time.perf_counter() if timings is not None else 0.0
-                payload = decode_payload(data, return_serialized=return_serialized)
+                if raw_trajectory:
+                    value = pickle.loads(data)
+                    payload = (value, data) if return_serialized else value
+                else:
+                    payload = decode_payload(data, return_serialized=return_serialized)
                 if timings is not None:
                     timings["decode"] = time.perf_counter() - decode_started
                 return payload
@@ -653,7 +671,7 @@ class WanActorBroker:
                         body_length = self._payload_length()
                         if not broker.reserve_upload_body(body_length):
                             broker.observe_upload_rejection("body_budget")
-                            self._error(429, "backpressure", "Broker compressed upload memory is full.", close=True)
+                            self._error(429, "backpressure", "Broker upload body memory is full.", close=True)
                             return
                         try:
                             compressed = self._read_body(body_length, timings)
@@ -663,8 +681,12 @@ class WanActorBroker:
                                 broker._upload_decode_slots.acquire()
                                 decoded_slot = True
                             try:
+                                encoding = self.headers.get("X-Bees-Trajectory-Encoding", "zlib")
+                                if encoding not in ("zlib", "raw"):
+                                    raise ValueError("Unknown trajectory upload encoding")
                                 payload, serialized_payload = self._decode_body(
-                                    compressed, timings, return_serialized=True
+                                    compressed, timings, return_serialized=True,
+                                    raw_trajectory=encoding == "raw",
                                 )
                             finally:
                                 if decoded_slot:
