@@ -320,7 +320,9 @@ def main(argv=None) -> int:
             "BEES_REMOTE_ADAPT_GPU_PCI": job["expected_gpu_pci"] or "",
             "BEES_REMOTE_ADAPT_GPU_UUID": job["expected_gpu_cuda_uuid"] or "",
         })
-    threads = str(job["torch_threads"])
+    # Adaptive Torch sizing occurs in the actor. Avoid preallocating a
+    # full fixed BLAS team before its effective CPU lease is discovered.
+    threads = "1" if adaptive else str(job["torch_threads"])
     os.environ.update({"OMP_NUM_THREADS": threads, "MKL_NUM_THREADS": threads,
                        "OPENBLAS_NUM_THREADS": threads, "BEES_HUB_EVAL_THREADS": threads})
     player = None
@@ -354,6 +356,7 @@ def main(argv=None) -> int:
                         ("effective_actor_cpus","actor_effective_cpu_capacity","count"),
                         ("inference_threads","actor_inference_threads","count"),
                         ("active_upload_workers","actor_active_upload_workers","count"),
+                        ("inference_gather_microseconds","actor_inference_gather_microseconds","count"),
                         ("prefetched_policy_activations_total","actor_prefetched_policy_activations","count"),
                         ("raw_upload_requests_total","actor_raw_upload_requests","count"),
                         ("compressed_upload_requests_total","actor_compressed_upload_requests","count"),
