@@ -137,8 +137,7 @@ internal static class RlOneVsOneCombatTelemetry
 
     /// <summary>
     /// Capture aim on every policy decision, including moving agents and unfired shots.
-    /// FreshAimSlotMask distinguishes a new aim action from the previously held aim
-    /// when its continuous output falls inside the policy's aim dead zone.
+    /// FreshAimSlotMask distinguishes the independent change-aim action from retain.
     /// Enemy visibility matches policy observations; sectors are policy-relative.
     /// </summary>
     internal static void RecordPolicyDecision(

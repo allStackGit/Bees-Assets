@@ -16,7 +16,7 @@ namespace Bees.Tests.EditMode
             Type agentType = RuntimeAssembly.GetType("RlOneVsOneAgent");
             Type schemaType = RuntimeAssembly.GetType("RlPolicySchema");
 
-            Assert.That(RuntimeAssembly.GetStaticField(schemaType, "Version"), Is.EqualTo(23));
+            Assert.That(RuntimeAssembly.GetStaticField(schemaType, "Version"), Is.EqualTo(27));
             Assert.That((string)RuntimeAssembly.GetStaticField(schemaType, "Signature"),
                 Does.Contain("healing=weapon-exclusive"));
             Assert.That(RuntimeAssembly.GetStaticField(agentType, "MaxObservedAllies"), Is.EqualTo(64));
@@ -39,12 +39,12 @@ namespace Bees.Tests.EditMode
             Assert.That(RuntimeAssembly.GetStaticField(agentType, "CollisionAsteroidObservationSize"), Is.EqualTo(11));
             Assert.That(RuntimeAssembly.GetStaticField(agentType, "ObservationSize"), Is.EqualTo(7743));
             Assert.That(RuntimeAssembly.GetStaticField(agentType, "CommunicationContinuousActionCount"), Is.EqualTo(4));
-            Assert.That(RuntimeAssembly.GetStaticField(agentType, "CommunicationContinuousActionStart"), Is.EqualTo(12));
-            Assert.That(RuntimeAssembly.GetStaticField(agentType, "ContinuousActionCount"), Is.EqualTo(16));
+            Assert.That(RuntimeAssembly.GetStaticField(agentType, "CommunicationContinuousActionStart"), Is.EqualTo(7));
+            Assert.That(RuntimeAssembly.GetStaticField(agentType, "ContinuousActionCount"), Is.EqualTo(11));
             Assert.That(RuntimeAssembly.GetStaticField(agentType, "WeaponFireBranchCount"), Is.EqualTo(5));
             Assert.That(RuntimeAssembly.GetStaticField(agentType, "WeaponFireBranchSize"), Is.EqualTo(2));
-            Assert.That(RuntimeAssembly.GetStaticField(agentType, "SpecialActionBranch"), Is.EqualTo(5));
-            Assert.That(RuntimeAssembly.GetStaticField(agentType, "DiscreteBranchCount"), Is.EqualTo(6));
+            Assert.That(RuntimeAssembly.GetStaticField(agentType, "SpecialActionBranch"), Is.EqualTo(10));
+            Assert.That(RuntimeAssembly.GetStaticField(agentType, "DiscreteBranchCount"), Is.EqualTo(11));
             Assert.That(RuntimeAssembly.GetStaticField(agentType, "SpecialActionBranchSize"), Is.EqualTo(5));
             Assert.That(RuntimeAssembly.GetStaticField(agentType, "ShipSpecialAction"), Is.EqualTo(1));
             Assert.That(RuntimeAssembly.GetStaticField(agentType, "MiningAction"), Is.EqualTo(2));
@@ -58,12 +58,13 @@ namespace Bees.Tests.EditMode
             Type agentType = RuntimeAssembly.GetType("RlOneVsOneAgent");
             int[] branchSizes = (int[])RuntimeAssembly.InvokeStatic(agentType, "CreateDiscreteBranchSizes");
 
-            Assert.That(branchSizes.Length, Is.EqualTo(6));
+            Assert.That(branchSizes.Length, Is.EqualTo(11));
             for (int slot = 0; slot < 5; slot++)
             {
                 Assert.That(branchSizes[slot], Is.EqualTo(2), $"Weapon slot {slot} must have an independent cease/fire branch.");
+                Assert.That(branchSizes[5 + slot], Is.EqualTo(2), $"Weapon slot {slot} must have an independent retain/change branch.");
             }
-            Assert.That(branchSizes[5], Is.EqualTo(5));
+            Assert.That(branchSizes[10], Is.EqualTo(5));
         }
 
         [Test]

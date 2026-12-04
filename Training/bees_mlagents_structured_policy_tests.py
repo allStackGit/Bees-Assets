@@ -1,4 +1,4 @@
-"""Focused tests for the Bees v26 structured MA-POCA actor architecture."""
+"""Focused tests for the Bees v27 structured MA-POCA actor architecture."""
 
 from __future__ import annotations
 
@@ -371,10 +371,10 @@ class StructuredPolicyArchitectureTests(unittest.TestCase):
         masks = torch.ones((2, sum(BEES_DISCRETE_BRANCHES)))
         dists = model._get_dists(encoded, masks)
 
-        self.assertEqual(dists.continuous.mean.shape, (2, 16))
-        self.assertEqual(len(dists.discrete), 6)
+        self.assertEqual(dists.continuous.deterministic_sample().shape, (2, 11))
+        self.assertEqual(len(dists.discrete), 11)
 
-        objective = dists.continuous.mean.sum()
+        objective = dists.continuous.deterministic_sample().sum() + dists.continuous.aim.concentration.sum()
         for distribution in dists.discrete:
             objective = objective + distribution.logits.sum()
         objective.backward()
