@@ -2110,6 +2110,17 @@ class ActorSession:
         self._write_throughput_metrics()
 
     def close(self) -> None:
+        # On intentional elastic retirement the rollout producer has stopped,
+        # but the registered actor still owns its already staged uploads.
+        # Let those requests drain before the caller releases the broker slot.
+        # Session failures and central generation changes cannot safely drain.
+        if (self.stop.is_set() and self.session.get("explicit_actor_retirement") is True
+                and not self._session_changed.is_set() and self._uploaders):
+            if not self._upload_idle.wait(timeout=10.0):
+                with self._upload_pending_lock:
+                    pending = self._upload_pending
+                print(f"[Bees WAN actor] retirement drain timed out with {pending} pending uploads; "
+                      "closing the session", file=sys.stderr, flush=True)
         self._upload_stop.set()
         self._step_diagnostic_stop.set()
         if self.manager is not None:
@@ -2796,7 +2807,9 @@ class ActorSession:
         self.client._upload_connections.lane=index
         carried: Optional[Mapping[str, Any]] = None
         try:
-            while not self._upload_stop.is_set() and not self.stop.is_set():
+            # Only close() owns uploader cancellation. A producer stop can
+            # precede an intentional drain of queued and in-flight requests.
+            while not self._upload_stop.is_set():
                 if carried is not None:
                     first, carried = carried, None
                 else:
@@ -2842,7 +2855,7 @@ class ActorSession:
                 with self._upload_pending_lock:
                     self._upload_inflight += 1
                 try:
-                    while not self._upload_stop.is_set() and not self.stop.is_set():
+                    while not self._upload_stop.is_set():
                         try:
                             self.client.trajectories(payload)
                             self._record_accepted_trajectories(
