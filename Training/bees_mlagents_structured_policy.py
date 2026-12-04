@@ -515,6 +515,37 @@ def _mlp(input_size: int, output_size: int) -> nn.Sequential:
     )
 
 
+def _group_fixed_encoders(encoders, inputs):
+    """Batch independent small MLPs with equal output widths.
+
+    Padding is restricted to their small input dimensions, and each encoder
+    keeps its own trainable weights. The BF16 path retains its individual
+    GEMM admission decisions.
+    """
+    if (_LEARNER_BF16 or inputs[0].device.type != "cuda"
+            or inputs[0].dtype != torch.float32 or not torch.is_grad_enabled()
+            or torch.onnx.is_in_onnx_export()
+            or any(type(m) is not _LearnerMLP or len(m) != 4
+                   or type(m[0]) is not nn.Linear or type(m[2]) is not nn.Linear
+                   or m[0].bias is None or m[2].bias is None
+                   or type(m[1]) is not nn.LeakyReLU or type(m[3]) is not nn.LeakyReLU
+                   or m[1].negative_slope != 0.01 or m[3].negative_slope != 0.01
+                   or m[0].out_features != 32 or m[2].in_features != 32
+                   or m[2].out_features != 32 for m in encoders)):
+        return tuple(m(x) for m, x in zip(encoders, inputs))
+    import torch.nn.functional as F
+    width = max(x.shape[-1] for x in inputs)
+    width = (width + 7) // 8 * 8
+    x = torch.stack([F.pad(v, (0, width-v.shape[-1])) for v in inputs])
+    w = torch.stack([F.pad(m[0].weight, (0, width-m[0].in_features))
+                     for m in encoders])
+    b = torch.stack([m[0].bias for m in encoders]).unsqueeze(1)
+    hidden = F.leaky_relu(torch.baddbmm(b, x, w.transpose(1, 2)))
+    w = torch.stack([m[2].weight for m in encoders])
+    b = torch.stack([m[2].bias for m in encoders]).unsqueeze(1)
+    return F.leaky_relu(torch.baddbmm(b, hidden, w.transpose(1, 2))).unbind(0)
+
+
 def _pool_single_occupied_entity(
     entities: torch.Tensor,
     presence: torch.Tensor,
@@ -596,12 +627,14 @@ class _MaskedAttentionPool(nn.Module):
         query: torch.Tensor,
         entities: torch.Tensor,
         presence: torch.Tensor,
+        *,
+        projected_query=None,
     ) -> torch.Tensor:
         singleton = _pool_single_occupied_entity(entities, presence)
         if singleton is not None:
             return singleton
 
-        q = self.query(query).unsqueeze(1)
+        q = (self.query(query) if projected_query is None else projected_query).unsqueeze(1)
         k = self.key(entities)
         if q.device.type == "cuda" and not torch.onnx.is_in_onnx_export():
             # No [batch, slots, attention_width] product temporary.
@@ -628,6 +661,7 @@ class _MaskedAttentionPool(nn.Module):
         single_occupied: bool = False,
         segments=None,
         padded: bool = False,
+        projected_query=None,
     ) -> torch.Tensor:
         """Exact masked attention over only occupied rows."""
 
@@ -637,7 +671,7 @@ class _MaskedAttentionPool(nn.Module):
                 (batch_size, entities.shape[1])
             )
 
-        q = self.query(query)
+        q = self.query(query) if projected_query is None else projected_query
         k = self.key(entities)
         if (
             _PACKED_ATTENTION_TRITON
@@ -1555,9 +1589,46 @@ class BeesStructuredObservationEncoder(nn.Module):
         # channels that the structured encoder actually consumes normalized.
         self_obs = fixed_features[0]
         self_embedding = self.self_encoder(self_obs)
+        projected_queries = {}
+        if (raw.device.type == "cuda" and raw.dtype == torch.float32
+                and torch.is_grad_enabled() and not torch.onnx.is_in_onnx_export()
+                and not _LEARNER_BF16):
+            # All pools read the same query input. Select only participating
+            # packed families, preserving grad=None for wholly absent pools.
+            candidates = (
+                ("allies", self.ally_pool, ALLY_COUNT),
+                ("enemies", self.enemy_pool, ENEMY_COUNT),
+                ("mining", self.mining_pool, MINING_COUNT),
+                ("map_objects", self.map_object_pool, MAP_OBJECT_COUNT),
+                ("collisions", self.collision_pool, COLLISION_COUNT),
+                ("self_weapons", self.self_weapon_pool, BEES_WEAPON_SLOTS),
+            )
+            layers = []
+            for name, pool, full_count in candidates:
+                entry = scope_plan.get(name)
+                if (name != "self_weapons" and isinstance(entry, Mapping)
+                        and int(entry.get("batch_size", -1)) == raw.shape[0]
+                        and int(entry.get("slot_count", -1)) == _slot_limit(name, full_count)
+                        and isinstance(entry.get("active"), torch.Tensor)
+                        and not entry["active"].numel()):
+                    continue
+                layers.append((name, pool.query))
+            if len(layers) > 1 and all(type(layer) is nn.Linear and layer.bias is not None
+                                       for _, layer in layers):
+                combined = torch.nn.functional.linear(
+                    self_embedding,
+                    torch.cat([layer.weight for _, layer in layers]),
+                    torch.cat([layer.bias for _, layer in layers]),
+                )
+                projected_queries = dict(zip(
+                    [name for name, _ in layers],
+                    combined.split([layer.out_features for _, layer in layers], dim=1),
+                ))
 
-        capability = self.capability_encoder(
-            fixed_features[1]
+        capability, objective, tail = _group_fixed_encoders(
+            (self.capability_encoder, self.objective_encoder, self.tail_encoder),
+            (fixed_features[1], fixed_features[2],
+             torch.cat((fixed_features[5], fixed_features[6]), dim=1)),
         )
 
         parent_raw = None if features is not None else raw[:, PARENT_START : PARENT_START + PARENT_SIZE].reshape(
@@ -1693,6 +1764,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                 single_occupied=ally_single,
                 segments=ally_segments,
                 padded=graph_padded,
+                projected_query=projected_queries.get("allies"),
             )
             offset += ally_size
 
@@ -1711,6 +1783,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                 single_occupied=enemy_single,
                 segments=enemy_segments,
                 padded=graph_padded,
+                projected_query=projected_queries.get("enemies"),
             )
         else:
             if features is not None:
@@ -1738,6 +1811,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                     single_occupied=ally_single,
                     segments=ally_segments,
                     padded=graph_padded,
+                    projected_query=projected_queries.get("allies"),
                 )
             else:
                 ally_embedding, ally_presence = self._encode_allies(
@@ -1748,6 +1822,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                     self_embedding,
                     ally_embedding,
                     ally_presence,
+                    projected_query=projected_queries.get("allies"),
                 )
 
             if enemy_active is not None:
@@ -1768,6 +1843,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                     single_occupied=enemy_single,
                     segments=enemy_segments,
                     padded=graph_padded,
+                    projected_query=projected_queries.get("enemies"),
                 )
             else:
                 enemy_embedding = self._encode_entities(
@@ -1783,6 +1859,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                     self_embedding,
                     enemy_embedding,
                     enemy_presence,
+                    projected_query=projected_queries.get("enemies"),
                 )
 
         weapon_embeddings = self._encode_self_weapons(
@@ -1795,6 +1872,7 @@ class BeesStructuredObservationEncoder(nn.Module):
             self_embedding,
             weapon_embeddings,
             weapon_presence,
+            projected_query=projected_queries.get("self_weapons"),
         )
 
         mining_count = _slot_limit("mining", MINING_COUNT)
@@ -1840,6 +1918,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                 single_occupied=mining_single,
                 segments=mining_segments,
                 padded=graph_padded,
+                projected_query=projected_queries.get("mining"),
             )
         else:
             mining_entities, mining_presence = self._encode_set(
@@ -1852,6 +1931,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                 self_embedding,
                 mining_entities,
                 mining_presence,
+                projected_query=projected_queries.get("mining"),
             )
 
         map_count = _slot_limit("map_objects", MAP_OBJECT_COUNT)
@@ -1898,6 +1978,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                 single_occupied=map_single,
                 segments=map_segments,
                 padded=graph_padded,
+                projected_query=projected_queries.get("map_objects"),
             )
         else:
             map_entities, map_presence = self._encode_set(
@@ -1910,6 +1991,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                 self_embedding,
                 map_entities,
                 map_presence,
+                projected_query=projected_queries.get("map_objects"),
             )
 
         collision_count = _slot_limit(
@@ -1959,6 +2041,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                 single_occupied=collision_single,
                 segments=collision_segments,
                 padded=graph_padded,
+                projected_query=projected_queries.get("collisions"),
             )
         else:
             collision_entities, collision_presence = self._encode_set(
@@ -1971,27 +2054,15 @@ class BeesStructuredObservationEncoder(nn.Module):
                 self_embedding,
                 collision_entities,
                 collision_presence,
+                projected_query=projected_queries.get("collisions"),
             )
 
-        objective = self.objective_encoder(
-            fixed_features[2]
-        )
         navigation = self.navigation_encoder(
             fixed_features[3]
         )
         exploration = self.exploration_encoder(
             fixed_features[4]
         )
-        tail = self.tail_encoder(
-            torch.cat(
-                [
-                    fixed_features[5],
-                    fixed_features[6],
-                ],
-                dim=1,
-            )
-        )
-
         context = self.context_fuse(
             torch.cat(
                 [
