@@ -321,9 +321,9 @@ class WeaponSetIndex:
             raise RuntimeError("Weapon metadata does not describe the compact observation pool.")
         keys = sets.view(np.dtype((np.void, width * 4))).reshape(-1)
         _, first, inverse = np.unique(keys, return_index=True, return_inverse=True)
-        # Retain only useful deduplication metadata.
-        if len(first) * 2 > total:
-            return None
+        # The same index also records occupied weapons, even when the
+        # immutable pool has few duplicate sets. Keep it within the budget
+        # already checked above so sparse training need not rescan GPU data.
         for name, values in ids.items():
             valid = values >= 0
             values[valid] = inverse[values[valid]].astype(np.int32, copy=False)
@@ -355,3 +355,14 @@ class WeaponSetIndex:
                 "inverse": torch.from_numpy(inverse.astype(np.int64, copy=False)),
                 "active": torch.from_numpy(np.flatnonzero(self.active[unique].reshape(-1))),
             }
+        else:
+            # Sparse encoding does not require duplicate weapon sets.
+            # Retain the dense GEMM for high occupancy, where selecting
+            # and scattering almost every row would add avoidable work.
+            occupied = self.active[ids].reshape(-1)
+            active = np.flatnonzero(occupied)
+            if 0 < len(active) * 2 <= occupied.size:
+                scope["entity_weapon_sets"] = {
+                    "input_rows": int(len(ids)),
+                    "active": torch.from_numpy(active),
+                }
