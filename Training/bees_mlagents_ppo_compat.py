@@ -6906,20 +6906,29 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         )
         queried = False
         for trajectory_queue in trainer.trajectory_queues:
-            queue_size = trajectory_queue.qsize()
-            for _ in range(queue_size):
-                if staged_experiences >= staging_limit:
-                    break
-                try:
-                    trajectory = trajectory_queue.get_nowait()
-                except AgentManagerQueue.Empty:
-                    break
-                queried = True
-                buffer = trajectory.to_agentbuffer()
-                if getattr(trainer.optimizer, "_bees_factorized_poca", False):
-                    _compact_factorized_poca_buffer_group_observations(buffer)
-                staged.append((trajectory, buffer))
-                staged_experiences += len(trajectory.steps)
+            remaining = trajectory_queue.qsize()
+            drain = getattr(trajectory_queue, "_bees_drain_trajectories", None)
+            while remaining > 0 and staged_experiences < staging_limit:
+                if drain is None:
+                    try:
+                        trajectories = [trajectory_queue.get_nowait()]
+                    except AgentManagerQueue.Empty:
+                        break
+                    removed = 1
+                else:
+                    trajectories, removed = drain(
+                        remaining, staging_limit - staged_experiences,
+                    )
+                    if not removed:
+                        break
+                remaining -= removed
+                for trajectory in trajectories:
+                    queried = True
+                    buffer = trajectory.to_agentbuffer()
+                    if getattr(trainer.optimizer, "_bees_factorized_poca", False):
+                        _compact_factorized_poca_buffer_group_observations(buffer)
+                    staged.append((trajectory, buffer))
+                    staged_experiences += len(trajectory.steps)
         trainer._bees_poca_staged_experiences = staged_experiences
         return queried
 

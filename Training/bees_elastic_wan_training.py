@@ -1414,6 +1414,13 @@ class ElasticWanBroker(base.WanActorBroker):
                 self.release_trajectory_reservation(step_count)
             return lag
 
+    def consume_versioned_trajectories(self, requests):
+        """Atomically validate/account one bounded learner dequeue cohort."""
+        if not isinstance(requests, (list, tuple)) or not 1 <= len(requests) <= 256:
+            raise ValueError("Invalid bounded trajectory consumption cohort.")
+        with self._condition:
+            return [self.consume_versioned_trajectory(*request) for request in requests]
+
     def record_versioned_trajectory_consumed(
         self,
         actor_id: int,

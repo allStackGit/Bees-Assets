@@ -54,6 +54,7 @@ _BROKER_METHODS = (
     "record_consumed_batch",
     "validate_versioned_trajectory",
     "consume_versioned_trajectory",
+    "consume_versioned_trajectories",
     "record_versioned_trajectory_consumed",
     "record_ppo_trajectory_delivered",
     "record_versioned_trajectory_discarded",

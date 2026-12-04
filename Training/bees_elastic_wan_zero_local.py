@@ -89,12 +89,20 @@ class _VersionedTrajectory:
             self.learning_team_epoch,
         )
 
-    def consume(self, *, delivered: bool, ghost: bool) -> bool:
-        lag = self.broker.consume_versioned_trajectory(
+    def consumption_request(self, *, delivered: bool, ghost: bool):
+        return (
             self.policy_versions, self.control_epoch, self.learning_team_epoch,
             self.actor_id, self.step_count, self._consumed_accounted,
             self._pending_released, delivered, ghost,
         )
+
+    def consume(self, *, delivered: bool, ghost: bool) -> bool:
+        lag = self.broker.consume_versioned_trajectory(
+            *self.consumption_request(delivered=delivered, ghost=ghost)
+        )
+        return self.apply_consumption(lag, delivered=delivered, ghost=ghost)
+
+    def apply_consumption(self, lag, *, delivered: bool, ghost: bool) -> bool:
         if lag is None:
             self._discarded_accounted = True
         else:
@@ -565,23 +573,59 @@ def install_elastic_wan_env_manager(
     ghost_learning_queues: Dict[int, Optional[int]] = {}
 
     if threaded_mode:
+        def disposition(queue_self, item):
+            # The outer self-play queue contains both teams. Only the
+            # inner unsuffixed PPO queue represents useful learning data.
+            delivered = queue_self.behavior_id != item.trajectory.behavior_id
+            ghost = False
+            if not delivered and id(queue_self) in ghost_learning_queues:
+                team = item.trajectory.behavior_id.partition("?team=")[2]
+                learning_team = ghost_learning_queues[id(queue_self)]
+                ghost = team in ("0", "1") and int(team) != learning_team
+            return delivered, ghost
+
         def version_checked_get_nowait(queue_self: Any) -> Any:
             while True:
                 item = original_queue_get_nowait(queue_self)
                 if not isinstance(item, _VersionedTrajectory):
                     return item
-                # The outer self-play queue contains both teams. Only the
-                # inner unsuffixed PPO queue represents useful learning data.
-                delivered = queue_self.behavior_id != item.trajectory.behavior_id
-                ghost = False
-                if not delivered and id(queue_self) in ghost_learning_queues:
-                    team = item.trajectory.behavior_id.partition("?team=")[2]
-                    learning_team = ghost_learning_queues[id(queue_self)]
-                    ghost = team in ("0", "1") and int(team) != learning_team
+                delivered, ghost = disposition(queue_self, item)
                 if item.consume(delivered=delivered, ghost=ghost):
                     return item
 
+        def version_checked_drain(queue_self, maximum, experience_budget):
+            # Remove only the bounded cohort this consumer will actually stage.
+            # The broker remains the sole authority for freshness and accounting.
+            candidates = []
+            experience_count = 0
+            for _ in range(min(256, maximum)):
+                if experience_count >= experience_budget:
+                    break
+                try:
+                    item = original_queue_get_nowait(queue_self)
+                except AgentManagerQueue.Empty:
+                    break
+                candidates.append(item)
+                experience_count += len(item.steps)
+            accepted = [True] * len(candidates)
+            grouped = {}
+            for index, item in enumerate(candidates):
+                if isinstance(item, _VersionedTrajectory):
+                    delivered, ghost = disposition(queue_self, item)
+                    grouped.setdefault(item.broker, []).append((index, item, delivered, ghost))
+            for owner, records in grouped.items():
+                lags = owner.consume_versioned_trajectories([
+                    item.consumption_request(delivered=delivered, ghost=ghost)
+                    for _, item, delivered, ghost in records
+                ])
+                if len(lags) != len(records):
+                    raise RuntimeError("Broker returned incomplete trajectory consumption results.")
+                for (index, item, delivered, ghost), lag in zip(records, lags):
+                    accepted[index] = item.apply_consumption(lag, delivered=delivered, ghost=ghost)
+            return [item for item, keep in zip(candidates, accepted) if keep], len(candidates)
+
         AgentManagerQueue.get_nowait = version_checked_get_nowait
+        AgentManagerQueue._bees_drain_trajectories = version_checked_drain
 
     class ZeroLocalElasticWanEnvManager(ZeroLocalElasticWanEnvManagerMixin, EnvManager):
         def __init__(self, env_factory: Any, run_options: Any, n_env: int = 1):
@@ -691,4 +735,7 @@ def install_elastic_wan_env_manager(
 
 
 def restore_elastic_wan_env_manager(patch: Optional[elastic.ElasticWanPatch]) -> None:
+    if patch is not None and patch.agent_queue_get_nowait is not None:
+        from mlagents.trainers.agent_processor import AgentManagerQueue
+        del AgentManagerQueue._bees_drain_trajectories
     elastic.restore_elastic_wan_env_manager(patch)
