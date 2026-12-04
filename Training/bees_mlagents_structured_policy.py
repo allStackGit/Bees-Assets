@@ -187,6 +187,84 @@ if _PACKED_ATTENTION_TRITON:
     import triton.language as tl
 
     @triton.jit(do_not_specialize=["ROWS"])
+    def _categorical_mask_softmax(Fire, Special, Mask, FireLogits, SpecialLogits,
+                                  FireProb, SpecialProb, DFireLogits, DSpecialLogits,
+                                  DFireProb, DSpecialProb, DFire, DSpecial, ROWS,
+                                  S0: tl.constexpr, S1: tl.constexpr,
+                                  M0: tl.constexpr, M1: tl.constexpr,
+                                  BINARY: tl.constexpr, BACKWARD: tl.constexpr,
+                                  R: tl.constexpr):
+        row = tl.program_id(0)*R + tl.arange(0,R)
+        branch = tl.program_id(1)
+        col = tl.arange(0,8)
+        if branch<BINARY:
+            width = 2
+            offset = branch*2
+            ix = row[:,None]*(2*BINARY)+offset+col[None,:]
+        else:
+            width = 5
+            offset = 2*BINARY
+            ix = row[:,None]*5+col[None,:]
+        valid = (row[:,None]<ROWS)&(col[None,:]<width)
+        allow = tl.load(Mask+row[:,None]*M0+(offset+col[None,:])*M1,valid,0.0)
+        if BACKWARD:
+            if branch<BINARY:
+                p = tl.load(FireProb+ix,valid,0.0)
+                dl = tl.load(DFireLogits+ix,valid,0.0)
+                dp = tl.load(DFireProb+ix,valid,0.0)
+            else:
+                p = tl.load(SpecialProb+ix,valid,0.0)
+                dl = tl.load(DSpecialLogits+ix,valid,0.0)
+                dp = tl.load(DSpecialProb+ix,valid,0.0)
+            grad = (dl+p*(dp-tl.sum(p*dp,1)[:,None]))*allow
+            if branch<BINARY:
+                tl.store(DFire+ix,grad,valid)
+            else:
+                tl.store(DSpecial+ix,grad,valid)
+        else:
+            if branch<BINARY:
+                x = tl.load(Fire+ix,valid,0.0)
+            else:
+                x = tl.load(Special+row[:,None]*S0+col[None,:]*S1,valid,0.0)
+            masked = x*allow-1.0e8*(1.0-allow)
+            z = tl.where(valid,masked,float("-inf"))
+            exp = tl.exp(z-tl.max(z,1)[:,None])
+            prob = exp/tl.sum(exp,1)[:,None]
+            if branch<BINARY:
+                tl.store(FireLogits+ix,masked,valid)
+                tl.store(FireProb+ix,prob,valid)
+            else:
+                tl.store(SpecialLogits+ix,masked,valid)
+                tl.store(SpecialProb+ix,prob,valid)
+
+    class _MaskedCategoricalSoftmax(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, fire, special, masks):
+            rows,branches,_ = fire.shape
+            fl,fp = torch.empty_like(fire),torch.empty_like(fire)
+            sl,sp = special.new_empty(special.shape),special.new_empty(special.shape)
+            with torch.cuda.device(fire.device):
+                _categorical_mask_softmax[(triton.cdiv(rows,32),branches+1)](
+                    fire,special,masks,fl,sl,fp,sp,fl,sl,fp,sp,fl,sl,rows,
+                    *special.stride(),*masks.stride(),branches,False,32,
+                    num_warps=4,enable_fp_fusion=False)
+            ctx.save_for_backward(fp,sp,masks)
+            return fl,sl,fp,sp
+
+        @staticmethod
+        def backward(ctx,dfl,dsl,dfp,dsp):
+            fp,sp,masks = ctx.saved_tensors
+            rows,branches,_ = fp.shape
+            df,ds = torch.empty_like(fp),torch.empty_like(sp)
+            with torch.cuda.device(fp.device):
+                _categorical_mask_softmax[(triton.cdiv(rows,32),branches+1)](
+                    fp,sp,masks,fp,sp,fp,sp,dfl.contiguous(),dsl.contiguous(),
+                    dfp.contiguous(),dsp.contiguous(),df,ds,rows,
+                    *sp.stride(),*masks.stride(),branches,True,32,
+                    num_warps=4,enable_fp_fusion=False)
+            return df,ds,None
+
+    @triton.jit(do_not_specialize=["ROWS"])
     def _fixed_normalize_forward(X, Mean, Variance, Steps, Out, ROWS,
                                  WIDTH: tl.constexpr, X0: tl.constexpr, X1: tl.constexpr,
                                  FIRST_END: tl.constexpr, SECOND_END: tl.constexpr,
@@ -2886,6 +2964,13 @@ class _BatchedFireDist(CategoricalDistInstance):
         self.slot = slot
 
 
+class _PrecomputedCategoricalDist(CategoricalDistInstance):
+    def __init__(self, logits, probs):
+        nn.Module.__init__(self)
+        self.logits = logits
+        self.probs = probs
+
+
 class BeesStructuredActionModel(_OriginalActionModel):
     """One faction-conditioned set of action heads, shared across Bee and Human."""
 
@@ -3040,6 +3125,19 @@ class BeesStructuredActionModel(_OriginalActionModel):
         weapon_masks = masks[:, :fire_mask_width].reshape(
             inputs.shape[0], 2 * BEES_WEAPON_SLOTS, 2
         )
+        if (_PACKED_ATTENTION_TRITON and weapon_logits.device.type=="cuda"
+                and weapon_logits.dtype==special_logits.dtype==masks.dtype==torch.float32
+                and weapon_logits.is_contiguous() and not masks.requires_grad
+                and weapon_logits.shape[0]>=64
+                and not torch.onnx.is_in_onnx_export()):
+            masked_logits,special_masked,probs,special_probs = _MaskedCategoricalSoftmax.apply(
+                weapon_logits,special_logits,masks)
+            record_kernel_dispatch("fused_categorical_mask_softmax",weapon_logits.device)
+            discrete = [_BatchedFireDist(masked_logits,probs,slot)
+                        for slot in range(2*BEES_WEAPON_SLOTS)]
+            discrete.append(_PrecomputedCategoricalDist(special_masked,special_probs))
+            return DistInstances(continuous,discrete)
+
         masked_logits = self._masked_logits(weapon_logits, weapon_masks)
         if torch.onnx.is_in_onnx_export():
             discrete = [CategoricalDistInstance(masked_logits[:, slot, :])
