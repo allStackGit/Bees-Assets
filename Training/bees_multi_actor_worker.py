@@ -172,9 +172,10 @@ def run_group(args: Any) -> int:
     port_reservations = {}
     port_by_index = {0: args.local_base_port}
     counter_totals = {}
+    retired_any = False
     counter_fields = (
         "accepted_steps_total", "accepted_trajectories_total", "staged_steps_total",
-        "learner_consumed_steps_total", "accepted_upload_requests_total",
+        "accepted_upload_requests_total",
         "coalesced_upload_batches_total", "network_sent_bytes_total", "network_received_bytes_total",
         "prefetched_policy_activations_total", "raw_upload_requests_total",
         "compressed_upload_requests_total", "upload_serialized_bytes_total", "upload_wire_bytes_total",
@@ -424,8 +425,9 @@ def run_group(args: Any) -> int:
                                 if used+reserve <= 0.75*limit:
                                     try:
                                         launch(original, original+1, 1, paused=True)
-                                    except OSError as exc:
+                                    except (OSError, RuntimeError) as exc:
                                         print(f"[Bees WAN multi] expansion unavailable: {exc}", flush=True)
+                                        transition["deadline"] = now
                                     else:
                                         transition.update(phase="starting", deadline=now+240)
                             if transition["phase"] == "shrinking-budgets" and now >= transition["deadline"]:
@@ -448,6 +450,7 @@ def run_group(args: Any) -> int:
                             transition["phase"] = "rollback"
                     elif phase in ("retiring", "rollback") and retirement_complete(children[-1]):
                         children.pop()
+                        retired_any = True
                         publish_layout(len(children), False)
                         if phase == "rollback":
                             atomic_write_text(process_target, f"{len(children)}\n", encoding="ascii")
@@ -508,10 +511,16 @@ def run_group(args: Any) -> int:
             write_managed_health(state, details=details)
 
             if values and all(type(v.get("env_count")) is int and
-                   1 <= v["env_count"] <= args.env_capacity for v in values):
+                   1 <= v["env_count"] <= (args.env_capacity if dynamic else capacities[i])
+                   for i, v in enumerate(values)):
                 aggregated = _sum_metrics(values, len(retained))
                 if dynamic:
                     aggregated.update(counter_totals)
+                    # A retired actor can still own admitted trajectories that
+                    # are consumed later. The live slot counters cannot attribute
+                    # those exactly to the machine; do not publish a false total.
+                    if retired_any or (transition is not None and transition["phase"] in ("retiring", "rollback")):
+                        aggregated.pop("learner_consumed_steps_total", None)
                     if transition is not None or not all(allocation_applied(c,v) for c,v in zip(retained,values)):
                         aggregated.pop("measured_supply_profile", None)
                 if parent_metrics is not None:
