@@ -288,7 +288,17 @@ if _PACKED_ATTENTION_TRITON:
     def _small_mlp_forward(X, W1, B1, W2, B2, HIDDEN, OUT, ROWS,
                            X_STRIDE: tl.constexpr, K: tl.constexpr, H: tl.constexpr,
                            BK: tl.constexpr, BH: tl.constexpr, M: tl.constexpr,
-                           SLOPE1: tl.constexpr, SLOPE2: tl.constexpr):
+                           SLOPE1: tl.constexpr, SLOPE2: tl.constexpr,
+                           GROUPED: tl.constexpr):
+        if GROUPED:
+            group = tl.program_id(1)
+            X = X + group*ROWS*X_STRIDE
+            W1 = W1 + group*H*K
+            B1 = B1 + group*H
+            W2 = W2 + group*H*H
+            B2 = B2 + group*H
+            HIDDEN = HIDDEN + group*ROWS*H
+            OUT = OUT + group*ROWS*H
         # One row tile executes both matrix operations. The first activation
         # feeds the second matrix operation in registers, rather than a
         # separate global-memory round trip and another GEMM launch.
@@ -344,7 +354,7 @@ if _PACKED_ATTENTION_TRITON:
                 _small_mlp_forward[(triton.cdiv(rows,32),)](
                     values,w1,b1,w2,b2,hidden,out,rows,values.stride(0),width,hidden_width,
                     max(16,triton.next_power_of_2(width)),
-                    triton.next_power_of_2(hidden_width),32,slope1,slope2,num_warps=4)
+                    triton.next_power_of_2(hidden_width),32,slope1,slope2,False,num_warps=4)
             ctx.save_for_backward(values,w1,w2,hidden,out)
             ctx.slopes = slope1,slope2
             return out
@@ -372,6 +382,46 @@ if _PACKED_ATTENTION_TRITON:
                 if needs[2]:
                     db1 = d1.sum(dim=0).float()
             return dx,dw1,db1,dw2,db2,None,None
+
+    class _GroupedSmallMLP(torch.autograd.Function):
+        """Independent fixed encoders: one grid, batched backward GEMMs."""
+        @staticmethod
+        def forward(ctx, values, w1, b1, w2, b2):
+            groups, rows, width = values.shape
+            hidden_width = w1.shape[1]
+            hidden = values.new_empty((groups,rows,hidden_width),dtype=torch.bfloat16)
+            out = values.new_empty((groups,rows,hidden_width))
+            with torch.cuda.device(values.device):
+                _small_mlp_forward[(triton.cdiv(rows,32),groups)](
+                    values,w1,b1,w2,b2,hidden,out,rows,width,width,hidden_width,
+                    max(16,triton.next_power_of_2(width)),
+                    triton.next_power_of_2(hidden_width),32,0.01,0.01,True,num_warps=4)
+            ctx.save_for_backward(values,w1,w2,hidden,out)
+            return out
+
+        @staticmethod
+        def backward(ctx, grad):
+            values,w1,w2,hidden,out = ctx.saved_tensors
+            groups,rows,width = out.shape
+            needs = ctx.needs_input_grad
+            def activation_gradient(g, a):
+                return _small_mlp_activation_gradient(
+                    g.reshape(groups*rows,width),a.reshape(groups*rows,width),0.01
+                ).reshape(groups,rows,width)
+            d2 = activation_gradient(grad,out)
+            dw2 = torch.bmm(d2.transpose(1,2),hidden).float() if needs[3] else None
+            db2 = d2.sum(dim=1).float() if needs[4] else None
+            dx = dw1 = db1 = None
+            if any(needs[:3]):
+                dh = torch.bmm(d2,w2.to(torch.bfloat16))
+                d1 = activation_gradient(dh,hidden)
+                if needs[0]:
+                    dx = torch.bmm(d1,w1.to(torch.bfloat16)).float()
+                if needs[1]:
+                    dw1 = torch.bmm(d1.transpose(1,2),values.to(torch.bfloat16)).float()
+                if needs[2]:
+                    db1 = d1.sum(dim=1).float()
+            return dx,dw1,db1,dw2,db2
 
     @triton.jit
     def _packed_attention_forward(
@@ -1012,8 +1062,21 @@ def _group_fixed_encoders(encoders, inputs):
     x = torch.stack([F.pad(v, (0, width-v.shape[-1])) for v in inputs])
     w = torch.stack([F.pad(m[0].weight, (0, width-m[0].in_features))
                      for m in encoders])
-    b = torch.stack([m[0].bias for m in encoders]).unsqueeze(1)
-    hidden = F.leaky_relu(batched_linear(b, x, w, all(first_precision)))
+    b = torch.stack([m[0].bias for m in encoders])
+    if (_PACKED_ATTENTION_TRITON and _LEARNER_BF16
+            and x.shape[1]>=256 and x.shape[2]<=32
+            and all(layer.weight.dtype==layer.bias.dtype==torch.float32
+                    for m in encoders for layer in (m[0],m[2]))
+            and _learner_bf16_supported(x.device)):
+        # The first projections have only 12–20 input features; use the
+        # fused matrix-unit path with inert padded columns rather than
+        # dispatching separate FP32 and BF16 batched matmuls.
+        second_weight = torch.stack([m[2].weight for m in encoders])
+        second_bias = torch.stack([m[2].bias for m in encoders])
+        out = _GroupedSmallMLP.apply(x,w,b,second_weight,second_bias)
+        record_kernel_dispatch("bf16_fused_grouped_mlp",x.device)
+        return out.unbind(0)
+    hidden = F.leaky_relu(batched_linear(b.unsqueeze(1), x, w, all(first_precision)))
     second_precision = _learner_bf16_eligible(hidden[0], encoders[0][2].weight)
     w = torch.stack([m[2].weight for m in encoders])
     b = torch.stack([m[2].bias for m in encoders]).unsqueeze(1)
