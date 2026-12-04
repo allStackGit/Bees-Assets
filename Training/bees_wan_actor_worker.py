@@ -2101,8 +2101,17 @@ class ActorSession:
         options = self._remote_run_options()
         run_logs_dir = self._run_logs_dir(options)
         # Configure CPU intra-op parallelism before constructing the actor.
-        if self.torch_threads is not None:
-            torch.set_num_threads(self.torch_threads)
+        from bees_runtime_capacity import cpu_and_memory
+        cpus, _ = cpu_and_memory()
+        # An actor with N Unity environments needs CPU for those workers as
+        # well as its uploader and inference. Honor explicit caller sizing,
+        # but never silently use a whole-host BLAS pool in a smaller lease.
+        if self.torch_threads is None:
+            inference_threads = (max(1, cpus - self.env_count - self.upload_workers)
+                                 if self.torch_device == "cpu" else 1)
+        else:
+            inference_threads = min(cpus, self.torch_threads)
+        torch.set_num_threads(inference_threads)
         if torch.get_num_interop_threads() != 1:
             torch.set_num_interop_threads(1)
         set_torch_config(options.torch_settings)
