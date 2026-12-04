@@ -460,14 +460,7 @@ _LEARNER_BF16 = os.environ.get("BEES_LEARNER_BF16") == "1"
 _LEARNER_BF16_DEVICES = {}
 
 
-def learner_linear(values, weight, bias=None):
-    """Use native BF16 GEMM only for sufficiently large aligned learner work.
-
-    Parameters, optimizer state, nonlinearity inputs, normalization, masks,
-    attention probabilities, action distributions and PPO losses stay FP32.
-    The cast cache must not survive functional_call replica refreshes or
-    optimizer steps. CPU, inference and ONNX use the original precision.
-    """
+def _learner_bf16_eligible(values, weight):
     if (_LEARNER_BF16 and torch.is_grad_enabled()
             and values.device.type == "cuda" and values.dtype == torch.float32
             and weight.dtype == torch.float32 and not torch.onnx.is_in_onnx_export()
@@ -480,10 +473,20 @@ def learner_linear(values, weight, bias=None):
             with torch.cuda.device(device):
                 supported = bool(torch.cuda.is_bf16_supported(including_emulation=False))
             _LEARNER_BF16_DEVICES[device] = supported
-        if supported:
-            with torch.autocast(device_type="cuda", dtype=torch.bfloat16, cache_enabled=False):
-                projected = torch.nn.functional.linear(values, weight, bias)
-            return projected.float()
+        return supported
+    return False
+
+
+def learner_linear(values, weight, bias=None):
+    """Native BF16 GEMM only for sufficiently large aligned learner work.
+
+    Master weights, nonlinearities, normalization, masks, attention scores,
+    action distributions and PPO losses remain FP32. Never retain autocast
+    weights across a replica refresh or optimizer step.
+    """
+    if _learner_bf16_eligible(values, weight):
+        with torch.autocast(device_type="cuda", dtype=torch.bfloat16, cache_enabled=False):
+            return torch.nn.functional.linear(values, weight, bias).float()
     return torch.nn.functional.linear(values, weight, bias)
 
 
@@ -538,10 +541,10 @@ def _group_fixed_encoders(encoders, inputs):
     """Batch independent small MLPs with equal output widths.
 
     Padding is restricted to their small input dimensions, and each encoder
-    keeps its own trainable weights. The BF16 path retains its individual
-    GEMM admission decisions.
+    keeps its own trainable weights. Group only layers with identical
+    precision admission decisions.
     """
-    if (_LEARNER_BF16 or inputs[0].device.type != "cuda"
+    if (inputs[0].device.type != "cuda"
             or inputs[0].dtype != torch.float32 or not torch.is_grad_enabled()
             or torch.onnx.is_in_onnx_export()
             or any(type(m) is not _LearnerMLP or len(m) != 4
@@ -553,16 +556,28 @@ def _group_fixed_encoders(encoders, inputs):
                    or m[2].out_features != 32 for m in encoders)):
         return tuple(m(x) for m, x in zip(encoders, inputs))
     import torch.nn.functional as F
+    first_precision = tuple(_learner_bf16_eligible(x, m[0].weight)
+                            for m, x in zip(encoders, inputs))
+    if any(first_precision) and not all(first_precision):
+        return tuple(m(x) for m, x in zip(encoders, inputs))
+
+    def batched_linear(b, x, w, bf16):
+        if bf16:
+            with torch.autocast(device_type="cuda", dtype=torch.bfloat16, cache_enabled=False):
+                return torch.baddbmm(b, x, w.transpose(1, 2)).float()
+        return torch.baddbmm(b, x, w.transpose(1, 2))
+
     width = max(x.shape[-1] for x in inputs)
     width = (width + 7) // 8 * 8
     x = torch.stack([F.pad(v, (0, width-v.shape[-1])) for v in inputs])
     w = torch.stack([F.pad(m[0].weight, (0, width-m[0].in_features))
                      for m in encoders])
     b = torch.stack([m[0].bias for m in encoders]).unsqueeze(1)
-    hidden = F.leaky_relu(torch.baddbmm(b, x, w.transpose(1, 2)))
+    hidden = F.leaky_relu(batched_linear(b, x, w, all(first_precision)))
+    second_precision = _learner_bf16_eligible(hidden[0], encoders[0][2].weight)
     w = torch.stack([m[2].weight for m in encoders])
     b = torch.stack([m[2].bias for m in encoders]).unsqueeze(1)
-    return F.leaky_relu(torch.baddbmm(b, hidden, w.transpose(1, 2))).unbind(0)
+    return F.leaky_relu(batched_linear(b, hidden, w, second_precision)).unbind(0)
 
 
 def _pool_single_occupied_entity(
@@ -653,8 +668,9 @@ class _MaskedAttentionPool(nn.Module):
         if singleton is not None:
             return singleton
 
-        q = (self.query(query) if projected_query is None else projected_query).unsqueeze(1)
-        k = self.key(entities)
+        q = (learner_linear(query, self.query.weight, self.query.bias)
+             if projected_query is None else projected_query).unsqueeze(1)
+        k = learner_linear(entities, self.key.weight, self.key.bias)
         if q.device.type == "cuda" and not torch.onnx.is_in_onnx_export():
             # No [batch, slots, attention_width] product temporary.
             scores = torch.bmm(q, k.transpose(1, 2)).squeeze(1) / self.scale
@@ -690,8 +706,9 @@ class _MaskedAttentionPool(nn.Module):
                 (batch_size, entities.shape[1])
             )
 
-        q = self.query(query) if projected_query is None else projected_query
-        k = self.key(entities)
+        q = (learner_linear(query, self.query.weight, self.query.bias)
+             if projected_query is None else projected_query)
+        k = learner_linear(entities, self.key.weight, self.key.bias)
         if (
             _PACKED_ATTENTION_TRITON
             and segments is not None
@@ -1614,8 +1631,7 @@ class BeesStructuredObservationEncoder(nn.Module):
         self_embedding = self.self_encoder(self_obs)
         projected_queries = {}
         if (raw.device.type == "cuda" and raw.dtype == torch.float32
-                and torch.is_grad_enabled() and not torch.onnx.is_in_onnx_export()
-                and not _LEARNER_BF16):
+                and torch.is_grad_enabled() and not torch.onnx.is_in_onnx_export()):
             # All pools read the same query input. Select only participating
             # packed families, preserving grad=None for wholly absent pools.
             candidates = (
@@ -1638,7 +1654,10 @@ class BeesStructuredObservationEncoder(nn.Module):
                 layers.append((name, pool.query))
             if len(layers) > 1 and all(type(layer) is nn.Linear and layer.bias is not None
                                        for _, layer in layers):
-                combined = torch.nn.functional.linear(
+                # All participating query projections are aligned and
+                # have the same row count; concatenate before the GEMM
+                # in either precision. Attention scores still use FP32.
+                combined = learner_linear(
                     self_embedding,
                     torch.cat([layer.weight for _, layer in layers]),
                     torch.cat([layer.bias for _, layer in layers]),
