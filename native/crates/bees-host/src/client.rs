@@ -601,6 +601,15 @@ impl NativeClient {
 
     pub fn set_source_camera_motion(&mut self, motion_by_world: Vec<Option<NativeCameraMotion>>) {
         self.source_camera_motion = motion_by_world;
+        if let Some(motion) = self.active_source_camera() {
+            self.renderer.camera = NativeCamera::stage_start(
+                self.bounds, self.renderer.size(), self.active_source_zoom(), Some(motion),
+            );
+        }
+    }
+
+    fn active_source_camera(&self) -> Option<NativeCameraMotion> {
+        self.source_camera_motion.get(self.selected_world).copied().flatten()
     }
 
     fn active_source_zoom(&self) -> Option<(f32, f32)> {
@@ -613,7 +622,8 @@ impl NativeClient {
         if center.is_finite() {
             self.renderer.camera.center = center;
             let (width, height) = self.renderer.size();
-            self.renderer.camera.constrain_to_map(self.bounds, width, height);
+            let motion = self.active_source_camera();
+            self.renderer.camera.constrain_stage_pan(self.bounds, width, height, motion);
         }
     }
 
@@ -1375,9 +1385,13 @@ impl NativeClient {
             self.double_left_press = false;
             self.renderer.selection_box = None;
             self.input_feedback = "";
-            if self.selection_owner.is_some_and(|(world, _)| world != view.world_id) {
-                let (width, height) = self.renderer.size();
-                self.renderer.camera = NativeCamera::fit(bounds, width, height);
+            let camera_motion = self.active_source_camera();
+            if self.selection_owner.is_some_and(|(world, _)|
+                world != view.world_id || camera_motion.is_some())
+            {
+                self.renderer.camera = NativeCamera::stage_start(
+                    bounds, self.renderer.size(), self.active_source_zoom(), camera_motion,
+                );
             }
             self.selection_owner = Some(owner);
             // A different World or authentic player-side authority must
@@ -1833,7 +1847,7 @@ impl NativeClient {
         if self.window.is_active() && !source_shortcut && self.window.is_key_pressed(Key::F6, KeyRepeat::No) {
             self.input_feedback = self.controls.toggle_edge_scrolling(self.source_edge_scrolling);
         }
-        let camera_motion = self.source_camera_motion.get(self.selected_world).copied().flatten();
+        let camera_motion = self.active_source_camera();
         let speed = self.renderer.camera.pan_distance(elapsed, camera_motion, false);
         let keyboard_pan = if self.show_controls_help || self.renderer.show_shooting_menu {
             Vec2::ZERO
@@ -1960,7 +1974,7 @@ impl NativeClient {
             .and_then(|side| view.campaign_camera_subject_for(side))
         {
             self.renderer.camera.center = position;
-            if self.renderer.camera.constrain_to_map(bounds, width, height) {
+            if self.renderer.camera.constrain_stage_pan(bounds, width, height, camera_motion) {
                 self.camera_zoom_clamps += 1;
             }
             self.campaign_camera_follow_frames += 1;
@@ -2657,15 +2671,14 @@ impl NativeClient {
                 self.spectator_follow = None;
             }
         }
-        // Clamp after all navigation inputs, numbered-squad focus, minimap
-        // drags and window resizing. Never let a game-control input move
-        // the graphical camera beyond the authored map.
+        // Apply the Stage's camera bounds after navigation inputs,
+        // numbered-squad focus, minimap drags and window resizing.
         if self.renderer.camera.constrain_source_zoom(
             authored_zoom, height,
         ) {
             self.camera_zoom_clamps += 1;
         }
-        if self.renderer.camera.constrain_to_map(self.bounds, width, height) {
+        if self.renderer.camera.constrain_stage_pan(self.bounds, width, height, camera_motion) {
             self.camera_boundary_clamps += 1;
         }
         // Sampling uses completed values from the preceding frames; never

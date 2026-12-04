@@ -2175,6 +2175,13 @@ fn camera_motion(state: &Value) -> Option<NativeCameraMotion> {
     Some(NativeCameraMotion {
         scroll_step: i32::try_from(motion["scroll_step"].as_i64()?).ok()?,
         zoom_step: i32::try_from(motion["zoom_step"].as_i64()?).ok()?,
+        initial_half_height: motion["initial_half_height"].as_i64()
+            .and_then(|height| i32::try_from(height).ok()),
+        initial_center: motion["initial_center"].as_array().and_then(|values| {
+            let [x, y] = values.as_slice() else { return None; };
+            Some([x.as_f64()? as f32, y.as_f64()? as f32])
+        }),
+        unlocked: motion["unlocked"].as_bool().unwrap_or(false),
     })
 }
 
@@ -4930,10 +4937,9 @@ pub fn connect_remote_with_trust(
                          state["episode_revision"].as_u64().unwrap_or(0));
             if let Some(map)=bounds(state) {
                 if camera.is_none()||episode !=current_episode {
-                    let mut fitted=NativeCamera::fit(map,FIELD,HEIGHT);
-                    fitted.constrain_source_zoom(camera_zoom_limits(state),HEIGHT);
-                    fitted.constrain_to_map(map,FIELD,HEIGHT);
-                    camera=Some(fitted);
+                    camera = Some(NativeCamera::stage_start(
+                        map, (FIELD, HEIGHT), camera_zoom_limits(state), camera_motion(state),
+                    ));
                     current_episode=episode;
                     hovered_ship=None;
                     hover_started=now;
@@ -5296,7 +5302,7 @@ pub fn connect_remote_with_trust(
                     if let Some(map)=peer.state.as_ref().and_then(bounds) {
                         cam=NativeCamera::fit(map,FIELD,HEIGHT);
                         cam.constrain_source_zoom(authored_zoom,HEIGHT);
-                        cam.constrain_to_map(map,FIELD,HEIGHT);
+                        cam.constrain_stage_pan(map, FIELD, HEIGHT, camera_motion);
                     }
                     continue;
                 }
@@ -5481,7 +5487,7 @@ pub fn connect_remote_with_trust(
                     }
                 }
                 if let Some(map) = bounds(state) {
-                    cam.constrain_to_map(map, FIELD, HEIGHT);
+                    cam.constrain_stage_pan(map, FIELD, HEIGHT, camera_motion);
                 }
             }
             if shooting_menu {
@@ -5627,7 +5633,7 @@ pub fn connect_remote_with_trust(
                         peer.metrics.minimap_camera_moves += 1;
                     }
                     if let Some(map) = peer.state.as_ref().and_then(bounds) {
-                        cam.constrain_to_map(map, FIELD, HEIGHT);
+                        cam.constrain_stage_pan(map, FIELD, HEIGHT, camera_motion);
                     }
                 }
             }
@@ -5856,7 +5862,7 @@ pub fn connect_remote_with_trust(
                             i32::try_from(ship["max_health"].as_i64()?).ok()?))
                     });
                     if let Some(map)=current.and_then(bounds) {
-                        cam.constrain_to_map(map,FIELD,HEIGHT);
+                        cam.constrain_stage_pan(map, FIELD, HEIGHT, camera_motion);
                     }
                 } else {
                     spectator_follow=None;

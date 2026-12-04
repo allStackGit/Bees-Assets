@@ -15089,10 +15089,11 @@ fn run_battle(
         // Stage.DefaultCameraPosition before the Beenoculars briefing.
         // Keep this in the mission host; the reusable client only knows
         // about an optional authored camera focus, never campaign rules.
-        if config.levels.len() == 1 && matches!(
-            config.levels[0].campaign_dialogue,
-            Some(bees_gameplay::campaign_dialogue::CampaignDialogueSpec::TitaniaBeenoculars { .. })
-        ) {
+        if config.levels.len() == 1 &&
+            source_levels[0].camera_motion.and_then(|motion| motion.initial_center).is_none() &&
+            matches!(config.levels[0].campaign_dialogue,
+                Some(bees_gameplay::campaign_dialogue::CampaignDialogueSpec::TitaniaBeenoculars { .. }))
+        {
             client.focus_camera(bees_gameplay::campaign_dialogue::TITANIA_II_CENTER);
         }
         if replay_inputs.is_some() { client.set_playback(); }

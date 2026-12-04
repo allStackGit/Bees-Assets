@@ -309,7 +309,16 @@ internal static class NativePhysicalSceneExporter
     [Serializable]
     private sealed class CameraMotion
     {
-        public int scroll_step, zoom_step;
+        public int scroll_step, zoom_step, initial_half_height;
+        public float[] initial_center;
+        public bool unlocked;
+    }
+
+    private static float[] ExportInitialCameraCenter(Level level)
+    {
+        Vector2 world = level.Stage.DefaultCameraPosition + level.GetPosition();
+        Vector3 center = level.Map.Transform.InverseTransformPoint(world);
+        return new[] { center.x, center.y };
     }
 
     [Serializable]
@@ -484,7 +493,10 @@ internal static class NativePhysicalSceneExporter
             camera_motion = new CameraMotion
             {
                 scroll_step = level.Stage.ScrollSpeed,
-                zoom_step = level.Stage.ZoomSpeed
+                zoom_step = level.Stage.ZoomSpeed,
+                initial_half_height = level.Stage.DefaultZoom,
+                initial_center = ExportInitialCameraCenter(level),
+                unlocked = level.Stage.UnlockCamera
             },
             camera_edge_scrolling = level.Stage.UseMouseScrolling ||
                 (ConfigData.UserProgressData != null &&

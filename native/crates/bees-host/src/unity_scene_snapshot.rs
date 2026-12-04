@@ -1354,12 +1354,16 @@ pub enum NativeMusicLocation {
     Pluto, Neptune, Uranus, Titania,
 }
 
-/// Authored Stage input distances in world units.
+/// Authored Stage camera settings in the Level coordinate frame.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeCameraMotion {
     pub scroll_step: i32,
     pub zoom_step: i32,
+    pub initial_half_height: Option<i32>,
+    pub initial_center: Option<[f32; 2]>,
+    #[serde(default)]
+    pub unlocked: bool,
 }
 
 /// Authored Unity Map.SpriteRenderer identity, independent of soundtrack.

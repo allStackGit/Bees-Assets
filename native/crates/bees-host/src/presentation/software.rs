@@ -73,6 +73,24 @@ impl NativeCamera {
         }
     }
 
+    pub(crate) fn stage_start(
+        map: Aabb, (width, height): (usize, usize),
+        limits: Option<(f32, f32)>, motion: Option<NativeCameraMotion>,
+    ) -> Self {
+        let mut camera = Self::fit(map, width, height);
+        if let Some(source) = motion {
+            if let Some([x, y]) = source.initial_center.filter(|[x, y]| x.is_finite() && y.is_finite()) {
+                camera.center = Vec2::new(x, y);
+            }
+            if let Some(half_height) = source.initial_half_height.filter(|&value| value > 0 && height > 0) {
+                camera.pixels_per_unit = height as f32 / (2.0 * half_height as f32);
+            }
+        }
+        camera.constrain_source_zoom(limits, height);
+        camera.constrain_stage_pan(map, width, height, motion);
+        camera
+    }
+
     pub fn screen_to_world(self, x: f32, y: f32, width: usize, height: usize) -> Vec2 {
         self.center + Vec2::new(x - width as f32 * 0.5, height as f32 * 0.5 - y)
             * (1.0 / self.pixels_per_unit)
@@ -151,6 +169,12 @@ impl NativeCamera {
         } else {
             self.zoom_at(1.15_f32.powf(ticks), x, y, width, height, limits)
         }
+    }
+
+    pub(crate) fn constrain_stage_pan(
+        &mut self, map: Aabb, width: usize, height: usize, motion: Option<NativeCameraMotion>,
+    ) -> bool {
+        !motion.is_some_and(|source| source.unlocked) && self.constrain_to_map(map, width, height)
     }
 
     /// Source LevelInputManager.MaintainScrollBoundary uses the map extent
