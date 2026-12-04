@@ -66,6 +66,7 @@ _BROKER_METHODS = (
     "observe_trainer_step",
     "observe_optimizer_busy_seconds",
     "observe_pipeline",
+    "observe_learner_advance",
     "report_capacity",
 )
 
