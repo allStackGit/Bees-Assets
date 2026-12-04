@@ -671,6 +671,7 @@ class ElasticActorSession(worker.ActorSession):
             ("upload_rejected_body_budget_total", "broker_upload_rejected_body_budget_total"),
             ("upload_rejected_closed_total", "broker_upload_rejected_closed_total"),
             ("upload_decoder_waits_total", "broker_upload_decoder_waits_total"),
+            ("upload_decoder_capacity", "broker_upload_decoder_capacity"),
             ("upload_buffered_body_bytes", "broker_upload_buffered_body_bytes"),
             ("upload_buffered_body_limit_bytes", "broker_upload_buffered_body_limit_bytes"),
             ("accepted_stale_steps_total", "broker_accepted_stale_steps_total"),
