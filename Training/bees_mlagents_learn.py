@@ -984,12 +984,23 @@ def _install_fast_env_manager(stage_profiler=None):
                 continue
 
             restarted = False
+            # Optional bounded microbatch gathering. The adaptive actor
+            # measures whether waiting for additional ready responses pays
+            # for itself; inline/fixed jobs retain immediate draining.
+            gather_seconds=float(getattr(self,"_bees_ready_gather_seconds",0.0))
+            gather_deadline=time.monotonic()+gather_seconds if gather_seconds>0 else 0.0
             with hierarchical_timer("BeesEnv.drain_ready_workers"):
                 while True:
                     try:
                         step = self.step_queue.get_nowait()
                     except EmptyQueueException:
-                        break
+                        remaining=gather_deadline-time.monotonic() if gather_deadline else 0
+                        if remaining<=0 or not any(worker.waiting for worker in self.env_workers):
+                            break
+                        try:
+                            step=self.step_queue.get(timeout=remaining)
+                        except EmptyQueueException:
+                            break
                     if accept_response(step):
                         restarted = True
                         break
