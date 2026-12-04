@@ -241,6 +241,7 @@ class ObservedTeamTrajectory:
     observed_team_tail: float
     collection_policy_versions: dict
     battle_duration_seconds: float | None = None
+    curriculum_battle_identity: int | None = None
 
     def __getattr__(self, name):
         return getattr(object.__getattribute__(self, "trajectory"), name)
@@ -265,6 +266,7 @@ class PreparedPocaTrajectory:
     buffer: Any
     observed_team_tail: float | None = None
     battle_duration_seconds: float | None = None
+    curriculum_battle_identity: int | None = None
 
     @classmethod
     def from_trajectory(cls, trajectory):
@@ -278,6 +280,7 @@ class PreparedPocaTrajectory:
             trajectory.all_group_dones_reached, trajectory.to_agentbuffer(),
             getattr(trajectory, "observed_team_tail", None),
             getattr(trajectory, "battle_duration_seconds", None),
+            getattr(trajectory, "curriculum_battle_identity", None),
         )
 
     @property
@@ -319,6 +322,9 @@ class PreparedPocaTrajectory:
         duration = getattr(self, 'battle_duration_seconds', None)
         if duration is not None and (type(duration) not in (int, float) or not math.isfinite(duration) or duration < 0):
             raise ValueError('Prepared POCA trajectory has invalid battle duration.')
+        identity = getattr(self, "curriculum_battle_identity", None)
+        if identity is not None and (type(identity) is not int or not 129 <= identity <= 8256):
+            raise ValueError("Prepared POCA trajectory has invalid curriculum provenance.")
         terminal = self.steps.terminal
         required = (BufferKey.ENVIRONMENT_REWARDS, BufferKey.GROUP_REWARD,
                     BufferKey.DONE, BufferKey.GROUP_DONES)

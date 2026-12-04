@@ -1072,6 +1072,11 @@ internal sealed class RlOneVsOneAgent : Agent
         // ship died earlier. The ELO marker remains transport-only.
         Academy.Instance.StatsRecorder.Add(FullTeamReturnEndPrefix + group.GetId(), total);
         Academy.Instance.StatsRecorder.Add("Bees/FullTeamReturns/Duration/" + group.GetId(), result.DurationSeconds);
+        if (RlOneVsOneTrainingBootstrap.HasCurriculum)
+        {
+            Academy.Instance.StatsRecorder.Add("Bees/FullTeamReturns/Curriculum/" + group.GetId(),
+                RlOneVsOneTrainingBootstrap.CurriculumBattleIdentity);
+        }
         FullTeamRewardTotals[group] = total + GetExplicitOutcomeMarker(side, result);
         group.SetGroupReward(FullTeamRewardTotals[group]);
         group.EndGroupEpisode();
