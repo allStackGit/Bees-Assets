@@ -69,7 +69,7 @@ class ElasticActorSession(worker.ActorSession):
                 "local_pressure": None, "local_reason": "initial worker calibration",
                 "local_selected_rate": None, "local_selected_count": None,
                 "local_axis": None, "local_choices": {},
-                "local_pass": 0,
+                "local_pass": 0, "cpu_profiles": None, "cpu_profile_index": 0,
             }
             self._active_upload_workers=1
 
@@ -937,13 +937,13 @@ class ElasticActorSession(worker.ActorSession):
         measurement. Once the central pipeline is constrained, the existing
         exclusive marginal-throughput search becomes authoritative.
         """
-        from bees_capacity_search import best_population, next_supply_probe
+        from bees_capacity_search import best_population, next_supply_probe, next_population_probe
 
         axes=[]
         if (self.torch_device=="cpu" and self.torch_threads is None
                 and self._local_inference is None and (self._effective_actor_cpus or 1)>1):
-            # A severely starved inference pool can flatten every population
-            # measurement. Establish a useful CPU forward path first.
+            if capacity["local_pass"]==0:
+                axes.append("cpu_profile")
             axes.append("inference_threads")
         axes.append("environments")
         if self.upload_workers>1:
@@ -954,13 +954,36 @@ class ElasticActorSession(worker.ActorSession):
         axis=capacity["local_axis"]
         rates=capacity["local_rates"]
         choices=capacity["local_choices"]
-        current=(desired if axis=="environments" else
+        if axis=="cpu_profile" and capacity["cpu_profiles"] is None:
+            if not stable or self._actual_inference_threads is None:
+                return
+            # Sample a small joint grid inside the current conservative RAM
+            # envelope. CPU/Unity/inference contention can produce a plateau
+            # in every single-coordinate direction of an unsuitable start.
+            room=int(max(0,min(0.75*limit-used,available-512*1048576))/
+                     max(1,used/max(1,desired)))
+            upper=min(MAX_DYNAMIC_ENVS,desired+room)
+            populations={desired,max(1,upper//2),max(1,3*upper//4),upper}
+            cpus=self._effective_actor_cpus
+            thread_seeds={max(1,cpus//8),max(1,cpus//4)}
+            baseline=(desired,self._actual_inference_threads)
+            profiles=[baseline]+sorted({(envs,threads) for envs in populations
+                                        for threads in thread_seeds}-{baseline})
+            capacity["cpu_profiles"]=profiles
+        current=(capacity["cpu_profile_index"] if axis=="cpu_profile" else
+                 desired if axis=="environments" else
                  self._requested_inference_threads if axis=="inference_threads" else
                  self._requested_gather_index if axis=="gather_window" else
                  self._active_upload_workers)
 
         def set_axis(value):
-            if axis=="environments":
+            if axis=="cpu_profile":
+                envs,threads=capacity["cpu_profiles"][value]
+                capacity["cpu_profile_index"]=value
+                self._requested_inference_threads=threads
+                if envs!=desired:
+                    target(envs,"measure joint CPU simulation/inference profile")
+            elif axis=="environments":
                 if value!=desired:
                     target(value,"retain measured worker capacity")
             elif axis=="inference_threads":
@@ -977,7 +1000,13 @@ class ElasticActorSession(worker.ActorSession):
             if best is not None:
                 set_axis(best)
                 choices[axis]={"value":best,"rate":rates.get(best)}
-            if axis=="environments":
+            if axis=="cpu_profile" and best is not None:
+                envs,threads=capacity["cpu_profiles"][best]
+                choices["environments"]={"value":envs,"rate":rates.get(best)}
+                choices["inference_threads"]={"value":threads,"rate":rates.get(best)}
+                capacity["local_selected_count"]=envs
+                capacity["local_selected_rate"]=rates.get(best)
+            elif axis=="environments":
                 capacity["local_selected_count"]=best
                 capacity["local_selected_rate"]=rates.get(best)
             following=axes.index(axis)+1
@@ -989,7 +1018,8 @@ class ElasticActorSession(worker.ActorSession):
             # selected inference/transport settings, rather than treating
             # their startup configuration as immutable.
             if next_axis and capacity["local_pass"]==0 and len(axes)>1:
-                capacity.update(local_axis=axes[0],local_rates={},local_direction=1,
+                first=next(name for name in axes if name!="cpu_profile")
+                capacity.update(local_axis=first,local_rates={},local_direction=1,
                                 local_pressure=None,local_pass=1,local_reason=reason)
                 return
             retained=choices.get("environments",{}).get("value",self.env_count)
@@ -1061,7 +1091,9 @@ class ElasticActorSession(worker.ActorSession):
         marginal=max(slopes,default=memory[desired]/desired)
         room=int(max(0,min(0.75*limit-peak,available-512*1048576))/max(1,marginal))
         rates[current]=rate
-        if axis=="environments":
+        if axis=="cpu_profile":
+            upper=len(capacity["cpu_profiles"])-1
+        elif axis=="environments":
             upper=min(MAX_DYNAMIC_ENVS,desired+room)
             if vram>=0.90:
                 upper=desired
@@ -1072,7 +1104,16 @@ class ElasticActorSession(worker.ActorSession):
         else:
             upper=self.upload_workers
         minimum=0 if axis=="gather_window" else 1
-        candidate=next_supply_probe(rates,current,minimum,upper)
+        if axis=="cpu_profile":
+            safe_envs=min(MAX_DYNAMIC_ENVS,desired+room)
+            candidate=next((index for index,(envs,_) in enumerate(capacity["cpu_profiles"])
+                            if index not in rates and envs<=safe_envs),None)
+        elif capacity["local_pass"]==0:
+            candidate=next_supply_probe(rates,current,minimum,upper)
+        else:
+            candidate,direction=next_population_probe(
+                rates,current,minimum,upper,capacity["local_direction"])
+            capacity["local_direction"]=direction
         print(f"[Bees remote capacity] axis={axis} value={current} "
               f"accepted_steps_per_sec={rate:.2f} staged_steps_per_sec="
               f"{(staged-previous[2])/elapsed:.2f} ram={peak/limit:.1%}",flush=True)
