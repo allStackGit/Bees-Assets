@@ -1493,6 +1493,8 @@ def main() -> None:
         f"critic_baseline_overlap={'on' if configured_optimizations.critic_baseline_overlap else 'off'} "
         f"cuda_graphs={'on' if configured_optimizations.cuda_graphs else 'off'} "
         f"learner_bf16={'requested' if os.environ.get('BEES_LEARNER_BF16') == '1' else 'off'} "
+        f"fused_losses={'requested' if os.environ.get('BEES_LEARNER_FUSED_LOSSES') == '1' else 'off'} "
+        f"sdpa={'requested' if os.environ.get('BEES_LEARNER_SDPA') == '1' else 'off'} "
         f"profile_once={'on' if configured_optimizations.profile_once else 'off'} "
         f"detailed_diagnostics={'on' if configured_optimizations.diagnostics_enabled else 'off'}"
     )
