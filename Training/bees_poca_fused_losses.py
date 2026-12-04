@@ -147,6 +147,92 @@ if triton is not None:
 
 
     @triton.jit(do_not_specialize=["ROWS"])
+    def _mixed_continuous_stats(MM, MS, LOC, RHO, CM, CS, ACTION, ACTIVE, ENT_ACTIVE,
+                                LOGP, ENT, DLOGP, DENT,
+                                DMM, DMS, DLOC, DRHO, DCM, DCS, DENT_ACTIVE,
+                                ROWS, MM_STRIDE: tl.constexpr, MS_STRIDE: tl.constexpr,
+                                LOC_STRIDE: tl.constexpr, RHO_STRIDE: tl.constexpr,
+                                CM_STRIDE: tl.constexpr, CS_STRIDE: tl.constexpr,
+                                ACT_STRIDE: tl.constexpr, A_STRIDE: tl.constexpr,
+                                E_STRIDE: tl.constexpr,
+                                EPS: tl.constexpr, C: tl.constexpr, LOG_C: tl.constexpr,
+                                HALF_PI: tl.constexpr, LOG_TWO: tl.constexpr,
+                                BACKWARD: tl.constexpr, R: tl.constexpr):
+        # Three role tiles avoid per-element role branches and the large
+        # concatenated mean/std intermediates. Each row writes the original
+        # movement / circular angle / communication ordering.
+        row = tl.program_id(0)*R + tl.arange(0, R)
+        col = tl.arange(0, 8)
+        role = tl.program_id(1)
+        if role == 0:
+            width = 2
+            offset = 0
+        elif role == 1:
+            width = 5
+            offset = 2
+        else:
+            width = 4
+            offset = 7
+        valid = (row[:, None]<ROWS) & (col[None,:]<width)
+        out_index = row[:,None]*11+offset+col[None,:]
+        a = tl.load(ACTION+row[:,None]*ACT_STRIDE+offset+col[None,:], valid, 0.0)
+        mask = tl.load(ACTIVE+row[:,None]*A_STRIDE+offset+col[None,:], valid, 0.0)
+        emask = tl.load(ENT_ACTIVE+row[:,None]*E_STRIDE+offset+col[None,:], valid, 0.0)
+        if BACKWARD:
+            dl = tl.load(DLOGP+out_index, valid, 0.0)*mask
+            de_raw = tl.load(DENT+out_index, valid, 0.0)
+            de = de_raw*emask
+        if role == 1:
+            location = tl.load(LOC+row[:,None]*LOC_STRIDE+col[None,:], valid, 0.0)
+            rho = tl.load(RHO+row[:,None]*RHO_STRIDE+col[None,:], valid, 0.0)
+            half = (a/3.0-location)*HALF_PI
+            sine = tl.sin(half)
+            s2 = sine*sine
+            diff = 1.0-rho
+            denominator = diff*diff+4.0*rho*s2
+            normalizer = tl.log(diff)+tl.log(1.0+rho)
+            entropy = LOG_TWO+normalizer
+            if BACKWARD:
+                dn = -1.0/diff+1.0/(1.0+rho)
+                dd = -2.0*diff+4.0*s2
+                dloc = dl*(8.0*HALF_PI*rho*sine*tl.cos(half))/denominator
+                drho = (dl+de)*dn-dl*dd/denominator
+                tl.store(DLOC+row[:,None]*5+col[None,:], dloc, valid)
+                tl.store(DRHO+row[:,None]*5+col[None,:], drho, valid)
+            else:
+                logp = normalizer-LOG_TWO-tl.log(denominator)
+        else:
+            if role == 0:
+                mean = tl.load(MM+row[:,None]*MM_STRIDE+col[None,:], valid, 0.0)
+                std = tl.load(MS+row[:,None]*MS_STRIDE+col[None,:], valid, 1.0)
+            else:
+                mean = tl.load(CM+row[:,None]*CM_STRIDE+col[None,:], valid, 0.0)
+                std = tl.load(CS+row[:,None]*CS_STRIDE+col[None,:], valid, 1.0)
+            var = std*std
+            delta = a-mean
+            denominator = 2.0*var+EPS
+            entropy = 0.5*tl.log(C*var+EPS)
+            if BACKWARD:
+                dvar = (dl*(delta*delta)/denominator)/denominator*2.0+de*0.5/(C*var+EPS)*C
+                dmean = dl*2.0*delta/denominator
+                dstd = dvar*(2.0*std)-dl/(std+EPS)
+                if role == 0:
+                    tl.store(DMM+row[:,None]*2+col[None,:], dmean, valid)
+                    tl.store(DMS+row[:,None]*2+col[None,:], dstd, valid)
+                else:
+                    tl.store(DCM+row[:,None]*4+col[None,:], dmean, valid)
+                    tl.store(DCS+row[:,None]*4+col[None,:], dstd, valid)
+            else:
+                logp = -(delta*delta)/denominator-tl.log(std+EPS)-LOG_C
+        if BACKWARD:
+            # Expected angular entropy must still differentiate through the
+            # retain/change gate probability, unlike the realized log mask.
+            tl.store(DENT_ACTIVE+out_index, de_raw*entropy, valid)
+        else:
+            tl.store(LOGP+out_index, logp*mask, valid)
+            tl.store(ENT+out_index, entropy*emask, valid)
+
+    @triton.jit(do_not_specialize=["ROWS"])
     def _categorical_forward(FIRE, SPECIAL, LOGS, ENTROPY, ROWS,
                              EPS: tl.constexpr, R: tl.constexpr, BINARY: tl.constexpr):
         row = tl.program_id(0)*R + tl.arange(0, R)
@@ -190,6 +276,44 @@ if triton is not None:
             tl.store(DFIRE+row[:, None]*(2*BINARY)+index[None, :], dp, valid)
         else:
             tl.store(DSPECIAL+row[:, None]*5+col[None, :], dp, valid)
+
+
+class _MixedContinuousStats(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, movement_mean, movement_std, location, rho, communication_mean,
+                communication_std, actions, activity, entropy_activity, epsilon):
+        tensors = (movement_mean, movement_std, location, rho, communication_mean,
+                   communication_std, actions, activity, entropy_activity)
+        rows = actions.shape[0]
+        logp = actions.new_empty((rows, 11))
+        entropy = actions.new_empty((rows, 11))
+        strides = tuple(t.stride(0) for t in tensors)
+        with torch.cuda.device(actions.device):
+            _mixed_continuous_stats[(triton.cdiv(rows, 32), 3)](
+                *tensors, logp, entropy, logp, entropy, *([logp]*7),
+                rows, *strides, epsilon, 2*math.pi*math.e,
+                math.log(math.sqrt(2*math.pi)), math.pi/2, math.log(2.0),
+                False, 32, enable_fp_fusion=False,
+            )
+        ctx.save_for_backward(*tensors)
+        ctx.epsilon = epsilon
+        return logp, entropy
+
+    @staticmethod
+    def backward(ctx, dlogp, dentropy):
+        tensors = ctx.saved_tensors
+        actions = tensors[6]
+        rows = actions.shape[0]
+        gradients = [t.new_empty(t.shape) for t in tensors[:6]]
+        entropy_gradient = actions.new_empty((rows, 11))
+        with torch.cuda.device(actions.device):
+            _mixed_continuous_stats[(triton.cdiv(rows, 32), 3)](
+                *tensors, actions, actions, dlogp.contiguous(), dentropy.contiguous(),
+                *gradients, entropy_gradient, rows, *(t.stride(0) for t in tensors),
+                ctx.epsilon, 2*math.pi*math.e, math.log(math.sqrt(2*math.pi)),
+                math.pi/2, math.log(2.0), True, 32, enable_fp_fusion=False,
+            )
+        return (*gradients, None, None, entropy_gradient, None)
 
 
 class _CategoricalStats(torch.autograd.Function):
@@ -339,6 +463,35 @@ def policy_loss(current, old, advantages, mask, dimensions, sample, global_mass,
             return None
     result = _PolicyLoss.apply(current, old, advantages, mask, dimensions, sample, global_mass, epsilon)
     record_kernel_dispatch("fused_policy", current.device)
+    return result
+
+
+def mixed_continuous_stats(distribution, actions, activity, entropy_activity, epsilon):
+    """Fused FP32 v27 continuous statistics, including gate entropy gradients."""
+    from bees_circular_aim import MixedAimContinuousDistribution
+    from mlagents.trainers.torch_entities.distributions import GaussianDistInstance
+
+    if (type(distribution) is not MixedAimContinuousDistribution
+            or type(distribution.movement) is not GaussianDistInstance
+            or type(distribution.communication) is not GaussianDistInstance
+            or distribution.angle_scale != 3.0):
+        return None
+    tensors = (distribution.movement.mean, distribution.movement.std,
+               distribution.aim.location, distribution.aim.concentration,
+               distribution.communication.mean, distribution.communication.std,
+               actions, activity, entropy_activity)
+    widths = (2, 2, 5, 5, 4, 4, 11, 11, 11)
+    if (triton is None or actions.device.type != "cuda"
+            or not torch.is_grad_enabled() or torch.onnx.is_in_onnx_export()
+            or actions.ndim != 2 or actions.shape[0] == 0
+            or not any(t.requires_grad for t in tensors[:6])
+            or actions.requires_grad or activity.requires_grad
+            or any(t.device != actions.device or t.dtype != torch.float32
+                   or t.shape != (actions.shape[0], width) or t.stride(1) != 1
+                   for t,width in zip(tensors, widths))):
+        return None
+    result = _MixedContinuousStats.apply(*tensors, float(epsilon))
+    record_kernel_dispatch("fused_mixed_continuous", actions.device)
     return result
 
 
