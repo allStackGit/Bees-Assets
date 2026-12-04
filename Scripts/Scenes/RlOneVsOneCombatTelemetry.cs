@@ -73,6 +73,11 @@ internal static class RlOneVsOneCombatTelemetry
         internal readonly long[] TurretAligned = new long[2];
         internal readonly long[] ShotDistanceSamples = new long[2];
         internal readonly double[] ShotDistanceSum = new double[2];
+        internal readonly long[] InterceptRangeSamples = new long[2];
+        internal readonly long[] NoReachableCenterIntercept = new long[2];
+        internal readonly long[] InterceptAngleSamples = new long[2];
+        internal readonly double[] InterceptErrorDegrees = new double[2];
+        internal readonly long[] InterceptWithin5 = new long[2];
         internal readonly float[] FirstFireDistance = { -1f, -1f };
         internal readonly float[] FirstHitDistance = { -1f, -1f };
         internal readonly HashSet<long>[] EnemyHitProjectiles =
@@ -432,6 +437,11 @@ internal static class RlOneVsOneCombatTelemetry
             ["turret_aligned"] = state.TurretAligned[sideIndex],
             ["shot_distance_samples"] = state.ShotDistanceSamples[sideIndex],
             ["shot_distance_sum"] = state.ShotDistanceSum[sideIndex],
+            ["intercept_range_samples"] = state.InterceptRangeSamples[sideIndex],
+            ["no_reachable_center_intercept"] = state.NoReachableCenterIntercept[sideIndex],
+            ["intercept_angle_samples"] = state.InterceptAngleSamples[sideIndex],
+            ["intercept_error_sum_deg"] = state.InterceptErrorDegrees[sideIndex],
+            ["intercept_within_5deg"] = state.InterceptWithin5[sideIndex],
             ["first_fire_distance"] = state.FirstFireDistance[sideIndex] < 0f
                 ? (object)null : state.FirstFireDistance[sideIndex],
             ["first_hit_distance"] = state.FirstHitDistance[sideIndex] < 0f
@@ -495,6 +505,79 @@ internal static class RlOneVsOneCombatTelemetry
             };
         }
         return aim;
+    }
+
+    // Use actual projectile origin and velocity, including each barrel of a dual cannon.
+    // This is a constant-velocity, target-center diagnostic, not a hit prediction.
+    // Accelerating rockets, beams and splitting projectiles are deliberately excluded.
+    internal static void RecordProjectileIntercept(Projectile projectile)
+    {
+        if (!(projectile is LaserShot) || projectile is SplitterShot || !projectile.HasBody ||
+            projectile.Body == null || projectile.Range <= 0 ||
+            !TryGetSideIndex(projectile.Shooter, out ArenaState state, out int sideIndex))
+        {
+            return;
+        }
+        Vector2 launch = projectile.Body.linearVelocity;
+        float speed = launch.magnitude;
+        if (speed <= 0.0001f) return;
+        int enemySide = sideIndex == 0 ? state.HumanSide : state.BeeSide;
+        List<Ship> enemies = state.Level.State.GetShips(enemySide);
+        bool any = false, reachable = false;
+        float bestError = 180f;
+        foreach (Ship enemy in enemies)
+        {
+            if (enemy == null || enemy.IsDead) continue;
+            any = true;
+            Vector2 relative = enemy.GetPosition() - projectile.StartingPosition;
+            Vector2 velocity = enemy.Body != null ? enemy.Body.linearVelocity : Vector2.zero;
+            if (!TryCenterIntercept(relative, velocity, speed, out float time) ||
+                time * speed > projectile.Range) continue;
+            Vector2 intercept = relative + time * velocity;
+            if (intercept.sqrMagnitude <= 0.000001f) continue;
+            reachable = true;
+            bestError = Mathf.Min(bestError, Vector2.Angle(launch, intercept));
+        }
+        if (!any) return;
+        state.InterceptRangeSamples[sideIndex]++;
+        if (!reachable)
+        {
+            state.NoReachableCenterIntercept[sideIndex]++;
+            return;
+        }
+        state.InterceptAngleSamples[sideIndex]++;
+        state.InterceptErrorDegrees[sideIndex] += bestError;
+        if (bestError <= AccurateAimThresholdDegrees) state.InterceptWithin5[sideIndex]++;
+    }
+
+    private static bool TryCenterIntercept(Vector2 relative, Vector2 velocity, float speed, out float time)
+    {
+        // Solve |relative + velocity*t|^2 = (speed*t)^2, earliest positive root.
+        double a = (double)velocity.sqrMagnitude - (double)speed * speed;
+        double b = 2d * Vector2.Dot(relative, velocity);
+        double c = relative.sqrMagnitude;
+        time = 0f;
+        if (c <= 0.000001d) return false;
+        double t;
+        if (System.Math.Abs(a) < 0.000001d)
+        {
+            if (b >= 0d) return false;
+            t = -c / b;
+        }
+        else
+        {
+            double discriminant = b * b - 4d * a * c;
+            if (discriminant < 0d) return false;
+            double root = System.Math.Sqrt(discriminant);
+            double q = -0.5d * (b + (b >= 0d ? root : -root));
+            double first = q / a;
+            double second = q == 0d ? double.PositiveInfinity : c / q;
+            t = System.Math.Min(first > 0d ? first : double.PositiveInfinity,
+                                second > 0d ? second : double.PositiveInfinity);
+        }
+        if (t <= 0d || double.IsNaN(t) || double.IsInfinity(t) || t > float.MaxValue) return false;
+        time = (float)t;
+        return true;
     }
 
     private static bool TryFindBestAimedEnemy(

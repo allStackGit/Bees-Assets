@@ -65,6 +65,7 @@ internal static class RlProjectileNearMissTelemetry
         {
             arena.Shots.Add(projectile.RlRootProjectileId, new Shot { SideIndex = sideIndex });
             projectile.RlTrackShot = true;
+            RlOneVsOneCombatTelemetry.RecordProjectileIntercept(projectile);
         }
     }
 

@@ -132,6 +132,9 @@ class EpisodeMetrics:
                 pair(aim, "within_5deg", "samples", "aim_within_5")
                 pair(aim, "turret_aligned", "turret_alignment_samples", "alignment")
                 pair(aim, "shot_distance_sum", "shot_distance_samples", "shot_distance", "scalar")
+                pair(aim, "intercept_error_sum_deg", "intercept_angle_samples", "intercept_error", "scalar")
+                pair(aim, "intercept_within_5deg", "intercept_angle_samples", "intercept_within_5")
+                pair(aim, "no_reachable_center_intercept", "intercept_range_samples", "no_reachable_intercept")
                 for field in ("first_fire_distance", "first_hit_distance"):
                     value = number(aim.get(field))
                     if value is not None:
