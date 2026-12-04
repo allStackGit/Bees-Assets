@@ -7141,10 +7141,24 @@ def _poca_graph_bucket_packed_plan(plan, quantum, *, batch_size=None):
                 torch.cat((value, value.new_zeros((size-count, *value.shape[1:]))), dim=0))
         if batch_size is not None:
             entry["batch_size"] = int(batch_size)
-        # The sentinel-aware Torch reduction is used for graph buckets.
-        # CSR fused attention still runs on the unpadded eager path.
         entry["single_occupied"] = False
-        entry.pop("attention_segments", None)
+        segments = entry.pop("attention_segments", None)
+        if name != "parent" and segments is not None and count:
+            offsets, max_count = segments
+            target_rows = entry["batch_size"]
+            if (offsets.ndim == 1 and offsets.numel() == source[name]["batch_size"] + 1
+                    and target_rows >= source[name]["batch_size"]
+                    and 0 < max_count <= entry["slot_count"]):
+                # CSR offsets describe real entities only. Appended dummy
+                # observations repeat the final offset; trailing entity
+                # sentinels are excluded from every row. Bucket the tile
+                # size as well so equivalent shapes can replay a graph.
+                extra = target_rows + 1 - offsets.numel()
+                if extra:
+                    offsets = torch.cat((offsets, offsets[-1:].expand(extra)))
+                tile = 1 << (int(max_count) - 1).bit_length()
+                entry["attention_segments"] = (offsets, tile)
+                entry["attention_padding"] = quantum
         scope[name] = entry
     weapon = source.get("entity_weapon_sets")
     if weapon is not None:
