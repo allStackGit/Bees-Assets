@@ -4669,6 +4669,7 @@ def _poca_secondary_memory_admitted(optimizer, shape, input_bytes):
     if previous != budget:
         torch.cuda.set_per_process_memory_fraction(budget/total, 1)
         optimizer._bees_secondary_budget = budget
+    optimizer._bees_secondary_inference_reserve = inference_reserve
     return True
 
 def _poca_try_dual_values(optimizer, buffer, observations_cpu, group_actions, counts, slot_limits):
@@ -7587,15 +7588,17 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         # every minibatch (which would also disrupt the primary allocator).
         previous_share = getattr(self.optimizer, "_bees_previous_secondary_share", 0)
         if previous_share and not _POCA_UPDATE_CACHE_STATE.dual_share:
+            # No live graph references the replica at an update boundary.
+            # Retire its storage even if inference is presently busy; trim
+            # unused allocator blocks under the GPU lease when available.
+            exchange = getattr(self.optimizer,"_bees_secondary_exchange",None)
+            if exchange is not None:
+                exchange.clear()
+            self.optimizer._bees_dual_timing = None
             with try_gpu_slot(os.environ.get("BEES_SECONDARY_LEARNER_GPU_LOCK"), 1) as admitted:
-                if admitted:
-                    exchange = getattr(self.optimizer, "_bees_secondary_exchange", None)
-                    if exchange is not None:
-                        exchange.clear()
-                    self.optimizer._bees_dual_timing = None
-                    if torch.cuda.memory_allocated(1) == 0:
-                        torch.cuda.empty_cache()
-                        self.optimizer._bees_previous_secondary_share = 0
+                if admitted and torch.cuda.memory_allocated(1)==0:
+                    torch.cuda.empty_cache()
+                    self.optimizer._bees_previous_secondary_share = 0
         elif _POCA_UPDATE_CACHE_STATE.dual_share:
             self.optimizer._bees_previous_secondary_share = _POCA_UPDATE_CACHE_STATE.dual_share
         # Only the complete trainer update owns these detached statistics;
@@ -8109,6 +8112,12 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             "secondary_busy": int(getattr(_POCA_UPDATE_CACHE_STATE, "dual_busy", 0)),
             "secondary_memory_rejections": int(getattr(_POCA_UPDATE_CACHE_STATE, "dual_memory_rejections", 0)),
             "secondary_shrunk_minibatches": int(getattr(_POCA_UPDATE_CACHE_STATE, "dual_shrunk", 0)),
+            "secondary_admission_budget_bytes": (
+                getattr(self.optimizer,"_bees_secondary_budget",None)
+                if _POCA_UPDATE_CACHE_STATE.dual_minibatches else None),
+            "secondary_inference_growth_reserve_bytes": (
+                getattr(self.optimizer,"_bees_secondary_inference_reserve",None)
+                if _POCA_UPDATE_CACHE_STATE.dual_minibatches else None),
             "secondary_forward_oom": int(getattr(_POCA_UPDATE_CACHE_STATE, "dual_forward_oom", 0)),
             "fixed_cache_bytes": int(device_cache["bytes"]),
             "gpu_fixed_cache_bytes": int(device_cache["bytes"]) if device_cache["storage"] == "cuda" else 0,
