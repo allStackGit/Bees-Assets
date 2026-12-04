@@ -1938,7 +1938,9 @@ def _poca_group_obs_tensors_from_buffer(
                 dtype=torch.float32,
                 device=device,
             )
-            if factorized:
+            if factorized or valid_rows.size == batch_size:
+                # All rows present: the compact tensor is already the exact
+                # dense POCA input, with no missing members to pad.
                 positions.append(compact_tensor)
                 continue
 
@@ -2573,60 +2575,66 @@ def _build_poca_group_obs_cache(
         unique_sources = []
         unique_candidates = {}
         focal_to_unique = {}
+        # Shared array references survive the prepared WAN upload and buffer
+        # merge. Repeated groupmates should not require another full-width
+        # bitwise comparison merely because they appear in another list.
+        # Both maps are valid for the lifetime of this immutable buffer.
+        from mlagents.trainers.trajectory import ObsUtil
+        focal_objects = {
+            id(row): index for index, row in enumerate(ObsUtil.from_buffer(buffer, 1)[0])
+            if isinstance(row, np.ndarray)
+        }
+        object_to_unique = {}
         position_lookups = []
         input_rows = 0
 
-        def source_row(source):
-            kind, first, second = source
-            if kind == "focal":
-                return focal[first]
-            return np.asarray(
-                field[first][second],
-                dtype=np.float32,
-            )
-
-        def intern_group_row(row, source):
+        def intern_group_row(original):
             nonlocal input_rows
             input_rows += 1
-            row = np.asarray(row, dtype=np.float32)
+            identity = id(original) if isinstance(original, np.ndarray) else None
+            if identity is not None:
+                existing = object_to_unique.get(identity)
+                if existing is not None:
+                    return existing
+
+            row = np.asarray(original, dtype=np.float32)
             if not row.flags.c_contiguous:
                 row = np.ascontiguousarray(row)
             bits = row.view(np.uint32)
             key = tuple(int(bits[index]) for index in key_indices)
 
+            def remember(index):
+                if identity is not None:
+                    object_to_unique[identity] = index
+                return index
+
+            def intern_focal(focal_index):
+                unique_index = focal_to_unique.get(focal_index)
+                if unique_index is None:
+                    unique_index = len(unique_sources)
+                    unique_sources.append(focal[focal_index])
+                    focal_to_unique[focal_index] = unique_index
+                    unique_candidates.setdefault(key, []).append(unique_index)
+                return remember(unique_index)
+
+            # The focal matrix was copied from exactly these AgentBuffer
+            # rows. Object identity is sufficient to establish equality.
+            focal_index = focal_objects.get(identity)
+            if focal_index is not None:
+                return intern_focal(focal_index)
+
             for focal_index in focal_candidates.get(key, ()):
-                candidate = focal[focal_index]
-                if np.array_equal(
-                    bits,
-                    candidate.view(np.uint32),
-                ):
-                    unique_index = focal_to_unique.get(focal_index)
-                    if unique_index is None:
-                        unique_index = len(unique_sources)
-                        unique_sources.append(
-                            ("focal", int(focal_index), -1)
-                        )
-                        focal_to_unique[focal_index] = unique_index
-                        unique_candidates.setdefault(key, []).append(
-                            unique_index
-                        )
-                    return unique_index
+                if np.array_equal(bits, focal[focal_index].view(np.uint32)):
+                    return intern_focal(focal_index)
 
             for unique_index in unique_candidates.get(key, ()):
-                candidate = np.asarray(
-                    source_row(unique_sources[unique_index]),
-                    dtype=np.float32,
-                )
-                if np.array_equal(
-                    bits,
-                    candidate.view(np.uint32),
-                ):
-                    return unique_index
+                if np.array_equal(bits, unique_sources[unique_index].view(np.uint32)):
+                    return remember(unique_index)
 
             unique_index = len(unique_sources)
-            unique_sources.append(source)
+            unique_sources.append(row)
             unique_candidates.setdefault(key, []).append(unique_index)
-            return unique_index
+            return remember(unique_index)
 
         for position in range(max_groupmates):
             source_rows = np.flatnonzero(counts > position).astype(
@@ -2638,13 +2646,8 @@ def _build_poca_group_obs_cache(
                 continue
             lookup = np.full(size, -1, dtype=np.int32)
             for source_index in source_rows:
-                row = np.asarray(
-                    field[int(source_index)][position],
-                    dtype=np.float32,
-                )
                 lookup[int(source_index)] = intern_group_row(
-                    row,
-                    ("group", int(source_index), int(position)),
+                    field[int(source_index)][position]
                 )
                 # Unique rows cannot decrease. Stop a doomed full-buffer
                 # interning pass before scanning the rest of a huge cohort.
@@ -2669,7 +2672,7 @@ def _build_poca_group_obs_cache(
                 dtype=np.float32,
             )
             for unique_index, source in enumerate(unique_sources):
-                unique_values[unique_index] = source_row(source)
+                unique_values[unique_index] = source
             shared_values = _poca_cpu_tensor(
                 unique_values,
                 torch.float32,
@@ -2926,6 +2929,9 @@ def _select_poca_ragged_group_obs(
                     device=device,
                     non_blocking=non_blocking,
                 )
+            if valid_rows.size == len(indices):
+                positions.append(compact_tensor)
+                continue
             padded = torch.full(
                 (len(indices), *compact_tensor.shape[1:]),
                 float("nan"),
@@ -3694,6 +3700,9 @@ def _poca_expand_prepared_group_obs(prepared, device):
             values = prepared_position.values
             if values.device != device:
                 values = values.to(device=device, non_blocking=True)
+            if len(prepared_position.valid_rows) == prepared.batch_size:
+                positions.append(values)
+                continue
             padded = torch.full(
                 (prepared.batch_size, *tuple(values.shape[1:])),
                 float("nan"),
