@@ -1732,6 +1732,10 @@ class ActorSession:
         if not 1 <= upload_workers <= 4:
             raise ValueError("upload_workers must be between 1 and 4")
         self.upload_workers = upload_workers
+        self._active_upload_workers = upload_workers
+        self._actual_inference_threads = None
+        self._requested_inference_threads = None
+        self._effective_actor_cpus = None
         self._upload_queue: queue.Queue = queue.Queue(maxsize=upload_queue_size)
         self._upload_stop = threading.Event()
         # Count queued AND in-flight requests. An empty queue alone does not
@@ -1942,6 +1946,9 @@ class ActorSession:
                 "upload_pending_batches": upload_pending,
                 "upload_inflight_requests": upload_inflight,
                 "upload_workers": getattr(self, "upload_workers", 1),
+                "active_upload_workers": self._active_upload_workers,
+                "inference_threads": self._actual_inference_threads,
+                "effective_actor_cpus": self._effective_actor_cpus,
                 "worker_diagnostics_enabled": self._rollout_profiler.enabled,
                 "prefetched_policy_activations_total": self._prefetched_policy_count,
                 "accepted_upload_requests_total": getattr(self, "_accepted_upload_requests_total", 0),
@@ -2153,6 +2160,10 @@ class ActorSession:
         # Configure CPU intra-op parallelism before constructing the actor.
         from bees_runtime_capacity import cpu_and_memory
         cpus, _ = cpu_and_memory()
+        actor_budget=os.environ.get("BEES_ACTOR_CPU_BUDGET")
+        if actor_budget is not None:
+            cpus=min(cpus,max(1,int(actor_budget)))
+        self._effective_actor_cpus=cpus
         # An actor with N Unity environments needs CPU for those workers as
         # well as its uploader and inference. Honor explicit caller sizing,
         # but never silently use a whole-host BLAS pool in a smaller lease.
@@ -2165,6 +2176,8 @@ class ActorSession:
         if torch.get_num_interop_threads() != 1:
             torch.set_num_interop_threads(1)
         set_torch_config(options.torch_settings)
+        self._actual_inference_threads=torch.get_num_threads()
+        self._requested_inference_threads=self._actual_inference_threads
         print(
             f"[Bees WAN actor] PyTorch intra-op threads={torch.get_num_threads()}"
             f" ({'explicit' if self.torch_threads is not None else 'default'}).",
@@ -2308,6 +2321,7 @@ class ActorSession:
         self._uploaders = [
             threading.Thread(
                 target=self._upload_loop,
+                args=(index,),
                 name=f"bees-wan-upload-{index}",
                 daemon=True,
             )
@@ -2658,13 +2672,19 @@ class ActorSession:
             for key in ("session_id", "actor_id", "control_epoch", "policy_versions", "learning_team_epoch")
         )
 
-    def _upload_loop(self) -> None:
+    def _upload_loop(self, index=0) -> None:
+        self.client._upload_connections.lane=index
         carried: Optional[Mapping[str, Any]] = None
         try:
             while not self._upload_stop.is_set() and not self.stop.is_set():
                 if carried is not None:
                     first, carried = carried, None
                 else:
+                    # A retiring uploader completes its own carried/in-flight
+                    # cohort before becoming idle. No queue ownership moves.
+                    if index>=self._active_upload_workers:
+                        self._upload_stop.wait(0.1)
+                        continue
                     try:
                         first = self._upload_queue.get(timeout=0.5)
                     except queue.Empty:
@@ -2816,6 +2836,14 @@ class ActorSession:
                     break
         return trajectories
 
+    def _apply_inference_thread_target(self):
+        """Only the rollout thread may change its Torch runtime configuration."""
+        target=self._requested_inference_threads
+        if target is not None and target!=self._actual_inference_threads:
+            from mlagents.torch_utils import torch
+            torch.set_num_threads(target)
+            self._actual_inference_threads=torch.get_num_threads()
+
     def _allow_early_dispatch(self):
         return True
 
@@ -2866,6 +2894,7 @@ class ActorSession:
                 # can recycle the owned actor process tree.
                 continue
 
+            self._apply_inference_thread_target()
             if self._reconcile_env_count():
                 self.stop.wait(0.05)
                 continue
