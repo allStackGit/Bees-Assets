@@ -7648,16 +7648,37 @@ class ExperimentHub {
                     job.assigned_machine_id===machine.id&&['finished','stopped'].includes(job.status)&&
                     job.frozen_parameters?.runtime_version===pin.runtime_version&&
                     job.frozen_parameters?.worker_payload_sha256===pin.worker_payload_sha256&&
+                    job.frozen_parameters?.wan_release_sha256===pin.wan_release_sha256&&
+                    job.frozen_parameters?.trainer_sha256===pin.trainer_sha256&&
                     Number.isSafeInteger(job.frozen_parameters?.envs)&&job.frozen_parameters.envs>0&&
                     job.final_progress?.steps_completed>0);
-                // Adaptive jobs are not measured at their frozen startup population.
-                // A terminal report with an unsettled resize is not capacity evidence.
-                const measuredPopulation=job=>{
-                    if(job.frozen_parameters.auto_envs!==true)return job.frozen_parameters.envs;
-                    const m=job.final_progress?.metrics||{};
-                    const active=m.actor_active_environments?.value;
-                    const target=m.actor_target_environments?.value;
-                    return Number.isSafeInteger(active)&&active>0&&active===target?active:null;
+                // Reuse one complete, uncongested calibration window rather
+                // than an instantaneous terminal rate and unrelated peak RAM.
+                // Match game/trainer settings and actual hardware lease.
+                const supplyProfile=job=>{
+                    const learner=snapshot.jobs.find(row=>row.id===job.frozen_parameters.learner_job_id);
+                    if(!learner||learner.assigned_machine_id!==owner.id||
+                        ['environment_args','hyperparameters','seed','batch_inference','max_policy_lag']
+                            .some(key=>JSON.stringify(learner.frozen_parameters?.[key]??null)!==
+                                JSON.stringify(parameters[key]??null))||
+                        job.resources?.cpus!==capacity.cpus||
+                        (job.frozen_parameters.device==='cuda'&&
+                            (machine.verified_gpus?.length!==1||
+                             job.resources?.gpus?.[0]!==machine.verified_gpus[0].id)))
+                        return null;
+                    const metrics=job.final_progress?.metrics||{};
+                    const read=key=>metrics['actor_capacity_sample_'+key]?.value;
+                    const processes=read('processes'),envs=read('environments'),
+                        seconds=read('seconds'),rate=read('consumed_steps_per_second'),
+                        memory=read('peak_memory_bytes');
+                    if(!Number.isSafeInteger(processes)||processes<1||processes>8||
+                        processes!==(job.frozen_parameters.actor_processes??1)||
+                        !Number.isSafeInteger(envs)||envs<processes||envs>MAX_NATIVE_REMOTE_ENVS||
+                        !Number.isFinite(seconds)||seconds<120||
+                        !Number.isFinite(rate)||rate<=0||
+                        !Number.isFinite(memory)||memory<=0||memory>0.75*ram*1048576)
+                        return null;
+                    return {processes,envs,rate,memory};
                 };
                 const allowed=['cpu'];
                 if(value.allow_actor_gpus===true&&machine.gpu_projects?.includes('bees_rollout')&&
@@ -7668,27 +7689,28 @@ class ExperimentHub {
                 const options=[];
                 for(const device of allowed) {
                     const comparable=prior.filter(job=>job.frozen_parameters.device===device);
-                    const observed=comparable.map(job=>{
-                        const population=measuredPopulation(job);
-                        if(!population)return null;
-                        if(job.frozen_parameters.auto_envs===true) {
-                            const sampled=job.final_progress?.metrics?.actor_adaptive_memory_bytes?.value;
-                            // A whole-job peak can belong to a different environment
-                            // count. Use the matching live sample for adaptive jobs.
-                            return Number.isFinite(sampled)&&sampled>0?sampled/1048576/population:null;
-                        }
-                        const usage=job.final_resource_usage||{};
-                        const peak=Math.max(usage.peak_observed_memory_mb||0,
-                            (usage.peak_job_memory_bytes||0)/1048576);
-                        return peak>0?peak/population:null;
-                    }).filter(n=>Number.isFinite(n)&&n>0);
+                    const samples=comparable.map(supplyProfile).filter(Boolean);
+                    const observed=samples.map(sample=>sample.memory/1048576/sample.envs);
+                    // Compare process layouts using rates from complete supply
+                    // windows, not process count or hardware utilization.
+                    const byLayout=new Map();
+                    for(const sample of samples) {
+                        if(!byLayout.has(sample.processes))byLayout.set(sample.processes,[]);
+                        byLayout.get(sample.processes).push(sample);
+                    }
+                    const layouts=[...byLayout].map(([processes,records])=>({
+                        processes,rate:medianPositive(records.map(row=>row.rate)),
+                        envs:Math.floor(medianPositive(records.map(row=>row.envs))),
+                    })).sort((a,b)=>b.rate-a.rate||a.processes-b.processes);
                     const perEnv=observed.length?Math.max(256,Math.ceil(Math.max(...observed)*1.25)):2048;
                     // Reserve the actual available CPU capacity. The actor's
                     // environment-slot limit is not a CPU-thread limit:
                     // Unity, inference and transport can all use that lease.
                     const cpus=capacity.cpus;
-                    const envs=Math.min(MAX_NATIVE_REMOTE_ENVS,cpus,Math.floor((ram-2048)/perEnv));
-                    if(envs<1)continue;
+                    const safeStart=Math.min(MAX_NATIVE_REMOTE_ENVS,cpus,Math.floor((ram-2048)/perEnv));
+                    if(safeStart<1)continue;
+                    const measured=layouts.find(layout=>layout.processes<=safeStart);
+                    const envs=measured?Math.max(measured.processes,Math.min(safeStart,measured.envs)):safeStart;
                     // Auto actors own the remaining CPU lease. Give their live
                     // population search the actual remaining memory budget too,
                     // rather than stopping growth at an estimated two envs/core.
@@ -7696,15 +7718,10 @@ class ExperimentHub {
                     const resources={cpus,ram_mb:ram,gpu_count:device==='cuda'?1:0};
                     const placement=resourcePlacements([machine],snapshot.reservations,resources)[0];
                     if(!placement?.capacity_fits||placement.observed_headroom_block)continue;
-                    const usefulPerEnv=medianPositive(comparable.map(job=>{
-                        const m=job.final_progress?.metrics||{};
-                        const rate=m.actor_consumed_steps_per_second?.value;
-                        const population=measuredPopulation(job);
-                        return population&&Number.isFinite(rate)&&rate>0?rate/population:null;
-                    }));
                     const busy=placement.observed_host_cpu_busy_pct??0;
-                    options.push({score:envs*(1-busy/100),usefulPerEnv,
-                        actor:{machine_id:machine.id,resources,envs,device,auto_envs:true}});
+                    options.push({score:envs*(1-busy/100),measuredRate:measured?.rate??null,
+                        actor:{machine_id:machine.id,resources,envs,device,auto_envs:true,
+                            ...(measured?{actor_processes:measured.processes}:{})}});
                 }
                 if(!options.length)continue;
                 const cpu=options.find(o=>o.actor.device==='cpu');
@@ -7713,18 +7730,29 @@ class ExperimentHub {
                 // First qualified GPU trial is permitted only by the opt-in.
                 // Afterwards compare measured learner-consumed rates rather
                 // than preferring GPU execution just because it is available.
-                if(gpu&&(!cpu||gpu.usefulPerEnv===null||
-                    cpu.usefulPerEnv!==null&&gpu.usefulPerEnv*gpu.actor.envs>
-                        cpu.usefulPerEnv*cpu.actor.envs*1.05))chosen=gpu;
-                if(cpu&&gpu&&cpu.usefulPerEnv===null&&gpu.usefulPerEnv!==null)chosen=cpu;
+                if(gpu&&(!cpu||gpu.measuredRate===null||
+                    cpu.measuredRate!==null&&gpu.measuredRate>cpu.measuredRate*1.05))chosen=gpu;
+                if(cpu&&gpu&&cpu.measuredRate===null&&gpu.measuredRate!==null)chosen=cpu;
                 choices.push(chosen);
             }
-            choices.sort((a,b)=>b.score-a.score||b.actor.envs-a.actor.envs||
-                a.actor.machine_id.localeCompare(b.actor.machine_id));
+            const allMeasured=choices.every(choice=>choice.measuredRate!==null);
+            choices.sort((a,b)=>(allMeasured?b.measuredRate-a.measuredRate:b.score-a.score)||
+                b.actor.envs-a.actor.envs||a.actor.machine_id.localeCompare(b.actor.machine_id));
+            // Historical process counts are preferred starts, not a new
+            // hard requirement. Keep the global slot budget feasible when
+            // several large machines are selected together.
+            const selectedChoices=choices.slice(0,parameters.wan_actors);
+            let slots=selectedChoices.length;
+            for(const choice of selectedChoices) {
+                const desired=choice.actor.actor_processes??1;
+                const granted=Math.min(desired,65-slots);
+                if(choice.actor.actor_processes!==undefined)choice.actor.actor_processes=granted;
+                slots+=granted-1;
+            }
             if(choices.length<parameters.wan_actors)
                 throw Error('Insufficient compatible idle machines for the saved WAN actor count.');
             value={confirm_queue:true,learner:value.learner,
-                actors:choices.slice(0,parameters.wan_actors).map(choice=>choice.actor)};
+                actors:selectedChoices.map(choice=>choice.actor)};
         }
         const {bundleId,jobs,leases}=this.queueBeesDistributedGroupIn(next,value,snapshot);
         this.commit(next);

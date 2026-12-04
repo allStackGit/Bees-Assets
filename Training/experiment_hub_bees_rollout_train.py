@@ -342,6 +342,9 @@ def main(argv=None) -> int:
     os.environ["BEES_TRAINING_THROUGHPUT_FILE"] = str(throughput_file)
 
     def report_episodes():
+        # Retain a complete calibration measurement across a terminal
+        # resize/stop. Never combine individual fields from different windows.
+        measured_supply = None
         # Observational only: a telemetry error must not stop simulation.
         while True:
             try:
@@ -352,6 +355,17 @@ def main(argv=None) -> int:
                     and throughput_file.stat().st_size <= 262144
                     and time.time()-throughput_file.stat().st_mtime <= 30):
                     report = json.loads(throughput_file.read_text(encoding="utf-8"))
+                    sample = report.get("measured_supply_profile")
+                    if (isinstance(sample, dict)
+                            and sample.get("processes") == job.get("actor_processes", 1)
+                            and (measured_supply is None or
+                                 sample.get("consumed_steps_per_second", 0) >
+                                 measured_supply["consumed_steps_per_second"])):
+                        fields = ("processes", "environments", "seconds", "accepted_steps_per_second",
+                                  "consumed_steps_per_second", "peak_memory_bytes")
+                        if all(type(sample.get(field)) in (int, float)
+                               and 0 < sample[field] <= 10**12 for field in fields):
+                            measured_supply = dict(sample)
                     for source, metric, unit in (
                         ("learner_consumed_steps_total","actor_consumed_steps","count"),
                         ("learner_consumed_steps_per_sec","actor_consumed_steps_per_second","rate"),
@@ -376,6 +390,15 @@ def main(argv=None) -> int:
                         if (type(value) in (int,float) and 0<=value<=10**12
                             and (unit!="count" or type(value) is int)):
                             metrics[metric]={"value":value,"unit":unit}
+                if measured_supply is not None:
+                    for field, unit in (
+                        ("processes", "count"), ("environments", "count"),
+                        ("seconds", "seconds"), ("accepted_steps_per_second", "rate"),
+                        ("consumed_steps_per_second", "rate"), ("peak_memory_bytes", "bytes"),
+                    ):
+                        metrics["actor_capacity_sample_" + field] = {
+                            "value": measured_supply[field], "unit": unit,
+                        }
                 if metrics:
                     report = {
                         "schema_version": 1, "source": "hub-metrics-v1",

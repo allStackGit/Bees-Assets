@@ -882,6 +882,7 @@ class ElasticWanBroker(base.WanActorBroker):
                 "policy_epoch": self._policy_epoch,
                 "capacity_trial_active": self._capacity_trial is not None,
                 "supply_trial_count": len(self._supply_trials),
+                "sampled_monotonic_ns": time.monotonic_ns(),
                 "registered_supply_groups": {
                     str(actor): self._registrations[actor].get("supply_group")
                     for actor in active

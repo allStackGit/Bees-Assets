@@ -58,6 +58,7 @@ class ElasticActorSession(worker.ActorSession):
         self._group_capacity = os.environ.get("BEES_REMOTE_GROUP_ADAPT") == "1"
         self._parallel_supply = self.session.get("parallel_supply_discovery") is True
         self._supply_group = os.environ.get("BEES_REMOTE_SUPPLY_GROUP")
+        self._supply_group_size = int(os.environ.get("BEES_REMOTE_GROUP_SIZE", "1"))
         if ram and self._env_target_path is not None:
             limit = int(ram) * 1048576
             if limit <= 0:
@@ -135,6 +136,8 @@ class ElasticActorSession(worker.ActorSession):
                 payload["adaptive_local_selected_envs"] = capacity["local_selected_count"]
             if capacity["memory_bytes"] is not None:
                 payload["adaptive_memory_bytes"] = capacity["memory_bytes"]
+            if capacity.get("measured_supply_profile") is not None:
+                payload["measured_supply_profile"] = capacity["measured_supply_profile"]
         if isinstance(failure, Mapping):
             payload.update(
                 {
@@ -972,6 +975,79 @@ class ElasticActorSession(worker.ActorSession):
             raise ValueError("Invalid remote RAM capacity sample.")
         return used, limit, available, vram
 
+    def _record_measured_supply_profile(self, state, capacity, stable, used, limit, vram):
+        """Retain one coherent, uncongested machine-wide supply measurement.
+
+        This is startup placement evidence, not a PPO performance guarantee.
+        Broker clock/counters and execution revisions define the interval;
+        memory samples are taken from the same job-wide lease during it.
+        """
+        groups = state.get("registered_supply_groups", {})
+        group = groups.get(str(self.actor_id))
+        siblings = sorted(key for key, value in groups.items() if value == group)
+        counts = state.get("registered_env_counts", {})
+        revisions = state.get("registered_execution_revisions", {})
+        profiles = state.get("registered_execution_profiles", {})
+        accepted = state.get("accepted_steps_by_actor", {})
+        consumed = state.get("consumed_steps_by_actor", {})
+        clock = state.get("sampled_monotonic_ns")
+        pressure_fields = ("broker_backpressure_total", "upload_rejected_body_budget_total",
+                           "upload_decoder_waits_total")
+        pressure = tuple(state.get(key) for key in pressure_fields)
+        pending = state.get("pending_remote_experiences")
+        pending_limit = state.get("pending_remote_experience_limit")
+        queued = state.get("trajectory_queue_depth")
+        queue_limit = state.get("trajectory_queue_capacity")
+        valid = (
+            stable and group is not None and len(siblings) == self._supply_group_size
+            and str(self.actor_id) in siblings and type(clock) is int and clock > 0
+            and all(type(mapping.get(key)) is int and mapping[key] >= 0
+                    for mapping in (counts, revisions, accepted, consumed) for key in siblings)
+            and all(profiles.get(key) for key in siblings)
+            and all(type(value) is int and value >= 0 for value in
+                    (*pressure, pending, pending_limit, queued, queue_limit))
+            and pending_limit > 0 and queue_limit > 0
+            and pending < 0.8 * pending_limit and queued < 0.8 * queue_limit
+            and used < 0.85 * limit and vram < 0.95
+            and not state.get("capacity_trial_active")
+            and state.get("supply_trial_count") == 0
+        )
+        if not valid:
+            capacity.pop("supply_profile_baseline", None)
+            return
+        signature = (state.get("control_epoch"), tuple(
+            (key, counts[key], revisions[key], tuple(profiles[key])) for key in siblings
+        ))
+        totals = (sum(accepted[key] for key in siblings), sum(consumed[key] for key in siblings))
+        sample = capacity.get("supply_profile_baseline")
+        if (sample is None or sample["signature"] != signature
+                or sample["pressure"] != pressure
+                or clock < sample["clock"]
+                or any(value < previous for value, previous in zip(totals, sample["totals"]))):
+            capacity["supply_profile_baseline"] = {
+                "signature": signature, "clock": clock, "totals": totals,
+                "pressure": pressure, "peak_memory": used,
+            }
+            return
+        sample["peak_memory"] = max(sample["peak_memory"], used)
+        elapsed = (clock - sample["clock"]) / 1e9
+        if elapsed < 120:
+            return
+        supplied = (totals[0] - sample["totals"][0]) / elapsed
+        consumed_rate = (totals[1] - sample["totals"][1]) / elapsed
+        if supplied > 0 and consumed_rate > 0:
+            measured = {
+                "processes": len(siblings), "environments": sum(counts[key] for key in siblings),
+                "seconds": elapsed, "accepted_steps_per_second": supplied,
+                "consumed_steps_per_second": consumed_rate,
+                "peak_memory_bytes": sample["peak_memory"],
+            }
+            previous = capacity.get("measured_supply_profile")
+            if previous is None or consumed_rate > previous["consumed_steps_per_second"]:
+                capacity["measured_supply_profile"] = measured
+        # Nonoverlapping measurements, never mix incompatible layouts.
+        capacity.pop("supply_profile_baseline", None)
+
     def _discover_remote_population(self, state, capacity, desired, stable,
                                     used, limit, available, vram, now, target):
         """Independent coordinate search over simulation, inference and transport.
@@ -1303,6 +1379,8 @@ class ElasticActorSession(worker.ActorSession):
                                     retry_at=now+30)
             return
         capacity["memory_bytes"] = used
+        if self._parallel_supply:
+            self._record_measured_supply_profile(state, capacity, stable, used, limit, vram)
         # Lease pressure always wins over trial ownership. A safety shrink
         # invalidates any other actor's measurement via the topology epoch.
         if used >= 0.85*limit and desired > 1:

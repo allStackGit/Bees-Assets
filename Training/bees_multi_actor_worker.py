@@ -36,6 +36,8 @@ def partition_environments(total: int, actors: int, capacity: int = 64) -> list[
 
 def _read_json(path: Path) -> dict[str, Any]:
     try:
+        if not 0 <= time.time() - path.stat().st_mtime <= 10:
+            return {}
         value = json.loads(path.read_text(encoding="utf-8"))
         return value if isinstance(value, dict) else {}
     except (OSError, UnicodeError, ValueError):
@@ -66,6 +68,14 @@ def _sum_metrics(values: list[Mapping[str, Any]], actor_count: int) -> dict[str,
             value.get("worker_diagnostics_enabled", True) for value in values
         ),
     }
+    # Every sibling can observe the same broker-side machine counters. Use
+    # one complete calibration record, never sum these machine-wide samples.
+    samples = [value.get("measured_supply_profile") for value in values]
+    samples = [sample for sample in samples if isinstance(sample, dict)
+               and sample.get("processes") == actor_count]
+    if samples:
+        result["measured_supply_profile"] = max(
+            samples, key=lambda sample: sample.get("consumed_steps_per_second", 0))
     if all(type(value.get("adaptive_target")) is int for value in values):
         result["adaptive_target"] = sum(value["adaptive_target"] for value in values)
     if all(type(value.get("adaptive_memory_bytes")) is int for value in values):
@@ -203,6 +213,7 @@ def run_group(args: Any) -> int:
                 # perform local supply searches against changing contention.
                 child_env["BEES_REMOTE_GROUP_ADAPT"] = "1"
                 child_env["BEES_REMOTE_SUPPLY_GROUP"] = str(args.actor_key)
+                child_env["BEES_REMOTE_GROUP_SIZE"] = str(args.actors)
             if shared_gpu:
                 child_env.update({
                     worker.LOCAL_INFERENCE_ENV: str(inference_directory),
