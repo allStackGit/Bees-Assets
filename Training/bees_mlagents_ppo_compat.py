@@ -9369,7 +9369,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             source_groups = trajectory_buffer[group_key]
             appended_groups = target[group_key]
             valid = (all(appended[before+i] is row for i,row in enumerate(source))
-                     and all(appended_groups[before+i] is group
+                     and all(len(appended_groups[before+i])==len(group)
+                             and all(left is right for left,right in
+                                     zip(appended_groups[before+i],group))
                              for i,group in enumerate(source_groups)))
         if valid:
             _,available = _poca_cpu_resources()
