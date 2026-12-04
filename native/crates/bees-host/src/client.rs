@@ -30,13 +30,22 @@ pub enum NativeClientAction {
     WorldChanged, SideChanged, SwitchToFishTank,
     SaveLevel { name: String, supply_capacity: Option<u64> },
     Result(NativeResultAction),
-    Inputs { actions: [Option<NativePlayerInput>; 2], step: bool },
+    Inputs { actions: [Option<NativeClientInput>; 2], step: bool },
 }
 
 impl NativeClientAction {
     pub fn input(action: NativePlayerInput, step: bool) -> Self {
-        Self::Inputs { actions: [Some(action), None], step }
+        Self::Inputs {
+            actions: [Some(NativeClientInput { action, uses_target_picker: false }), None],
+            step,
+        }
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NativeClientInput {
+    pub action: NativePlayerInput,
+    pub uses_target_picker: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -772,6 +781,12 @@ impl NativeClient {
     }
 
     pub fn report_move(&mut self, feedback: &'static str) { self.input_feedback = feedback; }
+
+    pub fn report_target_order(&mut self, accepted: bool) {
+        if accepted {
+            self.support_mode = None;
+        }
+    }
 
     pub fn report_level_save(&mut self, saved: bool) {
         use crate::game_audio::NativeUiFeedback;
@@ -2314,6 +2329,7 @@ impl NativeClient {
             self.renderer.selection_box = None;
             self.input_feedback = "Target selection cancelled";
         }
+        let mut targeted_click = None;
         let mut manual_fire = if accepts_orders && point_fire_available && stop_fire &&
             !self.renderer.selection.squads().is_empty() {
             self.support_mode = None;
@@ -2550,13 +2566,15 @@ impl NativeClient {
                                 episode_revision: view.episode_revision,
                                 squads: self.renderer.selection.squads().to_vec(),
                                 controller_id: 0, target: Some(end), target_map_object_id: None });
-                            self.support_mode = None;
+                            targeted_click = Some(NativeTargetMode::ManualFire);
                         } else if let NativeTargetMode::Support(mode) = mode {
                             // Guard consumes a right release on the target hull.
                             if mode != NativeSupportMode::Guard {
                                 if let Some(action) = self.renderer.pick_support_action(&view, mode, end, Some(start)) {
                                     support_command = self.renderer.selection.support_command(&view, action);
-                                    self.support_mode = None;
+                                    if support_command.is_some() {
+                                        targeted_click = Some(NativeTargetMode::Support(mode));
+                                    }
                                 } else { self.input_feedback = "Choose a valid target; Backspace cancels"; }
                             }
                         }
@@ -2626,7 +2644,7 @@ impl NativeClient {
                             if self.support_mode == guard_mode {
                                 if let Some(action) = self.renderer.pick_support_action(&view, NativeSupportMode::Guard, point, None) {
                                     support_command = self.renderer.selection.support_command(&view, action);
-                                    if support_command.is_some() { self.support_mode = None; }
+                                    if support_command.is_some() { targeted_click = guard_mode; }
                                 } else {
                                     self.input_feedback = "Guard: choose a friendly ship; Backspace cancels";
                                 }
@@ -3081,11 +3099,14 @@ impl NativeClient {
                 self.submitted_selection.extend_from_slice(selected);
                 // Source selection drives tutorial progress and must be
                 // applied before any order that used it in this frame.
-                selection = Some(NativePlayerInput::Select(NativePlayerSquadSelection {
-                    world_id: view.world_id,
-                    episode_revision: view.episode_revision,
-                    squads: self.submitted_selection.clone(),
-                }));
+                selection = Some(NativeClientInput {
+                    action: NativePlayerInput::Select(NativePlayerSquadSelection {
+                        world_id: view.world_id,
+                        episode_revision: view.episode_revision,
+                        squads: self.submitted_selection.clone(),
+                    }),
+                    uses_target_picker: false,
+                });
             }
             action = shooting_input.map(NativePlayerInput::Shooting)
                 .or_else(|| lock_on_input.map(NativePlayerInput::LockOn))
@@ -3122,6 +3143,12 @@ impl NativeClient {
         if selection.is_some() || action.is_some() {
             self.frames_with_multiple_inputs += u64::from(selection.is_some() && action.is_some());
             self.input_frames_with_steps_due += u64::from(step);
+            let action = action.map(|action| NativeClientInput {
+                uses_target_picker: matches!((targeted_click, &action),
+                    (Some(NativeTargetMode::ManualFire), NativePlayerInput::Fire(_)) |
+                    (Some(NativeTargetMode::Support(_)), NativePlayerInput::Support(_))),
+                action,
+            });
             Ok(NativeClientAction::Inputs { actions: [selection, action], step })
         } else if step {
             Ok(NativeClientAction::Step)

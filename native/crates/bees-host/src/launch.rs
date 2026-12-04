@@ -2086,6 +2086,7 @@ fn apply_player_input(host: &mut RolloutHost, action: NativePlayerInput)
         }
         (NativePlayerInput::Fire(input), Outcome::Fire(counts)) => {
             if counts.accepted_squads == 0 { "Selected squads have no eligible manual weapons" }
+            else if input.target_map_object_id.is_some() { "Bombardment target set" }
             else if input.target.is_some() { "Point fire set" }
             else { "Point fire stopped" }
         }
@@ -16390,7 +16391,8 @@ fn run_battle(
                 },
                 Ok(bees_host::client::NativeClientAction::Inputs { actions, step }) => {
                     let mut frame_feedback = None;
-                    for input in actions.into_iter().flatten() {
+                    for local in actions.into_iter().flatten() {
+                        let input = local.action;
                         if let Some(trace) = &mut input_trace {
                             // Journal each real input before applying it.
                             // Paired selection and tactical actions use the
@@ -16418,6 +16420,9 @@ fn run_battle(
                         } else { apply_player_input(&mut host, input) };
                         match result {
                             Ok(feedback) => {
+                                if local.uses_target_picker {
+                                    client.report_target_order(feedback.accepted);
+                                }
                                 if releasing_recovered_fire && feedback.accepted {
                                     recovered_local_fire_releases += 1;
                                 }
