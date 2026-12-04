@@ -849,9 +849,28 @@ class BeesStructuredObservationEncoder(nn.Module):
         normalized: torch.Tensor,
         raw: torch.Tensor,
         active_indices=None,
-    ) -> torch.Tensor:
+        self_common=None,
+    ):
         batch = normalized.shape[0]
         entity_count = normalized.shape[1]
+        self_embedding = None
+
+        def encode_common(flat):
+            nonlocal self_embedding
+            if self_common is None:
+                return self.weapon_common_encoder(flat)
+            count = flat.shape[0]
+            combined = self.weapon_common_encoder(torch.cat(
+                (flat, self_common.reshape(-1, OBSERVED_WEAPON_SIZE)), dim=0
+            ))
+            self_embedding = combined[count:].reshape(
+                *self_common.shape[:-1], WEAPON_COMMON_EMBED
+            )
+            return combined[:count]
+
+        def result(pooled):
+            pooled = pooled.reshape(batch, entity_count, WEAPON_COMMON_EMBED)
+            return pooled if self_common is None else (pooled, self_embedding)
         weapons = normalized[:, :, ENTITY_BASE_SIZE:].reshape(
             batch,
             entity_count,
@@ -872,7 +891,7 @@ class BeesStructuredObservationEncoder(nn.Module):
             weapons = weapons[:, :, :weapon_count, :]
             raw_weapons = raw_weapons[:, :, :weapon_count, :]
             flat = weapons.reshape(-1, OBSERVED_WEAPON_SIZE)
-            embedded = self.weapon_common_encoder(flat).reshape(
+            embedded = encode_common(flat).reshape(
                 batch,
                 entity_count,
                 weapon_count,
@@ -892,11 +911,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                 ),
                 presence.reshape(batch * entity_count, weapon_count),
             )
-            return pooled.reshape(
-                batch,
-                entity_count,
-                WEAPON_COMMON_EMBED,
-            )
+            return result(pooled)
 
         flat = weapons.reshape(-1, OBSERVED_WEAPON_SIZE)
         flat_presence = torch.clamp(
@@ -912,10 +927,8 @@ class BeesStructuredObservationEncoder(nn.Module):
             if active_indices is not None
             else torch.nonzero(flat_presence > 0.0, as_tuple=False).squeeze(1)
         )
-        if active.numel() > 0:
-            active_embedding = self.weapon_common_encoder(
-                flat.index_select(0, active)
-            )
+        if active.numel() > 0 or self_common is not None:
+            active_embedding = encode_common(flat.index_select(0, active))
             active_embedding = active_embedding * flat_presence.index_select(
                 0,
                 active,
@@ -944,11 +957,7 @@ class BeesStructuredObservationEncoder(nn.Module):
             ),
             presence.reshape(batch * entity_count, ENTITY_WEAPON_COUNT),
         )
-        return pooled.reshape(
-            batch,
-            entity_count,
-            WEAPON_COMMON_EMBED,
-        )
+        return result(pooled)
 
     def _encode_entities(
         self,
@@ -1163,18 +1172,13 @@ class BeesStructuredObservationEncoder(nn.Module):
         self,
         normalized: torch.Tensor,
         raw: torch.Tensor,
+        common_embedding=None,
     ) -> torch.Tensor:
         if _use_dense_structured_path():
-            common = torch.stack(
-                [
-                    normalized[:, :, 0],
-                    normalized[:, :, 1],
-                    normalized[:, :, 4],
-                    normalized[:, :, 5],
-                    normalized[:, :, 6],
-                ],
-                dim=2,
-            )
+            if common_embedding is None:
+                common_embedding = self.weapon_common_encoder(
+                    self._self_weapon_common(normalized)
+                )
             specific = torch.stack(
                 [
                     normalized[:, :, 2],
@@ -1190,7 +1194,6 @@ class BeesStructuredObservationEncoder(nn.Module):
                 ],
                 dim=2,
             )
-            common_embedding = self.weapon_common_encoder(common)
             specific_embedding = self.self_weapon_specific_encoder(specific)
             embedded = self.self_weapon_fuse(
                 torch.cat([common_embedding, specific_embedding], dim=2)
@@ -1226,19 +1229,25 @@ class BeesStructuredObservationEncoder(nn.Module):
         output = output.index_copy(0, active, embedded)
         return output.reshape(batch, weapon_count, WEAPON_SLOT_EMBED)
 
+    @staticmethod
+    def _self_weapon_common(values):
+        return torch.stack([values[:, :, i] for i in (0, 1, 4, 5, 6)], dim=2)
+
     def _encode_entity_rows(
         self,
         active_normalized: torch.Tensor,
         active_raw: torch.Tensor,
         weapon_plan=None,
+        self_common=None,
     ):
         if int(active_normalized.shape[0]) == 0:
-            return (
-                active_normalized.new_zeros(
-                    (0, ENTITY_EMBED)
-                ),
+            result = (
+                active_normalized.new_zeros((0, ENTITY_EMBED)),
                 active_normalized.new_zeros((0,)),
             )
+            if self_common is not None:
+                return (*result, self.weapon_common_encoder(self_common))
+            return result
         base = self.entity_base_encoder(
             active_normalized[:, :ENTITY_BASE_SIZE]
         )
@@ -1262,16 +1271,26 @@ class BeesStructuredObservationEncoder(nn.Module):
                 dtype=torch.long,
                 non_blocking=True,
             )
-            weapons = self._entity_weapon_embeddings(
+            weapon_result = self._entity_weapon_embeddings(
                 active_normalized.index_select(0, unique).unsqueeze(1),
                 active_raw.index_select(0, unique).unsqueeze(1),
                 active_indices=weapon_plan["active"],
-            )[:, 0, :].index_select(0, inverse)
+                self_common=self_common,
+            )
         else:
-            weapons = self._entity_weapon_embeddings(
+            inverse = None
+            weapon_result = self._entity_weapon_embeddings(
                 active_normalized.unsqueeze(1),
                 active_raw.unsqueeze(1),
-            )[:, 0, :]
+                self_common=self_common,
+            )
+        if self_common is not None:
+            weapons, self_embedding = weapon_result
+        else:
+            weapons = weapon_result
+        weapons = weapons[:, 0, :]
+        if inverse is not None:
+            weapons = weapons.index_select(0, inverse)
         embedded = self.entity_fuse(
             torch.cat([base, weapons], dim=1)
         )
@@ -1280,7 +1299,8 @@ class BeesStructuredObservationEncoder(nn.Module):
             0.0,
             1.0,
         )
-        return embedded * presence.unsqueeze(1), presence
+        result = (embedded * presence.unsqueeze(1), presence)
+        return result if self_common is None else (*result, self_embedding)
 
     def _encode_entities_packed(
         self,
@@ -1424,6 +1444,10 @@ class BeesStructuredObservationEncoder(nn.Module):
             )
 
         fixed_features = self._normalized_fixed_features(raw)
+        weapon_raw = raw[
+            :, SELF_WEAPON_START:SELF_WEAPON_START + BEES_WEAPON_SLOTS * SELF_WEAPON_SIZE
+        ].reshape(-1, BEES_WEAPON_SLOTS, SELF_WEAPON_SIZE)
+        self_common_embedding = None
 
         # Variable slots are already emitted as bounded semantic features by Unity.
         # Feed those raw values to the shared encoders so an identical entity or weapon
@@ -1504,14 +1528,28 @@ class BeesStructuredObservationEncoder(nn.Module):
             if occupied_parts:
                 merged = (occupied_parts[0] if len(occupied_parts) == 1
                           else torch.cat(occupied_parts, dim=0))
-                merged_entities, merged_presence = self._encode_entity_rows(
+                # Both weapon families use identical five-feature inputs
+                # and the same learned MLP. Batch their linear operations
+                # together; retain the separate pooling and self-specific
+                # heads. Restrict this to the dense-gradient self path.
+                self_common = (
+                    self._self_weapon_common(weapon_raw)
+                    if _use_dense_structured_path() and not torch.onnx.is_in_onnx_export()
+                    else None
+                )
+                encoded = self._encode_entity_rows(
                     merged, merged,
                     weapon_plan=(
                         (_training_packed_entity_plan(raw) or {}).get(
                             _TRAINING_PACKED_ENTITY_SCOPE.get(), {}
                         ).get("entity_weapon_sets")
                     ),
+                    self_common=self_common,
                 )
+                if self_common is not None:
+                    merged_entities, merged_presence, self_common_embedding = encoded
+                else:
+                    merged_entities, merged_presence = encoded
             else:
                 merged_entities = raw.new_zeros((0, ENTITY_EMBED))
                 merged_presence = raw.new_zeros((0,))
@@ -1650,15 +1688,10 @@ class BeesStructuredObservationEncoder(nn.Module):
                     enemy_presence,
                 )
 
-        weapon_raw = raw[
-            :,
-            SELF_WEAPON_START :
-            SELF_WEAPON_START + BEES_WEAPON_SLOTS * SELF_WEAPON_SIZE,
-        ].reshape(-1, BEES_WEAPON_SLOTS, SELF_WEAPON_SIZE)
-        weapon_norm = weapon_raw
         weapon_embeddings = self._encode_self_weapons(
-            weapon_norm,
             weapon_raw,
+            weapon_raw,
+            common_embedding=self_common_embedding,
         )
         weapon_presence = torch.clamp(weapon_raw[:, :, 0], 0.0, 1.0)
         weapon_pool = self.self_weapon_pool(
