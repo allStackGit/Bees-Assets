@@ -95,6 +95,39 @@ enum TargetMode {
     Guard, Mine, Heal, Retreat, Patrol,
 }
 
+#[derive(Default)]
+struct RemoteTargetPicker {
+    mode: Option<TargetMode>,
+    pending_request: Option<u64>,
+}
+
+impl RemoteTargetPicker {
+    fn set(&mut self, mode: Option<TargetMode>) {
+        self.mode = mode;
+        self.pending_request = None;
+    }
+
+    fn submit(
+        &mut self, peer: &mut PeerClient,
+        send: impl FnOnce(&mut PeerClient) -> Result<(), Box<dyn Error>>,
+    ) -> Result<(), Box<dyn Error>> {
+        if self.pending_request.is_some() { return Ok(()); }
+        let request = peer.next_request;
+        send(peer)?;
+        if peer.next_request != request {
+            self.pending_request = Some(request);
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, request: u64, accepted: bool) -> bool {
+        if self.pending_request != Some(request) { return false; }
+        self.pending_request = None;
+        if accepted { self.mode = None; }
+        true
+    }
+}
+
 const MAX_PENDING_ORDER_TIMINGS: usize = 4096;
 const MAX_COMBAT_CUES_PER_RENDER: usize = 128;
 
@@ -128,6 +161,8 @@ struct WireCounts {
     orders_accepted: u64,
     latest_selection_receipts_accepted: u64,
     latest_selection_receipts_rejected: u64,
+    target_picker_orders_accepted: u64,
+    target_picker_orders_rejected: u64,
     selection_retries_sent: u64,
     orders_rejected: u64,
     inspection_requests_sent: u64,
@@ -1143,7 +1178,7 @@ impl PeerClient {
         })
     }
 
-    fn poll(&mut self) -> Result<(), Box<dyn Error>> {
+    fn poll(&mut self, targeting: &mut RemoteTargetPicker) -> Result<(), Box<dyn Error>> {
         let mut buffer = [0_u8; 32768];
         let mut read = 0_usize;
         while read < READ_BUDGET && self.connected {
@@ -1801,6 +1836,10 @@ impl PeerClient {
                     }
                     self.metrics.acknowledgments+=1;
                     self.finish_selection(request, processed);
+                    if targeting.finish(request, processed) {
+                        self.metrics.target_picker_orders_accepted += u64::from(processed);
+                        self.metrics.target_picker_orders_rejected += u64::from(!processed);
+                    }
                     if !processed && self.fleet_practice_pending.is_some_and(|(id, _)| id == request) {
                         self.fleet_practice_pending = None;
                     }
@@ -2883,7 +2922,7 @@ fn selected_fire_barges(state: Option<&Value>, selected: &[i64]) -> usize {
 /// One dispatcher for LAN keyboard and on-screen tactical commands.
 fn remote_tactical_action(
     peer: &mut PeerClient, selected: &mut Vec<i64>,
-    mode: &mut Option<TargetMode>, patrol_start: &mut Option<Vec2>,
+    targeting: &mut RemoteTargetPicker, patrol_start: &mut Option<Vec2>,
     held_fire_active: &mut bool, held_fire_target: &mut Option<Vec2>,
     shooting_menu: &mut bool, shooting_focus: &mut u8,
     action: HudAction, audio: &mut NativeGameAudio,
@@ -2909,7 +2948,8 @@ fn remote_tactical_action(
                 .filter(|s|s["controllable"]==true&&s["source_root"]==true)
                 .filter_map(|s|s["owner"]["squad_id"].as_i64()).collect();
         }
-        *mode=None;*patrol_start=None;
+        targeting.set(None);
+        *patrol_start=None;
         return Ok(());
     }
     if selected.is_empty() {
@@ -2933,12 +2973,12 @@ fn remote_tactical_action(
         _=>None,
     };
     if let Some(target)=target {
-        *mode=Some(target);
+        targeting.set(Some(target));
         *patrol_start=None;
         peer.notice=action.hint().to_owned();
         return Ok(());
     }
-    *mode=None;
+    targeting.set(None);
     *patrol_start=None;
     match action {
         HudAction::Shooting=>{
@@ -4334,7 +4374,7 @@ pub fn connect_remote_with_trust(
     // authenticated World/episode and never sent to the game or host.
     let mut spectator_follow:Option<(u64,u64,i64)>=None;
     let mut spectator_press: Option<(f32, f32)> = None;
-    let mut mode:Option<TargetMode>=None;
+    let mut targeting = RemoteTargetPicker::default();
     let mut patrol_start:Option<Vec2>=None;
     let mut last_left=false;
     let mut last_selection_press:Option<Instant>=None;
@@ -4425,7 +4465,7 @@ pub fn connect_remote_with_trust(
             show_controls_help = true;
             show_codex=false;show_campaign_rewards=false;
             shooting_menu=false;shooting_press=None;
-            mode=None;patrol_start=None;drag_start=None;right_press=None;
+            targeting.set(None);patrol_start=None;drag_start=None;right_press=None;
             hud_press=None;squad_tab_press=None;minimap_dragging=false;
             last_selection_press=None;double_left_press=false;
             last_left=window.get_mouse_down(MouseButton::Left);
@@ -4485,7 +4525,7 @@ pub fn connect_remote_with_trust(
                 // A modal may not continue an old target gesture or turn
                 // a subsequent click into an authenticated player order.
                 shooting_menu=false;shooting_press=None;
-                mode=None;patrol_start=None;drag_start=None;right_press=None;
+                targeting.set(None);patrol_start=None;drag_start=None;right_press=None;
                 hud_press=None;squad_tab_press=None;minimap_dragging=false;
                 last_selection_press=None;double_left_press=false;
             }
@@ -4500,7 +4540,7 @@ pub fn connect_remote_with_trust(
             show_controls_help=show_codex;
             if show_codex {
                 shooting_menu=false;shooting_press=None;
-                mode=None;patrol_start=None;drag_start=None;right_press=None;
+                targeting.set(None);patrol_start=None;drag_start=None;right_press=None;
                 hud_press=None;squad_tab_press=None;minimap_dragging=false;
                 last_selection_press=None;double_left_press=false;
             }
@@ -4521,7 +4561,7 @@ pub fn connect_remote_with_trust(
                 show_codex=false;
                 show_controls_help=true;
                 campaign_rewards_scroll=0;
-                mode=None;patrol_start=None;drag_start=None;right_press=None;
+                targeting.set(None);patrol_start=None;drag_start=None;right_press=None;
                 shooting_menu=false;shooting_press=None;
                 hud_press=None;squad_tab_press=None;minimap_dragging=false;
                 last_selection_press=None;double_left_press=false;
@@ -4705,8 +4745,8 @@ pub fn connect_remote_with_trust(
         } else if !controls_open && !menu_action_consumed && !show_controls_help && (cancel || escape) {
             if shooting_menu {
                 shooting_menu=false;shooting_press=None;
-            } else if mode.is_some() {
-                mode=None;patrol_start=None;drag_start=None;right_press=None;
+            } else if targeting.mode.is_some() {
+                targeting.set(None);patrol_start=None;drag_start=None;right_press=None;
             } else if escape {
                 if held_fire_active {
                     if let Err(error)=peer.release_held_fire() {
@@ -4718,7 +4758,7 @@ pub fn connect_remote_with_trust(
                 show_controls_help=true;
                 show_codex=false;show_campaign_rewards=false;
                 shooting_menu=false;shooting_press=None;
-                mode=None;patrol_start=None;drag_start=None;right_press=None;
+                targeting.set(None);patrol_start=None;drag_start=None;right_press=None;
                 hud_press=None;squad_tab_press=None;minimap_dragging=false;
                 battle_menu_press=None;
                 last_selection_press=None;double_left_press=false;
@@ -4798,7 +4838,7 @@ pub fn connect_remote_with_trust(
         // state that is immediately discarded as stale by this reset.
         if !rejoined {
             let polled_at=Instant::now();
-            peer.poll()?;
+            peer.poll(&mut targeting)?;
             peer.poll_heartbeat()?;
             let seconds=polled_at.elapsed().as_secs_f64();
             peer.metrics.network_poll_samples+=1;
@@ -4881,7 +4921,7 @@ pub fn connect_remote_with_trust(
             selected.clear();
             spectator_follow=None;
             peer.selection_delivery = SelectionDelivery::Idle;
-            mode=None;patrol_start=None;drag_start=None;
+            targeting.set(None);patrol_start=None;drag_start=None;
             last_left=false;last_right=false;
             last_selection_press=None;double_left_press=false;
             right_press=None;
@@ -5062,7 +5102,7 @@ pub fn connect_remote_with_trust(
                     squad_list_offset=0;
                     selected.clear();
                     peer.selection_delivery = SelectionDelivery::Idle;
-                    mode=None;
+                    targeting.set(None);
                     patrol_start=None;
                     drag_start=None;
                     minimap_dragging=false;
@@ -5282,14 +5322,14 @@ pub fn connect_remote_with_trust(
             }
             held_fire_active=false;
             held_fire_target=None;
-            mode=None;
+            targeting.set(None);
             patrol_start=None;
             drag_start=None;
             right_press=None;
         }
         if peer.input_suppressed||selected.is_empty() {
             shooting_menu=false;shooting_press=None;
-            mode=None;patrol_start=None;drag_start=None;
+            targeting.set(None);patrol_start=None;drag_start=None;
         }
         if !window.is_active() {
             drag_start=None;patrol_start=None;right_press=None;
@@ -5402,7 +5442,7 @@ pub fn connect_remote_with_trust(
                                 }
                             }
                             if let Some(point)=focus_squad(state,id){cam.center=point;}
-                            mode=None;patrol_start=None;drag_start=None;
+                            targeting.set(None);patrol_start=None;drag_start=None;
                             peer.notice=format!("Selected source squad {id}");
                         } else {
                             peer.notice="No surviving authored numbered squad for that key".into();
@@ -5482,7 +5522,7 @@ pub fn connect_remote_with_trust(
                 {
                     drag_start=None;patrol_start=None;
                     if let Err(error)=remote_tactical_action(
-                        &mut peer,&mut selected,&mut mode,&mut patrol_start,
+                        &mut peer,&mut selected,&mut targeting,&mut patrol_start,
                         &mut held_fire_active,&mut held_fire_target,
                         &mut shooting_menu,&mut shooting_focus,action,&mut audio,
                     ) {
@@ -5656,7 +5696,7 @@ pub fn connect_remote_with_trust(
                     match peer.held_fire(&selected,"Begin",Some(point)) {
                         Ok(()) => {
                             held_fire_active=true;held_fire_target=Some(point);
-                            mode=None;patrol_start=None;drag_start=None;right_press=None;
+                            targeting.set(None);patrol_start=None;drag_start=None;right_press=None;
                             minimap_dragging=false;
                         },
                         Err(error) => peer.notice=error.to_string(),
@@ -5697,7 +5737,7 @@ pub fn connect_remote_with_trust(
                         mouse.and_then(|(x,y)|remote_squad_tab_hit(state,x,y,squad_list_offset)))
                 }else{None};
                 minimap_dragging=(battlefield_input||peer.spectator)&&
-                    mode.is_none()&&hud_press.is_none()&&
+                    targeting.mode.is_none()&&hud_press.is_none()&&
                     squad_tab_press.is_none()&&minimap_point.is_some();
             }
             if !left && last_left {
@@ -5722,14 +5762,14 @@ pub fn connect_remote_with_trust(
                             if let Some(point)=focus_squad(state,id) {cam.center=point;}
                         }
                     }
-                    mode=None;patrol_start=None;
+                    targeting.set(None);patrol_start=None;
                     last_selection_press=None;double_left_press=false;
                 }
                 if let Some(action)=clicked {
                     peer.metrics.tactical_button_clicks+=1;
                     audio.click_ui();
                     if let Err(error)=remote_tactical_action(
-                        &mut peer,&mut selected,&mut mode,&mut patrol_start,
+                        &mut peer,&mut selected,&mut targeting,&mut patrol_start,
                         &mut held_fire_active,&mut held_fire_target,
                         &mut shooting_menu,&mut shooting_focus,action,&mut audio,
                     ) {
@@ -5788,22 +5828,23 @@ pub fn connect_remote_with_trust(
             }
             if let Some((x,y))=mouse {
                 if battlefield_input&&left&&!last_left&&!minimap_dragging&&
+                    targeting.pending_request.is_none() &&
                     hud_press.is_none()&&squad_tab_press.is_none()&&within.is_some() {
                     // Source double-click is a second completed selection
                     // press within 250 ms. The release still must be prompt;
                     // a long drag cannot turn into a ship-type selection.
-                    double_left_press=mode.is_none()&&last_selection_press.is_some_and(|previous|
+                    double_left_press=targeting.mode.is_none()&&last_selection_press.is_some_and(|previous|
                         now.duration_since(previous)<=Duration::from_millis(250));
-                    last_selection_press=mode.is_none().then_some(now);
+                    last_selection_press=targeting.mode.is_none().then_some(now);
                     let origin = cam.screen_to_world(x, y, FIELD, HEIGHT);
                     drag_start = Some((Vec2::new(x, y), origin));
-                    if mode == Some(TargetMode::Patrol) {
+                    if targeting.mode == Some(TargetMode::Patrol) {
                         patrol_start = Some(origin);
                     }
                 }
                 if battlefield_input&&!left&&last_left&&!minimap_release&&within.is_some() {
-                    if mode.is_some() && drag_start.take().is_some() {
-                        if mode == Some(TargetMode::Patrol) {
+                    if targeting.mode.is_some() && drag_start.take().is_some() {
+                        if targeting.mode == Some(TargetMode::Patrol) {
                             if let Some(first)=patrol_start.take() {
                                 let point=cam.screen_to_world(x,y,FIELD,HEIGHT);
                                 let fields=json!({"action":{"Patrol":{
@@ -5812,17 +5853,21 @@ pub fn connect_remote_with_trust(
                                     "bottom_right":{"x":first.x.max(point.x),
                                                     "y":first.y.min(point.y)}
                                 }}});
-                                if let Err(error)=peer.order(&selected,"support",fields) {
-                                    peer.notice=error.to_string();
-                                } else { mode=None; }
+                                if let Err(error) = targeting.submit(&mut peer, |peer|
+                                    peer.order(&selected, "support", fields))
+                                {
+                                    peer.notice = error.to_string();
+                                }
                             }
-                        } else if mode != Some(TargetMode::Guard) {
-                            match order_at(&mut peer, &selected, cam, x, y, mode) {
-                                Ok(()) => mode = None,
-                                Err(error) => peer.notice = error.to_string(),
+                        } else if targeting.mode != Some(TargetMode::Guard) {
+                            let mode = targeting.mode;
+                            if let Err(error) = targeting.submit(&mut peer, |peer|
+                                order_at(peer, &selected, cam, x, y, mode))
+                            {
+                                peer.notice = error.to_string();
                             }
                         }
-                    } else if mode.is_none() {
+                    } else if targeting.mode.is_none() {
                         if let Some((start, origin)) = drag_start.take() {
                         if let Some(state)=peer.state.as_ref() {
                             let additive=window.is_key_down(Key::LeftShift)||
@@ -5904,10 +5949,12 @@ pub fn connect_remote_with_trust(
                 !pointer_over_battle_button && minimap_point.is_none() && x >= 0.0 && x < FIELD as f32 &&
                 y >= 0.0 && y < HEIGHT as f32);
             if battlefield_input && right && !last_right && !pointer_over_battle_button {
-                if mode == Some(TargetMode::Guard) && battlefield_point.is_some() && !selected.is_empty() {
-                    right_press = Some(BattlefieldRightPress::GuardTarget);
-                } else if mode.is_some() {
-                    mode = None;
+                if targeting.mode == Some(TargetMode::Guard) && battlefield_point.is_some() && !selected.is_empty() {
+                    if targeting.pending_request.is_none() {
+                        right_press = Some(BattlefieldRightPress::GuardTarget);
+                    }
+                } else if targeting.mode.is_some() {
+                    targeting.set(None);
                     patrol_start = None;
                     drag_start = None;
                     right_press = None;
@@ -5929,7 +5976,7 @@ pub fn connect_remote_with_trust(
             if right {
                 if let (Some(press), Some((x, y))) = (right_press.as_mut(), battlefield_point) {
                     let point = cam.screen_to_world(x, y, FIELD, HEIGHT);
-                    if mode.is_none() && press.should_move(now, point) {
+                    if targeting.mode.is_none() && press.should_move(now, point) {
                         match peer.order(&selected, "move", json!({
                             "destination": {"x": point.x, "y": point.y}
                         })) {
@@ -5941,13 +5988,14 @@ pub fn connect_remote_with_trust(
             } else if last_right {
                 if let (Some(press), Some((x, y))) = (right_press.take(), battlefield_point) {
                     match press {
-                        BattlefieldRightPress::GuardTarget if mode == Some(TargetMode::Guard) => {
-                            match order_at(&mut peer, &selected, cam, x, y, mode) {
-                                Ok(()) => mode = None,
-                                Err(error) => peer.notice = error.to_string(),
+                        BattlefieldRightPress::GuardTarget if targeting.mode == Some(TargetMode::Guard) => {
+                            if let Err(error) = targeting.submit(&mut peer, |peer|
+                                order_at(peer, &selected, cam, x, y, Some(TargetMode::Guard)))
+                            {
+                                peer.notice = error.to_string();
                             }
                         }
-                        BattlefieldRightPress::Move(_) if mode.is_none() => {
+                        BattlefieldRightPress::Move(_) if targeting.mode.is_none() => {
                             if let Err(error) = order_at(&mut peer, &selected, cam, x, y, None) {
                                 peer.notice = error.to_string();
                             }
@@ -6068,7 +6116,7 @@ pub fn connect_remote_with_trust(
         let mut combat_hud_draws = [0_u64; 14];
         let hud_started=Instant::now();
         draw(&mut pixels,peer.state.as_ref(),camera,&selected,squad_list_offset,&peer.notice,
-            expected_side,mode,patrol_start,&peer.metrics,dialogue_line,
+            expected_side,targeting.mode,patrol_start,&peer.metrics,dialogue_line,
             held_fire_active,shooting_menu,shooting_focus,
             &peer.visual,visual_fraction,
             if dialogue_reveal_forced { 1_000_000.0 } else {
@@ -6133,7 +6181,7 @@ pub fn connect_remote_with_trust(
         let inspect = window.is_active() && peer.connected && !terminal &&
             peer.authenticated && !show_controls_help &&
             !show_battle_menu && surrender_confirmation.is_none() &&
-            !shooting_menu && mode.is_none() && !held_fire_active &&
+            !shooting_menu && targeting.mode.is_none() && !held_fire_active &&
             !minimap_dragging && drag_start.is_none() &&
             !window.get_mouse_down(MouseButton::Left) &&
             !window.get_mouse_down(MouseButton::Right);
@@ -6326,7 +6374,7 @@ pub fn connect_remote_with_trust(
         // The local client shows the selection box while dragging. Draw
         // only the current screen-space intent; the real ship collisions
         // are evaluated from the host-supplied hulls on release.
-        if !shooting_menu && (mode.is_none() || mode == Some(TargetMode::Patrol)) &&
+        if !shooting_menu && (targeting.mode.is_none() || targeting.mode == Some(TargetMode::Patrol)) &&
             !minimap_dragging && window.is_active() && !held_fire_active &&
             window.get_mouse_down(MouseButton::Left)
         {
@@ -6788,6 +6836,8 @@ pub fn connect_remote_with_trust(
         "orders_accepted":peer.metrics.orders_accepted,
         "latest_selection_receipts_accepted":peer.metrics.latest_selection_receipts_accepted,
         "latest_selection_receipts_rejected":peer.metrics.latest_selection_receipts_rejected,
+        "target_picker_orders_accepted":peer.metrics.target_picker_orders_accepted,
+        "target_picker_orders_rejected":peer.metrics.target_picker_orders_rejected,
         "selection_retries_sent":peer.metrics.selection_retries_sent,
         "orders_rejected":peer.metrics.orders_rejected,
         "order_ack_latency_samples":peer.metrics.order_ack_latency_samples,
