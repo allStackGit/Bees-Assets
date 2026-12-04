@@ -23,6 +23,7 @@ class CompactObservationPool:
         self.positions = positions
         self.values = values
         self.weapon_index = None
+        self.feature_counts = None
 
     @property
     def shape(self):
@@ -112,6 +113,7 @@ class CompactObservationPool:
             return self
         result = type(self)(self.width, self.offsets, self.positions, self.values.to(device=device))
         result.weapon_index = self.weapon_index
+        result.feature_counts = self.feature_counts
         return result
 
     def _selection(self, ids):
@@ -140,13 +142,35 @@ class CompactObservationPool:
         if device is not None:
             values = values.to(device=device, non_blocking=pin)
         result = type(self)(self.width, offsets, positions, values)
-        if keep_metadata and self.weapon_index is not None:
-            result.weapon_index = self.weapon_index.subset(ids)
+        if keep_metadata:
+            if self.weapon_index is not None:
+                result.weapon_index = self.weapon_index.subset(ids)
+            if self.feature_counts is not None:
+                result.feature_counts = self.feature_counts[ids]
         return result
 
     def select(self, ids, device, *, non_blocking=False):
         selected = self.subset(ids, pin=non_blocking and device.type == "cuda")
         return selected.materialize(device, non_blocking=non_blocking)
+
+    def prepare_feature_counts(self, presence):
+        """Count exact consumed feature scalars once for memory admission."""
+        from bees_mlagents_structured_policy import (
+            _NORMALIZED_FIXED_RANGES, SELF_WEAPON_SIZE, BEES_WEAPON_SLOTS,
+            PARENT_SIZE, ALLY_SIZE, ENEMY_SIZE, MINING_SIZE,
+            MAP_OBJECT_SIZE, COLLISION_SIZE,
+        )
+        if presence is None:
+            return
+        counts = np.full(len(self), sum(size for _, size in _NORMALIZED_FIXED_RANGES)
+                         + SELF_WEAPON_SIZE * BEES_WEAPON_SLOTS + 1, dtype=np.int32)
+        widths = {
+            "parent": PARENT_SIZE, "allies": ALLY_SIZE, "enemies": ENEMY_SIZE,
+            "mining": MINING_SIZE, "map_objects": MAP_OBJECT_SIZE, "collisions": COLLISION_SIZE,
+        }
+        for name, width in widths.items():
+            counts += presence[name].sum(axis=1, dtype=np.int32) * width
+        self.feature_counts = counts
 
     def encoder_features(self, plan, device, ids=None):
         """Gather consumed features directly from local immutable block storage.
