@@ -206,7 +206,9 @@ if _PACKED_ATTENTION_TRITON:
         steps = tl.load(Steps).to(tl.float32)
         divisor = tl.sqrt(variance/steps)
         value = (x-mean)/divisor
-        tl.store(Out+i,tl.clamp(value,-5.0,5.0),valid)
+        # Comparisons preserve a NaN rather than replacing it with a bound.
+        clamped = tl.where(value<-5.0,-5.0,tl.where(value>5.0,5.0,value))
+        tl.store(Out+i,clamped,valid)
 
     @triton.jit(do_not_specialize=["ROWS"])
     def _layernorm_silu_forward(X, W, B, Y, Mean, Rstd, ROWS,
