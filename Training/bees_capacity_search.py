@@ -15,7 +15,7 @@ def best_population(rates):
 def next_population_probe(rates, current, minimum, upper, direction, step_floor=1):
     """Return (next_count or None, direction), without inventing observations.
 
-    Walk upward in coarse increments while throughput improves meaningfully.
+    Walk upward in coarse increments while observed throughput improves.
     If the best is the smallest measured population, check below it as well.
     Then bisect the measured intervals immediately surrounding the best until
     no feasible unmeasured neighboring integer remains.
@@ -28,7 +28,7 @@ def next_population_probe(rates, current, minimum, upper, direction, step_floor=
     best = best_population(rates)
     if direction > 0:
         previous = max((count for count in rates if count < current), default=None)
-        improving = previous is None or rates[current] >= 1.02 * rates[previous]
+        improving = previous is None or rates[current] > rates[previous]
         if current == max(rates) and improving:
             candidate = min(upper, current + max(step_floor, current // 4))
             if candidate > current and candidate not in rates:
