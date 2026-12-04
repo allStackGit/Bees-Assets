@@ -4480,6 +4480,14 @@ def _poca_dual_device_forward(
     frozen = getattr(_POCA_GROUP_BATCH_STATE, "freeze_max_agents", False)
     dimension_mask = _POLICY_DIMENSION_MASK_STATE.mask
     faction_rows = None if cached is None else cached["faction_rows"]
+    timings = {}
+    # Sample real device work without adding a device synchronization.
+    # Only PPO uses the timing model; no-grad value work has different costs.
+    sample_timing = (
+        actions is not None and cached is not None
+        and getattr(optimizer,"_bees_dual_timing",None) is None
+        and getattr(_POCA_UPDATE_CACHE_STATE,"dual_minibatches",0)%8 == 0
+    )
 
     def run(start, end, device, secondary_shard):
         def move(value):
@@ -4515,6 +4523,10 @@ def _poca_dual_device_forward(
                         None if act_masks is None else move(act_masks), groups,
                         None if groupmate_actions is None else
                         [move_action(a) for a in groupmate_actions[:len(groups)]])
+                if sample_timing:
+                    event_start = torch.cuda.Event(enable_timing=True)
+                    event_end = torch.cuda.Event(enable_timing=True)
+                    event_start.record()
                 if secondary_shard:
                     from bees_poca_device_exchange import DeviceExchange
                     exchange = getattr(optimizer, "_bees_secondary_exchange", None)
@@ -4524,8 +4536,13 @@ def _poca_dual_device_forward(
                     output = torch.func.functional_call(shard, state, args)
                     if pairs:
                         _POCA_UPDATE_CACHE_STATE.secondary_gradients = pairs
-                    return output
-                return shard(*args)
+                else:
+                    output = shard(*args)
+                if sample_timing:
+                    event_end.record()
+                    work = int((cached["groupmate_counts"][start:end]+1).sum())
+                    timings[secondary_shard] = (work,event_start,event_end)
+                return output
             finally:
                 reset_training_packed_entity_plan(packed)
                 reset_training_faction_rows(faction)
@@ -4535,6 +4552,8 @@ def _poca_dual_device_forward(
         # concurrently while the main GPU submits the remaining rows.
         right = run(split, size, secondary, True)
         left = run(0, split, primary, False)
+        if sample_timing:
+            optimizer._bees_dual_timing = (timings[False],timings[True])
 
         def join(a, b):
             if a is None and b is None:
@@ -4564,6 +4583,25 @@ def _poca_dual_device_forward(
         _POCA_GROUP_BATCH_STATE.encoded_cache = encoded_cache
         _POCA_GROUP_BATCH_STATE.freeze_max_agents = frozen
         _POLICY_DIMENSION_MASK_STATE.mask = dimension_mask
+
+
+def _poca_balanced_share(optimizer, limit):
+    from bees_poca_device_exchange import WorkBalance
+
+    balance = getattr(optimizer,"_bees_work_balance",None)
+    if balance is None:
+        balance = optimizer._bees_work_balance = WorkBalance()
+    timing = getattr(optimizer,"_bees_dual_timing",None)
+    if timing is not None:
+        try:
+            if all(end.query() for _,_,end in timing):
+                (left,ls,le),(right,rs,re) = timing
+                balance.observe(left,right,ls.elapsed_time(le)/1000,re.elapsed_time(re)/1000)
+                optimizer._bees_dual_timing = None
+        except RuntimeError:
+            # Timing is observational, not part of training correctness.
+            optimizer._bees_dual_timing = None
+    return balance.share(limit)
 
 
 def _poca_secondary_memory_admitted(optimizer, shape, input_bytes):
@@ -7554,6 +7592,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     exchange = getattr(self.optimizer, "_bees_secondary_exchange", None)
                     if exchange is not None:
                         exchange.clear()
+                    self.optimizer._bees_dual_timing = None
                     if torch.cuda.memory_allocated(1) == 0:
                         torch.cuda.empty_cache()
                         self.optimizer._bees_previous_secondary_share = 0
@@ -8611,6 +8650,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 # The authoritative running max was advanced by exactly the
                 # full batch's mask, so the ordinary forward remains valid.
                 _POCA_UPDATE_CACHE_STATE.dual_forward_oom += 1
+                self._bees_dual_timing = None
                 _POCA_UPDATE_CACHE_STATE.secondary_gradients = None
                 _POCA_UPDATE_CACHE_STATE.admitted_dual_share = 0
                 share = 0
@@ -8835,7 +8875,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         )
         if eligible:
             _POCA_UPDATE_CACHE_STATE.dual_attempts += 1
-            rows = secondary_row_count(cache["groupmate_counts"][indices],share)
+            rows = secondary_row_count(
+                cache["groupmate_counts"][indices],_poca_balanced_share(self,share))
             with try_gpu_slot(os.environ.get("BEES_SECONDARY_LEARNER_GPU_LOCK"), 1) as admitted:
                 if not admitted:
                     _POCA_UPDATE_CACHE_STATE.dual_busy += 1
