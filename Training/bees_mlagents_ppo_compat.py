@@ -6194,7 +6194,9 @@ def _poca_dual_device_forward(
     valid_rows = _POCA_GROUP_BATCH_STATE.valid_rows
     encoded_cache = _POCA_GROUP_BATCH_STATE.encoded_cache
     frozen = getattr(_POCA_GROUP_BATCH_STATE, "freeze_max_agents", False)
-    dimension_mask = _POLICY_DIMENSION_MASK_STATE.mask
+    # Trajectory value/bootstrap evaluation runs on the trainer thread,
+    # which need not have entered a policy-loss scope yet.
+    dimension_mask = getattr(_POLICY_DIMENSION_MASK_STATE, "mask", None)
     faction_rows = None if cached is None else cached["faction_rows"]
     from bees_mlagents_structured_policy import set_training_slot_limits, reset_training_slot_limits
     slot_limits = None if cached is None else cached.get("slot_limits")
