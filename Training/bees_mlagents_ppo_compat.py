@@ -86,7 +86,6 @@ POCA_VARIABILITY_HISTORY_LIMIT = 64
 POCA_PROFILE_WAIT_MINIBATCHES = 2
 POCA_PROFILE_WARMUP_MINIBATCHES = 1
 POCA_PROFILE_ACTIVE_MINIBATCHES = 6
-POCA_CUDA_GRAPH_FACTION_BUCKET_ROWS = 256
 POCA_CUDA_GRAPH_GROUP_BUCKET_ROWS = 32
 _POCA_VARIABILITY_HISTORY = []
 
@@ -6135,17 +6134,13 @@ def _poca_prepare_cuda_capturable_adam(optimizer) -> bool:
 
 
 def _poca_cuda_graph_minibatch_eligible(cached) -> bool:
-    """Require all conditionally executed faction actor parameters to participate."""
-
+    """The shared-faction actor has no faction-dependent parameters."""
     if not _POCA_OPTIMIZATIONS.cuda_graphs or cached is None:
         return False
     rows = cached.get("faction_rows")
-    if not isinstance(rows, dict):
-        return False
-    bee = len(rows.get("bee", ()))
-    human = len(rows.get("human", ()))
-    mixed = len(rows.get("mixed", ()))
-    return bool((bee or mixed) and (human or mixed))
+    return isinstance(rows, dict) and any(
+        len(rows.get(name, ())) for name in ("bee", "human", "mixed")
+    )
 
 
 def _poca_cuda_graph_bucket(value: int, quantum: int, maximum: int) -> int:
@@ -6156,45 +6151,6 @@ def _poca_cuda_graph_bucket(value: int, quantum: int, maximum: int) -> int:
         int(maximum),
         ((value + int(quantum) - 1) // int(quantum)) * int(quantum),
     )
-
-
-def _poca_build_faction_cuda_graph_plan(cached, reference):
-    import numpy as np
-    from mlagents.torch_utils import torch
-
-    rows = cached.get("faction_rows") if cached is not None else None
-    if not isinstance(rows, dict):
-        return None, None
-    batch_size = int(reference.shape[0])
-    plan = {"batch_size": batch_size}
-    signature = []
-    for name in ("bee", "human", "mixed"):
-        values = np.asarray(rows.get(name, ()), dtype=np.int64)
-        count = int(values.size)
-        if count <= 0:
-            plan[name] = None
-            signature.append(0)
-            continue
-        bucket = _poca_cuda_graph_bucket(
-            count,
-            POCA_CUDA_GRAPH_FACTION_BUCKET_ROWS,
-            batch_size,
-        )
-        padded = np.full(bucket, batch_size, dtype=np.int64)
-        padded[:count] = values
-        mask = np.zeros((bucket, 1), dtype=np.float32)
-        mask[:count, 0] = 1.0
-        plan[name] = {
-            "indices": torch.as_tensor(
-                padded,
-                dtype=torch.long,
-                device=reference.device,
-            ),
-            "mask": reference.new_tensor(mask),
-            "bucket": bucket,
-        }
-        signature.append(bucket)
-    return plan, tuple(signature)
 
 
 def _poca_build_group_cuda_graph_plan(groupmate_counts, group_count, reference):
@@ -6245,18 +6201,6 @@ def _poca_build_group_cuda_graph_plan(groupmate_counts, group_count, reference):
     }, tuple(signature)
 
 
-def _poca_copy_cuda_graph_plan(target, source) -> None:
-    if target is None or source is None:
-        return
-    for name in ("bee", "human", "mixed"):
-        target_entry = target.get(name)
-        source_entry = source.get(name)
-        if target_entry is None or source_entry is None:
-            continue
-        target_entry["indices"].copy_(source_entry["indices"])
-        target_entry["mask"].copy_(source_entry["mask"])
-
-
 def _poca_copy_group_cuda_graph_plan(target, source) -> None:
     if target is None or source is None:
         return
@@ -6283,7 +6227,6 @@ def _poca_full_cuda_graph_signature(
     current_obs,
     groupmate_obs,
     actions,
-    faction_signature,
     group_signature,
     decay_lr,
     decay_eps,
@@ -6307,7 +6250,6 @@ def _poca_full_cuda_graph_signature(
             tuple(branch.shape)
             for branch in actions.discrete_list
         ),
-        tuple(faction_signature),
         tuple(group_signature),
         tuple(
             (str(name), int(value))
@@ -6353,10 +6295,6 @@ def _poca_copy_full_cuda_graph_inputs(static, live) -> None:
             )
         static["dimension_mask"].copy_(live["dimension_mask"])
         static["sample_weights"].copy_(live["sample_weights"])
-        _poca_copy_cuda_graph_plan(
-            static["faction_plan"],
-            live["faction_plan"],
-        )
         _poca_copy_group_cuda_graph_plan(
             static["group_plan"],
             live["group_plan"],
@@ -6405,13 +6343,16 @@ def _poca_full_cuda_graph_update(
 
     from mlagents.torch_utils import torch
     from mlagents.trainers.torch_entities.utils import ModelUtils
-    from bees_mlagents_structured_policy import (
-        reset_training_faction_graph_plan,
-        set_training_faction_graph_plan,
-    )
-
     if (
         cached is None
+        # Packed indices and deduplicated placeholders change each minibatch.
+        # Until a capture owns stable versions of those plans, keep their
+        # forward/backward eager rather than replaying stale indices or
+        # replacing an absent gradient with a zero gradient.
+        or cached.get("packed_entity_plan") is not None
+        or cached.get("observation_dedup") is not None
+        or cached.get("observations_deferred")
+        or getattr(_POCA_UPDATE_CACHE_STATE, "dual_share", 0)
         or not torch.cuda.is_available()
         or opts.stream_shards != 1
         or opts.critic_baseline_overlap
@@ -6455,12 +6396,6 @@ def _poca_full_cuda_graph_update(
         ) + 1
         return None
 
-    faction_plan, faction_signature = (
-        _poca_build_faction_cuda_graph_plan(
-            cached,
-            current_obs[0],
-        )
-    )
     group_plan, group_signature = (
         _poca_build_group_cuda_graph_plan(
             cached.get("groupmate_counts"),
@@ -6469,9 +6404,7 @@ def _poca_full_cuda_graph_update(
         )
     )
     if (
-        faction_plan is None
-        or faction_signature is None
-        or group_plan is None
+        group_plan is None
         or group_signature is None
     ):
         if (
@@ -6489,7 +6422,6 @@ def _poca_full_cuda_graph_update(
         current_obs,
         groupmate_obs,
         actions,
-        faction_signature,
         group_signature,
         decay_lr,
         decay_eps,
@@ -6550,7 +6482,6 @@ def _poca_full_cuda_graph_update(
         "advantages": advantages,
         "dimension_mask": dimension_mask,
         "sample_weights": sample_weights,
-        "faction_plan": faction_plan,
         "group_plan": group_plan,
     }
 
@@ -6627,6 +6558,8 @@ def _poca_full_cuda_graph_update(
     # and capture steps on the same optimizer ownership path. Do not create
     # a separate Adam-only graph whose private pool would compete for VRAM.
     optimizer._bees_full_cuda_graph_managed = True
+    # Do not retain an Adam-only private pool when full capture owns the step.
+    optimizer._bees_cuda_graph_state = None
 
     # A full graph has to remain useful long enough to repay its capture
     # cost and pinned private pool. Observe the same bucketed layout twice
@@ -6662,23 +6595,13 @@ def _poca_full_cuda_graph_update(
     previous_sample_weights = sample_weights
 
     def graph_body(*, optimizer_step: bool):
-        optimizer.zero_grad(set_to_none=False)
-        # The padded faction indices are local to the actor's minibatch.
-        # Never apply them to MA-POCA critic/baseline encodings, which may
-        # invoke the same shared encoder with different row counts.
-        faction_token = set_training_faction_graph_plan(
-            static["faction_plan"]
+        run_out = poca_optimizer.policy.actor.get_stats(
+            static["current_obs"],
+            static["actions"],
+            masks=static["act_masks"],
+            memories=[],
+            sequence_length=poca_optimizer.policy.sequence_length,
         )
-        try:
-            run_out = poca_optimizer.policy.actor.get_stats(
-                static["current_obs"],
-                static["actions"],
-                masks=static["act_masks"],
-                memories=[],
-                sequence_length=poca_optimizer.policy.sequence_length,
-            )
-        finally:
-            reset_training_faction_graph_plan(faction_token)
         log_probs = run_out["log_probs"].flatten()
         entropy = run_out["entropy"]
         values, _ = poca_optimizer.critic.critic_pass(
@@ -6748,17 +6671,27 @@ def _poca_full_cuda_graph_update(
             # path once, but deliberately do not step Adam; the enclosing eager
             # PPO path will apply this minibatch's one real optimizer step.
             torch.cuda.synchronize()
+            optimizer.zero_grad(set_to_none=True)
             with torch.cuda.stream(capture_stream):
                 graph_body(optimizer_step=False)
             capture_stream.synchronize()
-            optimizer.zero_grad(set_to_none=False)
+            state["warm_active"] = tuple(id(parameter) for parameter in trainable
+                                         if parameter.grad is not None)
+            optimizer.zero_grad(set_to_none=True)
             state["capture_warmed"] = True
             _POCA_TIMING_STATE.graph_warmups = int(
                 getattr(_POCA_TIMING_STATE, "graph_warmups", 0)
             ) + 1
             return None
 
+        # Warmup is not an optimizer step. The preceding eager minibatch
+        # must have initialized the identical active parameter set.
+        if tuple(id(parameter) for parameter in active) != state.get("warm_active"):
+            _poca_release_full_cuda_graph(optimizer)
+            optimizer._bees_full_cuda_graph_disabled = True
+            return None
         torch.cuda.synchronize()
+        optimizer.zero_grad(set_to_none=True)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(
             graph,
@@ -6775,6 +6708,9 @@ def _poca_full_cuda_graph_update(
         _POLICY_DIMENSION_MASK_STATE.mask = previous_dimension_mask
         _POLICY_DIMENSION_MASK_STATE.sample_weights = previous_sample_weights
 
+    # Stream capture records work; the first real optimizer step is the
+    # first replay, not capture itself.
+    graph.replay()
     state["graph"] = graph
     state["signature"] = signature
     state["static"] = static
@@ -6907,11 +6843,18 @@ def _poca_optimizer_step(optimizer, *, graph_eligible: bool = False) -> None:
             int(parameter.data_ptr()),
             tuple(parameter.shape),
             str(parameter.dtype),
+            # Checkpoint restoration or optimizer-state migration must not
+            # leave a replay writing to an obsolete moment/step tensor.
+            tuple((name, int(value.data_ptr()), str(value.device), str(value.dtype))
+                  for name,value in sorted(optimizer.state[parameter].items())
+                  if torch.is_tensor(value)),
         )
         for parameter in parameters
     )
     learning_rates = tuple(
-        float(group["lr"])
+        (float(group["lr"]), tuple(group["betas"]), float(group["eps"]),
+         float(group["weight_decay"]), bool(group.get("amsgrad", False)),
+         bool(group.get("maximize", False)), group.get("foreach"), group.get("fused"))
         for group in optimizer.param_groups
     )
 
@@ -6941,6 +6884,14 @@ def _poca_optimizer_step(optimizer, *, graph_eligible: bool = False) -> None:
         )
         return
 
+    # A sparse batch can change which parameters receive gradients. Never
+    # repeatedly capture changing layouts. Observe the same active set and
+    # optimizer storage on consecutive minibatches before spending capture time.
+    candidate = (signature, learning_rates)
+    if state.get("candidate") != candidate:
+        eager_step_and_invalidate()
+        state["candidate"] = candidate
+        return
     # Capture one real step with stable gradient inputs. Eager backward
     # uses fresh gradients each minibatch, preserving missing-gradient semantics.
     # If capture fails, propagate the error rather than double-stepping.
@@ -6952,8 +6903,9 @@ def _poca_optimizer_step(optimizer, *, graph_eligible: bool = False) -> None:
             parameter.grad = buffer
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    with torch.cuda.graph(graph, capture_error_mode="thread_local"):
         optimizer.step()
+    graph.replay()
     state["graph"] = graph
     state["signature"] = signature
     state["learning_rates"] = learning_rates
@@ -9554,12 +9506,18 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 decay_bet=decay_bet,
             )
             if graph_update is not None:
+                exchange = getattr(self, "_bees_secondary_exchange", None)
+                if exchange is not None:
+                    exchange.mark_updated(self.optimizer.param_groups)
                 _POCA_TIMING_STATE.parallel_streams = ()
                 return graph_update
 
         share = getattr(_POCA_UPDATE_CACHE_STATE, "admitted_dual_share", 0)
         parallel_forward = None
         if share and actor_update:
+            # The cross-device forward/backward is eager; only the reduced
+            # authoritative Adam step can reuse its stable captured layout.
+            _poca_release_full_cuda_graph(self.optimizer)
             try:
                 parallel_forward = _poca_dual_device_forward(
                     self, current_obs, actions, act_masks, groupmate_obs,
@@ -9709,7 +9667,6 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
 
         graph_eligible = bool(
             actor_update
-            and not share
             and not getattr(self, "_bees_factorized_poca", False)
             and _poca_cuda_graph_minibatch_eligible(cached)
         )

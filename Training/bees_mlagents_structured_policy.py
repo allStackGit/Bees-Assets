@@ -117,10 +117,6 @@ _TRAINING_FACTION_ROWS = contextvars.ContextVar(
     "bees_structured_training_faction_rows",
     default=None,
 )
-_TRAINING_FACTION_GRAPH_PLAN = contextvars.ContextVar(
-    "bees_structured_training_faction_graph_plan",
-    default=None,
-)
 _TRAINING_PACKED_ENTITY_PLAN = contextvars.ContextVar(
     "bees_structured_training_packed_entity_plan",
     default=None,
@@ -151,14 +147,6 @@ def set_training_faction_rows(rows):
 
 def reset_training_faction_rows(token) -> None:
     _TRAINING_FACTION_ROWS.reset(token)
-
-
-def set_training_faction_graph_plan(plan):
-    return _TRAINING_FACTION_GRAPH_PLAN.set(plan)
-
-
-def reset_training_faction_graph_plan(token) -> None:
-    _TRAINING_FACTION_GRAPH_PLAN.reset(token)
 
 
 def set_training_packed_entity_plan(plan):
@@ -1850,37 +1838,6 @@ class BeesStructuredNetworkBody(nn.Module):
             faction = structured[:, weapon_end : weapon_end + 1]
             encoded = self.trunk(torch.cat([context, faction], dim=1))
             return torch.cat([encoded, weapons, faction], dim=1)
-
-        # Preserve per-faction packed indices computed by the existing PPO
-        # preparation path, even though both partitions now use the SAME weights.
-        graph_plan = _TRAINING_FACTION_GRAPH_PLAN.get()
-        if (
-            torch.is_grad_enabled()
-            and not torch.onnx.is_in_onnx_export()
-            and graph_plan is not None
-            and graph_plan.get("batch_size") == int(inputs[0].shape[0])
-        ):
-            batch_size = int(inputs[0].shape[0])
-            padded_inputs = [
-                torch.cat([x, x.new_zeros((1, *x.shape[1:]))], dim=0)
-                for x in inputs
-            ]
-            output = inputs[0].new_zeros(
-                (batch_size + 1, ACTION_ENCODING_SIZE)
-            )
-            for name in ("bee", "human", "mixed"):
-                entry = graph_plan.get(name)
-                if entry is None:
-                    continue
-                indices = entry["indices"]
-                mask = entry["mask"]
-                subset = [x.index_select(0, indices) for x in padded_inputs]
-                output = output.index_add(
-                    0,
-                    indices,
-                    encode(subset, name) * mask,
-                )
-            return output[:batch_size], memories
 
         # Both factions use the same encoder, trunk and action heads. Their
         # faction bit is an ordinary input, not a selector of parameters.

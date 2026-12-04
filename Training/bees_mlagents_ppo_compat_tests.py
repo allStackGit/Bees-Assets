@@ -886,7 +886,7 @@ class PocaLearnerOptimizationOptionTests(unittest.TestCase):
         )
 
 
-    def test_cuda_graph_requires_both_faction_parameter_paths(self):
+    def test_cuda_graph_accepts_shared_faction_parameter_paths(self):
         compat.configure_poca_learner_optimizations(cuda_graphs=True)
 
         self.assertTrue(
@@ -911,7 +911,7 @@ class PocaLearnerOptimizationOptionTests(unittest.TestCase):
                 }
             )
         )
-        self.assertFalse(
+        self.assertTrue(
             compat._poca_cuda_graph_minibatch_eligible(
                 {
                     "faction_rows": {
