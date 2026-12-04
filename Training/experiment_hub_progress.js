@@ -10,6 +10,8 @@ const GENERIC_METRIC=/^[a-z][a-z0-9_]{0,63}$/;
 const GENERIC_UNITS=new Set(['scalar','ratio','count','rate','seconds','mb','bytes','milliseconds','watts']);
 // The agent's heartbeat retains its independent serialized payload limit.
 const MAX_TINYBRAINS_COLLECTORS=17;
+// Bound bytes, not metric cardinality; the machine heartbeat has its own envelope.
+const MAX_PROGRESS_BYTES=256*1024;
 function validateGenericProgress(value,projectId) {
     const metrics=value?.metrics;
     if(!/^[a-z][a-z0-9_-]{0,47}$/.test(String(projectId||''))||
@@ -20,7 +22,7 @@ function validateGenericProgress(value,projectId) {
             'schema_version','source','experiment_id','segment_id',
             'source_modified_at','steps_completed','metrics',
         ].includes(key))||
-        JSON.stringify(value).length>48*1024||
+        Buffer.byteLength(JSON.stringify(value))>MAX_PROGRESS_BYTES||
         typeof value.experiment_id!=='string'||
         !/^[A-Za-z0-9_-]{1,80}$/.test(value.experiment_id)||
         typeof value.segment_id!=='string'||
@@ -1614,7 +1616,7 @@ class BottleneckEvidence {
         while(additions.length) {
             const enriched={...progress,metrics:{
                 ...metrics,...Object.fromEntries(additions)}};
-            if(JSON.stringify(enriched).length<=48*1024)return enriched;
+            if(Buffer.byteLength(JSON.stringify(enriched))<=MAX_PROGRESS_BYTES)return enriched;
             additions.pop();
         }
         return progress;
@@ -1623,4 +1625,4 @@ class BottleneckEvidence {
 function validateProgress(value,projectId) {
     return validateGenericProgress(value,projectId);
 }
-module.exports={validateProgress,selectChartMetrics,BottleneckEvidence,MAX_TINYBRAINS_COLLECTORS};
+module.exports={MAX_PROGRESS_BYTES,validateProgress,selectChartMetrics,BottleneckEvidence,MAX_TINYBRAINS_COLLECTORS};

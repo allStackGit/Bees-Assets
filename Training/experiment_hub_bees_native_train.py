@@ -39,7 +39,7 @@ HISTORICAL_CHECKPOINT_POOL = True
 CURRICULUM_SAMPLING = True
 ENTROPY_GROUPS = ("movement", "aiming", "firing", "special_abilities", "communication")
 MAX_EVENT_FILES = 64
-MAX_METRIC_BYTES = 48 * 1024
+MAX_METRIC_BYTES = 256 * 1024
 MAX_EVENT_ROWS_PER_POLL = 4096
 TAGS = {
     "Environment/Cumulative Reward": ("mean_reward", "scalar"),
@@ -855,7 +855,7 @@ class EventProgress:
             "steps_completed":self.steps,"metrics":metrics,
         }
         raw=json.dumps(report,separators=(",",":"),allow_nan=False)
-        if len(raw)>MAX_METRIC_BYTES:
+        if len(raw.encode('utf-8'))+1>MAX_METRIC_BYTES:
             raise ValueError("Bees progress report exceeded the metric limit.")
         temp=self.root/("progress."+uuid.uuid4().hex+".tmp")
         try:

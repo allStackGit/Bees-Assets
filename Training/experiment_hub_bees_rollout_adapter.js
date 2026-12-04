@@ -6,7 +6,7 @@ const fs=require('node:fs');
 const path=require('node:path');
 const crypto=require('node:crypto');
 const {spawnSync}=require('node:child_process');
-const {validateProgress}=require('./experiment_hub_progress');
+const {validateProgress,MAX_PROGRESS_BYTES}=require('./experiment_hub_progress');
 const {GAMEPLAY_METRICS}=require('./experiment_hub_bees_gameplay_metrics');
 const {prepare: prepareImmutableRuntime,fileHash}=
     require('./experiment_hub_bees_immutable_runtime');
@@ -299,7 +299,7 @@ function createBeesRolloutAdapter({
             const fd=fs.openSync(filename,'r');
             try {
                 const stat=fs.fstatSync(fd);
-                if(!stat.isFile()||stat.size<1||stat.size>32768)
+                if(!stat.isFile()||stat.size<1||stat.size>MAX_PROGRESS_BYTES)
                     throw Error('Invalid Bees remote progress size.');
                 const bytes=Buffer.alloc(stat.size);
                 if(fs.readSync(fd,bytes,0,bytes.length,0)!==bytes.length)

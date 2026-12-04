@@ -7,7 +7,7 @@ const fs=require('node:fs');
 const path=require('node:path');
 const crypto=require('node:crypto');
 const {spawnSync}=require('node:child_process');
-const {validateProgress}=require('./experiment_hub_progress');
+const {validateProgress,MAX_PROGRESS_BYTES}=require('./experiment_hub_progress');
 const {fields:environmentFields,validateEnvironmentArgs,resolveCurriculum}=require('./experiment_hub_bees_environment');
 const trainerSettings=require('./experiment_hub_bees_hyperparameters');
 const {SUITES:BEES_FINAL_SUITES,validateDefinition,validateHistoricalOpponents,
@@ -863,7 +863,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                     throw Error('Native Bees progress path is redirected.');
                 fd=fs.openSync(progress,'r');
                 const stat=fs.fstatSync(fd);
-                if(!stat.isFile()||stat.size<1||stat.size>48*1024)
+                if(!stat.isFile()||stat.size<1||stat.size>MAX_PROGRESS_BYTES)
                     throw Error('Invalid Bees progress report size.');
                 const bytes=Buffer.alloc(stat.size);
                 if(fs.readSync(fd,bytes,0,bytes.length,0)!==bytes.length)

@@ -9,9 +9,9 @@ const {ArtifactMirror,MAX_CHUNK}=require('./experiment_hub_artifact_sync');
 const {bootstrap,keyFile}=require('./experiment_hub_worker_bootstrap');
 const AGENT_HOST='127.0.0.1';
 const AGENT_PORT=7149;
-// A heartbeat includes machine/lease reports beyond the separately
-// validated 32-KiB trainer progress summary.
-const MAX_BODY_BYTES=65536;
+// Heartbeats aggregate multiple job reports. Keep unrelated request limits small.
+const MAX_BODY_BYTES=4*1024*1024;
+const MAX_CONTROL_BODY_BYTES=65536;
 
 function isTailnetIPv4(value) {
     if(typeof value!=='string'||net.isIP(value)!==4)return false;
@@ -38,7 +38,7 @@ function respond(res,status,value) {
     res.end(payload);
 }
 
-async function readBody(req) {
+async function readBody(req,limit=MAX_CONTROL_BODY_BYTES) {
     if(!/^application\/json(?:\s*;\s*charset\s*=\s*(?:"utf-8"|utf-8))?\s*$/i
         .test(String(req.headers['content-type']||'')))
         throw Error('JSON requests only.');
@@ -46,7 +46,7 @@ async function readBody(req) {
     let received=0;
     for await(const chunk of req) {
         received+=chunk.length;
-        if(received>MAX_BODY_BYTES) {
+        if(received>limit) {
             const error=Error('JSON request exceeds allowed byte limit.');
             error.status=413;
             throw error;
@@ -176,7 +176,7 @@ function createAgentServer(getHub,bindHost=AGENT_HOST,releases=null,bootstrapRoo
                 if(req.method==='POST'&&pathname==='/api/hub/agent/releases/status'&&
                     keys.length===1) {
                     const bytes=Number(req.headers['content-length']||0);
-                    if(bytes<1||bytes>MAX_BODY_BYTES)
+                    if(bytes<1||bytes>MAX_CONTROL_BODY_BYTES)
                         return respond(res,413,{error:'Invalid release status envelope.'});
                     const report=await readBody(req);
                     if(report.machine_id!==identity)throw Error('Machine status identity changed.');
@@ -279,7 +279,7 @@ function createAgentServer(getHub,bindHost=AGENT_HOST,releases=null,bootstrapRoo
             const size=Number(req.headers['content-length']||0);
             if(!Number.isFinite(size)||size<0||size>MAX_BODY_BYTES)
                 return respond(res,413,{error:'Agent request too large.'});
-            const value=await readBody(req);
+            const value=await readBody(req,MAX_BODY_BYTES);
             return respond(res,200,getHub().heartbeat(value,
                 req.headers['x-hub-agent-token']));
         }catch(error) {
