@@ -944,6 +944,12 @@ def read_throughput_metrics(
         "upload_inflight_requests",
         "accepted_upload_requests_total",
         "coalesced_upload_batches_total",
+        "raw_upload_requests_total",
+        "compressed_upload_requests_total",
+        "upload_serialized_bytes_total",
+        "upload_wire_bytes_total",
+        "adaptive_local_selected_envs",
+        "broker_upload_decoder_capacity",
         "broker_queue_depth",
         "broker_queue_capacity",
         "broker_backpressure_total",
@@ -982,6 +988,7 @@ def read_throughput_metrics(
     for field in (
         "broker_ppo_delivered_steps_per_sec",
         "broker_ghost_discarded_steps_per_sec",
+        "adaptive_local_accepted_steps_per_sec",
     ):
         metric = value.get(field)
         if metric is not None:
