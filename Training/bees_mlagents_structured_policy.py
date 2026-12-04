@@ -1082,7 +1082,6 @@ class BeesStructuredObservationEncoder(nn.Module):
             0.0,
             1.0,
         )
-        embedded_flat = flat.new_zeros((flat.shape[0], WEAPON_COMMON_EMBED))
         active = (
             active_indices.to(
                 device=flat.device, dtype=torch.long, non_blocking=True
@@ -1090,6 +1089,7 @@ class BeesStructuredObservationEncoder(nn.Module):
             if active_indices is not None
             else torch.nonzero(flat_presence > 0.0, as_tuple=False).squeeze(1)
         )
+        active_embedding = None
         if active.numel() > 0 or self_common is not None:
             safe = active.clamp_min(0) if active_padded else active
             selected = flat.index_select(0, safe)
@@ -1099,6 +1099,36 @@ class BeesStructuredObservationEncoder(nn.Module):
                 selected = selected.masked_fill(~valid.unsqueeze(1), 0.0)
                 selected_presence = selected_presence.masked_fill(~valid, 0.0)
             active_embedding = encode_common(selected) * selected_presence.unsqueeze(1)
+            if (active_indices is not None and active.numel() * 2 <= flat.shape[0]
+                    and flat.device.type == "cuda" and flat.dtype == torch.float32
+                    and not torch.onnx.is_in_onnx_export()
+                    and type(self.entity_weapon_pool.score) is nn.Linear):
+                # Reduce sparse embeddings without expanding them to five
+                # full-width weapon slots per entity. Only the scalar logits
+                # need a dense layout to preserve the reference softmax,
+                # including its denominator clamp and masked score bias.
+                score = self.entity_weapon_pool.score
+                logits = torch.nn.functional.linear(active_embedding, score.weight).reshape(-1)
+                if active_padded:
+                    logits = logits.masked_fill(~valid, 0.0)
+                    dense_logits = flat_presence.new_zeros(flat_presence.shape).index_add(0, safe, logits)
+                else:
+                    dense_logits = flat_presence.new_zeros(flat_presence.shape).index_copy(0, safe, logits)
+                if score.bias is not None:
+                    dense_logits = dense_logits + score.bias
+                mask = flat_presence.reshape(-1, ENTITY_WEAPON_COUNT)
+                dense_logits = dense_logits.reshape_as(mask)
+                weights = torch.softmax(dense_logits + (1.0-mask)*-10000.0, dim=1)*mask
+                weights = weights / weights.sum(dim=1, keepdim=True).clamp_min(1.0e-6)
+                selected_weights = weights.reshape(-1).index_select(0, safe)
+                if active_padded:
+                    selected_weights = selected_weights.masked_fill(~valid, 0.0)
+                rows = torch.div(safe, ENTITY_WEAPON_COUNT, rounding_mode="floor")
+                pooled = flat.new_zeros((batch * entity_count, WEAPON_COMMON_EMBED))
+                pooled = pooled.index_add(0, rows, active_embedding * selected_weights.unsqueeze(1))
+                return result(pooled)
+        embedded_flat = flat.new_zeros((flat.shape[0], WEAPON_COMMON_EMBED))
+        if active_embedding is not None:
             # Padded entries all reference a safe index but contribute zero.
             # index_copy would overwrite a real weapon at that index.
             if active_padded:
@@ -1428,19 +1458,16 @@ class BeesStructuredObservationEncoder(nn.Module):
             and not active_normalized.requires_grad
             and not active_raw.requires_grad
         ):
-            unique = weapon_plan["unique"].to(
-                device=active_normalized.device,
-                dtype=torch.long,
-                non_blocking=True,
-            )
-            inverse = weapon_plan["inverse"].to(
-                device=active_normalized.device,
-                dtype=torch.long,
-                non_blocking=True,
-            )
+            unique = weapon_plan.get("unique")
+            inverse = None
+            if unique is not None:
+                unique = unique.to(device=active_normalized.device, dtype=torch.long,
+                                   non_blocking=True)
+                inverse = weapon_plan["inverse"].to(
+                    device=active_normalized.device, dtype=torch.long, non_blocking=True)
             weapon_result = self._entity_weapon_embeddings(
-                active_normalized.index_select(0, unique).unsqueeze(1),
-                active_raw.index_select(0, unique).unsqueeze(1),
+                (active_normalized if unique is None else active_normalized.index_select(0, unique)).unsqueeze(1),
+                (active_raw if unique is None else active_raw.index_select(0, unique)).unsqueeze(1),
                 active_indices=weapon_plan["active"],
                 self_common=self_common,
                 active_padded=bool(weapon_plan.get("active_padded", False)),
