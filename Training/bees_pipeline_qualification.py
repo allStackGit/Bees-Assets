@@ -800,7 +800,7 @@ def adaptive_lifecycle(job, seconds):
         "bees_elastic_wan_actor_session.py", "bees_elastic_wan_actor_worker.py",
         "bees_elastic_wan_zero_local.py", "bees_wan_broker_process.py",
         "bees_mlagents_ppo_compat.py", "bees_hub_live_metrics.py",
-        "bees_capacity_search.py",
+        "bees_capacity_search.py", "bees_poca_device_exchange.py",
     ):
         if sha256_file(source/name) != sha256_file(runtime/name):
             raise RuntimeError("Qualification runtime differs from current source: " + name)
@@ -1032,7 +1032,8 @@ def adaptive_lifecycle(job, seconds):
                             "peak_workspace_bytes","group_cache_copy_seconds",
                             "secondary_share","secondary_minibatches","secondary_attempts",
                             "secondary_rows","secondary_busy","secondary_memory_rejections",
-                            "secondary_forward_oom",
+                            "secondary_forward_oom","secondary_shrunk_minibatches",
+                            "secondary_admission_budget_bytes","secondary_inference_growth_reserve_bytes",
                         ) if key in last_ppo},
                         "stable_populations":sorted(stable_populations),
                         "gpu_routes_seen":sorted(routes),
