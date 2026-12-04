@@ -69,7 +69,7 @@ def learner_sample_due() -> bool:
     return configured() and time.monotonic() - _last_step_sample >= 2.0
 
 
-def _publish(name: str, values: dict, now: float) -> None:
+def _publish(name: str, values: dict, now: float, *, history: bool = False) -> None:
     global _failed
     root = Path(os.environ.get(ROOT_ENV, ""))
     job = os.environ.get(JOB_ENV, "")
@@ -81,12 +81,19 @@ def _publish(name: str, values: dict, now: float) -> None:
             return
         fd, filename = tempfile.mkstemp(prefix="." + name + "-", dir=root)
         temporary = Path(filename)
+        sample = {"schema_version": 1, "job_id": job,
+                  "sampled_monotonic": now, **values}
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump({"schema_version": 1, "job_id": job,
-                       "sampled_monotonic": now, **values},
-                      stream, separators=(",", ":"), allow_nan=False)
+            json.dump(sample, stream, separators=(",", ":"), allow_nan=False)
         # This is replaceable observational telemetry, not a durable receipt.
         os.replace(temporary, root / (name + ".json"))
+        if history:
+            # The native Hub polls snapshots less often than some updates
+            # complete. Preserve every completed update for the job export.
+            filename = root / "ppo-update-history.jsonl"
+            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+            with os.fdopen(os.open(filename, flags, 0o600), "a", encoding="utf-8") as stream:
+                stream.write(json.dumps(sample, separators=(",", ":"), allow_nan=False) + "\n")
     except (OSError, ValueError) as error:
         if not _failed:
             print("[Bees Hub metrics] Sample unavailable: " + str(error),
@@ -244,7 +251,7 @@ def publish_ppo_update(seconds: float, materialize_seconds: float,
         **{"total_" + key: value for key, value in _optimizer_work.items() if key in cache},
         **phases, **{"total_" + key: _update_phases[key] for key in phases}, **cache,
         **{"total_" + key: value for key, value in _secondary_work.items()},
-    }, completed_ns / 1e9)
+    }, completed_ns / 1e9, history=True)
 
 
 @contextmanager

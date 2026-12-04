@@ -573,6 +573,7 @@ def _bees_masked_behavioral_cloning_loss(
 
 def _poca_actor_stats(actor, *args, **kwargs):
     """Collect unweighted entropy alongside the entropy used by the loss."""
+    from mlagents.torch_utils import torch
     previous = getattr(_POLICY_DIMENSION_MASK_STATE, "report_entropy", False)
     _POLICY_DIMENSION_MASK_STATE.report_entropy = True
     try:

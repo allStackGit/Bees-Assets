@@ -328,7 +328,7 @@ def export(spec: dict, output: Path) -> dict:
     ):
         raise ValueError("Invalid selected job identifiers")
     metrics = spec.get("metrics", [])
-    if not isinstance(metrics, list) or sum(len(name) for name in metrics if isinstance(name, str)) > 65536 or any(
+    if not isinstance(metrics, list) or len(json.dumps(metrics, separators=(",", ":")).encode("utf-8")) > 65536 or any(
         not isinstance(name, str) or not METRIC.fullmatch(name)
         for name in metrics
     ) or len(set(metrics)) != len(metrics):

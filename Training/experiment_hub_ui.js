@@ -10911,7 +10911,15 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
             }
         }
-        if(!confirm(newLineageWarning(predecessor,selected.parameters)+
+        const environmentWarning=project==='bees_native'
+            ?selected.parameters.curriculum
+                ?'Bees curriculum: '+selected.parameters.curriculum.stages.length+
+                    ' stage(s) · '+selected.parameters.max_steps.toLocaleString()+' learning steps.\n\n'
+                :!(selected.parameters.environment_args||[]).length
+                    ?'NO CURRICULUM OR ENVIRONMENT OVERRIDES. This run uses Unity scenario defaults.\n\n'
+                    :'No staged curriculum. This run uses the saved fixed environment overrides.\n\n'
+            :'';
+        if(!confirm(newLineageWarning(predecessor,selected.parameters)+environmentWarning+
             'Freeze '+selected.name+' revision '+selected.revision+
             ($('hub-job-run-name').value.trim()
                 ?' as run "'+$('hub-job-run-name').value.trim()+'"':'')+
