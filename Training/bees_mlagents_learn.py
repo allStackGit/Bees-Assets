@@ -98,7 +98,11 @@ def _install_explicit_outcome_elo():
         # Trajectory is a NamedTuple containing a mutable steps list; replacing the final
         # AgentExperience here also changes the same trajectory already queued for the inner
         # trainer, ensuring PPO never trains on the ELO-only group marker.
-        trajectory.steps[-1] = trajectory.steps[-1]._replace(group_reward=stripped_reward)
+        replace_terminal = getattr(trajectory, "replace_terminal_group_reward", None)
+        if replace_terminal is not None:
+            replace_terminal(stripped_reward)
+        else:
+            trajectory.steps[-1] = trajectory.steps[-1]._replace(group_reward=stripped_reward)
 
         if (
             trajectory.done_reached

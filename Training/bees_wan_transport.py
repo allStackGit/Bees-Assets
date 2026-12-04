@@ -36,7 +36,7 @@ class TrajectoryExtent:
         raise TypeError("Prepared POCA trajectories expose only the terminal experience.")
 
 
-@dataclass(frozen=True)
+@dataclass
 class PreparedPocaTrajectory:
     """Materialize stock ML-Agents 1.1.0 AgentBuffer on the rollout uploader.
 
@@ -76,6 +76,17 @@ class PreparedPocaTrajectory:
 
     def to_agentbuffer(self):
         return self.buffer
+
+    def replace_terminal_group_reward(self, reward):
+        # The learner strips Bees' ELO-only marker before the wrapped POCA
+        # trainer consumes the buffer. Keep terminal metadata and training
+        # rewards synchronized without rematerializing the original steps.
+        from mlagents.trainers.buffer import BufferKey
+
+        self.buffer[BufferKey.GROUP_REWARD][-1] = reward
+        self.steps = TrajectoryExtent(
+            self.steps.count, self.steps.terminal._replace(group_reward=reward)
+        )
 
     def validate(self):
         from mlagents.trainers.buffer import AgentBuffer
