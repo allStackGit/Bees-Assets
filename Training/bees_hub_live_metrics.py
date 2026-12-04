@@ -24,6 +24,7 @@ _minibatches = 0
 _secondary_work = {"secondary_minibatches": 0, "secondary_attempts": 0,
                    "secondary_rows": 0, "secondary_busy": 0,
                    "secondary_memory_rejections": 0, "secondary_forward_oom": 0}
+_secondary_values = (0, 0)
 _update_phases = {"cpu_preparation_seconds": 0.0,
                   "gpu_wait_seconds": 0.0,
                   "gpu_phase_seconds": 0.0}
@@ -88,6 +89,14 @@ def completed_ppo_work() -> dict:
             "completed_ppo_monotonic_ns": completed_ns}
 
 
+def record_secondary_value_batch(rows: int) -> None:
+    # Only the main trainer's value-processing path writes this snapshot.
+    global _secondary_values
+    if type(rows) is int and rows > 0:
+        batches, previous_rows = _secondary_values
+        _secondary_values = (batches + 1, previous_rows + rows)
+
+
 def publish_ppo_update(seconds: float, materialize_seconds: float,
                        minibatches: int, experiences: int, *,
                        cpu_preparation_seconds=None, gpu_wait_seconds=None,
@@ -126,7 +135,10 @@ def publish_ppo_update(seconds: float, materialize_seconds: float,
     _completed_ppo = (_update_count, _minibatches, completed_ns)
     if not configured():
         return
+    value_batches, value_rows = _secondary_values
     _publish("ppo-live", {
+        "total_secondary_value_batches": value_batches,
+        "total_secondary_value_rows": value_rows,
         "updates": _update_count, "total_seconds": _update_seconds,
         "total_minibatches": _minibatches, "update_seconds": seconds,
         "materialize_seconds": materialize_seconds,
