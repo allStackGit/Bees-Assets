@@ -338,6 +338,11 @@ def run_local_inference_owner(directory: Path) -> int:
             raise RuntimeError("Invalid learner GPU overflow allocation limit.")
         torch.cuda.set_per_process_memory_fraction(fraction, 0)
     pending = queue.Queue(maxsize=32)
+    # Snapshot retrieval is CPU/network work. Keep it off the single GPU
+    # execution owner so existing policy versions remain available during
+    # remote policy downloads, verification and deserialization.
+    snapshot_jobs = queue.Queue(maxsize=8)
+    snapshot_waiters = {}
     policies = {}
     metadata = {}
     # Dedicated inference may recycle one retired Torch model per live
@@ -393,6 +398,31 @@ def run_local_inference_owner(directory: Path) -> int:
                 target=serve, args=(connection, object()), daemon=True,
                 name="bees-local-inference-client",
             ).start()
+
+    def fetch_snapshots():
+        while True:
+            identity = snapshot_jobs.get()
+            broker_address, session_id, behavior = identity
+            started = time.perf_counter()
+            broker = None
+            payload = error = None
+            status = "ready"
+            try:
+                broker = BrokerClient(*broker_address)
+                payload = broker.policy(session_id, behavior, -1)
+            except BrokerUnavailable:
+                status = "unavailable"
+            except BrokerSessionChanged:
+                status = "session-changed"
+            except Exception as exc:
+                error = str(exc)[:1000]
+            finally:
+                if broker is not None:
+                    broker.close()
+            pending.put((None, (
+                "snapshot-ready", identity, status, payload, error,
+                time.perf_counter() - started,
+            ), None))
 
     def collect_unused():
         used = {key for mapping in references.values() for key in mapping.values()}
@@ -462,6 +492,9 @@ def run_local_inference_owner(directory: Path) -> int:
         last_memory_signature = signature
         last_metric_at = now
 
+    for index in range(2):
+        threading.Thread(target=fetch_snapshots, daemon=True,
+                         name=f"bees-inference-snapshot-{index}").start()
     threading.Thread(target=accept, daemon=True, name="bees-local-inference-listener").start()
     atomic_write_text(directory / "ready", "ready\n", encoding="ascii")
     print("[Bees local inference] Shared GPU owner ready.", flush=True)
@@ -491,6 +524,25 @@ def run_local_inference_owner(directory: Path) -> int:
             for owner, message, result in items:
                 try:
                     command = message[0]
+                    if command == "snapshot-ready":
+                        _, identity, status, payload, error, seconds = message
+                        waiters = snapshot_waiters.pop(identity, ())
+                        total_snapshot_fetch_seconds += seconds
+                        if status == "ready" and error is None:
+                            total_snapshot_fetches += 1
+                        for waiting_owner, binding, waiting_result in waiters:
+                            if error is not None:
+                                respond(waiting_result, error=error)
+                            elif status != "ready":
+                                respond(waiting_result, {"status": status})
+                            else:
+                                # Only the GPU owner may instantiate/load a
+                                # model. Every waiter still checks its exact
+                                # version and optional transport digest.
+                                items.append((waiting_owner, (
+                                    "bind-ready", binding, payload,
+                                ), waiting_result))
+                        continue
                     if command == "stats":
                         respond(result, statistics(time.monotonic()))
                         continue
@@ -499,8 +551,11 @@ def run_local_inference_owner(directory: Path) -> int:
                         collect_unused()
                         respond(result)
                         continue
-                    if command in ("register", "bind"):
-                        binding = command == "bind"
+                    if command in ("register", "bind", "bind-ready"):
+                        binding = command != "register"
+                        fetched = command == "bind-ready"
+                        if fetched:
+                            _, message, payload = message
                         if binding:
                             _, generation, spec, options, seed, broker_address, digest = message
                             session_id, behavior, version = generation
@@ -525,20 +580,21 @@ def run_local_inference_owner(directory: Path) -> int:
                                         total_refusals += 1
                                         respond(result, {"status": "retry"})
                                         continue
-                            broker = BrokerClient(host, port, token)
-                            fetch_started = time.perf_counter()
-                            try:
-                                payload = broker.policy(session_id, behavior, -1)
-                                total_snapshot_fetches += 1
-                            except BrokerUnavailable:
-                                respond(result, {"status": "unavailable"})
+                            if not fetched:
+                                identity = (tuple(broker_address), session_id, behavior)
+                                if identity in snapshot_waiters:
+                                    snapshot_waiters[identity].append((owner, message, result))
+                                else:
+                                    try:
+                                        snapshot_jobs.put_nowait(identity)
+                                    except queue.Full:
+                                        respond(result, {"status": "retry"})
+                                        continue
+                                    snapshot_waiters[identity] = [(owner, message, result)]
+                                # Do not answer until the result is processed.
+                                # The caller stays at its normal policy boundary
+                                # without repeated requests or holding the GPU.
                                 continue
-                            except BrokerSessionChanged:
-                                respond(result, {"status": "session-changed"})
-                                continue
-                            finally:
-                                broker.close()
-                                total_snapshot_fetch_seconds += time.perf_counter() - fetch_started
                             if (payload is None or payload.get("_bees_wire_version") != version or
                                     (digest is not None and payload.get("_bees_wire_sha256") != digest)):
                                 respond(result, {"status": "retry"})
