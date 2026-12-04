@@ -187,6 +187,28 @@ if _PACKED_ATTENTION_TRITON:
     import triton.language as tl
 
     @triton.jit(do_not_specialize=["ROWS"])
+    def _fixed_normalize_forward(X, Mean, Variance, Steps, Out, ROWS,
+                                 WIDTH: tl.constexpr, X0: tl.constexpr, X1: tl.constexpr,
+                                 FIRST_END: tl.constexpr, SECOND_END: tl.constexpr,
+                                 SECOND_SKIP: tl.constexpr, THIRD_SKIP: tl.constexpr,
+                                 COMPACT: tl.constexpr, BLOCK: tl.constexpr):
+        i = tl.program_id(0)*BLOCK + tl.arange(0,BLOCK)
+        row, col = i//WIDTH, i%WIDTH
+        valid = row<ROWS
+        # The fixed ranges are three contiguous spans: self/capability,
+        # objective through episode progress, and the reserved tail.
+        feature = tl.where(col<FIRST_END,col,
+                           tl.where(col<SECOND_END,col+SECOND_SKIP,col+THIRD_SKIP))
+        xcol = col if COMPACT else feature
+        x = tl.load(X+row*X0+xcol*X1,valid,0.0)
+        mean = tl.load(Mean+feature)
+        variance = tl.load(Variance+feature)
+        steps = tl.load(Steps).to(tl.float32)
+        divisor = tl.sqrt(variance/steps)
+        value = (x-mean)/divisor
+        tl.store(Out+i,tl.clamp(value,-5.0,5.0),valid)
+
+    @triton.jit(do_not_specialize=["ROWS"])
     def _layernorm_silu_forward(X, W, B, Y, Mean, Rstd, ROWS,
                                 WIDTH: tl.constexpr, F: tl.constexpr,
                                 R: tl.constexpr, EPS: tl.constexpr):
@@ -890,7 +912,7 @@ class _LearnerMLP(nn.Sequential):
                 and self[0].in_features==values.shape[-1]
                 and 0<self[0].in_features<=32
                 and self[0].out_features==self[2].in_features==self[2].out_features
-                and self[0].out_features in (32,48,64)
+                and self[0].out_features in (16,32,48,64)
                 and values.numel()//values.shape[-1]>=256
                 and self[1].negative_slope>0 and self[3].negative_slope>0
                 and _learner_bf16_supported(values.device)):
@@ -1407,6 +1429,30 @@ class BeesStructuredObservationEncoder(nn.Module):
             if compact is not None:
                 return torch.split(compact, sizes, dim=1)
             return tuple(raw[:, start : start + size] for start, size in ranges)
+
+        values = raw if compact is None else compact
+        if (_PACKED_ATTENTION_TRITON and values.device.type == "cuda"
+                and values.dtype == torch.float32 and values.ndim == 2
+                and values.shape[0] >= 64 and not torch.onnx.is_in_onnx_export()
+                and not values.requires_grad
+                and all(t.device == values.device and t.is_contiguous() and not t.requires_grad
+                        for t in (normalizer.running_mean,normalizer.running_variance,
+                                  normalizer.normalization_steps))
+                and normalizer.running_mean.dtype == normalizer.running_variance.dtype == torch.float32
+                and normalizer.normalization_steps.numel() == 1):
+            width = sum(sizes)
+            first_end = SELF_SIZE + CAPABILITY_SIZE
+            second_end = first_end + OBJECTIVE_SIZE + NAVIGATION_SIZE + EXPLORATION_SIZE + 1
+            normalized = values.new_empty((values.shape[0],width))
+            with torch.cuda.device(values.device):
+                _fixed_normalize_forward[(triton.cdiv(normalized.numel(),256),)](
+                    values,normalizer.running_mean,normalizer.running_variance,
+                    normalizer.normalization_steps,normalized,values.shape[0],
+                    width,*values.stride(),first_end,second_end,
+                    OBJECTIVE_START-first_end,RESERVED_START-second_end,
+                    compact is not None,256,num_warps=4,enable_fp_fusion=False)
+            record_kernel_dispatch("fused_fixed_normalize",values.device)
+            return torch.split(normalized,sizes,dim=1)
 
         packed = compact if compact is not None else torch.cat(
             [raw[:, start : start + size] for start, size in ranges],
