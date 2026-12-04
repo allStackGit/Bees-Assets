@@ -1203,6 +1203,9 @@ class ElasticWanBroker(base.WanActorBroker):
         # after the broker has selected this policy-current batch. Manual callers
         # without a serialized stream keep the original in-process behavior.
         if serialized_payload is not None:
+            # The wire pickle includes every real groupmate, action and
+            # trajectory field, unlike the focal-observation estimate.
+            item["estimated_bytes"] = max(estimated_bytes,len(serialized_payload))
             item["serialized_payload"] = serialized_payload
         else:
             item["trajectories"] = trajectories
@@ -1448,9 +1451,16 @@ class ElasticWanBroker(base.WanActorBroker):
                     break
 
             chosen_ordinals = {ordinal for ordinal, _batch in chosen}
-            for ordinal, batch in candidates:
-                if ordinal not in chosen_ordinals:
-                    self._trajectory_batches.put_nowait(batch)
+            remaining = [batch for ordinal,batch in candidates
+                         if ordinal not in chosen_ordinals]
+            if remaining:
+                # Return the unselected prefix ahead of unscanned arrivals,
+                # preserving per-actor order and avoiding repeated queue locks.
+                # Elastic producers hold the same outer condition.
+                incoming = self._trajectory_batches
+                with incoming.not_empty:
+                    incoming.queue.extendleft(reversed(remaining))
+                    incoming.not_empty.notify_all()
 
             if chosen:
                 last_actor_id = int(chosen[-1][1]["actor_id"])
@@ -1547,6 +1557,19 @@ class ElasticWanBroker(base.WanActorBroker):
             if step >= self._trainer_step:
                 self._trainer_step = int(step)
         self.diagnostics.observe_trainer_step(step)
+
+    def observe_learner_advance(self, starting_policy_epoch, step, busy_seconds,
+                                pipeline, learning_team=None):
+        """One coherent, learner-owned progress report per controller advance."""
+        with self._condition:
+            if learning_team is not None:
+                self.observe_learning_team(learning_team)
+            self.complete_policy_cycle(starting_policy_epoch)
+            if step is not None:
+                self.observe_trainer_step(step)
+            self.observe_optimizer_busy_seconds(busy_seconds)
+            self.observe_pipeline(pipeline)
+        self.report_capacity()
 
     def observe_optimizer_busy_seconds(self, seconds: float) -> None:
         try:
