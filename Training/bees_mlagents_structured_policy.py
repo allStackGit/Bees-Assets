@@ -693,6 +693,34 @@ class _LearnerMLP(nn.Sequential):
     def forward(self, values):
         if (_LEARNER_BF16 and values.device.type == "cuda"
                 and torch.is_grad_enabled() and not torch.onnx.is_in_onnx_export()):
+            if (len(self) == 4 and type(self[0]) is nn.Linear
+                    and type(self[1]) is nn.LeakyReLU
+                    and type(self[2]) is nn.Linear and type(self[3]) is nn.LeakyReLU
+                    and self[2].weight.dtype == torch.float32
+                    and self[2].in_features == self[0].out_features
+                    and self[2].in_features >= 32 and self[2].out_features >= 32
+                    and self[2].in_features % 8 == self[2].out_features % 8 == 0
+                    and _learner_bf16_eligible(values, self[0].weight)):
+                # Both projections are matrix-unit eligible. Keep the
+                # intermediate activation in BF16, avoiding a full FP32
+                # expansion and another cast before the second GEMM.
+                # The final nonlinearity and all external interfaces stay
+                # FP32; both master weights still receive FP32 gradients.
+                import torch.nn.functional as F
+                first, second = self[0], self[2]
+                padding = (-first.in_features) % 8
+                with torch.autocast(device_type="cuda", dtype=torch.bfloat16,
+                                    cache_enabled=False):
+                    if padding:
+                        x = F.pad(values.to(torch.bfloat16), (0, padding))
+                        weight = F.pad(first.weight.to(torch.bfloat16), (0, padding))
+                    else:
+                        x, weight = values, first.weight
+                    hidden = F.leaky_relu(F.linear(x, weight, first.bias),
+                                          negative_slope=self[1].negative_slope)
+                    output = F.linear(hidden, second.weight, second.bias)
+                record_kernel_dispatch("bf16_mlp", values.device)
+                return self[3](output.float())
             return _learner_sequence(self, values)
         return super().forward(values)
 
