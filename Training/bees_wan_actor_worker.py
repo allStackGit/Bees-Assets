@@ -1607,8 +1607,9 @@ def _remap_completed_steps(manager: Any, steps: Sequence[Any], worker_offset: in
     return mapped
 
 
-def _drain_inflight_without_training(manager: Any, worker_offset: int, timeout_seconds: float) -> None:
-    """Advance pending old-policy actions to current observations without keeping their experience."""
+def _drain_inflight_without_training(manager: Any, worker_offset: int, timeout_seconds: float,
+                                     *, retain_completed=False):
+    """Drain old actions; optionally process them before changing policy identity."""
     from mlagents.trainers.subprocess_env_manager import EnvironmentCommand
 
     deadline = time.monotonic() + timeout_seconds
@@ -1632,7 +1633,11 @@ def _drain_inflight_without_training(manager: Any, worker_offset: int, timeout_s
             responses.append(response)
     if responses:
         completed = manager._postprocess_steps(responses)
-        _remap_completed_steps(manager, completed, worker_offset)
+        mapped = _remap_completed_steps(manager, completed, worker_offset)
+        if retain_completed:
+            manager.process_steps(mapped)
+            return len(mapped)
+    return 0
 
 
 def _clear_partial_trajectories(manager: Any) -> None:
@@ -1714,6 +1719,9 @@ class ActorSession:
         self.control_epoch = 0
         self.policy_epoch = -1
         self.policy_versions: Dict[str, int] = {}
+        self._prefetched_policies = {}
+        self._prefetch_lock = threading.Lock()
+        self._prefetched_policy_count = 0
         self.templates: Dict[str, Any] = {}
         self._behavior_specs: Dict[str, Any] = {}
         self.manager = None
@@ -1935,6 +1943,7 @@ class ActorSession:
                 "upload_inflight_requests": upload_inflight,
                 "upload_workers": getattr(self, "upload_workers", 1),
                 "worker_diagnostics_enabled": self._rollout_profiler.enabled,
+                "prefetched_policy_activations_total": self._prefetched_policy_count,
                 "accepted_upload_requests_total": getattr(self, "_accepted_upload_requests_total", 0),
                 "coalesced_upload_batches_total": getattr(self, "_coalesced_upload_batches_total", 0),
             }
@@ -2339,6 +2348,32 @@ class ActorSession:
             path.write_bytes(model_bytes)
         return path
 
+    def _prefetch_policy_cohort(self, state):
+        """Watcher-owned network work; never mutate the live inference model."""
+        if (self._local_inference is not None or self._stale.is_set()
+                or self.session.get("max_policy_lag",0)<=0
+                or state.get("control_epoch")!=self.control_epoch):
+            return
+        versions=state.get("policy_versions")
+        if not isinstance(versions,Mapping) or set(versions)!=set(self.policy_versions):
+            return
+        if any(type(version) is not int or not 0<=version-self.policy_versions[name]<=self.session["max_policy_lag"]
+               for name,version in versions.items()):
+            return
+        for name,version in versions.items():
+            if self.stop.is_set() or self._upload_stop.is_set() or self._stale.is_set():
+                return
+            if version==self.policy_versions.get(name):
+                continue
+            with self._prefetch_lock:
+                cached=self._prefetched_policies.get(name)
+            if cached is not None and cached.get("_bees_wire_version")==version:
+                continue
+            payload=self.client.policy(self.session_id,name,-1)
+            if payload is not None:
+                with self._prefetch_lock:
+                    self._prefetched_policies[name]=payload
+
     def _apply_policy(self, behavior: str, version: int) -> bool:
         template = self.templates.get(behavior)
         if template is None:
@@ -2376,7 +2411,12 @@ class ActorSession:
                 return True
             if status != "cpu-only":
                 raise RuntimeError("Invalid local inference binding response.")
-        payload = self.client.policy(self.session_id, behavior, -1)
+        with self._prefetch_lock:
+            payload=self._prefetched_policies.pop(behavior,None)
+        if payload is None or payload.get("_bees_wire_version")!=version:
+            payload = self.client.policy(self.session_id, behavior, -1)
+        else:
+            self._prefetched_policy_count += 1
         if payload is None:
             raise RuntimeError(f"Central WAN policy {behavior} unexpectedly returned no payload")
         if payload.get("_bees_wire_version") != version:
@@ -2484,11 +2524,17 @@ class ActorSession:
 
         # Finish already-issued old-policy environment actions so local Unity state is current, but do
         # not add those transitions to a new trajectory. Then discard only unfinished trajectory pieces.
-        _drain_inflight_without_training(
+        retain_completed = (not control_changed and self.session.get("max_policy_lag",0)>0)
+        completed = _drain_inflight_without_training(
             self.manager,
             self.worker_offset,
             max(1.0, float(self.central_run_options.env_settings.timeout_wait)),
+            retain_completed=retain_completed,
         )
+        if retain_completed:
+            with self._throughput_lock:
+                self._completed_unity_steps_total += completed
+            self._queue_completed_trajectories()
         _clear_partial_trajectories(self.manager)
         # Completed upload cohorts already carry immutable policy versions.
         # In elastic mode a policy-only publication does not invalidate a
@@ -2769,6 +2815,37 @@ class ActorSession:
                     break
         return trajectories
 
+    def _queue_completed_trajectories(self):
+        collect_started = time.perf_counter()
+        try:
+            trajectories = self._collect_trajectories()
+        finally:
+            self._rollout_profiler.observe(
+                "trajectory_collection", time.perf_counter() - collect_started
+            )
+        trajectories, ghost_steps, learning_team_epoch = self._prepare_upload_trajectories(
+            trajectories
+        )
+        if trajectories or ghost_steps:
+            # One actor generally emits one compact cohort batch. The 256-trajectory ceiling can
+            # represent 32 environments with up to eight policy agents each (e.g. 4v4) while the
+            # bounded queue still provides backpressure when Exeter is saturated.
+            # A ghost-only upload is a tiny accounting message: it never
+            # carries the opponent's large observations or action buffers.
+            for start in range(0, max(1, len(trajectories)), MAX_TRAJECTORIES_PER_UPLOAD):
+                payload = {
+                    "session_id": self.session_id,
+                    "actor_id": self.actor_id,
+                    "control_epoch": self.control_epoch,
+                    "policy_versions": dict(self.policy_versions),
+                    "trajectories": trajectories[start : start + MAX_TRAJECTORIES_PER_UPLOAD],
+                }
+                if learning_team_epoch is not None:
+                    payload["learning_team_epoch"] = learning_team_epoch
+                    payload["ghost_steps"] = ghost_steps if start == 0 else 0
+                if not self._enqueue_upload(payload):
+                    break
+
     def run(self) -> None:
         while not self.stop.is_set():
             self._raise_thread_error()
@@ -2808,35 +2885,11 @@ class ActorSession:
                     "trajectory_processing", time.perf_counter() - process_started
                 )
             self._report_runtime_progress()
-            collect_started = time.perf_counter()
-            try:
-                trajectories = self._collect_trajectories()
-            finally:
-                self._rollout_profiler.observe(
-                    "trajectory_collection", time.perf_counter() - collect_started
-                )
-            trajectories, ghost_steps, learning_team_epoch = self._prepare_upload_trajectories(
-                trajectories
-            )
-            if trajectories or ghost_steps:
-                # One actor generally emits one compact cohort batch. The 256-trajectory ceiling can
-                # represent 32 environments with up to eight policy agents each (e.g. 4v4) while the
-                # bounded queue still provides backpressure when Exeter is saturated.
-                # A ghost-only upload is a tiny accounting message: it never
-                # carries the opponent's large observations or action buffers.
-                for start in range(0, max(1, len(trajectories)), MAX_TRAJECTORIES_PER_UPLOAD):
-                    payload = {
-                        "session_id": self.session_id,
-                        "actor_id": self.actor_id,
-                        "control_epoch": self.control_epoch,
-                        "policy_versions": dict(self.policy_versions),
-                        "trajectories": trajectories[start : start + MAX_TRAJECTORIES_PER_UPLOAD],
-                    }
-                    if learning_team_epoch is not None:
-                        payload["learning_team_epoch"] = learning_team_epoch
-                        payload["ghost_steps"] = ghost_steps if start == 0 else 0
-                    if not self._enqueue_upload(payload):
-                        break
+            # Issue the next actions before upload backpressure can stall
+            # the rollout thread. No new work after an observed epoch change.
+            if not (self._state_changed.is_set() or self._stale.is_set() or self._session_changed.is_set()):
+                self.manager._queue_steps()
+            self._queue_completed_trajectories()
             self._rollout_profiler.maybe_report()
             self._reconcile_env_count()
 
