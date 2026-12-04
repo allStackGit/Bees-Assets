@@ -5,6 +5,7 @@ cohort during retries or choose raw on an unmeasured slow link.
 """
 from __future__ import annotations
 
+import json
 import math
 import pickle
 import struct
@@ -13,6 +14,100 @@ from typing import Any, NamedTuple
 
 
 HYBRID_SELF_PLAY_FLAG = "--bees-hybrid-self-play-latest-ratio"
+CURRICULUM_FLAG = "--rl-curriculum-json="
+CURRICULUM_STAGE_PARAMETER = "bees_curriculum_stage"
+
+
+def validate_curriculum(plan, max_steps=None):
+    """Validate the resolved, immutable plan received from the native Hub."""
+    if not isinstance(plan, dict) or set(plan) != {"total_steps", "stages"}:
+        raise ValueError("Invalid resolved Bees curriculum.")
+    stages = plan["stages"]
+    if not isinstance(stages, list) or not 1 <= len(stages) <= 64:
+        raise ValueError("Invalid Bees curriculum stage count.")
+    total = 0
+    for index, stage in enumerate(stages, 1):
+        if not isinstance(stage, dict) or set(stage) != {
+            "index", "name", "steps", "start_step", "end_step",
+            "environment_args", "replay_stages", "replay_fraction",
+        }:
+            raise ValueError("Invalid resolved Bees curriculum stage.")
+        if (type(stage["index"]) is not int or stage["index"] != index
+                or not isinstance(stage["name"], str) or not stage["name"].strip()
+                or len(stage["name"]) > 100
+                or type(stage["steps"]) is not int or stage["steps"] < 1000
+                or type(stage["start_step"]) is not int or stage["start_step"] != total
+                or type(stage["end_step"]) is not int
+                or stage["end_step"] != total + stage["steps"]):
+            raise ValueError("Invalid Bees curriculum learning-step interval.")
+        total = stage["end_step"]
+        args = stage["environment_args"]
+        earlier = stage["replay_stages"]
+        fraction = stage["replay_fraction"]
+        if (not isinstance(args, list) or len(args) > 32 or any(
+                not isinstance(arg, str) or not arg.startswith("--rl-")
+                or arg.startswith(CURRICULUM_FLAG) or len(arg) > 256
+                or any(ch in arg for ch in "\r\n\x00") for arg in args)
+                or not isinstance(earlier, list)
+                or any(type(n) is not int or not 1 <= n < index for n in earlier)
+                or len(earlier) != len(set(earlier))
+                or type(fraction) not in (float, int) or not 0 <= fraction < 1
+                or (not earlier and fraction != 0)):
+            raise ValueError("Invalid Bees curriculum environment or replay selection.")
+    if (type(plan["total_steps"]) is not int or total != plan["total_steps"]
+            or total > 100000000000 or (max_steps is not None and total != max_steps)):
+        raise ValueError("Invalid Bees curriculum total.")
+    return plan
+
+
+def curriculum_stage_at(plan, step):
+    for stage in plan["stages"]:
+        if step < stage["end_step"]:
+            return stage["index"]
+    return len(plan["stages"])
+
+
+def encode_curriculum_argument(plan, seed, initial_step):
+    validate_curriculum(plan)
+    payload = {"seed": seed, "initial_stage": curriculum_stage_at(plan, initial_step),
+               "total_steps": plan["total_steps"], "stages": plan["stages"]}
+    return _encode_curriculum_payload(payload)
+
+
+def _encode_curriculum_payload(payload):
+    encoded = CURRICULUM_FLAG + json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
+    if len(encoded) > 20000:
+        raise ValueError("Resolved Bees curriculum exceeds the portable command-line budget.")
+    return encoded
+
+
+def curriculum_from_options(run_options):
+    args = getattr(getattr(run_options, "env_settings", None), "env_args", None) or []
+    matches = [arg for arg in args if arg.startswith(CURRICULUM_FLAG)]
+    if not matches:
+        return None
+    if len(matches) != 1:
+        raise ValueError("Duplicate Bees curriculum argument.")
+    payload = json.loads(matches[0][len(CURRICULUM_FLAG):])
+    if not isinstance(payload, dict) or set(payload) != {"seed", "initial_stage", "total_steps", "stages"}:
+        raise ValueError("Invalid Bees curriculum payload.")
+    validate_curriculum({key: payload[key] for key in ("total_steps", "stages")})
+    if (type(payload["seed"]) is not int or not 0 <= payload["seed"] <= 2147483647
+            or type(payload["initial_stage"]) is not int
+            or not 1 <= payload["initial_stage"] <= len(payload["stages"])):
+        raise ValueError("Invalid initial Bees curriculum stage or seed.")
+    return payload
+
+
+def curriculum_actor_args(run_options, stage):
+    plan = curriculum_from_options(run_options)
+    if plan is None:
+        return run_options.env_settings.env_args
+    if type(stage) is not int or not plan["initial_stage"] <= stage <= len(plan["stages"]):
+        raise ValueError("Invalid learner-owned actor curriculum stage.")
+    plan["initial_stage"] = stage
+    return [_encode_curriculum_payload(plan) if arg.startswith(CURRICULUM_FLAG) else arg
+            for arg in run_options.env_settings.env_args]
 
 
 def hybrid_self_play_ratio(run_options):

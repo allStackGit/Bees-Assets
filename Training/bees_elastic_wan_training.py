@@ -507,6 +507,11 @@ class ElasticWanBroker(base.WanActorBroker):
         self.max_policy_lag = int(max_policy_lag)
         from bees_wan_transport import hybrid_self_play_ratio
         self._hybrid_self_play_ratio = hybrid_self_play_ratio(run_options)
+        from bees_wan_transport import curriculum_from_options
+        self._curriculum = curriculum_from_options(run_options)
+        self._curriculum_stage = self._curriculum["initial_stage"] if self._curriculum else None
+        if self._curriculum and (not self.threaded_mode or self.local_envs):
+            raise ValueError("Bees curriculum requires the isolated threaded collector pipeline.")
         if self._hybrid_self_play_ratio is not None and (not self.threaded_mode or self.local_envs):
             raise ValueError("Hybrid self-play requires the isolated threaded collector pipeline.")
         self._policy_cycle = 0
@@ -616,6 +621,7 @@ class ElasticWanBroker(base.WanActorBroker):
             "run_id": str(self.run_options.checkpoint_settings.run_id),
             "release_identity": dict(self.release_identity),
             "run_options": self.run_options,
+            "curriculum_stage": self._curriculum_stage,
             "threaded_training": self.threaded_mode,
             "max_policy_lag": self.max_policy_lag,
             "worker_diagnostics": self.options.worker_diagnostics,
@@ -925,6 +931,7 @@ class ElasticWanBroker(base.WanActorBroker):
             initial_topology = self._topology_epoch
             initial_optimizer_busy = self._optimizer_busy_seconds_total
             initial_learning_team_epoch = self._learning_team_epoch
+            initial_curriculum_stage = self._curriculum_stage
             while (
                 not self._closed
                 and policy_epoch == self._policy_epoch
@@ -932,6 +939,7 @@ class ElasticWanBroker(base.WanActorBroker):
                 and initial_topology == self._topology_epoch
                 and initial_optimizer_busy == self._optimizer_busy_seconds_total
                 and initial_learning_team_epoch == self._learning_team_epoch
+                and initial_curriculum_stage == self._curriculum_stage
                 and wait_seconds > 0
             ):
                 remaining = deadline - time.monotonic()
@@ -959,6 +967,7 @@ class ElasticWanBroker(base.WanActorBroker):
                 "policy_cycle": self._policy_cycle,
                 "learning_team": self._learning_team_id,
                 "learning_team_epoch": self._learning_team_epoch,
+                "curriculum_stage": self._curriculum_stage,
                 "control_epoch": self._control_epoch,
                 "topology_epoch": self._topology_epoch,
                 "policy_versions": self._policy_versions_locked(),
@@ -1998,6 +2007,12 @@ class ElasticWanBroker(base.WanActorBroker):
         with self._condition:
             if step >= self._trainer_step:
                 self._trainer_step = int(step)
+                if self._curriculum:
+                    from bees_wan_transport import curriculum_stage_at
+                    stage = max(self._curriculum_stage, curriculum_stage_at(self._curriculum, step))
+                    if stage != self._curriculum_stage:
+                        self._curriculum_stage = stage
+                        self._condition.notify_all()
         self.diagnostics.observe_trainer_step(step)
 
     def observe_learner_advance(self, starting_policy_epoch, step, busy_seconds,

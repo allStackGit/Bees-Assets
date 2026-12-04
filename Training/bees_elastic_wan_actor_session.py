@@ -63,6 +63,9 @@ class ElasticActorSession(worker.ActorSession):
         self._pending_topology_state = None
         self._learning_team_id = None
         self._learning_team_epoch = -1
+        from bees_wan_transport import curriculum_from_options
+        self._curriculum = curriculum_from_options(self.central_run_options)
+        self._curriculum_stage = None
         self.policy_cycle = -1
         self.learner_step = -1
         self.optimizer_busy_seconds_total = None
@@ -1026,6 +1029,24 @@ class ElasticActorSession(worker.ActorSession):
         )
         self._apply_live_rollout_horizons(state)
         self._apply_central_throughput(state)
+        if self._curriculum is not None:
+            from bees_wan_transport import CURRICULUM_STAGE_PARAMETER
+            from mlagents.trainers.settings import ConstantSettings
+            stage = state.get("curriculum_stage")
+            if (type(stage) is not int or not self._curriculum["initial_stage"] <= stage <= len(self._curriculum["stages"])
+                    or (self._curriculum_stage is not None and stage < self._curriculum_stage)):
+                raise RuntimeError("Invalid learner-owned Bees curriculum stage.")
+            existing = dict(self.manager.env_parameters or {})
+            if (stage != self._curriculum_stage
+                    or getattr(existing.get(CURRICULUM_STAGE_PARAMETER), "value", None) != stage):
+                # Only new battles use this parameter. Keep in-flight team returns.
+                if self._pending_scale_up is not None:
+                    self._cancel_pending_scale_up()
+                existing[CURRICULUM_STAGE_PARAMETER] = ConstantSettings(value=float(stage))
+                self.manager.set_env_parameters(existing)
+                self._current_env_config = existing
+                self._curriculum_stage = stage
+                print(f"[Bees WAN actor] curriculum stage={stage}; applies to new battles.", flush=True)
         learning_team = state.get("learning_team")
         learning_epoch = state.get("learning_team_epoch")
         if (
@@ -1772,6 +1793,7 @@ class ElasticActorSession(worker.ActorSession):
                     int(state.get("policy_epoch", -1)) != self.policy_epoch
                     or remote_control_epoch != self.control_epoch
                     or int(state.get("learning_team_epoch", -1)) != self._learning_team_epoch
+                    or (self._curriculum is not None and state.get("curriculum_stage") != self._curriculum_stage)
                 )
                 if not changed and int(state.get("topology_epoch",-1))>self.topology_epoch:
                     self._pending_topology_state=state

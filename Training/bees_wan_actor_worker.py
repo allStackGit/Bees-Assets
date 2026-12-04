@@ -2393,6 +2393,10 @@ class ActorSession:
 
     def _remote_run_options(self) -> Any:
         options = copy.deepcopy(self.central_run_options)
+        from bees_wan_transport import curriculum_from_options, curriculum_actor_args
+        if curriculum_from_options(options) is not None:
+            options.env_settings.env_args = curriculum_actor_args(
+                options, self.session.get("curriculum_stage"))
         options.env_settings.env_path = str(self.env_path)
         options.env_settings.base_port = self.local_base_port
         options.env_settings.num_envs = self.env_count
