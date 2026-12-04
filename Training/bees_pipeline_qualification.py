@@ -791,7 +791,7 @@ def live_pipeline(root, job, options, behavior, specs, policies, records,
                 shutil.rmtree(directory,ignore_errors=True)
 
 
-def adaptive_lifecycle(job, seconds):
+def adaptive_lifecycle(job, seconds, target_sps=None):
     """Exercise actual learner, policy publication and capacity control together.
 
     Run inside an exclusive, disposable training container/cgroup with the
@@ -857,6 +857,7 @@ def adaptive_lifecycle(job, seconds):
             "cpu_quota":scratch["cpu_quota"], "expected_gpu_pci":scratch["expected_gpu_pci"],
             "scope":"local disposable production supervisor",
             "learner_kernel_requests": learner_kernel_requests(),
+            "target_first_epoch_sps": target_sps,
             "remote_actors":0, "evaluation_enabled":False}), flush=True)
         process = subprocess.Popen(command, env=env, start_new_session=True)
         owner = psutil.Process(process.pid)
@@ -1028,6 +1029,14 @@ def adaptive_lifecycle(job, seconds):
                                             "seconds":span,"updates":update_delta,
                                             "measured_rate":delta/span,"search_rate":expected_rate,
                                             "rate_ratio":delta/span/expected_rate}
+                                        # Use the same completion window for row throughput
+                                        # and the chosen production operating point.
+                                        for field in ("buffer_experiences", "first_epoch_rows",
+                                                      "optimizer_rows"):
+                                            name = "total_" + field
+                                            if name in last_ppo and name in confirmation_baseline:
+                                                confirmation[field+"_per_second"] = (
+                                                    last_ppo[name]-confirmation_baseline[name])/span
                                         latest_confirmation=confirmation
                         else:
                             confirmation_key=confirmation_baseline=confirmation=None
@@ -1119,6 +1128,33 @@ def adaptive_lifecycle(job, seconds):
             delta["agents_per_batch"] = delta["agents"]/delta["batches"] if delta["batches"] else None
             delta["requests_per_batch"] = delta["requests"]/delta["batches"] if delta["batches"] else None
             inference_deltas[name] = delta
+        optimizer_deltas = {key:last_ppo["total_"+key]-first_ppo["total_"+key]
+                            for key in ("buffer_experiences","first_epoch_rows","optimizer_rows",
+                                        "graph_full_captures","graph_full_replays",
+                                        "graph_adam_captures","graph_adam_replays",
+                                        "graph_layout_skips","graph_memory_skips",
+                                        "dual_graph_captures","dual_graph_replays")
+                            if "total_"+key in first_ppo and "total_"+key in last_ppo}
+        optimizer_rates = {key:optimizer_deltas[key]/elapsed
+                           for key in ("buffer_experiences","first_epoch_rows","optimizer_rows")
+                           if elapsed>0 and key in optimizer_deltas}
+        # Broker and inference samples have independent clocks/windows.
+        # Do not divide these counters by the learner completion span.
+        broker_rates = {}
+        if first_broker is not None and last_broker is not None:
+            span = (last_broker["reported_at_unix_ms"]-
+                    first_broker["reported_at_unix_ms"])/1000
+            if span>0:
+                broker_rates = {key:value/span for key,value in broker_deltas.items()
+                                if key.endswith("_steps_total")}
+        for name,delta in inference_deltas.items():
+            first,last = first_inference[name],last_inference[name]
+            span = last["sampled_monotonic"]-first["sampled_monotonic"]
+            if span>0 and "agents" in delta:
+                delta["agents_per_second"] = delta["agents"]/span
+                delta["observed_seconds"] = span
+        target_rate = (confirmation or {}).get("first_epoch_rows_per_second")
+        target_met = None if target_sps is None or target_rate is None else target_rate>=target_sps
         expected = scratch["expected_gpu_pci"] if scratch["device"]=="cuda" else []
         expected = expected if isinstance(expected,list) else [expected]
         gpu_telemetry_complete = all(set(expected)==set(sample["gpus"]) for sample in samples)
@@ -1130,6 +1166,13 @@ def adaptive_lifecycle(job, seconds):
             "completed_update_delta":updates,
             "completed_minibatch_delta":minibatches,
             "completed_minibatches_per_second":minibatches/elapsed if elapsed>0 else None,
+            "optimizer_counter_deltas":optimizer_deltas,
+            "optimizer_rows_per_second":optimizer_rates,
+            "broker_steps_per_second":broker_rates,
+            "target_first_epoch_sps":target_sps,
+            "target_measured_first_epoch_sps":target_rate,
+            "target_met":target_met,
+            "target_gap_sps":None if target_rate is None or target_sps is None else max(0,target_sps-target_rate),
             "stable_populations":sorted(stable_populations),
             "gpu_routes_seen":sorted(routes),
             "secondary_learner_shares_seen":sorted(learner_shares),
@@ -1161,6 +1204,8 @@ def adaptive_lifecycle(job, seconds):
                 or not report["final_operating_point_confirmed"]
                 or (len(expected)==2 and not report["dual_gpu_optimizer_observed"])):
             raise RuntimeError("Adaptive qualification lacks sustained optimizer, publication, resource or final operating-point evidence.")
+        if target_sps is not None and target_met is not True:
+            raise RuntimeError("Confirmed operating point did not reach the requested first-epoch experience SPS.")
         # A successful run is evidence, not proof of a global throughput maximum.
         return report
 
@@ -1178,7 +1223,11 @@ def main():
                         help="Execute one real update on throwaway weights, never save it.")
     parser.add_argument("--adaptive-seconds", type=int, default=0,
                         help="Run the actual adaptive supervisor in a disposable local lineage for this many seconds after the first completed PPO update.")
+    parser.add_argument("--target-sps", type=int,
+                        help="Require this sustained first-epoch experience rate at the final confirmed adaptive operating point (not repeated PPO row visits).")
     args = parser.parse_args()
+    if args.target_sps is not None and (args.target_sps<=0 or not args.adaptive_seconds):
+        parser.error("--target-sps requires a positive rate and adaptive qualification.")
     if args.adaptive_seconds and (not 300<=args.adaptive_seconds<=14400 or
                                  args.live_populations or args.disposable_ppo):
         parser.error("Adaptive qualification requires 300–14400 seconds and is a separate mode.")
@@ -1196,7 +1245,7 @@ def main():
             os.environ.pop(key)
     job = json.loads(args.job.read_text(encoding="utf-8"))
     if args.adaptive_seconds:
-        adaptive_lifecycle(job,args.adaptive_seconds)
+        adaptive_lifecycle(job,args.adaptive_seconds,args.target_sps)
         return 0
     selectors = gpu_selectors(job) if args.live_populations and job["device"]=="cuda" else []
     if args.disposable_ppo and job["device"]!="cuda":
