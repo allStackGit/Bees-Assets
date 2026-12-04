@@ -585,6 +585,13 @@ class ElasticActorSession(worker.ActorSession):
         )
         return True
 
+    def _allow_early_dispatch(self):
+        return (self._desired_env_count()==self.env_count
+                and self._pending_scale_up is None
+                and self._pending_retirement is None
+                and not self._downscale_registration_pending
+                and not self._capacity_registration_pending)
+
     def _reconcile_env_count(self) -> bool:
         if self.manager is None or self._env_target_path is None:
             return False
