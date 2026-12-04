@@ -428,11 +428,11 @@ internal sealed class RlOneVsOneTrainingOptions
             }
             float beeRadius = 0f, humanRadius = 0f;
             foreach (var type in _beeShipTypes)
-                beeRadius = Mathf.Max(beeRadius, RlOneVsOneArenaMapSizeState.GetRotationSafeShipRadius(type));
+                beeRadius = Math.Max(beeRadius, RlOneVsOneArenaMapSizeState.GetRotationSafeShipRadius(type));
             foreach (var type in _humanShipTypes)
-                humanRadius = Mathf.Max(humanRadius, RlOneVsOneArenaMapSizeState.GetRotationSafeShipRadius(type));
+                humanRadius = Math.Max(humanRadius, RlOneVsOneArenaMapSizeState.GetRotationSafeShipRadius(type));
             if (InitialEngagementDistance <= beeRadius + humanRadius ||
-                InitialEngagementDistance >= MapSizeMinimum - 2f * Mathf.Max(beeRadius, humanRadius))
+                InitialEngagementDistance >= MapSizeMinimum - 2f * Math.Max(beeRadius, humanRadius))
             {
                 throw new ArgumentException($"{InitialEngagementDistanceFlag} must allow rotation-safe ship clearance on the smallest configured map.");
             }
