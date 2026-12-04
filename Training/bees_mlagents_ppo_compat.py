@@ -5079,11 +5079,11 @@ def _poca_dual_device_forward(
         raise RuntimeError("Invalid two-device PPO minibatch placement.")
 
     class Shard(torch.nn.Module):
-        def __init__(self):
+        def __init__(self, actor, critic):
             super().__init__()
-            if actions is not None:
-                self.actor = optimizer.policy.actor
-            self.critic = optimizer.critic
+            if actor is not None:
+                self.actor = actor
+            self.critic = critic
 
         def forward(self, observations, action, masks, group, group_actions, actor_plan=None):
             token = set_training_packed_entity_plan(actor_plan, observations[0])
@@ -5091,20 +5091,33 @@ def _poca_dual_device_forward(
                 actor = (self.actor.get_stats(observations, action, masks=masks,
                                               memories=[], sequence_length=1)
                          if action is not None else None)
+                # The tensor-owned plan is also valid for the critic's focal
+                # observation, but never for its unrelated merged group rows.
+                values, _ = self.critic.critic_pass(
+                    [observations] + group, memories=[], sequence_length=1)
+                baselines = None
+                if group_actions is not None:
+                    baselines, _ = self.critic.baseline(
+                        observations, (group, group_actions), memories=[], sequence_length=1)
+                return (None if actor is None else actor["log_probs"],
+                        None if actor is None else actor["entropy"], values, baselines)
             finally:
-                # Focal slot indices cannot describe the critic's merged or
-                # deduplicated group observations.
                 reset_training_packed_entity_plan(token)
-            values, _ = self.critic.critic_pass(
-                [observations] + group, memories=[], sequence_length=1)
-            baselines = None
-            if group_actions is not None:
-                baselines, _ = self.critic.baseline(
-                    observations, (group, group_actions), memories=[], sequence_length=1)
-            return (None if actor is None else actor["log_probs"],
-                    None if actor is None else actor["entropy"], values, baselines)
 
-    shard = Shard()
+    # Reuse both module structures. Their constructors must not close over
+    # a minibatch's actions: that would pin its input tensors indefinitely.
+    import copy
+    actor = optimizer.policy.actor if actions is not None else None
+    replica_key = (id(actor) if actor is not None else None, id(optimizer.critic))
+    replicas = getattr(optimizer, "_bees_secondary_modules", None)
+    if replicas is None:
+        replicas = optimizer._bees_secondary_modules = {}
+    modules = replicas.get(replica_key)
+    if modules is None:
+        shard = Shard(actor, optimizer.critic)
+        memo = {id(t): t for t in (*shard.parameters(), *shard.buffers())}
+        modules = replicas[replica_key] = (shard, copy.deepcopy(shard, memo))
+    shard, replica = modules
     # Both critic passes see the same set of present agents. Advance the
     # shared normalization maximum using the complete logical minibatch,
     # exactly once before either shard evaluates it.
@@ -5244,18 +5257,7 @@ def _poca_dual_device_forward(
         # Never perform that substitution on modules used by the primary shard.
         # Copy module structure once, sharing original tensor objects only as
         # inert placeholders; the actual secondary forward uses fresh replicas.
-        import copy
         from bees_poca_device_exchange import DeviceExchange
-        replica_key = (id(optimizer.policy.actor) if actions is not None else None,
-                       id(optimizer.critic))
-        replicas = getattr(optimizer, "_bees_secondary_modules", None)
-        if replicas is None:
-            replicas = optimizer._bees_secondary_modules = {}
-        replica = replicas.get(replica_key)
-        if replica is None:
-            memo = {id(t): t for t in (*shard.parameters(), *shard.buffers())}
-            replica = copy.deepcopy(shard, memo)
-            replicas[replica_key] = replica
         # Keep per-module training/evaluation mode identical without mutating
         # either model's tensor state.
         for source_module, target_module in zip(shard.modules(), replica.modules()):
@@ -6854,10 +6856,10 @@ def _poca_optimizer_step(optimizer, *, graph_eligible: bool = False) -> None:
         replay_started = time.perf_counter()
         # New autograd gradients are copied to graph-owned buffers only for
         # the active subset; every other parameter retains grad=None.
-        with torch.no_grad():
-            for parameter, buffer in zip(parameters, state["grad_buffers"]):
-                buffer.copy_(parameter.grad)
-                parameter.grad = buffer
+        buffers = state["grad_buffers"]
+        _poca_copy_full_cuda_graph_inputs(buffers, [p.grad for p in parameters])
+        for parameter, buffer in zip(parameters, buffers):
+            parameter.grad = buffer
         state["graph"].replay()
         state["replays"] += 1
         _POCA_TIMING_STATE.graph_replays = int(
@@ -6885,10 +6887,9 @@ def _poca_optimizer_step(optimizer, *, graph_eligible: bool = False) -> None:
     # If capture fails, propagate the error rather than double-stepping.
     capture_started = time.perf_counter()
     grad_buffers = [torch.empty_like(parameter.grad) for parameter in parameters]
-    with torch.no_grad():
-        for parameter, buffer in zip(parameters, grad_buffers):
-            buffer.copy_(parameter.grad)
-            parameter.grad = buffer
+    _poca_copy_full_cuda_graph_inputs(grad_buffers, [p.grad for p in parameters])
+    for parameter, buffer in zip(parameters, grad_buffers):
+        parameter.grad = buffer
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, capture_error_mode="thread_local"):
