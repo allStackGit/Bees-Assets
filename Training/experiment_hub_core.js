@@ -7659,8 +7659,11 @@ class ExperimentHub {
                         return peak>0?peak/job.frozen_parameters.envs:null;
                     }).filter(n=>Number.isFinite(n)&&n>0);
                     const perEnv=observed.length?Math.max(256,Math.ceil(Math.max(...observed)*1.25)):2048;
-                    const cpus=Math.min(64,capacity.cpus);
-                    const envs=Math.min(cpus,Math.floor((ram-2048)/perEnv));
+                    // Reserve the actual available CPU capacity. The actor's
+                    // environment-slot limit is not a CPU-thread limit:
+                    // Unity, inference and transport can all use that lease.
+                    const cpus=capacity.cpus;
+                    const envs=Math.min(64,cpus,Math.floor((ram-2048)/perEnv));
                     if(envs<1)continue;
                     // Reserve real growth headroom, rather than equating a
                     // Unity environment with a permanently occupied CPU.
