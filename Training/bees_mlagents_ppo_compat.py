@@ -2075,25 +2075,17 @@ def _evaluate_poca_trajectory_batch(
                         memories=None,
                         sequence_length=next_buffer.num_experiences,
                     )
+            # Keep the device priority through the final synchronization and
+            # device-to-host copies, not only through kernel submission.
+            return (
+                {name: ModelUtils.to_numpy(value) for name, value in value_estimates.items()},
+                {name: ModelUtils.to_numpy(value) for name, value in baseline_estimates.items()},
+                {name: ModelUtils.to_numpy(value) for name, value in next_value_estimates.items()},
+            )
     finally:
         reset_training_slot_limits(slot_token)
         _POCA_GROUP_BATCH_STATE.valid_rows = None
         _POCA_GROUP_BATCH_STATE.encoded_cache = None
-
-    return (
-        {
-            name: ModelUtils.to_numpy(value)
-            for name, value in value_estimates.items()
-        },
-        {
-            name: ModelUtils.to_numpy(value)
-            for name, value in baseline_estimates.items()
-        },
-        {
-            name: ModelUtils.to_numpy(value)
-            for name, value in next_value_estimates.items()
-        },
-    )
 
 
 def _complete_poca_trajectory(
