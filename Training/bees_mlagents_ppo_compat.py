@@ -7505,6 +7505,106 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                            cache_metrics=cache_metrics)
         return True
 
+    def _sample_poca_gradient_noise(self, update_buffer, tensor_cache, batch_size):
+        """Estimate conditional row-sampling noise at fixed pre-update weights.
+
+        Eight independent, with-replacement draws from the frozen buffer.
+        Extrapolation assumes 1/B variance scaling; inverse-team-size loss
+        weighting and correlated battle trajectories make this approximate.
+        This is not a measure of uncertainty across independent battles.
+        """
+        import numpy as np
+        from mlagents.torch_utils import torch
+        from bees_hub_live_metrics import configured, completed_ppo_work
+
+        if not configured() or tensor_cache is None or self.policy.sequence_length != 1:
+            return None
+        update_index = completed_ppo_work()["completed_ppo_updates"] + 1
+        if (update_index - 1) % 16:
+            return None
+        probe_rows = min(512, batch_size)
+        if probe_rows < 2 or update_buffer.num_experiences < probe_rows:
+            return None
+        draws = 8
+        optimizer = self.optimizer
+        groups = [
+            tuple(p for p in module.parameters() if p.requires_grad)
+            for module in (self.policy.actor, optimizer.critic)
+        ]
+        params = groups[0] + groups[1]
+        if not all(groups) or len({id(p) for p in params}) != len(params):
+            return None
+
+        # Preserve optimizer state, gradient buffers and critic normalization.
+        # Probe time counts toward total update time, not minibatch timings.
+        states = (_POCA_UPDATE_CACHE_STATE, _POCA_TIMING_STATE,
+                  _POCA_GROUP_BATCH_STATE, _POLICY_DIMENSION_MASK_STATE)
+        previous = [state.__dict__.copy() for state in states]
+        rng = np.random.default_rng(update_index)
+        means = [None, None]
+        m2 = [None, None]
+        try:
+            _POCA_TIMING_STATE.__dict__.clear()
+            _POCA_GROUP_BATCH_STATE.freeze_max_agents = True
+            _POCA_UPDATE_CACHE_STATE.cache = tensor_cache
+            _POCA_UPDATE_CACHE_STATE.actor_update = True
+            _POCA_UPDATE_CACHE_STATE.admitted_dual_share = 0
+            _POCA_UPDATE_CACHE_STATE.gradient_noise_probe = params
+            for draw in range(1, draws + 1):
+                _POCA_UPDATE_CACHE_STATE.indices = rng.integers(
+                    0, update_buffer.num_experiences, size=probe_rows,
+                    dtype=np.int64,
+                )
+                _POCA_UPDATE_CACHE_STATE.minibatch = None
+                grads = _masked_poca_update_impl(optimizer, update_buffer, probe_rows)
+                offset = 0
+                with torch.no_grad():
+                    for role, group in enumerate(groups):
+                        vector = torch.cat([
+                            (torch.zeros_like(p) if g is None else g.detach()).reshape(-1).float()
+                            for p, g in zip(group, grads[offset:offset + len(group)])
+                        ])
+                        offset += len(group)
+                        if draw == 1:
+                            means[role] = vector
+                            m2[role] = vector.new_zeros(())
+                        else:
+                            delta = vector - means[role]
+                            means[role].add_(delta, alpha=1.0 / draw)
+                            m2[role].add_(delta.dot(vector - means[role]))
+                del grads
+
+            metrics = {
+                "gradient_noise_sample_update": update_index,
+                "gradient_noise_probe_rows": probe_rows,
+                "gradient_noise_probe_draws": draws,
+                "gradient_noise_minibatch_rows": batch_size,
+            }
+            for role, name in enumerate(("actor", "critic")):
+                variance = (m2[role] / (draws - 1)).clamp_min(0)
+                signal = means[role].dot(means[role]) - variance / draws
+                variance, signal = torch.stack((variance, signal)).cpu().tolist()
+                if not math.isfinite(variance) or not math.isfinite(signal):
+                    metrics[name + "_gradient_signal_resolved"] = 0
+                    continue
+                metrics[name + "_gradient_probe_variance"] = variance
+                metrics[name + "_gradient_signal_squared"] = signal
+                # Unbiased finite-sample signal estimates can be negative.
+                scale = probe_rows * variance / signal if signal > 0 else math.inf
+                resolved = math.isfinite(scale) and scale <= 1e12
+                metrics[name + "_gradient_signal_resolved"] = int(resolved)
+                if resolved:
+                    metrics[name + "_gradient_noise_scale"] = scale
+                    metrics[name + "_gradient_noise_to_signal"] = scale / batch_size
+            return metrics
+        except torch.cuda.OutOfMemoryError:
+            print("[Bees gradient noise] Probe exceeded device memory; sample omitted.", flush=True)
+            return None
+        finally:
+            for state, saved in zip(states, previous):
+                state.__dict__.clear()
+                state.__dict__.update(saved)
+
     def _execute_poca_update(
         self, update_buffer, buffer_length, batch_size, update_started,
         diagnostics_enabled, tensor_cache, materialize_seconds,
@@ -7709,6 +7809,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         hardware_started = time.perf_counter() if diagnostics_enabled else 0.0
         hardware_summary = {}
         try:
+            gradient_noise = _sample_poca_gradient_noise(
+                self, update_buffer, tensor_cache, batch_size,
+            )
             for _epoch_index in range(num_epoch):
                 _POCA_UPDATE_CACHE_STATE.actor_update = True
                 current_batch_size = batch_size
@@ -8206,6 +8309,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             exchange.transferred_bytes,exchange.skipped_bytes,exchange.gradient_transfer_bytes)
         if exchange is not None and self.optimizer.bc_module:
             exchange.invalidate()
+        if gradient_noise is not None:
+            from bees_hub_live_metrics import publish_gradient_noise
+            publish_gradient_noise(gradient_noise)
         return completed_minibatches, {
             "secondary_optimizer_state_transfer_bytes": exchange_end[0]-exchange_start[0],
             "secondary_optimizer_state_skipped_bytes": exchange_end[1]-exchange_start[1],
@@ -8576,6 +8682,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             getattr(_POCA_UPDATE_CACHE_STATE, "actor_update", True)
         )
 
+        gradient_noise_probe = getattr(_POCA_UPDATE_CACHE_STATE, "gradient_noise_probe", None)
+
         started = time.perf_counter()
         decay_lr = self.decay_learning_rate.get_value(self.policy.get_current_step())
         decay_eps = self.decay_epsilon.get_value(self.policy.get_current_step())
@@ -8708,7 +8816,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         )
 
         started = time.perf_counter()
-        ModelUtils.update_learning_rate(self.optimizer, decay_lr)
+        if gradient_noise_probe is None:
+            ModelUtils.update_learning_rate(self.optimizer, decay_lr)
         _poca_record_timing(
             "learning_rate",
             time.perf_counter() - started,
@@ -8716,6 +8825,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
 
         if (
             actor_update
+            and gradient_noise_probe is None
             and not getattr(_POCA_UPDATE_CACHE_STATE, "admitted_dual_share", 0)
             and not getattr(self, "_bees_factorized_poca", False)
             and cached is not None
@@ -8778,7 +8888,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     cached["current_obs"] = current_obs
                     cached["groupmate_obs"] = groupmate_obs
                     cached["observations_deferred"] = False
-        elif actor_update:
+        elif actor_update and gradient_noise_probe is None:
             parallel_forward = _poca_parallel_forward(
                 self,
                 current_obs,
@@ -8883,6 +8993,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             policy_loss = value_loss.detach().new_zeros(())
             loss = 0.5 * (value_loss + 0.5 * baseline_loss)
         _poca_record_timing("losses", time.perf_counter() - started)
+
+        if gradient_noise_probe is not None:
+            # autograd.grad leaves .grad and optimizer state untouched.
+            return torch.autograd.grad(loss, gradient_noise_probe, allow_unused=True)
 
         graph_eligible = bool(
             actor_update

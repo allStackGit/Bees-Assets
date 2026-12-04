@@ -611,6 +611,27 @@ class EventProgress:
         if self.live_sample_at is not None:
             metrics["learner_progress_age_seconds"]={
                 "value":max(0,current-self.live_sample_at),"unit":"seconds"}
+        noise=self._live_sample("gradient-noise-live")
+        if noise is not None:
+            for source in ("gradient_noise_sample_update", "gradient_noise_probe_rows",
+                           "gradient_noise_probe_draws", "gradient_noise_minibatch_rows",
+                           "actor_gradient_signal_resolved", "critic_gradient_signal_resolved"):
+                value=noise.get(source)
+                if type(value) is int:
+                    measurement=measured_metric(float(value),"count")
+                    if measurement is not None:
+                        metrics[source]=measurement
+            for role in ("actor","critic"):
+                for suffix in ("gradient_probe_variance","gradient_signal_squared",
+                               "gradient_noise_scale","gradient_noise_to_signal"):
+                    source=role+"_"+suffix
+                    value=noise.get(source)
+                    if type(value) in (int,float):
+                        measurement=measured_metric(float(value),"scalar")
+                        if measurement is not None:
+                            metrics[source]=measurement
+            metrics["gradient_noise_sample_age_seconds"]={
+                "value":max(0,current-noise["sampled_monotonic"]),"unit":"seconds"}
         ppo=self._live_sample("ppo-live")
         if ppo is not None:
             for source,name,unit in (

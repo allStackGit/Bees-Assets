@@ -171,6 +171,13 @@ const METRICS=Object.freeze(['training_steps','training_steps_this_job','elapsed
     'ppo_materialize_seconds','ppo_minibatches','ppo_update_experiences','ppo_minibatches_per_second','ppo_busy_fraction',
     'environment_steps_per_second','mean_reward','mean_episode_steps',
     'policy_loss','value_loss','policy_entropy','self_play_elo',
+    'gradient_noise_sample_update','gradient_noise_probe_rows',
+    'gradient_noise_probe_draws','gradient_noise_minibatch_rows','gradient_noise_sample_age_seconds',
+    ...['actor','critic'].flatMap(role=>[
+        role+'_gradient_noise_scale',role+'_gradient_noise_to_signal',
+        role+'_gradient_signal_resolved',role+'_gradient_probe_variance',
+        role+'_gradient_signal_squared',
+    ]),
     'self_play_win_rate','evaluation_elapsed_seconds',
     'evaluation_cases_total',
     'evaluation_cases_completed','evaluation_matches_completed',

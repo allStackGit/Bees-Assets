@@ -75,6 +75,12 @@ def _publish(name: str, values: dict, now: float) -> None:
             temporary.unlink(missing_ok=True)
 
 
+def publish_gradient_noise(metrics: dict) -> None:
+    """Publish the latest fixed-weight probe, without averaging it into PPO stats."""
+    if configured():
+        _publish("gradient-noise-live", metrics, time.monotonic())
+
+
 def publish_learner_step(step: int) -> None:
     global _last_step_sample
     if type(step) is not int or step < 0:
