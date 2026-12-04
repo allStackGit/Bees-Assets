@@ -21,6 +21,8 @@ _last_step_sample = 0.0
 _update_count = 0
 _update_seconds = 0.0
 _minibatches = 0
+_secondary_work = {"secondary_minibatches": 0, "secondary_attempts": 0,
+                   "secondary_rows": 0}
 _update_phases = {"cpu_preparation_seconds": 0.0,
                   "gpu_wait_seconds": 0.0,
                   "gpu_phase_seconds": 0.0}
@@ -106,10 +108,15 @@ def publish_ppo_update(seconds: float, materialize_seconds: float,
     if cache_metrics is not None:
         for key in ("fixed_cache_bytes", "gpu_fixed_cache_bytes", "group_cache_bytes",
                     "gpu_group_cache_bytes", "peak_workspace_bytes", "gpu_cache_reserve_bytes",
-                    "device_cache_copy_seconds", "group_cache_copy_seconds"):
+                    "device_cache_copy_seconds", "group_cache_copy_seconds",
+                    "secondary_share", "secondary_minibatches", "secondary_attempts", "secondary_rows"):
             value = cache_metrics.get(key)
             if type(value) in (int, float) and math.isfinite(value) and value >= 0:
                 cache[key] = value
+    for key in _secondary_work:
+        value = cache.get(key)
+        if type(value) is int and value >= 0:
+            _secondary_work[key] += value
     _update_count += 1
     _update_seconds += seconds
     _minibatches += minibatches
@@ -123,6 +130,7 @@ def publish_ppo_update(seconds: float, materialize_seconds: float,
         "materialize_seconds": materialize_seconds,
         "minibatches": minibatches, "experiences": experiences,
         **phases, **{"total_" + key: _update_phases[key] for key in phases}, **cache,
+        **{"total_" + key: value for key, value in _secondary_work.items()},
     }, completed_ns / 1e9)
 
 
