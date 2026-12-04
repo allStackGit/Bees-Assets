@@ -36,7 +36,7 @@ WAN_EXTERNAL_EVALUATION = True
 GAME_IDENTITY_VERSION = 2
 ACTION_GROUP_ENTROPY = True
 HISTORICAL_CHECKPOINT_POOL = True
-CURRICULUM_SAMPLING = True
+CURRICULUM_EXPERIENCE_SAMPLING = True
 ENTROPY_GROUPS = ("movement", "aiming", "firing", "special_abilities", "communication")
 MAX_EVENT_FILES = 64
 MAX_METRIC_BYTES = 256 * 1024
@@ -776,6 +776,16 @@ class EventProgress:
                     value=snapshot.get(source)
                     if type(value) is int and 0<=value<=1e12:
                         metrics["wan_"+source]={"value":value,"unit":"count"}
+                for source in ("curriculum_stage", "curriculum_current_steps", "curriculum_replay_steps",
+                               "curriculum_previous_stage_steps"):
+                    value=snapshot.get(source)
+                    if type(value) is int and 0<=value<=1e12:
+                        metrics[source]={"value":value,"unit":"count"}
+                for source in ("curriculum_replay_target_fraction", "curriculum_replay_probability",
+                               "curriculum_actual_replay_fraction"):
+                    value=snapshot.get(source)
+                    if type(value) in (int,float) and 0<=value<=1:
+                        metrics[source]={"value":value,"unit":"ratio"}
         # Export original source measurements; each collector's window
         # remains distinct, so the Hub need not infer bottlenecks from GPU busy.
         for filename,prefix in (("inference-live","shared_inference"),
@@ -1282,7 +1292,12 @@ def main():
     if actor_pipeline:
         from bees_wan_transport import HYBRID_SELF_PLAY_FLAG
         with trainer.open(encoding="utf-8") as handle:
-            self_play = yaml.safe_load(handle)["behaviors"]["BeesRL1v1"].get("self_play")
+            behavior = yaml.safe_load(handle)["behaviors"]["BeesRL1v1"]
+            self_play = behavior.get("self_play")
+        if "curriculum" in job and (self_play is None or behavior["hyperparameters"].get("lambd")!=1
+                or set(behavior["reward_signals"])!={"extrinsic"}
+                or behavior["reward_signals"]["extrinsic"].get("gamma")!=1):
+            raise ValueError("Curriculum experience allocation requires hybrid self-play and full-team returns (gamma=lambda=1).")
         if self_play is not None:
             if HYBRID_SELF_PLAY_FLAG in environment_args:
                 raise ValueError("Hybrid self-play role configuration is owned by the native learner.")

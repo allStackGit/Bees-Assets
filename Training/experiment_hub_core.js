@@ -58,7 +58,7 @@ function supportsJobRuntime(machine,job) {
                 Boolean(job.lease_id))&&
             machine?.installed_projects?.includes('bees_native')&&
             beesTrainerSettings.supports(pinned,job.frozen_parameters?.hyperparameters||{})&&
-            (!job.frozen_parameters?.curriculum||pinned?.curriculum_sampling===true)&&
+            (!job.frozen_parameters?.curriculum||pinned?.curriculum_experience_sampling===true)&&
             (!(job.frozen_parameters?.local_collectors>0)&&job.frozen_parameters?.inference_device!=='cpu'||
                 pinned?.fields?.some(field=>field.key==='local_collectors'))&&
             (job.frozen_parameters?.inference_device!=='separate'||beesSplitGpu(job,machine))&&

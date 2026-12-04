@@ -322,9 +322,16 @@ function hubBeesCurriculumSummary(job,step) {
     for(const [i,stage] of stages.entries()) {
         if(remaining<stage.steps||i===stages.length-1) {
             const done=Math.min(remaining,stage.steps);
+            const metrics=(job.live_execution?.progress||job.final_progress)?.metrics||{};
+            const reportedStage=metrics.curriculum_stage?.value;
+            const fraction=metrics.curriculum_actual_replay_fraction?.value;
+            const target=stage.replay_stages?.length?(job.frozen_parameters.curriculum.replay_fraction??0.2):0;
+            const replay=reportedStage===i+1&&Number.isFinite(fraction)
+                ?' · Earlier experience '+(fraction*100).toFixed(1)+'% / target '+(target*100).toFixed(1)+'%'
+                :target?' · Earlier experience target '+(target*100).toFixed(1)+'%':'';
             const next=stages[i+1];
             return 'Scheduled stage '+(i+1)+'/'+stages.length+' · '+stage.name+
-                ' · '+done.toLocaleString()+'/'+stage.steps.toLocaleString()+' learning steps'+
+                ' · '+done.toLocaleString()+'/'+stage.steps.toLocaleString()+' learning steps'+replay+
                 (next?' · Next: '+next.name+
                     ((next.environment_args||[]).length?' ('+next.environment_args.join(', ')+')':''):'');
         }
@@ -4876,7 +4883,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const end=start+stage.steps;
             rows[i].querySelector('[data-stage-preview]').textContent=
                 'Steps '+start.toLocaleString()+'–'+end.toLocaleString()+
-                ' · earlier environments '+(stage.replay_stages.length?fraction*100:0)+'%'+
+                ' · earlier-environment experience target '+(stage.replay_stages.length?fraction*100:0)+'%'+
                 '\n'+([...inherited.values()].join('\n')||'(Unity defaults)');
             start=end;
         }
@@ -4897,10 +4904,10 @@ document.addEventListener('DOMContentLoaded', () => {
         body.hidden=!enabled.checked;
         const notice=document.createElement('p');
         notice.className='muted';
-        notice.textContent='Stage thresholds are fixed learning-step totals. New battles sample the active stage or designated earlier stages; existing battles finish normally. Requires a curriculum-capable Unity build and isolated collectors. Evaluations monitor progress without changing the schedule.';
+        notice.textContent='Stage thresholds are fixed learning-step totals. New battles sample the active stage or designated earlier stages. The learner adjusts battle sampling probability to approach the fixed share of PPO learning experience; existing battles finish normally. Requires a current Unity build, isolated hybrid self-play collectors and full-team returns (gamma=lambda=1). Evaluations do not alter the schedule.';
         body.append(notice);
         const replayLabel=document.createElement('label');
-        replayLabel.textContent='Earlier-environment battle sampling (%)';
+        replayLabel.textContent='Earlier-environment learning experience target (%)';
         const replay=document.createElement('input');
         replay.type='number';replay.min='0';replay.max='99.99';replay.step='any';
         replay.dataset.curriculumReplay='1';

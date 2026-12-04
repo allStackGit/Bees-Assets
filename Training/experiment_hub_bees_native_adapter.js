@@ -104,10 +104,13 @@ function normalize(parameters,context,approved) {
         throw Error('Bees native job source hashes differ from the locally approved Unity worker and MA-POCA configuration.');
     const envArgs=validateEnvironmentArgs(parameters.environment_args??[]);
     const curriculum=parameters.curriculum===undefined?null:resolveCurriculum(envArgs,parameters.curriculum);
-    if(curriculum&&(!approved.curriculum_sampling||!localCollectors||curriculum.total_steps!==maxSteps))
+    if(curriculum&&(!approved.curriculum_experience_sampling||!localCollectors||curriculum.total_steps!==maxSteps))
         throw Error('Activate a curriculum-capable Unity build and isolated Bees collectors with the frozen curriculum step total.');
     const overrides=trainerSettings.validate(parameters.hyperparameters??{},
         approved.protocol,approved.trainer_defaults);
+    if(curriculum&&((overrides.lambd??approved.trainer_defaults.lambd)!==1||
+        (overrides.gamma??approved.trainer_defaults.gamma)!==1))
+        throw Error('Curriculum experience allocation requires full-team returns (gamma=lambda=1).');
     const batching=parameters.batch_inference??true;
     if(typeof batching!=='boolean')
         throw Error('Bees batched cross-worker inference must be a boolean.');
@@ -200,6 +203,8 @@ const METRICS=Object.freeze(['training_steps','training_steps_this_job','elapsed
     'wan_accepted_learning_and_other_steps_total','wan_accepted_stale_steps_total',
     'wan_consumed_stale_steps_total','wan_discarded_stale_steps_total',
     'wan_ppo_delivered_steps_total',
+    'curriculum_stage','curriculum_current_steps','curriculum_replay_steps','curriculum_previous_stage_steps',
+    'curriculum_replay_target_fraction','curriculum_replay_probability','curriculum_actual_replay_fraction',
     'policy_lag_counts_update','policy_lag_probe_update',
     ...['pending_expired','unfinished_reset','queue_flushed','upload_rejected','completed_expired','enqueue_aborted',
         ...['0_5','5_15','15_30','30_60','60_120','120_240','240_plus','unknown'].map(b=>'duration_'+b)]
@@ -300,9 +305,9 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             .every(name=>fs.existsSync(path.join(pinned.root,name)));
     const historicalCheckpointPool=localCollectorPipeline&&
         fs.readFileSync(runner,'utf8').includes('HISTORICAL_CHECKPOINT_POOL = True');
-    const curriculumSampling=localCollectorPipeline&&fs.readFileSync(runner,'utf8').includes('CURRICULUM_SAMPLING = True');
+    const curriculumSampling=localCollectorPipeline&&fs.readFileSync(runner,'utf8').includes('CURRICULUM_EXPERIENCE_SAMPLING = True');
     const approved={protocol,trainer_defaults:Object.freeze(defaults),design_evaluation:designEvaluation,
-        curriculum_sampling:curriculumSampling,
+        curriculum_experience_sampling:curriculumSampling,
         local_collector_pipeline:localCollectorPipeline,historical_checkpoint_pool:historicalCheckpointPool,
         ...(key?{wan_key_fingerprint:key.fingerprint}:{}),
         worker_payload_sha256:payload,
@@ -487,7 +492,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             trainer_sha256:approved.trainer_sha256,
             worker_payload_sha256:approved.worker_payload_sha256,
             ...(historicalCheckpointPool?{historical_checkpoint_pool:true}:{}),
-            ...(curriculumSampling?{curriculum_sampling:true}:{}),
+            ...(curriculumSampling?{curriculum_experience_sampling:true}:{}),
             ...(key?{wan_key_fingerprint:key.fingerprint,
                 wan_release_sha256:approved.wan_release_sha256}:{}),
             fields:[...DESIGN_FIELDS,...hyperFields,...(localCollectorPipeline?[

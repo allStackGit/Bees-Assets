@@ -313,10 +313,10 @@ function validateCatalog(raw,installed=[],approved={}) {
             throw Error('Invalid Bees Docker GPU Start capability.');
         if(entry.historical_checkpoint_pool!==undefined&&typeof entry.historical_checkpoint_pool!=='boolean')
             throw Error('Invalid Bees historical checkpoint pool capability.');
-        if(entry.curriculum_sampling!==undefined&&typeof entry.curriculum_sampling!=='boolean')
+        if(entry.curriculum_experience_sampling!==undefined&&typeof entry.curriculum_experience_sampling!=='boolean')
             throw Error('Invalid Bees curriculum sampling capability.');
         result.bees_native={...validateFields(entry),...unityActivation(entry),
-            ...(entry.curriculum_sampling===true?{curriculum_sampling:true}:{}),
+            ...(entry.curriculum_experience_sampling===true?{curriculum_experience_sampling:true}:{}),
             ...(entry.historical_checkpoint_pool===true?{historical_checkpoint_pool:true}:{}),
             ...(entry.docker_gpu_start===true?{docker_gpu_start:true}:{}),
             native_job_protocol:entry.native_job_protocol??0,
