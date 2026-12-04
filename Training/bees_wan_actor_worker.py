@@ -97,6 +97,16 @@ class LocalInferencePool:
 
     def request(self, *message):
         command = message[0]
+        if command == "bind":
+            result = self.primary.request(*message)
+            if result["status"] == "ready":
+                key = result["key"]
+                # The owner fetched the snapshot once. Overflow owners can
+                # fetch that same generation on demand, without CPU copies
+                # in every collector. Include its exact digest in the request.
+                self.routes[key[1]] = (*message[:-1], key[3])
+                self.retry_secondary.pop(key[1], None)
+            return result
         if command == "register":
             result = self.primary.request(*message)
             key = message[1]
@@ -116,14 +126,22 @@ class LocalInferencePool:
             key = message[1]
             behavior = key[1]
             registration = self.routes.get(behavior)
-            if registration is None or registration[1] != key:
+            if registration is None:
                 raise RuntimeError("Overflow inference lacks the exact policy snapshot.")
-            # The overflow allocator cap applies to Torch, not independent
-            # ONNX provider allocators. Keep those opponents on the primary.
+            bound = registration[0] == "bind"
+            if (bound and (registration[1] != key[:3] or registration[-1] != key[3])) or (
+                not bound and registration[1] != key
+            ):
+                raise RuntimeError("Overflow inference lacks the exact policy snapshot.")
+            # A bound ONNX snapshot is refused by the overflow owner before
+            # model creation. Legacy direct ONNX registrations stay primary.
             now = time.monotonic()
-            if registration[-1].get("kind") != "frozen_onnx" and now >= self.retry_secondary.get(behavior, 0):
+            if (bound or registration[-1].get("kind") != "frozen_onnx") and now >= self.retry_secondary.get(behavior, 0):
                 if self.secondary_keys.get(behavior) != key:
-                    if self.secondary.request(*registration):
+                    attached = self.secondary.request(*registration)
+                    ready = (attached["status"] == "ready" and attached["key"] == key
+                             if bound else bool(attached))
+                    if ready:
                         self.secondary_keys[behavior] = key
                     else:
                         self.retry_secondary[behavior] = now + 0.25
@@ -280,6 +298,7 @@ def run_local_inference_owner(directory: Path) -> int:
         torch.cuda.set_per_process_memory_fraction(fraction, 0)
     pending = queue.Queue(maxsize=32)
     policies = {}
+    metadata = {}
     references = {}
     configured = False
     window_start = time.monotonic()
@@ -287,6 +306,8 @@ def run_local_inference_owner(directory: Path) -> int:
     inference_seconds = 0.0
     total_batches = total_agents = total_requests = total_loads = 0
     total_refusals = 0
+    total_snapshot_fetches = 0
+    total_snapshot_reuses = 0
     total_inference_seconds = 0.0
     recent_forward_seconds = 0.004
     metrics_path = os.environ.get("BEES_LOCAL_INFERENCE_METRICS_PATH")
@@ -333,6 +354,7 @@ def run_local_inference_owner(directory: Path) -> int:
         for key in list(policies):
             if key not in used:
                 del policies[key]
+                metadata.pop(key, None)
                 removed = True
         if overflow and removed:
             # Release unused cached allocator blocks to the learner. This
@@ -349,6 +371,8 @@ def run_local_inference_owner(directory: Path) -> int:
             "forward_seconds": total_inference_seconds, "policy_loads": total_loads,
             "active_policy_versions": len(policies), "clients": len(references),
             "refusals": total_refusals,
+            "snapshot_fetches": total_snapshot_fetches,
+            "snapshot_reuses": total_snapshot_reuses,
         }
 
     threading.Thread(target=accept, daemon=True, name="bees-local-inference-listener").start()
@@ -383,13 +407,60 @@ def run_local_inference_owner(directory: Path) -> int:
                         collect_unused()
                         respond(result)
                         continue
-                    if command == "register":
-                        _, key, spec, options, seed, payload = message
+                    if command in ("register", "bind"):
+                        binding = command == "bind"
+                        if binding:
+                            _, generation, spec, options, seed, broker_address, digest = message
+                            session_id, behavior, version = generation
+                            host, port, token = broker_address
+                            if host not in ("127.0.0.1", "localhost", "::1"):
+                                raise RuntimeError("Shared local inference requires a local broker.")
+                            cached = next((key for key in policies
+                                           if key[:3] == generation and
+                                           (digest is None or digest == key[3])), None)
+                            if cached is not None:
+                                references.setdefault(owner, {})[behavior] = cached
+                                collect_unused()
+                                total_snapshot_reuses += 1
+                                respond(result, {"status": "ready", "key": cached,
+                                                 **metadata[cached]})
+                                continue
+                            # The secondary may be busy; avoid even fetching
+                            # the snapshot when the learner has priority.
+                            if overflow:
+                                with try_overflow_gpu() as admitted:
+                                    if not admitted:
+                                        total_refusals += 1
+                                        respond(result, {"status": "retry"})
+                                        continue
+                            broker = BrokerClient(host, port, token)
+                            try:
+                                payload = broker.policy(session_id, behavior, -1)
+                                total_snapshot_fetches += 1
+                            except BrokerUnavailable:
+                                respond(result, {"status": "unavailable"})
+                                continue
+                            except BrokerSessionChanged:
+                                respond(result, {"status": "session-changed"})
+                                continue
+                            finally:
+                                broker.close()
+                            if (payload is None or payload.get("_bees_wire_version") != version or
+                                    (digest is not None and payload.get("_bees_wire_sha256") != digest)):
+                                respond(result, {"status": "retry"})
+                                continue
+                            key = (*generation, payload["_bees_wire_sha256"])
+                            if payload.get("kind") == "frozen_onnx" and (
+                                    overflow or payload.get("provider") in (None, "CPUExecutionProvider")):
+                                respond(result, {"status": "cpu-only"})
+                                continue
+                        else:
+                            _, key, spec, options, seed, payload = message
                         if key not in policies:
                             with try_overflow_gpu() as admitted:
                                 if not admitted:
                                     total_refusals += 1
-                                    respond(result, False)
+                                    respond(result, {"status": "retry"} if binding else False)
                                     continue
                                 try:
                                     options.torch_settings.device = "cuda"
@@ -416,17 +487,20 @@ def run_local_inference_owner(directory: Path) -> int:
                                         policy.load_weights(payload["weights"])
                                         policy.set_step(payload["step"])
                                     policies[key] = policy
+                                    metadata[key] = {"kind": payload.get("kind", "torch"),
+                                                     "step": int(payload.get("step", 0))}
                                     total_loads += 1
                                 except torch.cuda.OutOfMemoryError:
                                     if not overflow:
                                         raise
                                     total_refusals += 1
                                     torch.cuda.empty_cache()
-                                    respond(result, False)
+                                    respond(result, {"status": "retry"} if binding else False)
                                     continue
                         references.setdefault(owner, {})[key[1]] = key
                         collect_unused()
-                        respond(result, True)
+                        respond(result, {"status": "ready", "key": key, **metadata[key]}
+                                if binding else True)
                     elif command == "unregister":
                         _, behavior = message
                         references.get(owner, {}).pop(behavior, None)
@@ -2133,6 +2207,42 @@ class ActorSession:
         return path
 
     def _apply_policy(self, behavior: str, version: int) -> bool:
+        template = self.templates.get(behavior)
+        if template is None:
+            raise RuntimeError(f"Central WAN policy references unknown behavior {behavior!r}")
+        if self._local_inference is not None:
+            if template.use_recurrent:
+                raise RuntimeError("Shared local inference requires feed-forward policies.")
+            client = self._local_inference
+            bound = client.request("bind", (self.session_id, behavior, version),
+                template.behavior_spec, self._remote_run_options(),
+                int(getattr(template, "seed", 0)),
+                (self.client._host, self.client._port, self.client.token), None)
+            status = bound["status"]
+            if status == "unavailable":
+                raise BrokerUnavailable("Local inference owner could not retrieve the policy.")
+            if status == "session-changed":
+                raise BrokerSessionChanged("Local inference owner observed a new broker session.")
+            if status == "retry":
+                self._state_changed.set()
+                return False
+            if status == "ready":
+                key = bound["key"]
+                if bound["kind"] == "torch":
+                    def shared_evaluate(decisions, global_ids, _key=key, _client=client):
+                        return _client.request("infer", _key, decisions, global_ids)
+                    template.evaluate = shared_evaluate
+                    template.set_step(bound["step"])
+                    policy = template
+                elif bound["kind"] == "frozen_onnx":
+                    policy = _shared_frozen_policy(template, client, key)
+                else:
+                    raise RuntimeError("Unsupported bound policy kind.")
+                self.manager.set_policy(behavior, policy)
+                self.policy_versions[behavior] = version
+                return True
+            if status != "cpu-only":
+                raise RuntimeError("Invalid local inference binding response.")
         payload = self.client.policy(self.session_id, behavior, -1)
         if payload is None:
             raise RuntimeError(f"Central WAN policy {behavior} unexpectedly returned no payload")
@@ -2140,9 +2250,6 @@ class ActorSession:
             # Never stamp actions from a newer snapshot with an older version.
             self._state_changed.set()
             return False
-        template = self.templates.get(behavior)
-        if template is None:
-            raise RuntimeError(f"Central WAN policy references unknown behavior {behavior!r}")
         kind = payload.get("kind")
         if kind == "torch":
             weights = payload.get("weights")
