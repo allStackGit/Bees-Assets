@@ -578,6 +578,7 @@ class ElasticWanBroker(base.WanActorBroker):
         self._capacity_trial = None
         self._supply_trials = {}
         self._accepted_steps_by_actor = collections.defaultdict(int)
+        self._counter_owners = {}
         self.diagnostics = CapacityDiagnostics(self.local_envs)
 
     def session_payload(self) -> Mapping[str, Any]:
@@ -587,6 +588,7 @@ class ElasticWanBroker(base.WanActorBroker):
             "adaptive_trajectory_upload": True,
             "idempotent_trajectory_upload": True,
             "parallel_supply_discovery": True,
+            "explicit_actor_retirement": True,
             "prepared_poca_trajectories": self.threaded_mode,
             "external_trajectory_buffers": self.threaded_mode,
             "mlagents_version": base.EXPECTED_MLAGENTS_VERSION,
@@ -813,6 +815,13 @@ class ElasticWanBroker(base.WanActorBroker):
             if same_owner and previous.get("supply_group") != supply_group:
                 raise ValueError("A live actor cannot change its machine supply group.")
             changed = not same_owner or int(previous["env_count"]) != env_count
+            owner = (actor_key, actor_instance_id)
+            if self._counter_owners.get(actor_id) != owner:
+                self._counter_owners[actor_id] = owner
+                self._accepted_steps_by_actor[actor_id] = 0
+                self._consumed_steps_by_actor[actor_id] = 0
+                for lane in range(4):
+                    self._upload_receipts.pop((actor_id, lane), None)
             if changed:
                 self._execution_revision += 1
             revision = self._execution_revision if changed else previous["execution_revision"]
@@ -835,6 +844,44 @@ class ElasticWanBroker(base.WanActorBroker):
                 snapshot = self._active_snapshot_locked(now=now)
                 self.diagnostics.topology_changed(len(snapshot), sum(snapshot.values()))
             self._condition.notify_all()
+
+    def retire_actor(self, payload: Mapping[str, Any]) -> bool:
+        """Release only the exact departing process's claim and registration.
+
+        Already admitted trajectories retain their original policy identity
+        and reservations; retirement neither discards them nor transfers
+        ownership of an outstanding request to a replacement process.
+        """
+        self._validate_release_identity(payload)
+        actor_id = self._validate_actor_id(payload.get("actor_id"))
+        key = payload.get("actor_key")
+        instance = payload.get("actor_instance_id")
+        if not isinstance(key, str) or not key or not isinstance(instance, str) or not instance:
+            raise ValueError("Actor retirement requires its automatic slot ownership identity.")
+        with self._condition:
+            active = self._active_snapshot_locked()
+            self._expire_claims_locked(time.monotonic())
+            record = self._registrations.get(actor_id)
+            claim = self._claims.get(key)
+            if (claim is not None and claim["actor_id"] == actor_id
+                    and claim.get("actor_instance_id") == instance):
+                self._claims.pop(key)
+            if (record is None or record.get("actor_key") != key
+                    or record.get("actor_instance_id") != instance):
+                return False
+            del self._registrations[actor_id]
+            self._expire_capacity_trial_locked()
+            self._topology_epoch += 1
+            active.pop(actor_id, None)
+            self.diagnostics.topology_changed(len(active), sum(active.values()))
+            self._condition.notify_all()
+            return True
+
+    def _current_counter_owner(self, actor_id, instance):
+        owner = self._counter_owners.get(actor_id)
+        # Legacy callers without automatically allocated identities retain
+        # their original accounting. Real worker payloads carry the instance.
+        return instance is None or (owner is not None and owner[1] == instance)
 
     def wait_for_minimum_registrations(self, timeout_seconds: float) -> None:
         self.ensure_server_alive()
@@ -1320,6 +1367,7 @@ class ElasticWanBroker(base.WanActorBroker):
 
         item = {
             "actor_id": actor_id,
+            "actor_instance_id": payload.get("actor_instance_id"),
             "policy_versions": dict(payload["policy_versions"]),
             "control_epoch": int(payload["control_epoch"]),
             "step_count": step_count,
@@ -1423,7 +1471,8 @@ class ElasticWanBroker(base.WanActorBroker):
                     super()._validate_policy_versions(batch.get("policy_versions"))
             except base.StaleActorStateError:
                 return False
-            if self.max_policy_lag <= 0:
+            if self.max_policy_lag <= 0 and self._current_counter_owner(
+                    actor_id, batch.get("actor_instance_id")):
                 self._consumed_steps_by_actor[actor_id] += step_count
             return True
 
@@ -1446,12 +1495,12 @@ class ElasticWanBroker(base.WanActorBroker):
 
     def consume_versioned_trajectory(
         self, policy_versions, control_epoch, learning_team_epoch,
-        actor_id, step_count, consumed, released, delivered, ghost,
+        actor_id, step_count, consumed, released, delivered, ghost, actor_instance_id=None,
     ) -> Optional[int]:
         """Validate and account one dequeue using the cohort implementation."""
         return self.consume_versioned_trajectories([(
             policy_versions, control_epoch, learning_team_epoch,
-            actor_id, step_count, consumed, released, delivered, ghost,
+            actor_id, step_count, consumed, released, delivered, ghost, actor_instance_id,
         )])[0]
 
     def consume_versioned_trajectories(self, requests):
@@ -1472,7 +1521,10 @@ class ElasticWanBroker(base.WanActorBroker):
             delivered_steps = release_steps = 0
             for request in requests:
                 (versions, control, team, actor_id, steps,
-                 consumed, released, delivered, ghost) = request
+                 consumed, released, delivered, ghost, *owner) = request
+                if len(owner) > 1:
+                    raise ValueError("Invalid trajectory owner identity.")
+                instance = owner[0] if owner else None
                 if type(steps) is not int or steps < 0:
                     raise ValueError("Invalid trajectory experience count.")
                 actor_id = self._validate_actor_id(actor_id)
@@ -1501,7 +1553,8 @@ class ElasticWanBroker(base.WanActorBroker):
                         release_steps += steps
                     continue
                 if not consumed:
-                    actor_steps[actor_id] += steps
+                    if self._current_counter_owner(actor_id, instance):
+                        actor_steps[actor_id] += steps
                     if lag > 0:
                         consumed_stale_count += 1
                         consumed_stale_steps += steps
@@ -1527,6 +1580,7 @@ class ElasticWanBroker(base.WanActorBroker):
         actor_id: int,
         step_count: int,
         lag: int,
+        actor_instance_id=None,
     ) -> None:
         actor_id = self._validate_actor_id(actor_id)
         if step_count < 0:
@@ -1535,7 +1589,8 @@ class ElasticWanBroker(base.WanActorBroker):
             # Outer GhostTrainer dequeue isn't the end of learning-team retention:
             # that same trajectory is put into an inner PPO queue. Its reservation
             # remains until that inner queue actually consumes it.
-            self._consumed_steps_by_actor[actor_id] += int(step_count)
+            if self._current_counter_owner(actor_id, actor_instance_id):
+                self._consumed_steps_by_actor[actor_id] += int(step_count)
             if lag > 0:
                 self._consumed_stale_trajectories += 1
                 self._consumed_stale_steps += int(step_count)

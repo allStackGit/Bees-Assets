@@ -1269,6 +1269,7 @@ class BrokerClient:
         payload: Any = None,
         encoded_upload: Optional[bytes] = None,
         raw_upload: bool = False,
+        request_timeout: Optional[float] = None,
     ) -> Tuple[int, Mapping[str, str], bytes]:
         if raw_upload and encoded_upload is None:
             raise ValueError("Raw upload requires an encoded trajectory body.")
@@ -1346,7 +1347,9 @@ class BrokerClient:
                 method=method,
                 headers=headers,
             )
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with urllib.request.urlopen(
+                request, timeout=self.timeout if request_timeout is None else request_timeout,
+            ) as response:
                 raw = response.read()
                 self._record_traffic(received=len(raw))
                 return int(response.status), dict(response.headers.items()), raw

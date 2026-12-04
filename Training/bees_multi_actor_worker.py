@@ -237,6 +237,11 @@ def run_group(args: Any) -> int:
             atomic_write_text(target_file, f"{envs}\n", encoding="ascii")
             target_paths.append(target_file)
             child_env[session_module.WORKER_ENVS_TARGET_ENV] = str(target_file)
+            # Private per-child stop files permit independent graceful
+            # retirement on Windows as well as POSIX. The supervisor owns
+            # parent stop propagation and escalation.
+            stop_file = state_root / f"stop-{index}.txt"
+            child_env["BEES_TRAINING_STOP_FILE"] = str(stop_file)
             command = [
                 sys.executable, "-u", str(Path(__file__).resolve().with_name(
                     "bees_elastic_wan_actor_worker.py")),
@@ -264,6 +269,7 @@ def run_group(args: Any) -> int:
             children.append({
                 "process": process, "health_file": health_file,
                 "health_token": health_token, "metrics_file": metrics_file,
+                "stop_file": stop_file,
             })
             print(
                 f"[Bees WAN multi] actor={index + 1}/{args.actors} "
@@ -372,18 +378,24 @@ def run_group(args: Any) -> int:
     finally:
         stop.set()
         for child in children:
-            process = child["process"]
-            if process.poll() is None:
-                process.terminate()
+            if child["process"].poll() is None:
+                try:
+                    atomic_write_text(child["stop_file"], "stop\n", encoding="ascii")
+                except OSError:
+                    child["process"].terminate()
         deadline = time.monotonic() + 35.0
         for child in children:
             process = child["process"]
             if process.poll() is None:
                 try:
                     process.wait(timeout=max(0.1, deadline - time.monotonic()))
-                except Exception:
-                    process.kill()
-                    process.wait()
+                except subprocess.TimeoutExpired:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=5.0)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
         try:
             if inference_owner is not None and inference_owner.poll() is None:
                 inference_owner.terminate()

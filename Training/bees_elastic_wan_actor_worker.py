@@ -486,6 +486,18 @@ class ElasticBrokerClient(worker.BrokerClient):
             enriched["supply_group"] = supply_group
         super().register(enriched)
 
+    def retire(self, session_id: str) -> bool:
+        if not self.actor_key:
+            return False
+        status, _, body = self._request(
+            "POST", "/retire", payload=self._owned_payload({"session_id": session_id}),
+            request_timeout=3.0,
+        )
+        value = json.loads(body.decode("utf-8"))
+        if status != 200 or type(value.get("retired")) is not bool:
+            raise RuntimeError("Invalid actor retirement response.")
+        return value["retired"]
+
     def capacity_trial(self, session_id: str, operation: str) -> bool:
         status, _, body = self._request("POST", "/capacity-trial", payload=self._owned_payload({
             "session_id": session_id, "operation": operation,
@@ -719,6 +731,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         while not stop.is_set():
             actor_session = None
+            retirement_session = None
+            session_closed = False
             session_started_monotonic: Optional[float] = None
             session_env_count = int(client.env_count)
             startup_health = _StartupHealthHeartbeat(
@@ -735,6 +749,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 _validate_session_release_identity(raw_session, release_identity)
                 startup_health.set_phase("claiming-session")
                 actor_id = client.claim(session_id)
+                if raw_session.get("explicit_actor_retirement") is True:
+                    retirement_session = session_id
                 print(f"[Bees WAN actor] learner assigned actor slot {actor_id}.")
                 session, worker_offset, _capacity_envs = _elastic_session(
                     raw_session,
@@ -774,6 +790,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     actor_session.run()
                 finally:
                     actor_session.close()
+                    session_closed = True
             except worker.BrokerSessionChanged:
                 reconnect_backoff.reset()
                 print("[Bees WAN actor] central generation changed; reconnecting to the next trainer session.")
@@ -824,6 +841,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 stop.wait(reconnect_backoff.next_delay())
             finally:
                 startup_health.stop()
+                if (stop.is_set() and retirement_session is not None
+                        and (actor_session is None or session_closed)):
+                    try:
+                        client.retire(retirement_session)
+                    except Exception as exc:
+                        # Session changes and unreachable brokers are normal
+                        # during shutdown. The existing lease expiry remains
+                        # the fallback, never release a different owner.
+                        print(f"[Bees WAN actor] explicit retirement unavailable: {exc}", flush=True)
         return 0
     finally:
         stop.set()

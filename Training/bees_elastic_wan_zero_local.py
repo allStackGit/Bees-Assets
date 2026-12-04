@@ -38,6 +38,7 @@ class _VersionedTrajectory:
         "trajectory",
         "broker",
         "actor_id",
+        "actor_instance_id",
         "policy_versions",
         "control_epoch",
         "learning_team_epoch",
@@ -59,10 +60,12 @@ class _VersionedTrajectory:
         control_epoch: int,
         abandoned_reservations: queue.SimpleQueue,
         learning_team_epoch: Optional[int] = None,
+        actor_instance_id: Optional[str] = None,
     ) -> None:
         self.trajectory = trajectory
         self.broker = broker
         self.actor_id = int(actor_id)
+        self.actor_instance_id = actor_instance_id
         self.policy_versions = dict(policy_versions)
         self.control_epoch = int(control_epoch)
         self.learning_team_epoch = learning_team_epoch
@@ -95,7 +98,7 @@ class _VersionedTrajectory:
         return (
             self.policy_versions, self.control_epoch, self.learning_team_epoch,
             self.actor_id, self.step_count, self._consumed_accounted,
-            self._pending_released, delivered, ghost,
+            self._pending_released, delivered, ghost, self.actor_instance_id,
         )
 
     def consume(self, *, delivered: bool, ghost: bool) -> bool:
@@ -123,6 +126,7 @@ class _VersionedTrajectory:
             self.actor_id,
             self.step_count,
             lag,
+            self.actor_instance_id,
         )
         self._consumed_accounted = True
 
@@ -390,6 +394,18 @@ class ZeroLocalElasticWanEnvManagerMixin(elastic.ElasticWanEnvManagerMixin):
                         f"WAN actor trajectory length {len(trajectory.steps)} exceeds "
                         f"time_horizon {manager._max_trajectory_length} for {trajectory.behavior_id}."
                     )
+                # Raw worker IDs are slot-local. A replacement Unity process
+                # can reuse a slot and its local agent IDs while old admitted
+                # trajectories are still completing. Scope only learner-side
+                # reward bookkeeping to the owning actor instance.
+                instance = batch.get("actor_instance_id")
+                if instance is not None:
+                    scoped_id = f"{trajectory.agent_id}@{instance}"
+                    from bees_wan_transport import PreparedPocaTrajectory
+                    if isinstance(trajectory, PreparedPocaTrajectory):
+                        trajectory.agent_id = scoped_id
+                    else:
+                        trajectory = trajectory._replace(agent_id=scoped_id)
                 queued_trajectory = trajectory
                 if self._bees_wan_broker.max_policy_lag > 0:
                     queued_trajectory = _VersionedTrajectory(
@@ -400,6 +416,7 @@ class ZeroLocalElasticWanEnvManagerMixin(elastic.ElasticWanEnvManagerMixin):
                         int(batch["control_epoch"]),
                         self._bees_abandoned_reservations,
                         learning_team_epoch=batch.get("learning_team_epoch"),
+                        actor_instance_id=instance,
                     )
                 grouped.setdefault(manager.trajectory_queue, []).append(queued_trajectory)
 

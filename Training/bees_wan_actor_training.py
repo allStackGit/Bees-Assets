@@ -718,6 +718,13 @@ class WanActorBroker:
                         actor_id = claim_actor(payload)
                         self._json({"status": "claimed", "actor_id": actor_id})
                         return
+                    if parsed.path == "/retire":
+                        retire = getattr(broker, "retire_actor", None)
+                        if retire is None:
+                            self._error(404, "not-found", "Explicit actor retirement is not enabled.")
+                            return
+                        self._json({"retired": retire(payload)})
+                        return
                     if parsed.path == "/capacity-trial":
                         operation = getattr(broker, "capacity_trial", None)
                         if operation is None:
