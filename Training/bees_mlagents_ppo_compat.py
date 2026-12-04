@@ -10323,8 +10323,14 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                             and not getattr(self.optimizer, "_bees_single_device_workspace", None)):
                         peak = max(0, int(torch.cuda.max_memory_allocated()) - workspace_baseline)
                         if peak:
+                            # The completed minibatch may not contain the
+                            # largest group in the frozen buffer. Do not
+                            # advertise a structural envelope not measured.
+                            measured_counts = tensor_cache["groupmate_counts"][indices]
                             self.optimizer._bees_single_device_workspace = {
-                                **workspace_shape, "peak_extra_bytes": peak,
+                                **workspace_shape,
+                                "max_groupmates": int(measured_counts.max()) if measured_counts.size else 0,
+                                "peak_extra_bytes": peak,
                             }
 
                     reward_started = time.perf_counter()
