@@ -38,6 +38,7 @@ class _VersionedTrajectory:
         "actor_id",
         "policy_versions",
         "control_epoch",
+        "learning_team_epoch",
         "step_count",
         "_consumed_accounted",
         "_ppo_delivered_accounted",
@@ -55,12 +56,14 @@ class _VersionedTrajectory:
         policy_versions: Dict[str, int],
         control_epoch: int,
         abandoned_reservations: queue.SimpleQueue,
+        learning_team_epoch: Optional[int] = None,
     ) -> None:
         self.trajectory = trajectory
         self.broker = broker
         self.actor_id = int(actor_id)
         self.policy_versions = dict(policy_versions)
         self.control_epoch = int(control_epoch)
+        self.learning_team_epoch = learning_team_epoch
         self.step_count = len(trajectory.steps)
         self._consumed_accounted = False
         self._ppo_delivered_accounted = False
@@ -83,7 +86,25 @@ class _VersionedTrajectory:
         return self.broker.validate_versioned_trajectory(
             self.policy_versions,
             self.control_epoch,
+            self.learning_team_epoch,
         )
+
+    def consume(self, *, delivered: bool, ghost: bool) -> bool:
+        lag = self.broker.consume_versioned_trajectory(
+            self.policy_versions, self.control_epoch, self.learning_team_epoch,
+            self.actor_id, self.step_count, self._consumed_accounted,
+            self._pending_released, delivered, ghost,
+        )
+        if lag is None:
+            self._discarded_accounted = True
+        else:
+            self._consumed_accounted = True
+            if delivered:
+                self._ppo_delivered_accounted = True
+        if lag is None or delivered or ghost:
+            self._pending_released = True
+            self._reservation_finalizer.detach()
+        return lag is not None
 
     def mark_consumed(self, lag: int) -> None:
         if self._consumed_accounted:
@@ -366,6 +387,7 @@ class ZeroLocalElasticWanEnvManagerMixin(elastic.ElasticWanEnvManagerMixin):
                         dict(batch["policy_versions"]),
                         int(batch["control_epoch"]),
                         self._bees_abandoned_reservations,
+                        learning_team_epoch=batch.get("learning_team_epoch"),
                     )
                 grouped.setdefault(manager.trajectory_queue, []).append(queued_trajectory)
 
@@ -552,21 +574,16 @@ def install_elastic_wan_env_manager(
                 item = original_queue_get_nowait(queue_self)
                 if not isinstance(item, _VersionedTrajectory):
                     return item
-                lag = item.current_lag()
-                if lag is None:
-                    item.mark_discarded()
-                    continue
-                item.mark_consumed(lag)
-                # The outer self-play queue contains both teams. Only a second dequeue
-                # from the inner, unsuffixed PPO queue represents useful learning data.
-                if queue_self.behavior_id != item.trajectory.behavior_id:
-                    item.mark_ppo_delivered()
-                elif id(queue_self) in ghost_learning_queues:
+                # The outer self-play queue contains both teams. Only the
+                # inner unsuffixed PPO queue represents useful learning data.
+                delivered = queue_self.behavior_id != item.trajectory.behavior_id
+                ghost = False
+                if not delivered and id(queue_self) in ghost_learning_queues:
                     team = item.trajectory.behavior_id.partition("?team=")[2]
                     learning_team = ghost_learning_queues[id(queue_self)]
-                    if team in ("0", "1") and int(team) != learning_team:
-                        item.mark_ghost_discarded()
-                return item
+                    ghost = team in ("0", "1") and int(team) != learning_team
+                if item.consume(delivered=delivered, ghost=ghost):
+                    return item
 
         AgentManagerQueue.get_nowait = version_checked_get_nowait
 
