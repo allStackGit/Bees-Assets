@@ -8,7 +8,7 @@ const field=(key,label,type,def,min,max)=>({
     default:def,...(type==='number'||type==='integer'?{min,max}:{}),
 });
 const fields=Object.freeze([
-    field('health_ratio','Starting health ratio','number',0.25,0.001,1),
+    field('health_ratio','Starting health ratio','number',0.25,0.00001,1),
     field('map_size_min','Minimum map size','number',30,10,4096),
     field('map_size_max','Maximum map size','number',30,10,4096),
     field('ships_per_side','Ships per side','integer',1,1,64),
@@ -81,4 +81,66 @@ function validateEnvironmentArgs(args=[]) {
     }
     return args.slice();
 }
-module.exports={fields,validateEnvironmentArgs};
+
+function mergeEnvironmentArgs(base,overrides) {
+    if(!Array.isArray(overrides)||overrides.length>32)
+        throw Error('Curriculum stage overrides must be a list of at most 32 Unity options.');
+    const flags=new Map();
+    const flag=arg=>arg.split('=')[0].toLowerCase();
+    for(const arg of validateEnvironmentArgs(base))flags.set(flag(arg),arg);
+    const changes=new Map();
+    for(const arg of overrides) {
+        if(typeof arg!=='string'||arg.length>256||/[\r\n\x00]/.test(arg))
+            throw Error('Invalid curriculum environment override.');
+        const key=flag(arg);
+        if(changes.has(key))throw Error('Duplicate curriculum environment override: '+key);
+        changes.set(key,arg);
+    }
+    const fixed='--rl-map-size',lo='--rl-map-size-min',hi='--rl-map-size-max';
+    if(changes.has(fixed)&&(changes.has(lo)||changes.has(hi)))
+        throw Error('A curriculum stage cannot set both a fixed map size and a map range.');
+    if(changes.has(fixed)) {flags.delete(lo);flags.delete(hi);}
+    if(changes.has(lo)||changes.has(hi))flags.delete(fixed);
+    for(const [key,arg] of changes)flags.set(key,arg);
+    return validateEnvironmentArgs([...flags.values()]);
+}
+// A saved Design owns one curriculum definition. Stage numbers are one-based.
+// A stage inherits the immediately preceding resolved environment; replay
+// references always point to complete earlier environments, not their deltas.
+function resolveCurriculum(base,plan) {
+    if(!plan||typeof plan!=='object'||Array.isArray(plan)||
+        Object.keys(plan).some(k=>!['schema_version','replay_fraction','stages'].includes(k))||
+        plan.schema_version!==1||!Array.isArray(plan.stages)||
+        plan.stages.length<1||plan.stages.length>64)
+        throw Error('Bees curriculum requires schema version 1 and 1–64 stages.');
+    const fraction=plan.replay_fraction??0.2;
+    if(typeof fraction!=='number'||!Number.isFinite(fraction)||fraction<0||fraction>=1)
+        throw Error('Earlier-environment fraction must be at least 0 and less than 1.');
+    let args=validateEnvironmentArgs(base),total=0;
+    const names=new Set(),resolved=[];
+    for(const [i,stage] of plan.stages.entries()) {
+        const index=i+1;
+        if(!stage||typeof stage!=='object'||Array.isArray(stage)||
+            Object.keys(stage).some(k=>!['name','steps','environment_args','replay_stages'].includes(k))||
+            typeof stage.name!=='string'||!stage.name.trim()||stage.name.length>100||
+            /[\r\n\x00]/.test(stage.name)||
+            !Number.isSafeInteger(stage.steps)||stage.steps<1000||
+            stage.steps>100000000000-total)
+            throw Error('Invalid Bees curriculum stage '+index+': use a name and 1,000 or more steps within the total 100 billion step limit.');
+        const title=stage.name.trim();
+        if(names.has(title))throw Error('Duplicate curriculum stage name: '+title);
+        names.add(title);
+        const earlier=stage.replay_stages??[];
+        if(!Array.isArray(earlier)||new Set(earlier).size!==earlier.length||
+            earlier.some(n=>!Number.isSafeInteger(n)||n<1||n>=index))
+            throw Error('Curriculum stage '+index+' may replay only distinct earlier stage numbers.');
+        args=mergeEnvironmentArgs(args,stage.environment_args??[]);
+        const start=total;total+=stage.steps;
+        resolved.push({index,name:title,steps:stage.steps,start_step:start,end_step:total,
+            environment_args:args.slice(),replay_stages:earlier.slice(),
+            replay_fraction:earlier.length?fraction:0});
+    }
+    return {total_steps:total,stages:resolved};
+}
+
+module.exports={fields,validateEnvironmentArgs,mergeEnvironmentArgs,resolveCurriculum};

@@ -18,7 +18,7 @@ const {evaluationPolicy,monitoringPolicy,compatibleMonitoringStop,activeEvaluati
 const {ProgressHistory}=require('./experiment_hub_history');
 const {EvaluationHistory}=require('./experiment_hub_evaluation_history');
 const {validateCatalog,supportsDesign}=require('./experiment_hub_design_fields');
-const {validateEnvironmentArgs}=require('./experiment_hub_bees_environment');
+const {validateEnvironmentArgs,resolveCurriculum}=require('./experiment_hub_bees_environment');
 const {SUITES:BEES_EVALUATION_SUITES,validateDefinition:validateBeesEvaluation,
     validateHistoricalOpponents}=require('./experiment_hub_bees_evaluation');
 const beesTrainerSettings=require('./experiment_hub_bees_hyperparameters');
@@ -674,7 +674,7 @@ function resolveBeesResources(parameters,resources,history=[],machineId=null) {
 function validateBeesNativeDefinition(projectId,parameters,resources=null) {
     if(projectId!=='bees_native')return;
     const keys=new Set(['max_steps','envs','seed','device','hyperparameters',
-        'environment_args','worker_sha256','trainer_sha256','runtime_version',
+        'environment_args','curriculum','worker_sha256','trainer_sha256','runtime_version',
         'evaluation_profile','evaluation_matches','evaluation_seed','evaluation_definition','historical_opponents','batch_inference','checkpoint_interval',
         'wan_actors','wan_key_fingerprint','worker_payload_sha256',
         'wan_release_sha256','local_collectors','inference_device','max_policy_lag','auto_envs','wan_actor_slots','wan_actor_capacity']);
@@ -733,6 +733,13 @@ function validateBeesNativeDefinition(projectId,parameters,resources=null) {
         (parameters.evaluation_seed??parameters.seed)>2147483647)
         throw Error('Native Bees scripted benchmark requires a supported profile, independent seed and 1–100 matches per scenario.');
     validateEnvironmentArgs(parameters.environment_args??[]);
+    if(parameters.curriculum!==undefined) {
+        const resolved=resolveCurriculum(parameters.environment_args??[],parameters.curriculum);
+        if(parameters.max_steps!==resolved.total_steps)
+            throw Error('Bees curriculum total must equal the Design training step target.');
+        if(resources!==null)
+            throw Error('This saved curriculum is a draft. The Bees learner does not yet support executing curriculum stage transitions and earlier-environment sampling.');
+    }
     validateBeesEvaluation(parameters);
     if(validateHistoricalOpponents(parameters).length&&!local)
         throw Error('Frozen historical opponents require isolated local collectors.');
@@ -7306,7 +7313,11 @@ class ExperimentHub {
         if(project.id==='ants')throw Error('Ants-v2 Hub integration is retired.');
         const params = project.id==='tinybrains'
             ?tinyBrainsDesignParameters(value.parameters):config(value.parameters);
-        if(project.id==='bees_native')params.evaluation_seed??=42;
+        if(project.id==='bees_native') {
+            params.evaluation_seed??=42;
+            if(params.curriculum!==undefined)
+                params.max_steps=resolveCurriculum(params.environment_args??[],params.curriculum).total_steps;
+        }
         validateBeesNativeDefinition(project.id,params);
         if(project.id==='bees_native') {
             for(const opponent of [
