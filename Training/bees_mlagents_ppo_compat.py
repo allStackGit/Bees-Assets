@@ -3033,14 +3033,9 @@ def _select_poca_ragged_group_obs(
                     np.int64,
                     copy=False,
                 )
-                packed_device = packed_position.values.device
-                compact_tensor = packed_position.values.index_select(
-                    0,
-                    torch.as_tensor(
-                        selected_ids,
-                        dtype=torch.long,
-                        device=packed_device,
-                    ),
+                compact_tensor = _poca_select_observation_rows(
+                    packed_position.values, selected_ids, device,
+                    non_blocking=non_blocking,
                 )
                 if compact_tensor.device != device:
                     if (
@@ -3283,13 +3278,32 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
     }
 
 
+def _poca_select_observation_rows(pool, ids, device, *, non_blocking=False):
+    """Select logical observation rows, transferring only packed blocks when available."""
+    from mlagents.torch_utils import torch
+    from bees_poca_compact_observations import CompactObservationPool
+
+    if isinstance(pool, CompactObservationPool):
+        return pool.select(ids, device, non_blocking=non_blocking)
+    return pool.index_select(
+        0, torch.as_tensor(ids, dtype=torch.long, device=pool.device)
+    ).to(device=device, non_blocking=non_blocking)
+
+
 def _poca_tensor_cache_nbytes(value) -> int:
     """Count unique torch tensor storage represented by a nested cache structure."""
 
     from mlagents.torch_utils import torch
+    from bees_poca_compact_observations import CompactObservationPool
     seen = set()
 
     def visit(item):
+        if isinstance(item, CompactObservationPool):
+            identity = id(item)
+            if identity in seen:
+                return 0
+            seen.add(identity)
+            return item.device_bytes
         if isinstance(item, torch.Tensor):
             identity = id(item)
             if identity in seen:
@@ -3306,9 +3320,12 @@ def _poca_tensor_cache_nbytes(value) -> int:
 
 
 def _poca_move_cache_tensors(value, device):
-    """Recursively move only torch tensors, leaving numpy metadata on CPU."""
+    """Recursively move tensor storage, leaving numpy metadata on CPU."""
 
     from mlagents.torch_utils import torch
+    from bees_poca_compact_observations import CompactObservationPool
+    if isinstance(value, CompactObservationPool):
+        return value.to(device)
     if isinstance(value, torch.Tensor):
         return value.to(device=device)
     if isinstance(value, dict):
@@ -3420,8 +3437,16 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
     reserve_bytes, comparable = _poca_workspace_reserve(
         previous_workspace, _poca_workspace_shape(cache, batch_size), total_bytes
     )
+    from bees_poca_compact_observations import CompactObservationPool
+    shared_pool = (
+        isinstance(group_cache, _PocaPackedGroupObs)
+        and group_cache.focal_ids is not None
+        and isinstance(cache["current_obs"][0], CompactObservationPool)
+        and all(p is None or p.values is cache["current_obs"][0]
+                for field in group_cache.fields for p in field)
+    )
     group_candidate = (
-        allow_group_promotion and sys.platform.startswith("linux")
+        not shared_pool and allow_group_promotion and sys.platform.startswith("linux")
         and comparable and isinstance(group_cache, _PocaPackedGroupObs)
         and group_cache_bytes > 0
     )
@@ -3480,7 +3505,18 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
     # Linux GPU with measured workspace headroom, keep the deduplicated
     # group pool on the device across all epochs instead of gathering and
     # transferring the same wide observations for every minibatch.
-    if group_candidate:
+    if shared_pool:
+        # The pool was already promoted with the focal cache. Keep both
+        # references attached to the same physical allocation.
+        pool = promoted["current_obs"][0]
+        fields = tuple(tuple(None if p is None else _PocaPackedGroupPosition(
+            p.lookup, pool, p.presence) for p in field) for field in group_cache.fields)
+        promoted["groupmate_obs"] = _PocaPackedGroupObs(
+            fields, group_cache.nbytes, input_rows=group_cache.input_rows,
+            unique_rows=group_cache.unique_rows, focal_ids=group_cache.focal_ids)
+        result["group_storage"] = "cuda"
+        result["group_promotion_reason"] = "shared-compact-pool"
+    elif group_candidate:
         group_free, _ = torch.cuda.mem_get_info(device_index)
         result["group_driver_free_before"] = int(group_free)
         if group_cache_bytes + reserve_bytes <= group_free:
@@ -3560,16 +3596,24 @@ def _poca_resident_observation_shard(cache, indices, device, budget):
         fields.append(positions)
 
     focal = source["current_obs"]
-    nbytes = sum(len(indices) * t[0].numel() * t.element_size() for t in focal)
+    from bees_poca_compact_observations import CompactObservationPool, BLOCK
+    def selected_bytes(tensor, ids):
+        if isinstance(tensor, CompactObservationPool):
+            counts = tensor.offsets[ids+1] - tensor.offsets[ids]
+            return int(counts.sum()) * BLOCK * 4
+        return len(ids) * tensor[0].numel() * tensor.element_size()
+    nbytes = sum(selected_bytes(t, indices) for t in focal)
     for pool in pools.values():
         ids = np.unique(np.concatenate(pool.pop("ids"))).astype(np.int64, copy=False)
         pool["ids"] = ids
         t = pool["values"]
-        nbytes += len(ids) * t[0].numel() * t.element_size()
+        nbytes += selected_bytes(t, ids)
     if nbytes > budget:
         return None
 
     def copy_rows(tensor, rows):
+        if isinstance(tensor, CompactObservationPool):
+            return tensor.subset(rows, device)
         # Do not allocate a second full-width temporary on the source GPU.
         result = torch.empty((len(rows), *tensor.shape[1:]), dtype=tensor.dtype, device=device)
         for start in range(0, len(rows), 1024):
@@ -3765,6 +3809,69 @@ def _poca_prepare_dual_presence(cache):
             pos.presence = seen[identity]
 
 
+def _poca_compact_frozen_observations(cache):
+    """Replace wide focal/group copies by one exact shared compact pool."""
+    import numpy as np
+    from bees_poca_compact_observations import CompactObservationPool
+
+    if cache is None or cache.get("factorized_group_obs") or len(cache.get("current_obs", ())) != 1:
+        return
+    focal = cache["current_obs"][0]
+    if focal.device.type != "cpu" or focal.shape[1] != BEES_OBSERVATION_SIZE:
+        return
+    _, available = _poca_cpu_resources()
+    if available is None:
+        return
+    budget = max(0, available - POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES)
+    group = cache.get("groupmate_obs")
+    positions = ([p for field in group.fields for p in field if p is not None]
+                 if isinstance(group, _PocaPackedGroupObs) else [])
+    shared = bool(positions and group.focal_ids is not None
+                  and all(p.values is positions[0].values for p in positions))
+    sources = [(focal, None)]
+    if shared:
+        original = positions[0].values
+        remap = np.full(len(original), -1, dtype=np.int64)
+        for row, identity in enumerate(group.focal_ids):
+            if identity >= 0 and remap[identity] < 0:
+                remap[identity] = row
+        extras = np.flatnonzero(remap < 0)
+        remap[extras] = len(focal) + np.arange(len(extras), dtype=np.int64)
+        sources.append((original, extras))
+    try:
+        pool = CompactObservationPool.build(sources, max_bytes=budget)
+    except (MemoryError, RuntimeError):
+        return
+    if pool is None:
+        return
+    if shared:
+        focal_presence = cache.get("_dual_focal_presence")
+        group_presence = positions[0].presence
+        presence = (None if focal_presence is None or group_presence is None else
+                    {name: np.concatenate((mask, group_presence[name][extras]), axis=0)
+                     for name, mask in focal_presence.items()})
+        fields = []
+        metadata_bytes = 0
+        for field in group.fields:
+            mapped = []
+            for pos in field:
+                if pos is None:
+                    mapped.append(None)
+                    continue
+                lookup = pos.lookup.copy()
+                valid = lookup >= 0
+                lookup[valid] = remap[lookup[valid]]
+                metadata_bytes += lookup.nbytes
+                mapped.append(_PocaPackedGroupPosition(lookup, pool, presence))
+            fields.append(tuple(mapped))
+        focal_ids = np.arange(len(focal), dtype=np.int32)
+        cache["groupmate_obs"] = _PocaPackedGroupObs(
+            fields, metadata_bytes + focal_ids.nbytes,
+            input_rows=group.input_rows, unique_rows=len(pool),
+            focal_ids=focal_ids)
+    cache["current_obs"] = [pool]
+
+
 def _poca_packed_slot_entry(active, batch_size, slot_count):
     """Record singleton occupancy from sorted CPU indices, without a GPU sync."""
     import numpy as np
@@ -3921,6 +4028,18 @@ def _poca_stage_dual_plan_cpu(plan, snapshot, budget):
         nonlocal bytes_used
         if tensor is None or len(ids) == 0:
             return None
+        from bees_poca_compact_observations import CompactObservationPool, BLOCK
+        if isinstance(tensor, CompactObservationPool):
+            counts = tensor.offsets[ids+1] - tensor.offsets[ids]
+            size = int(counts.sum()) * (BLOCK*4 + 2) + (len(ids)+1)*8
+            if size > budget-bytes_used:
+                return None
+            try:
+                target = tensor.subset(ids, pin=True)
+            except (RuntimeError, MemoryError):
+                return None
+            bytes_used += target.nbytes
+            return target
         size = len(ids)*tensor[0].numel()*tensor.element_size()
         if size > budget-bytes_used:
             return None
@@ -3964,8 +4083,11 @@ def _poca_dual_forward_inputs(cache, indices, device, plan=None):
     staged = plan.get("staged_cpu", {})
     def select(tensor, ids, key):
         value = staged.get(key)
+        from bees_poca_compact_observations import CompactObservationPool
         if value is None:
-            value = tensor.index_select(0, torch.as_tensor(ids,dtype=torch.long,device=tensor.device))
+            return _poca_select_observation_rows(tensor, ids, device, non_blocking=True)
+        if isinstance(value, CompactObservationPool):
+            return value.materialize(device, non_blocking=True)
         return value.to(device=device, non_blocking=True)
     focal = [select(t,local,("focal",i)) for i,t in enumerate(source["current_obs"])]
     group = source.get("groupmate_obs")
@@ -4070,9 +4192,8 @@ def _poca_select_forward_observations(cache, indices, device):
 
     source, indices = _poca_resolve_forward_source(cache, indices, device)
     counts = source["groupmate_counts"][indices]
-    focal = [tensor.index_select(
-        0, torch.as_tensor(indices, dtype=torch.long, device=tensor.device)
-    ).to(device=device, non_blocking=True) for tensor in source["current_obs"]]
+    focal = [_poca_select_observation_rows(tensor, indices, device, non_blocking=True)
+             for tensor in source["current_obs"]]
     groups = _select_poca_ragged_group_obs(
         source["groupmate_obs"], indices, counts, device,
         non_blocking=True, factorized=bool(source.get("factorized_group_obs", False)),
@@ -4162,7 +4283,10 @@ def _select_poca_update_tensor_cache(
             cache, indices, device
         )
     else:
-        current_obs = [] if defer_observations else [take(tensor) for tensor in cache["current_obs"]]
+        current_obs = [] if defer_observations else [
+            _poca_select_observation_rows(tensor, indices, device, non_blocking=non_blocking)
+            for tensor in cache["current_obs"]
+        ]
         groupmate_obs = (
             [] if defer_observations else groupmate_obs_override
             if groupmate_obs_override is not None
@@ -4292,13 +4416,8 @@ def _poca_prepare_compact_group_obs(
                     np.int64,
                     copy=False,
                 )
-                values = packed_position.values.index_select(
-                    0,
-                    torch.as_tensor(
-                        selected_ids,
-                        dtype=torch.long,
-                        device=packed_position.values.device,
-                    ),
+                values = _poca_select_observation_rows(
+                    packed_position.values, selected_ids, torch.device("cpu")
                 )
                 if values.device.type != "cpu":
                     raise RuntimeError(
@@ -4505,7 +4624,7 @@ def _poca_select_group_prepare_source(source, indices):
         dtype=np.int32,
     )
     current_obs = [
-        tensor.index_select(0, index_tensor)
+        _poca_select_observation_rows(tensor, indices, torch.device("cpu"))
         for tensor in source["current_obs"]
     ]
     return {
@@ -8369,6 +8488,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         from mlagents.torch_utils import default_device
         if default_device().type == "cuda" and _poca_dual_options_compatible():
             _poca_prepare_dual_presence(tensor_cache)
+            _poca_compact_frozen_observations(tensor_cache)
         cpu_preparation_seconds = time.perf_counter() - update_started
         wait_started = time.perf_counter()
         with learner_gpu_priority():
@@ -9237,7 +9357,13 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 for position in field:
                     if position is not None and id(position.values) not in seen:
                         seen.add(id(position.values))
-                        gpu_group_bytes += position.values.numel() * position.values.element_size()
+                        # Shared compact backing is already charged to the fixed cache.
+                        if any(position.values is t for t in tensor_cache["current_obs"]):
+                            continue
+                        from bees_poca_compact_observations import CompactObservationPool
+                        gpu_group_bytes += (position.values.device_bytes
+                            if isinstance(position.values, CompactObservationPool)
+                            else position.values.numel() * position.values.element_size())
         dual_share = getattr(_POCA_UPDATE_CACHE_STATE, "dual_share", 0)
         _POCA_UPDATE_CACHE_STATE.dual_share = 0
         exchange = getattr(self.optimizer,"_bees_secondary_exchange",None)
