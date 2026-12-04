@@ -5717,6 +5717,10 @@ fn preflight_native_fleet_edit_with_squads_and_tactics(
         .collect::<Vec<_>>();
     let mut highest_fleet_id = 0_i64;
     let mut checked = 0_u64;
+    let reference = if new_refills.is_empty() { None } else {
+        Some(campaign_refill_reference(catalog, progress, side)
+            .ok_or_else(|| invalid("no active campaign route can place the planned replacements"))?)
+    };
     // Completed missions remain replayable with the current career fleet.
     // Preflight every authored configuration, not only unfinished missions;
     // otherwise a purchase or victory reward could make an older Stage
@@ -5773,6 +5777,11 @@ fn preflight_native_fleet_edit_with_squads_and_tactics(
                 .map_err(|error| contextual("shop original FleetShip reassignment", error))?;
             source.install_purchased_ships(&source_archetypes, side, deployed, casualties)
                 .map_err(|error| contextual("shop purchased FleetShip placement", error))?;
+            if reference.is_some_and(|battle|
+                std::ptr::eq(battle, entry) && config == entry.config_for(progress))
+            {
+                require_campaign_refill_placements(&source, new_refills)?;
+            }
             source.omit_killed_fleet_ships(side, casualties)
                 .map_err(|error| contextual("shop saved-fleet casualties", error))?;
             source.validate_campaign_deployment(side)
@@ -6704,6 +6713,32 @@ fn preflight_campaign_refills<T>(
     Ok((validated, Some(failure.to_string())))
 }
 
+fn campaign_refill_reference<'a>(
+    catalog: &'a battle_catalog::BattleCatalog, progress: &battle_catalog::CampaignProgress<'_>,
+    side: i32,
+) -> Option<&'a battle_catalog::BattleEntry> {
+    let mut playable = catalog.battles.iter().filter(|battle|
+        battle.mission.as_ref().is_some_and(|mission|
+            mission.player_side == side && mission.persist_fleet_losses && mission.unlocked(progress)));
+    playable.clone().find(|battle| battle.mission.as_ref()
+        .is_some_and(|mission| !progress.attempted(&mission.id))).or_else(|| playable.next_back())
+}
+
+fn require_campaign_refill_placements(
+    scene: &NativePhysicalScene, refills: &[battle_catalog::CampaignCasualtyRefill],
+) -> io::Result<()> {
+    if let Some(refill) = refills.iter().find(|refill|
+        !scene.campaign_casualty_refill_placed(
+            refill.fleet_ship_id, refill.destination_saved_squad_id, refill.casualty_fleet_ship_id))
+    {
+        return Err(invalid(format!(
+            "FleetShip {} cannot occupy casualty {} in SavedSquad {} on the active campaign route",
+            refill.fleet_ship_id, refill.casualty_fleet_ship_id, refill.destination_saved_squad_id,
+        )));
+    }
+    Ok(())
+}
+
 /// Find physically vacant slots in the upcoming route. A purchase is
 /// bound to its ordered squad; releasing a hull may use any common squad.
 fn plan_campaign_casualty_refills(
@@ -6718,11 +6753,7 @@ fn plan_campaign_casualty_refills(
     {
         return Ok(Vec::new());
     }
-    let mut playable = catalog.battles.iter().filter(|battle|
-        battle.mission.as_ref().is_some_and(|mission|
-            mission.player_side == side && mission.persist_fleet_losses && mission.unlocked(progress)));
-    let Some(battle) = playable.clone().find(|battle| battle.mission.as_ref()
-        .is_some_and(|mission| !progress.attempted(&mission.id))).or_else(|| playable.next_back())
+    let Some(battle) = campaign_refill_reference(catalog, progress, side)
         else { return Ok(Vec::new()); };
     let archetypes = load_native_fleet_edit_scene(&resolve(root, battle.config_for(progress)))?;
     let mut scene = archetypes.clone();
@@ -6969,6 +7000,10 @@ fn run_retire_saved_squad(
     let mut refills = plan_campaign_casualty_refills(
         &catalog, root, &progress, side, Some(saved_squad_id), &replacements, &dead,
     )?;
+    for refill in &mut refills {
+        refill.reposition_existing = progress.authored_current_squad(refill.fleet_ship_id).is_some();
+    }
+    let reference = campaign_refill_reference(&catalog, &progress, side);
     let validate = |refills: &[battle_catalog::CampaignCasualtyRefill]| {
         let mut purchases = purchases.clone();
         let mut authored = authored.clone();
@@ -7018,6 +7053,11 @@ fn run_retire_saved_squad(
                 scene.install_purchased_ships(
                     &original, side, &deployed, casualties,
                 ).map_err(|error| contextual("retired squad purchased fleet", error))?;
+                if !refills.is_empty() && reference.is_some_and(|entry|
+                    std::ptr::eq(entry, battle) && config == battle.config_for(&progress))
+                {
+                    require_campaign_refill_placements(&scene, refills)?;
+                }
                 scene.omit_killed_fleet_ships(side, casualties)
                     .map_err(|error| contextual("retired squad saved casualties", error))?;
                 // Imported squads can also be authored in this route. Their

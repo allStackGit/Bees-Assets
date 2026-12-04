@@ -1508,6 +1508,7 @@ struct NativeCampaignCasualtyRefill {
     casualty: i64,
     offset: Option<[f32; 2]>,
     reposition_existing: bool,
+    replacement_entity: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3028,8 +3029,24 @@ impl NativePhysicalScene {
         &mut self, refills: impl Iterator<Item = (i64, i64, i64, Option<[f32; 2]>, bool)>,
     ) {
         self.campaign_casualty_refill_slots = refills.map(|(ship, squad, casualty, offset, reposition_existing)|
-            ((ship, squad), NativeCampaignCasualtyRefill { casualty, offset, reposition_existing }))
+            ((ship, squad), NativeCampaignCasualtyRefill {
+                casualty, offset, reposition_existing, replacement_entity: None,
+            }))
             .collect();
+    }
+
+    pub fn campaign_casualty_refill_placed(&self, ship: i64, squad: i64, casualty: i64) -> bool {
+        self.campaign_casualty_refill_slots.get(&(ship, squad)).is_some_and(|slot|
+            slot.casualty == casualty && slot.replacement_entity.is_some())
+    }
+
+    fn mark_campaign_casualty_refill(&mut self, ship: i64, owner: usize, casualty: i64, entity: i64) {
+        if let Some(slot) = self.source_squads[owner].saved_squad_id
+            .and_then(|squad| self.campaign_casualty_refill_slots.get_mut(&(ship, squad)))
+            .filter(|slot| slot.casualty == casualty)
+        {
+            slot.replacement_entity = Some(entity);
+        }
     }
 
     fn campaign_casualty_refill_slot(
@@ -3297,6 +3314,9 @@ impl NativePhysicalScene {
                 source_archetypes, &template, &mut next_entity, owner,
                 position, offset, purchase.fleet_ship_id, None,
             )?;
+            if let Some((casualty, ..)) = casualty_slot {
+                self.mark_campaign_casualty_refill(purchase.fleet_ship_id, owner, casualty, parent_id);
+            }
             // The free complements are physical ships, but not new owned
             // FleetShips. Preserve the source type-specific squad grouping
             // and translate its authored formation with the parent.
@@ -3804,6 +3824,9 @@ impl NativePhysicalScene {
                             |(_, position, offset)| (position, offset));
                         formation.offset = slot + (ship.motion.position - position);
                     }
+                }
+                if let Some((casualty, ..)) = refill {
+                    self.mark_campaign_casualty_refill(fleet_id, index, casualty, parent_id);
                 }
                 if !already_in_destination {
                     self.source_squads[index].members.extend(transferred_members.iter().copied());
