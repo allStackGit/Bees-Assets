@@ -315,6 +315,7 @@ def main(argv=None) -> int:
         os.environ.update({
             "BEES_TRAINING_WORKER_ENVS_FILE": str(target),
             "BEES_REMOTE_ADAPT_RAM_MB": str(job["ram_quota_mb"]),
+            "BEES_ACTOR_CPU_BUDGET": str(job["cpu_quota"]),
             "BEES_REMOTE_ADAPT_ROOT_PID": str(os.getpid()),
             "BEES_REMOTE_ADAPT_GPU_PCI": job["expected_gpu_pci"] or "",
             "BEES_REMOTE_ADAPT_GPU_UUID": job["expected_gpu_cuda_uuid"] or "",
@@ -349,7 +350,16 @@ def main(argv=None) -> int:
                         ("accepted_steps_per_sec","actor_accepted_steps_per_second","rate"),
                         ("env_count","actor_active_environments","count"),
                         ("adaptive_target","actor_target_environments","count"),
-                        ("adaptive_memory_bytes","actor_adaptive_memory_bytes","bytes"),
+                        ("adaptive_memory_bytes","actor_adaptive_memory_bytes","count"),
+                        ("effective_actor_cpus","actor_effective_cpu_capacity","count"),
+                        ("inference_threads","actor_inference_threads","count"),
+                        ("active_upload_workers","actor_active_upload_workers","count"),
+                        ("prefetched_policy_activations_total","actor_prefetched_policy_activations","count"),
+                        ("raw_upload_requests_total","actor_raw_upload_requests","count"),
+                        ("compressed_upload_requests_total","actor_compressed_upload_requests","count"),
+                        ("upload_serialized_bytes_total","actor_upload_serialized_bytes","count"),
+                        ("upload_wire_bytes_total","actor_upload_wire_bytes","count"),
+                        ("adaptive_local_accepted_steps_per_sec","actor_local_discovery_steps_per_second","rate"),
                     ):
                         value=report.get(source)
                         if (type(value) in (int,float) and 0<=value<=10**12
@@ -390,8 +400,13 @@ def main(argv=None) -> int:
             "--auth-token-file", job["auth_token_file"],
             "--local-base-port", str(base_port),
             "--torch-device", job["device"],
-            "--torch-threads", str(job["torch_threads"]),
         ]
+        if adaptive:
+            # The frozen thread count remains a valid startup hint, not an
+            # explicit restriction on automatic worker capacity discovery.
+            actor_argv.extend(["--upload-workers",str(min(4,job["cpu_quota"]))])
+        else:
+            actor_argv.extend(["--torch-threads",str(job["torch_threads"])])
         managed = inspect_forward(job)
         if managed is not None:
             return owned_forward(job, managed, actor_argv)
