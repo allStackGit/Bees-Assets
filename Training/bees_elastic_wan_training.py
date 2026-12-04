@@ -1636,9 +1636,10 @@ class ElasticWanBroker(base.WanActorBroker):
                 pending_remote_experiences=self._pending_experiences,
                 pending_remote_experience_limit=self._pending_experience_limit,
                 broker_backpressure_total=self.diagnostics._backpressure_total,
+                **self.upload_admission_snapshot(),
             )
         raw = json.dumps(value, separators=(",", ":"), allow_nan=False)
-        if len(raw) > 2048:
+        if len(raw) > 8192:
             raise RuntimeError("Bees WAN broker status record exceeded its bound.")
         pending = target.parent / ("wan-status." + secrets.token_hex(8) + ".tmp")
         try:
