@@ -336,6 +336,8 @@ def run_local_inference_owner(directory: Path) -> int:
     metrics_path = os.environ.get("BEES_LOCAL_INFERENCE_METRICS_PATH")
     metrics_job = os.environ.get("BEES_HUB_WAN_JOB_ID")
     last_metric_at = 0.0
+    last_memory_signature = None
+    shared_primary = bool(os.environ.get("BEES_PRIMARY_INFERENCE_GPU_LOCK"))
     listener = Listener(
         str(directory / "inference.sock"), family="AF_UNIX", backlog=16,
         authkey=(directory / "key").read_bytes(),
@@ -406,13 +408,41 @@ def run_local_inference_owner(directory: Path) -> int:
             "model_reuses": total_model_reuses,
             "snapshot_fetch_seconds": total_snapshot_fetch_seconds,
             "spare_models": len(spares),
+            "gpu_allocator_allocated_bytes": int(torch.cuda.memory_allocated(0)),
+            "gpu_allocator_reserved_bytes": int(torch.cuda.memory_reserved(0)),
+            "gpu_allocator_peak_bytes": int(torch.cuda.max_memory_allocated(0)),
+            "unmanaged_gpu_provider": any(row["kind"]=="frozen_onnx" for row in metadata.values()),
         }
+
+    def publish_statistics(now, memory_changed=False):
+        nonlocal last_metric_at, last_memory_signature
+        if not metrics_path or not metrics_job:
+            return
+        # Publish newly observed memory requirements before relinquishing
+        # the inference-priority device. Idle owners still publish a heartbeat.
+        if not memory_changed and now-last_metric_at<5:
+            return
+        record = statistics(now)
+        signature = (record["gpu_allocator_peak_bytes"],record["gpu_allocator_reserved_bytes"],
+                     record["active_policy_versions"],record["unmanaged_gpu_provider"])
+        if now-last_metric_at<5 and signature==last_memory_signature:
+            return
+        try:
+            atomic_write_text(Path(metrics_path), json.dumps(record,sort_keys=True)+"\n",encoding="utf-8")
+        except OSError:
+            return
+        last_memory_signature = signature
+        last_metric_at = now
 
     threading.Thread(target=accept, daemon=True, name="bees-local-inference-listener").start()
     print("[Bees local inference] Shared GPU owner ready.", flush=True)
     try:
         while True:
-            first = pending.get()
+            try:
+                first = pending.get(timeout=5)
+            except queue.Empty:
+                publish_statistics(time.monotonic())
+                continue
             items = [first]
             # A short bounded gather window permits simultaneous collectors
             # to form one forward without waiting for slow Unity workers.
@@ -532,6 +562,8 @@ def run_local_inference_owner(directory: Path) -> int:
                                     metadata[key] = {"kind": payload.get("kind", "torch"),
                                                      "step": int(payload.get("step", 0))}
                                     total_loads += 1
+                                    if shared_primary:
+                                        publish_statistics(time.monotonic(), memory_changed=True)
                                 except torch.cuda.OutOfMemoryError:
                                     if not overflow:
                                         raise
@@ -597,6 +629,8 @@ def run_local_inference_owner(directory: Path) -> int:
                             replies.append((result, {name: _slice_local_inference(value, offset, end)
                                                      for name, value in output.items()}))
                             offset = end
+                        if shared_primary:
+                            publish_statistics(time.monotonic(), memory_changed=True)
                 except torch.cuda.OutOfMemoryError as exc:
                     if overflow:
                         total_refusals += len(group)
@@ -611,13 +645,7 @@ def run_local_inference_owner(directory: Path) -> int:
                         respond(result, output)
 
             now = time.monotonic()
-            if metrics_path and metrics_job and now - last_metric_at >= 5:
-                try:
-                    atomic_write_text(Path(metrics_path), json.dumps(statistics(now),
-                        sort_keys=True) + "\n", encoding="utf-8")
-                    last_metric_at = now
-                except OSError:
-                    pass
+            publish_statistics(now)
             if now - window_start >= 30:
                 print(f"[Bees local inference] window={now-window_start:.2f}s "
                       f"batches={batches} requests={requests} agents={agents} "
