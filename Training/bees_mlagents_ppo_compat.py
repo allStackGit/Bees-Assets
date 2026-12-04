@@ -1832,6 +1832,22 @@ def _poca_structured_slot_profile(cache):
         )
         for name, (start, count, size) in families.items()
     }
+    if cache.get("compact_observations_staged"):
+        # The compact sidecar already scanned the exact observation bits.
+        # Profile occupied prefixes without rebuilding wide matrices.
+        presence = cache["_dual_focal_presence"]
+        group = cache["groupmate_obs"]
+        if group.fields and group.fields[0]:
+            presence = group.fields[0][0].presence
+        result = {"slot_profile_rows":len(presence["allies"])}
+        for name in families:
+            mask = presence[name]
+            highest = np.max(np.where(mask,np.arange(1,mask.shape[1]+1),0),axis=1,initial=0)
+            result.update({f"{name}_p50":_poca_percentile(highest,50),
+                           f"{name}_p90":_poca_percentile(highest,90),
+                           f"{name}_p99":_poca_percentile(highest,99),
+                           f"{name}_max":int(highest.max(initial=0))})
+        return result
     samples = {name: [] for name in families}
     tensors = []
     current = cache.get("current_obs") or []
@@ -3318,6 +3334,82 @@ def _select_poca_ragged_group_obs(
     ]
 
 
+def _prepare_poca_observation_chunk(policy, buffer):
+    """Prepare a bounded trajectory's exact immutable features without model work."""
+    import numpy as np
+    from mlagents.torch_utils import torch
+    from mlagents.trainers.trajectory import ObsUtil, GroupObsUtil
+    from bees_poca_compact_observations import CompactObservationPool, PreparedObservationChunks, WeaponSetIndex
+    from bees_mlagents_structured_policy import FACTION_INDEX
+
+    count = buffer.num_experiences
+    if count <= 0 or len(policy.behavior_spec.observation_specs)!=1:
+        return None
+    focal = ObsUtil.from_buffer(buffer,1)[0]
+    groups = buffer[GroupObsUtil.get_name_at(0)]
+    if len(focal)!=count or len(groups)!=count:
+        return None
+    maximum = max(map(len,groups),default=0)
+    # The temporary dense matrix is bounded to one trajectory, never the
+    # full PPO buffer. Leave room for the collector and live optimizer.
+    bound = 256*1024**2
+    _,available = _poca_cpu_resources()
+    if available is not None:
+        bound = min(bound,max(0,(available-POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES)//4))
+    rows = list(focal)
+    objects = {id(row):i for i,row in enumerate(rows)}
+    lookups = np.full((count,maximum),-1,dtype=np.int32)
+    for i,group in enumerate(groups):
+        for j,row in enumerate(group):
+            index = objects.get(id(row))
+            if index is None:
+                index = len(rows)
+                objects[id(row)] = index
+                rows.append(row)
+            lookups[i,j] = index
+    if len(rows)*BEES_OBSERVATION_SIZE*4 > bound:
+        return None
+    dense = np.stack(rows).astype(np.float32,copy=False)
+    if dense.shape!=(len(rows),BEES_OBSERVATION_SIZE):
+        return None
+    tensor = torch.from_numpy(dense)
+    pool = CompactObservationPool.build([(tensor,None)],max_bytes=bound)
+    if pool is None:
+        return None
+    limits = _structured_training_slot_limits(
+        policy,buffer,current_observations_cpu=tensor,include_group_observations=False)
+    presence = _poca_dual_presence(tensor,{})
+    if limits is None or presence is None:
+        return None
+    weapons = WeaponSetIndex.build([(tensor,None)],presence,max_bytes=min(bound,32*1024**2))
+    movement = _bees_movement_activity(policy,buffer,current_observations_cpu=tensor[:count])
+    if movement is None:
+        return None
+    return {"pool":pool,"rows":count,"groups":lookups,"limits":limits,
+            "presence":presence,"weapons":weapons,"movement":movement,
+            "faction":dense[:count,FACTION_INDEX].copy(),
+            "fingerprints":PreparedObservationChunks.fingerprints(pool)}
+
+
+def _take_prepared_poca_observations(buffer, size, groupmate_counts):
+    """Consume an immutable compact sidecar only when it covers the entire buffer."""
+    import numpy as np
+    prepared = getattr(buffer,"_bees_observation_chunks",None)
+    buffer._bees_observation_chunks = None
+    if prepared is None or prepared.rows != size:
+        return None
+    _,available = _poca_cpu_resources()
+    if available is not None and prepared.nbytes > max(0,available-POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES):
+        return None
+    try:
+        result = prepared.finish()
+    except (MemoryError,RuntimeError):
+        return None
+    if result is None or not np.array_equal((result["groups"]>=0).sum(axis=1),groupmate_counts):
+        return None
+    return result
+
+
 def _build_poca_update_tensor_cache(optimizer, buffer):
     """Tensorize fixed PPO fields once while retaining group observations ragged."""
 
@@ -3348,26 +3440,41 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
     if groupmate_counts is None:
         return None
 
-    with learner_stage("ppo.cache.observations"):
-        observation_specs = policy.behavior_spec.observation_specs
-        current_obs = [
-            _poca_bounded_observation_tensor(field, observation_specs[index].shape)
-            for index, field in enumerate(
-                ObsUtil.from_buffer(buffer, len(observation_specs))
-            )
-        ]
-
     factorized_group_obs = bool(
         getattr(optimizer, "_bees_factorized_poca", False)
     )
+    prepared = None if factorized_group_obs else _take_prepared_poca_observations(
+        buffer,size,groupmate_counts)
+    with learner_stage("ppo.cache.observations"):
+        if prepared is not None:
+            current_obs = [prepared["pool"]]
+        else:
+            observation_specs = policy.behavior_spec.observation_specs
+            current_obs = [
+                _poca_bounded_observation_tensor(field, observation_specs[index].shape)
+                for index, field in enumerate(
+                    ObsUtil.from_buffer(buffer, len(observation_specs))
+                )
+            ]
     with learner_stage("ppo.cache.group_observations"):
-        groupmate_obs = _build_poca_group_obs_cache(
-            policy,
-            buffer,
-            groupmate_counts,
-            factorized=factorized_group_obs,
-            current_obs=current_obs,
-        )
+        if prepared is not None:
+            groups = prepared["groups"]
+            fields = tuple(_PocaPackedGroupPosition(
+                np.ascontiguousarray(groups[:,i]),prepared["pool"],prepared["presence"])
+                for i in range(groups.shape[1]))
+            focal_ids = np.arange(size,dtype=np.int32)
+            groupmate_obs = _PocaPackedGroupObs(
+                (fields,),groups.nbytes+focal_ids.nbytes,
+                input_rows=int(groupmate_counts.sum(dtype=np.int64)),
+                unique_rows=len(prepared["pool"]),focal_ids=focal_ids)
+        else:
+            groupmate_obs = _build_poca_group_obs_cache(
+                policy,
+                buffer,
+                groupmate_counts,
+                factorized=factorized_group_obs,
+                current_obs=current_obs,
+            )
 
     def field_tensor(key, dtype):
         return _poca_cpu_tensor(buffer[key].get_batch(), dtype)
@@ -3437,24 +3544,36 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
                 torch.float32,
             )
 
-    movement_activity = _bees_movement_activity(
-        policy, buffer, current_observations_cpu=current_obs[0]
-    )
+    movement_activity = (prepared["movement"] if prepared is not None else
+                         _bees_movement_activity(
+                             policy, buffer, current_observations_cpu=current_obs[0]
+                         ))
     movement_tensor = (
         None
         if movement_activity is None
         else _poca_cpu_tensor(movement_activity, torch.float32)
     )
     from bees_mlagents_structured_policy import FACTION_INDEX
-    faction_values = (
-        current_obs[0][:, FACTION_INDEX]
-        .detach()
-        .cpu()
-        .numpy()
-        .astype(np.float32, copy=True)
-    )
+    faction_values = (prepared["faction"] if prepared is not None else
+                      current_obs[0][:, FACTION_INDEX]
+                      .detach().cpu().numpy().astype(np.float32,copy=True))
+
+    prepared_metadata = {}
+    if prepared is not None:
+        pool = prepared["pool"]
+        weapon_bytes = (0 if pool.weapon_index is None else
+                        sum(ids.nbytes for ids in pool.weapon_index.ids.values())
+                        +pool.weapon_index.active.nbytes)
+        prepared_metadata = {
+            "_dual_focal_presence":{name:mask[:size] for name,mask in prepared["presence"].items()},
+            "compact_observation_dense_bytes":len(pool)*BEES_OBSERVATION_SIZE*4,
+            "compact_observation_packed_bytes":pool.nbytes+weapon_bytes+pool.feature_counts.nbytes,
+            "compact_observation_unique_rows":len(pool),
+            "compact_observations_staged":True,
+        }
 
     return {
+        **prepared_metadata,
         "size": size,
         "current_obs": current_obs,
         "groupmate_obs": groupmate_obs,
@@ -3476,13 +3595,14 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
             dtype=np.int32,
         ),
         "faction_values": faction_values,
-        "slot_limits": _structured_training_slot_limits(
-            policy,
-            buffer,
-            include_group_observations=not factorized_group_obs,
-            current_observations_cpu=current_obs[0],
-            packed_group_observations=groupmate_obs,
-        ),
+        "slot_limits": (prepared["limits"] if prepared is not None else
+            _structured_training_slot_limits(
+                policy,
+                buffer,
+                include_group_observations=not factorized_group_obs,
+                current_observations_cpu=current_obs[0],
+                packed_group_observations=groupmate_obs,
+            )),
         "storage": "cpu",
     }
 
@@ -4185,6 +4305,8 @@ def _poca_prepare_dual_presence(cache):
     # Maximum number of entity slots in one observation, rounded upward.
     width = 256
     focal = cache["current_obs"][0]
+    if cache.get("compact_observations_staged"):
+        return
     if len(focal)*width > limit:
         return
     limits = cache.get("slot_limits") or {}
@@ -4257,6 +4379,8 @@ def _poca_compact_frozen_observations(cache):
     if cache is None or cache.get("factorized_group_obs") or len(cache.get("current_obs", ())) != 1:
         return
     focal = cache["current_obs"][0]
+    if isinstance(focal,CompactObservationPool):
+        return
     if focal.device.type != "cpu" or focal.shape[1] != BEES_OBSERVATION_SIZE:
         return
     _, available = _poca_cpu_resources()
@@ -9149,11 +9273,60 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             trainer._bees_poca_staged_trajectories = deque()
             trainer._bees_poca_staged_experiences = 0
 
+    def _stage_compact_observations(trainer, buffer):
+        from mlagents.torch_utils import default_device
+        from mlagents.trainers.torch_entities.components.reward_providers.extrinsic_reward_provider import ExtrinsicRewardProvider
+
+        if (default_device().type!="cuda" or not _poca_dual_options_compatible()
+                or trainer.policy.sequence_length!=1
+                or not _is_bees_action_spec(trainer.policy.behavior_spec.action_spec)
+                or getattr(trainer.optimizer,"_bees_factorized_poca",False)
+                or any(not isinstance(provider,ExtrinsicRewardProvider)
+                       for provider in trainer.optimizer.reward_signals.values())):
+            return None
+        try:
+            return _prepare_poca_observation_chunk(trainer.policy,buffer)
+        except (MemoryError,RuntimeError):
+            return None
+
     def compact_poca_append_update_buffer(self, trajectory_buffer):
-        # ML-Agents' stock trajectory handler also runs at bookkeeping boundaries.
+        # Stock bookkeeping remains authoritative. Only attach a compact
+        # sidecar when sequence-1 append preserves every original row.
+        from mlagents.trainers.trajectory import ObsUtil
+        from bees_poca_compact_observations import PreparedObservationChunks
+
         if getattr(self.optimizer, "_bees_factorized_poca", False):
             _compact_factorized_poca_buffer_group_observations(trajectory_buffer)
-        return original_poca_append_update_buffer(self, trajectory_buffer)
+            return original_poca_append_update_buffer(self, trajectory_buffer)
+        before = self.update_buffer.num_experiences
+        chunks = getattr(self.update_buffer,"_bees_observation_chunks",None)
+        if before==0:
+            chunks = PreparedObservationChunks()
+        part = getattr(trajectory_buffer,"_bees_prepared_observations",None)
+        if chunks is not None and part is None:
+            part = _stage_compact_observations(self,trajectory_buffer)
+        trajectory_buffer._bees_prepared_observations = None
+        result = original_poca_append_update_buffer(self, trajectory_buffer)
+        target = self.update_buffer
+        after = target.num_experiences
+        valid = (chunks is not None and part is not None and chunks.rows==before
+                 and after-before==part["rows"])
+        if valid:
+            source = ObsUtil.from_buffer(trajectory_buffer,1)[0]
+            appended = ObsUtil.from_buffer(target,1)[0]
+            valid = all(appended[before+i] is row for i,row in enumerate(source))
+        if valid:
+            _,available = _poca_cpu_resources()
+            estimate = part["pool"].nbytes+part["groups"].nbytes+part["rows"]*512
+            valid = (chunks.nbytes+estimate <= POCA_PACKED_GROUP_CACHE_MAX_BYTES
+                     and (available is None or estimate <= max(0,(available-POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES)//2)))
+        if valid:
+            try:
+                chunks.append(part)
+            except (MemoryError,RuntimeError):
+                valid = False
+        target._bees_observation_chunks = chunks if valid else None
+        return result
 
     def _stage_poca_trajectories(trainer):
         from mlagents.trainers.agent_processor import AgentManagerQueue
@@ -9196,6 +9369,11 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     buffer = trajectory.to_agentbuffer()
                     if getattr(trainer.optimizer, "_bees_factorized_poca", False):
                         _compact_factorized_poca_buffer_group_observations(buffer)
+                    else:
+                        # CPU-only preparation is safe while the previous
+                        # frozen update owns the model. Store the result with
+                        # this trajectory until policy-lag admission.
+                        buffer._bees_prepared_observations = _stage_compact_observations(trainer,buffer)
                     staged.append((trajectory, buffer))
                     staged_experiences += len(trajectory.steps)
         trainer._bees_poca_staged_experiences = staged_experiences
