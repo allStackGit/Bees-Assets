@@ -44,6 +44,12 @@ pub enum HostPlayerInputError {
     Driver(NativeLevelDriverError),
 }
 
+impl From<NativePlayerInputError> for HostPlayerInputError {
+    fn from(error: NativePlayerInputError) -> Self {
+        Self::Gameplay(error)
+    }
+}
+
 /// Typed result of one authoritative player-input dispatch. The client,
 /// offline replay, and a future authenticated network owner can all use
 /// the same host entry point without duplicating gameplay routing.
@@ -872,10 +878,9 @@ where
         let plan = NativePlayerMovePlan::prepare(world, input)
             .map_err(HostPlayerInputError::Gameplay)?;
         self.driver.invalidate_environment(index).map_err(HostPlayerInputError::Driver)?;
-        self.connection.retire_player_requests(plan.owner())
-            .map_err(HostPlayerInputError::Connection)?;
-        plan.execute(self.simulation.world_mut(index).expect("located world"))
-            .map_err(HostPlayerInputError::Gameplay)
+        let world = self.simulation.world_mut(index).expect("located world");
+        plan.execute_with_retirement(world, |owner|
+            self.connection.retire_player_requests(owner).map_err(HostPlayerInputError::Connection))
     }
 
     /// Chosen player support actions use the same authority, command director,
@@ -893,11 +898,10 @@ where
             .map_err(HostPlayerInputError::Gameplay)?;
         if plan.retires_pending_authority() {
             self.driver.invalidate_environment(index).map_err(HostPlayerInputError::Driver)?;
-            self.connection.retire_player_requests(plan.owner())
-                .map_err(HostPlayerInputError::Connection)?;
         }
-        plan.execute(self.simulation.world_mut(index).expect("located world"))
-            .map_err(HostPlayerInputError::Gameplay)
+        let world = self.simulation.world_mut(index).expect("located world");
+        plan.execute_with_retirement(world, |owner|
+            self.connection.retire_player_requests(owner).map_err(HostPlayerInputError::Connection))
     }
 
     /// Source MoveSquads selection order; duplicate lifetimes execute once.
@@ -939,12 +943,16 @@ where
         if plans.is_empty() { return Ok(counts); }
         self.driver.invalidate_environment(index).map_err(HostPlayerInputError::Driver)?;
         for plan in plans {
-            self.connection.retire_player_requests(plan.owner())
-                .map_err(HostPlayerInputError::Connection)?;
-            if plan.execute(self.simulation.world_mut(index).expect("located world"))
-                .map_err(HostPlayerInputError::Gameplay)? {
-                counts.accepted_squads += 1;
-            } else { counts.unreachable_squads += 1; }
+            let world = self.simulation.world_mut(index).expect("located world");
+            match plan.execute_with_retirement(world, |owner|
+                self.connection.retire_player_requests(owner).map_err(HostPlayerInputError::Connection))
+            {
+                Ok(true) => counts.accepted_squads += 1,
+                Ok(false) => counts.unreachable_squads += 1,
+                Err(HostPlayerInputError::Gameplay(error)) if error.is_rejection() =>
+                    counts.rejected_squads += 1,
+                Err(error) => return Err(error),
+            }
         }
         Ok(counts)
     }
@@ -1021,12 +1029,17 @@ where
         for plan in plans {
             let owner = plan.owner();
             let replacing_command = plan.retires_pending_authority();
-            if replacing_command {
-                self.connection.retire_player_requests(owner)
-                    .map_err(HostPlayerInputError::Connection)?;
-            }
-            let outcome = plan.execute(self.simulation.world_mut(index).expect("located world"))
-                .map_err(HostPlayerInputError::Gameplay)?;
+            let world = self.simulation.world_mut(index).expect("located world");
+            let outcome = match plan.execute_with_retirement(world, |owner|
+                self.connection.retire_player_requests(owner).map_err(HostPlayerInputError::Connection))
+            {
+                Ok(outcome) => outcome,
+                Err(HostPlayerInputError::Gameplay(error)) if error.is_rejection() => {
+                    counts.rejected_squads += 1;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let stopped_chase = matches!(
                 outcome,
                 bees_gameplay::player_inputs::NativePlayerCommandOutcome::StopChasing { stopped: true },

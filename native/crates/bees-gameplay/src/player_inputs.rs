@@ -1055,6 +1055,16 @@ impl<'a> NativePlayerCommandPlan<'a> {
     pub fn execute<M: NativeLevelPlayerContext, A>(self,
         world: &mut World<NativeLevelState<M, A>>,
     ) -> Result<NativePlayerCommandOutcome, NativePlayerInputError> {
+        self.execute_with_retirement(world, |_| Ok(()))
+    }
+
+    /// Retire pending requests after revalidation and before applying the command.
+    pub fn execute_with_retirement<M: NativeLevelPlayerContext, A, E>(self,
+        world: &mut World<NativeLevelState<M, A>>,
+        retire: impl FnOnce(SquadLifetime) -> Result<(), E>,
+    ) -> Result<NativePlayerCommandOutcome, E>
+    where E: From<NativePlayerInputError>
+    {
         match self.execution {
             NativePlayerCommandExecution::Hold { owner, tick, input, was_chasing } => {
                 let (current, _) = authorized_player_squad(
@@ -1062,22 +1072,23 @@ impl<'a> NativePlayerCommandPlan<'a> {
                 )?;
                 if current != owner || world.tick() != tick ||
                     world.state.events.commands().is_chasing_command(owner) != was_chasing {
-                    return Err(NativePlayerInputError::StaleWorld);
+                    return Err(NativePlayerInputError::StaleWorld.into());
                 }
+                if was_chasing { retire(owner)?; }
                 let state = &mut world.state;
                 let result = state.events.stop_player_chasing(
                     tick, &mut state.combat, owner,
                 ).map_err(NativePlayerInputError::Finalization);
                 if result.is_err() { state.events.fail_player_input(); }
-                result.map(|stopped| NativePlayerCommandOutcome::StopChasing { stopped })
+                result.map(|stopped| NativePlayerCommandOutcome::StopChasing { stopped }).map_err(E::from)
             }
             NativePlayerCommandExecution::Command(plan) =>
-                plan.execute(world).map(NativePlayerCommandOutcome::Command),
+                plan.execute_with_retirement(world, retire).map(NativePlayerCommandOutcome::Command),
             NativePlayerCommandExecution::Move { plan, asteroid_id } => {
                 if world.state.combat.mining_asteroid_position(asteroid_id) != Some(plan.input.destination) {
-                    return Err(NativePlayerInputError::StaleWorld);
+                    return Err(NativePlayerInputError::StaleWorld.into());
                 }
-                plan.execute(world).map(|reachable| NativePlayerCommandOutcome::Move { reachable })
+                plan.execute_with_retirement(world, retire).map(|reachable| NativePlayerCommandOutcome::Move { reachable })
             },
         }
     }
@@ -1184,15 +1195,19 @@ impl<'a> NativePlayerSupportCommandPlan<'a> {
         Ok(Self { input, authority, source, center, enemy, action, bombing, friendlies })
     }
 
-    pub fn execute<M: NativeLevelPlayerContext, A>(self,
+    fn execute_with_retirement<M: NativeLevelPlayerContext, A, E>(self,
         world: &mut World<NativeLevelState<M, A>>,
-    ) -> Result<crate::commands::Activation, NativePlayerInputError> {
+        retire: impl FnOnce(SquadLifetime) -> Result<(), E>,
+    ) -> Result<crate::commands::Activation, E>
+    where E: From<NativePlayerInputError>
+    {
         let current = Self::prepare(world, self.input)?;
         if current.authority != self.authority || current.source != self.source ||
             current.center != self.center || current.enemy != self.enemy {
-            return Err(NativePlayerInputError::StaleWorld);
+            return Err(NativePlayerInputError::StaleWorld.into());
         }
         let owner = self.owner();
+        retire(owner)?;
         let tick = world.tick();
         let state = &mut world.state;
         let result = (|| {
@@ -1220,7 +1235,7 @@ impl<'a> NativePlayerSupportCommandPlan<'a> {
                     })).map_err(NativePlayerInputError::Finalization)
         })();
         if result.is_err() { state.events.fail_player_input(); }
-        result
+        result.map_err(E::from)
     }
 }
 
@@ -1388,12 +1403,23 @@ impl NativePlayerMovePlan {
     pub fn execute<M: NativeLevelPlayerContext, A>(
         self, world: &mut World<NativeLevelState<M, A>>,
     ) -> Result<bool, NativePlayerInputError> {
+        self.execute_with_retirement(world, |_| Ok(()))
+    }
+
+    /// Retire pending requests after revalidation and before applying the move.
+    pub fn execute_with_retirement<M: NativeLevelPlayerContext, A, E>(
+        self, world: &mut World<NativeLevelState<M, A>>,
+        retire: impl FnOnce(SquadLifetime) -> Result<(), E>,
+    ) -> Result<bool, E>
+    where E: From<NativePlayerInputError>
+    {
         // Reject tokens retained across ticks, resets, membership/permission
         // edits or pooled identities before any gameplay mutation.
         let current = Self::prepare_order(world, self.input, self.ground_order)?;
         if current.authority != self.authority {
-            return Err(NativePlayerInputError::StaleWorld);
+            return Err(NativePlayerInputError::StaleWorld.into());
         }
+        retire(self.owner())?;
         let state = &mut world.state;
         let result = (|| {
             state.metadata.cancel_player_scripted_queue(self.authority.owner)
@@ -1415,6 +1441,6 @@ impl NativePlayerMovePlan {
                 .map_err(|error| NativePlayerInputError::Source(error.into()))
         })();
         if result.is_err() { state.events.fail_player_input(); }
-        result
+        result.map_err(E::from)
     }
 }
