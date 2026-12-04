@@ -32,6 +32,17 @@ def curriculum_battle_stage(plan, identity):
     return stage, scenario != stage
 
 
+def curriculum_battle_weight(plan, identity, probability):
+    stage, replay = curriculum_battle_stage(plan, identity)
+    if (type(probability) not in (int, float) or not 0 <= probability < 1
+            or bool(probability) != bool(plan["stages"][stage - 1]["replay_fraction"])
+            or (replay and probability == 0)):
+        raise ValueError("Invalid curriculum battle sampling probability.")
+    # Correct for the probability in force when the battle started, not
+    # when its trajectories finally arrive at the learner.
+    return stage, replay, 1.0 / (probability if replay else 1 - probability)
+
+
 def curriculum_replay_probability(target, probability, current_steps, replay_steps):
     """Translate the fixed experience target into battle sampling probability.
 
@@ -44,15 +55,17 @@ def curriculum_replay_probability(target, probability, current_steps, replay_ste
     total = current_steps + replay_steps
     if total <= 0:
         return probability
-    measured = replay_steps / total
-    if abs(measured - target) <= 0.01:
+    # Inputs are inverse-probability-weighted delivered experience totals.
+    # Their ratio estimates the relative yield of an earlier vs current
+    # battle, even when the experience was generated with different odds.
+    expected = probability * replay_steps / (
+        probability * replay_steps + (1 - probability) * current_steps)
+    if abs(expected - target) <= 0.01:
         return probability
-    # Damping and a bounded odds change tolerate in-flight episodes and
-    # queued trajectories collected with the previous sampling probability.
-    observed_odds = (replay_steps + 1) / (current_steps + 1)
-    target_odds = target / (1 - target)
-    adjustment = min(2.0, max(0.5, math.sqrt(target_odds / observed_odds)))
-    odds = probability / (1 - probability) * adjustment
+    desired_odds = (target / (1 - target)) * (current_steps + 1) / (replay_steps + 1)
+    current_odds = probability / (1 - probability)
+    adjustment = min(2.0, max(0.5, math.sqrt(desired_odds / current_odds)))
+    odds = current_odds * adjustment
     return round(min(0.999, max(0.001, odds / (1 + odds))), 6)
 
 
@@ -306,6 +319,7 @@ class ObservedTeamTrajectory:
     collection_policy_versions: dict
     battle_duration_seconds: float | None = None
     curriculum_battle_identity: int | None = None
+    curriculum_battle_probability: float | None = None
 
     def __getattr__(self, name):
         return getattr(object.__getattribute__(self, "trajectory"), name)
@@ -331,6 +345,7 @@ class PreparedPocaTrajectory:
     observed_team_tail: float | None = None
     battle_duration_seconds: float | None = None
     curriculum_battle_identity: int | None = None
+    curriculum_battle_probability: float | None = None
 
     @classmethod
     def from_trajectory(cls, trajectory):
@@ -345,6 +360,7 @@ class PreparedPocaTrajectory:
             getattr(trajectory, "observed_team_tail", None),
             getattr(trajectory, "battle_duration_seconds", None),
             getattr(trajectory, "curriculum_battle_identity", None),
+            getattr(trajectory, "curriculum_battle_probability", None),
         )
 
     @property
@@ -389,6 +405,9 @@ class PreparedPocaTrajectory:
         identity = getattr(self, "curriculum_battle_identity", None)
         if identity is not None and (type(identity) is not int or not 129 <= identity <= 8256):
             raise ValueError("Prepared POCA trajectory has invalid curriculum provenance.")
+        probability = getattr(self, "curriculum_battle_probability", None)
+        if probability is not None and (type(probability) not in (int, float) or not 0 <= probability < 1):
+            raise ValueError("Prepared POCA trajectory has invalid curriculum sampling probability.")
         terminal = self.steps.terminal
         required = (BufferKey.ENVIRONMENT_REWARDS, BufferKey.GROUP_REWARD,
                     BufferKey.DONE, BufferKey.GROUP_DONES)

@@ -1076,6 +1076,8 @@ internal sealed class RlOneVsOneAgent : Agent
         {
             Academy.Instance.StatsRecorder.Add("Bees/FullTeamReturns/Curriculum/" + group.GetId(),
                 RlOneVsOneTrainingBootstrap.CurriculumBattleIdentity);
+            Academy.Instance.StatsRecorder.Add("Bees/FullTeamReturns/CurriculumProbability/" + group.GetId(),
+                RlOneVsOneTrainingBootstrap.CurriculumBattleProbability);
         }
         FullTeamRewardTotals[group] = total + GetExplicitOutcomeMarker(side, result);
         group.SetGroupReward(FullTeamRewardTotals[group]);

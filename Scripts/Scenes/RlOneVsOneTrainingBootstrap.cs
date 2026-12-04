@@ -68,11 +68,13 @@ internal static class RlOneVsOneTrainingBootstrap
     private static System.Random _curriculumRandom;
     private static int _curriculumScenario;
     private static int _curriculumScheduledStage;
+    private static float _curriculumBattleProbability;
 
     internal static bool HasCurriculum => _curriculum != null;
     internal static int CurriculumScenario => _curriculumScenario;
     // Stage and selected scenario belong to the battle, not the latest learner message.
     internal static int CurriculumBattleIdentity => _curriculumScheduledStage * 128 + _curriculumScenario;
+    internal static float CurriculumBattleProbability => _curriculumBattleProbability;
     internal static RlOneVsOneTrainingOptions CurrentOptions => RuntimeOptions;
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
@@ -84,6 +86,7 @@ internal static class RlOneVsOneTrainingBootstrap
         _curriculumRandom = null;
         _curriculumScenario = 0;
         _curriculumScheduledStage = 0;
+        _curriculumBattleProbability = 0f;
     }
 
     private static void LoadCurriculum()
@@ -148,6 +151,7 @@ internal static class RlOneVsOneTrainingBootstrap
         _curriculum = plan;
         _curriculumScenario = plan.initial_stage;
         _curriculumScheduledStage = plan.initial_stage;
+        _curriculumBattleProbability = plan.initial_replay_probability;
         _runtimeOptions = options[_curriculumScenario - 1];
         _curriculumRandom = new System.Random(RlOneVsOneScenarioSeed.DeriveProcessRoot(plan.seed, args));
     }
@@ -188,6 +192,7 @@ internal static class RlOneVsOneTrainingBootstrap
             selected = definition.replay_stages[_curriculumRandom.Next(definition.replay_stages.Length)];
         }
         _curriculumScheduledStage = current;
+        _curriculumBattleProbability = probability;
         bool changed = selected != _curriculumScenario;
         _curriculumScenario = selected;
         _runtimeOptions = _curriculumOptions[selected - 1];

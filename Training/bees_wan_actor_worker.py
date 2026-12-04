@@ -1834,6 +1834,7 @@ def _full_team_agent_manager_type():
     end_prefix = "Bees/FullTeamReturns/End/"
     duration_prefix = "Bees/FullTeamReturns/Duration/"
     curriculum_prefix = "Bees/FullTeamReturns/Curriculum/"
+    probability_prefix = "Bees/FullTeamReturns/CurriculumProbability/"
 
     class FullTeamAgentManager(AgentManager):
         def __init__(self, *args, versions, retain_training=True, record_discard=None, **kwargs):
@@ -1906,7 +1907,13 @@ def _full_team_agent_manager_type():
             ordinary = {}
             durations = {}
             curricula = {}
+            probabilities = {}
             for key, values in env_stats.items():
+                if key.startswith(probability_prefix):
+                    group = int(key[len(probability_prefix):])
+                    if len(values) != 1 or not 0 <= float(values[0][0]) < 1:
+                        raise RuntimeError("Invalid Unity curriculum sampling probability.")
+                    probabilities[(worker_id, group)] = float(values[0][0])
                 if key.startswith(curriculum_prefix):
                     group = int(key[len(curriculum_prefix):])
                     if len(values) != 1:
@@ -1921,7 +1928,7 @@ def _full_team_agent_manager_type():
                         raise RuntimeError('Invalid Unity battle duration record.')
                     durations[(worker_id, group)] = float(values[0][0])
             for key, values in env_stats.items():
-                if key.startswith(duration_prefix) or key.startswith(curriculum_prefix):
+                if key.startswith((duration_prefix, curriculum_prefix, probability_prefix)):
                     continue
                 if not key.startswith(end_prefix):
                     ordinary[key] = values
@@ -1938,7 +1945,7 @@ def _full_team_agent_manager_type():
                 for trajectory, endpoint, versions in self._pending_team_segments.pop(identity, ()):
                     self.trajectory_queue.put(ObservedTeamTrajectory(
                         trajectory, final_total - endpoint, versions, durations.get(identity),
-                        curricula.get(identity),
+                        curricula.get(identity), probabilities.get(identity),
                     ))
             expected = {identity for identity in self._expected_team_ends if identity[0] == worker_id}
             if not expected.issubset(finished):

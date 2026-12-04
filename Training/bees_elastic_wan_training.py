@@ -516,6 +516,7 @@ class ElasticWanBroker(base.WanActorBroker):
             raise ValueError("Bees curriculum requires isolated hybrid self-play with observed full-team returns (gamma=lambda=1).")
         self._curriculum_steps = collections.Counter()
         self._curriculum_window = collections.Counter()
+        self._curriculum_weighted_window = collections.Counter()
         self._curriculum_replay_probability = (
             float(self._curriculum["stages"][self._curriculum_stage - 1]["replay_fraction"])
             if self._curriculum else None
@@ -1466,8 +1467,10 @@ class ElasticWanBroker(base.WanActorBroker):
             elif not isinstance(steps, list) or not steps:
                 raise ValueError("trajectory must contain at least one experience step")
             if self._curriculum:
-                from bees_wan_transport import curriculum_battle_stage
-                stage, _ = curriculum_battle_stage(self._curriculum, getattr(trajectory, "curriculum_battle_identity", None))
+                from bees_wan_transport import curriculum_battle_weight
+                stage, _, _ = curriculum_battle_weight(self._curriculum,
+                    getattr(trajectory, "curriculum_battle_identity", None),
+                    getattr(trajectory, "curriculum_battle_probability", None))
                 if stage > self._curriculum_stage:
                     raise ValueError("Trajectory belongs to a future curriculum stage.")
             step_count += len(steps)
@@ -1626,11 +1629,13 @@ class ElasticWanBroker(base.WanActorBroker):
         self, policy_versions, control_epoch, learning_team_epoch,
         actor_id, step_count, consumed, released, delivered, ghost, actor_instance_id=None,
         supply_group=None, battle_duration_seconds=None, curriculum_battle_identity=None,
+        curriculum_battle_probability=None,
     ) -> Optional[int]:
         """Validate and account one dequeue using the cohort implementation."""
         return self.consume_versioned_trajectories([(
             policy_versions, control_epoch, learning_team_epoch,
             actor_id, step_count, consumed, released, delivered, ghost, actor_instance_id, supply_group, battle_duration_seconds, curriculum_battle_identity,
+            curriculum_battle_probability,
         )])[0]
 
     def consume_versioned_trajectories(self, requests):
@@ -1652,15 +1657,17 @@ class ElasticWanBroker(base.WanActorBroker):
             delivered_steps = release_steps = 0
             lag_observations = []
             curriculum_steps = collections.Counter()
+            curriculum_weighted_steps = collections.Counter()
             for request in requests:
                 (versions, control, team, actor_id, steps,
                  consumed, released, delivered, ghost, *owner) = request
-                if len(owner) > 4:
+                if len(owner) > 5:
                     raise ValueError("Invalid trajectory owner identity.")
                 instance = owner[0] if owner else None
                 group = owner[1] if len(owner) > 1 else None
                 duration = owner[2] if len(owner) > 2 else None
                 curriculum_identity = owner[3] if len(owner) > 3 else None
+                curriculum_probability = owner[4] if len(owner) > 4 else None
                 if group is not None and not isinstance(group, str):
                     raise ValueError("Invalid trajectory supply group.")
                 if type(steps) is not int or steps < 0:
@@ -1704,11 +1711,13 @@ class ElasticWanBroker(base.WanActorBroker):
                     if delivered:
                         delivered_steps += steps
                         if self._curriculum:
-                            from bees_wan_transport import curriculum_battle_stage
-                            stage, replay = curriculum_battle_stage(self._curriculum, curriculum_identity)
+                            from bees_wan_transport import curriculum_battle_weight
+                            stage, replay, weight = curriculum_battle_weight(
+                                self._curriculum, curriculum_identity, curriculum_probability)
                             if stage > self._curriculum_stage:
                                 raise ValueError("Future curriculum trajectory reached PPO.")
                             curriculum_steps[(stage, replay)] += steps
+                            curriculum_weighted_steps[(stage, replay)] += weight * steps
                         lag_observations.append(('delivered', versions, steps, duration))
 
             # The only operation that may reject accounting happens before
@@ -1727,7 +1736,7 @@ class ElasticWanBroker(base.WanActorBroker):
             self._discarded_stale_trajectories += discarded_count
             self._discarded_stale_trajectory_steps += discarded_steps
             self._ppo_delivered_steps_total += delivered_steps
-            self._record_curriculum_steps_locked(curriculum_steps)
+            self._record_curriculum_steps_locked(curriculum_steps, curriculum_weighted_steps)
             return lags
 
     def record_versioned_trajectory_consumed(
@@ -1753,38 +1762,43 @@ class ElasticWanBroker(base.WanActorBroker):
                 self._consumed_stale_trajectories += 1
                 self._consumed_stale_steps += int(step_count)
 
-    def record_ppo_trajectory_delivered(self, step_count: int, curriculum_battle_identity=None) -> None:
+    def record_ppo_trajectory_delivered(self, step_count: int, curriculum_battle_identity=None,
+                                        curriculum_battle_probability=None) -> None:
         """Count remote experiences dequeued by the learning team's PPO trainer."""
         if step_count < 0:
             raise ValueError("PPO delivered trajectory step count may not be negative")
         with self._condition:
-            counts = {}
+            counts, weighted = {}, {}
             if self._curriculum:
-                from bees_wan_transport import curriculum_battle_stage
-                stage, replay = curriculum_battle_stage(self._curriculum, curriculum_battle_identity)
+                from bees_wan_transport import curriculum_battle_weight
+                stage, replay, weight = curriculum_battle_weight(
+                    self._curriculum, curriculum_battle_identity, curriculum_battle_probability)
                 if stage > self._curriculum_stage:
                     raise ValueError("Future curriculum trajectory reached PPO.")
                 counts[(stage, replay)] = int(step_count)
+                weighted[(stage, replay)] = weight * int(step_count)
             self._release_pending_experiences_locked(step_count)
             self._ppo_delivered_steps_total += int(step_count)
-            self._record_curriculum_steps_locked(counts)
+            self._record_curriculum_steps_locked(counts, weighted)
 
-    def _record_curriculum_steps_locked(self, counts):
+    def _record_curriculum_steps_locked(self, counts, weighted):
         if not self._curriculum:
             return
         self._curriculum_steps.update(counts)
         stage = self._curriculum_stage
         for replay in (False, True):
             self._curriculum_window[replay] += counts.get((stage, replay), 0)
+            self._curriculum_weighted_window[replay] += weighted.get((stage, replay), 0)
         if sum(self._curriculum_window.values()) < self._curriculum_window_size:
             return
         from bees_wan_transport import curriculum_replay_probability
         target = self._curriculum["stages"][stage - 1]["replay_fraction"]
         probability = curriculum_replay_probability(
             target, self._curriculum_replay_probability,
-            self._curriculum_window[False], self._curriculum_window[True],
+            self._curriculum_weighted_window[False], self._curriculum_weighted_window[True],
         )
         self._curriculum_window.clear()
+        self._curriculum_weighted_window.clear()
         if probability != self._curriculum_replay_probability:
             self._curriculum_replay_probability = probability
             self._condition.notify_all()
@@ -2110,6 +2124,7 @@ class ElasticWanBroker(base.WanActorBroker):
                         target = self._curriculum["stages"][stage - 1]["replay_fraction"]
                         self._curriculum_replay_probability = min(0.999, max(0.001, target)) if target else 0.0
                         self._curriculum_window.clear()
+                        self._curriculum_weighted_window.clear()
                         self._condition.notify_all()
         self.diagnostics.observe_trainer_step(step)
 
