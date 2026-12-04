@@ -1202,6 +1202,9 @@ class ElasticActorSession(worker.ActorSession):
                             # No new growth is authorized without a live broker.
                             pass
                 if changed:
+                    if (remote_control_epoch==self.control_epoch
+                            and state.get("learning_team_epoch")==self._learning_team_epoch):
+                        self._prefetch_policy_cohort(state)
                     self._state_changed.set()
                     while (
                         self._state_changed.is_set()
