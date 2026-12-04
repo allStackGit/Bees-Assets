@@ -22,6 +22,7 @@ import os
 from typing import Mapping, Optional
 
 from mlagents.torch_utils import torch, nn
+from bees_hub_live_metrics import record_kernel_dispatch
 from mlagents.trainers.exception import UnityTrainerException
 from mlagents.trainers.torch_entities.action_model import (
     ActionModel as _OriginalActionModel,
@@ -486,7 +487,9 @@ def learner_linear(values, weight, bias=None):
     """
     if _learner_bf16_eligible(values, weight):
         with torch.autocast(device_type="cuda", dtype=torch.bfloat16, cache_enabled=False):
-            return torch.nn.functional.linear(values, weight, bias).float()
+            result = torch.nn.functional.linear(values, weight, bias).float()
+        record_kernel_dispatch("bf16_linear", values.device)
+        return result
     return torch.nn.functional.linear(values, weight, bias)
 
 
@@ -564,7 +567,9 @@ def _group_fixed_encoders(encoders, inputs):
     def batched_linear(b, x, w, bf16):
         if bf16:
             with torch.autocast(device_type="cuda", dtype=torch.bfloat16, cache_enabled=False):
-                return torch.baddbmm(b, x, w.transpose(1, 2)).float()
+                result = torch.baddbmm(b, x, w.transpose(1, 2)).float()
+            record_kernel_dispatch("bf16_batched_linear", x.device)
+            return result
         return torch.baddbmm(b, x, w.transpose(1, 2))
 
     width = max(x.shape[-1] for x in inputs)
@@ -722,10 +727,12 @@ class _MaskedAttentionPool(nn.Module):
             and all(t.is_contiguous() for t in (entities, k, presence))
         ):
             offsets, max_count, padding_bound = segments
-            return _FusedPackedAttention.apply(
+            result = _FusedPackedAttention.apply(
                 entities, q, k, presence, offsets, max_count, 1.0 / self.scale,
                 padding_bound,
             )
+            record_kernel_dispatch("packed_attention", entities.device)
+            return result
 
         safe_indices = flat_indices.clamp_min(0) if padded else flat_indices
         rows = (safe_indices if int(slot_count) == 1 else torch.div(
