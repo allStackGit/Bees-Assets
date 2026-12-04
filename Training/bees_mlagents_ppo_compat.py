@@ -3744,86 +3744,167 @@ def _poca_plan_from_presence(presence, indices, factions=None):
     }
 
 
-def _poca_dual_forward_inputs(cache, indices, device):
-    """Prepare exact focal/critic inputs on the assigned device.
+def _poca_dual_plan_source(cache, indices, device):
+    """Snapshot only immutable CPU metadata, never a device tensor or model."""
+    source, local = _poca_resolve_forward_source(cache, indices, device)
+    group = source.get("groupmate_obs")
+    field = None
+    if isinstance(group, _PocaPackedGroupObs) and len(group.fields)==1 and len(source["current_obs"])==1:
+        field = tuple(None if pos is None else
+                      (id(pos.values), pos.lookup, pos.presence) for pos in group.fields[0])
+    return (id(source), local.copy(), source["groupmate_counts"],
+            source.get("_dual_focal_presence"), source.get("faction_values"), field)
 
-    A packed group cache already contains exact observation identities. Reuse
-    those identities directly rather than copying dense padded rows or comparing
-    float vectors a second time. Focal rows remain independently encoded.
-    """
+
+def _poca_dual_input_plan(snapshot):
+    """Construct exact packing/dedup indices without using either GPU."""
+    import numpy as np
+    source_id, local, counts, presence, factions, field = snapshot
+    counts = counts[local]
+    actor_plan = _poca_plan_from_presence(presence, local, factions)
+    plan = {"source_id":source_id, "local":local, "actor":actor_plan, "dedup":None}
+    max_groups = int(counts.max()) if len(counts) else 0
+    if not max_groups or field is None:
+        return plan
+    pools, selected = {}, []
+    for position in range(max_groups):
+        entry = field[position]
+        rows = np.flatnonzero(counts > position)
+        if entry is None:
+            return plan
+        key, lookup, group_presence = entry
+        ids = lookup[local[rows]]
+        if (ids < 0).any():
+            return plan
+        pool = pools.setdefault(key, {"position":position, "presence":group_presence, "parts":[]})
+        pool["parts"].append(ids)
+        selected.append((rows,key,ids))
+    offset = len(local)
+    for pool in pools.values():
+        ids = np.unique(np.concatenate(pool.pop("parts"))).astype(np.int64, copy=False)
+        pool.update(ids=ids, offset=offset)
+        offset += len(ids)
+    input_rows = len(local) + int(counts.sum())
+    if input_rows-offset < POCA_DEDUP_MIN_SAVED_ROWS:
+        return plan
+    masks = ({name:[mask[local]] for name,mask in presence.items()} if presence is not None else None)
+    for pool in pools.values():
+        group_presence = pool.pop("presence")
+        if masks is not None:
+            if group_presence is None:
+                masks = None
+            else:
+                for name,parts in masks.items():
+                    parts.append(group_presence[name][pool["ids"]])
+    packed_plan = None
+    if masks is not None:
+        packed_plan = _poca_plan_from_presence(
+            {name:np.concatenate(parts, axis=0) for name,parts in masks.items()},
+            np.arange(offset, dtype=np.int64))
+    plan["dedup"] = {
+        "pools":tuple((p["position"],p["ids"]) for p in pools.values()),
+        "groups":tuple((rows,np.searchsorted(pools[key]["ids"], ids)+pools[key]["offset"])
+                       for rows,key,ids in selected),
+        "packed_entity_plan":packed_plan, "input_rows":input_rows, "unique_rows":offset,
+    }
+    return plan
+
+
+def _poca_dual_forward_inputs(cache, indices, device, plan=None):
+    """Materialize one admitted shard using an exact, optionally prefetched plan."""
     import numpy as np
     from mlagents.torch_utils import torch
 
     source, local = _poca_resolve_forward_source(cache, indices, device)
+    if (plan is None or plan["source_id"] != id(source)
+            or not np.array_equal(plan["local"], local)):
+        plan = _poca_dual_input_plan(_poca_dual_plan_source(cache, indices, device))
     counts = source["groupmate_counts"][local]
     focal = [t.index_select(0, torch.as_tensor(local, dtype=torch.long, device=t.device))
                .to(device=device, non_blocking=True) for t in source["current_obs"]]
-    presence = source.get("_dual_focal_presence")
-    actor_plan = _poca_plan_from_presence(presence, local, source.get("faction_values"))
     group = source.get("groupmate_obs")
-    max_groups = int(counts.max()) if len(counts) else 0
-    if not max_groups:
-        return focal, [], actor_plan, None
-    if isinstance(group, _PocaPackedGroupObs) and len(group.fields)==1 and len(focal)==1:
-        field = group.fields[0]
-        pools = {}
-        selected = []
-        for position in range(max_groups):
-            entry = field[position]
-            rows = np.flatnonzero(counts > position)
-            if entry is None:
-                break
-            ids = entry.lookup[local[rows]]
-            if (ids < 0).any():
-                break
-            key = id(entry.values)
-            pool = pools.setdefault(key, {"entry":entry, "parts":[]})
-            pool["parts"].append(ids)
-            selected.append((rows,key,ids))
-        if len(selected) == max_groups:
-            offset = len(local)
-            for pool in pools.values():
-                ids = np.unique(np.concatenate(pool.pop("parts"))).astype(np.int64, copy=False)
-                pool.update(ids=ids, offset=offset)
-                offset += len(ids)
-            input_rows = len(local) + int(counts.sum())
-            if input_rows-offset >= POCA_DEDUP_MIN_SAVED_ROWS:
-                unique = [focal[0]]
-                masks = ({name:[mask[local]] for name,mask in presence.items()}
-                         if presence is not None else None)
-                for pool in pools.values():
-                    entry, ids = pool["entry"], pool["ids"]
-                    unique.append(entry.values.index_select(0, torch.as_tensor(
-                        ids, dtype=torch.long, device=entry.values.device)).to(device=device, non_blocking=True))
-                    if masks is not None:
-                        if entry.presence is None:
-                            masks = None
-                        else:
-                            for name,parts in masks.items():
-                                parts.append(entry.presence[name][ids])
-                unique_obs = torch.cat(unique, dim=0)
-                packed_plan = None
-                if masks is not None:
-                    packed_plan = _poca_plan_from_presence(
-                        {name:np.concatenate(parts, axis=0) for name,parts in masks.items()},
-                        np.arange(offset, dtype=np.int64))
-                groups, mappings = [], []
-                for rows,key,ids in selected:
-                    pool = pools[key]
-                    mappings.append(torch.as_tensor(
-                        np.searchsorted(pool["ids"], ids)+pool["offset"], dtype=torch.long, device=device))
-                    placeholder = torch.full((len(local),1), float("nan"), dtype=focal[0].dtype, device=device)
-                    placeholder.index_fill_(0, torch.as_tensor(rows, dtype=torch.long, device=device), 0.0)
-                    groups.append([placeholder])
-                return focal, groups, actor_plan, {
-                    "unique_obs":[unique_obs], "current_inverse":torch.arange(len(local),device=device),
-                    "group_inverse":mappings, "packed_entity_plan":packed_plan,
-                    "input_rows":input_rows, "unique_rows":offset,
-                }
+    dedup = plan["dedup"]
+    if dedup is not None:
+        unique = [focal[0]]
+        for position, ids in dedup["pools"]:
+            values = group.fields[0][position].values
+            unique.append(values.index_select(0, torch.as_tensor(
+                ids, dtype=torch.long, device=values.device)).to(device=device, non_blocking=True))
+        unique_obs = torch.cat(unique, dim=0)
+        groups, mappings = [], []
+        for rows, ids in dedup["groups"]:
+            mappings.append(torch.as_tensor(ids, dtype=torch.long, device=device))
+            placeholder = torch.full((len(local),1), float("nan"), dtype=focal[0].dtype, device=device)
+            placeholder.index_fill_(0, torch.as_tensor(rows, dtype=torch.long, device=device), 0.0)
+            groups.append([placeholder])
+        return focal, groups, plan["actor"], {
+            "unique_obs":[unique_obs], "current_inverse":torch.arange(len(local),device=device),
+            "group_inverse":mappings, "packed_entity_plan":dedup["packed_entity_plan"],
+            "input_rows":dedup["input_rows"], "unique_rows":dedup["unique_rows"],
+        }
     groups = _select_poca_ragged_group_obs(
         group, local, counts, device, non_blocking=True,
         factorized=bool(source.get("factorized_group_obs", False)))
-    return focal, groups, actor_plan, None
+    return focal, groups, plan["actor"], None
+
+
+class _PocaDualPlanPrefetcher:
+    """One-batch CPU lookahead; actual memory admission always owns placement."""
+
+    def __init__(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bees-poca-plan")
+        self.pending = None
+        self.hits = self.misses = 0
+        self.wait_seconds = 0.0
+
+    def submit(self, cache, indices, rows):
+        from mlagents.torch_utils import torch
+        if self.pending is not None:
+            raise RuntimeError("Unconsumed dual minibatch plan.")
+        ordered, rows = _poca_resident_minibatch_order(cache, indices, rows)
+        if not 0 < rows < len(ordered):
+            return
+        left = _poca_dual_plan_source(cache, ordered[:-rows], torch.device("cuda",0))
+        right = _poca_dual_plan_source(cache, ordered[-rows:], torch.device("cuda",1))
+        self.pending = self.executor.submit(self._build, left, right)
+
+    @staticmethod
+    def _build(left, right):
+        return (_poca_dual_input_plan(left), _poca_dual_input_plan(right))
+
+    def consume(self, cache, indices, rows):
+        import numpy as np
+        from mlagents.torch_utils import torch
+        future, self.pending = self.pending, None
+        if future is None:
+            return None
+        started = time.perf_counter()
+        plans = future.result()
+        self.wait_seconds += time.perf_counter()-started
+        for plan, selection, device in zip(plans, (indices[:-rows],indices[-rows:]),
+                                           (torch.device("cuda",0),torch.device("cuda",1))):
+            source, local = _poca_resolve_forward_source(cache, selection, device)
+            if plan["source_id"] != id(source) or not np.array_equal(plan["local"], local):
+                self.misses += 1
+                return None
+        self.hits += 1
+        return plans
+
+    def discard(self):
+        # No tensor or device ownership is retained by this task. Consume its
+        # result before submitting another to keep the queue strictly bounded.
+        future, self.pending = self.pending, None
+        if future is not None:
+            if not future.cancel():
+                future.result()
+            self.misses += 1
+
+    def close(self):
+        try:
+            self.discard()
+        finally:
+            self.executor.shutdown(wait=True)
 
 
 def _poca_select_forward_observations(cache, indices, device):
@@ -4933,6 +5014,7 @@ def _poca_dual_device_forward(
     body = optimizer.critic.network_body
     prepared = {}
     executor = getattr(_POCA_UPDATE_CACHE_STATE, "dual_executor", None)
+    prefetched_plans = getattr(_POCA_UPDATE_CACHE_STATE, "dual_prefetched_plans", None)
     with torch.no_grad():
         if forward_source is None:
             mask = body._get_masks_from_nans([current_obs] + groupmate_obs)
@@ -4945,7 +5027,9 @@ def _poca_dual_device_forward(
             def prepare(start, end, device, stream):
                 with torch.no_grad(), torch.cuda.stream(stream), torch.cuda.device(device), torch.device(device):
                     if actions is not None:
-                        result = _poca_dual_forward_inputs(source, indices[start:end], device)
+                        plans = prefetched_plans
+                        result = _poca_dual_forward_inputs(source, indices[start:end], device,
+                                                          None if plans is None else plans[int(start != 0)])
                     else:
                         focal, groups = _poca_select_forward_observations(source, indices[start:end], device)
                         result = (focal, groups, None, None)
@@ -8300,6 +8384,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         from bees_hub_live_metrics import try_gpu_slot
         _POCA_UPDATE_CACHE_STATE.dual_share = requested_secondary_share
         _POCA_UPDATE_CACHE_STATE.dual_executor = None
+        _POCA_UPDATE_CACHE_STATE.dual_plan_prefetcher = None
+        _POCA_UPDATE_CACHE_STATE.dual_prefetched_plans = None
+        _POCA_UPDATE_CACHE_STATE.dual_next_indices = None
         # If the controller retired second-device work, return its unused
         # allocator memory. Do this at a completed-update boundary, not
         # every minibatch (which would also disrupt the primary allocator).
@@ -8333,6 +8420,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             if _POCA_UPDATE_CACHE_STATE.dual_share:
                 from concurrent.futures import ThreadPoolExecutor
                 _POCA_UPDATE_CACHE_STATE.dual_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bees-poca-secondary")
+                if (tensor_cache is not None and not _POCA_OPTIMIZATIONS.effective_sync_cleanup
+                        and not _POCA_OPTIMIZATIONS.minibatch_prefetch):
+                    _POCA_UPDATE_CACHE_STATE.dual_plan_prefetcher = _PocaDualPlanPrefetcher()
             gradient_noise = _sample_poca_gradient_noise(
                 self, update_buffer, tensor_cache, batch_size,
             )
@@ -8512,6 +8602,12 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                             flush=True,
                         )
                     try:
+                        if (_POCA_UPDATE_CACHE_STATE.dual_plan_prefetcher is not None
+                                and epoch_order is not None and offset_index+1 < len(offsets)):
+                            next_offset = offsets[offset_index+1]
+                            _POCA_UPDATE_CACHE_STATE.dual_next_indices = epoch_order[next_offset:next_offset+current_batch_size]
+                        else:
+                            _POCA_UPDATE_CACHE_STATE.dual_next_indices = None
                         update_stats = self.optimizer.update(
                             minibatch,
                             current_n_sequences,
@@ -8576,6 +8672,12 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 hardware_summary = hardware_profiler.stop(
                     hardware_loop_seconds
                 )
+            dual_prefetcher = getattr(_POCA_UPDATE_CACHE_STATE, "dual_plan_prefetcher", None)
+            if dual_prefetcher is not None:
+                dual_prefetcher.close()
+                _POCA_UPDATE_CACHE_STATE.dual_plan_prefetcher = None
+            _POCA_UPDATE_CACHE_STATE.dual_next_indices = None
+            _POCA_UPDATE_CACHE_STATE.dual_prefetched_plans = None
             executor = getattr(_POCA_UPDATE_CACHE_STATE, "dual_executor", None)
             if executor is not None:
                 executor.shutdown(wait=True)
@@ -8848,6 +8950,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             "secondary_optimizer_state_skipped_bytes": exchange_end[1]-exchange_start[1],
             "secondary_optimizer_gradient_transfer_bytes": exchange_end[2]-exchange_start[2],
             "secondary_share": dual_share,
+            "secondary_plan_prefetch_hits": dual_prefetcher.hits if dual_prefetcher is not None else 0,
+            "secondary_plan_prefetch_misses": dual_prefetcher.misses if dual_prefetcher is not None else 0,
+            "secondary_plan_prefetch_wait_seconds": dual_prefetcher.wait_seconds if dual_prefetcher is not None else 0.0,
             "secondary_resident_rows": int(_POCA_UPDATE_CACHE_STATE.secondary_resident_rows),
             "secondary_resident_bytes": int(_POCA_UPDATE_CACHE_STATE.secondary_resident_bytes),
             "secondary_minibatches": int(getattr(_POCA_UPDATE_CACHE_STATE, "dual_minibatches", 0)),
@@ -9670,7 +9775,15 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         _POCA_UPDATE_CACHE_STATE.admitted_dual_share = share
                         _POCA_UPDATE_CACHE_STATE.admitted_dual_rows = rows
                         _POCA_UPDATE_CACHE_STATE.secondary_gradients = None
+                        plan_prefetcher = getattr(_POCA_UPDATE_CACHE_STATE, "dual_plan_prefetcher", None)
                         try:
+                            if plan_prefetcher is not None:
+                                _POCA_UPDATE_CACHE_STATE.dual_prefetched_plans = plan_prefetcher.consume(cache, indices, rows)
+                                following = _POCA_UPDATE_CACHE_STATE.dual_next_indices
+                                if following is not None:
+                                    predicted = secondary_row_count(cache["groupmate_counts"][following],
+                                                                    _poca_balanced_share(self,share))
+                                    plan_prefetcher.submit(cache, following, predicted)
                             result = _masked_poca_update_impl(self,batch,num_sequences)
                             if _POCA_UPDATE_CACHE_STATE.admitted_dual_share:
                                 _POCA_UPDATE_CACHE_STATE.dual_minibatches += 1
@@ -9680,6 +9793,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                             _POCA_UPDATE_CACHE_STATE.secondary_gradients = None
                             _POCA_UPDATE_CACHE_STATE.admitted_dual_share = 0
                             _POCA_UPDATE_CACHE_STATE.admitted_dual_rows = 0
+                            _POCA_UPDATE_CACHE_STATE.dual_prefetched_plans = None
                     else:
                         # A resident pool must never prevent training from
                         # obtaining its measured workspace on the second GPU.
@@ -9687,6 +9801,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         cache.pop("_dual_observation_shards", None)
                         _POCA_UPDATE_CACHE_STATE.indices = original_indices
                         _POCA_UPDATE_CACHE_STATE.dual_memory_rejections += 1
+        plan_prefetcher = getattr(_POCA_UPDATE_CACHE_STATE, "dual_plan_prefetcher", None)
+        if plan_prefetcher is not None:
+            plan_prefetcher.discard()
         return _masked_poca_update_impl(self, batch, num_sequences)
 
     def _masked_poca_update_impl(self, batch, num_sequences):
