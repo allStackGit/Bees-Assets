@@ -291,6 +291,26 @@ if _PACKED_ATTENTION_TRITON:
         tl.store(OUT+r[:,None]*H+h[None,:], out,
                  (r[:,None]<ROWS)&(h[None,:]<H))
 
+    @triton.jit(do_not_specialize=["ROWS"])
+    def _leaky_bf16_gradient(G, Activation, Out, ROWS,
+                             WIDTH: tl.constexpr, G0: tl.constexpr, G1: tl.constexpr,
+                             SLOPE: tl.constexpr, BLOCK: tl.constexpr):
+        i = tl.program_id(0)*BLOCK+tl.arange(0,BLOCK)
+        row,col = i//WIDTH,i%WIDTH
+        valid = row<ROWS
+        g = tl.load(G+row*G0+col*G1,valid,0.0).to(tl.float32)
+        a = tl.load(Activation+i,valid,0.0)
+        tl.store(Out+i,tl.where(a>0.0,g,g*SLOPE).to(tl.bfloat16),valid)
+
+    def _small_mlp_activation_gradient(grad, activation, slope):
+        rows,width = activation.shape
+        result = activation.new_empty(activation.shape,dtype=torch.bfloat16)
+        with torch.cuda.device(activation.device):
+            _leaky_bf16_gradient[(triton.cdiv(rows*width,256),)](
+                grad,activation,result,rows,width,*grad.stride(),slope,256,
+                num_warps=4)
+        return result
+
     class _SmallMLP(torch.autograd.Function):
         @staticmethod
         def forward(ctx, values, w1, b1, w2, b2, slope1, slope2):
@@ -316,13 +336,13 @@ if _PACKED_ATTENTION_TRITON:
             # per-tile weight-gradient buffer or atomic accumulation.
             # Round the activation/linear gradients at the same boundaries
             # as a BF16 autocast MLP, returning FP32 master-weight gradients.
-            d2 = torch.where(out>0,grad,grad*s2).to(torch.bfloat16)
+            d2 = _small_mlp_activation_gradient(grad,out,s2)
             dw2 = (d2.T @ hidden).float() if needs[3] else None
             db2 = d2.sum(dim=0).float() if needs[4] else None
             dx = dw1 = db1 = None
             if any(needs[:3]):
                 dh = d2 @ w2.to(torch.bfloat16)
-                d1 = torch.where(hidden>0,dh.float(),dh.float()*s1).to(torch.bfloat16)
+                d1 = _small_mlp_activation_gradient(dh,hidden,s1)
                 if needs[0]:
                     dx = (d1 @ w1.to(torch.bfloat16)).float()
                 if needs[1]:
