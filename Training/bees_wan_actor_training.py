@@ -385,9 +385,14 @@ class WanActorBroker:
         self._trajectory_batches: queue.Queue = queue.Queue(maxsize=options.max_queued_batches)
         # Only decoding holds these permits; WAN body transfer must not.
         # Keep CPU-intensive decompression bounded independently of buffered bytes.
-        self._upload_decode_slots = threading.BoundedSemaphore(
-            min(8, max(2, (os.cpu_count() or 4) // 2))
-        )
+        from bees_runtime_capacity import cpu_and_memory
+        cpus, memory = cpu_and_memory()
+        # The decoder also validates complete expanded trajectories. Size
+        # the pool from the leased CPU capacity and worst-case decoded body
+        # memory, not from the number of host logical processors.
+        memory_slots = max(1, memory // (3 * MAX_DECOMPRESSED_PAYLOAD_BYTES)) if memory is not None else 1
+        self._upload_decoder_capacity = max(1, min(cpus // 2, memory_slots, options.actor_count or 1))
+        self._upload_decode_slots = threading.BoundedSemaphore(self._upload_decoder_capacity)
         self._upload_buffered_body_bytes = 0
         self._upload_decoder_waits_total = 0
         self._upload_rejections = {
@@ -417,6 +422,7 @@ class WanActorBroker:
                 "upload_rejected_body_budget_total": self._upload_rejections["body_budget"],
                 "upload_rejected_closed_total": self._upload_rejections["broker_closed"],
                 "upload_decoder_waits_total": self._upload_decoder_waits_total,
+                "upload_decoder_capacity": self._upload_decoder_capacity,
                 "upload_buffered_body_bytes": self._upload_buffered_body_bytes,
                 "upload_buffered_body_limit_bytes": MAX_BUFFERED_UPLOAD_BODY_BYTES,
             }
