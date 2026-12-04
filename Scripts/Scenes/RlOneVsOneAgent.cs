@@ -1486,7 +1486,27 @@ internal sealed class RlOneVsOneAgent : Agent
         perception.Collect(ship, side, sensor, frameQuarterTurns, teamId);
         sensor.AddObservation(ship.Level != null ? ship.Level.GetNormalizedRlEpisodeProgress() : 0f);
         sensor.AddObservation(side == ConfigData.Configuration.BeeSide ? 1f : -1f);
-        AddZeroObservations(sensor, RlPolicySchema.ReservedObservationCount);
+        // Reuse fifteen reserved channels without shifting existing observation offsets.
+        for (int slot = 0; slot < MaxWeaponSlots; slot++)
+        {
+            Turret turret = ship.Weapons != null && slot < ship.Weapons.Count
+                ? ship.Weapons[slot] as Turret : null;
+            Vector2 aim = Vector2.zero;
+            if (turret != null && turret.SupportsIndependentRlAim)
+            {
+                aim = turret.IsRlControlled ? turret.RlAimDirection : (turret.TargetPoint - turret.GetPosition()).normalized;
+                if (aim.sqrMagnitude < 0.000001f)
+                {
+                    float radians = turret.Rotation * Mathf.Deg2Rad;
+                    aim = new Vector2(-Mathf.Sin(radians), Mathf.Cos(radians));
+                }
+                aim = RlPolicyCoordinateFrame.WorldToPolicy(aim, frameQuarterTurns);
+            }
+            sensor.AddObservation(aim.x);
+            sensor.AddObservation(aim.y);
+            sensor.AddObservation(turret != null && turret.RlShotInProgress ? 1f : 0f);
+        }
+        AddZeroObservations(sensor, RlPolicySchema.ReservedObservationCount - 3 * MaxWeaponSlots);
     }
 
     internal static void SetCommunicationActions(Ship ship, ActionSegment<float> continuous)

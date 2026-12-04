@@ -409,6 +409,7 @@ def _bees_bc_weapon_activity(policy, mini_batch):
         BEES_OBSERVATION_SIZE,
         SELF_WEAPON_SIZE,
         SELF_WEAPON_START,
+        RESERVED_START,
     )
 
     if not _is_bees_action_spec(policy.behavior_spec.action_spec):
@@ -427,7 +428,9 @@ def _bees_bc_weapon_activity(policy, mini_batch):
     for slot in range(BEES_WEAPON_SLOTS):
         turret_index = SELF_WEAPON_START + slot * SELF_WEAPON_SIZE + 10
         activity[:, slot] = (raw[:, turret_index] > 0.5).astype(np.float32)
-    return activity
+    command = raw[:, RESERVED_START:RESERVED_START+3*BEES_WEAPON_SLOTS].reshape(-1, BEES_WEAPON_SLOTS, 3)
+    independent = activity * (np.sum(command[:, :, :2] ** 2, axis=2) > 0.5)
+    return (activity, independent)
 
 
 def _bees_masked_behavioral_cloning_loss(
@@ -452,11 +455,9 @@ def _bees_masked_behavioral_cloning_loss(
         if action_spec.continuous_size > 0
         else log_probs.all_discrete_tensor
     )
-    activity = torch.as_tensor(
-        weapon_activity,
-        dtype=reference.dtype,
-        device=reference.device,
-    )
+    fire_activity, aim_activity = weapon_activity if isinstance(weapon_activity, tuple) else (weapon_activity, weapon_activity)
+    activity = torch.as_tensor(fire_activity, dtype=reference.dtype, device=reference.device)
+    aim_activity = torch.as_tensor(aim_activity, dtype=reference.dtype, device=reference.device)
 
     loss = reference.new_tensor(0.0)
     if action_spec.continuous_size > 0:
@@ -479,7 +480,7 @@ def _bees_masked_behavioral_cloning_loss(
             continuous_mask[
                 :,
                 aim_start : aim_start + BEES_WEAPON_AIM_ACTIONS_PER_SLOT,
-            ] = activity[:, slot : slot + 1] * expert_actions.discrete_tensor[:, BEES_AIM_CHANGE_BRANCH_START+slot:BEES_AIM_CHANGE_BRANCH_START+slot+1]
+            ] = aim_activity[:, slot : slot + 1] * expert_actions.discrete_tensor[:, BEES_AIM_CHANGE_BRANCH_START+slot:BEES_AIM_CHANGE_BRANCH_START+slot+1]
 
         # Passive Human/HiveMind recorders have no communication control surface and
         # intentionally leave these RL-private channels at zero. Zero is not an expert
@@ -543,7 +544,7 @@ def _bees_masked_behavioral_cloning_loss(
                     / torch.clamp(active_count, min=1.0)
                 )
             elif branch_index < BEES_SPECIAL_BRANCH:
-                branch_activity = activity[:, branch_index - BEES_AIM_CHANGE_BRANCH_START]
+                branch_activity = aim_activity[:, branch_index - BEES_AIM_CHANGE_BRANCH_START]
                 active_count = branch_activity.sum()
                 if float(active_count.detach().cpu().item()) <= 0.0:
                     continue

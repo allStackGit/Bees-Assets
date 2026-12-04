@@ -64,6 +64,19 @@ class CircularAimDistribution:
         return self.sample()
 
 
+def cartesian_location(direction):
+    """Map a two-component mean to a circular location without singular gradients.
+
+    No exploration or action gate depends on the length of this vector.
+    Avoid atan2 at the origin (including its undefined backward derivative).
+    """
+    x, y = direction.float().unbind(dim=-1)
+    valid = x.square() + y.square() >= 1.0e-8
+    x = torch.where(valid, x, torch.ones_like(x))
+    y = torch.where(valid, y, torch.zeros_like(y))
+    return torch.atan2(y, x) / math.pi
+
+
 class CircularWeaponAimHead(torch.nn.Module):
     """Shared weapon head: angle location, precision and independent retain/change logits.
 
@@ -73,7 +86,7 @@ class CircularWeaponAimHead(torch.nn.Module):
 
     def __init__(self, input_size):
         super().__init__()
-        self.location = torch.nn.Linear(input_size, 1)
+        self.location = torch.nn.Linear(input_size, 2)
         self.concentration_logits = torch.nn.Linear(input_size, 1)
         self.change_logits = torch.nn.Linear(input_size, 2)
         for layer in (self.location, self.concentration_logits, self.change_logits):
@@ -81,9 +94,11 @@ class CircularWeaponAimHead(torch.nn.Module):
             with torch.no_grad():
                 layer.weight.mul_(0.1)
                 layer.bias.zero_()
+        with torch.no_grad():
+            self.location.bias[0] = 0.1
 
     def forward(self, features):
-        return (CircularAimDistribution(self.location(features).squeeze(-1),
+        return (CircularAimDistribution(cartesian_location(self.location(features)),
                                         self.concentration_logits(features).squeeze(-1)),
                 self.change_logits(features))
 

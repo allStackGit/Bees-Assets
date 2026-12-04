@@ -10,7 +10,7 @@ BeesRL1v1 model. Inside that model, Bees replaces ML-Agents' flat vector MLP wit
   explicit faction observation channel; and
 * the existing MA-POCA critic, without changing its configuration.
 
-The patch is deliberately limited to the exact Bees v27 observation/action shapes.
+The patch is deliberately limited to the exact Bees v28 observation/action shapes.
 All other ML-Agents behaviors retain the upstream implementation.
 """
 
@@ -1288,7 +1288,7 @@ class BeesStructuredObservationEncoder(nn.Module):
         self.ally_communication_encoder = _mlp(4, 16)
         self.ally_fuse = _mlp(ENTITY_EMBED + 16, ENTITY_EMBED)
 
-        self.self_weapon_specific_encoder = _mlp(10, 32)
+        self.self_weapon_specific_encoder = _mlp(13, 32)
         self.self_weapon_fuse = _mlp(
             WEAPON_COMMON_EMBED + 32,
             WEAPON_SLOT_EMBED,
@@ -1792,7 +1792,10 @@ class BeesStructuredObservationEncoder(nn.Module):
         normalized: torch.Tensor,
         raw: torch.Tensor,
         common_embedding=None,
+        command_state=None,
     ) -> torch.Tensor:
+        if command_state is None:
+            command_state = raw.new_zeros((*raw.shape[:2], 3))
         if _use_dense_structured_path():
             if common_embedding is None:
                 common_embedding = self.weapon_common_encoder(
@@ -1813,7 +1816,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                 ],
                 dim=2,
             )
-            specific_embedding = self.self_weapon_specific_encoder(specific)
+            specific_embedding = self.self_weapon_specific_encoder(torch.cat((specific, command_state), dim=2))
             embedded = self.self_weapon_fuse(
                 torch.cat([common_embedding, specific_embedding], dim=2)
             )
@@ -1835,7 +1838,8 @@ class BeesStructuredObservationEncoder(nn.Module):
         flat = normalized.reshape(-1, SELF_WEAPON_SIZE)
         active_values = flat.index_select(0, active)
         common = active_values[:, [0, 1, 4, 5, 6]]
-        specific = active_values[:, [2, 3, 7, 8, 9, 10, 11, 12, 13, 14]]
+        specific = torch.cat((active_values[:, [2, 3, 7, 8, 9, 10, 11, 12, 13, 14]],
+                              command_state.reshape(-1, 3).index_select(0, active)), dim=1)
         common_embedding = self.weapon_common_encoder(common)
         specific_embedding = self.self_weapon_specific_encoder(specific)
         embedded = self.self_weapon_fuse(
@@ -2372,10 +2376,17 @@ class BeesStructuredObservationEncoder(nn.Module):
                     projected_query=projected_queries.get("enemies"),
                 )
 
+        # The first fifteen formerly reserved tail channels are slot-local
+        # command x/y and firing-in-progress. Use raw bounded values in both
+        # dense and compact paths, exactly like the existing weapon features.
+        command_tail = (features["fixed"][:, -RESERVED_SIZE:] if features is not None
+                        else raw[:, RESERVED_START:RESERVED_START + RESERVED_SIZE])
+        command_state = command_tail[:, :3 * BEES_WEAPON_SLOTS].reshape(-1, BEES_WEAPON_SLOTS, 3)
         weapon_embeddings = self._encode_self_weapons(
             weapon_raw,
             weapon_raw,
             common_embedding=self_common_embedding,
+            command_state=command_state,
         )
         weapon_presence = torch.clamp(weapon_raw[:, :, 0], 0.0, 1.0)
         weapon_pool = self.self_weapon_pool(
@@ -2639,11 +2650,11 @@ class BeesStructuredNetworkBody(nn.Module):
             )
         if network_settings.memory is not None:
             raise UnityTrainerException(
-                "Bees structured actor is feed-forward; recurrent memory is not part of policy ABI v27."
+                "Bees structured actor is feed-forward; recurrent memory is not part of policy ABI v28."
             )
         if int(network_settings.hidden_units) != FACTION_TRUNK_SIZE:
             raise UnityTrainerException(
-                "Bees policy ABI v27 requires hidden_units=128."
+                "Bees policy ABI v28 requires hidden_units=128."
             )
 
         self._fallback = None
@@ -2861,7 +2872,7 @@ class BeesStructuredActionModel(_OriginalActionModel):
                 device=inputs.device,
             )
 
-        from bees_circular_aim import CircularAimDistribution, MixedAimContinuousDistribution
+        from bees_circular_aim import CircularAimDistribution, MixedAimContinuousDistribution, cartesian_location
         projected_std = getattr(GaussianDistribution.forward, "_bees_projected_std", None)
         gaussian_heads = (self.movement, self.communication)
         global_layers = (self.movement.mu, self.communication.mu, self.special)
@@ -2877,7 +2888,7 @@ class BeesStructuredActionModel(_OriginalActionModel):
                     for layer in (*global_layers, *weapon_layers))
         )
         if packed_heads:
-            # Factor the shared weapon features out of all six head outputs,
+            # Factor the shared weapon features out of all seven head outputs,
             # including the new state-dependent precision and binary gate.
             global_width = FACTION_TRUNK_SIZE + 1
             weapon_weight = torch.cat([layer.weight for layer in weapon_layers], dim=0)
@@ -2887,15 +2898,15 @@ class BeesStructuredActionModel(_OriginalActionModel):
             global_bias = torch.cat([layer.bias for layer in (*global_layers, *weapon_layers)])
             movement_mean, communication_mean, special_logits, weapon_global = (
                 torch.nn.functional.linear(shared_input, global_weight, global_bias)
-                .split((2, 4, 5, 6), dim=1)
+                .split((2, 4, 5, 7), dim=1)
             )
             weapon_local = torch.nn.functional.linear(
                 weapon_embeddings, weapon_weight[:, global_width:]
             )
             location, concentration, change, fire = (
                 weapon_local + weapon_global.unsqueeze(1)
-            ).split((1, 1, 2, 2), dim=2)
-            aim = CircularAimDistribution(location.squeeze(-1), concentration.squeeze(-1))
+            ).split((2, 1, 2, 2), dim=2)
+            aim = CircularAimDistribution(cartesian_location(location), concentration.squeeze(-1))
             movement_std, communication_std = projected_std(
                 gaussian_heads, torch.cat((movement_mean, communication_mean), dim=1)
             ).split((2, 4), dim=1)
