@@ -1529,9 +1529,7 @@ def main():
                 if time.time()-report.stat().st_mtime>30:
                     return
                 samples.append(json.loads(report.read_text()))
-            ppo=progress._live_sample("ppo-live") or {}
-            updates=ppo.get("updates",0)
-            busy=ppo.get("total_seconds",0.0)
+            ppo=progress._live_sample("ppo-live")
         except (OSError,ValueError,KeyError,StopIteration,ZeroDivisionError,RuntimeError):
             return
         count=sum(targets)
@@ -1581,7 +1579,7 @@ def main():
             if planned==targets and stable:
                 return
             state.update(planned_targets=planned,transition_started=now,
-                         baseline=None,peak_ratio=0.0,peak_vram=0.0)
+                         baseline=None,peak_ratio=0.0,peak_vram=0.0,trial_started=None)
             print(f"[Bees adaptive collectors] {count}->{total} environments: {reason}",flush=True)
             advance_transition(emergency=emergency)
         # Do not wait for a measurement window while nearing the hard RAM
@@ -1630,7 +1628,7 @@ def main():
             # actor rates, and other resource demands can change.
             state.update(settled=False,best_rate=None,best_count=None,
                          baseline=None,peak_ratio=0.0,peak_vram=0.0,
-                         direction=1,start_count=None)
+                         direction=1,start_count=None,trial_started=None)
         if vram_ratio is None:
             state.update(baseline=None,peak_ratio=0.0,peak_vram=0.0)
             return
@@ -1638,21 +1636,32 @@ def main():
         state["peak_vram"]=max(state["peak_vram"],vram_ratio)
         if state["trial_started"] is None:
             state["trial_started"]=now
-        if now-state["trial_started"]>900 and state["best_rate"] is None:
+        if now-state["trial_started"]>900:
             state.update(settled=True,retry_at=now+1800,trial_started=None,baseline=None)
-            print("[Bees adaptive collectors] no measurable learner baseline; defer population search.",flush=True)
+            if state["best_count"] is not None:
+                set_count(state["best_count"],"insufficient completed PPO evidence")
+            else:
+                print("[Bees adaptive collectors] no measurable PPO baseline; defer population search.",flush=True)
             return
+        # A trainer step can be staged or discarded without ever reaching an
+        # optimizer. Compare completed minibatches at the unchanged recipe
+        # (fixed minibatch size and epochs), between PPO completion timestamps.
+        # Exclude the first completion after a topology change from the delta.
+        if ppo is None or ppo["sampled_monotonic"]<=state["deadline"]:
+            return
+        sample=(ppo["sampled_monotonic"],ppo["updates"],
+                ppo["total_minibatches"],ppo["total_seconds"])
         if state["baseline"] is None:
-            state["baseline"]=(now,progress.steps,usage,updates,busy)
+            state["baseline"]=(sample,now,usage)
             return
-        start,steps,cpu,start_updates,start_busy=state["baseline"]
-        elapsed=now-start
-        if elapsed<120:
+        previous,wall_start,cpu=state["baseline"]
+        elapsed=sample[0]-previous[0]
+        if elapsed<120 or sample[1]-previous[1]<2:
             return
-        rate=(progress.steps-steps)/elapsed
-        utilization=(usage-cpu)/(elapsed*1e6*job["cpu_quota"])
-        update_rate=(updates-start_updates)/elapsed
-        optimizer_busy=max(0.0,(busy-start_busy)/elapsed)
+        rate=(sample[2]-previous[2])/elapsed
+        utilization=(usage-cpu)/(max(now-wall_start,1e-9)*1e6*job["cpu_quota"])
+        update_rate=(sample[1]-previous[1])/elapsed
+        optimizer_busy=max(0.0,(sample[3]-previous[3])/elapsed)
         peak=state["peak_ratio"]
         peak_vram=state["peak_vram"]
         state.update(baseline=None,peak_ratio=0.0,peak_vram=0.0)
@@ -1668,7 +1677,7 @@ def main():
         headroom=max(0,0.75*memory_limit-memory_samples[count])
         room=int(headroom/max(marginal,1))
         best=state["best_rate"]
-        print(f"[Bees adaptive sample] envs={count} learner_sps={rate:.2f} "
+        print(f"[Bees adaptive sample] envs={count} completed_minibatches_per_second={rate:.2f} "
               f"updates_per_hour={update_rate*3600:.2f} cpu={utilization:.1%} "
               f"optimizer_busy={optimizer_busy:.1%} peak_ram={peak:.1%} "
               f"peak_vram={peak_vram:.1%}",flush=True)
@@ -1690,7 +1699,7 @@ def main():
                 return
             state.update(settled=True,retry_at=now+1800)
             set_count(state["best_count"],"leased GPU memory headroom" if peak_vram>=0.95 else
-                      "trial did not improve learner throughput")
+                      "trial did not improve completed optimizer throughput")
             return
         state.update(best_rate=rate,best_count=count,trial_started=None)
         if state["start_count"] is None:
@@ -1707,7 +1716,7 @@ def main():
             if not try_below_start():
                 state.update(settled=True,retry_at=now+1800)
             return
-        set_count(count+increment,"measured learner throughput and memory headroom")
+        set_count(count+increment,"measured completed optimizer throughput and memory headroom")
 
     def adapt_gpu_placement():
         # Coordinate with the population search: never attribute a simultaneous
@@ -1749,30 +1758,27 @@ def main():
             state.update(settled=True,retry_at=now+1800,trial_started=None)
             return
         ppo=progress._live_sample("ppo-live")
-        if ppo is None:
+        if ppo is None or ppo["sampled_monotonic"]<=state["deadline"]:
             return
-        sample=(now,progress.steps,ppo["updates"],ppo["total_minibatches"],ppo["total_seconds"])
+        sample=(ppo["sampled_monotonic"],ppo["updates"],
+                ppo["total_minibatches"],ppo["total_seconds"])
         if state["sample"] is None:
             state["sample"]=sample
             return
         previous=state["sample"]
         elapsed=now-previous[0]
-        # Compare only complete PPO windows, including learner consumption.
-        if elapsed>900 and sample[2]-previous[2]<2:
-            route(state["best_count"],"insufficient completed PPO updates for comparison")
-            state.update(settled=True,retry_at=now+1800)
+        # Use the same completed optimizer work objective as population search.
+        if elapsed<120 or sample[1]-previous[1]<2:
             return
-        if elapsed<120 or sample[2]-previous[2]<2:
-            return
-        minibatches=sample[3]-previous[3]
-        busy=sample[4]-previous[4]
-        rate=(sample[1]-previous[1])/elapsed
+        minibatches=sample[2]-previous[2]
+        busy=sample[3]-previous[3]
+        rate=minibatches/elapsed
         if minibatches<=0 or busy<=0 or rate<=0:
             state["sample"]=sample
             return
         cost=busy/minibatches
         state["sample"]=None
-        print(f"[Bees GPU placement] count={state['count']} learner_sps={rate:.2f} "
+        print(f"[Bees GPU placement] count={state['count']} completed_minibatches_per_second={rate:.2f} "
               f"ppo_seconds_per_minibatch={cost:.6f} learner_vram={ratio:.1%}",flush=True)
         best=state["best_rate"]
         if best is not None and (rate<best*1.05 or cost>state["best_cost"]*1.05):
