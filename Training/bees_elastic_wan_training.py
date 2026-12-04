@@ -568,6 +568,7 @@ class ElasticWanBroker(base.WanActorBroker):
         return {
             "protocol_version": base.WAN_PROTOCOL_VERSION,
             "raw_trajectory_upload": True,
+            "adaptive_trajectory_upload": True,
             "mlagents_version": base.EXPECTED_MLAGENTS_VERSION,
             "session_id": self.session_id,
             "max_actors": self.options.max_actors,
