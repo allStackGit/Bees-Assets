@@ -1970,26 +1970,9 @@ def _evaluate_poca_trajectory_batch(
     slot_token = set_training_slot_limits(slot_limits)
     try:
         with torch.no_grad():
-            with learner_stage("trajectory.current_observations"):
-                from mlagents.torch_utils import default_device
-
-                current_obs = [
-                    current_observations_cpu.to(
-                        device=default_device(),
-                        non_blocking=False,
-                    )
-                ]
+            from mlagents.torch_utils import default_device
             current_counts = _poca_groupmate_counts(
-                trainer.policy,
-                merged,
-                merged.num_experiences,
-            )
-            groupmate_obs = _poca_group_obs_tensors_from_buffer(
-                trainer.policy,
-                merged,
-                current_counts,
-                current_obs[0].device,
-                factorized=factorized_poca,
+                trainer.policy, merged, merged.num_experiences,
             )
             groupmate_actions = AgentAction.group_from_buffer(merged)
             current_valid_rows = (
@@ -1999,11 +1982,16 @@ def _evaluate_poca_trajectory_batch(
             _POCA_GROUP_BATCH_STATE.encoded_cache = {}
             with learner_stage("trajectory.dual_device_values"):
                 shared_values = _poca_try_dual_values(
-                    trainer.optimizer, current_obs, groupmate_obs, groupmate_actions,
+                    trainer.optimizer, merged, [current_observations_cpu], groupmate_actions,
                     current_counts, slot_limits)
             if shared_values is not None:
                 value_estimates, baseline_estimates = shared_values
             else:
+                with learner_stage("trajectory.current_observations"):
+                    current_obs = [current_observations_cpu.to(device=default_device())]
+                    groupmate_obs = _poca_group_obs_tensors_from_buffer(
+                        trainer.policy, merged, current_counts, current_obs[0].device,
+                        factorized=factorized_poca)
                 all_obs = [current_obs] + groupmate_obs
                 with learner_stage("trajectory.critic_current"):
                     value_estimates, _ = trainer.optimizer.critic.critic_pass(
@@ -2020,21 +2008,13 @@ def _evaluate_poca_trajectory_batch(
                     )
 
             with learner_stage("trajectory.bootstrap_observations"):
-                next_obs = [
-                    ModelUtils.list_to_tensor(obs)
-                    for obs in ObsUtil.from_buffer(next_buffer, n_obs)
+                next_cpu = [
+                    _poca_bounded_observation_tensor(field,spec.shape)
+                    for field,spec in zip(ObsUtil.from_buffer(next_buffer,n_obs),
+                                         trainer.policy.behavior_spec.observation_specs)
                 ]
             next_counts = _poca_groupmate_counts(
-                trainer.policy,
-                next_buffer,
-                next_buffer.num_experiences,
-            )
-            next_groupmate_obs = _poca_group_obs_tensors_from_buffer(
-                trainer.policy,
-                next_buffer,
-                next_counts,
-                next_obs[0].device,
-                factorized=factorized_poca,
+                trainer.policy, next_buffer, next_buffer.num_experiences,
             )
             next_valid_rows = (
                 _poca_groupmate_valid_row_indices(next_counts)
@@ -2043,10 +2023,14 @@ def _evaluate_poca_trajectory_batch(
             _POCA_GROUP_BATCH_STATE.encoded_cache = {}
             with learner_stage("trajectory.critic_bootstrap"):
                 shared_bootstrap = _poca_try_dual_values(
-                    trainer.optimizer, next_obs, next_groupmate_obs, None, next_counts, slot_limits)
+                    trainer.optimizer, next_buffer, next_cpu, None, next_counts, slot_limits)
                 if shared_bootstrap is not None:
                     next_value_estimates = shared_bootstrap[0]
                 else:
+                    next_obs = [tensor.to(device=default_device()) for tensor in next_cpu]
+                    next_groupmate_obs = _poca_group_obs_tensors_from_buffer(
+                        trainer.policy,next_buffer,next_counts,next_obs[0].device,
+                        factorized=factorized_poca)
                     next_value_estimates, _ = trainer.optimizer.critic.critic_pass(
                         [next_obs] + next_groupmate_obs,
                         memories=None,
@@ -4441,7 +4425,7 @@ def _poca_dual_device_forward(
         set_training_packed_entity_plan, reset_training_packed_entity_plan,
     )
 
-    primary = current_obs[0].device if forward_source is None else act_masks.device
+    primary = current_obs[0].device if forward_source is None else torch.device("cuda",0)
     secondary = torch.device("cuda", 1)
     size = int(current_obs[0].shape[0]) if forward_source is None else len(cached["groupmate_counts"])
     rows = secondary_rows if secondary_rows is not None else max(1,min(size-1,size*share//100))
@@ -4649,43 +4633,56 @@ def _poca_secondary_memory_admitted(optimizer, shape, input_bytes):
         optimizer._bees_secondary_budget = budget
     return True
 
-def _poca_try_dual_values(optimizer, current_obs, group_obs, group_actions, counts, slot_limits):
-    """Borrow the inference accelerator for exact no-grad value/bootstrap rows."""
-    from mlagents.torch_utils import torch
+def _poca_try_dual_values(optimizer, buffer, observations_cpu, group_actions, counts, slot_limits):
+    """Gather and evaluate no-grad value/bootstrap shards on their own devices."""
+    import numpy as np
+    from mlagents.torch_utils import default_device, torch
+    from mlagents.trainers.trajectory import GroupObsUtil
     from bees_hub_live_metrics import (
         secondary_learner_share, try_gpu_slot, record_secondary_value_batch,
     )
+    from bees_poca_device_exchange import secondary_row_count
 
     share = secondary_learner_share()
-    size = int(current_obs[0].shape[0])
-    if (not share or counts is None or size < 2 or current_obs[0].device != torch.device("cuda", 0)
-            or torch.cuda.device_count() != 2
-            or optimizer.policy.use_recurrent
-            or getattr(optimizer, "_bees_factorized_poca", False)
-            or not isinstance(optimizer.critic, torch.nn.Module)
-            or not hasattr(getattr(optimizer.critic, "network_body", None), "_current_max_agents")):
+    size = int(observations_cpu[0].shape[0])
+    if (not share or counts is None or size < 2 or default_device().type != "cuda"
+            or not torch.cuda.is_available() or torch.cuda.device_count()!=2
+            or torch.cuda.current_device()!=0 or optimizer.policy.use_recurrent
+            or getattr(optimizer,"_bees_factorized_poca",False)
+            or not isinstance(optimizer.critic,torch.nn.Module)
+            or not hasattr(getattr(optimizer.critic,"network_body",None),"_current_max_agents")):
         return None
-    from bees_poca_device_exchange import secondary_row_count
     rows = secondary_row_count(counts,share)
-    # No-grad evaluation can borrow only a shard inside the measured
-    # training workspace envelope. The full primary batch remains unchanged.
-    shape = {"batch_size": rows, "max_groupmates": int(counts.max()) if counts.size else 0,
-             "slot_limits": dict(slot_limits or {})}
-    with try_gpu_slot(os.environ.get("BEES_SECONDARY_LEARNER_GPU_LOCK"), 1) as admitted:
-        if not admitted or not _poca_secondary_memory_admitted(
-                optimizer, shape, _poca_tensor_cache_nbytes((current_obs, group_obs, group_actions))):
+    with try_gpu_slot(os.environ.get("BEES_SECONDARY_LEARNER_GPU_LOCK"),1) as admitted:
+        if not admitted:
             return None
+        while rows:
+            shape = {"batch_size":rows,"max_groupmates":int(counts[-rows:].max()),
+                     "slot_limits":dict(slot_limits or {})}
+            input_bytes = rows*(1+shape["max_groupmates"])*(BEES_OBSERVATION_SIZE*8+4096)
+            if _poca_secondary_memory_admitted(optimizer,shape,input_bytes):
+                break
+            rows //= 2
+        if not rows:
+            return None
+        source = {
+            "current_obs": observations_cpu,
+            "groupmate_obs": _PocaRaggedGroupObs(
+                tuple(buffer[GroupObsUtil.get_name_at(i)] for i in range(len(observations_cpu)))),
+            "groupmate_counts": counts,
+        }
+        metadata = {"groupmate_counts": counts, "faction_rows": None}
         try:
             _, _, values, baselines = _poca_dual_device_forward(
-                optimizer, current_obs, None, None, group_obs, group_actions, None, share,
-                secondary_rows=rows)
+                optimizer,[],None,None,[],group_actions,metadata,share,
+                forward_source=(source,np.arange(size,dtype=np.int64)),secondary_rows=rows)
         except torch.cuda.OutOfMemoryError:
             pass
         else:
             record_secondary_value_batch(rows)
-            return values, baselines
-        # No mutable optimizer work occurred; restore the ordinary value
-        # evaluation after releasing failed temporary allocations.
+            return values,baselines
+        # No optimizer work occurred; restore the ordinary value evaluation
+        # after releasing failed temporary allocations.
         torch.cuda.synchronize(1)
         torch.cuda.empty_cache()
     return None
