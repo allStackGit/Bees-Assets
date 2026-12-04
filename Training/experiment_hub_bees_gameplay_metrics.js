@@ -32,6 +32,7 @@ for(const side of ['bee','human']) {
         intercept_within_5_rate:['intercept_within_5_sum','intercept_within_5_samples','ratio'],
         no_reachable_center_intercept_rate:['no_reachable_intercept_sum','no_reachable_intercept_samples','ratio'],
         known_enemy_aim_change_rate:['known_enemy_aim_change_sum','known_enemy_aim_change_samples','ratio'],
+        nearest_known_enemy_within_nominal_range_rate:['nearest_known_enemy_within_range_sum','nearest_known_enemy_within_range_samples','ratio'],
     }))ratios[side+'_'+name]=[side+'_'+n,side+'_'+d,unit];
 }
 const RAW_KEYS=new Set(['epoch',...Object.values(counts),

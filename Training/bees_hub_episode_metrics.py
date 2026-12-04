@@ -138,6 +138,8 @@ class EpisodeMetrics:
                 decisions = aim.get("policy_decisions")
                 if isinstance(decisions, dict):
                     pair(decisions, "fresh_aim_samples", "requested_samples", "known_enemy_aim_change")
+                    pair(decisions, "nearest_known_enemy_within_range",
+                         "nearest_known_enemy_range_samples", "nearest_known_enemy_within_range")
                 for field in ("first_fire_distance", "first_hit_distance"):
                     value = number(aim.get(field))
                     if value is not None:

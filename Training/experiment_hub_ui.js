@@ -4971,12 +4971,19 @@ document.addEventListener('DOMContentLoaded', () => {
             stages.append(row);
         }
         for(const stage of parameters.curriculum?.stages||[
-            {name:'Initial stage',steps:parameters.max_steps??100000,environment_args:[],self_play_latest_ratio:1},
+            {name:'Stationary Wasp / Gunship',steps:parameters.max_steps??100000,
+                environment_args:['--rl-ships-per-side=1','--rl-bee-ship-types=Wasp',
+                    '--rl-human-ship-types=Gunship','--rl-matchup-mode=sampled','--rl-map-size=24',
+                    '--rl-health-ratio=0.00001','--rl-episode-timeout=5','--rl-decision-period=5',
+                    '--rl-disable-movement=true','--rl-disable-agent-movement=true',
+                    '--rl-disable-opponent-movement=true','--rl-collision-asteroid-spawn-seconds=0',
+                    '--rl-static-obstacles=false','--rl-mining-asteroids=false','--rl-log-communications=false'],
+                self_play_latest_ratio:1},
         ])addStage(stage);
         const add=button('Add stage',()=>{
             addStage({name:'Stage '+(stages.children.length+1),
                 steps:Number(stages.lastElementChild.querySelector('[data-stage-steps]').value)||100000,
-                environment_args:[],replay_stages:[]});
+                environment_args:[],replay_stages:Array.from({length:stages.children.length},(_,i)=>i+1)});
             changed();
         });
         const remove=button('Remove last stage',()=>{

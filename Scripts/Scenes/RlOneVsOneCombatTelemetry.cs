@@ -59,6 +59,8 @@ internal static class RlOneVsOneCombatTelemetry
         internal readonly long[] PolicyDecisions = new long[2];
         internal readonly long[] PolicyDecisionsWithKnownEnemy = new long[2];
         internal readonly long[] RequestedAimSamples = new long[2];
+        internal readonly long[] NearestKnownEnemyRangeSamples = new long[2];
+        internal readonly long[] NearestKnownEnemyWithinRange = new long[2];
         internal readonly double[] RequestedAimErrorDegrees = new double[2];
         internal readonly long[] RequestedAimWithin5 = new long[2];
         internal readonly long[] RequestedAimWithin15 = new long[2];
@@ -187,12 +189,22 @@ internal static class RlOneVsOneCombatTelemetry
         int slotCount = Mathf.Min(ship.Weapons.Count, requestedWorldAims.Length);
         for (int slot = 0; slot < slotCount; slot++)
         {
-            if (!(ship.Weapons[slot] is Turret turret) || !turret.SupportsIndependentRlAim)
+            if (!(ship.Weapons[slot] is Turret turret))
             {
                 continue;
             }
 
             Vector2 targetDirection = nearestEnemy.GetPosition() - turret.GetPosition();
+            // Nominal center range at decision time, regardless of firing or aim.
+            // This is not a prediction of whether a moving hull can be hit.
+            if (turret.Range > 0)
+            {
+                state.NearestKnownEnemyRangeSamples[sideIndex]++;
+                if (targetDirection.sqrMagnitude <= (float)turret.Range * turret.Range)
+                    state.NearestKnownEnemyWithinRange[sideIndex]++;
+            }
+            if (!turret.SupportsIndependentRlAim)
+                continue;
             Vector2 requestedAim = requestedWorldAims[slot];
             if (targetDirection.sqrMagnitude < 0.000001f || requestedAim.sqrMagnitude < 0.000001f)
             {
@@ -272,7 +284,7 @@ internal static class RlOneVsOneCombatTelemetry
         }
         Vector2 requestedDirection = (Vector2)turret.RlTargetPoint - origin;
         Vector2 launchDirection = (Vector2)turret.TargetPoint - origin;
-        if (requestedDirection.sqrMagnitude > 0.000001f && launchDirection.sqrMagnitude > 0.000001f)
+        if (turret.SupportsIndependentRlAim && requestedDirection.sqrMagnitude > 0.000001f && launchDirection.sqrMagnitude > 0.000001f)
         {
             state.TurretAlignmentSamples[sideIndex]++;
             if (Vector2.Angle(requestedDirection, launchDirection) <= AccurateAimThresholdDegrees)
@@ -286,21 +298,19 @@ internal static class RlOneVsOneCombatTelemetry
         {
             state.ShotDistanceSamples[sideIndex]++;
             state.ShotDistanceSum[sideIndex] += shotDistance;
-        }
-        if (TryFindBestAimedEnemy(state, ship.Side, origin, turret.RlTargetPoint, out float distance, out float errorDegrees))
-        {
             if (state.FirstFireDistance[sideIndex] < 0f)
-            {
-                state.FirstFireDistance[sideIndex] = distance;
-            }
-
+                state.FirstFireDistance[sideIndex] = shotDistance;
+        }
+        // Fixed hull cannons have no independent command to score. Their actual
+        // launch direction remains covered by shot and intercept diagnostics.
+        if (turret.SupportsIndependentRlAim && TryFindBestAimedEnemy(state, ship.Side, origin, turret.RlTargetPoint, out _, out float errorDegrees))
+        {
             state.AimSamples[sideIndex]++;
             state.AimErrorDegrees[sideIndex] += errorDegrees;
             if (errorDegrees <= AccurateAimThresholdDegrees)
             {
                 state.AccurateAimSamples[sideIndex]++;
             }
-            return;
         }
 
         if (state.FirstFireDistance[sideIndex] < 0f)
@@ -463,6 +473,8 @@ internal static class RlOneVsOneCombatTelemetry
             ["policy_decisions"] = state.PolicyDecisions[sideIndex],
             ["with_known_enemy"] = state.PolicyDecisionsWithKnownEnemy[sideIndex],
             ["requested_samples"] = state.RequestedAimSamples[sideIndex],
+            ["nearest_known_enemy_range_samples"] = state.NearestKnownEnemyRangeSamples[sideIndex],
+            ["nearest_known_enemy_within_range"] = state.NearestKnownEnemyWithinRange[sideIndex],
             ["fresh_aim_samples"] = state.FreshAimSamples[sideIndex],
             ["held_aim_samples"] = state.HeldAimSamples[sideIndex],
             ["requested_error_sum_deg"] = state.RequestedAimErrorDegrees[sideIndex],
