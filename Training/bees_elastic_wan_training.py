@@ -1213,11 +1213,12 @@ class ElasticWanBroker(base.WanActorBroker):
             step_count += len(steps)
             # Approximate transfer volume without serializing the trajectory
             # a second time on admission. The NumPy observation buffers dominate.
-            for step in steps:
-                estimated_bytes += 1024 + sum(
-                    int(getattr(obs, "nbytes", 0))
-                    for obs in getattr(step, "obs", ())
-                )
+            if serialized_payload is None:
+                for step in steps:
+                    estimated_bytes += 1024 + sum(
+                        int(getattr(obs, "nbytes", 0))
+                        for obs in getattr(step, "obs", ())
+                    )
             team_id = behavior_id.partition("?team=")[2]
             team_steps[team_id if team_id in ("0", "1") else "other"] += len(steps)
 
@@ -1679,6 +1680,7 @@ class ElasticWanBroker(base.WanActorBroker):
                 pending_remote_experiences=self._pending_experiences,
                 pending_remote_experience_limit=self._pending_experience_limit,
                 broker_backpressure_total=self.diagnostics._backpressure_total,
+                duplicate_uploads_total=self._duplicate_uploads_total,
                 **self.upload_admission_snapshot(),
             )
         raw = json.dumps(value, separators=(",", ":"), allow_nan=False)
