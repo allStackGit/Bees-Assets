@@ -240,16 +240,15 @@ function validateCatalog(raw,installed=[],approved={}) {
             Object.keys(value).some(key=>!metricGroups.has(key)))
             throw Error('Invalid installed metric capability catalogue.');
         const entries=Object.entries(value),seen=new Set();
-        let total=0;
+        // The enclosing serialized catalogue already has a byte budget.
+        // Do not impose an additional arbitrary metric-count ceiling.
         for(const [group,names] of entries) {
-            if(!Array.isArray(names)||names.length>256||
+            if(!Array.isArray(names)||
                 names.some(name=>typeof name!=='string'||
                     !/^[a-z][a-z0-9_]{0,63}$/.test(name)||
                     seen.has(name)||!(seen.add(name))))
                 throw Error('Invalid or duplicate metric capability in '+group+'.');
-            total+=names.length;
         }
-        if(total>384)throw Error('Metric capability catalogue exceeds the bound.');
         return Object.fromEntries(entries.map(([key,names])=>[key,names.slice()]));
     };
     const result={};
