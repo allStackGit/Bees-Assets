@@ -1097,6 +1097,7 @@ class BeesStructuredObservationEncoder(nn.Module):
         active_indices=None,
         self_common=None,
         active_padded=False,
+        pool_slots=ENTITY_WEAPON_COUNT,
     ):
         batch = normalized.shape[0]
         entity_count = normalized.shape[1]
@@ -1200,10 +1201,12 @@ class BeesStructuredObservationEncoder(nn.Module):
                     dense_logits = flat_presence.new_zeros(flat_presence.shape).index_copy(0, safe, logits)
                 if score.bias is not None:
                     dense_logits = dense_logits + score.bias
-                mask = flat_presence.reshape(-1, ENTITY_WEAPON_COUNT)
-                dense_logits = dense_logits.reshape_as(mask)
+                mask = flat_presence.reshape(-1, ENTITY_WEAPON_COUNT)[:, :pool_slots]
+                dense_logits = dense_logits.reshape(-1, ENTITY_WEAPON_COUNT)[:, :pool_slots]
                 weights = torch.softmax(dense_logits + (1.0-mask)*-10000.0, dim=1)*mask
                 weights = weights / weights.sum(dim=1, keepdim=True).clamp_min(1.0e-6)
+                if pool_slots != ENTITY_WEAPON_COUNT:
+                    weights = torch.nn.functional.pad(weights, (0, ENTITY_WEAPON_COUNT-pool_slots))
                 selected_weights = weights.reshape(-1).index_select(0, safe)
                 if active_padded:
                     selected_weights = selected_weights.masked_fill(~valid, 0.0)
@@ -1235,8 +1238,8 @@ class BeesStructuredObservationEncoder(nn.Module):
                 batch * entity_count,
                 ENTITY_WEAPON_COUNT,
                 WEAPON_COMMON_EMBED,
-            ),
-            presence.reshape(batch * entity_count, ENTITY_WEAPON_COUNT),
+            )[:, :pool_slots],
+            presence.reshape(batch * entity_count, ENTITY_WEAPON_COUNT)[:, :pool_slots],
         )
         return result(pooled)
 
@@ -1535,6 +1538,16 @@ class BeesStructuredObservationEncoder(nn.Module):
         # Reuse only raw, bit-identical weapon sets within this forward call.
         # The gather accumulates every occurrence's gradient into the same
         # learned weapon encoder/pool; no encoding survives an optimizer step.
+        # Non-deduplicated plans must save work relative to the *trimmed*
+        # dense path, not the full five-slot ABI. For example, one occupied
+        # slot in a one-weapon duel is already a compact dense projection.
+        pool_slots = ENTITY_WEAPON_COUNT
+        if isinstance(weapon_plan, Mapping) and "unique" not in weapon_plan:
+            pool_slots = _slot_limit("entity_weapons", ENTITY_WEAPON_COUNT)
+            if (active_normalized.device.type != "cuda"
+                    or active_normalized.dtype != torch.float32
+                    or weapon_plan["active"].numel()*2 > active_normalized.shape[0]*pool_slots):
+                weapon_plan = None
         if (
             isinstance(weapon_plan, Mapping)
             and int(weapon_plan.get("input_rows", -1))
@@ -1555,6 +1568,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                 active_indices=weapon_plan["active"],
                 self_common=self_common,
                 active_padded=bool(weapon_plan.get("active_padded", False)),
+                pool_slots=pool_slots,
             )
         else:
             inverse = None
