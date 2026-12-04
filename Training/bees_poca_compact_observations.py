@@ -70,6 +70,16 @@ class CompactObservationPool:
         if rows == 0 or rows * 8 > max_bytes:
             return None
 
+        full_blocks, tail = divmod(width, BLOCK)
+        # Cache a bit per block, not a second wide observation copy. The
+        # second pass reads only selected nonzero blocks and never rescans
+        # the complete ABI or pads every dense observation.
+        mask_bytes = (blocks + 7) // 8
+        temporary_bytes = rows * mask_bytes
+        if temporary_bytes + (rows + 1) * 8 > max_bytes:
+            return None
+        occupancy = np.empty((rows, mask_bytes), dtype=np.uint8)
+
         def chunks():
             for tensor, ids in sources:
                 array = tensor.detach().numpy()
@@ -77,35 +87,58 @@ class CompactObservationPool:
                 for start in range(0, count, CHUNK_ROWS):
                     selected = (array[start:start + CHUNK_ROWS] if ids is None
                                 else array[ids[start:start + CHUNK_ROWS]])
-                    padded = np.zeros((len(selected), blocks * BLOCK), dtype=np.float32)
-                    padded[:, :width] = selected
-                    values = padded.reshape(-1, blocks, BLOCK)
-                    present = np.any(values.view(np.uint32) != 0, axis=2)
-                    yield values, present
+                    yield selected
 
         offsets = np.empty(rows + 1, dtype=np.int64)
         offsets[0] = 0
         row = 0
-        for _, present in chunks():
-            end = row + len(present)
+        for selected in chunks():
+            end = row + len(selected)
+            present = np.empty((len(selected), blocks), dtype=np.bool_)
+            if full_blocks:
+                bits = selected[:, :full_blocks * BLOCK].view(np.uint32)
+                present[:, :full_blocks] = np.bitwise_or.reduce(
+                    bits.reshape(len(selected), full_blocks, BLOCK), axis=2
+                ) != 0
+            if tail:
+                present[:, -1] = np.bitwise_or.reduce(
+                    selected[:, full_blocks * BLOCK:].view(np.uint32), axis=1
+                ) != 0
+            occupancy[row:end] = np.packbits(present, axis=1, bitorder="little")
             np.cumsum(present.sum(axis=1), dtype=np.int64, out=offsets[row + 1:end + 1])
             offsets[row + 1:end + 1] += offsets[row]
             row = end
         count = int(offsets[-1])
         size = offsets.nbytes + count * (BLOCK * 4 + 2) + BLOCK * 4
-        if size > max_bytes or size * 4 > rows * width * 4 * 3:
+        if size + temporary_bytes > max_bytes or size * 4 > rows * width * 4 * 3:
             return None
         # Reserve one immutable zero block for missing-block gathers.
         values = np.empty((count + 1, BLOCK), dtype=np.float32)
         values[-1].fill(0.0)
         positions = np.empty(count, dtype=np.uint16)
-        cursor = 0
-        for blocks_array, present in chunks():
+        cursor = row = 0
+        for selected in chunks():
+            end_row = row + len(selected)
+            present = np.unpackbits(occupancy[row:end_row], axis=1,
+                                    count=blocks, bitorder="little")
             local_rows, local_positions = np.nonzero(present)
             end = cursor + len(local_positions)
-            values[cursor:end] = blocks_array[local_rows, local_positions]
+            if not tail:
+                block_values = selected.reshape(len(selected), full_blocks, BLOCK)
+                values[cursor:end] = block_values[local_rows, local_positions]
+            else:
+                complete = local_positions < full_blocks
+                destination = values[cursor:end]
+                if complete.any():
+                    block_values = selected[:, :full_blocks * BLOCK].reshape(
+                        len(selected), full_blocks, BLOCK)
+                    destination[complete] = block_values[local_rows[complete], local_positions[complete]]
+                if (~complete).any():
+                    destination[~complete, :tail] = selected[local_rows[~complete], full_blocks * BLOCK:]
+                    destination[~complete, tail:] = 0.0
             positions[cursor:end] = local_positions
             cursor = end
+            row = end_row
         return cls(width, offsets, positions, torch.from_numpy(values))
 
     def to(self, device):
