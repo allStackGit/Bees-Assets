@@ -150,8 +150,18 @@ def reset_training_faction_rows(token) -> None:
     _TRAINING_FACTION_ROWS.reset(token)
 
 
-def set_training_packed_entity_plan(plan):
-    return _TRAINING_PACKED_ENTITY_PLAN.set(plan)
+def set_training_packed_entity_plan(plan, observation=None):
+    # Shape equality is not ownership. A merged group batch can have exactly
+    # as many rows as the focal actor batch, but completely different slots.
+    return _TRAINING_PACKED_ENTITY_PLAN.set((plan, observation))
+
+
+def _training_packed_entity_plan(observation):
+    binding = _TRAINING_PACKED_ENTITY_PLAN.get()
+    if binding is None:
+        return None
+    plan, owner = binding
+    return plan if owner is None or owner is observation else None
 
 
 def reset_training_packed_entity_plan(token) -> None:
@@ -283,11 +293,12 @@ def _packed_training_slots(
     name: str,
     batch_size: int,
     slot_count: int,
-    device,
+    observation,
 ):
     if torch.onnx.is_in_onnx_export():
         return None, False, None
-    plan = _TRAINING_PACKED_ENTITY_PLAN.get()
+    device = observation.device
+    plan = _training_packed_entity_plan(observation)
     if not isinstance(plan, Mapping):
         return None, False, None
     scoped = plan.get(_TRAINING_PACKED_ENTITY_SCOPE.get())
@@ -1443,7 +1454,7 @@ class BeesStructuredObservationEncoder(nn.Module):
             "allies",
             raw.shape[0],
             ally_count,
-            raw.device,
+            raw,
         )
 
         enemy_count = _slot_limit("enemies", ENEMY_COUNT)
@@ -1456,7 +1467,7 @@ class BeesStructuredObservationEncoder(nn.Module):
             "enemies",
             raw.shape[0],
             enemy_count,
-            raw.device,
+            raw,
         )
 
         # Parent, ally-core and enemy rows all use exactly the same shared entity
@@ -1471,7 +1482,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                 1.0,
             )
             parent_active, _, _ = _packed_training_slots(
-                "parent", batch_size, 1, raw.device
+                "parent", batch_size, 1, raw
             )
             if parent_active is None:
                 parent_active = torch.nonzero(
@@ -1496,7 +1507,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                 merged_entities, merged_presence = self._encode_entity_rows(
                     merged, merged,
                     weapon_plan=(
-                        (_TRAINING_PACKED_ENTITY_PLAN.get() or {}).get(
+                        (_training_packed_entity_plan(raw) or {}).get(
                             _TRAINING_PACKED_ENTITY_SCOPE.get(), {}
                         ).get("entity_weapon_sets")
                     ),
@@ -1666,7 +1677,7 @@ class BeesStructuredObservationEncoder(nn.Module):
             "mining",
             raw.shape[0],
             mining_count,
-            raw.device,
+            raw,
         )
         if mining_active is not None:
             mining_entities, mining_presence = (
@@ -1711,7 +1722,7 @@ class BeesStructuredObservationEncoder(nn.Module):
             "map_objects",
             raw.shape[0],
             map_count,
-            raw.device,
+            raw,
         )
         if map_active is not None:
             map_entities, map_presence = (
@@ -1759,7 +1770,7 @@ class BeesStructuredObservationEncoder(nn.Module):
             "collisions",
             raw.shape[0],
             collision_count,
-            raw.device,
+            raw,
         )
         if collision_active is not None:
             collision_entities, collision_presence = (
