@@ -3040,6 +3040,41 @@ impl NativePhysicalScene {
             slot.casualty == casualty && slot.replacement_entity.is_some())
     }
 
+    /// Check changed hulls and their free complements at the final pose,
+    /// after saved formation offsets and translations have been applied.
+    pub fn validate_campaign_casualty_refill_terrain(
+        &self, assets: &NativeSceneAssets,
+        refills: impl Iterator<Item = (i64, i64, i64)>,
+    ) -> Result<(), NativeSnapshotError> {
+        let replacements = refills.filter_map(|(ship, squad, casualty)|
+            self.campaign_casualty_refill_slots.get(&(ship, squad))
+                .filter(|slot| slot.casualty == casualty)?.replacement_entity)
+            .collect::<HashSet<_>>();
+        if replacements.is_empty() { return Ok(()); }
+
+        let obstacles = self.deployment_obstacles(assets)?;
+        for entity in &self.entities {
+            let NativeAuthoredEntity::Ship(ship) = entity else { continue };
+            if !replacements.contains(&ship.entity_id) &&
+                !Self::authored_carrier_parent(ship).is_some_and(|id| replacements.contains(&id))
+            {
+                continue;
+            }
+            let half_size = Vec2::new(
+                ship.game_movement.half_width.max(1.0),
+                ship.game_movement.half_height.max(1.0),
+            );
+            if obstacles.iter().any(|obstacle|
+                obstacle.primary_overlaps_circle(ship.motion.position, half_size.length()))
+            {
+                return Err(NativeSnapshotError::InvalidNativeLayout(
+                    "a campaign casualty replacement overlaps authored terrain",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn mark_campaign_casualty_refill(&mut self, ship: i64, owner: usize, casualty: i64, entity: i64) {
         if let Some(slot) = self.source_squads[owner].saved_squad_id
             .and_then(|squad| self.campaign_casualty_refill_slots.get_mut(&(ship, squad)))

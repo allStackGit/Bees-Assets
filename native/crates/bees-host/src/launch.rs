@@ -5789,6 +5789,9 @@ fn preflight_native_fleet_edit_with_squads_and_tactics(
             source.finalize_campaign_squad_tactics(
                 side, &projected_tactics, &assets,
             ).map_err(|error| contextual("shop saved matching speed", error))?;
+            source.validate_campaign_casualty_refill_terrain(&assets, new_refills.iter().map(|refill|
+                (refill.fleet_ship_id, refill.destination_saved_squad_id, refill.casualty_fleet_ship_id)))
+                .map_err(|error| contextual("shop casualty replacement terrain", error))?;
             reconcile_campaign_carrier_deployment(&mut level, &source_archetypes, &source, side)?;
             let persistent_count = |squad: &bees_host::unity_scene_snapshot::NativeSourceSquad|
                 squad.members.iter().filter(|id|
@@ -7088,6 +7091,9 @@ fn run_retire_saved_squad(
                 }
                 scene.finalize_campaign_squad_tactics(side, &tactics, &assets)
                     .map_err(|error| contextual("retired squad matching speed", error))?;
+                scene.validate_campaign_casualty_refill_terrain(&assets, refills.iter().map(|refill|
+                    (refill.fleet_ship_id, refill.destination_saved_squad_id, refill.casualty_fleet_ship_id)))
+                    .map_err(|error| contextual("retired squad casualty replacement terrain", error))?;
                 reconcile_campaign_carrier_deployment(&mut level, &original, &scene, side)?;
                 checked += 1;
             }
