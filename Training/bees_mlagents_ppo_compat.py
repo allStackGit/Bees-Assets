@@ -5808,7 +5808,7 @@ def _poca_dual_options_compatible():
     )
 
 
-def _poca_release_dual_graphs(optimizer, device=None):
+def _poca_release_dual_graphs(optimizer, device=None, *, synchronized=False):
     """Retire graph-owned storage only at a completed shard boundary."""
     states = getattr(optimizer, "_bees_dual_graphs", None)
     if not states:
@@ -5824,7 +5824,8 @@ def _poca_release_dual_graphs(optimizer, device=None):
         if state.get("graph") is not None:
             # Graph private allocations cannot be freed while replay or the
             # authoritative optimizer is still using their gradient storage.
-            torch.cuda.synchronize(key)
+            if not synchronized:
+                torch.cuda.synchronize(key)
             released = True
             for parameter, grad in state["gradients"]:
                 if parameter.grad is grad:
@@ -7515,7 +7516,7 @@ def _poca_copy_full_cuda_graph_inputs(static_tensors, live_tensors) -> None:
             torch._foreach_copy_(destinations, sources)
 
 
-def _poca_release_full_cuda_graph(optimizer) -> None:
+def _poca_release_full_cuda_graph(optimizer, *, synchronized=False) -> None:
     if optimizer is None:
         return
     state = getattr(optimizer, "_bees_full_cuda_graph_state", None)
@@ -7525,12 +7526,64 @@ def _poca_release_full_cuda_graph(optimizer) -> None:
         # Finish the last use of private graph storage before relinquishing
         # it. Do not keep captured gradients alive through a later eager
         # forward or clear gradients owned by an intervening eager batch.
-        torch.cuda.synchronize(state["device"])
+        if not synchronized:
+            torch.cuda.synchronize(state["device"])
         for parameter, grad in state["grads"]:
             if grad is not None and parameter.grad is grad:
                 parameter.grad = None
     optimizer._bees_full_cuda_graph_state = None
     optimizer._bees_full_cuda_graph_managed = False
+
+
+def _poca_update_graph_lifetime(poca_optimizer, shape, secondary_share, *, finished=False):
+    """Keep only a used, compatible capture with room for ordinary work.
+
+    The previous update has completed before entry. On a successful exit,
+    all borrowed GPU leases and the primary update barrier have completed.
+    An idle capture must not starve inference or a larger curriculum batch.
+    """
+    from mlagents.torch_utils import torch
+    from bees_hub_live_metrics import try_gpu_slot
+
+    adam = poca_optimizer.optimizer
+    enabled = (_POCA_OPTIMIZATIONS.cuda_graphs and not poca_optimizer.bc_module)
+    previous = getattr(poca_optimizer, "_bees_single_device_workspace", None)
+
+    def keep(state, index, mode):
+        if (not enabled or not mode or not state or state.get("graph") is None
+                or (finished and not state.get("used_in_update"))):
+            return False
+        free, total = torch.cuda.mem_get_info(index)
+        reserve, comparable = _poca_workspace_reserve(previous, shape, total)
+        if index == 1:
+            inference = getattr(poca_optimizer, "_bees_secondary_inference_reserve", None)
+            budget = getattr(poca_optimizer, "_bees_secondary_budget", None)
+            if inference is None or budget is None or torch.cuda.memory_allocated(1) >= budget:
+                return False
+            reserve += inference
+        if not comparable or free < reserve:
+            return False
+        if not finished:
+            state["used_in_update"] = False
+        return True
+
+    full = getattr(adam, "_bees_full_cuda_graph_state", None)
+    if full is not None and not keep(full, full["device"], not secondary_share):
+        _poca_release_full_cuda_graph(adam, synchronized=finished)
+
+    dual = getattr(poca_optimizer, "_bees_dual_graphs", {})
+    for index, state in tuple(dual.items()):
+        if keep(state, index, secondary_share):
+            continue
+        released = _poca_release_dual_graphs(
+            poca_optimizer, torch.device("cuda", index), synchronized=finished)
+        if released and index == 1:
+            # The secondary inference process may now own the GPU.
+            # Reclaim unused allocator blocks only under its normal lease.
+            with try_gpu_slot(os.environ.get("BEES_SECONDARY_LEARNER_GPU_LOCK"), 1) as admitted:
+                if admitted:
+                    with torch.cuda.device(1):
+                        torch.cuda.empty_cache()
 
 
 def _poca_graph_coefficients(reference, epsilon, beta):
@@ -9744,6 +9797,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             # outside this frozen update's tracked Adam steps.
             exchange.invalidate()
         workspace_shape = _poca_workspace_shape(tensor_cache, batch_size)
+        _poca_update_graph_lifetime(self.optimizer, workspace_shape, requested_secondary_share)
         with learner_stage("ppo.device_cache_promotion"):
             tensor_cache, device_cache = _promote_poca_update_tensor_cache(
                 tensor_cache, batch_size=batch_size,
@@ -9913,8 +9967,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         # every minibatch (which would also disrupt the primary allocator).
         previous_share = getattr(self.optimizer, "_bees_previous_secondary_share", 0)
         if previous_share and not _POCA_UPDATE_CACHE_STATE.dual_share:
-            # No live graph references the replica at an update boundary.
-            # Retire its storage even if inference is presently busy; trim
+            # Graph lifetime management above retired the former route.
+            # Retire its replica storage even if inference is presently busy; trim
             # unused allocator blocks under the GPU lease when available.
             exchange = getattr(self.optimizer,"_bees_secondary_exchange",None)
             if exchange is not None:
@@ -9937,6 +9991,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         operator_profiler = _start_poca_one_update_profile()
         hardware_started = time.perf_counter() if diagnostics_enabled else 0.0
         hardware_summary = {}
+        loop_completed = False
         try:
             if _POCA_UPDATE_CACHE_STATE.dual_share:
                 from concurrent.futures import ThreadPoolExecutor
@@ -10193,6 +10248,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                                 operator_profiler
                             )
                             operator_profiler = None
+            loop_completed = True
         finally:
             _finish_poca_one_update_profile(operator_profiler)
             hardware_loop_seconds = (
@@ -10220,18 +10276,12 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             if tensor_cache is not None:
                 tensor_cache.pop("_dual_observation_shards", None)
                 tensor_cache.pop("_dual_residency_attempted", None)
-            # Normally the last admitted minibatch releases its secondary
-            # graph under the lease. If it fell back, retire any residual
-            # graph here and trim only when inference permits it.
-            secondary_released = _poca_release_dual_graphs(
-                self.optimizer, torch.device("cuda", 1)
-            )
-            _poca_release_dual_graphs(self.optimizer)
-            if secondary_released:
-                with try_gpu_slot(os.environ.get("BEES_SECONDARY_LEARNER_GPU_LOCK"), 1) as admitted:
-                    if admitted:
-                        with torch.cuda.device(1):
-                            torch.cuda.empty_cache()
+            # Successful captures may survive this frozen buffer. A failed
+            # update must not leave a partially executed graph for reuse.
+            if not loop_completed:
+                _poca_release_dual_graphs(self.optimizer)
+                _poca_release_full_cuda_graph(self.optimizer.optimizer)
+            _POCA_UPDATE_CACHE_STATE.graph_coefficients = {}
             _POCA_UPDATE_CACHE_STATE.dual_last_minibatch = False
             _POCA_UPDATE_CACHE_STATE.cache = None
             _POCA_UPDATE_CACHE_STATE.indices = None
@@ -10248,9 +10298,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
 
             if getattr(default_device(), "type", None) == "cuda":
                 torch.cuda.synchronize()
-        _poca_release_full_cuda_graph(
-            getattr(self.optimizer, "optimizer", None)
-        )
+        # The timing flush or completion barrier above has finished the
+        # primary work, and each secondary lease has already been returned.
+        _poca_update_graph_lifetime(
+            self.optimizer, workspace_shape, requested_secondary_share, finished=True)
         update_seconds = time.perf_counter() - update_started
         if diagnostics_enabled:
             print(
@@ -11508,11 +11559,6 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                                 _POCA_UPDATE_CACHE_STATE.dual_rows += rows
                             return result
                         finally:
-                            if getattr(_POCA_UPDATE_CACHE_STATE, "dual_last_minibatch", False):
-                                if _poca_release_dual_graphs(self, torch.device("cuda", 1)):
-                                    with torch.cuda.device(1):
-                                        torch.cuda.empty_cache()
-                                _poca_release_dual_graphs(self)
                             _POCA_UPDATE_CACHE_STATE.secondary_gradients = None
                             _POCA_UPDATE_CACHE_STATE.admitted_dual_share = 0
                             _POCA_UPDATE_CACHE_STATE.admitted_dual_rows = 0
