@@ -12374,6 +12374,71 @@ fn campaign_menu_advanced(
             .any(|mission| !mission.unlocked(previous) && mission.unlocked(current))
 }
 
+#[cfg(feature = "client")]
+fn campaign_tactics_formation_previews(
+    catalog: &battle_catalog::BattleCatalog, root: &Path, progress: &battle_catalog::CampaignProgress<'_>,
+    side: i32, classes: &bees_sim::ship_assets::ShipAssetCatalog,
+) -> Result<HashMap<i64, bees_host::presentation::NativeTacticsFormationPreview>, Box<dyn Error>> {
+    use bees_host::presentation::{
+        FreeplayFormationSlot, NativeTacticsFormationPreview, NativeTacticsFormationShip,
+    };
+    let mut routes = catalog.battles.iter().filter_map(|entry|
+        entry.mission.as_ref().filter(|mission|
+            mission.player_side == side && mission.unlocked(progress)).map(|mission| (entry, mission)));
+    let Some((entry, mission)) = routes.clone().find(|(_, mission)| !progress.completed(&mission.id))
+        .or_else(|| routes.next_back()) else { return Ok(HashMap::new()) };
+    let config = resolve(root, entry.config_for(progress)).canonicalize()?;
+    let template = load_native_fleet_edit_scene(&config)?;
+    let dead = mission.persist_fleet_losses.then(|| progress.lost_player_fleet_ids(side)).transpose()?;
+    let created = progress.created_squads_for_side(side);
+    let tactics = progress.tactics_for_side(side);
+    let mut roster = progress.authored_roster_for_side(side);
+    let mut purchases = progress.purchases_for_side(side);
+    roster.retain(|(id, _, _)| dead.as_ref().is_none_or(|dead| !dead.contains(id)));
+    purchases.retain(|ship| ship.saved_squad_id > 0 &&
+        dead.as_ref().is_none_or(|dead| !dead.contains(&ship.fleet_ship_id)));
+    let mut source = template.clone();
+    compose_campaign_player_fleet(&mut source, &template, CampaignFleetState {
+        side, created: &created, tactics: &tactics, roster: &roster, purchases: &purchases,
+        casualties: dead.as_ref(), casualty_refills: &progress.casualty_refills,
+    })?;
+    let physical = source.entities.iter().filter_map(|entity| match entity {
+        NativeAuthoredEntity::Ship(ship) if ship.side == side && !ship.vitals.is_dead() &&
+            source.fleet.get(ship.entity_id).is_some_and(|fleet| fleet.has_persistent_fleet_value) =>
+            Some((ship.entity_id, ship)),
+        _ => None,
+    }).collect::<HashMap<_, _>>();
+    let mut previews = HashMap::new();
+    for squad in &source.source_squads {
+        let Some(saved_id) = squad.saved_squad_id.filter(|_|
+            squad.side == side && squad.player_permissions.user_controlled)
+        else { continue };
+        let Some(ships) = squad.members.iter().enumerate()
+            .filter_map(|(index, id)| physical.get(id).map(|ship| (index, ship)))
+            .map(|(member_index, ship)| {
+            let fleet_ship_id = ship.fleet_ship_id?;
+            let offset = source.authored_formation_offset(ship.entity_id)?;
+            let class = classes.by_type(ship.ship_type).map(|class| class.name.as_str()).unwrap_or("Ship");
+            let hull = match progress.fleet_ship_name(fleet_ship_id) {
+                Some(name) => format!("{name} ({class} #{fleet_ship_id})"),
+                None => format!("{class} #{fleet_ship_id}"),
+            };
+            Some(NativeTacticsFormationShip {
+                fleet_ship_id, member_index, slot: FreeplayFormationSlot {
+                    hull, ship_type: ship.ship_type, offset: [offset.x, offset.y],
+                    footprint: [ship.game_movement.half_width.max(1.0) * 2.0,
+                        ship.game_movement.half_height.max(1.0) * 2.0],
+                    vacant: false,
+                },
+            })
+        }).collect::<Option<Vec<_>>>() else { continue };
+        if !ships.is_empty() {
+            previews.insert(saved_id, NativeTacticsFormationPreview { member_count: squad.members.len(), ships });
+        }
+    }
+    Ok(previews)
+}
+
 /// The local and hosted campaign launchers share the entire original
 /// player fleet editor. A hosted selection returns its authorized mission
 /// and side without ever advancing a World; only the child --serve runtime
@@ -12849,6 +12914,14 @@ fn run_campaign_game_menu(
                     .unwrap_or("").to_owned(),
             });
         }
+        let mut formation_previews = HashMap::new();
+        for side in [1, 2] {
+            if !editable_tactics.iter().any(|&(owner, _)| owner == side) { continue; }
+            match campaign_tactics_formation_previews(&catalog, root, &progress, side, &ship_classes) {
+                Ok(rows) => formation_previews.extend(rows.into_iter().map(|(id, preview)| ((side, id), preview))),
+                Err(error) => eprintln!("Could not prepare campaign formation previews for side {side}: {error}"),
+            }
+        }
         let tactics_rows = tactic_source_cache.as_ref()
             .expect("saved tactics source cache initialized").2
             .iter().cloned()
@@ -12893,6 +12966,7 @@ fn run_campaign_game_menu(
                     .unwrap_or(NativeSavedSquadFormation::authored()),
                 fleet_ships,
                 placements: tactics.placements.unwrap_or_default(),
+                formation_preview: formation_previews.remove(&(tactics.side, tactics.saved_squad_id)),
             }
         }).collect::<Vec<_>>();
         let mut codex_known = catalog.codex_known_types(&progress);

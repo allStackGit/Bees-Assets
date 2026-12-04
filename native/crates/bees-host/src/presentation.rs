@@ -53,7 +53,8 @@ pub(crate) use battle_menu::squad_name_key;
 pub use battle_menu::{
     SQUAD_COLORS, BattleMenuRow, NativeBattleMenuAction, NativeShopMenuRow,
     NativeTransferMenuRow, NativeCreateSquadMenuRow, NativeDeleteSquadMenuRow,
-    NativeTacticsMenuRow, NativeNameMenuRow, NativeNameTarget,
+    NativeTacticsMenuRow, NativeTacticsFormationPreview, NativeTacticsFormationShip,
+    NativeNameMenuRow, NativeNameTarget,
     NativeCampaignMenuStats, NativeCampaignDebrief, select_battle, select_library,
     show_audio_settings, show_campaign_intermission, show_campaign_debrief, show_library_notice,
     choose_freeplay_squads, choose_campaign_squads, choose_freeplay_reserve,

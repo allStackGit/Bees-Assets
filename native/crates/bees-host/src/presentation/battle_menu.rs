@@ -276,6 +276,78 @@ pub struct NativeTacticsMenuRow {
     pub formation: NativeSavedSquadFormation,
     pub fleet_ships: Vec<i64>,
     pub placements: Vec<NativeSavedShipPlacement>,
+    pub formation_preview: Option<NativeTacticsFormationPreview>,
+}
+
+pub struct NativeTacticsFormationPreview {
+    pub member_count: usize,
+    pub ships: Vec<NativeTacticsFormationShip>,
+}
+
+pub struct NativeTacticsFormationShip {
+    pub fleet_ship_id: i64,
+    pub member_index: usize,
+    pub slot: FreeplayFormationSlot,
+}
+
+impl NativeTacticsFormationPreview {
+    fn slots(&self, formation: NativeSavedSquadFormation, placements: &[NativeSavedShipPlacement])
+        -> Option<Vec<FreeplayFormationSlot>>
+    {
+        let preset = if formation.kind == NativeSquadFormationKind::Authored { None } else {
+            let mut slots = formation.preview_slots(self.member_count)?;
+            let center = slots.iter().copied()
+                .fold(bees_sim::geometry::Vec2::ZERO, |sum, slot| sum + slot) *
+                (slots.len() as f32).recip();
+            slots.iter_mut().for_each(|slot| *slot = *slot - center);
+            Some(slots)
+        };
+        Some(self.ships.iter().map(|ship| {
+            let mut slot = ship.slot.clone();
+            if let Some(preset) = &preset {
+                let offset = preset[ship.member_index];
+                slot.offset = [offset.x, offset.y];
+            }
+            if let Some(place) = placements.iter().find(|place| place.fleet_ship_id == ship.fleet_ship_id) {
+                if place.absolute_slot { slot.offset = place.offset; }
+                else {
+                    slot.offset[0] += place.offset[0];
+                    slot.offset[1] += place.offset[1];
+                }
+            }
+            slot
+        }).collect())
+    }
+}
+
+fn edit_campaign_formation(
+    window: &mut Window, pixels: &mut [u32], row: &NativeTacticsMenuRow,
+    formation: NativeSavedSquadFormation, placements: &mut Vec<NativeSavedShipPlacement>,
+) -> Result<bool, minifb::Error> {
+    let Some(preview) = &row.formation_preview else { return Ok(false) };
+    let Some(mut slots) = preview.slots(formation, placements) else { return Ok(false) };
+    let originals = slots.iter().map(|slot| slot.offset).collect::<Vec<_>>();
+    if show_formation(window, pixels, &row.title, &mut slots, true, false)? {
+        for ((ship, slot), before) in preview.ships.iter().zip(slots).zip(originals) {
+            let id = ship.fleet_ship_id;
+            let delta = [slot.offset[0] - before[0], slot.offset[1] - before[1]];
+            if delta == [0.0, 0.0] { continue; }
+            if let Some(place) = placements.iter_mut().find(|place| place.fleet_ship_id == id) {
+                if place.absolute_slot {
+                    place.offset = slot.offset;
+                } else {
+                    for (axis, shift) in delta.into_iter().enumerate() {
+                        place.offset[axis] = (place.offset[axis] + shift).clamp(-4096.0, 4096.0);
+                    }
+                }
+            } else {
+                placements.push(NativeSavedShipPlacement {
+                    fleet_ship_id: id, offset: slot.offset, absolute_slot: true,
+                });
+            }
+        }
+    }
+    Ok(true)
 }
 
 pub enum NativeBattleMenuAction {
@@ -747,7 +819,7 @@ fn choose_fleet_items(
             if let Some(formation) = formation_at(index) {
                 selected = index;
                 let mut preview = formation.to_vec();
-                show_formation(&mut window, &mut pixels, &squads[selected].label, &mut preview, false)?;
+                show_formation(&mut window, &mut pixels, &squads[selected].label, &mut preview, false, false)?;
                 mouse_down = window.get_mouse_down(MouseButton::Left);
                 pressed = None;
                 continue;
@@ -848,7 +920,7 @@ pub fn edit_freeplay_formation(
     })?;
     window.set_target_fps(30);
     let mut pixels = vec![0; WIDTH * HEIGHT];
-    show_formation(&mut window, &mut pixels, name, slots, true)
+    show_formation(&mut window, &mut pixels, name, slots, true, true)
 }
 
 fn freeplay_formation_preset(
@@ -872,7 +944,7 @@ fn freeplay_formation_preset(
 
 fn show_formation(
     window: &mut Window, pixels: &mut [u32], name: &str,
-    slots: &mut [FreeplayFormationSlot], editable: bool,
+    slots: &mut [FreeplayFormationSlot], editable: bool, enable_presets: bool,
 ) -> Result<bool, minifb::Error> {
     if slots.is_empty() { return Ok(false); }
     const FIELD_X: usize = 44;
@@ -884,7 +956,7 @@ fn show_formation(
     const PRESET_HEIGHT: usize = 22;
     const PRESET_WIDTH: usize = FIELD_WIDTH / 6;
     let mut presets = Vec::new();
-    if editable {
+    if enable_presets {
         use NativeSquadFormationKind::*;
         let count = slots.len() as f32;
         let origin = slots.iter().fold([0.0, 0.0], |[x, y], slot|
@@ -1044,7 +1116,8 @@ fn show_formation(
                 if over_apply { 0x255052 } else { 0x1a3b40 });
         }
         text::draw_centered(pixels, WIDTH, 423,
-            if editable { "Apply formation" } else { "Back to deployment" }, 1, TEXT);
+            if enable_presets { "Apply formation" } else if editable { "Keep draft" }
+            else { "Back to deployment" }, 1, TEXT);
         text::draw_centered(pixels, WIDTH, 463,
             if editable { "Drag or use arrows   Tab: next hull   Shift: fine movement   Esc: cancel" }
             else { "Click a hull or use Left/Right   Esc: back" },
@@ -1269,8 +1342,8 @@ fn select_battle_inner(
     // committed Tactics action reaches the saved-squad ledger.
     let mut hex_color_input: Option<String> = None;
     let mut tactic_formation = NativeSavedSquadFormation::authored();
-    let mut preview_formation = None::<NativeSavedSquadFormation>;
-    let mut preview_slots = Vec::new();
+    let mut preview_state = None::<(usize, NativeSavedSquadFormation, Vec<NativeSavedShipPlacement>)>;
+    let mut preview_slots = Vec::<FreeplayFormationSlot>::new();
     let mut tactic_placements = Vec::<NativeSavedShipPlacement>::new();
     let mut tactic_ship_index = 0_usize;
     let mut placing_ship = false;
@@ -1850,6 +1923,13 @@ fn select_battle_inner(
                         tactic_ship_index = 0;
                         placing_ship = false;
                     }
+                    if window.is_key_pressed(Key::G, KeyRepeat::No) &&
+                        edit_campaign_formation(&mut window, &mut pixels, row, tactic_formation, &mut tactic_placements)?
+                    {
+                        mouse_down = window.get_mouse_down(MouseButton::Left);
+                        window.update();
+                        continue;
+                    }
                     if window.is_key_pressed(Key::J, KeyRepeat::No) &&
                         !row.fleet_ships.is_empty() {
                         placing_ship = !placing_ship;
@@ -1871,17 +1951,17 @@ fn select_battle_inner(
                         let step = if fine { 0.25_f32 } else { 8.0_f32 };
                         let dx = if window.is_key_pressed(Key::Left, KeyRepeat::Yes) { -step }
                             else if window.is_key_pressed(Key::Right, KeyRepeat::Yes) { step }
-                            else { 0 };
+                            else { 0.0 };
                         let dy = if window.is_key_pressed(Key::Up, KeyRepeat::Yes) { step }
                             else if window.is_key_pressed(Key::Down, KeyRepeat::Yes) { -step }
-                            else { 0 };
-                        if dx != 0 || dy != 0 {
+                            else { 0.0 };
+                        if dx != 0.0 || dy != 0.0 {
                             let place = if let Some(index) = tactic_placements.iter()
                                 .position(|place| place.fleet_ship_id == id) {
                                 &mut tactic_placements[index]
                             } else {
                                 tactic_placements.push(NativeSavedShipPlacement {
-                                    fleet_ship_id: id, offset: [0, 0], absolute_slot: false,
+                                    fleet_ship_id: id, offset: [0.0, 0.0], absolute_slot: false,
                                 });
                                 tactic_placements.last_mut().expect("position appended")
                             };
@@ -2062,44 +2142,30 @@ fn select_battle_inner(
                 } else { "Formation and saved ship tactics".to_owned() };
                 text::draw_at(&mut pixels, WIDTH, 72, 72,
                     &position_label, 1, MUTED);
-                // Compute an illustrative eight-ship preview only when a
-                // formation setting changes. The real campaign preflight
-                // remains responsible for the actual fleet size and hulls.
-                if preview_formation != Some(tactic_formation) {
-                    preview_formation = Some(tactic_formation);
-                    preview_slots = tactic_formation.preview_slots(8).unwrap_or_default();
+                if preview_state.as_ref().is_none_or(|(index, formation, placements)|
+                    *index != shop_selected || *formation != tactic_formation ||
+                        placements != &tactic_placements)
+                {
+                    preview_slots = tactics_rows.get(shop_selected).and_then(|row|
+                        row.formation_preview.as_ref()?.slots(tactic_formation, &tactic_placements))
+                        .unwrap_or_default();
+                    preview_state = Some((shop_selected, tactic_formation, tactic_placements.clone()));
                 }
                 for y in 49..109 {
                     pixels[y * WIDTH + 545..y * WIDTH + 765].fill(0x142235);
                 }
                 text::draw_at(&mut pixels, WIDTH, 556, 53,
-                    if tactic_formation.kind ==
-                        crate::unity_scene_snapshot::NativeSquadFormationKind::Authored {
-                        "Original ship positions"
-                    } else if preview_slots.is_empty() {
-                        "Unavailable eight-ship layout"
-                    } else {
-                        "Eight-ship formation example"
-                    }, 1, MUTED);
+                    if preview_slots.is_empty() { "Formation preview unavailable" }
+                    else { "G: Edit actual formation" }, 1, MUTED);
                 if !preview_slots.is_empty() {
-                    let extent_x = preview_slots.iter().fold(1.0_f32, |max, slot|
-                        max.max(slot.x.abs()));
-                    let extent_y = preview_slots.iter().fold(1.0_f32, |max, slot|
-                        max.max(slot.y.abs()));
-                    let scale = (100.0 / extent_x).min(16.0 / extent_y).min(2.0);
-                    let center_x = preview_slots.iter().map(|slot| slot.x).sum::<f32>() /
-                        preview_slots.len() as f32;
-                    let center_y = preview_slots.iter().map(|slot| slot.y).sum::<f32>() /
-                        preview_slots.len() as f32;
-                    for (index, slot) in preview_slots.iter().enumerate() {
-                        let x = (655.0 + (slot.x - center_x) * scale).round() as usize;
-                        let y = (91.0 - (slot.y - center_y) * scale).round() as usize;
-                        if (550..760).contains(&x) && (78..104).contains(&y) {
-                            let color = if index == 0 { 0xf7c778 } else { 0x75dbab };
-                            for row in y.saturating_sub(2)..(y + 3).min(108) {
-                                pixels[row * WIDTH + x.saturating_sub(2)..
-                                    row * WIDTH + (x + 3).min(WIDTH)].fill(color);
-                            }
+                    let extent = preview_slots.iter().fold([1.0_f32; 2], |[x, y], slot|
+                        [x.max(slot.offset[0].abs()), y.max(slot.offset[1].abs())]);
+                    let scale = (100.0 / extent[0]).min(12.0 / extent[1]).min(2.0);
+                    for slot in &preview_slots {
+                        let x = (655.0 + slot.offset[0] * scale).round() as usize;
+                        let y = (91.0 - slot.offset[1] * scale).round() as usize;
+                        for line in y - 2..y + 3 {
+                            pixels[line * WIDTH + x - 2..line * WIDTH + x + 3].fill(0x75dbab);
                         }
                     }
                 }
@@ -2210,7 +2276,7 @@ fn select_battle_inner(
                     if placing_ship {
                         "Ship: arrows move 8, Shift+arrows .25 | PgUp/PgDn ship | Del reset | J done"
                     } else {
-                        "Arrows strategy | Shift+arrows move squad | J ship | F form W width O turn X mirror"
+                        "Arrows strategy | Shift+arrows move squad | G drag | J nudge | F form W width O turn X mirror"
                     }
                 } else if show_delete {
                     "Up/Down select   Enter delete   D close   Esc back"
