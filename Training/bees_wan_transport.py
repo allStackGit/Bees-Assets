@@ -16,6 +16,44 @@ from typing import Any, NamedTuple
 HYBRID_SELF_PLAY_FLAG = "--bees-hybrid-self-play-latest-ratio"
 CURRICULUM_FLAG = "--rl-curriculum-json="
 CURRICULUM_STAGE_PARAMETER = "bees_curriculum_stage"
+CURRICULUM_REPLAY_PARAMETER = "bees_curriculum_replay_probability"
+
+
+def curriculum_battle_stage(plan, identity):
+    if type(identity) is not int:
+        raise ValueError("Curriculum experience lacks authoritative battle provenance.")
+    stage, scenario = divmod(identity, 128)
+    if not 1 <= stage <= len(plan["stages"]):
+        raise ValueError("Invalid scheduled curriculum stage in trajectory.")
+    definition = plan["stages"][stage - 1]
+    if scenario != stage and (scenario not in definition["replay_stages"]
+                              or definition["replay_fraction"] <= 0):
+        raise ValueError("Trajectory scenario is outside its frozen curriculum stage.")
+    return stage, scenario != stage
+
+
+def curriculum_replay_probability(target, probability, current_steps, replay_steps):
+    """Translate the fixed experience target into battle sampling probability.
+
+    Different fleets, battle lengths and policy retention rates make a fixed
+    battle probability inappropriate. Use delivered experiences to correct
+    the sampling odds gradually, without discarding useful experience.
+    """
+    if target == 0:
+        return 0.0
+    total = current_steps + replay_steps
+    if total <= 0:
+        return probability
+    measured = replay_steps / total
+    if abs(measured - target) <= 0.01:
+        return probability
+    # Damping and a bounded odds change tolerate in-flight episodes and
+    # queued trajectories collected with the previous sampling probability.
+    observed_odds = (replay_steps + 1) / (current_steps + 1)
+    target_odds = target / (1 - target)
+    adjustment = min(2.0, max(0.5, math.sqrt(target_odds / observed_odds)))
+    odds = probability / (1 - probability) * adjustment
+    return round(min(0.999, max(0.001, odds / (1 + odds))), 6)
 
 
 def validate_curriculum(plan, max_steps=None):

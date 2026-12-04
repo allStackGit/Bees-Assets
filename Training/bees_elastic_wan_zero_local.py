@@ -109,6 +109,7 @@ class _VersionedTrajectory:
             self.actor_id, self.step_count, self._consumed_accounted,
             self._pending_released, delivered, ghost, self.actor_instance_id, self.supply_group,
             getattr(self.trajectory, 'battle_duration_seconds', None),
+            getattr(self.trajectory, 'curriculum_battle_identity', None),
         )
 
     def consume(self, *, delivered: bool, ghost: bool) -> bool:
@@ -144,7 +145,8 @@ class _VersionedTrajectory:
     def mark_ppo_delivered(self) -> None:
         if self._ppo_delivered_accounted:
             return
-        self.broker.record_ppo_trajectory_delivered(self.step_count)
+        self.broker.record_ppo_trajectory_delivered(
+            self.step_count, getattr(self.trajectory, "curriculum_battle_identity", None))
         self._ppo_delivered_accounted = True
         self._pending_released = True
         self._reservation_finalizer.detach()
