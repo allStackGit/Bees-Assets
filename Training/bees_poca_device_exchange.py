@@ -9,6 +9,7 @@ from collections import defaultdict
 class DeviceExchange:
     def __init__(self):
         self.storage = {}
+        self.source_packs = {}
         self.layouts = {}
         self.views = {}
         self.revisions = {}
@@ -26,6 +27,7 @@ class DeviceExchange:
     def clear(self):
         self.views.clear()
         self.storage.clear()
+        self.source_packs.clear()
         self.invalidate()
 
     def mark_updated(self, parameter_groups):
@@ -97,8 +99,17 @@ class DeviceExchange:
                     offset = end
                 copied = sum(end-start for start,end,_ in changed)
                 if changed:
-                    packed = torch.cat([value.detach().reshape(-1)
-                                        for _,_,value in changed])
+                    # Reuse the source-device staging allocation rather than
+                    # allocate a new flat model on every optimizer step.
+                    # Cross-device copy_ orders reuse on the producing stream.
+                    pack = self.source_packs.get(key)
+                    if pack is None or pack.numel() < length:
+                        with torch.inference_mode(False):
+                            pack = torch.empty(length, device=source, dtype=dtype)
+                        self.source_packs[key] = pack
+                    packed = pack[:copied]
+                    torch.cat([value.detach().reshape(-1)
+                               for _,_,value in changed], out=packed)
                     if copied==length:
                         target[:length].copy_(packed,non_blocking=True)
                     else:
