@@ -91,10 +91,12 @@ class CompactObservationPool:
             offsets[row + 1:end + 1] += offsets[row]
             row = end
         count = int(offsets[-1])
-        size = offsets.nbytes + count * (BLOCK * 4 + 2)
+        size = offsets.nbytes + count * (BLOCK * 4 + 2) + BLOCK * 4
         if size > max_bytes or size * 4 > rows * width * 4 * 3:
             return None
-        values = np.empty((count, BLOCK), dtype=np.float32)
+        # Reserve one immutable zero block for missing-block gathers.
+        values = np.empty((count + 1, BLOCK), dtype=np.float32)
+        values[-1].fill(0.0)
         positions = np.empty(count, dtype=np.uint16)
         cursor = 0
         for blocks_array, present in chunks():
@@ -126,8 +128,12 @@ class CompactObservationPool:
     def subset(self, ids, device=None, *, pin=False, keep_metadata=False):
         counts, offsets, packed_ids = self._selection(ids)
         positions = self.positions[packed_ids]
+        # Include the source's zero block as the selected pool's sentinel.
+        value_ids = np.empty(len(packed_ids) + 1, dtype=np.int64)
+        value_ids[:-1] = packed_ids
+        value_ids[-1] = len(self.positions)
         values = self.values.index_select(
-            0, torch.as_tensor(packed_ids, dtype=torch.long, device=self.device)
+            0, torch.as_tensor(value_ids, dtype=torch.long, device=self.device)
         )
         if pin and values.device.type == "cpu" and not values.is_pinned():
             values = values.pin_memory()
@@ -142,8 +148,12 @@ class CompactObservationPool:
         selected = self.subset(ids, pin=non_blocking and device.type == "cuda")
         return selected.materialize(device, non_blocking=non_blocking)
 
-    def encoder_features(self, plan, device):
-        """Gather consumed fixed and occupied-slot features without wide reconstruction."""
+    def encoder_features(self, plan, device, ids=None):
+        """Gather consumed features directly from local immutable block storage.
+
+        With row IDs, the backing must already reside on the consumer's
+        device. CPU-backed callers stage a bounded selected pool instead.
+        """
         from bees_mlagents_structured_policy import (
             _NORMALIZED_FIXED_RANGES, FACTION_INDEX,
             SELF_WEAPON_START, SELF_WEAPON_SIZE, BEES_WEAPON_SLOTS,
@@ -153,10 +163,18 @@ class CompactObservationPool:
         )
 
         scope = plan["full"]
-        n = len(self)
+        if ids is None:
+            n = len(self)
+            counts = np.diff(self.offsets)
+            packed_ids = np.arange(len(self.positions), dtype=np.int64)
+        else:
+            if self.device != device:
+                raise ValueError("Indexed compact feature gathering requires local backing.")
+            n = len(ids)
+            counts, _, packed_ids = self._selection(ids)
         table = np.full((n, self.blocks), len(self.positions), dtype=np.int32)
-        rows = np.repeat(np.arange(n, dtype=np.int64), np.diff(self.offsets))
-        table[rows, self.positions] = np.arange(len(rows), dtype=np.int32)
+        rows = np.repeat(np.arange(n, dtype=np.int64), counts)
+        table[rows, self.positions[packed_ids]] = packed_ids.astype(np.int32, copy=False)
         lookup = torch.from_numpy(table)
         values = self.values
         if device.type == "cuda":
@@ -165,7 +183,7 @@ class CompactObservationPool:
             lookup = lookup.pin_memory()
         lookup = lookup.to(device=device, non_blocking=True)
         values = values.to(device=device, non_blocking=True)
-        values = torch.cat((values, values.new_zeros((1, BLOCK))), dim=0).reshape(-1)
+        values = values.reshape(-1)
 
         def gather(row, column):
             blocks = lookup[row, torch.div(column, BLOCK, rounding_mode="floor")]
@@ -209,7 +227,7 @@ class CompactObservationPool:
         counts = np.diff(self.offsets)
         flat_positions = (np.repeat(np.arange(len(self), dtype=np.int64), counts)
                           * self.blocks + self.positions.astype(np.int64))
-        values = self.values.to(device=device, non_blocking=non_blocking)
+        values = self.values[:-1].to(device=device, non_blocking=non_blocking)
         target = torch.zeros((len(self) * self.blocks, BLOCK),
                              dtype=values.dtype, device=device)
         if len(flat_positions):
