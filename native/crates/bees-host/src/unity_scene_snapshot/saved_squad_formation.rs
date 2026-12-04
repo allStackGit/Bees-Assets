@@ -252,6 +252,35 @@ struct FormationHull {
     family: Option<i64>,
 }
 
+pub(super) struct ExactCampaignPlacement<'a> {
+    moving: Vec<FormationHull>,
+    occupied: Vec<FormationHull>,
+    obstacles: Vec<(&'a ObstacleBody, Aabb)>,
+}
+
+impl<'a> ExactCampaignPlacement<'a> {
+    fn new(moving: Vec<FormationHull>, occupied: Vec<FormationHull>,
+        obstacles: &'a [ObstacleBody],
+    ) -> Self {
+        let obstacles = obstacles.iter().filter_map(|obstacle|
+            obstacle.primary_bounds().map(|bounds| (obstacle, bounds))).collect();
+        Self { moving, occupied, obstacles }
+    }
+
+    pub(super) fn fits(&self, scene: &NativePhysicalScene, shift: Vec2) -> bool {
+        shift.is_finite() && self.moving.iter().all(|hull| {
+            let bounds = Aabb { min: hull.bounds.min + shift, max: hull.bounds.max + shift };
+            let position = hull.body.motion.position + shift;
+            scene.formation_hull_bounds_allowed(hull.original_position, bounds) &&
+                !self.occupied.iter().any(|peer| bounds.overlaps(peer.bounds) &&
+                    hull.body.primary_overlaps_ship_at(&peer.body, position)) &&
+                !self.obstacles.iter().any(|(obstacle, obstacle_bounds)|
+                    bounds.overlaps(*obstacle_bounds) &&
+                    obstacle.primary_overlaps_ship_at(&hull.body, position))
+        })
+    }
+}
+
 impl NativePhysicalScene {
     fn clear_formation_shift(
         &self, squad: &HashMap<i64, Vec2>, placed: &HashMap<i64, Vec2>,
@@ -315,6 +344,22 @@ impl NativePhysicalScene {
         Ok(FormationHull { body, bounds, original_position: ship.motion.position, family })
     }
 
+    pub(super) fn prepare_exact_fleet_placement<'a, 's>(
+        moving: impl Iterator<Item = &'s NativeAuthoredShip>,
+        occupied: impl Iterator<Item = &'s NativeAuthoredShip>,
+        anchor: Vec2, obstacles: &'a [ObstacleBody], assets: &NativeSceneAssets,
+    ) -> Result<ExactCampaignPlacement<'a>, NativeSnapshotError> {
+        let moving = moving.map(|ship| {
+            let mut hull = Self::exact_formation_hull(ship, ship.motion.position, assets, None)?;
+            hull.original_position = anchor;
+            Ok(hull)
+        }).collect::<Result<Vec<_>, NativeSnapshotError>>()?;
+        let occupied = occupied.filter(|ship| !ship.vitals.is_dead())
+            .map(|ship| Self::exact_formation_hull(ship, ship.motion.position, assets, None))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ExactCampaignPlacement::new(moving, occupied, obstacles))
+    }
+
     fn clear_exact_formation_shift(
         &self, squad: &HashMap<i64, Vec2>, placed: &HashMap<i64, Vec2>, family_owners: &HashMap<i64, i64>,
         obstacles: &[ObstacleBody], assets: &NativeSceneAssets,
@@ -344,18 +389,9 @@ impl NativePhysicalScene {
         {
             return Ok(None);
         }
-        let obstacle_bounds = obstacles.iter().filter_map(|obstacle|
-            obstacle.primary_bounds().map(|bounds| (obstacle, bounds))).collect::<Vec<_>>();
-        let clear = |shift: Vec2| moving.iter().all(|hull| {
-            let bounds = Aabb { min: hull.bounds.min + shift, max: hull.bounds.max + shift };
-            let position = hull.body.motion.position + shift;
-            self.formation_hull_bounds_allowed(hull.original_position, bounds) &&
-                !occupied.iter().any(|peer| bounds.overlaps(peer.bounds) &&
-                    hull.body.primary_overlaps_ship_at(&peer.body, position)) &&
-                !obstacle_bounds.iter().any(|(obstacle, obstacle_bounds)|
-                    bounds.overlaps(*obstacle_bounds) && obstacle.primary_overlaps_ship_at(&hull.body, position))
-        });
-        Ok(find_clear_formation_position(Vec2::ZERO, spacing.min(24.0), 32, clear))
+        let placement = ExactCampaignPlacement::new(moving, occupied, obstacles);
+        Ok(find_clear_formation_position(Vec2::ZERO, spacing.min(24.0), 32,
+            |shift| placement.fits(self, shift)))
     }
 
     /// Reposition all selected SavedSquad hulls after purchases, original
