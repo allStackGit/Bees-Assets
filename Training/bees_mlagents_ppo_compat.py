@@ -3764,12 +3764,23 @@ def _poca_packed_slot_entry(active, batch_size, slot_count):
     if not single:
         rows = active // slot_count
         single = not np.any(rows[1:] == rows[:-1])
-    return {
+    entry = {
         "batch_size": int(batch_size),
         "slot_count": int(slot_count),
         "active": torch.from_numpy(active),
         "single_occupied": bool(single),
     }
+    # CSR offsets are produced on the CPU alongside the occupied-slot indices.
+    # Only prepare them for the experimental fused GPU reduction.
+    if not single and os.environ.get("BEES_PACKED_ATTENTION_TRITON") == "1":
+        counts = np.bincount(rows, minlength=batch_size)
+        offsets = np.empty(batch_size + 1, dtype=np.int32)
+        offsets[0] = 0
+        np.cumsum(counts, dtype=np.int32, out=offsets[1:])
+        entry["attention_segments"] = (
+            torch.from_numpy(offsets), int(counts.max())
+        )
+    return entry
 
 
 def _poca_plan_from_presence(presence, indices, factions=None):
