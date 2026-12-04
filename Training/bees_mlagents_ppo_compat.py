@@ -5700,13 +5700,11 @@ def _poca_dual_device_forward(
                     if graph_plan is not None:
                         def place(tensor):
                             return tensor.to(device=device, non_blocking=True)
-                        graph_dedup = None if dedup is None else {
-                            "unique_obs": dedup["unique_obs"],
-                            "current_inverse": dedup["current_inverse"],
-                            "packed_entity_plan": dedup.get("packed_entity_plan"),
-                        }
+                        quantum = _poca_graph_entity_quantum(focal[0].shape[0])
+                        graph_dedup = _poca_graph_bucket_dedup(dedup, quantum)
+                        graph_args = (*args[:5], _poca_graph_bucket_packed_plan(args[5], quantum))
                         live = _poca_transform_selected_minibatch({
-                            "args": args, "targets": targets,
+                            "args": graph_args, "targets": targets,
                             "dimension_mask": _POLICY_DIMENSION_MASK_STATE.mask,
                             "group_plan": graph_plan, "dedup_plan": graph_dedup,
                             "slot_limits": dict(slot_limits or {}),
@@ -6698,6 +6696,111 @@ def _poca_cuda_graph_bucket(value: int, quantum: int, maximum: int) -> int:
     )
 
 
+def _poca_graph_entity_quantum(batch_size):
+    # Keep padding small for diagnostic minibatches and bounded for the
+    # normal large PPO batches. The quantum depends only on focal rows.
+    return max(8, min(128, 1 << max(0, (max(1, int(batch_size) // 32)).bit_length() - 1)))
+
+
+def _poca_graph_bucket_packed_plan(plan, quantum, *, batch_size=None):
+    """Capture-stable occupied-slot buffers with inert finite sentinels.
+
+    A wholly absent family stays absent, preserving the optimizer's
+    grad=None semantics. A present family keeps at least one sentinel so
+    all minibatches in the same bucket execute identical tensor shapes.
+    """
+    from mlagents.torch_utils import torch
+    if plan is None or "full" not in plan:
+        return plan
+    source = plan["full"]
+    names = ("parent", "allies", "enemies", "mining", "map_objects", "collisions")
+    if not all(name in source for name in names):
+        return plan
+    quantum = int(quantum)
+
+    def capacity(count):
+        return 0 if count == 0 else ((count + quantum) // quantum) * quantum
+
+    def pad(tensor, size, fill):
+        if tensor.numel() == size:
+            return tensor
+        return torch.cat((tensor, tensor.new_full((size - tensor.numel(),), fill)))
+
+    scope = {"graph_padded": True}
+    old_sizes, new_sizes = {}, {}
+    for name in names:
+        entry = dict(source[name])
+        active = entry["active"]
+        count = int(active.numel())
+        size = capacity(count)
+        old_sizes[name], new_sizes[name] = count, size
+        entry["active"] = pad(active, size, -1)
+        if batch_size is not None:
+            entry["batch_size"] = int(batch_size)
+        # The sentinel-aware Torch reduction is used for graph buckets.
+        # CSR fused attention still runs on the unpadded eager path.
+        entry["single_occupied"] = False
+        entry.pop("attention_segments", None)
+        scope[name] = entry
+    weapon = source.get("entity_weapon_sets")
+    if weapon is not None:
+        family_names = ("parent", "allies", "enemies")
+        device = weapon["unique"].device
+        mapped = []
+        old_total = sum(old_sizes[name] for name in family_names)
+        new_total = sum(new_sizes[name] for name in family_names)
+        offset = 0
+        sentinel = None
+        for name in family_names:
+            count = old_sizes[name]
+            size = new_sizes[name]
+            if count:
+                mapped.append(torch.arange(count, dtype=torch.long, device=device) + offset)
+                if sentinel is None:
+                    sentinel = offset + count
+            offset += size
+        if (sentinel is not None and old_total == int(weapon["input_rows"])
+                and weapon["inverse"].numel() == old_total):
+            old_to_new = torch.cat(mapped)
+            unique = old_to_new.index_select(0, weapon["unique"])
+            real_unique = int(unique.numel())
+            unique = pad(unique, capacity(real_unique), sentinel)
+            inverse = weapon["inverse"].new_full((new_total,), real_unique)
+            inverse.index_copy_(0, old_to_new.to(inverse.device), weapon["inverse"])
+            active = weapon["active"]
+            scope["entity_weapon_sets"] = {
+                "input_rows": new_total,
+                "unique": unique,
+                "inverse": inverse,
+                "active": pad(active, capacity(int(active.numel())), -1),
+                "active_padded": True,
+            }
+        else:
+            # Never substitute a different encoder path for malformed
+            # metadata. Keep the original exact plan.
+            return plan
+    return {"full": scope}
+
+
+def _poca_graph_bucket_dedup(dedup, quantum):
+    """Pad unique critic observations without adding any logical PPO rows."""
+    from mlagents.torch_utils import torch
+    if dedup is None:
+        return None
+    unique = dedup["unique_obs"][0]
+    count = int(unique.shape[0])
+    size = ((count + quantum - 1) // quantum) * quantum
+    if size > count:
+        unique = torch.cat((unique, unique.new_zeros((size - count, *unique.shape[1:]))), dim=0)
+    return {
+        "unique_obs": [unique],
+        "current_inverse": dedup["current_inverse"],
+        "packed_entity_plan": _poca_graph_bucket_packed_plan(
+            dedup.get("packed_entity_plan"), quantum, batch_size=size
+        ),
+    }
+
+
 def _poca_build_group_cuda_graph_plan(groupmate_counts, group_count, reference, dedup=None):
     import numpy as np
     from mlagents.torch_utils import torch
@@ -6892,7 +6995,8 @@ def _poca_full_cuda_graph_update(
     def place(tensor):
         return tensor.to(device=device, non_blocking=True)
 
-    packed = _poca_transform_selected_minibatch(packed, place)
+    quantum = _poca_graph_entity_quantum(current_obs[0].shape[0])
+    packed = _poca_transform_selected_minibatch(_poca_graph_bucket_packed_plan(packed, quantum), place)
     if dedup is not None:
         dedup = _poca_transform_selected_minibatch(dedup, place)
         if (len(dedup.get("unique_obs", ())) != 1
@@ -6932,11 +7036,7 @@ def _poca_full_cuda_graph_update(
         "sample_weights": sample_weights,
         "group_plan": group_plan,
         "packed_plan": packed,
-        "dedup_plan": None if dedup is None else {
-            "unique_obs": dedup["unique_obs"],
-            "current_inverse": dedup["current_inverse"],
-            "packed_entity_plan": dedup.get("packed_entity_plan"),
-        },
+        "dedup_plan": _poca_graph_bucket_dedup(dedup, quantum),
     }
     live_tensors = []
     signature = (
