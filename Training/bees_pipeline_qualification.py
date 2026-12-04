@@ -1017,7 +1017,9 @@ def adaptive_lifecycle(job, seconds, target_sps=None):
     ancestry is inherited; the only output retained is observational stdout.
     """
     import psutil
-    from experiment_hub_bees_native_train import inspect_job, sha256_file
+    from bees_release_runtime import _entries_from_files, _runtime_source_files, _runtime_version
+    from bees_unity_worker_runtime import clone_or_copy
+    from experiment_hub_bees_native_train import inspect_job, require_file
 
     if os.name != "posix" or not job.get("local_collectors"):
         raise ValueError("Adaptive qualification requires Linux and isolated local collectors.")
@@ -1028,20 +1030,12 @@ def adaptive_lifecycle(job, seconds, target_sps=None):
         raise RuntimeError("Qualification CPU capacity differs from the frozen job lease.")
     runtime = Path(job["training_script"]).parent
     source = Path(__file__).resolve().parent
-    # Do not accidentally qualify an older immutable runtime with a new tool.
-    for name in (
-        "experiment_hub_bees_native_train.py", "bees_wan_actor_worker.py",
-        "bees_wan_actor_training.py", "bees_elastic_wan_training.py",
-        "bees_elastic_wan_actor_session.py", "bees_elastic_wan_actor_worker.py",
-        "bees_elastic_wan_zero_local.py", "bees_wan_broker_process.py",
-        "bees_mlagents_ppo_compat.py", "bees_hub_live_metrics.py",
-        "bees_mlagents_learn.py", "bees_mlagents_structured_policy.py",
-        "bees_poca_fused_losses.py",
-        "bees_capacity_search.py", "bees_poca_device_exchange.py",
-        "bees_runtime_capacity.py", "bees_wan_transport.py",
-    ):
-        if sha256_file(source/name) != sha256_file(runtime/name):
-            raise RuntimeError("Qualification runtime differs from current source: " + name)
+    # Match the complete package inventory, including newly introduced policy
+    # modules and configuration. inspect_job separately verifies installed bytes.
+    source_version = _runtime_version(_entries_from_files(_runtime_source_files(source)))
+    if source_version != job["runtime_version"]:
+        raise RuntimeError("Qualification requires a current immutable Bees runtime: "
+                           f"source={source_version}, job={job['runtime_version']}.")
 
     with tempfile.TemporaryDirectory(prefix="bees-adaptive-qualification-") as folder:
         identity = str(uuid.uuid4())
@@ -1049,8 +1043,9 @@ def adaptive_lifecycle(job, seconds, target_sps=None):
         root.mkdir(mode=0o700)
         scratch = copy.deepcopy(job)
         for key in (
-            "wan_actors", "wan_broker_port", "wan_key_file", "wan_key_fingerprint",
-            "wan_release_sha256", "evaluation_schedule", "evaluation_definition",
+            "wan_actors", "wan_actor_slots", "wan_actor_capacity", "wan_broker_port",
+            "wan_key_file", "wan_key_fingerprint", "wan_release_sha256",
+            "evaluation_schedule", "evaluation_definition",
         ):
             scratch.pop(key, None)
         scratch.update(schema_version=2, job_id=identity, output_root=str(root),
@@ -1058,6 +1053,23 @@ def adaptive_lifecycle(job, seconds, target_sps=None):
                        expected_parent_model_sha256=None,
                        expected_parent_checkpoint_sha256=None,
                        evaluation_profile="off", auto_envs=True)
+        # Preserve the frozen opponent recipe without sharing writable files
+        # or importing the source job's checkpoint ancestry.
+        historical = scratch.get("historical_opponents", [])
+        if not isinstance(historical, list) or len(historical) > 64:
+            raise ValueError("Invalid frozen historical checkpoint pool.")
+        if historical:
+            source_pool = Path(job["output_root"])/"historical-opponents"
+            staged_pool = root/"historical-opponents"
+            staged_pool.mkdir(mode=0o700)
+            for opponent in historical:
+                sha = opponent.get("model_sha256") if isinstance(opponent, dict) else None
+                if (not isinstance(sha, str) or len(sha) != 64 or
+                        any(char not in "0123456789abcdef" for char in sha)):
+                    raise ValueError("Invalid frozen historical opponent digest.")
+                name = sha + ".onnx"
+                original = require_file(source_pool/name, sha)
+                clone_or_copy(str(original), str(staged_pool/name))
         definition = root/"job.json"
         definition.write_text(json.dumps(scratch), encoding="utf-8")
         definition.chmod(0o600)
