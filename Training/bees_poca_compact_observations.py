@@ -430,10 +430,18 @@ class PreparedObservationChunks:
         for i,rows in selections:
             part = self.chunks[i]
             pool = part["pool"]
-            _,_,indices = pool._selection(rows)
-            end = cursor+len(indices)
-            positions[cursor:end] = pool.positions[indices]
-            values[cursor:end] = pool.values.numpy()[indices]
+            # Focal prefixes are contiguous by construction. Copy their
+            # compact blocks directly instead of creating gather indices and
+            # a second temporary copy of most of the packed payload.
+            if len(rows) and rows[0]==0 and rows[-1]==len(rows)-1:
+                selected = slice(0,int(pool.offsets[len(rows)]))
+                blocks = selected.stop
+            else:
+                _,_,selected = pool._selection(rows)
+                blocks = len(selected)
+            end = cursor+blocks
+            positions[cursor:end] = pool.positions[selected]
+            values[cursor:end] = pool.values.numpy()[selected]
             cursor = end
             for name,mask in part["presence"].items():
                 presence_parts[name].append(mask[rows])
