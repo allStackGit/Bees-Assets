@@ -1484,6 +1484,7 @@ def main():
                 "BEES_TRAINING_LOG_DIR":str(actor_root),
                 "BEES_TRAINING_STOP_FILE":str(stop_file),
                 "BEES_TRAINING_THROUGHPUT_FILE":str(root/f"collector-{index}-throughput.json"),
+                "BEES_LOCAL_TRAJECTORY_UPLOAD":"1",
                 "OMP_NUM_THREADS":str(threads),"MKL_NUM_THREADS":str(threads),
                 "OPENBLAS_NUM_THREADS":str(threads),
                 "BEES_HUB_EVAL_THREADS":str(threads),
