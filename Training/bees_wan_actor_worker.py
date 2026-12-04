@@ -2816,6 +2816,9 @@ class ActorSession:
                     break
         return trajectories
 
+    def _allow_early_dispatch(self):
+        return True
+
     def _queue_completed_trajectories(self):
         collect_started = time.perf_counter()
         try:
@@ -2886,14 +2889,15 @@ class ActorSession:
                     "trajectory_processing", time.perf_counter() - process_started
                 )
             self._report_runtime_progress()
-            # Reconcile retirement before dispatching newly idle workers.
-            # Issue their next actions before upload backpressure can stall
-            # the rollout thread, but not after an observed epoch change.
-            if not (self._state_changed.is_set() or self._stale.is_set() or self._session_changed.is_set()):
-                self._reconcile_env_count()
+            # Issue next actions while the upload queue can still accept
+            # work. A pending resize must retain the original order: enqueue
+            # completed trajectories, then retire/register the worker range.
+            if self._allow_early_dispatch() and not (
+                    self._state_changed.is_set() or self._stale.is_set() or self._session_changed.is_set()):
                 self.manager._queue_steps()
             self._queue_completed_trajectories()
             self._rollout_profiler.maybe_report()
+            self._reconcile_env_count()
 
 
 def _parser() -> argparse.ArgumentParser:
