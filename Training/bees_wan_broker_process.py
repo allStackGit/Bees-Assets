@@ -376,15 +376,19 @@ class IsolatedElasticWanBroker:
         # Transfer the already serialized inference weights, not a CUDA-bearing
         # TorchPolicy or the learner's optimizer state.
         wire = dict(base._policy_wire_payload(policy))
+        from bees_hub_live_metrics import completed_ppo_work
         return self._broker.publish_policy_wire(
             behavior_name,
             base.encode_payload(wire),
             base._policy_identity_digest(wire),
+            completed_ppo_work()['completed_ppo_updates'],
         )
 
     def publish_policy_cohort(self, policies):
         # Encode the shared current policy only once, even though two Unity
         # behaviors refer to it. No live CUDA-bearing policy crosses IPC.
+        from bees_hub_live_metrics import completed_ppo_work
+        learner_update = completed_ppo_work()['completed_ppo_updates']
         by_object = {}
         cohort = {}
         for name, policy in policies.items():
@@ -393,7 +397,7 @@ class IsolatedElasticWanBroker:
                 wire = dict(base._policy_wire_payload(policy))
                 by_object[key] = (base.encode_payload(wire), base._policy_identity_digest(wire))
             cohort[name] = by_object[key]
-        return self._broker.publish_policy_cohort_wire(cohort)
+        return self._broker.publish_policy_cohort_wire(cohort, learner_update)
 
     def _transfer(self, method: str, *args) -> Any:
         started = time.perf_counter()

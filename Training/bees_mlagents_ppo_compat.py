@@ -2335,7 +2335,17 @@ def _complete_poca_trajectory(
         np.mean(np.asarray(tmp_advantages, dtype=np.float32), axis=0)
     )
     agent_buffer_trajectory[BufferKey.ADVANTAGES].set(global_advantages)
+    before = trainer.update_buffer.num_experiences
     trainer._append_to_update_buffer(agent_buffer_trajectory)
+    after = trainer.update_buffer.num_experiences
+    if before == 0:
+        trainer.update_buffer._bees_policy_segments = []
+    collected = getattr(trajectory, 'collection_learner_update', None)
+    if type(collected) is int and after > before:
+        segments = getattr(trainer.update_buffer, '_bees_policy_segments', None)
+        if segments is None:
+            segments = trainer.update_buffer._bees_policy_segments = []
+        segments.append((before, after, collected))
 
     if trajectory.done_reached:
         trainer._update_end_episode_stats(agent_id, trainer.optimizer)
@@ -8954,6 +8964,86 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                            cache_metrics=cache_metrics)
         return True
 
+    def _poca_policy_age_rows(update_buffer):
+        import numpy as np
+        from bees_hub_live_metrics import completed_ppo_work, policy_lag_buckets
+        index = completed_ppo_work()['completed_ppo_updates']
+        ages = np.full(update_buffer.num_experiences, -1, dtype=np.int64)
+        for start, end, collected in getattr(update_buffer, '_bees_policy_segments', ()):
+            if 0 <= start <= end <= len(ages) and 0 <= collected <= index:
+                ages[start:end] = index - collected
+        groups = {}
+        for bucket in policy_lag_buckets():
+            if bucket == 'unknown':
+                rows = np.flatnonzero(ages < 0)
+            elif bucket == '9_15':
+                rows = np.flatnonzero((ages >= 9) & (ages <= 15))
+            elif bucket == '16_31':
+                rows = np.flatnonzero((ages >= 16) & (ages <= 31))
+            elif bucket == '32_plus':
+                rows = np.flatnonzero(ages >= 32)
+            else:
+                rows = np.flatnonzero(ages == int(bucket))
+            groups[bucket] = rows
+        return index + 1, groups
+
+    def _sample_poca_policy_lag(self, update_buffer, tensor_cache, batch_size, index, groups):
+        """Bounded, fixed-weight actor gradient and action-ratio samples by learner age."""
+        import numpy as np
+        from mlagents.torch_utils import torch
+        if tensor_cache is None or self.policy.sequence_length != 1 or (index - 1) % 16:
+            return None
+        params = tuple(p for p in self.policy.actor.parameters() if p.requires_grad)
+        if not params:
+            return None
+        states = (_POCA_UPDATE_CACHE_STATE, _POCA_TIMING_STATE,
+                  _POCA_GROUP_BATCH_STATE, _POLICY_DIMENSION_MASK_STATE)
+        previous = [state.__dict__.copy() for state in states]
+        rng = np.random.default_rng(index + 731)
+        metrics = {'policy_lag_probe_update': index}
+        fresh = None
+        try:
+            _POCA_TIMING_STATE.__dict__.clear()
+            _POCA_GROUP_BATCH_STATE.freeze_max_agents = True
+            _POCA_UPDATE_CACHE_STATE.cache = tensor_cache
+            _POCA_UPDATE_CACHE_STATE.actor_update = True
+            _POCA_UPDATE_CACHE_STATE.admitted_dual_share = 0
+            _POCA_UPDATE_CACHE_STATE.gradient_noise_probe = params
+            _POCA_UPDATE_CACHE_STATE.policy_lag_probe = True
+            for bucket, available in groups.items():
+                if bucket == 'unknown' or not len(available):
+                    continue
+                count = min(512, batch_size, len(available))
+                if count < 2:
+                    continue
+                indices = rng.choice(available, count, replace=False)
+                _POCA_UPDATE_CACHE_STATE.indices = indices
+                _POCA_UPDATE_CACHE_STATE.minibatch = None
+                grads, sample = _masked_poca_update_impl(self.optimizer, update_buffer, count)
+                prefix = 'policy_lag_' + bucket + '_'
+                metrics[prefix + 'probe_rows'] = count
+                metrics.update({prefix + name: value for name, value in sample.items()})
+                with torch.no_grad():
+                    vector = torch.cat([(torch.zeros_like(p) if g is None else g.detach()).reshape(-1).float()
+                                        for p, g in zip(params, grads)])
+                    norm = vector.norm()
+                    if bool(torch.isfinite(norm)) and float(norm) > 0:
+                        if bucket == '0':
+                            fresh = vector / norm
+                        elif fresh is not None:
+                            cosine = float(fresh.dot(vector / norm).cpu())
+                            if math.isfinite(cosine):
+                                metrics[prefix + 'gradient_cosine'] = max(-1., min(1., cosine))
+                del grads, vector
+            return metrics
+        except torch.cuda.OutOfMemoryError:
+            print("[Bees policy lag] Probe exceeded device memory; sample omitted.", flush=True)
+            return None
+        finally:
+            for state, saved in zip(states, previous):
+                state.__dict__.clear()
+                state.__dict__.update(saved)
+
     def _sample_poca_gradient_noise(self, update_buffer, tensor_cache, batch_size):
         """Estimate conditional row-sampling noise at fixed pre-update weights.
 
@@ -9282,6 +9372,16 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             gradient_noise = _sample_poca_gradient_noise(
                 self, update_buffer, tensor_cache, batch_size,
             )
+            from bees_hub_live_metrics import configured as metrics_configured
+            lag_counts = lag_probe = None
+            if metrics_configured():
+                lag_index, lag_groups = _poca_policy_age_rows(update_buffer)
+                lag_counts = {'policy_lag_counts_update': lag_index,
+                              **{f'policy_lag_{bucket}_ppo_experiences': len(rows)
+                                 for bucket, rows in lag_groups.items()}}
+                lag_probe = _sample_poca_policy_lag(self, update_buffer, tensor_cache, batch_size,
+                                                    lag_index, lag_groups)
+                del lag_groups
             for _epoch_index in range(num_epoch):
                 _POCA_UPDATE_CACHE_STATE.actor_update = True
                 current_batch_size = batch_size
@@ -9822,6 +9922,11 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             exchange.transferred_bytes,exchange.skipped_bytes,exchange.gradient_transfer_bytes)
         if exchange is not None and self.optimizer.bc_module:
             exchange.invalidate()
+        from bees_hub_live_metrics import publish_policy_lag
+        if lag_counts is not None:
+            publish_policy_lag('policy-lag-counts-live', lag_counts)
+        if lag_probe is not None:
+            publish_policy_lag('policy-lag-probe-live', lag_probe)
         if gradient_noise is not None:
             from bees_hub_live_metrics import publish_gradient_noise
             publish_gradient_noise(gradient_noise)
@@ -10614,6 +10719,27 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
 
         if gradient_noise_probe is not None:
             # autograd.grad leaves .grad and optimizer state untouched.
+            if getattr(_POCA_UPDATE_CACHE_STATE, 'policy_lag_probe', False):
+                sample = {}
+                with torch.no_grad():
+                    delta = log_probs.detach() - old_log_probs
+                    mask = getattr(_POLICY_DIMENSION_MASK_STATE, 'mask', None)
+                    valid = loss_masks.bool().unsqueeze(-1).expand_as(delta) & torch.isfinite(delta)
+                    if mask is not None:
+                        valid = valid & mask.bool()
+                    chosen = delta[valid]
+                    if chosen.numel():
+                        low, high = math.log1p(-decay_eps), math.log1p(decay_eps)
+                        advantage = advantages.unsqueeze(-1).expand_as(delta)[valid]
+                        outside = (chosen < low) | (chosen > high)
+                        effective = ((chosen < low) & (advantage < 0)) | ((chosen > high) & (advantage > 0))
+                        sample['probe_components'] = int(chosen.numel())
+                        kl = float((-chosen).mean().cpu())
+                        if math.isfinite(kl):
+                            sample['sampled_kl'] = kl
+                        sample['clip_fraction'] = float(outside.float().mean().cpu())
+                        sample['effective_clip_fraction'] = float(effective.float().mean().cpu())
+                return torch.autograd.grad(policy_loss, gradient_noise_probe, allow_unused=True), sample
             return torch.autograd.grad(loss, gradient_noise_probe, allow_unused=True)
 
         graph_eligible = bool(

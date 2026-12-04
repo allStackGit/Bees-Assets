@@ -75,6 +75,27 @@ def _publish(name: str, values: dict, now: float) -> None:
             temporary.unlink(missing_ok=True)
 
 
+def policy_lag_buckets():
+    return (*map(str, range(9)), '9_15', '16_31', '32_plus', 'unknown')
+
+
+def policy_lag_bucket(lag):
+    if lag is None or lag < 0:
+        return 'unknown'
+    if lag <= 8:
+        return str(lag)
+    if lag <= 15:
+        return '9_15'
+    if lag <= 31:
+        return '16_31'
+    return '32_plus'
+
+
+def publish_policy_lag(name, values):
+    if configured():
+        _publish(name, values, time.monotonic())
+
+
 def publish_gradient_noise(metrics: dict) -> None:
     """Publish the latest fixed-weight probe, without averaging it into PPO stats."""
     if configured():

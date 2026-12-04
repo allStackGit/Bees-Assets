@@ -510,6 +510,9 @@ class ElasticWanBroker(base.WanActorBroker):
         if self._hybrid_self_play_ratio is not None and (not self.threaded_mode or self.local_envs):
             raise ValueError("Hybrid self-play requires the isolated threaded collector pipeline.")
         self._policy_cycle = 0
+        self._learner_updates_by_version = {}
+        self._published_learner_update = 0
+        self._policy_lag_steps = collections.Counter()
         self._accepted_stale_batches = 0
         self._accepted_stale_steps = 0
         self._consumed_stale_trajectories = 0
@@ -1124,6 +1127,23 @@ class ElasticWanBroker(base.WanActorBroker):
                     record.update(execution_profile=profile, execution_revision=self._execution_revision)
             self._registrations[actor_id]["last_seen"] = time.monotonic()
 
+    def _collection_learner_update_locked(self, versions):
+        # Hybrid current roles share a single actor. Historical policy swaps
+        # are not learner updates.
+        if self._hybrid_self_play_ratio is None or not isinstance(versions, Mapping):
+            return None
+        names = ('BeesRL1v1?team=0', 'BeesRL1v1?team=1')
+        if any(type(versions.get(name)) is not int for name in names):
+            return None
+        updates = [self._learner_updates_by_version.get((name, versions[name])) for name in names]
+        return updates[0] if updates[0] is not None and updates[0] == updates[1] else None
+
+    def _record_policy_lag_locked(self, kind, versions, steps):
+        from bees_hub_live_metrics import policy_lag_bucket
+        collected = self._collection_learner_update_locked(versions)
+        lag = None if collected is None else self._published_learner_update - collected
+        self._policy_lag_steps[(kind, policy_lag_bucket(lag))] += steps
+
     def _policy_lag_locked(self, supplied: Any) -> int:
         expected = self._policy_versions_locked()
         if not expected:
@@ -1193,6 +1213,7 @@ class ElasticWanBroker(base.WanActorBroker):
                 self._discarded_stale_batches += 1
                 discarded_steps = int(batch.get("step_count", 0) or 0)
                 self._discarded_stale_steps += discarded_steps
+                self._record_policy_lag_locked('discarded', batch.get('policy_versions'), discarded_steps)
                 self._release_pending_experiences_locked(discarded_steps)
             else:
                 retained.append(batch)
@@ -1449,6 +1470,7 @@ class ElasticWanBroker(base.WanActorBroker):
                     raise base.StaleActorStateError("learning team changed during upload validation")
                 policy_lag = self._validate_policy_versions(item["policy_versions"])
                 item["policy_lag_at_submit"] = int(policy_lag)
+                item["collection_learner_update"] = self._collection_learner_update_locked(item["policy_versions"])
                 if self.threaded_mode and self.max_policy_lag > 0:
                     # Permit one oversized cohort only when no experiences are
                     # outstanding; otherwise never allow an unbounded backlog.
@@ -1470,6 +1492,7 @@ class ElasticWanBroker(base.WanActorBroker):
                     self._accepted_steps_by_team[team_id] += accepted_steps
                 self._accepted_ghost_steps_total += ghost_steps
                 self._accepted_steps_by_actor[actor_id] += step_count
+                self._record_policy_lag_locked('accepted', item['policy_versions'], step_count)
                 if policy_lag > 0:
                     self._accepted_stale_batches += 1
                     self._accepted_stale_steps += step_count
@@ -1564,6 +1587,7 @@ class ElasticWanBroker(base.WanActorBroker):
             consumed_stale_count = consumed_stale_steps = 0
             discarded_count = discarded_steps = 0
             delivered_steps = release_steps = 0
+            lag_observations = []
             for request in requests:
                 (versions, control, team, actor_id, steps,
                  consumed, released, delivered, ghost, *owner) = request
@@ -1597,6 +1621,7 @@ class ElasticWanBroker(base.WanActorBroker):
                 if lag is None:
                     discarded_count += 1
                     discarded_steps += steps
+                    lag_observations.append(('discarded', versions, steps))
                     if not released:
                         release_steps += steps
                     continue
@@ -1612,10 +1637,13 @@ class ElasticWanBroker(base.WanActorBroker):
                     release_steps += steps
                     if delivered:
                         delivered_steps += steps
+                        lag_observations.append(('delivered', versions, steps))
 
             # The only operation that may reject accounting happens before
             # any counters are updated. A bad cohort cannot partially commit.
             self._release_pending_experiences_locked(release_steps)
+            for kind, versions, steps in lag_observations:
+                self._record_policy_lag_locked(kind, versions, steps)
             for actor_id, steps in actor_steps.items():
                 self._consumed_steps_by_actor[actor_id] += steps
             for group, steps in group_steps.items():
@@ -1707,6 +1735,7 @@ class ElasticWanBroker(base.WanActorBroker):
                     self._discarded_stale_batches += 1
                     discarded = int(batch.get("step_count", 0) or 0)
                     self._discarded_stale_steps += discarded
+                    self._record_policy_lag_locked('discarded', batch.get('policy_versions'), discarded)
                     self._release_pending_experiences_locked(discarded)
 
             if not candidates:
@@ -1782,6 +1811,7 @@ class ElasticWanBroker(base.WanActorBroker):
                     self._discarded_stale_batches += 1
                     discarded = int(batch.get("step_count", 0) or 0)
                     self._discarded_stale_steps += discarded
+                    self._record_policy_lag_locked('discarded', batch.get('policy_versions'), discarded)
                     self._release_pending_experiences_locked(discarded)
             return tuple(retained)
 
@@ -1809,6 +1839,7 @@ class ElasticWanBroker(base.WanActorBroker):
                 if not current:
                     dropped_batches += 1
                     dropped_steps += steps
+                    self._record_policy_lag_locked('discarded', versions, steps)
             self._release_pending_experiences_locked(dropped_steps)
             self._discarded_stale_batches += dropped_batches
             self._discarded_stale_steps += dropped_steps
@@ -1831,6 +1862,7 @@ class ElasticWanBroker(base.WanActorBroker):
             with self._condition:
                 self._discarded_stale_batches += 1
                 self._discarded_stale_steps += int(batch.get("step_count", 0) or 0)
+                self._record_policy_lag_locked("discarded", batch.get("policy_versions"), int(batch.get("step_count", 0) or 0))
                 self.release_queued_batch(batch)
             if time.monotonic() >= deadline:
                 raise queue.Empty
@@ -1841,7 +1873,7 @@ class ElasticWanBroker(base.WanActorBroker):
             behavior_name, base.encode_payload(wire), base._policy_identity_digest(wire)
         )
 
-    def publish_policy_wire(self, behavior_name: str, encoded: bytes, identity: str) -> int:
+    def publish_policy_wire(self, behavior_name: str, encoded: bytes, identity: str, learner_update=0) -> int:
         if self.max_policy_lag <= 0:
             starting_policy_epoch = self.policy_publication_epoch()
             version = super().publish_policy_wire(behavior_name, encoded, identity)
@@ -1865,6 +1897,9 @@ class ElasticWanBroker(base.WanActorBroker):
                 encoded,
             )
             self._policy_identities[behavior_name] = identity
+            if self._hybrid_self_play_ratio is not None and behavior_name in ('BeesRL1v1?team=0', 'BeesRL1v1?team=1'):
+                self._learner_updates_by_version[(behavior_name, version)] = int(learner_update)
+                self._published_learner_update = max(self._published_learner_update, int(learner_update))
             self._policy_epoch += 1
             if self.threaded_mode:
                 self._policy_cycle += 1
@@ -1872,7 +1907,7 @@ class ElasticWanBroker(base.WanActorBroker):
             self._condition.notify_all()
             return version
 
-    def publish_policy_cohort_wire(self, cohort):
+    def publish_policy_cohort_wire(self, cohort, learner_update=None):
         """Publish both current roles and optional frozen roles as one generation."""
         from bees_wan_transport import hybrid_self_play_behaviors
 
@@ -1903,7 +1938,11 @@ class ElasticWanBroker(base.WanActorBroker):
                     previous.version + 1, transport_digest, encoded,
                 )
                 self._policy_identities[name] = identity
+                if name in current and learner_update is not None:
+                    self._learner_updates_by_version[(name, previous.version + 1)] = int(learner_update)
                 changed = True
+            if learner_update is not None:
+                self._published_learner_update = max(self._published_learner_update, int(learner_update))
             if changed:
                 self._policy_epoch += 1
                 self._policy_cycle += 1
@@ -2024,6 +2063,10 @@ class ElasticWanBroker(base.WanActorBroker):
                 duplicate_uploads_total=self._duplicate_uploads_total,
                 **self.upload_admission_snapshot(),
             )
+            from bees_hub_live_metrics import policy_lag_buckets, publish_policy_lag
+            lag_counts = {f'policy_lag_{bucket}_{kind}_total': self._policy_lag_steps[(kind, bucket)]
+                          for bucket in policy_lag_buckets() for kind in ('accepted', 'delivered', 'discarded')}
+        publish_policy_lag('policy-lag-broker-live', lag_counts)
         raw = json.dumps(value, separators=(",", ":"), allow_nan=False)
         if len(raw) > 8192:
             raise RuntimeError("Bees WAN broker status record exceeded its bound.")

@@ -197,6 +197,11 @@ const METRICS=Object.freeze(['training_steps','training_steps_this_job','elapsed
     'wan_accepted_learning_and_other_steps_total','wan_accepted_stale_steps_total',
     'wan_consumed_stale_steps_total','wan_discarded_stale_steps_total',
     'wan_ppo_delivered_steps_total',
+    'policy_lag_counts_update','policy_lag_probe_update',
+    ...[...Array.from({length:9},(_,i)=>String(i)),'9_15','16_31','32_plus','unknown'].flatMap(bucket=>[
+        'accepted_total','delivered_total','discarded_total','ppo_experiences',
+        ...(bucket==='unknown'?[]:['probe_rows','probe_components','sampled_kl','clip_fraction','effective_clip_fraction','gradient_cosine'])
+    ].map(suffix=>'policy_lag_'+bucket+'_'+suffix)),
     'shared_inference_batches','shared_inference_requests','shared_inference_agents',
     'shared_inference_forward_seconds','shared_inference_policy_loads',
     'shared_inference_active_policy_versions','shared_inference_clients',

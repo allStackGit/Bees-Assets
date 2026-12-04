@@ -564,7 +564,7 @@ class EventProgress:
         filename=self.root/(name+".json")
         if not filename.exists():
             return None
-        if filename.is_symlink() or not filename.is_file() or filename.stat().st_size>4096:
+        if filename.is_symlink() or not filename.is_file() or filename.stat().st_size>(16384 if name.startswith("policy-lag-") else 4096):
             raise ValueError("Invalid local Bees learner telemetry file.")
         data=json.loads(filename.read_text(encoding="utf-8"))
         if (not isinstance(data,dict) or data.get("schema_version")!=1 or
@@ -661,6 +661,18 @@ class EventProgress:
                             metrics[source]=measurement
             metrics["gradient_noise_sample_age_seconds"]={
                 "value":max(0,current-noise["sampled_monotonic"]),"unit":"seconds"}
+        for filename in ("policy-lag-broker-live","policy-lag-counts-live","policy-lag-probe-live"):
+            sample=self._live_sample(filename)
+            if sample is None:
+                continue
+            for key,value in sample.items():
+                if not key.startswith("policy_lag_") or type(value) not in (int,float):
+                    continue
+                unit=("ratio" if key.endswith("clip_fraction") else
+                      "scalar" if key.endswith(("sampled_kl","gradient_cosine")) else "count")
+                measurement=measured_metric(value,unit)
+                if measurement is not None:
+                    metrics[key]=measurement
         ppo=self._live_sample("ppo-live")
         if ppo is not None:
             for source,name,unit in (

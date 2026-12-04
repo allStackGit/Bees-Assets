@@ -44,6 +44,7 @@ class _VersionedTrajectory:
         "actor_instance_id",
         "supply_group",
         "policy_versions",
+        "collection_learner_update",
         "control_epoch",
         "learning_team_epoch",
         "step_count",
@@ -66,6 +67,7 @@ class _VersionedTrajectory:
         learning_team_epoch: Optional[int] = None,
         actor_instance_id: Optional[str] = None,
         supply_group: Optional[str] = None,
+        collection_learner_update: Optional[int] = None,
     ) -> None:
         self.trajectory = trajectory
         self.broker = broker
@@ -73,6 +75,7 @@ class _VersionedTrajectory:
         self.actor_instance_id = actor_instance_id
         self.supply_group = supply_group
         self.policy_versions = dict(policy_versions)
+        self.collection_learner_update = collection_learner_update
         self.control_epoch = int(control_epoch)
         self.learning_team_epoch = learning_team_epoch
         self.step_count = len(trajectory.steps)
@@ -471,6 +474,7 @@ class ZeroLocalElasticWanEnvManagerMixin(elastic.ElasticWanEnvManagerMixin):
                         learning_team_epoch=batch.get("learning_team_epoch"),
                         actor_instance_id=instance,
                         supply_group=batch.get("supply_group"),
+                        collection_learner_update=batch.get("collection_learner_update"),
                     )
                 grouped.setdefault(manager.trajectory_queue, []).append(queued_trajectory)
 
