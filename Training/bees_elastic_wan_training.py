@@ -584,6 +584,7 @@ class ElasticWanBroker(base.WanActorBroker):
             "raw_trajectory_upload": True,
             "adaptive_trajectory_upload": True,
             "idempotent_trajectory_upload": True,
+            "prepared_poca_trajectories": self.threaded_mode,
             "mlagents_version": base.EXPECTED_MLAGENTS_VERSION,
             "session_id": self.session_id,
             "max_actors": self.options.max_actors,
@@ -1226,6 +1227,8 @@ class ElasticWanBroker(base.WanActorBroker):
         step_count = 0
         estimated_bytes = 1024
         team_steps: Dict[str, int] = collections.defaultdict(int)
+        from bees_wan_transport import PreparedPocaTrajectory, supports_prepared_poca
+
         for trajectory in trajectories:
             behavior_id = getattr(trajectory, "behavior_id", None)
             if supplied_team_epoch is not None:
@@ -1245,7 +1248,12 @@ class ElasticWanBroker(base.WanActorBroker):
                 raise ValueError(
                     f"trajectory agent {agent_id!r} is outside actor {actor_id}'s worker assignment"
                 )
-            if not isinstance(steps, list) or not steps:
+            if type(trajectory) is PreparedPocaTrajectory:
+                if (not self.threaded_mode or serialized_payload is None
+                        or not supports_prepared_poca(self.run_options.behaviors[behavior_id.partition("?")[0]])):
+                    raise ValueError("Prepared trajectories require a negotiated feed-forward POCA wire session.")
+                trajectory.validate()
+            elif not isinstance(steps, list) or not steps:
                 raise ValueError("trajectory must contain at least one experience step")
             step_count += len(steps)
             # Approximate transfer volume without serializing the trajectory

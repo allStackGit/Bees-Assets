@@ -5,6 +5,93 @@ cohort during retries or choose raw on an unmeasured slow link.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
+from typing import Any, NamedTuple
+
+
+class TerminalExperience(NamedTuple):
+    reward: float
+    group_reward: float
+    done: bool
+    interrupted: bool
+
+
+@dataclass(frozen=True)
+class TrajectoryExtent:
+    """The pinned ML-Agents POCA/GhostTrainer step interface: length and final rewards.
+
+    All per-experience training fields live in the AgentBuffer. Do not silently
+    reconstruct incomplete AgentExperience records for other trainer types.
+    """
+
+    count: int
+    terminal: TerminalExperience
+
+    def __len__(self):
+        return self.count
+
+    def __getitem__(self, index):
+        if index in (-1, self.count - 1):
+            return self.terminal
+        raise TypeError("Prepared POCA trajectories expose only the terminal experience.")
+
+
+@dataclass(frozen=True)
+class PreparedPocaTrajectory:
+    """Materialize stock ML-Agents 1.1.0 AgentBuffer on the rollout uploader.
+
+    The buffer replaces, rather than accompanies, the original experience graph.
+    Keep the exact bootstrap observations and terminal metadata needed by POCA
+    and self-play. Only the learner adds normalization, values, rewards, GAE and
+    optimizer state. The buffer has one learner owner after wire decoding.
+    """
+
+    agent_id: str
+    behavior_id: str
+    steps: TrajectoryExtent
+    next_obs: Any
+    next_group_obs: Any
+    all_group_dones_reached: bool
+    buffer: Any
+
+    @classmethod
+    def from_trajectory(cls, trajectory):
+        last = trajectory.steps[-1]
+        return cls(
+            trajectory.agent_id, trajectory.behavior_id,
+            TrajectoryExtent(len(trajectory.steps), TerminalExperience(
+                last.reward, last.group_reward, last.done, last.interrupted,
+            )),
+            trajectory.next_obs, trajectory.next_group_obs,
+            trajectory.all_group_dones_reached, trajectory.to_agentbuffer(),
+        )
+
+    @property
+    def done_reached(self):
+        return self.steps.terminal.done
+
+    @property
+    def interrupted(self):
+        return self.steps.terminal.interrupted
+
+    def to_agentbuffer(self):
+        return self.buffer
+
+    def validate(self):
+        from mlagents.trainers.buffer import AgentBuffer
+
+        if (type(self.steps) is not TrajectoryExtent
+                or type(self.steps.count) is not int or self.steps.count <= 0
+                or type(self.steps.terminal) is not TerminalExperience
+                or not isinstance(self.buffer, AgentBuffer)
+                or self.buffer.num_experiences != self.steps.count):
+            raise ValueError("Prepared POCA trajectory has an invalid experience count or buffer.")
+
+
+def supports_prepared_poca(settings):
+    return (getattr(settings, "trainer_type", None) == "poca"
+            and getattr(getattr(settings, "network_settings", None), "memory", None) is None)
+
 
 class UploadEncoding:
     def __init__(self):

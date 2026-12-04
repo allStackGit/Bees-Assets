@@ -1050,6 +1050,7 @@ class BrokerClient:
         self._raw_trajectory_upload = False
         self._adaptive_trajectory_upload = False
         self._upload_receipts_enabled = False
+        self._prepared_poca_behaviors = frozenset()
         self._upload_sequence = 0
         self._encoding_session = None
         self._encoding_lock = threading.Lock()
@@ -1418,6 +1419,16 @@ class BrokerClient:
             local.encoded_cohort = None
             started = time.perf_counter()
             wire=self._trajectory_payload(payload)
+            if self._prepared_poca_behaviors:
+                from bees_wan_transport import PreparedPocaTrajectory
+
+                # Materialize only on the uploader, once per immutable request.
+                # Simulation continues concurrently and retries reuse encoded bytes.
+                wire = dict(wire, trajectories=[
+                    PreparedPocaTrajectory.from_trajectory(t)
+                    if t.behavior_id in self._prepared_poca_behaviors else t
+                    for t in wire["trajectories"]
+                ])
             if self._upload_receipts_enabled:
                 # A lane is sequential: it never abandons an unacknowledged
                 # cohort to start a new one. The same encoded identity survives
@@ -2274,9 +2285,15 @@ class ActorSession:
             def set_stat(self, key: str, value: float) -> None:
                 pass
 
+        prepared_behaviors = set()
+        from bees_wan_transport import supports_prepared_poca
+
         for behavior_id, spec in behavior_specs.items():
             parsed = BehaviorIdentifiers.from_name_behavior_id(behavior_id)
             trainer_settings = options.behaviors[parsed.brain_name]
+            if (self.session.get("prepared_poca_trajectories") is True
+                    and supports_prepared_poca(trainer_settings)):
+                prepared_behaviors.add(behavior_id)
             template = _build_template_policy(
                 behavior_id,
                 spec,
@@ -2310,6 +2327,7 @@ class ActorSession:
             self.manager.set_agent_manager(behavior_id, manager)
             self.manager.set_policy(behavior_id, template)
 
+        self.client._prepared_poca_behaviors = frozenset(prepared_behaviors)
         self._report_startup_phase("registering-session")
         registration = {
             "session_id": self.session_id,
