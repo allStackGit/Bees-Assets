@@ -131,8 +131,12 @@ class DeviceExchange:
                 state[name] = replica
         return state, pairs
 
-    def reduce(self, pairs):
-        """Return only participating gradients to their authoritative leaves."""
+    def pack_gradients(self, pairs):
+        """Coalesce on the producing GPU as soon as its backward is queued.
+
+        The caller may overlap this work with primary backward. Each pack
+        owns its data and contains only participating gradients.
+        """
         import torch
 
         groups = defaultdict(list)
@@ -140,15 +144,33 @@ class DeviceExchange:
             if replica.grad is not None:
                 groups[(original.device, original.dtype, replica.device)].append(
                     (original, replica.grad))
+        packed_groups = []
         with torch.no_grad():
             for (destination, _, _), entries in groups.items():
                 packed = torch.cat([grad.detach().reshape(-1)
-                                    for _, grad in entries]).to(destination, non_blocking=True)
+                                    for _, grad in entries])
+                packed_groups.append((destination, packed, tuple(
+                    (original, grad.numel()) for original, grad in entries)))
+            # The packed tensors now own the contributions. A captured
+            # graph retains its own gradients separately for later replay.
+            for _, replica in pairs:
+                replica.grad = None
+        return packed_groups
+
+    def reduce(self, pairs, *, packed_groups=None):
+        """Return only participating gradients to their authoritative leaves."""
+        import torch
+
+        if packed_groups is None:
+            packed_groups = self.pack_gradients(pairs)
+        with torch.no_grad():
+            for destination, source, entries in packed_groups:
+                packed = source.to(destination, non_blocking=True)
                 self.gradient_transfer_bytes += packed.numel()*packed.element_size()
                 offset = 0
                 accumulated, contributions = [], []
-                for original, grad in entries:
-                    end = offset + grad.numel()
+                for original, length in entries:
+                    end = offset + length
                     part = packed[offset:end].view(original.shape)
                     offset = end
                     if original.grad is None:
@@ -162,10 +184,6 @@ class DeviceExchange:
                 # rather than dispatching one addition per parameter.
                 if accumulated:
                     torch._foreach_add_(accumulated, contributions)
-            # Persistent leaf objects must not retain the secondary gradient
-            # storage after its coalesced contribution has been transferred.
-            for _, replica in pairs:
-                replica.grad = None
 
 
 def secondary_row_count(groupmate_counts, share, *, work=None, alignment=1):
