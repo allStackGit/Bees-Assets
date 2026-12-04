@@ -2046,9 +2046,19 @@ def _evaluate_poca_trajectory_batch(
         return prepared, _PocaPackedGroupObs(positions, nbytes)
 
     import numpy as np
-    with learner_stage("trajectory.group_cpu_preparation"):
-        current_prepared, current_packed = prepare_group_inputs(merged, current_counts)
-        next_prepared, next_packed = prepare_group_inputs(next_buffer, next_counts)
+    current_prepared = current_packed = next_prepared = next_packed = None
+    # Packed preparation holds all real group rows until both value passes
+    # finish. On a small RAM lease retain the previous streaming gather path.
+    group_bytes = sum(int(np.prod(spec.shape)) * 4
+                      for spec in trainer.policy.behavior_spec.observation_specs)
+    estimated = (int(current_counts.sum(dtype=np.int64)) +
+                 int(next_counts.sum(dtype=np.int64))) * group_bytes
+    _, available = _poca_cpu_resources()
+    if (available is not None and estimated <=
+            max(0, available - POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES) // 2):
+        with learner_stage("trajectory.group_cpu_preparation"):
+            current_prepared, current_packed = prepare_group_inputs(merged, current_counts)
+            next_prepared, next_packed = prepare_group_inputs(next_buffer, next_counts)
     slot_token = set_training_slot_limits(slot_limits)
     try:
         with learner_gpu_priority(), torch.no_grad():
@@ -2071,11 +2081,15 @@ def _evaluate_poca_trajectory_batch(
                     if current is None:
                         current = current_observations_cpu.to(device=device)
                     current_obs = [current]
-                    groupmate_obs = (
-                        _poca_transfer_prepared_group_obs_compact(current_prepared, device)
-                        if factorized_poca else
-                        _poca_expand_prepared_group_obs(current_prepared, device)
-                    )
+                    if current_prepared is None:
+                        groupmate_obs = _poca_group_obs_tensors_from_buffer(
+                            trainer.policy, merged, current_counts, device, factorized=factorized_poca)
+                    else:
+                        groupmate_obs = (
+                            _poca_transfer_prepared_group_obs_compact(current_prepared, device)
+                            if factorized_poca else
+                            _poca_expand_prepared_group_obs(current_prepared, device)
+                        )
                 all_obs = [current_obs] + groupmate_obs
                 with learner_stage("trajectory.critic_current"):
                     value_estimates, _ = trainer.optimizer.critic.critic_pass(
@@ -2091,6 +2105,9 @@ def _evaluate_poca_trajectory_batch(
                         sequence_length=merged.num_experiences,
                     )
 
+            # The current group inputs have served both critic passes.
+            # Drop CPU staging before the bootstrap pass.
+            current_prepared = current_packed = None
             _POCA_GROUP_BATCH_STATE.valid_rows = next_valid_rows
             _POCA_GROUP_BATCH_STATE.encoded_cache = {}
             with learner_stage("trajectory.critic_bootstrap"):
@@ -2101,11 +2118,16 @@ def _evaluate_poca_trajectory_batch(
                     next_value_estimates = shared_bootstrap[0]
                 else:
                     next_obs = [tensor.to(device=default_device()) for tensor in next_cpu]
-                    next_groupmate_obs = (
-                        _poca_transfer_prepared_group_obs_compact(next_prepared, next_obs[0].device)
-                        if factorized_poca else
-                        _poca_expand_prepared_group_obs(next_prepared, next_obs[0].device)
-                    )
+                    if next_prepared is None:
+                        next_groupmate_obs = _poca_group_obs_tensors_from_buffer(
+                            trainer.policy, next_buffer, next_counts, next_obs[0].device,
+                            factorized=factorized_poca)
+                    else:
+                        next_groupmate_obs = (
+                            _poca_transfer_prepared_group_obs_compact(next_prepared, next_obs[0].device)
+                            if factorized_poca else
+                            _poca_expand_prepared_group_obs(next_prepared, next_obs[0].device)
+                        )
                     next_value_estimates, _ = trainer.optimizer.critic.critic_pass(
                         [next_obs] + next_groupmate_obs,
                         memories=None,
