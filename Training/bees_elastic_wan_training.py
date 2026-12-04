@@ -1211,6 +1211,19 @@ class ElasticWanBroker(base.WanActorBroker):
             # Coordinate queue admission with the learner's fair snapshot drain. This keeps
             # requeueing of unselected batches lossless while producers continue concurrently.
             with self._condition:
+                # Validation traverses the full trajectory graph outside the
+                # broker lock. Recheck identity at the actual admission point:
+                # policy/control/team or slot ownership may have changed.
+                active = self._active_snapshot_locked()
+                if actor_id not in active:
+                    raise base.StaleActorStateError("actor lease expired during upload validation")
+                self._validate_dynamic_owner_locked(actor_id, payload)
+                if active[actor_id] != env_count or item["control_epoch"] != self._control_epoch:
+                    raise base.StaleActorStateError("actor capacity or control changed during upload validation")
+                if supplied_team_epoch is not None and supplied_team_epoch != self._learning_team_epoch:
+                    raise base.StaleActorStateError("learning team changed during upload validation")
+                policy_lag = self._validate_policy_versions(item["policy_versions"])
+                item["policy_lag_at_submit"] = int(policy_lag)
                 if self.threaded_mode and self.max_policy_lag > 0:
                     # Permit one oversized cohort only when no experiences are
                     # outstanding; otherwise never allow an unbounded backlog.
@@ -1380,9 +1393,10 @@ class ElasticWanBroker(base.WanActorBroker):
                 if self._batch_is_current(batch):
                     candidates.append((ordinal, batch))
                 else:
-                    self._release_pending_experiences_locked(
-                        int(batch.get("step_count", 0) or 0)
-                    )
+                    self._discarded_stale_batches += 1
+                    discarded = int(batch.get("step_count", 0) or 0)
+                    self._discarded_stale_steps += discarded
+                    self._release_pending_experiences_locked(discarded)
 
             if not candidates:
                 return ()
@@ -1447,9 +1461,10 @@ class ElasticWanBroker(base.WanActorBroker):
                 if self.record_consumed_batch(batch):
                     retained.append(batch)
                 else:
-                    self._release_pending_experiences_locked(
-                        int(batch.get("step_count", 0) or 0)
-                    )
+                    self._discarded_stale_batches += 1
+                    discarded = int(batch.get("step_count", 0) or 0)
+                    self._discarded_stale_steps += discarded
+                    self._release_pending_experiences_locked(discarded)
             return tuple(retained)
 
     def next_consumable_batch(self, timeout_seconds: float) -> Mapping[str, Any]:
@@ -1466,7 +1481,10 @@ class ElasticWanBroker(base.WanActorBroker):
                 raise
             if self._batch_is_current(batch) and self.record_consumed_batch(batch):
                 return batch
-            self.release_queued_batch(batch)
+            with self._condition:
+                self._discarded_stale_batches += 1
+                self._discarded_stale_steps += int(batch.get("step_count", 0) or 0)
+                self.release_queued_batch(batch)
             if time.monotonic() >= deadline:
                 raise queue.Empty
 
@@ -1579,6 +1597,21 @@ class ElasticWanBroker(base.WanActorBroker):
             "trajectory_queue_capacity": self.options.max_queued_batches,
             "backpressure_last_minute": backpressure_recent,
         }
+        with self._condition:
+            value.update(
+                policy_epoch=self._policy_epoch,
+                policy_cycle=self._policy_cycle,
+                topology_epoch=self._topology_epoch,
+                accepted_learning_and_other_steps_total=sum(self._accepted_steps_by_team.values()),
+                accepted_stale_steps_total=self._accepted_stale_steps,
+                consumed_stale_steps_total=self._consumed_stale_steps,
+                discarded_stale_steps_total=(self._discarded_stale_steps +
+                                             self._discarded_stale_trajectory_steps),
+                ppo_delivered_steps_total=self._ppo_delivered_steps_total,
+                pending_remote_experiences=self._pending_experiences,
+                pending_remote_experience_limit=self._pending_experience_limit,
+                broker_backpressure_total=self.diagnostics._backpressure_total,
+            )
         raw = json.dumps(value, separators=(",", ":"), allow_nan=False)
         if len(raw) > 2048:
             raise RuntimeError("Bees WAN broker status record exceeded its bound.")
