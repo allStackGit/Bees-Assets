@@ -513,6 +513,77 @@ if _PACKED_ATTENTION_TRITON:
         d1 = tl.where(hidden>0.0,dh,dh*S1).to(tl.bfloat16)
         tl.store(D1+ix,d1,valid)
 
+    def _small_mlp_launch(rows,width,groups=1):
+        # Keep at least 128 independent row tiles when practical. Narrow
+        # matrix-unit tiles do not need four waves to compute 16 columns.
+        if width==16:
+            return 16,1
+        if width<=32 or rows*groups<4096:
+            return 16,2
+        return 32,4
+
+    @triton.jit(do_not_specialize=["ROWS","PARTS"])
+    def _small_weight_grad_partials(L,R,Partial,ROWS,PARTS,
+                                   L0:tl.constexpr,L1:tl.constexpr,L2:tl.constexpr,
+                                   R0:tl.constexpr,R1:tl.constexpr,R2:tl.constexpr,
+                                   LH:tl.constexpr,RH:tl.constexpr,
+                                   CHUNK:tl.constexpr,T:tl.constexpr,K:tl.constexpr):
+        tile = tl.program_id(0)
+        split = tl.program_id(1)
+        group = tl.program_id(2)
+        a = (tile//tl.cdiv(RH,T))*T+tl.arange(0,T)
+        b = (tile%tl.cdiv(RH,T))*T+tl.arange(0,T)
+        r = split*CHUNK+tl.arange(0,K)
+        acc = tl.full((T,T),0.0,tl.float32)
+        for step in range(CHUNK//K):
+            row = r+step*K
+            left = tl.load(L+group*L0+row[None,:]*L1+a[:,None]*L2,
+                           (row[None,:]<ROWS)&(a[:,None]<LH),0.0).to(tl.bfloat16)
+            right = tl.load(R+group*R0+row[:,None]*R1+b[None,:]*R2,
+                            (row[:,None]<ROWS)&(b[None,:]<RH),0.0).to(tl.bfloat16)
+            acc = tl.dot(left,right,acc)
+        tl.store(Partial+((group*PARTS+split)*LH+a[:,None])*RH+b[None,:],
+                 acc,(a[:,None]<LH)&(b[None,:]<RH))
+
+    @triton.jit(do_not_specialize=["PARTS"])
+    def _small_weight_grad_reduce(Partial,Out,PARTS,
+                                  SIZE:tl.constexpr,P:tl.constexpr,F:tl.constexpr):
+        group = tl.program_id(1)
+        feature = tl.program_id(0)*F+tl.arange(0,F)
+        part = tl.arange(0,P)
+        x = tl.load(Partial+(group*PARTS+part[:,None])*SIZE+feature[None,:],
+                    (part[:,None]<PARTS)&(feature[None,:]<SIZE),0.0)
+        result = tl.sum(x,0)
+        # Match the BF16 GEMM output boundary before returning an FP32
+        # master-weight gradient. Partial reductions stay FP32.
+        tl.store(Out+group*SIZE+feature,result.to(tl.bfloat16).to(tl.float32),feature<SIZE)
+
+    def _small_mlp_weight_gradient(left,right):
+        grouped = left.ndim==3
+        rows,lh = left.shape[-2:]
+        rh = right.shape[-1]
+        groups = left.shape[0] if grouped else 1
+        if rows<2048 or lh>64 or rh>64:
+            right = right.to(torch.bfloat16)
+            return (torch.bmm(left.transpose(1,2),right) if grouped else left.T@right).float()
+        # Split the long reduction dimension independently of the tiny
+        # output matrix. Keep scratch bounded by roughly 256 output tiles.
+        tiles = triton.cdiv(lh,16)*triton.cdiv(rh,16)
+        target_parts = max(1,triton.cdiv(256,tiles*groups))
+        chunk = max(32,triton.next_power_of_2(triton.cdiv(rows,target_parts)))
+        parts = triton.cdiv(rows,chunk)
+        partial = left.new_empty((groups,parts,lh,rh),dtype=torch.float32)
+        out = left.new_empty((groups,lh,rh) if grouped else (lh,rh),dtype=torch.float32)
+        ls = left.stride() if grouped else (0,*left.stride())
+        rs = right.stride() if grouped else (0,*right.stride())
+        with torch.cuda.device(left.device):
+            _small_weight_grad_partials[(tiles,parts,groups)](
+                left,right,partial,rows,parts,*ls,*rs,lh,rh,chunk,16,32,num_warps=1)
+            _small_weight_grad_reduce[(triton.cdiv(lh*rh,16),groups)](
+                partial,out,parts,lh*rh,triton.next_power_of_2(parts),16,num_warps=4)
+        record_kernel_dispatch("bf16_split_weight_gradient",left.device)
+        return out
+
     def _small_mlp_backward_pair(grad,hidden,out,w2,s1,s2):
         grouped = out.ndim==3
         rows,width = out.shape[-2:]
@@ -520,10 +591,11 @@ if _PACKED_ATTENTION_TRITON:
         d1 = hidden.new_empty(hidden.shape)
         d2 = hidden.new_empty(hidden.shape)
         strides = grad.stride() if grouped else (0,*grad.stride())
+        tile,warps = _small_mlp_launch(rows,width,groups)
         with torch.cuda.device(out.device):
-            _small_mlp_backward_activations[(triton.cdiv(rows,32),groups)](
+            _small_mlp_backward_activations[(triton.cdiv(rows,tile),groups)](
                 grad,hidden,out,w2,d1,d2,rows,*strides,width,
-                triton.next_power_of_2(width),32,s1,s2,grouped,num_warps=4,
+                triton.next_power_of_2(width),tile,s1,s2,grouped,num_warps=warps,
                 enable_fp_fusion=False)
         return d1,d2
 
@@ -543,11 +615,12 @@ if _PACKED_ATTENTION_TRITON:
             hidden_width = w1.shape[0]
             hidden = values.new_empty((rows,hidden_width), dtype=torch.bfloat16)
             out = values.new_empty((rows,hidden_width))
+            tile,warps = _small_mlp_launch(rows,hidden_width)
             with torch.cuda.device(values.device):
-                _small_mlp_forward[(triton.cdiv(rows,32),)](
+                _small_mlp_forward[(triton.cdiv(rows,tile),)](
                     values,w1,b1,w2,b2,hidden,out,rows,values.stride(0),width,hidden_width,
                     max(16,triton.next_power_of_2(width)),
-                    triton.next_power_of_2(hidden_width),32,slope1,slope2,False,num_warps=4)
+                    triton.next_power_of_2(hidden_width),tile,slope1,slope2,False,num_warps=warps)
             ctx.save_for_backward(values,w1,w2,hidden,out)
             ctx.slopes = slope1,slope2
             return out
@@ -557,22 +630,22 @@ if _PACKED_ATTENTION_TRITON:
             values,w1,w2,hidden,out = ctx.saved_tensors
             s1,s2 = ctx.slopes
             needs = ctx.needs_input_grad
-            # Use native BF16 GEMMs for the large batch reductions. No
-            # per-tile weight-gradient buffer or atomic accumulation.
+            # Split large narrow weight reductions across independent tiles;
+            # smaller reductions retain native GEMMs. No atomic accumulation.
             # Round the activation/linear gradients at the same boundaries
             # as a BF16 autocast MLP, returning FP32 master-weight gradients.
             if any(needs[:3]):
                 d1,d2 = _small_mlp_backward_pair(grad,hidden,out,w2,s1,s2)
             else:
                 d2 = _small_mlp_activation_gradient(grad,out,s2)
-            dw2 = (d2.T @ hidden).float() if needs[3] else None
+            dw2 = _small_mlp_weight_gradient(d2,hidden) if needs[3] else None
             db2 = d2.sum(dim=0).float() if needs[4] else None
             dx = dw1 = db1 = None
             if any(needs[:3]):
                 if needs[0]:
                     dx = (d1 @ w1.to(torch.bfloat16)).float()
                 if needs[1]:
-                    dw1 = (d1.T @ values.to(torch.bfloat16)).float()
+                    dw1 = _small_mlp_weight_gradient(d1,values)
                 if needs[2]:
                     db1 = d1.sum(dim=0).float()
             return dx,dw1,db1,dw2,db2,None,None
@@ -585,11 +658,12 @@ if _PACKED_ATTENTION_TRITON:
             hidden_width = w1.shape[1]
             hidden = values.new_empty((groups,rows,hidden_width),dtype=torch.bfloat16)
             out = values.new_empty((groups,rows,hidden_width))
+            tile,warps = _small_mlp_launch(rows,hidden_width,groups)
             with torch.cuda.device(values.device):
-                _small_mlp_forward[(triton.cdiv(rows,32),groups)](
+                _small_mlp_forward[(triton.cdiv(rows,tile),groups)](
                     values,w1,b1,w2,b2,hidden,out,rows,width,width,hidden_width,
                     max(16,triton.next_power_of_2(width)),
-                    triton.next_power_of_2(hidden_width),32,0.01,0.01,True,num_warps=4)
+                    triton.next_power_of_2(hidden_width),tile,0.01,0.01,True,num_warps=warps)
             ctx.save_for_backward(values,w1,w2,hidden,out)
             return out
 
@@ -606,14 +680,14 @@ if _PACKED_ATTENTION_TRITON:
                 d1,d2 = _small_mlp_backward_pair(grad,hidden,out,w2,0.01,0.01)
             else:
                 d2 = activation_gradient(grad,out)
-            dw2 = torch.bmm(d2.transpose(1,2),hidden).float() if needs[3] else None
+            dw2 = _small_mlp_weight_gradient(d2,hidden) if needs[3] else None
             db2 = d2.sum(dim=1).float() if needs[4] else None
             dx = dw1 = db1 = None
             if any(needs[:3]):
                 if needs[0]:
                     dx = torch.bmm(d1,w1.to(torch.bfloat16)).float()
                 if needs[1]:
-                    dw1 = torch.bmm(d1.transpose(1,2),values.to(torch.bfloat16)).float()
+                    dw1 = _small_mlp_weight_gradient(d1,values)
                 if needs[2]:
                     db1 = d1.sum(dim=1).float()
             return dx,dw1,db1,dw2,db2
