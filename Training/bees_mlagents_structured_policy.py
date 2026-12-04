@@ -2412,45 +2412,43 @@ class BeesStructuredActionModel(_OriginalActionModel):
                                   self.weapon_aim.mu, self.weapon_fire, self.special))
         )
 
-        def project(values, layers):
-            return torch.nn.functional.linear(
-                values, torch.cat([layer.weight for layer in layers], dim=0),
-                torch.cat([layer.bias for layer in layers], dim=0)
-            )
-
         if packed_heads:
-            movement_mean, communication_mean, special_logits = project(
-                shared_input, (self.movement.mu, self.communication.mu, self.special)
-            ).split((2, 4, 5), dim=1)
+            # Every weapon receives the same global/faction input. Factor the
+            # affine head into its shared and slot-specific contributions,
+            # computing the global part once rather than five times. Keep
+            # the bias in the global part and the original parameter layout.
+            global_width = FACTION_TRUNK_SIZE + 1
+            global_layers = (self.movement.mu, self.communication.mu, self.special)
+            weapon_layers = (self.weapon_aim.mu, self.weapon_fire)
+            weapon_weight = torch.cat([layer.weight for layer in weapon_layers], dim=0)
+            global_weight = torch.cat(
+                [layer.weight for layer in global_layers] + [weapon_weight[:, :global_width]], dim=0
+            )
+            global_bias = torch.cat([layer.bias for layer in (*global_layers, *weapon_layers)])
+            movement_mean, communication_mean, special_logits, weapon_global = (
+                torch.nn.functional.linear(shared_input, global_weight, global_bias)
+                .split((2, 4, 5, 4), dim=1)
+            )
         else:
             movement = self.movement(shared_input)
             communication = self.communication(shared_input)
             special_logits = self.special(shared_input)
 
-        # Exactly one weapon aim/fire head is shared across all five slots
-        # and both factions; capability masks are preserved unchanged.
-        weapon_input = torch.cat(
-            [
-                shared_input.unsqueeze(1).expand(
-                    -1,
-                    BEES_WEAPON_SLOTS,
-                    -1,
-                ),
-                weapon_embeddings,
-            ],
-            dim=2,
-        ).reshape(
-            -1,
-            FACTION_TRUNK_SIZE + 1 + WEAPON_SLOT_EMBED,
-        )
+        # The packed affine head never materializes repeated global features.
+        # Keep the original path for export and conditional distributions.
         if packed_heads:
-            aim_mean, fire = project(
-                weapon_input, (self.weapon_aim.mu, self.weapon_fire)
-            ).split((2, 2), dim=1)
+            weapon_local = torch.nn.functional.linear(
+                weapon_embeddings, weapon_weight[:, global_width:]
+            )
+            aim_mean, fire = (weapon_local + weapon_global.unsqueeze(1)).split((2, 2), dim=2)
             mean = torch.cat((movement_mean, aim_mean.reshape(inputs.shape[0], -1),
                               communication_mean), dim=1)
             continuous = GaussianDistInstance(mean, projected_std(distributions, mean))
         else:
+            weapon_input = torch.cat(
+                (shared_input.unsqueeze(1).expand(-1, BEES_WEAPON_SLOTS, -1),
+                 weapon_embeddings), dim=2
+            ).reshape(-1, FACTION_TRUNK_SIZE + 1 + WEAPON_SLOT_EMBED)
             aim = self.weapon_aim(weapon_input)
             weapon_means = aim.mean.reshape(inputs.shape[0], -1)
             weapon_stds = aim.std.reshape(inputs.shape[0], -1)
