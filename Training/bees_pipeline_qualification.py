@@ -1069,7 +1069,8 @@ def adaptive_lifecycle(job, seconds):
         phase_fractions={key:phase_deltas[key]/elapsed for key in phase_deltas if elapsed>0}
         secondary_work={key:last_ppo.get("total_"+key,0)-first_ppo.get("total_"+key,0)
                         for key in ("secondary_minibatches","secondary_attempts","secondary_rows",
-                                    "secondary_busy","secondary_memory_rejections","secondary_forward_oom")}
+                                    "secondary_busy","secondary_memory_rejections","secondary_forward_oom",
+                                    "secondary_value_batches","secondary_value_rows")}
         broker_deltas = {}
         if first_broker is not None and last_broker is not None:
             broker_deltas = {key:last_broker[key]-first_broker[key] for key in (
@@ -1160,7 +1161,8 @@ def main():
     # Qualification must never publish into an inherited live job.
     for key in tuple(os.environ):
         if key.startswith(("BEES_HUB_", "BEES_TRAINING_", "BEES_LOCAL_INFERENCE_",
-                           "BEES_LEARNER_GPU_", "BEES_INFERENCE_GPU_", "BEES_CAPACITY_TRIAL_")):
+                           "BEES_LEARNER_GPU_", "BEES_INFERENCE_GPU_", "BEES_CAPACITY_TRIAL_",
+                           "BEES_SECONDARY_LEARNER_", "BEES_PRIMARY_INFERENCE_GPU_")):
             os.environ.pop(key)
     job = json.loads(args.job.read_text(encoding="utf-8"))
     if args.adaptive_seconds:
