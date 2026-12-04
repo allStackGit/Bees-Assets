@@ -5068,17 +5068,23 @@ def _poca_release_dual_graphs(optimizer, device=None):
     states = getattr(optimizer, "_bees_dual_graphs", None)
     if not states:
         return False
+    from mlagents.torch_utils import torch
+
     keys = tuple(states) if device is None else (device.index,)
     released = False
     for key in keys:
-        state = states.pop(key, None)
+        state = states.get(key)
         if state is None:
             continue
         if state.get("graph") is not None:
+            # Graph private allocations cannot be freed while replay or the
+            # authoritative optimizer is still using their gradient storage.
+            torch.cuda.synchronize(key)
             released = True
             for parameter, grad in state["gradients"]:
                 if parameter.grad is grad:
                     parameter.grad = None
+        states.pop(key)
     return released
 
 
@@ -5125,8 +5131,14 @@ def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, 
         return state["outputs"]
 
     if state.get("signature") != signature:
-        # Require repeated exact layouts before spending graph setup time.
-        states[device.index] = {"signature": signature}
+        # Bound the discovery cost on ragged workloads. If four distinct
+        # consecutive candidates fail to produce a stable layout, keep this
+        # shard eager for the remainder of the frozen update.
+        misses = state.get("misses", 0) + int("signature" in state)
+        states[device.index] = (
+            {"disabled": True} if misses >= 4 else
+            {"signature": signature, "misses": misses}
+        )
         return None
 
     if "warm_active" not in state:
@@ -5160,10 +5172,16 @@ def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, 
         if device.index == 1 else 0
     )
     budget = getattr(optimizer, "_bees_secondary_budget", total) if device.index == 1 else total
+    required = reserve + static_bytes
+    if comparable and free < required + inference_reserve:
+        # Warmup may have left reusable eager blocks in the allocator.
+        # Trim only for this capture attempt, under the device leases.
+        torch.cuda.empty_cache()
+        free, _ = torch.cuda.mem_get_info(device.index)
     if (
         not comparable
-        or free < reserve + static_bytes + inference_reserve
-        or torch.cuda.memory_allocated(device.index) + reserve + static_bytes > budget
+        or free < required + inference_reserve
+        or torch.cuda.memory_allocated(device.index) + required > budget
     ):
         states[device.index] = {"disabled": True}
         _POCA_TIMING_STATE.graph_memory_skips = int(
@@ -5390,7 +5408,8 @@ def _poca_dual_device_forward(
                     return shard(*args)
 
                 output = None
-                if targets is not None and _POCA_OPTIMIZATIONS.cuda_graphs:
+                graph_state = getattr(optimizer, "_bees_dual_graphs", {}).get(device.index, {})
+                if targets is not None and _POCA_OPTIMIZATIONS.cuda_graphs and not graph_state.get("disabled"):
                     # The graph owns every changing tensor and every Python
                     # branch decision. Use finite, bucketed group padding or
                     # gather from the true deduplicated encoding.
@@ -5436,6 +5455,10 @@ def _poca_dual_device_forward(
                         )
                     else:
                         _poca_release_dual_graphs(optimizer, device)
+                        states = getattr(optimizer, "_bees_dual_graphs", None)
+                        if states is None:
+                            states = optimizer._bees_dual_graphs = {}
+                        states[device.index] = {"disabled": True}
                 if output is None:
                     output = forward(args)
                     if targets is not None:
@@ -5477,9 +5500,16 @@ def _poca_dual_device_forward(
         if pairs:
             _POCA_UPDATE_CACHE_STATE.secondary_gradients = pairs
 
-        if executor is None or (shard_loss is not None and _POCA_OPTIMIZATIONS.cuda_graphs):
+        graph_states = getattr(optimizer, "_bees_dual_graphs", {})
+        graph_setup_possible = (
+            shard_loss is not None and _POCA_OPTIMIZATIONS.cuda_graphs
+            and any(not graph_states.get(index, {}).get("disabled")
+                    for index in (0, 1))
+        )
+        if executor is None or graph_setup_possible:
             # Graph setup cannot overlap other CUDA submissions in this
             # process. Replay still queues independent work on both devices.
+            # Once both layouts are disabled, resume parallel eager submission.
             right = run(split, size, secondary, True, replica, state)
             left = run(0, split, primary, False)
         else:
@@ -8244,6 +8274,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         _POCA_TIMING_STATE.graph_full_replays = 0
         _POCA_TIMING_STATE.graph_adam_captures = 0
         _POCA_TIMING_STATE.graph_adam_replays = 0
+        _POCA_TIMING_STATE.dual_graph_captures = 0
+        _POCA_TIMING_STATE.dual_graph_replays = 0
         self.optimizer.optimizer._bees_full_cuda_graph_disabled = False
         self.optimizer.optimizer._bees_graph_cache_trimmed = False
         _POCA_TIMING_STATE.parallel_streams = ()
@@ -8602,6 +8634,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         _POCA_UPDATE_CACHE_STATE.dual_plan_prefetcher = None
         _POCA_UPDATE_CACHE_STATE.dual_prefetched_plans = None
         _POCA_UPDATE_CACHE_STATE.dual_next_indices = None
+        _POCA_UPDATE_CACHE_STATE.dual_last_minibatch = False
         # If the controller retired second-device work, return its unused
         # allocator memory. Do this at a completed-update boundary, not
         # every minibatch (which would also disrupt the primary allocator).
@@ -8816,6 +8849,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                             flush=True,
                         )
                     try:
+                        _POCA_UPDATE_CACHE_STATE.dual_last_minibatch = completed_minibatches == total_minibatches
                         if (_POCA_UPDATE_CACHE_STATE.dual_plan_prefetcher is not None
                                 and epoch_order is not None and offset_index+1 < len(offsets)):
                             next_offset = offsets[offset_index+1]
@@ -8903,7 +8937,19 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             if tensor_cache is not None:
                 tensor_cache.pop("_dual_observation_shards", None)
                 tensor_cache.pop("_dual_residency_attempted", None)
+            # Normally the last admitted minibatch releases its secondary
+            # graph under the lease. If it fell back, retire any residual
+            # graph here and trim only when inference permits it.
+            secondary_released = _poca_release_dual_graphs(
+                self.optimizer, torch.device("cuda", 1)
+            )
             _poca_release_dual_graphs(self.optimizer)
+            if secondary_released:
+                with try_gpu_slot(os.environ.get("BEES_SECONDARY_LEARNER_GPU_LOCK"), 1) as admitted:
+                    if admitted:
+                        with torch.cuda.device(1):
+                            torch.cuda.empty_cache()
+            _POCA_UPDATE_CACHE_STATE.dual_last_minibatch = False
             _POCA_UPDATE_CACHE_STATE.cache = None
             _POCA_UPDATE_CACHE_STATE.indices = None
             _POCA_UPDATE_CACHE_STATE.minibatch = None
@@ -8988,6 +9034,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 f"graph_full_replays={int(getattr(_POCA_TIMING_STATE, 'graph_full_replays', 0))} "
                 f"graph_adam_captures={int(getattr(_POCA_TIMING_STATE, 'graph_adam_captures', 0))} "
                 f"graph_adam_replays={int(getattr(_POCA_TIMING_STATE, 'graph_adam_replays', 0))} "
+                f"dual_graph_captures={int(_POCA_TIMING_STATE.dual_graph_captures)} "
+                f"dual_graph_replays={int(_POCA_TIMING_STATE.dual_graph_replays)} "
                 f"graph_capture={_poca_average_timing('cuda_graph_capture'):.6f} "
                 f"graph_input_copy={_poca_average_timing('cuda_graph_input_copy'):.6f} "
                 f"graph_replay_submit={_poca_average_timing('cuda_graph_replay_submit'):.6f} "
@@ -9064,6 +9112,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 f"minibatches={completed_minibatches}/{total_minibatches} "
                 f"seconds={update_seconds:.6f} "
                 f"cache_storage={device_cache['storage']} "
+                f"dual_graph_captures={int(_POCA_TIMING_STATE.dual_graph_captures)} "
+                f"dual_graph_replays={int(_POCA_TIMING_STATE.dual_graph_replays)} "
                 "diagnostics=off",
                 flush=True,
             )
@@ -10105,6 +10155,11 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                                 _POCA_UPDATE_CACHE_STATE.dual_rows += rows
                             return result
                         finally:
+                            if getattr(_POCA_UPDATE_CACHE_STATE, "dual_last_minibatch", False):
+                                if _poca_release_dual_graphs(self, torch.device("cuda", 1)):
+                                    with torch.cuda.device(1):
+                                        torch.cuda.empty_cache()
+                                _poca_release_dual_graphs(self)
                             _POCA_UPDATE_CACHE_STATE.secondary_gradients = None
                             _POCA_UPDATE_CACHE_STATE.admitted_dual_share = 0
                             _POCA_UPDATE_CACHE_STATE.admitted_dual_rows = 0
