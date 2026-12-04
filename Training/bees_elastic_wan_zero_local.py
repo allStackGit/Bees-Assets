@@ -176,6 +176,8 @@ class ZeroLocalElasticWanEnvManagerMixin(elastic.ElasticWanEnvManagerMixin):
         self._bees_wan_options = options
         self._bees_wan_timeout = max(1.0, float(run_options.env_settings.timeout_wait))
         self._bees_wan_initial_reset = False
+        self._bees_threaded_mode = bool(threaded_mode)
+        self._bees_last_progress_report = 0.0
         self._bees_abandoned_reservations = queue.SimpleQueue()
         self._bees_ghost_steps = queue.SimpleQueue()
         self._bees_wan_broker = IsolatedElasticWanBroker(
@@ -452,15 +454,17 @@ class ZeroLocalElasticWanEnvManagerMixin(elastic.ElasticWanEnvManagerMixin):
                 continue
             return batch
 
-    def _inject_remote_batches(self) -> None:
+    def _inject_remote_batches(self, wait_seconds: float = 0.0) -> None:
         # Broker already bounds total experiences and serialized bytes.
         # No separate topology RPC is needed for each learner drain.
         maximum = self._bees_wan_options.max_queued_batches
         if not self._bees_wan_options.worker_diagnostics:
-            self._inject_batches(self._bees_wan_broker.drain_current_batches(maximum))
+            self._inject_batches(
+                self._bees_wan_broker.drain_current_batches(maximum, wait_seconds)
+            )
             return
         started = time.perf_counter()
-        batches = self._bees_wan_broker.drain_current_batches(maximum)
+        batches = self._bees_wan_broker.drain_current_batches(maximum, wait_seconds)
         transferred = time.perf_counter()
         self._inject_batches(batches)
         injected = time.perf_counter()
@@ -504,13 +508,24 @@ class ZeroLocalElasticWanEnvManagerMixin(elastic.ElasticWanEnvManagerMixin):
             self._inject_remote_batches()
             return local_steps
 
-        # With no local simulator there is intentionally nothing to advance until at least one
-        # policy-current remote trajectory arrives. Waiting here applies natural backpressure and
-        # prevents a busy loop or fake training progress when all actors are offline.
-        first = self._wait_for_current_remote_batch()
-        if first is not None:
-            self._inject_batches((first,))
-        self._inject_remote_batches()
+        if self._bees_threaded_mode:
+            # Policy publication, curriculum resets and stop handling are owned
+            # by the controller, not the remote collectors. An indefinite
+            # data wait here can prevent publishing the policy those actors
+            # need in order to resume. Bound the idle wait and perform the
+            # same fair, batched drain whether data is already queued or arrives
+            # during the wait. This creates no new training experiences.
+            stop_file = os.environ.get("BEES_TRAINING_STOP_FILE", "").strip()
+            if stop_file and os.path.isfile(stop_file):
+                raise KeyboardInterrupt
+            self._inject_remote_batches(wait_seconds=0.05)
+        else:
+            # Synchronous PPO must continue to wait for actual experience or
+            # already injected data that the controller needs to process.
+            first = self._wait_for_current_remote_batch()
+            if first is not None:
+                self._inject_batches((first,))
+            self._inject_remote_batches()
 
         from mlagents.trainers.env_manager import EnvironmentStep
 
@@ -726,7 +741,13 @@ def install_elastic_wan_env_manager(
         result = original_advance(controller, env_manager)
         if broker is not None and threaded_mode:
             env_manager._release_abandoned_reservations()
-        if broker is not None:
+        # These counters are observational. Threaded publication and
+        # freshness do not depend on reporting every controller tick.
+        # Avoid making a second broker RPC for every small trajectory cohort.
+        now = time.monotonic()
+        if broker is not None and (not threaded_mode or
+                now - env_manager._bees_last_progress_report >= 0.25):
+            env_manager._bees_last_progress_report = now
             steps = []
             ghost_discarded = 0
             ghost_queue = 0

@@ -184,7 +184,15 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
             "serialization_seconds": serialized_seconds,
         }
 
-    def drain_to_shared_memory(self, maximum: int):
+    def drain_to_shared_memory(self, maximum: int, wait_seconds: float = 0.0):
+        if wait_seconds > 0:
+            # Wait for data without holding the broker's policy/control lock.
+            # Release the queue mutex before the fair drain takes that lock.
+            incoming = self._trajectory_batches
+            with incoming.not_empty:
+                incoming.not_empty.wait_for(
+                    lambda: bool(incoming.queue), timeout=min(1.0, wait_seconds),
+                )
         return self._export_to_shared_memory(self.drain_current_batches(maximum))
 
     def next_to_shared_memory(self, timeout_seconds: float):
@@ -474,8 +482,8 @@ class IsolatedElasticWanBroker:
             )
         return result
 
-    def drain_current_batches(self, maximum: int) -> Any:
-        return self._transfer("drain_to_shared_memory", maximum)
+    def drain_current_batches(self, maximum: int, wait_seconds: float = 0.0) -> Any:
+        return self._transfer("drain_to_shared_memory", maximum, wait_seconds)
 
     def next_consumable_batch(self, timeout_seconds: float) -> Any:
         return self._transfer("next_to_shared_memory", timeout_seconds)
