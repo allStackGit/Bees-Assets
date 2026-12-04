@@ -409,6 +409,7 @@ pub struct NativeClient {
     pub weapon_geometry_queries: u64,
     pub weapon_range_candidates_culled: u64,
     pub viewport_resizes: u64,
+    pub orthographic_view_resizes: u64,
     pub minimap_markers_drawn: u64,
     pub minimap_terrain_markers: u64,
     pub destination_marker_draws: u64,
@@ -432,6 +433,7 @@ pub struct NativeClient {
     pub camera_wheel_pans: u64,
     pub camera_boundary_clamps: u64,
     pub camera_zoom_clamps: u64,
+    pub keyboard_camera_zoom_frames: u64,
     pub pluto_scout_hint_frames: u64,
     pub pluto_scout_selection_marker_frames: u64,
     pub pluto_tutorial_control_highlights: u64,
@@ -554,7 +556,7 @@ impl NativeClient {
             culled_obstacle_draws: 0,
             culled_projectile_draws: 0, culled_piece_draws: 0,
             weapon_geometry_queries: 0, weapon_range_candidates_culled: 0,
-            viewport_resizes: 0,
+            viewport_resizes: 0, orthographic_view_resizes: 0,
             minimap_markers_drawn: 0, minimap_terrain_markers: 0, destination_marker_draws: 0,
             point_fire_marker_draws: 0,
             minimap_briefing_mining_markers: 0,
@@ -570,7 +572,7 @@ impl NativeClient {
             spectator_follow_frames: 0,
             scout_alarm_frames: 0, pluto_finale_camera_frames: 0,
             camera_wheel_pans: 0, camera_boundary_clamps: 0,
-            camera_zoom_clamps: 0, pluto_scout_hint_frames: 0,
+            camera_zoom_clamps: 0, keyboard_camera_zoom_frames: 0, pluto_scout_hint_frames: 0,
             pluto_scout_selection_marker_frames: 0, pluto_tutorial_control_highlights: 0,
             numbered_shortcut_selections: 0,
             cycled_shortcut_selections: 0,
@@ -958,7 +960,22 @@ impl NativeClient {
         let capture_shortcuts = !drawable || self.controls_open || self.save_level_form.is_some() ||
             self.surrender_confirmation.is_some() || self.fish_tank_offer;
         let source_shortcut = self.controls.sample_shortcuts(&self.window, capture_shortcuts);
+        let (_, previous_height) = self.renderer.size();
         let resized = drawable && self.renderer.resize(window_width, window_height)?;
+        if resized {
+            let limits = self.active_source_zoom();
+            let motion = self.active_source_camera();
+            if limits.is_some() || motion.is_some() {
+                self.renderer.camera.resize_orthographic_view(previous_height, window_height);
+                self.orthographic_view_resizes += 1;
+                if self.renderer.camera.constrain_source_zoom(limits, window_height) {
+                    self.camera_zoom_clamps += 1;
+                }
+                if self.renderer.camera.constrain_stage_pan(bounds, window_width, window_height, motion) {
+                    self.camera_boundary_clamps += 1;
+                }
+            }
+        }
         if resized || !drawable {
             // Screen-space gestures belong to the layout on mouse-down.
             // Consume buttons held through a resize or minimization so the
@@ -1956,6 +1973,15 @@ impl NativeClient {
                 self.renderer.camera.center += pan;
                 self.camera_wheel_pans += 1;
             }
+            }
+        }
+        if !self.show_controls_help && !self.renderer.show_shooting_menu {
+            let direction = self.controls.keyboard_zoom_direction(&self.window);
+            if direction != 0.0 && elapsed > 0.0 {
+                self.keyboard_camera_zoom_frames += 1;
+                if self.renderer.camera.keyboard_zoom(direction, elapsed, height, authored_zoom) {
+                    self.camera_zoom_clamps += 1;
+                }
             }
         }
         if let Some(focus) = finale_focus.filter(|_| self.renderer.pluto_finale_reveal) {

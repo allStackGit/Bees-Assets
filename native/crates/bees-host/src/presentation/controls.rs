@@ -740,6 +740,16 @@ impl NativeControls {
         )
     }
 
+    pub(crate) fn keyboard_zoom_direction(&self, window: &Window) -> f32 {
+        if !window.is_active() || self.unity.claimed || Self::control_held(window) ||
+            Self::alt_held(window)
+        {
+            return 0.0;
+        }
+        f32::from(u8::from(window.is_key_down(Key::Equal))) -
+            f32::from(u8::from(window.is_key_down(Key::Minus)))
+    }
+
     pub(crate) fn key(&self, action: &str) -> Key {
         let index = DEFAULTS.iter().position(|&(name,_)|name==action)
             .expect("code uses a declared native hotkey action");

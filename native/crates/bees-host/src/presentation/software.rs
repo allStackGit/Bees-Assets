@@ -126,6 +126,22 @@ impl NativeCamera {
         constrained
     }
 
+    pub(crate) fn resize_orthographic_view(&mut self, old_height: usize, new_height: usize) {
+        if old_height > 0 && new_height > 0 {
+            self.pixels_per_unit *= new_height as f32 / old_height as f32;
+        }
+    }
+
+    pub(crate) fn keyboard_zoom(
+        &mut self, direction: f32, elapsed: f32, height: usize, limits: Option<(f32, f32)>,
+    ) -> bool {
+        // Preserve the LAN keyboard rate at its original 30 FPS while
+        // allowing either client to render or pause at a different cadence.
+        let next = self.pixels_per_unit * 1.035_f32.powf(direction * 30.0 * elapsed);
+        self.pixels_per_unit = if limits.is_some() { next } else { next.clamp(0.001, 1000.0) };
+        self.constrain_source_zoom(limits, height)
+    }
+
     pub(crate) fn pan_distance(
         self, elapsed: f32, motion: Option<NativeCameraMotion>, mouse_edge: bool,
     ) -> f32 {
@@ -5309,7 +5325,7 @@ impl NativeSoftwareRenderer {
                 "Left click a ship to follow it. Click empty space or pan to release.",
                 if wasd_camera { "WASD / arrows / middle-drag: pan" }
                 else { "Arrows / middle-drag: pan" },
-                "Wheel: zoom   F: fit map   I: minimap   F6: edge pan",
+                "Wheel or =/-: zoom   F: fit map   I: minimap   F6: edge pan",
                 "Space: pause   N: single step   F12: game speed",
                 "F1 or Escape: close controls",
             ];
@@ -5324,8 +5340,8 @@ impl NativeSoftwareRenderer {
             "Ctrl/Shift+click: add/remove   Ctrl+A: all   1-0: squads",
             "PgUp / PgDn: cycle squads   Tab: next world",
             "CAMERA / GAME",
-            if wasd_camera { "WASD / arrows / middle-drag: pan   Wheel: zoom" }
-            else { "Right: move / attack   Middle-drag or arrows: pan   Wheel: zoom" },
+            if wasd_camera { "WASD / arrows / middle-drag: pan   Wheel or =/-: zoom" }
+            else { "Right: move / attack   Middle-drag or arrows: pan   Wheel or =/-: zoom" },
             "F: fit map   I: minimap   Hold B: weapon ranges   F6: edge pan",
             if squad_practice { "Space: pause   N: single step   F12: game speed   F4: leave practice" }
             else { "Space: pause   N: single step   F12: game speed 1x/1.5x/2x   F4: surrender" },

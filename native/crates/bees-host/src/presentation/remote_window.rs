@@ -226,6 +226,8 @@ struct WireCounts {
     /// Frames in which the actual window edge moved the presentation camera.
     camera_edge_pan_frames: u64,
     keyboard_camera_pan_frames: u64,
+    keyboard_camera_zoom_frames: u64,
+    keyboard_camera_zoom_clamps: u64,
     camera_wheel_pans: u64,
     camera_wheel_zoom_clamps: u64,
     spectator_follow_frames: u64,
@@ -5471,10 +5473,15 @@ pub fn connect_remote_with_trust(
                 }
                 }
             }
-            if !source_shortcut && window.is_key_down(Key::Equal){cam.zoom_at(1.035,FIELD as f32/2.0,
-                HEIGHT as f32/2.0,FIELD,HEIGHT,authored_zoom);}
-            if !source_shortcut && window.is_key_down(Key::Minus){cam.zoom_at(1.0/1.035,
-                FIELD as f32/2.0,HEIGHT as f32/2.0,FIELD,HEIGHT,authored_zoom);}
+            if !shooting_menu {
+                let direction = controls.keyboard_zoom_direction(&window);
+                if direction != 0.0 && elapsed > 0.0 {
+                    peer.metrics.keyboard_camera_zoom_frames += 1;
+                    if cam.keyboard_zoom(direction, elapsed, HEIGHT, authored_zoom) {
+                        peer.metrics.keyboard_camera_zoom_clamps += 1;
+                    }
+                }
+            }
             if let Some(state) = peer.state.as_ref() {
                 if let Some(id) = state["campaign_dialogue"]["camera_ship"].as_i64() {
                     let subject = state["ships"].as_array().into_iter().flatten()
@@ -6450,8 +6457,8 @@ pub fn connect_remote_with_trust(
                 "Ctrl+click: add/remove   Ctrl+A: all   1-0: numbered squads",
                 "Tab / PgUp / PgDn: cycle original squads",
                 "CAMERA / DISPLAY",
-                if controls.wasd_camera() { "WASD / arrows / middle-drag: pan   Wheel: zoom" }
-                else { "Right: move / attack   Middle-drag or arrows: pan   Wheel: zoom" },
+                if controls.wasd_camera() { "WASD / arrows / middle-drag: pan   Wheel or =/-: zoom" }
+                else { "Right: move / attack   Middle-drag or arrows: pan   Wheel or =/-: zoom" },
                 "F: fit   B: ranges   I: map   F6: art   Shift+F6: edge pan",
                 "Shift+wheel: horizontal pan   Ctrl+wheel: vertical pan",
                 "COMMANDS",
@@ -6481,8 +6488,8 @@ pub fn connect_remote_with_trust(
                     "CAMERA / DISPLAY",
                     "Click a visible ship: follow it  |  Pan: stop following",
                     "Click or drag minimap: reposition camera",
-                    if controls.wasd_camera() { "WASD / arrows: pan   Wheel: zoom   F: fit map" }
-                    else { "Arrows: pan   Wheel: zoom   F: fit map" },
+                    if controls.wasd_camera() { "WASD / arrows: pan   Wheel or =/-: zoom   F: fit map" }
+                    else { "Arrows: pan   Wheel or =/-: zoom   F: fit map" },
                     "Shift+wheel: horizontal pan   Ctrl+wheel: vertical pan",
                     "Hold B: weapon ranges   F6: source art / fast view",
                     "NETWORK / AUDIO",
@@ -6645,6 +6652,8 @@ pub fn connect_remote_with_trust(
         "held_fire_release_requests":peer.metrics.held_fire_release_requests,
         "camera_edge_pan_frames":peer.metrics.camera_edge_pan_frames,
         "keyboard_camera_pan_frames":peer.metrics.keyboard_camera_pan_frames,
+        "keyboard_camera_zoom_frames":peer.metrics.keyboard_camera_zoom_frames,
+        "keyboard_camera_zoom_clamps":peer.metrics.keyboard_camera_zoom_clamps,
         "camera_wheel_pans":peer.metrics.camera_wheel_pans,
         "camera_wheel_zoom_clamps":peer.metrics.camera_wheel_zoom_clamps,
         "spectator_follow_frames":peer.metrics.spectator_follow_frames,
