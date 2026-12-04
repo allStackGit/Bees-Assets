@@ -1270,9 +1270,16 @@ class ElasticActorSession(worker.ActorSession):
             return
 
         profiles=state.get("registered_execution_profiles",{})
-        if not isinstance(profiles,Mapping):
+        revisions=state.get("registered_execution_revisions",{})
+        other_ids=[str(key) for key in registered if str(key)!=str(self.actor_id)]
+        if (not isinstance(profiles,Mapping) or not isinstance(revisions,Mapping)
+                or any(not profiles.get(key) or type(revisions.get(key)) is not int
+                       for key in other_ids)):
+            # A newly registered actor has not yet reported its actual profile.
+            # Do not mix its startup throughput with a stable allocation.
+            capacity.update(sample=None,completion_seen=None)
             return
-        others=tuple(sorted((str(key),value,tuple(profiles.get(str(key)) or ()))
+        others=tuple(sorted((str(key),value,tuple(profiles[str(key)]),revisions[str(key)])
                             for key,value in registered.items() if str(key)!=str(self.actor_id)))
         if capacity["other_topology"] is None:
             capacity["other_topology"] = others
