@@ -3860,6 +3860,58 @@ def _poca_forward_input_bytes(cache, indices, device):
             + len(local) * (1 + maximum) * 4096)
 
 
+def _poca_residual_attention(module, inp, mask):
+    """GPU equivalent of pinned ML-Agents ResidualSelfAttention.
+
+    Keep the original parameters/checkpoint layout and embedding-size
+    scaling (not head-size scaling). Native layer norm and a single QKV
+    projection remove redundant reductions, GEMM launches and input reads.
+    """
+    from mlagents.torch_utils import torch
+    from mlagents.trainers.torch_entities.attention import ResidualSelfAttention
+    from mlagents.trainers.torch_entities.layers import LayerNorm
+    import torch.nn.functional as F
+
+    if (inp.device.type != "cuda" or inp.dtype != torch.float32
+            or torch.onnx.is_in_onnx_export()
+            or type(module) is not ResidualSelfAttention
+            or type(module.embedding_norm) is not LayerNorm
+            or type(module.residual_norm) is not LayerNorm
+            or module.max_num_ent not in (None, inp.shape[1])
+            or module.attention.embedding_size != inp.shape[-1]):
+        return module(inp, [mask])
+    layers = (module.fc_q, module.fc_k, module.fc_v)
+    if any(type(layer) is not torch.nn.Linear or layer.bias is None for layer in layers):
+        return module(inp, [mask])
+    cache = getattr(_POCA_GROUP_BATCH_STATE, "encoded_cache", None)
+    key = ("qkv-parameters", id(module))
+    packed = None if cache is None else cache.get(key)
+    if packed is None:
+        packed = (torch.cat([layer.weight for layer in layers], dim=0),
+                  torch.cat([layer.bias for layer in layers], dim=0))
+        if cache is not None:
+            cache[key] = packed
+    batch, width, embedding = inp.shape
+    heads = module.attention.n_heads
+    head_size = module.attention.head_size
+    norm = F.layer_norm(inp, (embedding,), eps=1e-5)
+    qkv = F.linear(norm, *packed).reshape(batch, width, 3, heads, head_size)
+    q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)
+    # Retain the pinned vendor's numerical key transform. Its in-place
+    # export workaround cannot operate on an unbound projection view.
+    k = (k - 1.0) + 1.0
+    scores = torch.matmul(q, k.transpose(-2, -1))
+    blocked = mask[:, None, None, :]
+    scores = (1.0 - blocked) * scores / math.sqrt(embedding) + blocked * module.attention.NEG_INF
+    weights = torch.softmax(scores, dim=-1)
+    output = torch.matmul(weights, v).transpose(1, 2).reshape(batch, width, embedding)
+    output = F.layer_norm(module.fc_out(output) + norm, (embedding,), eps=1e-5)
+    present = 1.0 - mask
+    return (output * present.unsqueeze(-1)).sum(dim=1) / (
+        present.sum(dim=1, keepdim=True) + module.EPSILON
+    )
+
+
 def _poca_dual_presence(tensor, limits):
     """Extract compact, exact occupied-slot metadata before device promotion."""
     import numpy as np
@@ -8129,30 +8181,34 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 [action.continuous_tensor for action in actions],
                 dim=1,
             )
-            discrete_one_hot = []
-            for branch_index, branch_size in enumerate(
-                self.action_spec.discrete_branches
-            ):
-                branch_actions = torch.stack(
-                    [
-                        action.discrete_list[branch_index]
-                        for action in actions
-                    ],
-                    dim=1,
-                ).reshape(batch_size, len(actions))
-                discrete_one_hot.append(
-                    torch.nn.functional.one_hot(
-                        branch_actions.long(),
-                        int(branch_size),
-                    ).to(dtype=continuous_actions.dtype)
-                )
-            flat_actions = torch.cat(
-                [
+            if tuple(self.action_spec.discrete_branches) == BEES_DISCRETE_BRANCHES:
+                # Batch the five identical binary branches into one comparison
+                # rather than launching five one-hot scatter kernels. Inputs
+                # are discrete action IDs validated by the collector contract.
+                fire = torch.stack([
+                    torch.stack([a.discrete_list[i].reshape(batch_size)
+                                 for i in range(BEES_WEAPON_SLOTS)], dim=1)
+                    for a in actions
+                ], dim=1)
+                fire = (fire.unsqueeze(-1) == torch.arange(2, device=fire.device))
+                special = torch.stack([a.discrete_list[-1].reshape(batch_size)
+                                       for a in actions], dim=1)
+                special = special.unsqueeze(-1) == torch.arange(5, device=special.device)
+                flat_actions = torch.cat((
                     continuous_actions,
-                    torch.cat(discrete_one_hot, dim=2),
-                ],
-                dim=2,
-            )
+                    fire.flatten(start_dim=2).to(continuous_actions.dtype),
+                    special.to(continuous_actions.dtype),
+                ), dim=2)
+            else:
+                discrete_one_hot = []
+                for branch_index, branch_size in enumerate(self.action_spec.discrete_branches):
+                    branch_actions = torch.stack(
+                        [a.discrete_list[branch_index] for a in actions], dim=1
+                    ).reshape(batch_size, len(actions))
+                    discrete_one_hot.append(torch.nn.functional.one_hot(
+                        branch_actions.long(), int(branch_size)
+                    ).to(dtype=continuous_actions.dtype))
+                flat_actions = torch.cat([continuous_actions, *discrete_one_hot], dim=2)
             f_inp = torch.cat(
                 [encoded_tensor, flat_actions],
                 dim=2,
@@ -8275,9 +8331,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     ).reshape(len(cpu_rows), width).masked_fill(padded, 1)
                     packed = packed.masked_fill(packed_mask.bool().unsqueeze(2), 0.0)
                     rows = torch.as_tensor(cpu_rows, dtype=torch.long, device=encoded_entity.device)
-                    bucket_output = self.self_attn(
-                        packed,
-                        [packed_mask],
+                    bucket_output = _poca_residual_attention(
+                        self.self_attn, packed, packed_mask
                     )
                     sparse_output = sparse_output.index_copy(
                         0,
@@ -8291,9 +8346,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 )
 
         if encoded_state is None:
-            encoded_state = self.self_attn(
-                encoded_entity,
-                self_attn_masks,
+            encoded_state = _poca_residual_attention(
+                self.self_attn, encoded_entity, combined_mask
             )
 
         flipped_masks = 1 - combined_mask
