@@ -283,13 +283,73 @@ def try_gpu_slot(path, device_index=None):
                 torch.cuda.synchronize(device_index)
 
 
-@contextmanager
-def secondary_learner_slot():
-    """An explicitly selected learner shard queues for its assigned GPU.
+class SecondaryLearnerLease:
+    """Bounded consecutive-minibatch lease within one frozen PPO update.
 
-    Release at the logical minibatch boundary so inference can still run.
-    Do not hold this lease while awaiting rollout data.
+    Inference announces demand before trying its normal device lock. A
+    learner checks that demand at both sides of every minibatch; it never
+    holds the lease while waiting for experience or during a primary-only
+    fallback. A bounded burst also limits already queued GPU work if demand
+    arrives just after a check. Only actual handoff synchronizes the device.
     """
+    MAX_MINIBATCHES = 4
+    MAX_SUBMISSION_SECONDS = 0.05
+
+    def __init__(self):
+        self.path = os.environ.get("BEES_SECONDARY_LEARNER_GPU_LOCK")
+        self.guard = None
+        self.count = 0
+        self.started = 0.0
+
+    def _inference_waiting(self):
+        import fcntl
+        with open(self.path + ".demand", "a+b") as demand:
+            try:
+                fcntl.flock(demand, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            return False
+
+    def close(self):
+        if self.guard is not None:
+            guard, self.guard = self.guard, None
+            self.count = 0
+            guard.__exit__(None, None, None)
+
+    @contextmanager
+    def slot(self):
+        if not self.path:
+            yield False
+            return
+        if self.guard is not None and self._inference_waiting():
+            self.close()
+        if self.guard is None:
+            guard = gpu_priority(self.path, 1)
+            guard.__enter__()
+            self.guard = guard
+            self.started = time.monotonic()
+            self.count = 0
+        try:
+            yield True
+        except BaseException:
+            self.close()
+            raise
+        finally:
+            if self.guard is not None:
+                self.count += 1
+                if (self.count >= self.MAX_MINIBATCHES
+                        or time.monotonic()-self.started >= self.MAX_SUBMISSION_SECONDS
+                        or self._inference_waiting()):
+                    self.close()
+
+
+@contextmanager
+def secondary_learner_slot(lease=None):
+    """Queue for the assigned GPU; reuse only a bounded update-local lease."""
+    if lease is not None:
+        with lease.slot() as admitted:
+            yield admitted
+        return
     path = os.environ.get("BEES_SECONDARY_LEARNER_GPU_LOCK")
     if not path:
         yield False
@@ -311,10 +371,17 @@ def try_overflow_gpu():
         with try_gpu_slot(path, 0) as admitted:
             yield admitted
     else:
-        # The primary inference GPU has priority over optional learner
-        # shards. Its pending work cannot be overtaken by another shard.
-        with gpu_priority(os.environ.get("BEES_PRIMARY_INFERENCE_GPU_LOCK"), 0):
+        # Signal a pending inference request before waiting on the device
+        # lock so a learner's bounded minibatch burst yields promptly.
+        path = os.environ.get("BEES_PRIMARY_INFERENCE_GPU_LOCK")
+        if not path:
             yield True
+        else:
+            import fcntl
+            with open(path + ".demand", "a+b") as demand:
+                fcntl.flock(demand, fcntl.LOCK_SH)
+                with gpu_priority(path, 0):
+                    yield True
 
 
 def secondary_learner_share():
