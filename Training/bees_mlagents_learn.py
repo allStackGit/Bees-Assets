@@ -803,6 +803,51 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                         (worker, decision_steps)
                     )
 
+        # Shared GPU Torch policies have immutable per-behavior keys.
+        # Prepare each ready cohort once and submit all of them before the
+        # first blocking response. The owner can combine the same keys from
+        # multiple collectors rather than serializing their behavior loops.
+        shared_batches = {}
+        shared_clients = {}
+        if cpu_actor_cache is None:
+            prepare_started = time.perf_counter()
+            for behavior_name,entries in behavior_entries.items():
+                policy = self.policies[behavior_name]
+                binding = getattr(policy,"_bees_shared_inference",None)
+                if not isinstance(policy,TorchPolicy) or policy.use_recurrent or binding is None:
+                    continue
+                client,key = binding
+                if not callable(getattr(client,"request_many",None)):
+                    continue
+                steps = concatenate_decision_steps(entries,policy.behavior_spec.action_spec)
+                ids = []
+                ranges = []
+                start = 0
+                for worker,decisions in entries:
+                    end = start+len(decisions)
+                    ranges.append((worker,decisions,start,end))
+                    ids.extend(get_global_agent_id(worker.worker_id,int(agent))
+                               for agent in decisions.agent_id)
+                    start = end
+                shared_batches[behavior_name] = (steps,ids,ranges)
+                shared_clients.setdefault(client,[]).append((behavior_name,key,steps,ids))
+            if shared_batches and profiler is not None:
+                profiler.observe("policy_inference_prepare",time.perf_counter()-prepare_started)
+        shared_outputs = {}
+        for client,cohorts in shared_clients.items():
+            started = time.perf_counter()
+            outputs = client.request_many([(key,steps,ids) for _,key,steps,ids in cohorts])
+            if len(outputs)!=len(cohorts):
+                raise RuntimeError("Shared inference returned an incomplete policy cohort.")
+            if profiler is not None:
+                # Attribute cohort wall time once, not once per overlapping
+                # request, while retaining each actual batch's agent count.
+                profiler.observe("policy_inference",time.perf_counter()-started)
+                for _,_,steps,_ in cohorts:
+                    profiler.observe_inference_batch(len(steps))
+            for (name,_,_,_),output in zip(cohorts,outputs):
+                shared_outputs[name] = output
+
         for behavior_name, entries in behavior_entries.items():
             policy = self.policies[behavior_name]
             if not isinstance(policy, TorchPolicy):
@@ -834,47 +879,51 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                         )
                 continue
 
-            prepare_started = time.perf_counter() if profiler is not None else 0.0
-            with hierarchical_timer("BeesBatch.prepare"):
-                batched_steps = concatenate_decision_steps(
-                    entries, policy.behavior_spec.action_spec
-                )
-                global_agent_ids = []
-                ranges = []
-                start = 0
-                for worker, decision_steps in entries:
-                    end = start + len(decision_steps)
-                    ranges.append((worker, decision_steps, start, end))
-                    global_agent_ids.extend(
-                        get_global_agent_id(worker.worker_id, int(agent_id))
-                        for agent_id in decision_steps.agent_id
+            if behavior_name in shared_outputs:
+                batched_steps,global_agent_ids,ranges = shared_batches[behavior_name]
+                run_out = shared_outputs[behavior_name]
+            else:
+                prepare_started = time.perf_counter() if profiler is not None else 0.0
+                with hierarchical_timer("BeesBatch.prepare"):
+                    batched_steps = concatenate_decision_steps(
+                        entries, policy.behavior_spec.action_spec
                     )
-                    start = end
+                    global_agent_ids = []
+                    ranges = []
+                    start = 0
+                    for worker, decision_steps in entries:
+                        end = start + len(decision_steps)
+                        ranges.append((worker, decision_steps, start, end))
+                        global_agent_ids.extend(
+                            get_global_agent_id(worker.worker_id, int(agent_id))
+                            for agent_id in decision_steps.agent_id
+                        )
+                        start = end
 
-            if profiler is not None:
-                profiler.observe(
-                    "policy_inference_prepare", time.perf_counter() - prepare_started
-                )
-                profiler.observe_inference_batch(len(batched_steps))
-            inference_started = time.perf_counter() if profiler is not None else 0.0
-            try:
-                if cpu_actor_cache is None:
-                    # Action selection does not need autograd bookkeeping.
-                    with torch.inference_mode():
-                        run_out = policy.evaluate(batched_steps, global_agent_ids)
-                else:
-                    cpu_actor = cpu_actor_cache.get(behavior_name, policy)
-                    run_out = evaluate_on_cpu(
-                        policy,
-                        cpu_actor,
-                        batched_steps,
-                        global_agent_ids,
-                    )
-            finally:
                 if profiler is not None:
                     profiler.observe(
-                        "policy_inference", time.perf_counter() - inference_started
+                        "policy_inference_prepare", time.perf_counter() - prepare_started
                     )
+                    profiler.observe_inference_batch(len(batched_steps))
+                inference_started = time.perf_counter() if profiler is not None else 0.0
+                try:
+                    if cpu_actor_cache is None:
+                        # Action selection does not need autograd bookkeeping.
+                        with torch.inference_mode():
+                            run_out = policy.evaluate(batched_steps, global_agent_ids)
+                    else:
+                        cpu_actor = cpu_actor_cache.get(behavior_name, policy)
+                        run_out = evaluate_on_cpu(
+                            policy,
+                            cpu_actor,
+                            batched_steps,
+                            global_agent_ids,
+                        )
+                finally:
+                    if profiler is not None:
+                        profiler.observe(
+                            "policy_inference", time.perf_counter() - inference_started
+                        )
 
             policy.save_memories(global_agent_ids, run_out.get("memory_out"))
             policy.check_nan_action(run_out.get("action"))
