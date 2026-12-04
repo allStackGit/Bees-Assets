@@ -202,6 +202,7 @@ def run_group(args: Any) -> int:
                 # Siblings share the same lease and cannot independently
                 # perform local supply searches against changing contention.
                 child_env["BEES_REMOTE_GROUP_ADAPT"] = "1"
+                child_env["BEES_REMOTE_SUPPLY_GROUP"] = str(args.actor_key)
             if shared_gpu:
                 child_env.update({
                     worker.LOCAL_INFERENCE_ENV: str(inference_directory),

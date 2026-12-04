@@ -481,6 +481,9 @@ class ElasticBrokerClient(worker.BrokerClient):
     def register(self, payload: Mapping[str, Any]) -> None:
         enriched = self._owned_payload(payload)
         enriched["env_count"] = self.env_count
+        supply_group = os.environ.get("BEES_REMOTE_SUPPLY_GROUP") or self.actor_key
+        if supply_group:
+            enriched["supply_group"] = supply_group
         super().register(enriched)
 
     def capacity_trial(self, session_id: str, operation: str) -> bool:

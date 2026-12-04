@@ -56,6 +56,8 @@ class ElasticActorSession(worker.ActorSession):
         ram = os.environ.get("BEES_REMOTE_ADAPT_RAM_MB")
         self._remote_capacity = None
         self._group_capacity = os.environ.get("BEES_REMOTE_GROUP_ADAPT") == "1"
+        self._parallel_supply = self.session.get("parallel_supply_discovery") is True
+        self._supply_group = os.environ.get("BEES_REMOTE_SUPPLY_GROUP")
         if ram and self._env_target_path is not None:
             limit = int(ram) * 1048576
             if limit <= 0:
@@ -67,7 +69,9 @@ class ElasticActorSession(worker.ActorSession):
                 "start_count": int(self.env_count), "deadline": 0.0,
                 "memory": {}, "memory_bytes": None, "peak_memory": 0,
                 "other_topology": None, "completion_seen": None,"rates":{},
-                "local_discovery": not self._group_capacity, "local_sample": None, "local_rates": {},
+                "local_discovery": self._parallel_supply or not self._group_capacity,
+                "supply_granted": False, "supply_started": None,
+                "local_sample": None, "local_rates": {},
                 "local_direction": 1, "local_deadline": time.monotonic()+15,
                 "local_pressure": None, "local_reason": "initial worker calibration",
                 "local_selected_rate": None, "local_selected_count": None,
@@ -1001,7 +1005,7 @@ class ElasticActorSession(worker.ActorSession):
             # envelope. CPU/Unity/inference contention can produce a plateau
             # in every single-coordinate direction of an unsuitable start.
             room=int(max(0,min(0.75*limit-used,available-512*1048576))/
-                     max(1,used/max(1,desired)))
+                     max(1,capacity.get("actor_memory_bytes",used)/max(1,desired)))
             upper=min(self.max_envs,desired+room)
             populations={desired,max(1,upper//2),max(1,3*upper//4),upper}
             cpus=self._effective_actor_cpus
@@ -1036,7 +1040,8 @@ class ElasticActorSession(worker.ActorSession):
 
         def complete(reason, *, next_axis=True):
             best=best_population(rates) if rates else (
-                self.env_count if axis=="environments" else current)
+                self.env_count if axis=="environments" else
+                0 if axis=="cpu_profile" else current)
             if best is not None:
                 set_axis(best)
                 choices[axis]={"value":best,"rate":rates.get(best)}
@@ -1075,6 +1080,9 @@ class ElasticActorSession(worker.ActorSession):
         if self._resize_failed_target==desired:
             complete("Unity rejected local population",next_axis=False)
             return
+        if capacity.get("supply_started") is not None and now-capacity["supply_started"]>=900:
+            complete("bounded supply discovery window exhausted",next_axis=False)
+            return
         if (not stable or current is None
                 or self._requested_inference_threads!=self._actual_inference_threads
                 or self._requested_gather_index!=self._actual_gather_index
@@ -1108,6 +1116,25 @@ class ElasticActorSession(worker.ActorSession):
         with self._throughput_lock:
             accepted=self._accepted_steps_total
             staged=self._staged_steps_total
+        if self._group_capacity:
+            # Siblings share CPUs/GPU/link. Optimize total machine supply,
+            # not the chosen actor's rate at the expense of another actor.
+            groups=state.get("registered_supply_groups",{})
+            counts=state.get("accepted_steps_by_actor",{})
+            revisions=state.get("registered_execution_revisions",{})
+            siblings=tuple(sorted(str(key) for key,value in groups.items()
+                                  if value==self._supply_group))
+            if (str(self.actor_id) not in siblings or
+                    any(type(counts.get(key)) is not int or type(revisions.get(key)) is not int
+                        for key in siblings)):
+                capacity["local_sample"]=None
+                return
+            other_topology=tuple((key,revisions[key]) for key in siblings if key!=str(self.actor_id))
+            if capacity.get("supply_siblings")!=other_topology:
+                capacity.update(supply_siblings=other_topology,local_sample=None,
+                                local_rates={},memory={})
+                return
+            accepted=sum(counts[key] for key in siblings)
         sample=(now,accepted,staged,current)
         previous=capacity["local_sample"]
         if previous is None or previous[3]!=current:
@@ -1128,7 +1155,7 @@ class ElasticActorSession(worker.ActorSession):
         slopes=[(memory[desired]-value)/(desired-count)
                 for count,value in memory.items()
                 if count<desired and value<memory[desired]]
-        marginal=max(slopes,default=memory[desired]/desired)
+        marginal=max(slopes,default=capacity.get("actor_memory_bytes",memory[desired])/desired)
         room=int(max(0,min(0.75*limit-peak,available-512*1048576))/max(1,marginal))
         rates[current]=rate
         if axis=="cpu_profile":
@@ -1155,7 +1182,7 @@ class ElasticActorSession(worker.ActorSession):
                 rates,current,minimum,upper,capacity["local_direction"])
             capacity["local_direction"]=direction
         print(f"[Bees remote capacity] axis={axis} value={current} "
-              f"accepted_steps_per_sec={rate:.2f} staged_steps_per_sec="
+              f"{'machine_' if self._group_capacity else ''}accepted_steps_per_sec={rate:.2f} actor_staged_steps_per_sec="
               f"{(staged-previous[2])/elapsed:.2f} ram={peak/limit:.1%}",flush=True)
         if candidate is None:
             complete("independent neighboring allocations exhausted")
@@ -1243,6 +1270,16 @@ class ElasticActorSession(worker.ActorSession):
                   and self._requested_inference_threads==self._actual_inference_threads
                   and self._requested_gather_index==self._actual_gather_index
                   and self._upload_inflight<=self._active_upload_workers)
+        # Supply ownership continues through rollback/settling, so an
+        # exclusive trial cannot unknowingly measure a moving population.
+        if capacity["supply_granted"] and not capacity["local_discovery"]:
+            if stable:
+                self.client.capacity_trial(self.session_id, "supply-release")
+                capacity["supply_granted"]=False
+            else:
+                capacity["supply_granted"]=self.client.capacity_trial(
+                    self.session_id, "supply-acquire")
+            return
         # Release/rollback must remain possible when the resource probe itself
         # is unavailable (including nvidia-smi timeout or driver loss).
         if capacity.get("releasing"):
@@ -1261,6 +1298,9 @@ class ElasticActorSession(worker.ActorSession):
                 settle(capacity["global_best"], "resource telemetry unavailable")
             elif capacity["local_discovery"]:
                 capacity.update(local_sample=None,local_reason="waiting for resource telemetry")
+                if capacity["supply_granted"]:
+                    capacity.update(local_discovery=False,local_reason="resource telemetry unavailable",
+                                    retry_at=now+30)
             return
         capacity["memory_bytes"] = used
         # Lease pressure always wins over trial ownership. A safety shrink
@@ -1276,10 +1316,31 @@ class ElasticActorSession(worker.ActorSession):
                             local_sample=None,global_best=None)
             return
         if capacity["local_discovery"]:
-            if state.get("capacity_trial_active") is True:
-                # Do not perturb an exclusive end-to-end comparison. Existing
-                # in-flight targets may settle, but no new local probe starts.
+            if self._parallel_supply:
+                granted=self.client.capacity_trial(self.session_id, "supply-acquire")
+                if not granted:
+                    if capacity["supply_granted"]:
+                        # A lost lease invalidates all measurements. Retain the
+                        # live allocation, then use coupled tuning.
+                        capacity.update(local_discovery=False,supply_granted=False,
+                                        local_reason="supply lease expired",retry_at=now+30,
+                                        local_sample=None,local_rates={})
+                    else:
+                        capacity.update(local_sample=None,local_deadline=now+15)
+                    return
+                if not capacity["supply_granted"]:
+                    capacity.update(supply_granted=True,supply_started=now,local_sample=None)
+            elif state.get("capacity_trial_active") is True:
                 capacity.update(local_sample=None,local_deadline=now+15)
+                return
+            # Never hold a supply lease forever waiting for a failed resize.
+            if (capacity.get("supply_started") is not None and
+                    now-capacity["supply_started"]>=900 and not stable):
+                target(self.env_count,"supply discovery timed out during resize")
+                self._requested_inference_threads=self._actual_inference_threads
+                self._requested_gather_index=self._actual_gather_index
+                capacity.update(local_discovery=False,local_reason="supply transition timed out",
+                                retry_at=now+30)
                 return
             self._discover_remote_population(state,capacity,desired,stable,
                                              used,limit,available,vram,now,target)

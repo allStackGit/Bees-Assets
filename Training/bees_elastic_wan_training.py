@@ -576,6 +576,8 @@ class ElasticWanBroker(base.WanActorBroker):
         self._topology_epoch = 0
         self._execution_revision = 0
         self._capacity_trial = None
+        self._supply_trials = {}
+        self._accepted_steps_by_actor = collections.defaultdict(int)
         self.diagnostics = CapacityDiagnostics(self.local_envs)
 
     def session_payload(self) -> Mapping[str, Any]:
@@ -584,6 +586,7 @@ class ElasticWanBroker(base.WanActorBroker):
             "raw_trajectory_upload": True,
             "adaptive_trajectory_upload": True,
             "idempotent_trajectory_upload": True,
+            "parallel_supply_discovery": True,
             "prepared_poca_trajectories": self.threaded_mode,
             "external_trajectory_buffers": self.threaded_mode,
             "mlagents_version": base.EXPECTED_MLAGENTS_VERSION,
@@ -756,6 +759,11 @@ class ElasticWanBroker(base.WanActorBroker):
         }
         actor_key = payload.get("actor_key")
         actor_instance_id = payload.get("actor_instance_id")
+        supply_group = payload.get("supply_group", actor_key)
+        if supply_group is not None and (
+            not isinstance(supply_group, str) or not supply_group or len(supply_group) > 128
+        ):
+            raise ValueError("Invalid actor supply group.")
         if actor_key is not None and (
             not isinstance(actor_key, str) or not actor_key or len(actor_key) > 128
         ):
@@ -802,6 +810,8 @@ class ElasticWanBroker(base.WanActorBroker):
                 previous.get("actor_key") == actor_key
                 and previous.get("actor_instance_id") == actor_instance_id
             )
+            if same_owner and previous.get("supply_group") != supply_group:
+                raise ValueError("A live actor cannot change its machine supply group.")
             changed = not same_owner or int(previous["env_count"]) != env_count
             if changed:
                 self._execution_revision += 1
@@ -812,6 +822,7 @@ class ElasticWanBroker(base.WanActorBroker):
                 "env_count": env_count,
                 "actor_key": actor_key,
                 "actor_instance_id": actor_instance_id,
+                "supply_group": supply_group,
                 "registered_at": now,
                 "last_seen": now,
                 "execution_profile": previous.get("execution_profile") if same_owner else None,
@@ -870,6 +881,14 @@ class ElasticWanBroker(base.WanActorBroker):
                 "session_id": self.session_id,
                 "policy_epoch": self._policy_epoch,
                 "capacity_trial_active": self._capacity_trial is not None,
+                "supply_trial_count": len(self._supply_trials),
+                "registered_supply_groups": {
+                    str(actor): self._registrations[actor].get("supply_group")
+                    for actor in active
+                },
+                "accepted_steps_by_actor": {
+                    str(actor): self._accepted_steps_by_actor[actor] for actor in active
+                },
                 "policy_cycle": self._policy_cycle,
                 "learning_team": self._learning_team_id,
                 "learning_team_epoch": self._learning_team_epoch,
@@ -930,66 +949,96 @@ class ElasticWanBroker(base.WanActorBroker):
             raise ValueError("actor slot is owned by another remote process")
 
     def _expire_capacity_trial_locked(self):
+        now = time.monotonic()
+
+        def expired(trial):
+            actor_id, instance, expires, _ = trial
+            record = self._registrations.get(actor_id)
+            return (now >= expires or record is None or
+                    record.get("actor_instance_id") != instance)
+
         trial = self._capacity_trial
-        if trial is None:
-            return
-        actor_id, instance, expires, handle = trial
-        record = self._registrations.get(actor_id)
-        if (time.monotonic() >= expires or record is None or
-                record.get("actor_instance_id") != instance):
+        if trial is not None and expired(trial):
             self._capacity_trial = None
-            if handle is not None:
-                handle.close()
+            if trial[3] is not None:
+                trial[3].close()
+        for group, trial in list(self._supply_trials.items()):
+            if expired(trial):
+                del self._supply_trials[group]
+                if trial[3] is not None:
+                    trial[3].close()
+
+    @staticmethod
+    def _capacity_lock_handle(shared):
+        lock = os.environ.get("BEES_CAPACITY_TRIAL_LOCK")
+        if not lock:
+            return True, None
+        import fcntl
+        handle = open(lock, "a+b")
+        try:
+            mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+            fcntl.flock(handle, mode | fcntl.LOCK_NB)
+        except BlockingIOError:
+            handle.close()
+            return False, None
+        except BaseException:
+            handle.close()
+            raise
+        return True, handle
 
     def capacity_trial(self, payload: Mapping[str, Any]) -> bool:
-        """Serialize remote tuning with local topology/GPU trials.
+        """Independent machine supply probes or one coupled end-to-end trial.
 
-        The broker owns the renewable token and the host-local advisory lock.
-        It is never granted to an unauthenticated or replaced actor.
+        Supply probes share the learner-host lock, exclude coupled trials,
+        and have at most one active owner per registered machine group.
         """
         self._validate_release_identity(payload)
         actor_id = self._validate_actor_id(payload.get("actor_id"))
         operation = payload.get("operation")
-        if operation not in ("acquire", "release"):
+        if operation not in ("acquire", "release", "supply-acquire", "supply-release"):
             raise ValueError("Invalid capacity trial operation.")
+        supply = operation.startswith("supply-")
+        release = operation.endswith("release")
         instance = payload.get("actor_instance_id")
         if not isinstance(instance, str) or not instance:
             raise ValueError("Capacity trial requires a live actor instance.")
         with self._condition:
             self._active_snapshot_locked()
             self._validate_dynamic_owner_locked(actor_id, payload)
-            if self._registrations[actor_id].get("actor_instance_id") != instance:
+            record = self._registrations[actor_id]
+            if record.get("actor_instance_id") != instance:
                 raise ValueError("Capacity trial instance is not current.")
             self._expire_capacity_trial_locked()
-            trial = self._capacity_trial
+            group = record.get("supply_group") or f"actor:{actor_id}"
+            trial = self._supply_trials.get(group) if supply else self._capacity_trial
+
+            def store(value):
+                if supply:
+                    if value is None:
+                        self._supply_trials.pop(group, None)
+                    else:
+                        self._supply_trials[group] = value
+                else:
+                    self._capacity_trial = value
+
             if trial is not None:
                 if trial[:2] != (actor_id, instance):
                     return False
-                if operation == "release":
-                    self._capacity_trial = None
+                if release:
+                    store(None)
                     if trial[3] is not None:
                         trial[3].close()
                 else:
-                    self._capacity_trial = (actor_id, instance, time.monotonic()+45, trial[3])
+                    store((actor_id, instance, time.monotonic()+45, trial[3]))
                 return True
-            if operation == "release":
+            if release or (supply and self._capacity_trial is not None) or (
+                not supply and self._supply_trials
+            ):
                 return False
-            # Native Hub jobs use the same lock as the learner supervisor.
-            # Standalone broker sessions have no competing local tuner.
-            handle = None
-            lock = os.environ.get("BEES_CAPACITY_TRIAL_LOCK")
-            if lock:
-                import fcntl
-                handle = open(lock, "a+b")
-                try:
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    handle.close()
-                    return False
-                except BaseException:
-                    handle.close()
-                    raise
-            self._capacity_trial = (actor_id, instance, time.monotonic()+45, handle)
+            acquired, handle = self._capacity_lock_handle(shared=supply)
+            if not acquired:
+                return False
+            store((actor_id, instance, time.monotonic()+45, handle))
             return True
 
     def acknowledge_reset(self, payload: Mapping[str, Any]) -> None:
@@ -1331,6 +1380,7 @@ class ElasticWanBroker(base.WanActorBroker):
                 for team_id, accepted_steps in team_steps.items():
                     self._accepted_steps_by_team[team_id] += accepted_steps
                 self._accepted_ghost_steps_total += ghost_steps
+                self._accepted_steps_by_actor[actor_id] += step_count
                 if policy_lag > 0:
                     self._accepted_stale_batches += 1
                     self._accepted_stale_steps += step_count
