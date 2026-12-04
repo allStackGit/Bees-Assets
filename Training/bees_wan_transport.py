@@ -89,14 +89,24 @@ class PreparedPocaTrajectory:
         )
 
     def validate(self):
-        from mlagents.trainers.buffer import AgentBuffer
+        from mlagents.trainers.buffer import AgentBuffer, BufferKey
 
         if (type(self.steps) is not TrajectoryExtent
                 or type(self.steps.count) is not int or self.steps.count <= 0
                 or type(self.steps.terminal) is not TerminalExperience
                 or not isinstance(self.buffer, AgentBuffer)
-                or self.buffer.num_experiences != self.steps.count):
+                or self.buffer.num_experiences != self.steps.count
+                or any(len(field) != self.steps.count for field in self.buffer.values())):
             raise ValueError("Prepared POCA trajectory has an invalid experience count or buffer.")
+        terminal = self.steps.terminal
+        required = (BufferKey.ENVIRONMENT_REWARDS, BufferKey.GROUP_REWARD,
+                    BufferKey.DONE, BufferKey.GROUP_DONES)
+        if (any(key not in self.buffer for key in required)
+                or self.buffer[BufferKey.ENVIRONMENT_REWARDS][-1] != terminal.reward
+                or self.buffer[BufferKey.GROUP_REWARD][-1] != terminal.group_reward
+                or bool(self.buffer[BufferKey.DONE][-1]) != bool(terminal.done)
+                or all(self.buffer[BufferKey.GROUP_DONES][-1]) != self.all_group_dones_reached):
+            raise ValueError("Prepared POCA terminal metadata differs from the training buffer.")
 
 
 def supports_prepared_poca(settings):
