@@ -6039,6 +6039,7 @@ fn run_build_fleet(
     requisition: &[(u8, i64, u32)],
 ) -> Result<(), Box<dyn Error>> {
     purchase_campaign_fleet(catalog_path, output_root, side, requisition, ShipyardOrder::Requisition)
+        .map(|_| ())
 }
 
 fn run_build_ships(
@@ -6046,7 +6047,7 @@ fn run_build_ships(
     ship_type: u8, saved_squad_id: i64, count: u32,
 ) -> Result<(), Box<dyn Error>> {
     purchase_campaign_fleet(catalog_path, output_root, side,
-        &[(ship_type, saved_squad_id, count)], ShipyardOrder::Batch)
+        &[(ship_type, saved_squad_id, count)], ShipyardOrder::Batch).map(|_| ())
 }
 
 fn run_build_ship(
@@ -6054,7 +6055,7 @@ fn run_build_ship(
     ship_type: u8, saved_squad_id: i64,
 ) -> Result<(), Box<dyn Error>> {
     purchase_campaign_fleet(catalog_path, output_root, side,
-        &[(ship_type, saved_squad_id, 1)], ShipyardOrder::Single)
+        &[(ship_type, saved_squad_id, 1)], ShipyardOrder::Single).map(|_| ())
 }
 
 enum ShipyardOrder {
@@ -6063,12 +6064,19 @@ enum ShipyardOrder {
     Single,
 }
 
+struct ShipyardPurchase {
+    ships: u32,
+    spent_tsv: u64,
+    remaining_tsv: u64,
+    filled_vacancies: usize,
+}
+
 /// Buy the whole order under one writer lease and one bank debit. Use the
 /// same placement and receipt for the single, batch and mixed entry points.
 fn purchase_campaign_fleet(
     catalog_path: &Path, output_root: &Path, side: i32,
     requisition: &[(u8, i64, u32)], order: ShipyardOrder,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<ShipyardPurchase, Box<dyn Error>> {
     if !matches!(side, 1 | 2) || requisition.is_empty() ||
         requisition.len() > 256 {
         return Err(invalid("fleet requisition requires a valid side and 1..256 lines").into());
@@ -6120,9 +6128,8 @@ fn purchase_campaign_fleet(
             });
         }
     }
-    if progress.unspent_minerals()? < total_price {
-        return Err(invalid("insufficient mined TSV for entire fleet requisition").into());
-    }
+    let remaining_tsv = progress.unspent_minerals()?.checked_sub(total_price)
+        .ok_or_else(|| invalid("insufficient mined TSV for entire fleet requisition"))?;
     let root = catalog_path.parent()
         .ok_or_else(|| invalid("missing native fleet catalog parent"))?;
     let preflight_started = Instant::now();
@@ -6182,7 +6189,10 @@ fn purchase_campaign_fleet(
             refill.fleet_ship_id = new_id;
         }
     }
-    let replacements = refills.len();
+    let receipt = ShipyardPurchase {
+        ships: total_hulls, spent_tsv: total_price, remaining_tsv,
+        filled_vacancies: refills.len(),
+    };
     let receipt_started = Instant::now();
     catalog.buy_fleet(&progress, output_root, side, &ships, refills)?;
     let receipt_wall_seconds = receipt_started.elapsed().as_secs_f64();
@@ -6195,8 +6205,8 @@ fn purchase_campaign_fleet(
         "kind": kind,
         "campaign_id": catalog.campaign_id,
         "player_side": side,
-        "remaining_mined_tsv": progress.unspent_minerals()? - total_price,
-        "casualty_slots_claimed": replacements,
+        "remaining_mined_tsv": receipt.remaining_tsv,
+        "casualty_slots_claimed": receipt.filled_vacancies,
         "fleet_assignments": ships.iter().map(|ship|
             (ship.fleet_ship_id, ship.saved_squad_id)).collect::<Vec<_>>(),
         "casualty_refill_fallback": skipped_refills,
@@ -6213,8 +6223,8 @@ fn purchase_campaign_fleet(
         result["cost_tsv"] = json!(total_price);
     } else {
         result["fleet_ship_ids"] = json!(ships.iter().map(|ship| ship.fleet_ship_id).collect::<Vec<_>>());
-        result["ships_purchased"] = json!(total_hulls);
-        result["spent_tsv"] = json!(total_price);
+        result["ships_purchased"] = json!(receipt.ships);
+        result["spent_tsv"] = json!(receipt.spent_tsv);
     }
     if matches!(order, ShipyardOrder::Requisition) {
         result["lines"] = json!(requisition.iter().map(|&(kind, squad, count)| json!({
@@ -6222,7 +6232,7 @@ fn purchase_campaign_fleet(
         })).collect::<Vec<_>>());
     }
     println!("{result}");
-    Ok(())
+    Ok(receipt)
 }
 
 /// A cross-squad move of several purchased hulls is one career action.
@@ -12494,7 +12504,7 @@ fn run_campaign_game_menu(
         NativeTransferMenuRow, NativeCreateSquadMenuRow,
         NativeDeleteSquadMenuRow, NativeTacticsMenuRow,
         NativeNameMenuRow, NativeNameTarget, NativeCampaignMenuStats,
-        select_battle, select_library, show_campaign_intermission,
+        select_battle, select_library, show_campaign_intermission, show_library_notice,
         NativeCampaignIntermission,
     };
 
@@ -13157,17 +13167,30 @@ fn run_campaign_game_menu(
                 continue;
             }
             NativeBattleMenuAction::BuyFleet { side, requisition } => {
-                let result = run_build_fleet(
-                    &catalog_path, output_root, side, &requisition,
+                let result = purchase_campaign_fleet(
+                    &catalog_path, output_root, side, &requisition, ShipyardOrder::Requisition,
                 );
                 progress = catalog.load_progress(output_root)?;
                 launch_failed = result.is_err();
-                feedback = result.is_ok().then_some(NativeUiFeedback::Saved);
-                if let Err(error) = result {
-                    eprintln!("Could not purchase the selected fleet: {error}");
-                    rejected_purchase = Some(NativeShipyardDraft {
-                        side, requisition, error: error.to_string(),
-                    });
+                match result {
+                    Ok(receipt) => {
+                        feedback = Some(NativeUiFeedback::Saved);
+                        let details = [
+                            format!("{} ships purchased", receipt.ships),
+                            format!("{} TSV spent", receipt.spent_tsv),
+                            format!("{} TSV remaining", receipt.remaining_tsv),
+                            format!("{} squad vacancies filled", receipt.filled_vacancies),
+                        ];
+                        if let Err(error) = show_library_notice("Shipyard order complete", &details) {
+                            eprintln!("Could not display the recorded Shipyard receipt: {error}");
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("Could not purchase the selected fleet: {error}");
+                        rejected_purchase = Some(NativeShipyardDraft {
+                            side, requisition, error: error.to_string(),
+                        });
+                    }
                 }
                 continue;
             }

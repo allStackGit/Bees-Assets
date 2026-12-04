@@ -4327,9 +4327,16 @@ fn commit_campaign_edit<T: Serialize>(
         .map_err(|error| invalid(format!("cannot serialize campaign edit: {error}")))?;
     file.sync_all()?;
     drop(file);
-    fs::rename(pending, final_path)?;
+    fs::rename(pending, &final_path)?;
+    // The ledger can see the edit once the rename succeeds. A sync failure
+    // after publication must not present the edit as safe to submit again.
     #[cfg(unix)]
-    fs::File::open(&directory)?.sync_all()?;
+    for path in [directory.as_path(), root] {
+        if let Err(error) = fs::File::open(path).and_then(|file| file.sync_all()) {
+            eprintln!("Campaign edit {} was published, but syncing {} failed: {error}",
+                final_path.display(), path.display());
+        }
+    }
     Ok(())
 }
 
