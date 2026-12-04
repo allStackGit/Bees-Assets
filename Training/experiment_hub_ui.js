@@ -4846,6 +4846,153 @@ document.addEventListener('DOMContentLoaded', () => {
         if(field.type==='enum')return raw.toLowerCase();
         return Number(raw);
     }
+
+    function readBeesCurriculumControls(parameters) {
+        const panel=$('hub-design-environment').querySelector('[data-bees-curriculum]');
+        if(!panel)return;
+        const enabled=panel.querySelector('[data-curriculum-enabled]').checked;
+        if(!enabled) {
+            delete parameters.curriculum;
+            return;
+        }
+        const rows=[...panel.querySelectorAll('[data-curriculum-stage]')];
+        const fraction=Number(panel.querySelector('[data-curriculum-replay]').value)/100;
+        if(!Number.isFinite(fraction)||fraction<0||fraction>=1)
+            throw Error('Earlier-environment percentage must be between 0 and 100 (exclusive).');
+        const stages=rows.map((row,i)=>{
+            const name=row.querySelector('[data-stage-name]').value.trim();
+            const steps=Number(row.querySelector('[data-stage-steps]').value);
+            const environment_args=row.querySelector('[data-stage-overrides]').value
+                .split('\n').map(x=>x.trim()).filter(Boolean);
+            const replay_stages=[...row.querySelectorAll('[data-stage-replay]:checked')]
+                .map(input=>Number(input.value));
+            if(!name||!Number.isSafeInteger(steps)||steps<1000)
+                throw Error('Stage '+(i+1)+' needs a name and at least 1,000 steps.');
+            return {name,steps,environment_args,replay_stages};
+        });
+        const total=stages.reduce((n,stage)=>n+stage.steps,0);
+        if(!Number.isSafeInteger(total)||total>100000000000)
+            throw Error('Curriculum total exceeds 100 billion learning steps.');
+        parameters.curriculum={schema_version:1,replay_fraction:fraction,stages};
+        parameters.max_steps=total;
+        const max=$('hub-design-training').querySelector('[data-design-key="max_steps"]');
+        if(max)max.value=String(total);
+        // This is a local preview of the inherited explicit Unity arguments.
+        // The server performs authoritative validation of the resolved stages.
+        const flag=arg=>arg.split('=')[0].toLowerCase();
+        const inherited=new Map((parameters.environment_args||[]).map(arg=>[flag(arg),arg]));
+        let start=0;
+        for(const [i,stage] of stages.entries()) {
+            const changes=new Map(stage.environment_args.map(arg=>[flag(arg),arg]));
+            if(changes.has('--rl-map-size')) {
+                inherited.delete('--rl-map-size-min');
+                inherited.delete('--rl-map-size-max');
+            }
+            if(changes.has('--rl-map-size-min')||changes.has('--rl-map-size-max'))
+                inherited.delete('--rl-map-size');
+            for(const [key,arg] of changes)inherited.set(key,arg);
+            const end=start+stage.steps;
+            rows[i].querySelector('[data-stage-preview]').textContent=
+                'Steps '+start.toLocaleString()+'–'+end.toLocaleString()+
+                ' · earlier environments '+(stage.replay_stages.length?fraction*100:0)+'%'+
+                '\n'+([...inherited.values()].join('\n')||'(Unity defaults)');
+            start=end;
+        }
+    }
+    function renderBeesCurriculumEditor(parameters) {
+        const panel=document.createElement('fieldset');
+        panel.dataset.beesCurriculum='1';
+        const legend=document.createElement('legend');
+        legend.textContent='Curriculum (saved draft)';
+        panel.append(legend);
+        const toggle=document.createElement('label');
+        const enabled=document.createElement('input');
+        enabled.type='checkbox';enabled.dataset.curriculumEnabled='1';
+        enabled.checked=Boolean(parameters.curriculum);
+        toggle.append(enabled,document.createTextNode(' Use a staged curriculum'));
+        panel.append(toggle);
+        const body=document.createElement('div');
+        body.hidden=!enabled.checked;
+        const notice=document.createElement('p');
+        notice.className='muted';
+        notice.textContent='Save a reproducible stage definition in this Design revision. Execution is unavailable until the Bees learner supports stage transitions and earlier-environment sampling.';
+        body.append(notice);
+        const replayLabel=document.createElement('label');
+        replayLabel.textContent='Earlier-environment sampling (%)';
+        const replay=document.createElement('input');
+        replay.type='number';replay.min='0';replay.max='99.99';replay.step='any';
+        replay.dataset.curriculumReplay='1';
+        replay.value=String(100*(parameters.curriculum?.replay_fraction??0.2));
+        replayLabel.append(replay);body.append(replayLabel);
+        const stages=document.createElement('div');
+        body.append(stages);
+        function changed() {
+            const max=$('hub-design-training').querySelector('[data-design-key="max_steps"]');
+            if(max)max.disabled=enabled.checked;
+            try{readDesignControls();feedback('hub-config-message','');}
+            catch(error){feedback('hub-config-message',error.message);}
+        }
+        function addStage(stage) {
+            if(stages.children.length>=64)return;
+            const index=stages.children.length+1;
+            const row=document.createElement('fieldset');
+            row.dataset.curriculumStage='1';
+            const title=document.createElement('legend');
+            title.textContent='Stage '+index;row.append(title);
+            function field(labelText,element,attribute,value) {
+                const label=document.createElement('label');label.textContent=labelText;
+                element.dataset[attribute]='1';element.value=String(value);
+                label.append(element);row.append(label);
+                element.addEventListener('change',changed);
+                return element;
+            }
+            const name=document.createElement('input');name.type='text';name.maxLength=100;
+            field('Name',name,'stageName',stage.name);
+            const steps=document.createElement('input');steps.type='number';steps.min='1000';steps.step='1';
+            field('Learning steps',steps,'stageSteps',stage.steps);
+            const args=document.createElement('textarea');args.rows=3;
+            field('Environment overrides (only changed Unity options, one per line)',args,
+                'stageOverrides',(stage.environment_args||[]).join('\n'));
+            if(index>1) {
+                const replayTitle=document.createElement('div');
+                replayTitle.textContent='Earlier stages to sample';row.append(replayTitle);
+                for(let n=1;n<index;n++) {
+                    const label=document.createElement('label'),check=document.createElement('input');
+                    check.type='checkbox';check.dataset.stageReplay='1';check.value=String(n);
+                    check.checked=(stage.replay_stages||[]).includes(n);
+                    label.append(check,document.createTextNode(' Stage '+n));
+                    row.append(label);check.addEventListener('change',changed);
+                }
+            }
+            const details=document.createElement('details'),summary=document.createElement('summary');
+            summary.textContent='Resolved environment and step range';
+            const preview=document.createElement('pre');preview.dataset.stagePreview='1';
+            preview.style.whiteSpace='pre-wrap';details.append(summary,preview);row.append(details);
+            stages.append(row);
+        }
+        for(const stage of parameters.curriculum?.stages||[
+            {name:'Initial stage',steps:parameters.max_steps??100000,environment_args:[]},
+        ])addStage(stage);
+        const add=button('Add stage',()=>{
+            addStage({name:'Stage '+(stages.children.length+1),
+                steps:Number(stages.lastElementChild.querySelector('[data-stage-steps]').value)||100000,
+                environment_args:[],replay_stages:[]});
+            changed();
+        });
+        const remove=button('Remove last stage',()=>{
+            if(stages.children.length>1){stages.lastElementChild.remove();changed();}
+        });
+        body.append(add,remove);panel.append(body);
+        enabled.addEventListener('change',()=>{body.hidden=!enabled.checked;changed();});
+        replay.addEventListener('change',changed);
+        $('hub-design-environment').append(panel);
+        const max=$('hub-design-training').querySelector('[data-design-key="max_steps"]');
+        if(max)max.disabled=enabled.checked;
+        if(enabled.checked) {
+            try{readBeesCurriculumControls({...parameters});}
+            catch(error){feedback('hub-config-message',error.message);}
+        }
+    }
     function readDesignControls() {
         const controls=[...$('hub-design-editor').querySelectorAll('[data-design-key]')];
         const runControls=[...$('hub-design-run').querySelectorAll('[data-design-run]')];
@@ -5012,6 +5159,7 @@ document.addEventListener('DOMContentLoaded', () => {
             parameters[key]=value;
         }
         if(project==='bees_native') {
+            readBeesCurriculumControls(parameters);
             if(parameters.evaluation_profile!=='design-v1')delete parameters.evaluation_definition;
             const effective=Object.fromEntries(choice.entry.fields.filter(f=>
                 f.key.startsWith('hyperparameters.')).map(f=>[
@@ -5299,6 +5447,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 $('hub-design-environment').append(label);
             }
         }
+        if(project==='bees_native')renderBeesCurriculumEditor(parameters);
         for(const section of ['training','environment']) {
             const target=$('hub-design-'+section);
             if(!target.children.length) {
