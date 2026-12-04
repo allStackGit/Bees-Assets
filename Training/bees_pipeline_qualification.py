@@ -655,6 +655,7 @@ def live_pipeline(root, job, options, behavior, specs, policies, records,
                 "BEES_TRAINING_STOP_FILE":str(stop_file),
                 "BEES_TRAINING_THROUGHPUT_FILE":str(metric),
                 "BEES_TRAINING_WORKER_ENVS_FILE":str(target),
+                "BEES_LOCAL_TRAJECTORY_UPLOAD":"1",
                 "HIP_VISIBLE_DEVICES":"","ROCR_VISIBLE_DEVICES":"","CUDA_VISIBLE_DEVICES":""})
             if primary:
                 child_env["BEES_LOCAL_INFERENCE_DIRECTORY"]=str(primary)
