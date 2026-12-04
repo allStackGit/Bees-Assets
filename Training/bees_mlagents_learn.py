@@ -359,7 +359,9 @@ def _extract_bees_options(
         "stream_shards": 1,
         "minibatch_prefetch": False,
         "critic_baseline_overlap": False,
-        "cuda_graphs": False,
+        # Native disposable qualification can select graphs without
+        # altering the frozen trainer YAML or the user's PPO settings.
+        "cuda_graphs": os.environ.get("BEES_LEARNER_CUDA_GRAPHS") == "1",
         "profile_once": False,
         "detailed_diagnostics": False,
     }
