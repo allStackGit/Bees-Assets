@@ -10311,6 +10311,22 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                                 flush=True,
                             )
 
+                    # Establish a conservative primary workspace during the
+                    # first update, not after all epochs have finished. The
+                    # first successful primary minibatch includes Adam state
+                    # initialization and any diagnostic probe allocations.
+                    # Subsequent secondary admissions still require fresh
+                    # inference telemetry, matching shapes and driver headroom.
+                    if (workspace_baseline is not None
+                            and requested_secondary_share
+                            and not _POCA_UPDATE_CACHE_STATE.dual_minibatches
+                            and not getattr(self.optimizer, "_bees_single_device_workspace", None)):
+                        peak = max(0, int(torch.cuda.max_memory_allocated()) - workspace_baseline)
+                        if peak:
+                            self.optimizer._bees_single_device_workspace = {
+                                **workspace_shape, "peak_extra_bytes": peak,
+                            }
+
                     reward_started = time.perf_counter()
                     if tensor_cache is None:
                         reward_stats = self.optimizer.update_reward_signals(
