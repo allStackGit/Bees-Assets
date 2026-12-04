@@ -2,8 +2,9 @@
 """Measure real Bees trajectory transport and MA-POCA capacity in disposable state.
 
 No Hub job, source checkpoint, optimizer state or installed player is modified.
-The PPO mode explicitly executes the real update on a freshly initialized
-throwaway model, and does not save or promote its weights.
+PPO qualification uses disposable weights. Adaptive qualification executes the
+production supervisor in a private scratch lineage; temporary checkpoint files
+are destroyed and never registered with the Hub or promoted.
 """
 from __future__ import annotations
 
@@ -15,6 +16,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import signal
 import socket
 import subprocess
 import sys
@@ -764,6 +766,218 @@ def live_pipeline(root, job, options, behavior, specs, policies, records,
                 shutil.rmtree(directory,ignore_errors=True)
 
 
+def adaptive_lifecycle(job, seconds):
+    """Exercise actual learner, policy publication and capacity control together.
+
+    Run inside an exclusive, disposable training container/cgroup with the
+    frozen runtime and GPU/CPU lease mounted. No Hub enrollment or checkpoint
+    ancestry is inherited; the only output retained is observational stdout.
+    """
+    import psutil
+    from experiment_hub_bees_native_train import inspect_job, sha256_file
+
+    if os.name != "posix" or not job.get("local_collectors"):
+        raise ValueError("Adaptive qualification requires Linux and isolated local collectors.")
+    initial = resource_sample(job)
+    if not initial.get("memory_limit_bytes") or "cpu_usec" not in initial:
+        raise RuntimeError("Adaptive qualification requires a finite, exclusive training cgroup.")
+    runtime = Path(job["training_script"]).parent
+    source = Path(__file__).resolve().parent
+    # Do not accidentally qualify an older immutable runtime with a new tool.
+    for name in (
+        "experiment_hub_bees_native_train.py", "bees_wan_actor_worker.py",
+        "bees_wan_actor_training.py", "bees_elastic_wan_training.py",
+        "bees_elastic_wan_actor_session.py", "bees_elastic_wan_actor_worker.py",
+        "bees_elastic_wan_zero_local.py", "bees_wan_broker_process.py",
+        "bees_mlagents_ppo_compat.py", "bees_hub_live_metrics.py",
+    ):
+        if sha256_file(source/name) != sha256_file(runtime/name):
+            raise RuntimeError("Qualification runtime differs from current source: " + name)
+
+    with tempfile.TemporaryDirectory(prefix="bees-adaptive-qualification-") as folder:
+        identity = str(uuid.uuid4())
+        root = Path(folder).resolve()/identity
+        root.mkdir(mode=0o700)
+        scratch = copy.deepcopy(job)
+        for key in (
+            "wan_actors", "wan_broker_port", "wan_key_file", "wan_key_fingerprint",
+            "wan_release_sha256", "evaluation_schedule", "evaluation_definition",
+        ):
+            scratch.pop(key, None)
+        scratch.update(schema_version=2, job_id=identity, output_root=str(root),
+                       lineage_root_id=identity, continuation_of_job_id=None,
+                       expected_parent_model_sha256=None,
+                       expected_parent_checkpoint_sha256=None,
+                       evaluation_profile="off", auto_envs=True)
+        definition = root/"job.json"
+        definition.write_text(json.dumps(scratch), encoding="utf-8")
+        definition.chmod(0o600)
+        inspect_job(definition)
+        # Strip managed-control variables rather than risk notifying a real Hub
+        # or importing its stop marker, runtime override or credentials.
+        env = {key:value for key,value in os.environ.items()
+               if not key.startswith("BEES_")}
+        command = [sys.executable, "-B", str(runtime/"experiment_hub_bees_native_train.py"),
+                   "--job", str(definition)]
+        print(json.dumps({"component":"adaptive_lifecycle_start",
+            "runtime_version":scratch["runtime_version"], "device":scratch["device"],
+            "initial_environments":scratch["num_envs"], "collectors":scratch["local_collectors"],
+            "cpu_quota":scratch["cpu_quota"], "expected_gpu_pci":scratch["expected_gpu_pci"],
+            "scope":"local disposable production supervisor",
+            "remote_actors":0, "evaluation_enabled":False}), flush=True)
+        process = subprocess.Popen(command, env=env, start_new_session=True)
+        owner = psutil.Process(process.pid)
+        descendants = {}
+        samples = []
+        stable_populations = set()
+        routes = set()
+        actor_pids = {}
+        actor_restarts = False
+        last_ppo = None
+        first_ppo = None
+        first_update_at = None
+        last_report = 0.0
+        launched = time.monotonic()
+        failure = None
+
+        def read(name):
+            try:
+                path = root/name
+                if path.is_symlink() or path.stat().st_size>262144:
+                    return None
+                value = json.loads(path.read_text(encoding="utf-8"))
+                return value if isinstance(value,dict) else None
+            except (OSError, ValueError):
+                return None
+
+        def remember_children():
+            try:
+                for child in owner.children(recursive=True):
+                    descendants[child.pid] = child
+            except psutil.Error:
+                pass
+
+        def stop_and_reap():
+            # Use the ordinary supervisor's cooperative checkpoint/cleanup
+            # path first. If it fails, terminate only identified descendants.
+            remember_children()
+            if process.poll() is None:
+                (root/"stop.request").touch()
+                try:
+                    process.wait(timeout=180)
+                except subprocess.TimeoutExpired:
+                    remember_children()
+                    process.send_signal(signal.SIGINT)
+                    try:
+                        process.wait(timeout=90)
+                    except subprocess.TimeoutExpired:
+                        remember_children()
+                        process.kill()
+                        process.wait(timeout=10)
+            survivors = []
+            for child in descendants.values():
+                try:
+                    if child.is_running() and child.status()!=psutil.STATUS_ZOMBIE:
+                        child.terminate()
+                        survivors.append(child)
+                except psutil.NoSuchProcess:
+                    pass
+            if survivors:
+                _, alive = psutil.wait_procs(survivors, timeout=10)
+                for child in alive:
+                    try:
+                        child.kill()
+                    except psutil.NoSuchProcess:
+                        pass
+                _, alive = psutil.wait_procs(alive, timeout=10)
+                if alive:
+                    raise RuntimeError("Qualification descendants did not terminate; dispose of the container.")
+            return bool(survivors)
+
+        try:
+            while process.poll() is None:
+                now = time.monotonic()
+                remember_children()
+                sample = resource_sample(scratch)
+                samples.append(sample)
+                limit = sample.get("memory_limit_bytes")
+                if not limit or sample.get("memory_bytes",limit)>=0.90*limit:
+                    raise RuntimeError("Adaptive qualification exceeded its RAM headroom or lost telemetry.")
+                ppo = read("ppo-live.json")
+                if ppo and ppo.get("job_id")==identity and ppo.get("updates",0)>0:
+                    if first_ppo is None:
+                        first_ppo = ppo
+                        first_update_at = now
+                        samples = [sample]
+                    last_ppo = ppo
+                actors = [read(f"collector-{index}-throughput.json")
+                          for index in range(scratch["local_collectors"])]
+                if all(row and type(row.get("pid")) is int for row in actors):
+                    for index,row in enumerate(actors):
+                        previous = actor_pids.setdefault(index,row["pid"])
+                        if previous!=row["pid"]:
+                            actor_restarts = True
+                    if all(row.get("resize_in_progress") is False and
+                           row.get("env_count")==row.get("local_env_count") and
+                           type(row.get("env_count")) is int for row in actors):
+                        stable_populations.add(sum(row["env_count"] for row in actors))
+                try:
+                    route = int((root/"inference-route").read_text())
+                    routes.add(route)
+                except (OSError, ValueError):
+                    pass
+                if first_update_at is not None and now-last_report>=30:
+                    print(json.dumps({"component":"adaptive_lifecycle_sample",
+                        "seconds_since_first_update":now-first_update_at,
+                        "ppo_updates":last_ppo["updates"],
+                        "ppo_minibatches":last_ppo["total_minibatches"],
+                        "stable_populations":sorted(stable_populations),
+                        "gpu_routes_seen":sorted(routes),
+                        "resources":sample}), flush=True)
+                    last_report=now
+                if first_update_at is None and now-launched>900:
+                    raise RuntimeError("No completed PPO update within the qualification startup window.")
+                if first_update_at is not None and now-first_update_at>=seconds:
+                    break
+                time.sleep(1)
+        except BaseException as exc:
+            failure = exc
+        finally:
+            forced_cleanup = stop_and_reap()
+
+        if failure is not None:
+            raise failure
+        if forced_cleanup or process.returncode!=0:
+            raise RuntimeError("Production supervisor failed or required forced descendant cleanup.")
+        if first_ppo is None or last_ppo is None:
+            raise RuntimeError("Adaptive qualification observed no completed optimizer work.")
+        updates = last_ppo["updates"]-first_ppo["updates"]
+        minibatches = last_ppo["total_minibatches"]-first_ppo["total_minibatches"]
+        elapsed = last_ppo["sampled_monotonic"]-first_ppo["sampled_monotonic"]
+        resources = summarize_resources(samples)
+        observed_seconds = samples[-1]["monotonic"]-samples[0]["monotonic"]
+        report = {"component":"adaptive_lifecycle_result",
+            "runtime_version":scratch["runtime_version"],
+            "observed_seconds":observed_seconds,
+            "completed_update_delta":updates,
+            "completed_minibatch_delta":minibatches,
+            "completed_minibatches_per_second":minibatches/elapsed if elapsed>0 else None,
+            "stable_populations":sorted(stable_populations),
+            "gpu_routes_seen":sorted(routes),
+            "actor_restarts":actor_restarts, "resources":resources,
+            "disposable_lineage":True, "policy_promoted":False,
+            "full_requested_window":observed_seconds>=seconds,
+            "sufficient_completed_work":updates>=2 and minibatches>0 and elapsed>=120,
+            "population_change_observed":len(stable_populations)>1,
+            "gpu_route_change_observed":len(routes)>1}
+        print(json.dumps(report), flush=True)
+        if (actor_restarts or not report["sufficient_completed_work"] or
+                not report["full_requested_window"]):
+            raise RuntimeError("Adaptive qualification did not establish sustained optimizer progress.")
+        # A successful run is evidence, not proof of a global throughput maximum.
+        return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--job", type=Path, required=True)
@@ -775,7 +989,12 @@ def main():
     parser.add_argument("--live-seconds", type=int, default=60)
     parser.add_argument("--disposable-ppo", action="store_true",
                         help="Execute one real update on throwaway weights, never save it.")
+    parser.add_argument("--adaptive-seconds", type=int, default=0,
+                        help="Run the actual adaptive supervisor in a disposable local lineage for this many seconds after the first completed PPO update.")
     args = parser.parse_args()
+    if args.adaptive_seconds and (not 300<=args.adaptive_seconds<=14400 or
+                                 args.live_populations or args.disposable_ppo):
+        parser.error("Adaptive qualification requires 300–14400 seconds and is a separate mode.")
     if not 128<=args.capture_experiences<=65536 or not 1<=args.clients<=8 or not 1<=args.repeats<=32:
         parser.error("Invalid qualification sample size.")
     if args.live_populations and (args.clients<2 or not all(args.clients<=n<=64*args.clients for n in args.live_populations)
@@ -788,6 +1007,9 @@ def main():
                            "BEES_LEARNER_GPU_", "BEES_INFERENCE_GPU_", "BEES_CAPACITY_TRIAL_")):
             os.environ.pop(key)
     job = json.loads(args.job.read_text(encoding="utf-8"))
+    if args.adaptive_seconds:
+        adaptive_lifecycle(job,args.adaptive_seconds)
+        return 0
     selectors = gpu_selectors(job) if args.live_populations and job["device"]=="cuda" else []
     if args.disposable_ppo and job["device"]!="cuda":
         parser.error("Disposable PPO qualification requires a GPU job.")
