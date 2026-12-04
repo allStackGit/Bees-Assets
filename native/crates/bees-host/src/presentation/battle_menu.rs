@@ -219,10 +219,10 @@ pub struct NativeTransferMenuRow {
     pub title: String,
     pub fleet_ship_id: i64,
     pub to_saved_squad_id: i64,
-    /// Original hulls and whole-squad moves carry their source squad.
+    /// Faction and source squad of an individual original hull.
     pub authored_from: Option<(i32, i64)>,
-    /// IDs for a whole-squad or acquired reserve-class move.
-    pub batch: Option<(i32, Vec<i64>)>,
+    /// Faction, source squad and fleet IDs for a group move.
+    pub batch: Option<(i32, i64, Vec<i64>)>,
 }
 
 pub struct NativeCreateSquadMenuRow {
@@ -284,8 +284,6 @@ pub enum NativeBattleMenuAction {
     Buy { side: i32, ship_type: u8, saved_squad_id: i64, quantity: u32 },
     BuyFleet { side: i32, requisition: Vec<(u8, i64, u32)> },
     Transfer { fleet_ship_id: i64, to_saved_squad_id: i64 },
-    TransferBatch { side: i32, fleet_ship_ids: Vec<i64>,
-        to_saved_squad_id: i64 },
     MoveSquadShips { side: i32, fleet_ship_ids: Vec<i64>,
         from_saved_squad_id: i64, to_saved_squad_id: i64 },
     Reassign { side: i32, fleet_ship_id: i64,
@@ -1694,18 +1692,13 @@ fn select_battle_inner(
                           placements: &[NativeSavedShipPlacement]| {
                 if show_transfer {
                     transfer_rows.get(index).map(|row| match (&row.batch, row.authored_from) {
-                        (Some((side, ids)), Some((_, from))) =>
+                        (Some((side, from, ids)), _) =>
                             NativeBattleMenuAction::MoveSquadShips {
                                 side: *side,
                                 fleet_ship_ids: ids.clone(),
-                                from_saved_squad_id: from,
+                                from_saved_squad_id: *from,
                                 to_saved_squad_id: row.to_saved_squad_id,
                             },
-                        (Some((side, ids)), None) => NativeBattleMenuAction::TransferBatch {
-                            side: *side,
-                            fleet_ship_ids: ids.clone(),
-                            to_saved_squad_id: row.to_saved_squad_id,
-                        },
                         (None, Some((side, from_saved_squad_id))) => NativeBattleMenuAction::Reassign {
                             side,
                             fleet_ship_id: row.fleet_ship_id,
@@ -1945,10 +1938,8 @@ fn select_battle_inner(
                         if index < count {
                             shop_selected = index;
                             if (y - LIST_TOP) % ROW_HEIGHT < ROW_HEIGHT - 4 {
-                                if show_tactics || show_delete || show_shop {
-                                    // Spending mined TSV also requires Enter;
-                                    // selecting a row by mouse cannot
-                                    // accidentally commit a fleet purchase.
+                                if show_tactics || show_delete || show_shop || show_transfer {
+                                    // Fleet edits ask for Enter after selection.
                                     if show_tactics { tactic_edit_index = None; }
                                 } else if let Some(action) = choose(index, tactic_edit_index,
                                     tactic_strategy, tactic_chase, tactic_cease_fire,
@@ -2130,6 +2121,8 @@ fn select_battle_inner(
                     }
                 } else if show_delete {
                     "Up/Down select   Enter delete   D close   Esc back"
+                } else if show_transfer {
+                    "Up/Down select   Enter move   T close   Esc back"
                 } else if show_shop {
                     "Arrows select and set quantity   Space add to cart   Backspace undo"
                 } else {

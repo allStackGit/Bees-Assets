@@ -12519,15 +12519,17 @@ fn run_campaign_game_menu(
                     reserve_classes.entry((side, purchased.ship_type)).or_default()
                         .push(purchased.fleet_ship_id);
                 }
+                let class = ship_classes.by_type(purchased.ship_type)
+                    .map(|ship| ship.name.as_str()).unwrap_or("Ship");
                 let label = match progress.fleet_ship_name(purchased.fleet_ship_id) {
-                    Some(name) => format!("Fleet #{} ({name})", purchased.fleet_ship_id),
-                    None => format!("Fleet #{}", purchased.fleet_ship_id),
+                    Some(name) => format!("{name} ({class} #{})", purchased.fleet_ship_id),
+                    None => format!("{class} #{}", purchased.fleet_ship_id),
                 };
                 if purchased.saved_squad_id != 0 {
                     transfer_rows.push(NativeTransferMenuRow {
                         title: format!(
-                            "{} (Type {})  {} -> Reserve",
-                            label, purchased.ship_type,
+                            "{}  {} -> Reserve",
+                            label,
                             progress.squad_label(purchased.saved_squad_id),
                         ),
                         fleet_ship_id: purchased.fleet_ship_id,
@@ -12540,8 +12542,8 @@ fn run_campaign_game_menu(
                     if purchased.saved_squad_id == destination { continue; }
                     transfer_rows.push(NativeTransferMenuRow {
                         title: format!(
-                            "{} (Type {})  {} -> {}",
-                            label, purchased.ship_type,
+                            "{}  {} -> {}",
+                            label,
                             if purchased.saved_squad_id == 0 {
                                 "Reserve".to_string()
                             } else {
@@ -12557,27 +12559,17 @@ fn run_campaign_game_menu(
                 }
             }
         }
-        for ((side, kind), mut ids) in reserve_classes {
-            if ids.len() < 2 { continue; }
-            ids.sort_unstable();
-            let class = ship_classes.by_type(kind).map(|ship| ship.name.as_str()).unwrap_or("ships");
-            for &destination in squad_destinations.get(&side).into_iter().flatten() {
-                transfer_rows.push(NativeTransferMenuRow {
-                    title: format!("{} reserve {} -> {}", ids.len(), class, progress.squad_label(destination)),
-                    fleet_ship_id: 0,
-                    to_saved_squad_id: destination,
-                    authored_from: None,
-                    batch: Some((side, ids.clone())),
-                });
-            }
-        }
         for &(side, fleet_id, original_squad, ship_type) in &original_choices {
             let current_squad = progress.authored_current_squad(fleet_id)
                 .unwrap_or(original_squad);
             squad_batches.entry((side, current_squad)).or_default().push(fleet_id);
+            if current_squad == 0 {
+                reserve_classes.entry((side, ship_type)).or_default().push(fleet_id);
+            }
+            let class = ship_classes.by_type(ship_type).map(|ship| ship.name.as_str()).unwrap_or("Ship");
             let label = match progress.fleet_ship_name(fleet_id) {
-                Some(name) => format!("Original Fleet #{fleet_id} ({name}, Type {ship_type})"),
-                None => format!("Original Fleet #{fleet_id} (Type {ship_type})"),
+                Some(name) => format!("{name} ({class} #{fleet_id})"),
+                None => format!("{class} #{fleet_id}"),
             };
             if current_squad != 0 {
                 transfer_rows.push(NativeTransferMenuRow {
@@ -12614,6 +12606,24 @@ fn run_campaign_game_menu(
             }
         }
         let mut squad_moves = Vec::new();
+        for ((side, kind), mut ids) in reserve_classes {
+            if ids.len() < 2 { continue; }
+            ids.sort_unstable();
+            ids.dedup();
+            if ids.len() < 2 || squad_batches.get(&(side, 0)).is_some_and(|original|
+                original.len() == ids.len() && original.iter().all(|id| ids.binary_search(id).is_ok()))
+            { continue; }
+            let class = ship_classes.by_type(kind).map(|ship| ship.name.as_str()).unwrap_or("ships");
+            for &destination in squad_destinations.get(&side).into_iter().flatten() {
+                squad_moves.push(NativeTransferMenuRow {
+                    title: format!("{} reserve {} -> {}", ids.len(), class, progress.squad_label(destination)),
+                    fleet_ship_id: 0,
+                    to_saved_squad_id: destination,
+                    authored_from: None,
+                    batch: Some((side, 0, ids.clone())),
+                });
+            }
+        }
         for ((side, source), mut ids) in squad_batches {
             ids.sort_unstable();
             ids.dedup();
@@ -12630,8 +12640,8 @@ fn run_campaign_game_menu(
                     title: format!("Move {} ships: {} -> {}", ids.len(), from_label, to_label),
                     fleet_ship_id: 0,
                     to_saved_squad_id: destination,
-                    authored_from: Some((side, source)),
-                    batch: Some((side, ids.clone())),
+                    authored_from: None,
+                    batch: Some((side, source, ids.clone())),
                 });
             }
         }
@@ -12963,21 +12973,6 @@ fn run_campaign_game_menu(
                 feedback = result.is_ok().then_some(NativeUiFeedback::Saved);
                 if let Err(error) = result {
                     eprintln!("Could not move squad ships: {error}");
-                }
-                continue;
-            }
-            NativeBattleMenuAction::TransferBatch {
-                side, fleet_ship_ids, to_saved_squad_id,
-            } => {
-                let result = run_transfer_ships(
-                    &catalog_path, output_root, side,
-                    &fleet_ship_ids, to_saved_squad_id,
-                );
-                progress = catalog.load_progress(output_root)?;
-                launch_failed = result.is_err();
-                feedback = result.is_ok().then_some(NativeUiFeedback::Saved);
-                if let Err(error) = result {
-                    eprintln!("Could not transfer purchased squad fleet: {error}");
                 }
                 continue;
             }
