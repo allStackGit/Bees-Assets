@@ -162,12 +162,45 @@ pub struct BattleMenuRow<'a> {
 /// The shop has no independent save file or game state. The caller
 /// derives rows from the same catalog and verified campaign ledger.
 pub struct NativeShopMenuRow {
-    pub title: String,
-    pub unlocked: bool,
+    pub class_name: String,
+    pub destination: String,
+    pub unavailable_reason: Option<&'static str>,
     pub side: i32,
     pub ship_type: u8,
     pub saved_squad_id: i64,
     pub unit_price_tsv: u64,
+}
+
+impl NativeShopMenuRow {
+    fn purchase_error(&self, quantity: u32, budget: u64) -> Option<&'static str> {
+        self.unavailable_reason.or_else(||
+            self.unit_price_tsv.checked_mul(u64::from(quantity))
+                .is_none_or(|price| price > budget).then_some("Insufficient TSV"))
+    }
+
+    fn cart_error(&self, quantity: u32, bank: u64, cart_side: Option<i32>, ships: u32, spent: u64)
+        -> Option<&'static str>
+    {
+        self.purchase_error(quantity, bank - spent).or_else(|| {
+            if cart_side.is_some_and(|side| side != self.side) { Some("Other faction in cart") }
+            else if ships + quantity > 256 { Some("Cart is full") }
+            else { None }
+        })
+    }
+}
+
+struct ShipyardCartLine {
+    side: i32,
+    ship_type: u8,
+    destination: i64,
+    quantity: u32,
+    unit_price: u64,
+}
+
+fn shipyard_cart_total(cart: &[ShipyardCartLine]) -> (u32, u64) {
+    // Each appended line is bounded by the remaining balance and hull cap.
+    cart.iter().fold((0, 0), |(ships, tsv), line|
+        (ships + line.quantity, tsv + u64::from(line.quantity) * line.unit_price))
 }
 
 /// Read-only projection from the committed source campaign ledger. No
@@ -1241,7 +1274,7 @@ fn select_battle_inner(
     let mut shop_first = 0_usize;
     // A local, unpublished shop selection, not another career inventory.
     // Only the resulting BuyFleet action can reach the native ledger.
-    let mut shop_cart = Vec::<(i32, u8, i64, u32, u64)>::new();
+    let mut shop_cart = Vec::<ShipyardCartLine>::new();
     let mut shop_quantity = 1u32;
     let mut fleet_selected = 0_usize;
     let mut fleet_first = 0_usize;
@@ -1722,9 +1755,8 @@ fn select_battle_inner(
                         } else { row.placements.clone() },
                     })
                 } else {
-                    shop_rows.get(index).filter(|row| row.unlocked &&
-                        row.unit_price_tsv.checked_mul(u64::from(shop_quantity))
-                            .is_some_and(|total| total <= banked_tsv))
+                    shop_rows.get(index).filter(|row|
+                        row.purchase_error(shop_quantity, banked_tsv).is_none())
                         .map(|row| NativeBattleMenuAction::Buy {
                             side: row.side,
                             ship_type: row.ship_type,
@@ -1867,23 +1899,15 @@ fn select_battle_inner(
                     shop_cart.pop();
                 }
                 if window.is_key_pressed(Key::Space, KeyRepeat::No) {
-                    if let Some(row) = shop_rows.get(shop_selected)
-                        .filter(|row| row.unlocked) {
-                        let same_side = shop_cart.first().is_none_or(|entry|
-                            entry.0 == row.side);
-                        let hulls = shop_cart.iter().fold(0u32, |sum, entry|
-                            sum.saturating_add(entry.3));
-                        let spent = shop_cart.iter().try_fold(0u64, |sum, entry|
-                            entry.4.checked_mul(u64::from(entry.3))
-                                .and_then(|price| sum.checked_add(price)));
-                        let next = row.unit_price_tsv.checked_mul(u64::from(shop_quantity))
-                            .and_then(|price| spent.and_then(|sum| sum.checked_add(price)));
-                        if same_side && hulls.checked_add(shop_quantity)
-                            .is_some_and(|total| total <= 256) &&
-                            next.is_some_and(|total| total <= banked_tsv) {
-                            shop_cart.push((row.side, row.ship_type,
-                                row.saved_squad_id, shop_quantity, row.unit_price_tsv));
-                        }
+                    let (ships, spent) = shipyard_cart_total(&shop_cart);
+                    if let Some(row) = shop_rows.get(shop_selected).filter(|row|
+                        row.cart_error(shop_quantity, banked_tsv,
+                            shop_cart.first().map(|line| line.side), ships, spent).is_none())
+                    {
+                        shop_cart.push(ShipyardCartLine {
+                            side: row.side, ship_type: row.ship_type, destination: row.saved_squad_id,
+                            quantity: shop_quantity, unit_price: row.unit_price_tsv,
+                        });
                     }
                 }
             }
@@ -1897,10 +1921,9 @@ fn select_battle_inner(
             }
             if window.is_key_pressed(Key::Enter, KeyRepeat::No) {
                 if show_shop && !shop_cart.is_empty() {
-                    let side = shop_cart[0].0;
+                    let side = shop_cart[0].side;
                     let requisition = shop_cart.iter()
-                        .map(|&(_, kind, destination, count, _)|
-                            (kind, destination, count))
+                        .map(|line| (line.ship_type, line.destination, line.quantity))
                         .collect::<Vec<_>>();
                     return Ok(Some(NativeBattleMenuAction::BuyFleet {
                         side, requisition,
@@ -1948,7 +1971,7 @@ fn select_battle_inner(
                 else if show_create { "Create saved squad" }
                 else if show_delete { "Delete saved squad" }
                 else if show_tactics { "Saved squad tactics" }
-                else { "Build fleet" }, 2, TEXT);
+                else { "Shipyard" }, 2, TEXT);
             if show_tactics {
                 let position_label = if placing_ship {
                     tactics_rows.get(shop_selected).and_then(|row|
@@ -2003,23 +2026,22 @@ fn select_battle_inner(
                         }
                     }
                 }
-            } else {
+            } else if !show_shop {
                 text::draw_centered(&mut pixels, WIDTH, 78,
                     if show_transfer { "Move owned ships between saved squads (no TSV cost)" }
                     else if show_create { "Enter: empty template   D: duplicate squad using matching reserve FleetShips" }
-                    else if show_delete { "Released ships can fill matching vacancies or return to reserve" }
-                    else { "Purchase for deployment or buy into reserve; Enter spends mined TSV" }, 1, MUTED);
+                    else { "Released ships can fill matching vacancies or return to reserve" }, 1, MUTED);
             }
+            let (cart_ships, cart_tsv) = shipyard_cart_total(&shop_cart);
             if show_shop {
-                let cart_total = shop_cart.iter().fold(0u64, |sum, entry|
-                    sum.saturating_add(entry.4.saturating_mul(u64::from(entry.3))));
-                let hulls = shop_cart.iter().map(|entry| entry.3).sum::<u32>();
-                text::draw_centered(&mut pixels, WIDTH, 94,
-                    &format!("TSV {banked_tsv} | Quantity x{shop_quantity} | Cart: {} lines, {hulls} hulls, TSV {cart_total}",
-                        shop_cart.len()), 1, MUTED);
-                text::draw_centered(&mut pixels, WIDTH, 441,
-                    "Left/Right: quantity | Space: add | Backspace: undo | Enter: purchase",
-                    1, MUTED);
+                text::draw_centered(&mut pixels, WIDTH, 74,
+                    &format!("Balance {banked_tsv} TSV   |   Quantity x{shop_quantity}   |   Cart {cart_ships} ships, {cart_tsv} TSV"),
+                    1, TEXT);
+                if !shop_rows.is_empty() {
+                    for (x, heading) in [(116, "Ship class"), (275, "Destination"), (453, "TSV / ship"), (545, "Availability")] {
+                        text::draw_at(&mut pixels, WIDTH, x, 101, heading, 1, MUTED);
+                    }
+                }
             }
             if count == 0 {
                 text::draw_centered(&mut pixels, WIDTH, 218,
@@ -2027,7 +2049,7 @@ fn select_battle_inner(
                     else if show_create { "No native player squad templates" }
                     else if show_delete { "No deletable created SavedSquads" }
                     else if show_tactics { "No editable authored player squads" }
-                    else { "No purchasable source FleetShip classes" }, 1, MUTED);
+                    else { "No ships for sale" }, 1, MUTED);
             }
             for index in shop_first..(shop_first + PAGE_SIZE).min(count) {
                 let top = LIST_TOP + (index - shop_first) * ROW_HEIGHT;
@@ -2036,15 +2058,29 @@ fn select_battle_inner(
                 for y in top..top + ROW_HEIGHT - 4 {
                     pixels[y * WIDTH + 100..y * WIDTH + 700].fill(background);
                 }
-                let (label, enabled) = if show_transfer {
-                    (transfer_rows[index].title.as_str(), true)
+                if show_shop {
+                    let row = &shop_rows[index];
+                    let status = row.cart_error(shop_quantity, banked_tsv,
+                        shop_cart.first().map(|line| line.side), cart_ships, cart_tsv);
+                    let color = if status.is_none() { TEXT } else { MUTED };
+                    let price = row.unit_price_tsv.to_string();
+                    for (x, width, label) in [
+                        (116, 149, row.class_name.as_str()), (275, 168, row.destination.as_str()),
+                        (453, 82, price.as_str()), (545, 145, status.unwrap_or("Available")),
+                    ] {
+                        text::draw_at(&mut pixels, WIDTH, x, top + 8, text::fit(label, width), 1, color);
+                    }
+                    continue;
+                }
+                let label = if show_transfer {
+                    transfer_rows[index].title.as_str()
                 } else if show_create {
-                    (create_rows[index].title.as_str(), true)
+                    create_rows[index].title.as_str()
                 } else if show_delete {
-                    (delete_rows[index].title.as_str(), true)
-                } else if show_tactics {
-                    (tactics_rows[index].title.as_str(), true)
-                } else { (shop_rows[index].title.as_str(), shop_rows[index].unlocked) };
+                    delete_rows[index].title.as_str()
+                } else {
+                    tactics_rows[index].title.as_str()
+                };
                 let tactical_label = if show_tactics {
                     let row = &tactics_rows[index];
                     let (strategy, chase, cease, match_speed, color_setting, formation) =
@@ -2078,8 +2114,7 @@ fn select_battle_inner(
                         if match_speed { "matched" } else { "normal" }, color)
                 } else { String::new() };
                 let title = text::fit(if show_tactics { &tactical_label } else { label }, 560);
-                text::draw_centered(&mut pixels, WIDTH, top + 8, &title, 1,
-                    if enabled { TEXT } else { MUTED });
+                text::draw_centered(&mut pixels, WIDTH, top + 8, &title, 1, TEXT);
             }
             if count > PAGE_SIZE {
                 let page = format!("{}-{} of {} choices", shop_first + 1,
@@ -2096,13 +2131,17 @@ fn select_battle_inner(
                 } else if show_delete {
                     "Up/Down select   Enter delete   D close   Esc back"
                 } else if show_shop {
-                    "Up/Down select   Enter purchase   B close   Esc back"
+                    "Arrows select and set quantity   Space add to cart   Backspace undo"
                 } else {
                     "Enter select   B build   T transfer   N new   D delete   P tactics"
                 }, 1, MUTED);
             if show_tactics {
                 text::draw_centered(&mut pixels, WIDTH, 464,
                     "C cycle chase | V fire M speed | R color H RGB | Enter saves", 1, MUTED);
+            } else if show_shop {
+                text::draw_centered(&mut pixels, WIDTH, 464,
+                    if shop_cart.is_empty() { "Enter buys selected ships   B close   Esc back" }
+                    else { "Enter buys cart   B close   Esc back" }, 1, MUTED);
             }
             window.update_with_buffer(&pixels, WIDTH, HEIGHT)?;
             continue;

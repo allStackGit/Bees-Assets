@@ -12101,6 +12101,8 @@ fn run_campaign_game_menu(
     catalog.validate()?;
     let root = catalog_path.parent().ok_or_else(|| invalid("missing catalog directory"))?;
     fs::create_dir_all(output_root)?;
+    let ship_classes = bees_sim::ship_assets::ShipAssetCatalog::embedded()
+        .map_err(|error| contextual("Shipyard ship classes", error))?;
     let mut progress = catalog.load_progress(output_root)?;
     let mut seen_intermission = HashSet::<String>::new();
     let mut selected = campaign_menu_focus(&catalog, &progress);
@@ -12254,46 +12256,29 @@ fn run_campaign_game_menu(
         let mut shop_rows = Vec::new();
         let factory_available = [1, 2].map(|side| catalog.shipyard_has_factory(&progress, side));
         for ship in catalog.buildable_ships.iter().filter(|ship| ship.purchasable) {
-            let unlocked = progress.is_ship_unlocked(ship);
-            let has_factory = factory_available[(ship.player_side - 1) as usize];
-            let affordable = unlocked && has_factory && progress.bank_history_complete() &&
-                available >= ship.price_tsv;
-            let status = if !unlocked { "  [Locked]" }
-                else if !has_factory { "  [Requires a living Factory]" }
-                else if available < ship.price_tsv { "  [Insufficient]" }
-                else { "" };
-            // A purchase belongs to the long-lived fleet, not necessarily
-            // to a deployed squad. The existing source archetype preflight
-            // verifies reserve hulls without spawning them into a battle.
-            shop_rows.push(NativeShopMenuRow {
-                title: format!(
-                    "Type {}  ->  Reserve   TSV {}{}",
-                    ship.ship_type, ship.price_tsv,
-                    if !reservable.contains(&(ship.player_side, ship.ship_type)) {
-                        "  [Unavailable in source routes]"
-                    } else { status },
-                ),
-                unlocked: affordable &&
-                    reservable.contains(&(ship.player_side, ship.ship_type)),
-                side: ship.player_side,
-                ship_type: ship.ship_type,
-                saved_squad_id: 0,
-                unit_price_tsv: ship.price_tsv,
-            });
-            for &squad_id in squad_destinations.get(&ship.player_side)
-                .into_iter().flatten()
-            {
+            let class_name = ship_classes.by_type(ship.ship_type)
+                .map_or_else(|| format!("Ship {}", ship.ship_type), |class| class.name.clone());
+            let unavailable_reason = if !progress.is_ship_unlocked(ship) {
+                Some("Locked")
+            } else if !factory_available[(ship.player_side - 1) as usize] {
+                Some("Factory required")
+            } else if !progress.bank_history_complete() {
+                Some("Bank history missing")
+            } else if !reservable.contains(&(ship.player_side, ship.ship_type)) {
+                Some("No route template")
+            } else { None };
+            let destinations = std::iter::once(0).chain(
+                squad_destinations.get(&ship.player_side).into_iter().flatten().copied(),
+            );
+            for squad_id in destinations {
                 shop_rows.push(NativeShopMenuRow {
-                    title: format!(
-                        "Type {}  ->  {}   TSV {}{}",
-                        ship.ship_type, progress.squad_label(squad_id), ship.price_tsv,
-                        status,
-                    ),
-                    unlocked: affordable,
+                    class_name: class_name.clone(),
+                    destination: if squad_id == 0 { "Reserve".to_owned() } else { progress.squad_label(squad_id) },
+                    unavailable_reason,
                     side: ship.player_side,
                     ship_type: ship.ship_type,
                     saved_squad_id: squad_id,
-                        unit_price_tsv: ship.price_tsv,
+                    unit_price_tsv: ship.price_tsv,
                 });
             }
         }
@@ -12787,6 +12772,7 @@ fn run_campaign_game_menu(
                 progress = catalog.load_progress(output_root)?;
                 launch_failed = result.is_err();
                 feedback = result.is_ok().then_some(NativeUiFeedback::Saved);
+                feedback = result.is_ok().then_some(NativeUiFeedback::Saved);
                 if let Err(error) = result {
                     eprintln!("Could not purchase the selected mixed fleet: {error}");
                 }
@@ -12807,6 +12793,7 @@ fn run_campaign_game_menu(
                 };
                 progress = catalog.load_progress(output_root)?;
                 launch_failed = result.is_err();
+                feedback = result.is_ok().then_some(NativeUiFeedback::Saved);
                 if let Err(error) = result {
                     eprintln!("Could not build ship type {ship_type}: {error}");
                 }
