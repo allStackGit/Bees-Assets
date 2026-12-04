@@ -46,7 +46,10 @@ def _sum_metrics(values: list[Mapping[str, Any]], actor_count: int) -> dict[str,
         "learner_consumed_steps_total", "upload_queue_depth", "upload_pending_batches",
         "upload_inflight_requests", "upload_workers", "accepted_upload_requests_total",
         "coalesced_upload_batches_total", "network_sent_bytes_total",
-        "network_received_bytes_total",
+        "network_received_bytes_total", "active_upload_workers","effective_actor_cpus",
+        "inference_threads","prefetched_policy_activations_total",
+        "raw_upload_requests_total","compressed_upload_requests_total",
+        "upload_serialized_bytes_total","upload_wire_bytes_total",
     )
     floats = (
         "accepted_steps_per_sec", "staged_steps_per_sec",
@@ -134,10 +137,11 @@ def run_group(args: Any) -> int:
     current_target = args.envs
     last_report = 0.0
     # Avoid N PyTorch CPU thread pools each assuming they own every host core.
-    try:
-        available_cpus = len(os.sched_getaffinity(0))
-    except (AttributeError, OSError):
-        available_cpus = os.cpu_count() or 1
+    from bees_runtime_capacity import cpu_and_memory
+    available_cpus,_=cpu_and_memory()
+    inherited=os.environ.get("BEES_ACTOR_CPU_BUDGET")
+    if inherited is not None:
+        available_cpus=min(available_cpus,max(1,int(inherited)))
     torch_threads_per_actor = max(1, available_cpus // args.actors)
     try:
         with tempfile.TemporaryDirectory(prefix="bees-wan-actors-") as temp:
@@ -148,6 +152,8 @@ def run_group(args: Any) -> int:
                     f"{args.actor_key}:actor:{index}".encode("utf-8")
                 ).hexdigest()[:32])
                 child_env = os.environ.copy()
+                child_env["BEES_ACTOR_CPU_BUDGET"]=str(max(1,available_cpus//args.actors+
+                    (index<available_cpus%args.actors)))
                 if args.torch_device.lower() == "cpu":
                     if args.torch_threads is not None:
                         child_env["OMP_NUM_THREADS"] = str(args.torch_threads)
