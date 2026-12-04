@@ -37,7 +37,7 @@ class DeviceExchange:
         self.revisions.update((id(value), self.revision) for group in parameter_groups
                               for value in group["params"] if value.grad is not None)
 
-    def state(self, module, device):
+    def state(self, module, device, *, defer_names=()):
         """Return functional-call state and original/replica gradient pairs.
 
         Copy changed trainable parameters from the authoritative model.
@@ -47,6 +47,8 @@ class DeviceExchange:
         parameter must have no gradient, not a zero gradient. The caller
         must complete backward/reduction before reusing the storage.
         Invalidation handles non-Adam mutations without changing addresses.
+        Deferred names must be nontrainable and explicitly refreshed by the
+        caller before forward; they are never read by the asynchronous pack.
         """
         import torch
 
@@ -92,6 +94,11 @@ class DeviceExchange:
                 offset = 0
                 for i,(name,value,parameter) in enumerate(entries):
                     end = offset+value.numel()
+                    if name in defer_names:
+                        if parameter and value.requires_grad:
+                            raise RuntimeError("Cannot defer a trainable replica parameter.")
+                        offset = end
+                        continue
                     if (not same_layout or not parameter or not value.requires_grad
                             or versions[i] is None
                             or previous[1][i]!=versions[i]):
@@ -125,7 +132,8 @@ class DeviceExchange:
                         torch._foreach_copy_(destinations, sources)
                 item_size = target.element_size()
                 self.transferred_bytes += copied*item_size
-                self.skipped_bytes += (length-copied)*item_size
+                deferred = sum(value.numel() for name,value,_ in entries if name in defer_names)
+                self.skipped_bytes += (length-copied-deferred)*item_size
                 self.layouts[key] = (layout,versions)
             cached = self.views.get(key)
             if cached is None or cached[0] != layout:
