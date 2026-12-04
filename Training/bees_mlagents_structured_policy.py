@@ -831,7 +831,7 @@ class BeesStructuredObservationEncoder(nn.Module):
             "The Bees combat policy does not define goal-signal observations."
         )
 
-    def _normalized_fixed_features(self, raw: torch.Tensor):
+    def _normalized_fixed_features(self, raw: torch.Tensor, compact=None):
         """Normalize the seven fixed feature ranges in one grouped operation.
 
         Variable entity slots intentionally remain unnormalized. Packing the
@@ -840,10 +840,13 @@ class BeesStructuredObservationEncoder(nn.Module):
         """
         ranges = _NORMALIZED_FIXED_RANGES
         normalizer = self.vector_input.normalizer
+        sizes = [size for _, size in ranges]
         if normalizer is None:
+            if compact is not None:
+                return torch.split(compact, sizes, dim=1)
             return tuple(raw[:, start : start + size] for start, size in ranges)
 
-        packed = torch.cat(
+        packed = compact if compact is not None else torch.cat(
             [raw[:, start : start + size] for start, size in ranges],
             dim=1,
         )
@@ -1463,19 +1466,24 @@ class BeesStructuredObservationEncoder(nn.Module):
             )
 
         raw = inputs[0]
-        if raw.shape[1] != BEES_OBSERVATION_SIZE:
+        scope_plan = (_training_packed_entity_plan(raw) or {}).get(
+            _TRAINING_PACKED_ENTITY_SCOPE.get(), {}
+        )
+        features = scope_plan.get("features")
+        if raw.shape[1] != BEES_OBSERVATION_SIZE and (
+            features is None or raw.shape[1] != 1
+        ):
             raise UnityTrainerException(
                 "Bees structured policy received an unexpected observation size."
             )
 
-        fixed_features = self._normalized_fixed_features(raw)
-        weapon_raw = raw[
-            :, SELF_WEAPON_START:SELF_WEAPON_START + BEES_WEAPON_SLOTS * SELF_WEAPON_SIZE
-        ].reshape(-1, BEES_WEAPON_SLOTS, SELF_WEAPON_SIZE)
-        self_common_embedding = None
-        scope_plan = (_training_packed_entity_plan(raw) or {}).get(
-            _TRAINING_PACKED_ENTITY_SCOPE.get(), {}
+        fixed_features = self._normalized_fixed_features(
+            raw, None if features is None else features["fixed"]
         )
+        weapon_raw = (features["self_weapons"] if features is not None else raw[
+            :, SELF_WEAPON_START:SELF_WEAPON_START + BEES_WEAPON_SLOTS * SELF_WEAPON_SIZE
+        ].reshape(-1, BEES_WEAPON_SLOTS, SELF_WEAPON_SIZE))
+        self_common_embedding = None
         graph_padded = bool(scope_plan.get("graph_padded", False))
 
         # Variable slots are already emitted as bounded semantic features by Unity.
@@ -1490,17 +1498,14 @@ class BeesStructuredObservationEncoder(nn.Module):
             fixed_features[1]
         )
 
-        parent_raw = raw[:, PARENT_START : PARENT_START + PARENT_SIZE].reshape(
-            -1,
-            1,
-            PARENT_SIZE,
+        parent_raw = None if features is not None else raw[:, PARENT_START : PARENT_START + PARENT_SIZE].reshape(
+            -1, 1, PARENT_SIZE
         )
         parent_norm = parent_raw
 
         ally_count = _slot_limit("allies", ALLY_COUNT)
-        ally_raw = raw[
-            :,
-            ALLY_START : ALLY_START + ALLY_COUNT * ALLY_SIZE,
+        ally_raw = None if features is not None else raw[
+            :, ALLY_START : ALLY_START + ALLY_COUNT * ALLY_SIZE,
         ].reshape(-1, ALLY_COUNT, ALLY_SIZE)[:, :ally_count, :]
         ally_norm = ally_raw
         ally_active, ally_single, ally_segments = _packed_training_slots(
@@ -1511,9 +1516,8 @@ class BeesStructuredObservationEncoder(nn.Module):
         )
 
         enemy_count = _slot_limit("enemies", ENEMY_COUNT)
-        enemy_raw = raw[
-            :,
-            ENEMY_START : ENEMY_START + ENEMY_COUNT * ENEMY_SIZE,
+        enemy_raw = None if features is not None else raw[
+            :, ENEMY_START : ENEMY_START + ENEMY_COUNT * ENEMY_SIZE,
         ].reshape(-1, ENEMY_COUNT, ENEMY_SIZE)[:, :enemy_count, :]
         enemy_norm = enemy_raw
         enemy_active, enemy_single, enemy_segments = _packed_training_slots(
@@ -1529,28 +1533,27 @@ class BeesStructuredObservationEncoder(nn.Module):
         # The split/fusion below reproduces the existing per-family computation.
         if ally_active is not None and enemy_active is not None:
             batch_size = int(raw.shape[0])
-            parent_presence_full = torch.clamp(
-                parent_raw[:, 0, 0],
-                0.0,
-                1.0,
-            )
             parent_active, _, _ = _packed_training_slots(
                 "parent", batch_size, 1, raw
             )
             if parent_active is None:
+                if features is not None:
+                    raise RuntimeError("Compact parent features require their packed plan.")
                 parent_active = torch.nonzero(
-                    parent_presence_full > 0.0,
-                    as_tuple=False,
+                    parent_raw[:, 0, 0] > 0.0, as_tuple=False
                 ).squeeze(1)
 
             # Variable entity features are already normalized by Unity.
             # Gather each occupied row once; reuse the ally rows for its
             # communication encoder instead of selecting them a third time.
-            ally_rows = _gather_occupied_slots(ally_raw, ally_active, padded=graph_padded)
+            ally_rows = (features["allies"] if features is not None else
+                         _gather_occupied_slots(ally_raw, ally_active, padded=graph_padded))
             parts = [
-                _gather_occupied_slots(parent_raw, parent_active, padded=graph_padded),
+                features["parent"] if features is not None else
+                    _gather_occupied_slots(parent_raw, parent_active, padded=graph_padded),
                 ally_rows[:, :ENEMY_SIZE],
-                _gather_occupied_slots(enemy_raw, enemy_active, padded=graph_padded),
+                features["enemies"] if features is not None else
+                    _gather_occupied_slots(enemy_raw, enemy_active, padded=graph_padded),
             ]
             part_sizes = [int(part.shape[0]) for part in parts]
             occupied_parts = [part for part in parts if part.shape[0] > 0]
@@ -1648,6 +1651,8 @@ class BeesStructuredObservationEncoder(nn.Module):
                 padded=graph_padded,
             )
         else:
+            if features is not None:
+                raise RuntimeError("Compact entity features require their packed plan.")
             parent = self._encode_entities(
                 parent_norm,
                 parent_raw,
@@ -1731,7 +1736,7 @@ class BeesStructuredObservationEncoder(nn.Module):
         )
 
         mining_count = _slot_limit("mining", MINING_COUNT)
-        mining_raw = raw[
+        mining_raw = None if features is not None else raw[
             :,
             MINING_START : MINING_START + MINING_COUNT * MINING_SIZE,
         ].reshape(-1, MINING_COUNT, MINING_SIZE)[:, :mining_count, :]
@@ -1742,7 +1747,17 @@ class BeesStructuredObservationEncoder(nn.Module):
             mining_count,
             raw,
         )
-        if mining_active is not None:
+        if features is not None:
+            if mining_active is None:
+                raise RuntimeError("Compact mining features require their packed plan.")
+            selected = features["mining"]
+            if selected.shape[0]:
+                mining_presence = selected[:, 0].clamp(0.0, 1.0)
+                mining_entities = self.mining_encoder(selected) * mining_presence.unsqueeze(1)
+            else:
+                mining_entities = selected.new_zeros((0, 48))
+                mining_presence = selected.new_zeros((0,))
+        elif mining_active is not None:
             mining_entities, mining_presence = (
                 self._encode_set_packed(
                     mining_norm,
@@ -1753,6 +1768,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                     padded=graph_padded,
                 )
             )
+        if mining_active is not None:
             mining = self.mining_pool.forward_packed(
                 self_embedding,
                 mining_entities,
@@ -1777,7 +1793,7 @@ class BeesStructuredObservationEncoder(nn.Module):
             )
 
         map_count = _slot_limit("map_objects", MAP_OBJECT_COUNT)
-        map_raw = raw[
+        map_raw = None if features is not None else raw[
             :,
             MAP_OBJECT_START :
             MAP_OBJECT_START + MAP_OBJECT_COUNT * MAP_OBJECT_SIZE,
@@ -1789,7 +1805,17 @@ class BeesStructuredObservationEncoder(nn.Module):
             map_count,
             raw,
         )
-        if map_active is not None:
+        if features is not None:
+            if map_active is None:
+                raise RuntimeError("Compact map_objects features require their packed plan.")
+            selected = features["map_objects"]
+            if selected.shape[0]:
+                map_presence = selected[:, 0].clamp(0.0, 1.0)
+                map_entities = self.map_object_encoder(selected) * map_presence.unsqueeze(1)
+            else:
+                map_entities = selected.new_zeros((0, 64))
+                map_presence = selected.new_zeros((0,))
+        elif map_active is not None:
             map_entities, map_presence = (
                 self._encode_set_packed(
                     map_norm,
@@ -1800,6 +1826,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                     padded=graph_padded,
                 )
             )
+        if map_active is not None:
             map_objects = self.map_object_pool.forward_packed(
                 self_embedding,
                 map_entities,
@@ -1827,7 +1854,7 @@ class BeesStructuredObservationEncoder(nn.Module):
             "collisions",
             COLLISION_COUNT,
         )
-        collision_raw = raw[
+        collision_raw = None if features is not None else raw[
             :,
             COLLISION_START :
             COLLISION_START + COLLISION_COUNT * COLLISION_SIZE,
@@ -1839,7 +1866,17 @@ class BeesStructuredObservationEncoder(nn.Module):
             collision_count,
             raw,
         )
-        if collision_active is not None:
+        if features is not None:
+            if collision_active is None:
+                raise RuntimeError("Compact collisions features require their packed plan.")
+            selected = features["collisions"]
+            if selected.shape[0]:
+                collision_presence = selected[:, 0].clamp(0.0, 1.0)
+                collision_entities = self.collision_encoder(selected) * collision_presence.unsqueeze(1)
+            else:
+                collision_entities = selected.new_zeros((0, 64))
+                collision_presence = selected.new_zeros((0,))
+        elif collision_active is not None:
             collision_entities, collision_presence = (
                 self._encode_set_packed(
                     collision_norm,
@@ -1850,6 +1887,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                     padded=graph_padded,
                 )
             )
+        if collision_active is not None:
             collisions = self.collision_pool.forward_packed(
                 self_embedding,
                 collision_entities,
@@ -1913,7 +1951,7 @@ class BeesStructuredObservationEncoder(nn.Module):
             )
         )
 
-        faction = raw[:, FACTION_INDEX : FACTION_INDEX + 1]
+        faction = features["faction"] if features is not None else raw[:, FACTION_INDEX : FACTION_INDEX + 1]
         return torch.cat(
             [
                 context,
