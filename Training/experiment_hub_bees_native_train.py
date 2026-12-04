@@ -654,7 +654,7 @@ class EventProgress:
                     "value":min(1.0,ppo["total_seconds"]/elapsed),"unit":"ratio"}
         status=self.root/"wan-status.json"
         if status.exists() or status.is_symlink():
-            if status.is_symlink() or not status.is_file() or status.stat().st_size>2048:
+            if status.is_symlink() or not status.is_file() or status.stat().st_size>8192:
                 raise ValueError("Native WAN broker progress file is not a bounded regular file.")
             snapshot=json.loads(status.read_text(encoding="utf-8"))
             if not isinstance(snapshot,dict):
@@ -685,7 +685,11 @@ class EventProgress:
                                "accepted_learning_and_other_steps_total","accepted_stale_steps_total",
                                "consumed_stale_steps_total","discarded_stale_steps_total",
                                "ppo_delivered_steps_total","pending_remote_experiences",
-                               "pending_remote_experience_limit","broker_backpressure_total"):
+                               "pending_remote_experience_limit","broker_backpressure_total",
+                               "upload_decoder_capacity","upload_decoder_waits_total",
+                               "upload_rejected_queue_full_total","upload_rejected_pending_full_total",
+                               "upload_rejected_body_budget_total","upload_buffered_body_bytes",
+                               "upload_buffered_body_limit_bytes"):
                     value=snapshot.get(source)
                     if type(value) is int and 0<=value<=1e12:
                         metrics["wan_"+source]={"value":value,"unit":"count"}
@@ -731,6 +735,8 @@ class EventProgress:
                     ("accepted_steps_total","count"),
                     ("learner_consumed_steps_total","count"),("upload_pending_batches","count"),
                     ("upload_inflight_requests","count"),
+                    ("raw_upload_requests_total","count"),("compressed_upload_requests_total","count"),
+                    ("upload_serialized_bytes_total","count"),("upload_wire_bytes_total","count"),
                 ):
                     value=collector.get(source)
                     if type(value) is int and 0<=value<=1e12:
