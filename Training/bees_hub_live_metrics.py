@@ -243,8 +243,10 @@ def publish_ppo_update(seconds: float, materialize_seconds: float,
         "learning_stats": {
             name: float(value)
             for name, value in (cache_metrics or {}).get("learning_stats", {}).items()
-            if name in ("Losses/Policy Loss", "Losses/Value Loss",
-                        "Losses/Baseline Loss", "Policy/Entropy")
+            if (name in ("Losses/Policy Loss", "Losses/Value Loss",
+                         "Losses/Baseline Loss", "Policy/Entropy") or
+                name in ("Policy/Entropy/" + group for group in
+                         ("movement", "aiming", "firing", "special_abilities", "communication")))
             and type(value) in (int, float) and math.isfinite(value)
         },
         "kernel_python_dispatches": kernel_dispatch_counts(),

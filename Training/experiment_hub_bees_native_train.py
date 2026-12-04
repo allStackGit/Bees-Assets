@@ -48,6 +48,7 @@ TAGS = {
     "Losses/Value Loss": ("value_loss", "scalar"),
     "Losses/Baseline Loss": ("baseline_loss", "scalar"),
     "Policy/Entropy": ("policy_entropy", "scalar"),
+    **{"Policy/Entropy/" + group: ("policy_entropy_" + group, "scalar") for group in ENTROPY_GROUPS},
     "Self-Play/ELO": ("self_play_elo", "scalar"),
     "Self-play/ELO": ("self_play_elo", "scalar"),
     "Environment/Group Cumulative Reward": ("mean_group_reward", "scalar"),

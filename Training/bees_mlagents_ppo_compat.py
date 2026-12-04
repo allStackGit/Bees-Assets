@@ -602,7 +602,8 @@ def _masked_action_log_probs_and_entropy(action_model, actions, dists, masks,
     if entropy_coefficients is not None and not _is_bees_action_spec(action_model.action_spec):
         raise ValueError("Action-group entropy requires the Bees v27 action schema.")
     entropies = []
-    raw_entropies = [] if report_entropy and entropy_coefficients is not None else None
+    collect_groups = report_entropy and _is_bees_action_spec(action_model.action_spec)
+    raw_entropies = [] if report_entropy and (collect_groups or entropy_coefficients is not None) else None
     continuous_log_prob = None
     discrete_log_probs = None
     all_discrete_log_probs = None
@@ -712,7 +713,8 @@ def _masked_action_log_probs_and_entropy(action_model, actions, dists, masks,
                     2 * math.pi * math.e * variance + ACTION_ENTROPY_EPSILON
                 )) * activity
             if raw_entropies is not None:
-                raw_entropies.append(active_entropy.detach().sum(dim=1, keepdim=True))
+                raw_entropies.append(active_entropy.detach() if collect_groups else
+                                     active_entropy.detach().sum(dim=1, keepdim=True))
             if entropy_coefficients is not None:
                 aim_start = BEES_MOVEMENT_CONTINUOUS_ACTIONS
                 comm_start = BEES_CONTINUOUS_ACTIONS - BEES_COMMUNICATION_CONTINUOUS_ACTIONS
@@ -864,10 +866,52 @@ def _masked_action_log_probs_and_entropy(action_model, actions, dists, masks,
     )
     entropy_sum = torch.sum(torch.cat(entropies, dim=1), dim=1)
     if report_entropy:
-        raw = (entropy_sum.detach() if raw_entropies is None else
-               torch.cat(raw_entropies, dim=1).sum(dim=1))
+        raw_parts = torch.cat(raw_entropies, dim=1) if raw_entropies else None
+        raw = (entropy_sum.detach() if entropy_coefficients is None or raw_parts is None
+               else raw_parts.sum(dim=1))
         entropy_sum = torch.stack((entropy_sum, raw), dim=1)
+        if (collect_groups and raw_parts is not None and
+                raw_parts.shape[1] == BEES_CONTINUOUS_ACTIONS + len(BEES_DISCRETE_BRANCHES)):
+            aim_start = BEES_MOVEMENT_CONTINUOUS_ACTIONS
+            comm_start = BEES_CONTINUOUS_ACTIONS - BEES_COMMUNICATION_CONTINUOUS_ACTIONS
+            fire_start = BEES_CONTINUOUS_ACTIONS
+            gate_start = fire_start + BEES_AIM_CHANGE_BRANCH_START
+            special = fire_start + BEES_SPECIAL_BRANCH
+            # Unweighted joint entropy: aim includes the retain/change gate
+            # and expected active angular entropy, not the sampled angle alone.
+            groups = torch.stack((
+                raw_parts[:, :aim_start].sum(dim=1),
+                raw_parts[:, aim_start:comm_start].sum(dim=1) +
+                    raw_parts[:, gate_start:special].sum(dim=1),
+                raw_parts[:, fire_start:gate_start].sum(dim=1),
+                raw_parts[:, special],
+                raw_parts[:, comm_start:fire_start].sum(dim=1),
+            ), dim=1)
+            entropy_sum = torch.cat((entropy_sum, groups), dim=1)
     return action_log_probs, entropy_sum
+
+
+def _poca_entropy_statistics(entropy, masks):
+    """Reduce detached entropy columns with the same row mass as PPO."""
+    from mlagents.torch_utils import torch
+
+    values = entropy[:, 1:].detach()
+    sample_weights = getattr(_POLICY_DIMENSION_MASK_STATE, "sample_weights", None)
+    if sample_weights is not None and sample_weights.shape[0] == masks.shape[0]:
+        masks = masks.to(sample_weights.dtype) * sample_weights
+    masks = masks.to(values.device)
+    mass = getattr(_POLICY_DIMENSION_MASK_STATE, "global_mean_mass", None)
+    if mass is None:
+        mass = masks.sum(dtype=torch.float32)
+    return tuple(((values * masks.unsqueeze(1)).sum(dim=0) /
+                  torch.clamp(mass, min=1.0)).unbind())
+
+
+def _poca_entropy_stat_dict(stats, *, clone=False, scalar=False):
+    names = ("Policy/Entropy", *("Policy/Entropy/" + group for group in ENTROPY_GROUPS))
+    return {name: (value.item() if scalar else
+                   value.detach().clone() if clone else value.detach())
+            for name, value in zip(names, stats)}
 
 
 def _build_bees_policy_dimension_mask(
@@ -8053,12 +8097,12 @@ def _poca_full_cuda_graph_update(
             "cuda_graph_replay_submit",
             time.perf_counter() - replay_started,
         )
-        policy_loss, value_loss, baseline_loss, entropy_stat = state["outputs"]
+        policy_loss, value_loss, baseline_loss, *entropy_stats = state["outputs"]
         return {
             "Losses/Policy Loss": torch.abs(policy_loss).detach().clone(),
             "Losses/Value Loss": value_loss.detach().clone(),
             "Losses/Baseline Loss": baseline_loss.detach().clone(),
-            "Policy/Entropy": entropy_stat.detach().clone(),
+            **_poca_entropy_stat_dict(entropy_stats, clone=True),
             "Policy/Learning Rate": decay_lr,
             "Policy/Epsilon": decay_eps,
             **_entropy_coefficient_stats(decay_bet),
@@ -8170,8 +8214,8 @@ def _poca_full_cuda_graph_update(
             * ModelUtils.masked_mean(entropy[:, 0], static["loss_masks"])
         )
         loss.backward()
-        entropy_stat = ModelUtils.masked_mean(entropy[:, 1].detach(), static["loss_masks"])
-        return policy_loss, value_loss, baseline_loss, entropy_stat
+        entropy_stats = _poca_entropy_statistics(entropy, static["loss_masks"])
+        return policy_loss, value_loss, baseline_loss, *entropy_stats
 
     from bees_mlagents_structured_policy import (
         set_training_packed_entity_plan, reset_training_packed_entity_plan,
@@ -8198,7 +8242,7 @@ def _poca_full_cuda_graph_update(
             torch.cuda.synchronize()
             optimizer.zero_grad(set_to_none=True)
             with torch.cuda.stream(capture_stream):
-                policy_loss, value_loss, baseline_loss, entropy_stat = graph_body()
+                policy_loss, value_loss, baseline_loss, *entropy_stats = graph_body()
             # Side-stream gradients are subsequently consumed by Adam on
             # the owning stream. Keep their allocation lifetime ordered.
             consumer = torch.cuda.current_stream(device)
@@ -8206,7 +8250,7 @@ def _poca_full_cuda_graph_update(
             for parameter in trainable:
                 if parameter.grad is not None:
                     parameter.grad.record_stream(consumer)
-            for output in (policy_loss, value_loss, baseline_loss, entropy_stat):
+            for output in (policy_loss, value_loss, baseline_loss, *entropy_stats):
                 output.record_stream(consumer)
             state["warm_active"] = tuple(id(parameter) for parameter in trainable
                                          if parameter.grad is not None)
@@ -8219,7 +8263,7 @@ def _poca_full_cuda_graph_update(
                 "Losses/Policy Loss": torch.abs(policy_loss).detach(),
                 "Losses/Value Loss": value_loss.detach(),
                 "Losses/Baseline Loss": baseline_loss.detach(),
-                "Policy/Entropy": entropy_stat.detach(),
+                **_poca_entropy_stat_dict(entropy_stats),
                 "Policy/Learning Rate": decay_lr,
                 "Policy/Epsilon": decay_eps,
                 **_entropy_coefficient_stats(decay_bet),
@@ -8233,7 +8277,7 @@ def _poca_full_cuda_graph_update(
             stream=capture_stream,
             capture_error_mode="thread_local",
         ):
-            policy_loss, value_loss, baseline_loss, entropy_stat = graph_body()
+            policy_loss, value_loss, baseline_loss, *entropy_stats = graph_body()
     finally:
         reset_training_packed_entity_plan(packed_token)
         _POCA_GROUP_BATCH_STATE.graph_plan = previous_group_plan
@@ -8261,7 +8305,7 @@ def _poca_full_cuda_graph_update(
         policy_loss,
         value_loss,
         baseline_loss,
-        entropy_stat,
+        *entropy_stats,
     )
     state["grads"] = tuple(
         (parameter, parameter.grad) for parameter in trainable
@@ -8280,7 +8324,7 @@ def _poca_full_cuda_graph_update(
         "Losses/Policy Loss": torch.abs(policy_loss).detach().clone(),
         "Losses/Value Loss": value_loss.detach().clone(),
         "Losses/Baseline Loss": baseline_loss.detach().clone(),
-            "Policy/Entropy": entropy_stat.detach().clone(),
+            **_poca_entropy_stat_dict(entropy_stats, clone=True),
         "Policy/Learning Rate": decay_lr,
         "Policy/Epsilon": decay_eps,
         **_entropy_coefficient_stats(decay_bet),
@@ -11509,7 +11553,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         )
                         objective.backward()
                         return (policy.detach(), value.detach(), baseline.detach(),
-                                ModelUtils.masked_mean(entropy[:, 1].detach(), masks))
+                                *_poca_entropy_statistics(entropy, masks))
                     finally:
                         _POLICY_DIMENSION_MASK_STATE.sample_weights = previous_weights
                         _POLICY_DIMENSION_MASK_STATE.global_mean_mass = previous_mean
@@ -11580,7 +11624,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 cached,
             )
         if local_losses is not None:
-            policy_loss, value_loss, baseline_loss, entropy_stat = local_losses
+            policy_loss, value_loss, baseline_loss, *entropy_stats = local_losses
         elif parallel_forward is None:
             log_probs = None
             entropy = None
@@ -11655,7 +11699,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     loss_masks,
                     decay_eps,
                 )
-                entropy_stat = ModelUtils.masked_mean(entropy[:, 1].detach(), loss_masks)
+                entropy_stats = _poca_entropy_statistics(entropy, loss_masks)
                 loss = (
                     policy_loss
                     + 0.5 * (value_loss + 0.5 * baseline_loss)
@@ -11773,7 +11817,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         }
         if actor_update:
             update_stats["Losses/Policy Loss"] = policy_stat
-            update_stats["Policy/Entropy"] = entropy_stat.detach() if torch.is_tensor(policy_stat) else entropy_stat.item()
+            update_stats.update(_poca_entropy_stat_dict(entropy_stats, scalar=not torch.is_tensor(policy_stat)))
         _poca_record_timing("stats", time.perf_counter() - started)
         return update_stats
 
