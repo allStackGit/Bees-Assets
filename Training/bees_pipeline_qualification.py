@@ -493,7 +493,7 @@ def compare_learner_kernels(root, job, options, behavior, spec, policy, records,
                 all(used(name) for name in ("fused_policy","fused_value","fused_categorical"))
                 and used("fused_gaussian","fused_mixed_continuous")),
             "BEES_PACKED_ATTENTION_TRITON":used("packed_attention"),
-            "BEES_LEARNER_BF16":used("bf16_linear","bf16_batched_linear"),
+            "BEES_LEARNER_BF16":used("bf16_linear","bf16_batched_linear","bf16_mlp"),
             "BEES_LEARNER_SDPA":used("sdpa_api"),
             "BEES_LEARNER_CUDA_GRAPHS":any(
                 row.get("graph_full_replays",0)>0 or row.get("graph_adam_replays",0)>0
