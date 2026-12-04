@@ -88,7 +88,7 @@ def completed_ppo_work() -> dict:
 def publish_ppo_update(seconds: float, materialize_seconds: float,
                        minibatches: int, experiences: int, *,
                        cpu_preparation_seconds=None, gpu_wait_seconds=None,
-                       gpu_phase_seconds=None) -> None:
+                       gpu_phase_seconds=None, cache_metrics=None) -> None:
     global _update_count, _update_seconds, _minibatches, _completed_ppo
     if (not math.isfinite(seconds) or seconds <= 0 or
             not math.isfinite(materialize_seconds) or materialize_seconds < 0 or
@@ -102,6 +102,14 @@ def publish_ppo_update(seconds: float, materialize_seconds: float,
               if value is not None and math.isfinite(value) and value >= 0}
     for key, value in phases.items():
         _update_phases[key] += value
+    cache = {}
+    if cache_metrics is not None:
+        for key in ("fixed_cache_bytes", "gpu_fixed_cache_bytes", "group_cache_bytes",
+                    "gpu_group_cache_bytes", "peak_workspace_bytes", "gpu_cache_reserve_bytes",
+                    "device_cache_copy_seconds", "group_cache_copy_seconds"):
+            value = cache_metrics.get(key)
+            if type(value) in (int, float) and math.isfinite(value) and value >= 0:
+                cache[key] = value
     _update_count += 1
     _update_seconds += seconds
     _minibatches += minibatches
@@ -114,7 +122,7 @@ def publish_ppo_update(seconds: float, materialize_seconds: float,
         "total_minibatches": _minibatches, "update_seconds": seconds,
         "materialize_seconds": materialize_seconds,
         "minibatches": minibatches, "experiences": experiences,
-        **phases, **{"total_" + key: _update_phases[key] for key in phases},
+        **phases, **{"total_" + key: _update_phases[key] for key in phases}, **cache,
     }, completed_ns / 1e9)
 
 
