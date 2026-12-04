@@ -185,6 +185,66 @@ _PACKED_ATTENTION_TRITON = os.environ.get("BEES_PACKED_ATTENTION_TRITON") == "1"
 if _PACKED_ATTENTION_TRITON:
     import triton
     import triton.language as tl
+    from triton.language.extra import libdevice
+
+    @triton.jit(do_not_specialize=["ROWS"])
+    def _circular_parameters(Direction, Concentration, Location, Rho,
+                             DLocation, DRho, DDirection, DConcentration, ROWS,
+                             D0: tl.constexpr,D1: tl.constexpr,D2: tl.constexpr,
+                             C0: tl.constexpr,C1: tl.constexpr,
+                             SLOTS: tl.constexpr, INV_PI: tl.constexpr,
+                             MAX_RHO: tl.constexpr,BACKWARD: tl.constexpr,B: tl.constexpr):
+        i = tl.program_id(0)*B+tl.arange(0,B)
+        row,slot = i//SLOTS,i%SLOTS
+        valid = row<ROWS
+        off = row*D0+slot*D1
+        x = tl.load(Direction+off,valid,0.0)
+        y = tl.load(Direction+off+D2,valid,0.0)
+        r2 = x*x+y*y
+        active = r2>=1.0e-8
+        c = tl.load(Concentration+row*C0+slot*C1,valid,0.0)
+        sig = tl.sigmoid(c)
+        if BACKWARD:
+            g = tl.load(DLocation+i,valid,0.0)*INV_PI
+            dc = tl.load(DRho+i,valid,0.0)*MAX_RHO
+            inv = 1.0/tl.where(active,r2,1.0)
+            tl.store(DDirection+2*i,tl.where(active,-y*inv*g,0.0),valid)
+            tl.store(DDirection+2*i+1,tl.where(active,x*inv*g,0.0),valid)
+            tl.store(DConcentration+i,dc*sig*(1.0-sig),valid)
+        else:
+            x = tl.where(active,x,1.0)
+            y = tl.where(active,y,0.0)
+            a = libdevice.atan2(y,x)*INV_PI
+            angle = a-2.0*tl.floor((a+1.0)*0.5)
+            tl.store(Location+i,angle,valid)
+            tl.store(Rho+i,sig*MAX_RHO,valid)
+
+    class _CircularParameters(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx,direction,concentration):
+            from bees_circular_aim import MAX_CONCENTRATION
+            rows,slots = concentration.shape
+            loc,rho = concentration.new_empty((rows,slots)),concentration.new_empty((rows,slots))
+            with torch.cuda.device(direction.device):
+                _circular_parameters[(triton.cdiv(rows*slots,256),)](
+                    direction,concentration,loc,rho,loc,rho,direction,concentration,
+                    rows,*direction.stride(),*concentration.stride(),slots,1.0/math.pi,
+                    MAX_CONCENTRATION,False,256,num_warps=4,enable_fp_fusion=False)
+            ctx.save_for_backward(direction,concentration)
+            return loc,rho
+
+        @staticmethod
+        def backward(ctx,dloc,drho):
+            from bees_circular_aim import MAX_CONCENTRATION
+            direction,concentration = ctx.saved_tensors
+            rows,slots = concentration.shape
+            dd,dc = direction.new_empty(direction.shape),concentration.new_empty(concentration.shape)
+            with torch.cuda.device(direction.device):
+                _circular_parameters[(triton.cdiv(rows*slots,256),)](
+                    direction,concentration,dloc,drho,dloc.contiguous(),drho.contiguous(),dd,dc,
+                    rows,*direction.stride(),*concentration.stride(),slots,1.0/math.pi,
+                    MAX_CONCENTRATION,True,256,num_warps=4,enable_fp_fusion=False)
+            return dd,dc
 
     @triton.jit(do_not_specialize=["ROWS"])
     def _categorical_mask_softmax(Fire, Special, Mask, FireLogits, SpecialLogits,
@@ -3102,7 +3162,14 @@ class BeesStructuredActionModel(_OriginalActionModel):
             location, concentration, change, fire = (
                 weapon_local + weapon_global.unsqueeze(1)
             ).split((2, 1, 2, 2), dim=2)
-            aim = CircularAimDistribution(cartesian_location(location), concentration.squeeze(-1))
+            concentration = concentration.squeeze(-1)
+            if (_PACKED_ATTENTION_TRITON and location.shape[0]>=64
+                    and location.dtype==concentration.dtype==torch.float32):
+                loc,rho = _CircularParameters.apply(location,concentration)
+                aim = CircularAimDistribution.from_parameters(loc,rho)
+                record_kernel_dispatch("fused_circular_parameters",location.device)
+            else:
+                aim = CircularAimDistribution(cartesian_location(location), concentration)
             movement_std, communication_std = projected_std(
                 gaussian_heads, torch.cat((movement_mean, communication_mean), dim=1)
             ).split((2, 4), dim=1)
