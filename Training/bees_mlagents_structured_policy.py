@@ -1295,26 +1295,19 @@ class BeesStructuredObservationEncoder(nn.Module):
             fixed_features[1]
         )
 
-        parent_norm = raw[:, PARENT_START : PARENT_START + PARENT_SIZE].reshape(
-            -1,
-            1,
-            PARENT_SIZE,
-        )
         parent_raw = raw[:, PARENT_START : PARENT_START + PARENT_SIZE].reshape(
             -1,
             1,
             PARENT_SIZE,
         )
+        parent_norm = parent_raw
 
         ally_count = _slot_limit("allies", ALLY_COUNT)
-        ally_norm = raw[
-            :,
-            ALLY_START : ALLY_START + ALLY_COUNT * ALLY_SIZE,
-        ].reshape(-1, ALLY_COUNT, ALLY_SIZE)[:, :ally_count, :]
         ally_raw = raw[
             :,
             ALLY_START : ALLY_START + ALLY_COUNT * ALLY_SIZE,
         ].reshape(-1, ALLY_COUNT, ALLY_SIZE)[:, :ally_count, :]
+        ally_norm = ally_raw
         ally_active = _packed_training_indices(
             "allies",
             raw.shape[0],
@@ -1323,14 +1316,11 @@ class BeesStructuredObservationEncoder(nn.Module):
         )
 
         enemy_count = _slot_limit("enemies", ENEMY_COUNT)
-        enemy_norm = raw[
-            :,
-            ENEMY_START : ENEMY_START + ENEMY_COUNT * ENEMY_SIZE,
-        ].reshape(-1, ENEMY_COUNT, ENEMY_SIZE)[:, :enemy_count, :]
         enemy_raw = raw[
             :,
             ENEMY_START : ENEMY_START + ENEMY_COUNT * ENEMY_SIZE,
         ].reshape(-1, ENEMY_COUNT, ENEMY_SIZE)[:, :enemy_count, :]
+        enemy_norm = enemy_raw
         enemy_active = _packed_training_indices(
             "enemies",
             raw.shape[0],
@@ -1358,86 +1348,30 @@ class BeesStructuredObservationEncoder(nn.Module):
                     as_tuple=False,
                 ).squeeze(1)
 
-            ally_flat_norm = ally_norm.reshape(-1, ALLY_SIZE)
-            ally_flat_raw = ally_raw.reshape(-1, ALLY_SIZE)
-            enemy_flat_norm = enemy_norm.reshape(-1, ENEMY_SIZE)
-            enemy_flat_raw = enemy_raw.reshape(-1, ENEMY_SIZE)
-
-            normalized_parts = []
-            raw_parts = []
-            part_sizes = []
-
-            if int(parent_active.numel()) > 0:
-                normalized_parts.append(
-                    parent_norm[:, 0, :].index_select(
-                        0,
-                        parent_active,
-                    )
-                )
-                raw_parts.append(
-                    parent_raw[:, 0, :].index_select(
-                        0,
-                        parent_active,
-                    )
-                )
-            part_sizes.append(int(parent_active.numel()))
-
-            if int(ally_active.numel()) > 0:
-                normalized_parts.append(
-                    ally_flat_norm.index_select(
-                        0,
-                        ally_active,
-                    )[:, :ENEMY_SIZE]
-                )
-                raw_parts.append(
-                    ally_flat_raw.index_select(
-                        0,
-                        ally_active,
-                    )[:, :ENEMY_SIZE]
-                )
-            part_sizes.append(int(ally_active.numel()))
-
-            if int(enemy_active.numel()) > 0:
-                normalized_parts.append(
-                    enemy_flat_norm.index_select(
-                        0,
-                        enemy_active,
-                    )
-                )
-                raw_parts.append(
-                    enemy_flat_raw.index_select(
-                        0,
-                        enemy_active,
-                    )
-                )
-            part_sizes.append(int(enemy_active.numel()))
-
-            if normalized_parts:
-                merged_normalized = (
-                    normalized_parts[0]
-                    if len(normalized_parts) == 1
-                    else torch.cat(normalized_parts, dim=0)
-                )
-                merged_raw = (
-                    raw_parts[0]
-                    if len(raw_parts) == 1
-                    else torch.cat(raw_parts, dim=0)
-                )
-                merged_entities, merged_presence = (
-                    self._encode_entity_rows(
-                        merged_normalized,
-                        merged_raw,
-                        weapon_plan=(
-                            (_TRAINING_PACKED_ENTITY_PLAN.get() or {}).get(
-                                _TRAINING_PACKED_ENTITY_SCOPE.get(), {}
-                            ).get("entity_weapon_sets")
-                        ),
-                    )
+            # Variable entity features are already normalized by Unity.
+            # Gather each occupied row once; reuse the ally rows for its
+            # communication encoder instead of selecting them a third time.
+            ally_rows = ally_raw.reshape(-1, ALLY_SIZE).index_select(0, ally_active)
+            parts = [
+                parent_raw[:, 0, :].index_select(0, parent_active),
+                ally_rows[:, :ENEMY_SIZE],
+                enemy_raw.reshape(-1, ENEMY_SIZE).index_select(0, enemy_active),
+            ]
+            part_sizes = [int(part.shape[0]) for part in parts]
+            occupied_parts = [part for part in parts if part.shape[0] > 0]
+            if occupied_parts:
+                merged = (occupied_parts[0] if len(occupied_parts) == 1
+                          else torch.cat(occupied_parts, dim=0))
+                merged_entities, merged_presence = self._encode_entity_rows(
+                    merged, merged,
+                    weapon_plan=(
+                        (_TRAINING_PACKED_ENTITY_PLAN.get() or {}).get(
+                            _TRAINING_PACKED_ENTITY_SCOPE.get(), {}
+                        ).get("entity_weapon_sets")
+                    ),
                 )
             else:
-                merged_entities = raw.new_zeros(
-                    (0, ENTITY_EMBED)
-                )
+                merged_entities = raw.new_zeros((0, ENTITY_EMBED))
                 merged_presence = raw.new_zeros((0,))
 
             parent_size, ally_size, enemy_size = part_sizes
@@ -1464,12 +1398,8 @@ class BeesStructuredObservationEncoder(nn.Module):
                 offset : offset + ally_size
             ]
             if ally_size:
-                ally_active_norm = ally_flat_norm.index_select(
-                    0,
-                    ally_active,
-                )
                 communication = self.ally_communication_encoder(
-                    ally_active_norm[:, ENEMY_SIZE:ALLY_SIZE]
+                    ally_rows[:, ENEMY_SIZE:ALLY_SIZE]
                 )
                 ally_embedding = self.ally_fuse(
                     torch.cat(
@@ -1570,16 +1500,12 @@ class BeesStructuredObservationEncoder(nn.Module):
                     enemy_presence,
                 )
 
-        weapon_norm = raw[
-            :,
-            SELF_WEAPON_START :
-            SELF_WEAPON_START + BEES_WEAPON_SLOTS * SELF_WEAPON_SIZE,
-        ].reshape(-1, BEES_WEAPON_SLOTS, SELF_WEAPON_SIZE)
         weapon_raw = raw[
             :,
             SELF_WEAPON_START :
             SELF_WEAPON_START + BEES_WEAPON_SLOTS * SELF_WEAPON_SIZE,
         ].reshape(-1, BEES_WEAPON_SLOTS, SELF_WEAPON_SIZE)
+        weapon_norm = weapon_raw
         weapon_embeddings = self._encode_self_weapons(
             weapon_norm,
             weapon_raw,
@@ -1592,14 +1518,11 @@ class BeesStructuredObservationEncoder(nn.Module):
         )
 
         mining_count = _slot_limit("mining", MINING_COUNT)
-        mining_norm = raw[
-            :,
-            MINING_START : MINING_START + MINING_COUNT * MINING_SIZE,
-        ].reshape(-1, MINING_COUNT, MINING_SIZE)[:, :mining_count, :]
         mining_raw = raw[
             :,
             MINING_START : MINING_START + MINING_COUNT * MINING_SIZE,
         ].reshape(-1, MINING_COUNT, MINING_SIZE)[:, :mining_count, :]
+        mining_norm = mining_raw
         mining_active = _packed_training_indices(
             "mining",
             raw.shape[0],
@@ -1637,16 +1560,12 @@ class BeesStructuredObservationEncoder(nn.Module):
             )
 
         map_count = _slot_limit("map_objects", MAP_OBJECT_COUNT)
-        map_norm = raw[
-            :,
-            MAP_OBJECT_START :
-            MAP_OBJECT_START + MAP_OBJECT_COUNT * MAP_OBJECT_SIZE,
-        ].reshape(-1, MAP_OBJECT_COUNT, MAP_OBJECT_SIZE)[:, :map_count, :]
         map_raw = raw[
             :,
             MAP_OBJECT_START :
             MAP_OBJECT_START + MAP_OBJECT_COUNT * MAP_OBJECT_SIZE,
         ].reshape(-1, MAP_OBJECT_COUNT, MAP_OBJECT_SIZE)[:, :map_count, :]
+        map_norm = map_raw
         map_active = _packed_training_indices(
             "map_objects",
             raw.shape[0],
@@ -1687,16 +1606,12 @@ class BeesStructuredObservationEncoder(nn.Module):
             "collisions",
             COLLISION_COUNT,
         )
-        collision_norm = raw[
-            :,
-            COLLISION_START :
-            COLLISION_START + COLLISION_COUNT * COLLISION_SIZE,
-        ].reshape(-1, COLLISION_COUNT, COLLISION_SIZE)[:, :collision_count, :]
         collision_raw = raw[
             :,
             COLLISION_START :
             COLLISION_START + COLLISION_COUNT * COLLISION_SIZE,
         ].reshape(-1, COLLISION_COUNT, COLLISION_SIZE)[:, :collision_count, :]
+        collision_norm = collision_raw
         collision_active = _packed_training_indices(
             "collisions",
             raw.shape[0],

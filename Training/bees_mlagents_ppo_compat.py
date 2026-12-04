@@ -3763,10 +3763,6 @@ def _poca_plan_from_presence(presence, indices, factions=None):
         return None
     indices = np.asarray(indices, dtype=np.int64)
     scopes = {"full": indices}
-    if factions is not None:
-        weights = np.clip((factions[indices]+1.0)*0.5, 0.0, 1.0)
-        scopes.update(bee=indices[weights>=1.0], human=indices[weights<=0.0],
-                      mixed=indices[(weights>0.0)&(weights<1.0)])
     return {
         scope: {
             name: {"batch_size": len(rows), "slot_count": mask.shape[1],
@@ -4633,26 +4629,8 @@ def _poca_build_packed_entity_plan(current_obs, slot_limits):
             COLLISION_SIZE,
         ),
     }
-    faction = values[:, FACTION_INDEX]
-    bee_weight = np.clip(
-        (faction + 1.0) * 0.5,
-        0.0,
-        1.0,
-    )
-    scope_rows = {
-        "full": np.arange(batch_size, dtype=np.int64),
-        "bee": np.flatnonzero(bee_weight >= 1.0).astype(
-            np.int64,
-            copy=False,
-        ),
-        "human": np.flatnonzero(bee_weight <= 0.0).astype(
-            np.int64,
-            copy=False,
-        ),
-        "mixed": np.flatnonzero(
-            (bee_weight > 0.0) & (bee_weight < 1.0)
-        ).astype(np.int64, copy=False),
-    }
+    # Shared-faction actor and critic execute in original row order.
+    scope_rows = {"full": np.arange(batch_size, dtype=np.int64)}
 
     plan = {scope: {} for scope in scope_rows}
     for name, (start, full_count, width) in families.items():
