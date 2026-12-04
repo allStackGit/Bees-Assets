@@ -4869,14 +4869,24 @@ fn launch_catalog_battle(
         }
     }
     // A process can exit after the battle receipt but before replenishing
-    // reserve hulls. Recheck under the writer before freezing a new roster.
-    if let Some(mission) = entry.mission.as_ref().filter(|mission|
-        mission.persist_fleet_losses && !matches!(mode, CatalogBattleMode::ListDeployment))
-    {
-        match refill_campaign_from_reserve(catalog, catalog_root, output_root, &progress, mission.player_side) {
-            Ok(true) => progress = catalog.load_progress(output_root)?,
-            Ok(false) => (),
-            Err(error) => eprintln!("Could not refill campaign vacancies from reserve: {error}"),
+    // reserve hulls. Use the same calculation for preview and launch.
+    let mut preview_refills = 0;
+    if let Some(mission) = entry.mission.as_ref().filter(|mission| mission.persist_fleet_losses) {
+        if matches!(mode, CatalogBattleMode::ListDeployment) {
+            match plan_campaign_reserve_refills(catalog, catalog_root, &progress, mission.player_side) {
+                Ok(refills) if !refills.is_empty() => {
+                    preview_refills = refills.len();
+                    progress.apply_reserve_refills(mission.player_side, refills)?;
+                }
+                Ok(_) => (),
+                Err(error) => eprintln!("Could not preview campaign reserve refills: {error}"),
+            }
+        } else {
+            match refill_campaign_from_reserve(catalog, catalog_root, output_root, &progress, mission.player_side) {
+                Ok(true) => progress = catalog.load_progress(output_root)?,
+                Ok(false) => (),
+                Err(error) => eprintln!("Could not refill campaign vacancies from reserve: {error}"),
+            }
         }
     }
     let enemy_lost = entry.mission.as_ref()
@@ -5032,6 +5042,7 @@ fn launch_catalog_battle(
                 "mission_id": owner.mission_id,
                 "interrupted": false,
                 "supply_capacity": level.supply_capacity,
+                "preview_reserve_refills": preview_refills,
                 "squads": rows,
             }));
             return Ok(None);
@@ -6715,7 +6726,7 @@ fn preflight_campaign_refills<T>(
     // Keep the original edit viable and salvage the safe assignments.
     // Try contiguous batches before individual slots to keep the usual
     // one-invalid-slot case to a logarithmic number of route rebuilds.
-    let mut validated = validate(&[])?;
+    let mut validated = validate(&[]);
     let candidates = std::mem::take(refills);
     let mut pending = Vec::new();
     if candidates.len() > 1 {
@@ -6726,7 +6737,7 @@ fn preflight_campaign_refills<T>(
         let retained = refills.len();
         refills.extend_from_slice(group);
         match validate(refills) {
-            Ok(value) => validated = value,
+            Ok(value) => validated = Ok(value),
             Err(_) => {
                 refills.truncate(retained);
                 if group.len() > 1 {
@@ -6736,7 +6747,7 @@ fn preflight_campaign_refills<T>(
             }
         }
     }
-    Ok((validated, Some(failure.to_string())))
+    validated.map(|value| (value, Some(failure.to_string())))
 }
 
 fn campaign_refill_reference<'a>(
@@ -6942,12 +6953,29 @@ fn refill_campaign_from_reserve(
     catalog: &battle_catalog::BattleCatalog, root: &Path, output: &Path,
     progress: &battle_catalog::CampaignProgress<'_>, side: i32,
 ) -> Result<bool, Box<dyn Error>> {
+    let started = Instant::now();
+    let refills = plan_campaign_reserve_refills(catalog, root, progress, side)?;
+    if refills.is_empty() { return Ok(false); }
+    let count = refills.len();
+    catalog.refill_from_reserve(progress, output, side, refills)?;
+    println!("{}", json!({
+        "kind": "native_campaign_reserve_refilled",
+        "campaign_id": catalog.campaign_id, "player_side": side,
+        "casualty_slots_refilled": count, "wall_seconds": started.elapsed().as_secs_f64(),
+    }));
+    Ok(true)
+}
+
+fn plan_campaign_reserve_refills(
+    catalog: &battle_catalog::BattleCatalog, root: &Path,
+    progress: &battle_catalog::CampaignProgress<'_>, side: i32,
+) -> Result<Vec<battle_catalog::CampaignCasualtyRefill>, Box<dyn Error>> {
     let purchases = progress.purchases_for_side(side);
     let authored = progress.authored_roster_for_side(side);
     if !purchases.iter().any(|ship| ship.saved_squad_id == 0) &&
         !authored.iter().any(|&(_, _, squad)| squad == 0)
     {
-        return Ok(false);
+        return Ok(Vec::new());
     }
     let started = Instant::now();
     let dead = progress.lost_player_fleet_ids(side)?;
@@ -6955,7 +6983,7 @@ fn refill_campaign_from_reserve(
     let mut refills = plan_campaign_casualty_refills(
         catalog, root, progress, side, None, &replacements, &dead,
     )?;
-    if refills.is_empty() { return Ok(false); }
+    if refills.is_empty() { return Ok(Vec::new()); }
     for refill in &mut refills {
         refill.reposition_existing = progress.authored_current_squad(refill.fleet_ship_id) == Some(0);
     }
@@ -6971,17 +6999,13 @@ fn refill_campaign_from_reserve(
             catalog, root, progress, side, &purchases, &authored, 0, &[], &[], refills,
         )
     })?;
-    let count = refills.len();
-    if count != 0 {
-        catalog.refill_from_reserve(progress, output, side, refills)?;
-    }
     println!("{}", json!({
-        "kind": "native_campaign_reserve_refilled",
+        "kind": "native_campaign_reserve_refill_plan",
         "campaign_id": catalog.campaign_id, "player_side": side,
-        "casualty_slots_refilled": count, "casualty_slots_skipped": planned - count,
+        "casualty_slots_validated": refills.len(), "casualty_slots_skipped": planned - refills.len(),
         "casualty_refill_fallback": fallback, "wall_seconds": started.elapsed().as_secs_f64(),
     }));
-    Ok(count != 0)
+    Ok(refills)
 }
 
 fn run_retire_saved_squad(

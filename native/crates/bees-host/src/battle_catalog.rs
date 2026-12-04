@@ -1225,6 +1225,15 @@ impl CampaignProgress<'_> {
         Ok(())
     }
 
+    pub(super) fn apply_reserve_refills(
+        &mut self, side: i32, refills: Vec<CampaignCasualtyRefill>,
+    ) -> io::Result<()> {
+        self.validate_reserve_refills(side, &refills)?;
+        self.assign_reserved_refills(&refills)?;
+        self.record_casualty_refills(side, refills);
+        Ok(())
+    }
+
     fn record_casualty_refills(&mut self, side: i32, refills: Vec<CampaignCasualtyRefill>) {
         inherit_refill_placements(side, &mut self.tactics, &refills);
         self.refilled_casualty_ids.extend(refills.iter().map(|refill| refill.casualty_fleet_ship_id));
@@ -2652,9 +2661,7 @@ impl BattleCatalog {
                     .ok_or_else(|| invalid("authored squad edit counter overflow"))?;
             }
             CampaignSequencedEdit::ReserveRefills { side, refills } => {
-                progress.validate_reserve_refills(side, &refills)?;
-                progress.assign_reserved_refills(&refills)?;
-                progress.record_casualty_refills(side, refills);
+                progress.apply_reserve_refills(side, refills)?;
             }
             CampaignSequencedEdit::AuthoredAssignment(edit) => {
                 if !matches!(edit.player_side, 1 | 2) ||
