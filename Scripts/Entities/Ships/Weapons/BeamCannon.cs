@@ -10,6 +10,7 @@ namespace Assets.Scripts.Entities.Ships.Weapons
     {
 
         public bool IsFiringLaserBeam;
+        public override bool RlShotInProgress => IsFiringLaserBeam;
         public Ship LaserBeamTarget;
         public override void ClearData()
         {
@@ -87,6 +88,8 @@ namespace Assets.Scripts.Entities.Ships.Weapons
                     SetTargetShipNull();
                 }
 
+                if (IsRlControlled && HasRlDirectionalAim)
+                    TargetPoint = RlTargetPoint;
                 _beam.Setup(Level, this, Ship, TargetShip, GetPosition(), AngleToPoint(TargetPoint), Range, Power);
                 global::RlProjectileNearMissTelemetry.Launched(_beam);
                 Ship.ProjectilesInFlight.Add(_beam);

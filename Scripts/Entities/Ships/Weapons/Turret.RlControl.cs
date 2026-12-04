@@ -11,15 +11,36 @@ namespace Assets.Scripts.Entities.Ships.Weapons
     {
         public bool IsRlControlled { get; private set; }
         public bool RlFireRequested { get; private set; }
-        public Vector2 RlTargetPoint { get; private set; }
+        private Vector2 _rlTargetPoint;
+        private Vector2 _rlAimDirection;
+        public virtual bool SupportsIndependentRlAim => true;
+        public virtual bool RlShotInProgress => false;
+        public bool HasRlDirectionalAim { get; private set; }
+        public Vector2 RlAimDirection => HasRlDirectionalAim ? _rlAimDirection : (_rlTargetPoint - GetPosition()).normalized;
+        public Vector2 RlTargetPoint => HasRlDirectionalAim
+            ? GetPosition() + _rlAimDirection * Mathf.Max(1f, Range)
+            : _rlTargetPoint;
+
+        public void SetRlDirectionControl(Vector2 direction, bool fireRequested)
+        {
+            _rlAimDirection = direction.normalized;
+            HasRlDirectionalAim = true;
+            UpdateRlControl(fireRequested);
+        }
 
         public void SetRlControl(Vector2 targetPoint, bool fireRequested)
+        {
+            _rlTargetPoint = targetPoint;
+            HasRlDirectionalAim = false;
+            UpdateRlControl(fireRequested);
+        }
+
+        private void UpdateRlControl(bool fireRequested)
         {
             IsRlControlled = true;
             // Existing projectile implementations use this flag to distinguish point-fire from
             // automatic TargetShip fire. Aim() itself has an RL branch before the mouse-input branch.
             IsFiringManually = true;
-            RlTargetPoint = targetPoint;
             RlFireRequested = fireRequested;
             if (fireRequested)
             {
@@ -32,7 +53,9 @@ namespace Assets.Scripts.Entities.Ships.Weapons
         {
             IsRlControlled = false;
             RlFireRequested = false;
-            RlTargetPoint = Vector2.zero;
+            _rlTargetPoint = Vector2.zero;
+            _rlAimDirection = Vector2.zero;
+            HasRlDirectionalAim = false;
             IsFiringManually = false;
             OnRlControlCleared();
         }

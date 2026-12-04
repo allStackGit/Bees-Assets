@@ -187,7 +187,7 @@ internal static class RlOneVsOneCombatTelemetry
         int slotCount = Mathf.Min(ship.Weapons.Count, requestedWorldAims.Length);
         for (int slot = 0; slot < slotCount; slot++)
         {
-            if (!(ship.Weapons[slot] is Turret turret))
+            if (!(ship.Weapons[slot] is Turret turret) || !turret.SupportsIndependentRlAim)
             {
                 continue;
             }

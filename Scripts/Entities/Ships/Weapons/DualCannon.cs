@@ -29,7 +29,13 @@ namespace Assets.Scripts.Entities.Ships.Weapons
         {
 
             //get the angle to the target ship
-            _angle = Ship.AngleToPoint(TargetPoint);
+            if (IsRlControlled && HasRlDirectionalAim)
+            {
+                TargetPoint = RlTargetPoint;
+                _angle = AngleToPoint(TargetPoint);
+            }
+            else
+                _angle = Ship.AngleToPoint(TargetPoint);
 
             // get the targetShipPosition of the cannons
             _shipPosition = Ship.GetPosition();

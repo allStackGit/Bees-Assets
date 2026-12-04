@@ -588,7 +588,8 @@ internal sealed class RlOneVsOneAgent : Agent
         {
             bool enabled = canControl && HasTurretForSlot(slot);
             actionMask.SetActionEnabled(WeaponFireBranchStart + slot, FireWeaponAction, enabled);
-            actionMask.SetActionEnabled(WeaponAimChangeBranchStart + slot, ChangeAimAction, enabled);
+            actionMask.SetActionEnabled(WeaponAimChangeBranchStart + slot, ChangeAimAction,
+                enabled && HasIndependentAim(_ship, slot));
         }
 
         actionMask.SetActionEnabled(SpecialActionBranch, ShipSpecialAction,
@@ -633,7 +634,7 @@ internal sealed class RlOneVsOneAgent : Agent
         for (int slot = 0; slot < MaxWeaponSlots; slot++)
         {
             int aimStart = WeaponAimContinuousActionStart + slot * WeaponAimContinuousActionsPerSlot;
-            if (discrete[WeaponAimChangeBranchStart + slot] == ChangeAimAction && HasTurretForSlot(slot))
+            if (discrete[WeaponAimChangeBranchStart + slot] == ChangeAimAction && HasIndependentAim(_ship, slot))
             {
                 freshAimSlotMask |= 1 << slot;
                 _weaponAimDirections[slot] = RlPolicyCoordinateFrame.PolicyToWorld(
@@ -733,8 +734,13 @@ internal sealed class RlOneVsOneAgent : Agent
             return;
         }
 
-        Vector2 target = turret.GetPosition() + aimDirection * Mathf.Max(1f, turret.Range);
-        turret.SetRlControl(target, fire);
+        turret.SetRlDirectionControl(aimDirection, fire);
+    }
+
+    internal static bool HasIndependentAim(Ship ship, int slot)
+    {
+        return ship != null && ship.Weapons != null && slot >= 0 && slot < MaxWeaponSlots &&
+               slot < ship.Weapons.Count && ship.Weapons[slot] is Turret turret && turret.SupportsIndependentRlAim;
     }
 
     private bool HasTurretForSlot(int slot)
@@ -1285,9 +1291,7 @@ internal sealed class RlOneVsOneAgent : Agent
                 initialAim = Vector2.right;
             }
             _weaponAimDirections[slot] = initialAim;
-            turret.SetRlControl(
-                turret.GetPosition() + initialAim * Mathf.Max(1f, turret.Range),
-                false);
+            turret.SetRlDirectionControl(initialAim, false);
         }
         return true;
     }

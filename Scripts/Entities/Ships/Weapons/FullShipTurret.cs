@@ -7,6 +7,7 @@ namespace Assets.Scripts.Entities.Ships.Weapons
     /// </summary>
     public class FullShipTurret : LaserBuilder
     {
+        public override bool SupportsIndependentRlAim => false;
         private Vector3 _rightRotationRate, _leftRotationRate;
         //private AudioSource _chargingSound;
         public override void Create(Ship ship, ConfigData.WeaponTypes type, ConfigData.WeaponSoundTypes weaponSound, int range, int power, float rateOfFire, float projectileValue, GameObject piece, ConfigData.ProjectileTypes projectileType, bool fireAtFrontOfShip, float rotationRate)

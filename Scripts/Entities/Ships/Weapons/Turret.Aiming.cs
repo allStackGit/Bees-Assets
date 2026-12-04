@@ -91,6 +91,10 @@ namespace Assets.Scripts.Entities.Ships.Weapons
             {
                 SetTargetShipNull();
             }
+            // Animation callbacks can fire after movement and before the next Aim pass.
+            // Fixed hull cannons supply their own forward point at release instead.
+            if (IsRlControlled && HasRlDirectionalAim && SupportsIndependentRlAim)
+                TargetPoint = RlTargetPoint;
             base.SendProjectile();
             Level.AddProjectile(ProjectileType, this, GetPosition(), AngleToPoint(TargetPoint));
             Ship.FleetShip.ShotsFired++;

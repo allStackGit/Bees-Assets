@@ -253,7 +253,7 @@ internal sealed class RlLivePolicyAgent : Agent
                 RlOneVsOneAgent.FireWeaponAction,
                 enabled);
             actionMask.SetActionEnabled(RlOneVsOneAgent.WeaponAimChangeBranchStart + slot,
-                RlOneVsOneAgent.ChangeAimAction, enabled);
+                RlOneVsOneAgent.ChangeAimAction, enabled && RlOneVsOneAgent.HasIndependentAim(_ship, slot));
         }
 
         actionMask.SetActionEnabled(RlOneVsOneAgent.SpecialActionBranch, RlOneVsOneAgent.ShipSpecialAction,
@@ -289,7 +289,7 @@ internal sealed class RlLivePolicyAgent : Agent
             int aimStart = RlOneVsOneAgent.WeaponAimContinuousActionStart +
                            slot * RlOneVsOneAgent.WeaponAimContinuousActionsPerSlot;
             if (discrete[RlOneVsOneAgent.WeaponAimChangeBranchStart + slot] ==
-                RlOneVsOneAgent.ChangeAimAction && HasTurretForSlot(slot))
+                RlOneVsOneAgent.ChangeAimAction && RlOneVsOneAgent.HasIndependentAim(_ship, slot))
             {
                 _weaponAimDirections[slot] = RlOneVsOneAgent.DecodeAimAngle(continuous[aimStart]);
             }
@@ -648,7 +648,7 @@ internal sealed class RlLivePolicyAgent : Agent
         for (int i = 0; i < _ship.Turrets.Count; i++)
         {
             Turret turret = _ship.Turrets[i];
-            turret.SetRlControl(turret.GetPosition() + Vector2.up * Mathf.Max(1f, turret.Range), false);
+            turret.SetRlDirectionControl(Vector2.up, false);
         }
         return true;
     }

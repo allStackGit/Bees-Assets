@@ -20,6 +20,8 @@ namespace Assets.Scripts.Entities.Ships
         private bool _rlShotQueued;
         private bool _animatorResetPending;
         protected bool IsRlShotQueued => _rlShotQueued;
+        public override bool RlShotInProgress => IsRlControlled ? _rlShotQueued :
+            LaserBuilderAnimation != null && LaserBuilderAnimation.activeSelf;
 
         public override void Create(Ship ship, ConfigData.WeaponTypes type, ConfigData.WeaponSoundTypes weaponSound, int range, int power, float rateOfFire, float projectileValue, GameObject piece,
             ConfigData.ProjectileTypes projectileType, bool fireAtFrontOfShip, float rotationRate)

@@ -201,7 +201,7 @@ internal static class RlGameplayDemonstrationCapabilityCapture
             int aimStart = RlOneVsOneAgent.WeaponAimContinuousActionStart +
                            slot * RlOneVsOneAgent.WeaponAimContinuousActionsPerSlot;
             Vector2 aim = turret.TargetPoint - turret.GetPosition();
-            if (aim.sqrMagnitude > 0.0001f)
+            if (turret.SupportsIndependentRlAim && aim.sqrMagnitude > 0.0001f)
             {
                 continuous[aimStart] = RlOneVsOneAgent.EncodeAimAngle(aim);
                 discrete[RlOneVsOneAgent.WeaponAimChangeBranchStart + slot] = RlOneVsOneAgent.ChangeAimAction;
