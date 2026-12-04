@@ -88,9 +88,12 @@ class DeviceExchange:
                         # into the existing replica, not across PCIe per tensor.
                         packed = packed.to(device,non_blocking=True)
                         cursor = 0
+                        destinations, sources = [], []
                         for start,end,_ in changed:
-                            target[start:end].copy_(packed[cursor:cursor+end-start])
+                            destinations.append(target[start:end])
+                            sources.append(packed[cursor:cursor+end-start])
                             cursor += end-start
+                        torch._foreach_copy_(destinations, sources)
                 item_size = target.element_size()
                 self.transferred_bytes += copied*item_size
                 self.skipped_bytes += (length-copied)*item_size
@@ -122,6 +125,7 @@ class DeviceExchange:
                                     for _, grad in entries]).to(destination, non_blocking=True)
                 self.gradient_transfer_bytes += packed.numel()*packed.element_size()
                 offset = 0
+                accumulated, contributions = [], []
                 for original, grad in entries:
                     end = offset + grad.numel()
                     part = packed[offset:end].view(original.shape)
@@ -131,7 +135,12 @@ class DeviceExchange:
                             part = torch.empty_like(original).copy_(part)
                         original.grad = part
                     else:
-                        original.grad.add_(part)
+                        accumulated.append(original.grad)
+                        contributions.append(part)
+                # Accumulate a dtype/device bucket in a multi-tensor operation
+                # rather than dispatching one addition per parameter.
+                if accumulated:
+                    torch._foreach_add_(accumulated, contributions)
 
 
 def secondary_row_count(groupmate_counts, share):
