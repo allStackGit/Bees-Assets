@@ -4425,7 +4425,7 @@ def _poca_prepare_parallel_max_agents(optimizer, groupmate_counts) -> None:
 
 def _poca_dual_device_forward(
     optimizer, current_obs, actions, act_masks, groupmate_obs, groupmate_actions, cached, share,
-    *, forward_source=None,
+    *, forward_source=None, secondary_rows=None,
 ):
     """Differentiable second-device shard, with one full-minibatch loss on GPU 0.
 
@@ -4444,8 +4444,9 @@ def _poca_dual_device_forward(
     primary = current_obs[0].device if forward_source is None else act_masks.device
     secondary = torch.device("cuda", 1)
     size = int(current_obs[0].shape[0]) if forward_source is None else len(cached["groupmate_counts"])
-    split = size - max(1, min(size - 1, size * share // 100))
-    if primary != torch.device("cuda", 0) or split <= 0:
+    rows = secondary_rows if secondary_rows is not None else max(1,min(size-1,size*share//100))
+    split = size - rows
+    if primary != torch.device("cuda", 0) or not 0 < rows < size:
         raise RuntimeError("Invalid two-device PPO minibatch placement.")
 
     class Shard(torch.nn.Module):
@@ -4664,7 +4665,8 @@ def _poca_try_dual_values(optimizer, current_obs, group_obs, group_actions, coun
             or not isinstance(optimizer.critic, torch.nn.Module)
             or not hasattr(getattr(optimizer.critic, "network_body", None), "_current_max_agents")):
         return None
-    rows = max(1, min(size-1, size*share//100))
+    from bees_poca_device_exchange import secondary_row_count
+    rows = secondary_row_count(counts,share)
     # No-grad evaluation can borrow only a shard inside the measured
     # training workspace envelope. The full primary batch remains unchanged.
     shape = {"batch_size": rows, "max_groupmates": int(counts.max()) if counts.size else 0,
@@ -4675,7 +4677,8 @@ def _poca_try_dual_values(optimizer, current_obs, group_obs, group_actions, coun
             return None
         try:
             _, _, values, baselines = _poca_dual_device_forward(
-                optimizer, current_obs, None, None, group_obs, group_actions, None, share)
+                optimizer, current_obs, None, None, group_obs, group_actions, None, share,
+                secondary_rows=rows)
         except torch.cuda.OutOfMemoryError:
             pass
         else:
@@ -7540,6 +7543,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         _POCA_UPDATE_CACHE_STATE.dual_attempts = 0
         _POCA_UPDATE_CACHE_STATE.dual_busy = 0
         _POCA_UPDATE_CACHE_STATE.dual_memory_rejections = 0
+        _POCA_UPDATE_CACHE_STATE.dual_shrunk = 0
         _POCA_UPDATE_CACHE_STATE.dual_forward_oom = 0
         from bees_hub_live_metrics import secondary_learner_share, try_gpu_slot
         _POCA_UPDATE_CACHE_STATE.dual_share = secondary_learner_share()
@@ -8068,6 +8072,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             "secondary_attempts": int(getattr(_POCA_UPDATE_CACHE_STATE, "dual_attempts", 0)),
             "secondary_busy": int(getattr(_POCA_UPDATE_CACHE_STATE, "dual_busy", 0)),
             "secondary_memory_rejections": int(getattr(_POCA_UPDATE_CACHE_STATE, "dual_memory_rejections", 0)),
+            "secondary_shrunk_minibatches": int(getattr(_POCA_UPDATE_CACHE_STATE, "dual_shrunk", 0)),
             "secondary_forward_oom": int(getattr(_POCA_UPDATE_CACHE_STATE, "dual_forward_oom", 0)),
             "fixed_cache_bytes": int(device_cache["bytes"]),
             "gpu_fixed_cache_bytes": int(device_cache["bytes"]) if device_cache["storage"] == "cuda" else 0,
@@ -8601,6 +8606,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         (_POCA_UPDATE_CACHE_STATE.cache, _POCA_UPDATE_CACHE_STATE.indices)
                         if cached.get("observations_deferred") else None
                     ),
+                    secondary_rows=_POCA_UPDATE_CACHE_STATE.admitted_dual_rows,
                 )
             except torch.cuda.OutOfMemoryError:
                 # No backward or optimizer step has happened. The helper
@@ -8809,6 +8815,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
     def masked_poca_update(self, batch, num_sequences):
         """Acquire the optional GPU before gathering wide forward inputs."""
         from bees_hub_live_metrics import try_gpu_slot
+        from bees_poca_device_exchange import secondary_row_count
         from mlagents.torch_utils import default_device, torch
 
         share = getattr(_POCA_UPDATE_CACHE_STATE, "dual_share", 0)
@@ -8831,30 +8838,41 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         )
         if eligible:
             _POCA_UPDATE_CACHE_STATE.dual_attempts += 1
-            rows = max(1, min(len(indices)-1, len(indices)*share//100))
-            counts = cache["groupmate_counts"][indices[-rows:]]
-            shape = _poca_workspace_shape(cache, rows)
-            shape["max_groupmates"] = int(counts.max()) if counts.size else 0
-            # Dense padded observations are the dominant temporary. Count
-            # both compact and padded storage plus action fields conservatively.
-            input_bytes = rows * (1 + shape["max_groupmates"]) * (BEES_OBSERVATION_SIZE*8 + 4096)
+            rows = secondary_row_count(cache["groupmate_counts"][indices],share)
             with try_gpu_slot(os.environ.get("BEES_SECONDARY_LEARNER_GPU_LOCK"), 1) as admitted:
                 if not admitted:
                     _POCA_UPDATE_CACHE_STATE.dual_busy += 1
-                elif _poca_secondary_memory_admitted(self, shape, input_bytes):
-                    _POCA_UPDATE_CACHE_STATE.admitted_dual_share = share
-                    _POCA_UPDATE_CACHE_STATE.secondary_gradients = None
-                    try:
-                        result = _masked_poca_update_impl(self, batch, num_sequences)
-                        if _POCA_UPDATE_CACHE_STATE.admitted_dual_share:
-                            _POCA_UPDATE_CACHE_STATE.dual_minibatches += 1
-                            _POCA_UPDATE_CACHE_STATE.dual_rows += rows
-                        return result
-                    finally:
-                        _POCA_UPDATE_CACHE_STATE.secondary_gradients = None
-                        _POCA_UPDATE_CACHE_STATE.admitted_dual_share = 0
                 else:
-                    _POCA_UPDATE_CACHE_STATE.dual_memory_rejections += 1
+                    requested_rows = rows
+                    # Adapt the actual shard to this minibatch's workload and
+                    # physical headroom. The configured share is a compute target,
+                    # not a reservation of an arbitrary number of agent rows.
+                    while rows:
+                        counts = cache["groupmate_counts"][indices[-rows:]]
+                        shape = _poca_workspace_shape(cache, rows)
+                        shape["max_groupmates"] = int(counts.max()) if counts.size else 0
+                        input_bytes = rows*(1+shape["max_groupmates"])*(BEES_OBSERVATION_SIZE*8+4096)
+                        if _poca_secondary_memory_admitted(self,shape,input_bytes):
+                            break
+                        rows //= 2
+                    if rows:
+                        if rows < requested_rows:
+                            _POCA_UPDATE_CACHE_STATE.dual_shrunk += 1
+                        _POCA_UPDATE_CACHE_STATE.admitted_dual_share = share
+                        _POCA_UPDATE_CACHE_STATE.admitted_dual_rows = rows
+                        _POCA_UPDATE_CACHE_STATE.secondary_gradients = None
+                        try:
+                            result = _masked_poca_update_impl(self,batch,num_sequences)
+                            if _POCA_UPDATE_CACHE_STATE.admitted_dual_share:
+                                _POCA_UPDATE_CACHE_STATE.dual_minibatches += 1
+                                _POCA_UPDATE_CACHE_STATE.dual_rows += rows
+                            return result
+                        finally:
+                            _POCA_UPDATE_CACHE_STATE.secondary_gradients = None
+                            _POCA_UPDATE_CACHE_STATE.admitted_dual_share = 0
+                            _POCA_UPDATE_CACHE_STATE.admitted_dual_rows = 0
+                    else:
+                        _POCA_UPDATE_CACHE_STATE.dual_memory_rejections += 1
         return _masked_poca_update_impl(self, batch, num_sequences)
 
     def _masked_poca_update_impl(self, batch, num_sequences):
