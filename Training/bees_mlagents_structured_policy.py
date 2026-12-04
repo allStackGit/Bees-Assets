@@ -187,6 +187,82 @@ if _PACKED_ATTENTION_TRITON:
     import triton.language as tl
 
     @triton.jit(do_not_specialize=["ROWS"])
+    def _layernorm_silu_forward(X, W, B, Y, Mean, Rstd, ROWS,
+                                WIDTH: tl.constexpr, F: tl.constexpr,
+                                R: tl.constexpr, EPS: tl.constexpr):
+        rows = tl.program_id(0)*R + tl.arange(0,R)
+        cols = tl.arange(0,F)
+        valid = (rows[:,None]<ROWS)&(cols[None,:]<WIDTH)
+        x = tl.load(X+rows[:,None]*WIDTH+cols[None,:],valid,0.0)
+        mean = tl.sum(x,1)/WIDTH
+        centered = tl.where(cols[None,:]<WIDTH,x-mean[:,None],0.0)
+        rstd = tl.rsqrt(tl.sum(centered*centered,1)/WIDTH+EPS)
+        n = centered*rstd[:,None]
+        w = tl.load(W+cols,cols<WIDTH,0.0)
+        b = tl.load(B+cols,cols<WIDTH,0.0)
+        z = n*w[None,:]+b[None,:]
+        y = z*tl.sigmoid(z)
+        tl.store(Y+rows[:,None]*WIDTH+cols[None,:],y,valid)
+        tl.store(Mean+rows,mean,rows<ROWS)
+        tl.store(Rstd+rows,rstd,rows<ROWS)
+
+    @triton.jit(do_not_specialize=["ROWS"])
+    def _layernorm_silu_backward(X,W,B,Mean,Rstd,G,DX,Partial,ROWS,
+                                 WIDTH: tl.constexpr,F: tl.constexpr,
+                                 R: tl.constexpr):
+        block = tl.program_id(0)
+        rows = block*R+tl.arange(0,R)
+        cols = tl.arange(0,F)
+        valid = (rows[:,None]<ROWS)&(cols[None,:]<WIDTH)
+        ix = rows[:,None]*WIDTH+cols[None,:]
+        x = tl.load(X+ix,valid,0.0)
+        mean = tl.load(Mean+rows,rows<ROWS,0.0)
+        rstd = tl.load(Rstd+rows,rows<ROWS,0.0)
+        n = tl.where(valid,(x-mean[:,None])*rstd[:,None],0.0)
+        w = tl.load(W+cols,cols<WIDTH,0.0)
+        b = tl.load(B+cols,cols<WIDTH,0.0)
+        z = n*w[None,:]+b[None,:]
+        sig = tl.sigmoid(z)
+        grad = tl.load(G+ix,valid,0.0)
+        dz = tl.where(valid,grad*sig*(1.0+z*(1.0-sig)),0.0)
+        dn = dz*w[None,:]
+        dx = rstd[:,None]*(dn-tl.sum(dn,1)[:,None]/WIDTH
+                           -n*tl.sum(dn*n,1)[:,None]/WIDTH)
+        tl.store(DX+ix,dx,valid)
+        tl.store(Partial+(block*2)*WIDTH+cols,tl.sum(dz*n,0),cols<WIDTH)
+        tl.store(Partial+(block*2+1)*WIDTH+cols,tl.sum(dz,0),cols<WIDTH)
+
+    class _LayerNormSiLU(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx,values,weight,bias,epsilon):
+            rows,width=values.shape
+            out=torch.empty_like(values)
+            mean=values.new_empty((rows,))
+            rstd=values.new_empty((rows,))
+            tile=triton.next_power_of_2(width)
+            with torch.cuda.device(values.device):
+                _layernorm_silu_forward[(triton.cdiv(rows,8),)](
+                    values,weight,bias,out,mean,rstd,rows,width,tile,8,epsilon,
+                    num_warps=4,enable_fp_fusion=False)
+            ctx.save_for_backward(values,weight,bias,mean,rstd)
+            return out
+
+        @staticmethod
+        def backward(ctx,grad):
+            values,weight,bias,mean,rstd=ctx.saved_tensors
+            rows,width=values.shape
+            blocks=triton.cdiv(rows,8)
+            dx=torch.empty_like(values)
+            partial=values.new_empty((blocks,2,width))
+            with torch.cuda.device(values.device):
+                _layernorm_silu_backward[(blocks,)](
+                    values,weight,bias,mean,rstd,grad.contiguous(),dx,partial,
+                    rows,width,triton.next_power_of_2(width),8,
+                    num_warps=4,enable_fp_fusion=False)
+            dw,db=partial.sum(dim=0).unbind(0)
+            return dx,dw,db,None
+
+    @triton.jit(do_not_specialize=["ROWS"])
     def _small_mlp_forward(X, W1, B1, W2, B2, HIDDEN, OUT, ROWS,
                            X_STRIDE: tl.constexpr, K: tl.constexpr, H: tl.constexpr,
                            BK: tl.constexpr, BH: tl.constexpr, M: tl.constexpr,
@@ -742,7 +818,23 @@ def learner_linear(values, weight, bias=None):
 
 
 def _learner_sequence(layers, values):
-    for layer in layers:
+    index = 0
+    while index < len(layers):
+        layer = layers[index]
+        if (_PACKED_ATTENTION_TRITON and type(layer) is nn.LayerNorm
+                and index+1<len(layers) and type(layers[index+1]) in (Swish,nn.SiLU)
+                and values.device.type=="cuda" and values.dtype==torch.float32
+                and torch.is_grad_enabled() and not torch.onnx.is_in_onnx_export()
+                and values.ndim==2 and values.is_contiguous() and values.shape[0]>=64
+                and 32<=values.shape[1]<=512
+                and tuple(layer.normalized_shape)==(values.shape[1],)
+                and layer.weight is not None and layer.bias is not None
+                and layer.weight.dtype==layer.bias.dtype==torch.float32
+                and layer.weight.is_contiguous() and layer.bias.is_contiguous()):
+            values = _LayerNormSiLU.apply(values,layer.weight,layer.bias,float(layer.eps))
+            record_kernel_dispatch("fused_layernorm_silu",values.device)
+            index += 2
+            continue
         if type(layer) is nn.Linear and _LEARNER_BF16:
             values = learner_linear(values, layer.weight, layer.bias)
         elif type(layer) is Swish:
@@ -751,6 +843,7 @@ def _learner_sequence(layers, values):
             values = torch.nn.functional.silu(values)
         else:
             values = layer(values)
+        index += 1
     return values
 
 
