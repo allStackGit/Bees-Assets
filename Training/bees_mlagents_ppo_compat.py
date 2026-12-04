@@ -7453,53 +7453,37 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 sparse_output = encoded_entity.new_zeros(
                     (batch_size, int(encoded_entity.shape[2]))
                 )
-                valid_mask = combined_mask < 0.5
                 for width, cpu_rows in sorted(bucket_rows.items()):
-                    rows = torch.as_tensor(
-                        cpu_rows,
-                        dtype=torch.long,
-                        device=encoded_entity.device,
+                    # Ragged MA-POCA storage supplies groupmates in contiguous
+                    # position order. The value pass has the focal ship first;
+                    # the baseline pass has it last. Build the exact packed
+                    # source indices on CPU from the already known lengths.
+                    # This avoids CUDA nonzero(), cumsum and scatter, including
+                    # the synchronization to discover a dynamic index shape.
+                    cpu_rows = np.asarray(cpu_rows, dtype=np.int64)
+                    counts = row_counts[cpu_rows, None]
+                    slots = np.arange(width, dtype=np.int64)[None, :]
+                    valid = slots < counts
+                    positions = np.broadcast_to(slots, valid.shape).copy()
+                    if obs:
+                        positions = np.where(slots == counts-1, dense_width-1, positions)
+                    positions = np.where(valid, positions, 0)
+                    flat_indices = torch.as_tensor(
+                        (cpu_rows[:, None]*dense_width + positions).reshape(-1),
+                        dtype=torch.long, device=encoded_entity.device,
                     )
-                    bucket_entities = encoded_entity.index_select(0, rows)
-                    bucket_valid = valid_mask.index_select(0, rows)
-                    bucket_counts = torch.as_tensor(
-                        row_counts[np.asarray(cpu_rows, dtype=np.int64)],
-                        dtype=torch.long,
-                        device=encoded_entity.device,
-                    )
-                    ranks = torch.cumsum(
-                        bucket_valid.to(dtype=torch.long),
-                        dim=1,
-                    ) - 1
-                    active = torch.nonzero(
-                        bucket_valid,
-                        as_tuple=False,
-                    )
-                    active_ranks = ranks[
-                        active[:, 0],
-                        active[:, 1],
-                    ]
-                    selected = bucket_entities[
-                        active[:, 0],
-                        active[:, 1],
-                    ]
-                    packed = bucket_entities.new_zeros(
-                        (
-                            len(cpu_rows),
-                            int(width),
-                            int(bucket_entities.shape[2]),
-                        )
-                    ).index_put(
-                        (active[:, 0], active_ranks),
-                        selected,
-                    )
-                    packed_mask = (
-                        torch.arange(
-                            int(width),
-                            device=encoded_entity.device,
-                        ).unsqueeze(0)
-                        >= bucket_counts.unsqueeze(1)
-                    ).to(dtype=combined_mask.dtype)
+                    packed = encoded_entity.reshape(-1, encoded_entity.shape[2]).index_select(
+                        0, flat_indices
+                    ).reshape(len(cpu_rows), width, encoded_entity.shape[2])
+                    # Retain the authoritative NaN-derived mask as well as
+                    # the synthetic padding mask, rather than inventing valid
+                    # agents from the CPU counts.
+                    padded = torch.as_tensor(~valid, device=encoded_entity.device)
+                    packed_mask = combined_mask.reshape(-1).index_select(
+                        0, flat_indices
+                    ).reshape(len(cpu_rows), width).masked_fill(padded, 1)
+                    packed = packed.masked_fill(packed_mask.bool().unsqueeze(2), 0.0)
+                    rows = torch.as_tensor(cpu_rows, dtype=torch.long, device=encoded_entity.device)
                     bucket_output = self.self_attn(
                         packed,
                         [packed_mask],
