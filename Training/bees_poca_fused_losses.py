@@ -33,7 +33,7 @@ if triton is not None:
     def _policy_forward(LOGP, OLD, ADV, MASK, DIM, SAMPLE, PART_LOSS,
                         PART_MASS, DERIV, N, D: tl.constexpr,
                         LOW, HIGH, HAS_SAMPLE: tl.constexpr,
-                        B: tl.constexpr):
+                        HAS_GLOBAL_MASS: tl.constexpr, B: tl.constexpr):
         i = tl.program_id(0) * B + tl.arange(0, B)
         valid = i < N
         row = i // D
@@ -65,7 +65,8 @@ if triton is not None:
         derivative = tl.where(bad, a+b, derivative)
         tl.store(DERIV+i, derivative, valid)
         tl.store(PART_LOSS+tl.program_id(0), tl.sum(tl.where(valid, loss, 0.0), 0))
-        tl.store(PART_MASS+tl.program_id(0), tl.sum(tl.where(valid, weight, 0.0), 0))
+        if not HAS_GLOBAL_MASS:
+            tl.store(PART_MASS+tl.program_id(0), tl.sum(tl.where(valid, weight, 0.0), 0))
 
     @triton.jit(do_not_specialize=["ROWS", "BLOCKS", "EPS"])
     def _value_forward(VALUES, OLD, RETURNS, WEIGHT, PART, DERIV,
@@ -142,14 +143,16 @@ class _PolicyLoss(torch.autograd.Function):
         n = current.numel()
         grid = (triton.cdiv(n, BLOCK),)
         partial = current.new_empty(grid)
-        masses = current.new_empty(grid)
+        masses = current.new_empty(grid) if global_mass is None else global_mass
         derivative = torch.empty_like(current)
-        _policy_forward[grid](
-            current, old, advantages, mask, dimensions,
-            current if sample is None else sample, partial, masses, derivative,
-            n, current.shape[1], 1.0-epsilon, 1.0+epsilon, sample is not None, BLOCK,
-            enable_fp_fusion=False,
-        )
+        with torch.cuda.device(current.device):
+            _policy_forward[grid](
+                current, old, advantages, mask, dimensions,
+                current if sample is None else sample, partial, masses, derivative,
+                n, current.shape[1], 1.0-epsilon, 1.0+epsilon,
+                sample is not None, global_mass is not None, BLOCK,
+                enable_fp_fusion=False,
+            )
         denominator = (masses.sum() if global_mass is None else global_mass).clamp_min(1.0)
         ctx.save_for_backward(derivative, denominator)
         return partial.sum()/denominator
@@ -169,10 +172,11 @@ class _ValueLosses(torch.autograd.Function):
         blocks = triton.cdiv(rows, BLOCK)
         partial = predictions.new_empty((2, heads, blocks))
         derivative = torch.empty_like(predictions)
-        _value_forward[(blocks, heads, 2)](
-            predictions, old, returns, weights, partial, derivative,
-            rows, heads, blocks, epsilon, BLOCK, enable_fp_fusion=False,
-        )
+        with torch.cuda.device(predictions.device):
+            _value_forward[(blocks, heads, 2)](
+                predictions, old, returns, weights, partial, derivative,
+                rows, heads, blocks, epsilon, BLOCK, enable_fp_fusion=False,
+            )
         denominator = mass.clamp_min(1.0)*heads
         ctx.save_for_backward(derivative, denominator)
         return partial.sum(dim=(1, 2))/denominator
@@ -188,11 +192,12 @@ class _GaussianStats(torch.autograd.Function):
     def forward(ctx, mean, std, actions, activity, epsilon):
         logp, entropy = torch.empty_like(mean), torch.empty_like(mean)
         grid = (triton.cdiv(mean.numel(), BLOCK),)
-        _gaussian_forward[grid](
-            mean, std, actions, activity, logp, entropy,
-            mean.numel(), epsilon, 2*math.pi*math.e, math.log(math.sqrt(2*math.pi)),
-            BLOCK, enable_fp_fusion=False,
-        )
+        with torch.cuda.device(mean.device):
+            _gaussian_forward[grid](
+                mean, std, actions, activity, logp, entropy,
+                mean.numel(), epsilon, 2*math.pi*math.e, math.log(math.sqrt(2*math.pi)),
+                BLOCK, enable_fp_fusion=False,
+            )
         ctx.save_for_backward(mean, std, actions, activity)
         ctx.epsilon = epsilon
         return logp, entropy
@@ -202,11 +207,12 @@ class _GaussianStats(torch.autograd.Function):
         mean, std, actions, activity = ctx.saved_tensors
         dmu, dstd = torch.empty_like(mean), torch.empty_like(std)
         grid = (triton.cdiv(mean.numel(), BLOCK),)
-        _gaussian_backward[grid](
-            mean, std, actions, activity, dlogp.contiguous(), dentropy.contiguous(),
-            dmu, dstd, mean.numel(), ctx.epsilon, 2*math.pi*math.e,
-            BLOCK, enable_fp_fusion=False,
-        )
+        with torch.cuda.device(mean.device):
+            _gaussian_backward[grid](
+                mean, std, actions, activity, dlogp.contiguous(), dentropy.contiguous(),
+                dmu, dstd, mean.numel(), ctx.epsilon, 2*math.pi*math.e,
+                BLOCK, enable_fp_fusion=False,
+            )
         return dmu, dstd, None, None, None
 
 
