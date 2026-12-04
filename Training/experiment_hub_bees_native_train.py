@@ -632,6 +632,13 @@ class EventProgress:
                 value=ppo.get(source)
                 if type(value) is int and 0<=value<=2**50:
                     metrics["ppo_"+source]={"value":value,"unit":"count"}
+            for source in ("secondary_share","secondary_minibatches","secondary_attempts","secondary_rows",
+                           "secondary_busy","secondary_memory_rejections","secondary_forward_oom",
+                           "total_secondary_minibatches","total_secondary_attempts","total_secondary_rows",
+                           "total_secondary_busy","total_secondary_memory_rejections","total_secondary_forward_oom"):
+                value=ppo.get(source)
+                if type(value) is int and 0<=value<=1e12:
+                    metrics["ppo_"+source]={"value":value,"unit":"count"}
             if ppo["update_seconds"]>0:
                 metrics["ppo_minibatches_per_second"]={
                     "value":ppo["minibatches"]/ppo["update_seconds"],"unit":"rate"}
