@@ -117,15 +117,29 @@ class DeviceExchange:
                     packed = pack[:copied]
                     torch.cat([value.detach().reshape(-1)
                                for _,_,value in changed], out=packed)
-                    if copied==length:
-                        target[:length].copy_(packed,non_blocking=True)
+                    # Usually all trainable weights change together. A
+                    # deferred normalization scalar or a frozen parameter
+                    # creates only one or two gaps in the packed layout.
+                    # Transfer those contiguous runs directly into the
+                    # replica, avoiding a full-sized temporary on GPU 1.
+                    runs = []
+                    for start,end,_ in changed:
+                        if runs and runs[-1][1]==start:
+                            runs[-1]=(runs[-1][0],end)
+                        else:
+                            runs.append((start,end))
+                    cursor = 0
+                    if len(runs)<=2:
+                        for start,end in runs:
+                            target[start:end].copy_(
+                                packed[cursor:cursor+end-start],non_blocking=True)
+                            cursor += end-start
                     else:
-                        # One transfer per dirty dtype bucket; scatter locally
-                        # into the existing replica, not across PCIe per tensor.
+                        # Fragmented updates still use one peer transfer,
+                        # followed by a coalesced local scatter per run.
                         packed = packed.to(device,non_blocking=True)
-                        cursor = 0
                         destinations, sources = [], []
-                        for start,end,_ in changed:
+                        for start,end in runs:
                             destinations.append(target[start:end])
                             sources.append(packed[cursor:cursor+end-start])
                             cursor += end-start
