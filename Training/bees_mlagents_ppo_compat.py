@@ -3760,10 +3760,12 @@ def _poca_packed_slot_entry(active, batch_size, slot_count):
     from mlagents.torch_utils import torch
 
     active = np.asarray(active, dtype=np.int64)
+    fused = active.size > 0 and os.environ.get("BEES_PACKED_ATTENTION_TRITON") == "1"
     single = slot_count == 1 or active.size < 2
-    if not single:
+    if fused or not single:
         rows = active // slot_count
-        single = not np.any(rows[1:] == rows[:-1])
+        if not single:
+            single = not np.any(rows[1:] == rows[:-1])
     entry = {
         "batch_size": int(batch_size),
         "slot_count": int(slot_count),
@@ -3771,8 +3773,8 @@ def _poca_packed_slot_entry(active, batch_size, slot_count):
         "single_occupied": bool(single),
     }
     # CSR offsets are produced on the CPU alongside the occupied-slot indices.
-    # Only prepare them for the experimental fused GPU reduction.
-    if not single and os.environ.get("BEES_PACKED_ATTENTION_TRITON") == "1":
+    # The fused kernel also avoids the singleton score/reduction launches.
+    if fused:
         counts = np.bincount(rows, minlength=batch_size)
         offsets = np.empty(batch_size + 1, dtype=np.int32)
         offsets[0] = 0
