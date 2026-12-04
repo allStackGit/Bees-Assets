@@ -3754,18 +3754,36 @@ def _poca_prepare_dual_presence(cache):
             pos.presence = seen[identity]
 
 
+def _poca_packed_slot_entry(active, batch_size, slot_count):
+    """Record singleton occupancy from sorted CPU indices, without a GPU sync."""
+    import numpy as np
+    from mlagents.torch_utils import torch
+
+    active = np.asarray(active, dtype=np.int64)
+    single = slot_count == 1 or active.size < 2
+    if not single:
+        rows = active // slot_count
+        single = not np.any(rows[1:] == rows[:-1])
+    return {
+        "batch_size": int(batch_size),
+        "slot_count": int(slot_count),
+        "active": torch.from_numpy(active),
+        "single_occupied": bool(single),
+    }
+
+
 def _poca_plan_from_presence(presence, indices, factions=None):
     """Construct packed indices without reading wide device observations back to CPU."""
     import numpy as np
-    from mlagents.torch_utils import torch
     if presence is None:
         return None
     indices = np.asarray(indices, dtype=np.int64)
     scopes = {"full": indices}
     return {
         scope: {
-            name: {"batch_size": len(rows), "slot_count": mask.shape[1],
-                   "active": torch.from_numpy(np.flatnonzero(mask[rows].reshape(-1)).astype(np.int64, copy=False))}
+            name: _poca_packed_slot_entry(
+                np.flatnonzero(mask[rows].reshape(-1)), len(rows), mask.shape[1]
+            )
             for name,mask in presence.items()
         }
         for scope,rows in scopes.items()
@@ -4650,23 +4668,17 @@ def _poca_build_packed_entity_plan(current_obs, slot_limits):
                 np.isfinite(presence)
                 & (presence > 0.0)
             ).astype(np.int64, copy=False)
-            plan[scope][name] = {
-                "batch_size": int(rows.size),
-                "slot_count": slot_count,
-                "active": torch.from_numpy(active.copy()),
-            }
+            plan[scope][name] = _poca_packed_slot_entry(
+                active, rows.size, slot_count
+            )
     # Weapon sets contain observer-independent raw semantic features. Intern their
     # exact float32 bits in the same parent/ally/enemy order used by the encoder.
     for scope, rows in scope_rows.items():
         parent = values[:, PARENT_START : PARENT_START + PARENT_SIZE]
         parent_active = np.flatnonzero(parent[:, 0] > 0.0)
-        plan[scope]["parent"] = {
-            "batch_size": int(rows.size),
-            "slot_count": 1,
-            "active": torch.from_numpy(
-                parent_active.astype(np.int64, copy=False)
-            ),
-        }
+        plan[scope]["parent"] = _poca_packed_slot_entry(
+            parent_active, rows.size, 1
+        )
         parts = [parent[parent_active, ENTITY_BASE_SIZE:]]
         for name in ("allies", "enemies"):
             start, full_count, width = families[name]
