@@ -46,7 +46,9 @@ POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES = 6 * 1024 * 1024 * 1024
 POCA_GROUP_COMPACT_PROJECT_CHUNK_ROWS = 512
 POCA_GPU_CACHE_MIN_RESERVE_BYTES = 2 * 1024 * 1024 * 1024
 POCA_GPU_CACHE_RESERVE_FRACTION = 0.30
-POCA_CPU_PREPARE_RESERVED_LOGICAL_CPUS = 2
+# Limit outstanding full-width group minibatches rather than creating a
+# host-sized pool for every optimizer update.
+POCA_CPU_PREPARE_MAX_WORKERS = 4
 POCA_DEDUP_MIN_SAVED_ROWS = 8
 POCA_HARDWARE_SAMPLE_SECONDS = 2.0
 POCA_VARIABILITY_HISTORY_LIMIT = 64
@@ -2164,6 +2166,7 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
                     trainer.optimizer.critic.network_body
                     .observation_encoder.vector_input
                 )
+                normalization_inputs = {}
                 for vector, stage in (
                     (actor_vector, "trajectory.normalization.actor"),
                     (critic_vector, "trajectory.normalization.critic"),
@@ -2172,11 +2175,15 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
                         normalizer = vector.normalizer
                         values = current_observations_cpu
                         if normalizer is not None:
-                            values = values.to(
-                                device=normalizer.running_mean.device,
-                                dtype=normalizer.running_mean.dtype,
-                            )
+                            key = (normalizer.running_mean.device, normalizer.running_mean.dtype)
+                            if key not in normalization_inputs:
+                                normalization_inputs[key] = current_observations_cpu.to(
+                                    device=key[0], dtype=key[1],
+                                )
+                            values = normalization_inputs[key]
                         vector.update_normalization(values)
+                normalization_inputs.clear()
+                del values
     prepare_seconds = time.perf_counter() - prepare_started
 
     evaluate_started = time.perf_counter()
@@ -2391,6 +2398,52 @@ class _PocaPreparedGroupObs:
         self.batch_size = int(batch_size)
 
 
+def _poca_cpu_resources():
+    """Return effective CPU capacity and available RAM, honoring Linux cgroups."""
+    import os
+    from pathlib import Path
+
+    cpus = float(os.cpu_count() or 1)
+    if hasattr(os, "sched_getaffinity"):
+        cpus = min(cpus, len(os.sched_getaffinity(0)))
+    available = None
+    try:
+        import psutil
+        available = int(psutil.virtual_memory().available)
+    except (ImportError, AttributeError, OSError):
+        pass
+
+    # Check ancestors too: containers may have an unlimited leaf with a
+    # finite parent. A private cgroup namespace may expose the leaf as /.
+    try:
+        base = Path("/sys/fs/cgroup")
+        relative = next(line.split(":", 2)[2]
+                        for line in Path("/proc/self/cgroup").read_text().splitlines()
+                        if line.startswith("0::"))
+        candidate = base / relative.lstrip("/")
+        cg = candidate if (candidate / "cpu.max").is_file() else base
+        while True:
+            try:
+                quota, period = (cg / "cpu.max").read_text().split()
+                if quota != "max":
+                    cpus = min(cpus, int(quota) / int(period))
+            except (OSError, ValueError, ZeroDivisionError):
+                pass
+            try:
+                maximum = (cg / "memory.max").read_text().strip()
+                if maximum != "max":
+                    headroom = max(0, int(maximum) - int((cg / "memory.current").read_text()))
+                    available = headroom if available is None else min(available, headroom)
+            except (OSError, ValueError):
+                pass
+            if cg == base:
+                break
+            cg = cg.parent
+    except (OSError, ValueError, StopIteration):
+        pass
+    return max(1, int(cpus)), available
+
+
 def _build_poca_group_obs_cache(
     policy,
     buffer,
@@ -2440,18 +2493,14 @@ def _build_poca_group_obs_cache(
             0,
         )
 
+    _, available = _poca_cpu_resources()
     packed_limit = POCA_PACKED_GROUP_CACHE_MAX_BYTES
-    try:
-        import psutil
-
-        memory = psutil.virtual_memory()
-        ram_headroom = max(
-            0,
-            int(memory.available) - POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES,
-        )
-        packed_limit = min(packed_limit, ram_headroom)
-    except (ImportError, AttributeError, OSError):
-        pass
+    if available is not None:
+        packed_limit = min(packed_limit, max(
+            0, available - POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES
+        ))
+    if packed_limit == 0:
+        return _PocaRaggedGroupObs(fields)
 
     # The active Bees contract has one fixed vector observation.  In the stock
     # critic path, exploit exact repetition across focal/group rows before
@@ -2568,6 +2617,10 @@ def _build_poca_group_obs_cache(
                     row,
                     ("group", int(source_index), int(position)),
                 )
+                # Unique rows cannot decrease. Stop a doomed full-buffer
+                # interning pass before scanning the rest of a huge cohort.
+                if len(unique_sources) * BEES_OBSERVATION_SIZE * 4 > packed_limit:
+                    return _PocaRaggedGroupObs(fields)
             position_lookups.append(lookup)
 
         unique_rows = len(unique_sources)
@@ -3610,7 +3663,7 @@ def _poca_select_group_prepare_source(source, indices):
     from mlagents.torch_utils import torch
 
     indices = np.asarray(indices, dtype=np.int64)
-    index_tensor = torch.as_tensor(indices, dtype=torch.long)
+    index_tensor = torch.as_tensor(indices, dtype=torch.long, device="cpu")
     counts = np.asarray(
         source["groupmate_counts"][indices],
         dtype=np.int32,
@@ -4569,11 +4622,18 @@ class _PocaCpuMinibatchPreparer:
                 else None
             )
         )
-        logical_cpus = max(1, int(os.cpu_count() or 1))
-        self.workers = max(
-            1,
-            logical_cpus - POCA_CPU_PREPARE_RESERVED_LOGICAL_CPUS,
-        )
+        logical_cpus, available = _poca_cpu_resources()
+        # Each preparation worker can invoke the process-wide intra-op
+        # pool. Reserve one such share for the optimizer. At most four
+        # full-width selected minibatches may be prepared simultaneously.
+        intraop = max(1, torch.get_num_threads())
+        self.workers = max(1, min(
+            POCA_CPU_PREPARE_MAX_WORKERS,
+            logical_cpus // intraop - 1,
+            intraop,
+        ))
+        if available is not None and available < POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES:
+            self.workers = 1
         factorized = bool(
             cache is not None
             and cache.get("factorized_group_obs", False)
@@ -7024,6 +7084,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
 
         completed_minibatches = 0
         _POCA_UPDATE_CACHE_STATE.cache = tensor_cache
+        # Only the complete trainer update owns these detached statistics;
+        # direct optimizer.update callers retain their existing float API.
+        _POCA_UPDATE_CACHE_STATE.defer_stats = True
         hardware_profiler = (
             _PocaUpdateHardwareProfiler().start()
             if diagnostics_enabled else None
@@ -7279,6 +7342,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             _POCA_UPDATE_CACHE_STATE.cache = None
             _POCA_UPDATE_CACHE_STATE.indices = None
             _POCA_UPDATE_CACHE_STATE.minibatch = None
+            _POCA_UPDATE_CACHE_STATE.defer_stats = False
             _POCA_UPDATE_CACHE_STATE.actor_update = True
 
         _poca_flush_cuda_timings()
@@ -7295,11 +7359,6 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         )
         update_seconds = time.perf_counter() - update_started
         _record_poca_update_busy_seconds(update_seconds)
-        # Capture basic wall-clock optimizer cost independently of verbose
-        # diagnostics or TensorBoard summary cadence.
-        from bees_hub_live_metrics import publish_ppo_update
-        publish_ppo_update(update_seconds, materialize_seconds,
-                           int(completed_minibatches), int(buffer_length))
         if diagnostics_enabled:
             print(
                 "[Bees PPO timing] update end "
@@ -7457,23 +7516,21 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         _POCA_TIMING_STATE.dedup_input_rows = 0
         _POCA_TIMING_STATE.dedup_unique_rows = 0
 
+        # Reduce detached GPU statistics on-device, then transfer the
+        # small vector once. This removes reporting-induced synchronization
+        # without enabling any experimental graph or critic execution mode.
+        from mlagents.torch_utils import torch
+        tensor_stats = {}
         for stat, stat_list in batch_update_stats.items():
-            if (
-                _POCA_OPTIMIZATIONS.effective_sync_cleanup
-                and stat_list
-                and hasattr(stat_list[0], "detach")
-            ):
-                from mlagents.torch_utils import torch
-
-                stat_value = float(
-                    torch.stack([value.detach() for value in stat_list])
-                    .mean()
-                    .cpu()
-                    .item()
-                )
+            if stat_list and torch.is_tensor(stat_list[0]):
+                mean = torch.stack([value.detach() for value in stat_list]).mean()
+                tensor_stats.setdefault((mean.device, mean.dtype), []).append((stat, mean))
             else:
-                stat_value = np.mean(stat_list)
-            self._stats_reporter.add_stat(stat, stat_value)
+                self._stats_reporter.add_stat(stat, np.mean(stat_list))
+        for group in tensor_stats.values():
+            values = torch.stack([value for _, value in group]).cpu().tolist()
+            for (stat, _), value in zip(group, values):
+                self._stats_reporter.add_stat(stat, float(value))
 
         if self.optimizer.bc_module:
             update_stats = self.optimizer.bc_module.update()
@@ -7500,6 +7557,11 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 )
 
         update_buffer.reset_agent()
+        # Publish only after statistics, optional BC and buffer retirement
+        # succeed. Capacity decisions must not count a partial update.
+        from bees_hub_live_metrics import publish_ppo_update
+        publish_ppo_update(time.perf_counter() - update_started, materialize_seconds,
+                           int(completed_minibatches), int(buffer_length))
         return True
 
     def masked_forward(self, inputs, masks):
@@ -8168,7 +8230,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         _POCA_TIMING_STATE.parallel_streams = ()
 
         started = time.perf_counter()
-        if _POCA_OPTIMIZATIONS.effective_sync_cleanup:
+        if (_POCA_OPTIMIZATIONS.effective_sync_cleanup or
+                getattr(_POCA_UPDATE_CACHE_STATE, "defer_stats", False)):
             # Do not synchronize CUDA merely to report minibatch statistics. Detached
             # scalars are reduced after the update's one deliberate CUDA synchronization.
             policy_stat = torch.abs(policy_loss).detach()
