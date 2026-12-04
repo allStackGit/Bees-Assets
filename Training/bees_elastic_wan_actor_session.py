@@ -68,7 +68,7 @@ class ElasticActorSession(worker.ActorSession):
                 "local_direction": 1, "local_deadline": time.monotonic()+15,
                 "local_pressure": None, "local_reason": "initial worker calibration",
                 "local_selected_rate": None, "local_selected_count": None,
-                "local_axis": "environments", "local_choices": {},
+                "local_axis": None, "local_choices": {},
                 "local_pass": 0,
             }
             self._active_upload_workers=1
@@ -937,8 +937,20 @@ class ElasticActorSession(worker.ActorSession):
         measurement. Once the central pipeline is constrained, the existing
         exclusive marginal-throughput search becomes authoritative.
         """
-        from bees_capacity_search import best_population, next_population_probe
+        from bees_capacity_search import best_population, next_supply_probe
 
+        axes=[]
+        if (self.torch_device=="cpu" and self.torch_threads is None
+                and self._local_inference is None and (self._effective_actor_cpus or 1)>1):
+            # A severely starved inference pool can flatten every population
+            # measurement. Establish a useful CPU forward path first.
+            axes.append("inference_threads")
+        axes.append("environments")
+        if self.upload_workers>1:
+            axes.append("upload_lanes")
+        axes.append("gather_window")
+        if capacity["local_axis"] is None:
+            capacity["local_axis"]=axes[0]
         axis=capacity["local_axis"]
         rates=capacity["local_rates"]
         choices=capacity["local_choices"]
@@ -968,18 +980,6 @@ class ElasticActorSession(worker.ActorSession):
             if axis=="environments":
                 capacity["local_selected_count"]=best
                 capacity["local_selected_rate"]=rates.get(best)
-            axes=["environments"]
-            if (self.torch_device=="cpu" and self.torch_threads is None
-                    and self._local_inference is None and (self._effective_actor_cpus or 1)>1):
-                axes.append("inference_threads")
-            if self.upload_workers>1:
-                axes.append("upload_lanes")
-            if self.env_count>1:
-                axes.append("gather_window")
-            elif axis=="gather_window":
-                # A contraction may leave one environment during this axis.
-                # Finish the already active coordinate without changing order.
-                axes.append("gather_window")
             following=axes.index(axis)+1
             if next_axis and following<len(axes):
                 capacity.update(local_axis=axes[following],local_rates={},
@@ -989,7 +989,7 @@ class ElasticActorSession(worker.ActorSession):
             # selected inference/transport settings, rather than treating
             # their startup configuration as immutable.
             if next_axis and capacity["local_pass"]==0 and len(axes)>1:
-                capacity.update(local_axis="environments",local_rates={},local_direction=1,
+                capacity.update(local_axis=axes[0],local_rates={},local_direction=1,
                                 local_pressure=None,local_pass=1,local_reason=reason)
                 return
             retained=choices.get("environments",{}).get("value",self.env_count)
@@ -1068,12 +1068,11 @@ class ElasticActorSession(worker.ActorSession):
         elif axis=="inference_threads":
             upper=self._effective_actor_cpus
         elif axis=="gather_window":
-            upper=len(worker.READY_GATHER_MICROSECONDS)-1
+            upper=len(worker.READY_GATHER_MICROSECONDS)-1 if self.env_count>1 else 0
         else:
             upper=self.upload_workers
         minimum=0 if axis=="gather_window" else 1
-        candidate,direction=next_population_probe(rates,current,minimum,upper,capacity["local_direction"])
-        capacity["local_direction"]=direction
+        candidate=next_supply_probe(rates,current,minimum,upper)
         print(f"[Bees remote capacity] axis={axis} value={current} "
               f"accepted_steps_per_sec={rate:.2f} staged_steps_per_sec="
               f"{(staged-previous[2])/elapsed:.2f} ram={peak/limit:.1%}",flush=True)
