@@ -630,7 +630,11 @@ def _learner_bf16_eligible(values, weight):
             and values.device.type == "cuda" and values.dtype == torch.float32
             and weight.dtype == torch.float32 and not torch.onnx.is_in_onnx_export()
             and weight.shape[0] >= 32 and weight.shape[1] >= 32
-            and weight.shape[0] % 8 == 0 and weight.shape[1] % 8 == 0
+            and weight.shape[0] % 8 == 0
+            # Large odd-width inputs (navigation, actor context/faction,
+            # critic observations) can be aligned with at most seven
+            # inert columns. Keep small unaligned projections in FP32.
+            and (weight.shape[1] % 8 == 0 or weight.shape[1] >= 128)
             and values.numel() // weight.shape[1] >= 256):
         device = values.device
         supported = _LEARNER_BF16_DEVICES.get(device)
@@ -650,8 +654,16 @@ def learner_linear(values, weight, bias=None):
     weights across a replica refresh or optimizer step.
     """
     if _learner_bf16_eligible(values, weight):
+        padding = (-weight.shape[1]) % 8
         with torch.autocast(device_type="cuda", dtype=torch.bfloat16, cache_enabled=False):
-            result = torch.nn.functional.linear(values, weight, bias).float()
+            if padding:
+                # Pad after conversion to reduce temporary bytes. Zero
+                # columns contribute no parameter or activation gradient.
+                aligned_values = torch.nn.functional.pad(values.to(torch.bfloat16), (0, padding))
+                aligned_weight = torch.nn.functional.pad(weight.to(torch.bfloat16), (0, padding))
+                result = torch.nn.functional.linear(aligned_values, aligned_weight, bias).float()
+            else:
+                result = torch.nn.functional.linear(values, weight, bias).float()
         record_kernel_dispatch("bf16_linear", values.device)
         return result
     return torch.nn.functional.linear(values, weight, bias)
