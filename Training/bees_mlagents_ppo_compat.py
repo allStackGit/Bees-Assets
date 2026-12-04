@@ -831,6 +831,19 @@ def _structured_training_slot_limits(
             )
         weapon_presence_indices.append(np.asarray(indices, dtype=np.int64))
 
+    # Presence tests need only a small subset of the 7,743-float observation.
+    # Ragged group rows can be projected directly, instead of first copying a
+    # dense batch of repeated full observations just to read these columns.
+    columns = np.unique(np.concatenate([
+        *presence_indices.values(), *weapon_presence_indices,
+    ]))
+    projected_presence = {
+        name: np.searchsorted(columns, indices)
+        for name, indices in presence_indices.items()
+    }
+    projected_weapons = [
+        np.searchsorted(columns, indices) for indices in weapon_presence_indices
+    ]
     highest = {name: 0 for name in families}
     entity_weapon_highest = 0
 
@@ -838,19 +851,22 @@ def _structured_training_slot_limits(
         return (entity_weapon_highest == ENTITY_WEAPON_COUNT and
                 all(highest[name] == count for name, (_, count, _) in families.items()))
 
-    def scan(values):
+    def scan(values, *, projected=False):
         nonlocal entity_weapon_highest
         if saturated():
             return
+        width = len(columns) if projected else BEES_OBSERVATION_SIZE
         candidate = np.asarray(values, dtype=np.float32)
         if candidate.ndim == 1:
-            if candidate.shape[0] != BEES_OBSERVATION_SIZE:
+            if candidate.shape[0] != width:
                 return
             candidate = candidate.reshape(1, -1)
-        if candidate.ndim != 2 or candidate.shape[1] != BEES_OBSERVATION_SIZE:
+        if candidate.ndim != 2 or candidate.shape[1] != width:
             return
 
-        for name, indices in presence_indices.items():
+        indices_by_family = projected_presence if projected else presence_indices
+        weapon_indices = projected_weapons if projected else weapon_presence_indices
+        for name, indices in indices_by_family.items():
             if highest[name] == len(indices):
                 continue
             # A prefix already known to be occupied cannot increase the
@@ -869,7 +885,7 @@ def _structured_training_slot_limits(
                 )
 
         for weapon_index in range(ENTITY_WEAPON_COUNT - 1, entity_weapon_highest - 1, -1):
-            presence = candidate[:, weapon_presence_indices[weapon_index]]
+            presence = candidate[:, weapon_indices[weapon_index]]
             if np.any(np.isfinite(presence) & (presence > 0.0)):
                 entity_weapon_highest = weapon_index + 1
                 break
@@ -901,16 +917,32 @@ def _structured_training_slot_limits(
             # Ragged caches still need every occupied group position, but
             # stop once all prefix limits have reached their legal maxima.
             group_field = batch[GroupObsUtil.get_name_at(0)]
+            # Every row retained by the AgentBuffer has a stable identity.
+            # An observation already scanned as focal or as another member
+            # cannot increase any occupied prefix.
+            seen = {id(row) for row in ObsUtil.from_buffer(batch, 1)[0]
+                    if isinstance(row, np.ndarray)}
             group_chunk = []
             for group_entry in group_field:
                 if saturated():
                     break
-                group_chunk.extend(group_entry)
-                while len(group_chunk) >= 128 and not saturated():
-                    scan(group_chunk[:128])
-                    del group_chunk[:128]
+                for row in group_entry:
+                    if isinstance(row, np.ndarray):
+                        identity = id(row)
+                        if identity in seen:
+                            continue
+                        seen.add(identity)
+                    array = np.asarray(row, dtype=np.float32)
+                    if array.shape != (BEES_OBSERVATION_SIZE,):
+                        continue
+                    group_chunk.append(array[columns])
+                    if len(group_chunk) == 128:
+                        scan(group_chunk, projected=True)
+                        group_chunk.clear()
+                        if saturated():
+                            break
             if group_chunk and not saturated():
-                scan(group_chunk)
+                scan(group_chunk, projected=True)
 
     def add_extra(value):
         if isinstance(value, (list, tuple)):
@@ -1935,7 +1967,7 @@ def _poca_group_obs_tensors_from_buffer(
 
 
 def _evaluate_poca_trajectory_batch(
-    trainer, merged, trajectories, current_observations_cpu
+    trainer, merged, trajectories, current_observations_cpu, normalized_device_inputs=None
 ):
     """Evaluate feed-forward POCA value, baseline and bootstrap targets in batches."""
 
@@ -1943,6 +1975,7 @@ def _evaluate_poca_trajectory_batch(
     from mlagents.trainers.torch_entities.agent_action import AgentAction
     from mlagents.trainers.torch_entities.utils import ModelUtils
     from mlagents.trainers.trajectory import GroupObsUtil, ObsUtil
+    from bees_hub_live_metrics import learner_gpu_priority
     from bees_mlagents_structured_policy import (
         reset_training_slot_limits,
         set_training_slot_limits,
@@ -1961,23 +1994,33 @@ def _evaluate_poca_trajectory_batch(
         trainer.policy,
         merged,
         extra_observations=[
-            trajectory.next_obs
+            trajectory.next_obs if factorized_poca else
+            (trajectory.next_obs, trajectory.next_group_obs)
             for trajectory in trajectories
         ],
         include_group_observations=not factorized_poca,
         current_observations_cpu=current_observations_cpu,
     )
+    # CPU-only preparation must not hold the inference/optimizer GPU lock.
+    current_counts = _poca_groupmate_counts(
+        trainer.policy, merged, merged.num_experiences,
+    )
+    current_valid_rows = _poca_groupmate_valid_row_indices(current_counts)
+    with learner_stage("trajectory.bootstrap_observations"):
+        next_cpu = [
+            _poca_bounded_observation_tensor(field, spec.shape)
+            for field, spec in zip(ObsUtil.from_buffer(next_buffer, n_obs),
+                                   trainer.policy.behavior_spec.observation_specs)
+        ]
+    next_counts = _poca_groupmate_counts(
+        trainer.policy, next_buffer, next_buffer.num_experiences,
+    )
+    next_valid_rows = _poca_groupmate_valid_row_indices(next_counts)
     slot_token = set_training_slot_limits(slot_limits)
     try:
-        with torch.no_grad():
+        with learner_gpu_priority(), torch.no_grad():
             from mlagents.torch_utils import default_device
-            current_counts = _poca_groupmate_counts(
-                trainer.policy, merged, merged.num_experiences,
-            )
             groupmate_actions = AgentAction.group_from_buffer(merged)
-            current_valid_rows = (
-                _poca_groupmate_valid_row_indices(current_counts)
-            )
             _POCA_GROUP_BATCH_STATE.valid_rows = current_valid_rows
             _POCA_GROUP_BATCH_STATE.encoded_cache = {}
             with learner_stage("trajectory.dual_device_values"):
@@ -1988,7 +2031,13 @@ def _evaluate_poca_trajectory_batch(
                 value_estimates, baseline_estimates = shared_values
             else:
                 with learner_stage("trajectory.current_observations"):
-                    current_obs = [current_observations_cpu.to(device=default_device())]
+                    device = default_device()
+                    # The actor and critic normalizers read the same focal
+                    # tensor. Reuse its existing device copy when available.
+                    current = (normalized_device_inputs or {}).get((device, torch.float32))
+                    if current is None:
+                        current = current_observations_cpu.to(device=device)
+                    current_obs = [current]
                     groupmate_obs = _poca_group_obs_tensors_from_buffer(
                         trainer.policy, merged, current_counts, current_obs[0].device,
                         factorized=factorized_poca)
@@ -2007,18 +2056,6 @@ def _evaluate_poca_trajectory_batch(
                         sequence_length=merged.num_experiences,
                     )
 
-            with learner_stage("trajectory.bootstrap_observations"):
-                next_cpu = [
-                    _poca_bounded_observation_tensor(field,spec.shape)
-                    for field,spec in zip(ObsUtil.from_buffer(next_buffer,n_obs),
-                                         trainer.policy.behavior_spec.observation_specs)
-                ]
-            next_counts = _poca_groupmate_counts(
-                trainer.policy, next_buffer, next_buffer.num_experiences,
-            )
-            next_valid_rows = (
-                _poca_groupmate_valid_row_indices(next_counts)
-            )
             _POCA_GROUP_BATCH_STATE.valid_rows = next_valid_rows
             _POCA_GROUP_BATCH_STATE.encoded_cache = {}
             with learner_stage("trajectory.critic_bootstrap"):
@@ -2175,6 +2212,7 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
 
     batch_started = time.perf_counter()
     prepare_started = batch_started
+    normalization_inputs = {}
     with learner_stage("trajectory.merge_and_normalize"):
         merged = _merge_agent_buffers(buffers)
         with learner_stage("trajectory.observations.copy"):
@@ -2198,7 +2236,6 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
                     trainer.optimizer.critic.network_body
                     .observation_encoder.vector_input
                 )
-                normalization_inputs = {}
                 for vector, stage in (
                     (actor_vector, "trajectory.normalization.actor"),
                     (critic_vector, "trajectory.normalization.critic"),
@@ -2214,18 +2251,19 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
                                 )
                             values = normalization_inputs[key]
                         vector.update_normalization(values)
-                normalization_inputs.clear()
                 del values
     prepare_seconds = time.perf_counter() - prepare_started
 
     evaluate_started = time.perf_counter()
-    with learner_gpu_priority(), learner_stage("trajectory.value_evaluation"):
+    with learner_stage("trajectory.value_evaluation"):
         values, baselines, next_values = _evaluate_poca_trajectory_batch(
             trainer,
             merged,
             trajectories,
             current_observations_cpu,
+            normalization_inputs,
         )
+    normalization_inputs.clear()
     evaluate_seconds = time.perf_counter() - evaluate_started
 
     complete_started = time.perf_counter()
