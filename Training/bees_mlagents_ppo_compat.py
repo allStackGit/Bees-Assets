@@ -7918,11 +7918,17 @@ def _poca_optimizer_step(optimizer, *, graph_eligible: bool = False) -> None:
         return
 
     migrate_step_state()
-    signature = tuple(
-        (
+    group_indices = {id(parameter): index
+                     for index, group in enumerate(optimizer.param_groups)
+                     for parameter in group["params"]}
+
+    def parameter_signature(parameter):
+        return (
             id(parameter),
+            group_indices[id(parameter)],
             int(parameter.data_ptr()),
             tuple(parameter.shape),
+            tuple(parameter.stride()),
             str(parameter.dtype),
             # Checkpoint restoration or optimizer-state migration must not
             # leave a replay writing to an obsolete moment/step tensor.
@@ -7930,8 +7936,8 @@ def _poca_optimizer_step(optimizer, *, graph_eligible: bool = False) -> None:
                   for name,value in sorted(optimizer.state[parameter].items())
                   if torch.is_tensor(value)),
         )
-        for parameter in parameters
-    )
+
+    signature = tuple(parameter_signature(parameter) for parameter in parameters)
     learning_rates = tuple(
         (float(group["lr"]), tuple(group["betas"]), float(group["eps"]),
          float(group["weight_decay"]), bool(group.get("amsgrad", False)),
@@ -7965,9 +7971,27 @@ def _poca_optimizer_step(optimizer, *, graph_eligible: bool = False) -> None:
         )
         return
 
-    # A sparse batch can change which parameters receive gradients. Never
-    # repeatedly capture changing layouts. Observe the same active set and
-    # optimizer storage on consecutive minibatches before spending capture time.
+    # A sparse batch can temporarily change Adam's active set. Keep one
+    # existing graph when all its captured parameters, optimizer storage
+    # and group hyperparameters remain valid. The current step is eager;
+    # a later matching active set can reuse the graph. Do not create
+    # additional private pools for alternating active sets.
+    if state["graph"] is not None and state["learning_rates"] == learning_rates:
+        live_parameters = {id(parameter): parameter for parameter in trainable}
+        if all(
+            entry[0] in live_parameters
+            and optimizer.state.get(live_parameters[entry[0]])
+            and parameter_signature(live_parameters[entry[0]]) == entry
+            for entry in state["signature"]
+        ):
+            optimizer.step()
+            _POCA_TIMING_STATE.graph_layout_skips = int(
+                getattr(_POCA_TIMING_STATE, "graph_layout_skips", 0)
+            ) + 1
+            return
+
+    # Observe the same active set and optimizer storage on consecutive
+    # minibatches before spending capture time.
     candidate = (signature, learning_rates)
     if state.get("candidate") != candidate:
         eager_step_and_invalidate()
