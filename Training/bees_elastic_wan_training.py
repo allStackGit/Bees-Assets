@@ -795,6 +795,9 @@ class ElasticWanBroker(base.WanActorBroker):
                 "actor_instance_id": actor_instance_id,
                 "registered_at": now,
                 "last_seen": now,
+                "execution_profile": (previous.get("execution_profile")
+                    if previous is not None and previous.get("actor_instance_id")==actor_instance_id
+                    else None),
             }
             if actor_key is not None:
                 self._claims.pop(actor_key, None)
@@ -857,6 +860,8 @@ class ElasticWanBroker(base.WanActorBroker):
                 "policy_versions": self._policy_versions_locked(),
                 "registered_actors": sorted(active),
                 "registered_env_counts": {str(actor): count for actor,count in active.items()},
+                "registered_execution_profiles": {str(actor):self._registrations[actor].get("execution_profile")
+                                                  for actor in active},
                 "remote_envs": sum(active.values()),
                 "local_envs": self.local_envs,
                 "trainer_step": int(self._trainer_step),
@@ -972,8 +977,16 @@ class ElasticWanBroker(base.WanActorBroker):
         with self._condition:
             self._active_snapshot_locked()
             self._validate_dynamic_owner_locked(actor_id, payload)
+            super().acknowledge_reset(payload)
+            profile=payload.get("execution_profile")
+            if profile is not None:
+                if (not isinstance(profile,list) or len(profile)!=3
+                        or any(type(value) is not int for value in profile)
+                        or not 1<=profile[0]<=65536 or not 1<=profile[1]<=4
+                        or not 0<=profile[2]<=4000):
+                    raise ValueError("Invalid actor execution profile")
+                self._registrations[actor_id]["execution_profile"]=tuple(profile)
             self._registrations[actor_id]["last_seen"] = time.monotonic()
-        super().acknowledge_reset(payload)
 
     def _policy_lag_locked(self, supplied: Any) -> int:
         expected = self._policy_versions_locked()
@@ -1673,6 +1686,8 @@ class ElasticWanBroker(base.WanActorBroker):
                 policy_cycle=self._policy_cycle,
                 topology_epoch=self._topology_epoch,
                 registered_env_counts={str(actor):count for actor,count in active.items()},
+                registered_execution_profiles={str(actor):self._registrations.get(actor,{}).get("execution_profile")
+                                               for actor in active},
                 accepted_learning_and_other_steps_total=sum(self._accepted_steps_by_team.values()),
                 accepted_stale_steps_total=self._accepted_stale_steps,
                 consumed_stale_steps_total=self._consumed_stale_steps,
