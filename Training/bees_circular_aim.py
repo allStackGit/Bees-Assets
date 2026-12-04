@@ -62,3 +62,87 @@ class CircularAimDistribution:
 
     def exported_model_output(self):
         return self.sample()
+
+
+class CircularWeaponAimHead(torch.nn.Module):
+    """Shared weapon head: angle location, precision and independent retain/change logits.
+
+    Gate indices are 0=retain, 1=change. The caller must mask change for
+    nonexistent weapon slots. A retained angle has no likelihood contribution.
+    """
+
+    def __init__(self, input_size):
+        super().__init__()
+        self.location = torch.nn.Linear(input_size, 1)
+        self.concentration_logits = torch.nn.Linear(input_size, 1)
+        self.change_logits = torch.nn.Linear(input_size, 2)
+        for layer in (self.location, self.concentration_logits, self.change_logits):
+            torch.nn.init.kaiming_normal_(layer.weight, nonlinearity="linear")
+            with torch.no_grad():
+                layer.weight.mul_(0.1)
+                layer.bias.zero_()
+
+    def forward(self, features):
+        return (CircularAimDistribution(self.location(features).squeeze(-1),
+                                        self.concentration_logits(features).squeeze(-1)),
+                self.change_logits(features))
+
+
+class MixedAimContinuousDistribution:
+    """Continuous ML-Agents distribution surface for move, angle and communication.
+
+    The separate categorical retain/change branches are handled by the action
+    model. Keep angle density and entropy per dimension available for PPO's
+    weapon activity and retain/change masking; never apply Gaussian formulas to
+    the angle channels.
+    """
+
+    def __init__(self, movement, aim, communication):
+        self.movement = movement
+        self.aim = aim
+        self.communication = communication
+        self.aim_start = movement.mean.shape[-1]
+        self.aim_end = self.aim_start + aim.location.shape[-1]
+
+    def sample(self):
+        return torch.cat((self.movement.sample(), self.aim.sample(),
+                          self.communication.sample()), dim=-1)
+
+    def deterministic_sample(self):
+        return torch.cat((self.movement.deterministic_sample(),
+                          self.aim.deterministic_sample(),
+                          self.communication.deterministic_sample()), dim=-1)
+
+    def log_prob(self, value):
+        return torch.cat((self.movement.log_prob(value[..., :self.aim_start]),
+                          self.aim.log_prob(value[..., self.aim_start:self.aim_end]),
+                          self.communication.log_prob(value[..., self.aim_end:])), dim=-1)
+
+    def entropy_per_dimension(self):
+        def gaussian_entropy(dist):
+            return 0.5 * torch.log(2.0 * math.pi * math.e * dist.std.square() + 1.0e-7)
+
+        return torch.cat((gaussian_entropy(self.movement), self.aim.entropy_per_angle(),
+                          gaussian_entropy(self.communication)), dim=-1)
+
+    def entropy(self):
+        return self.entropy_per_dimension().mean(dim=-1, keepdim=True)
+
+    def exported_model_output(self):
+        return torch.cat((self.movement.exported_model_output(),
+                          self.aim.exported_model_output(),
+                          self.communication.exported_model_output()), dim=-1)
+
+
+def conditional_aim_statistics(angle_distribution, sampled_angle, change_action, change_logits):
+    """Return angle log density and entropy for the independent change gate.
+
+    Mask the angle's sampled log density when the gate selects retain. Its
+    conditional entropy is weighted by P(change), not the sampled gate, so
+    the entropy gradient also reaches the gate. The categorical gate's own
+    likelihood and entropy are separate and must still be included by PPO.
+    """
+    active = change_action.to(dtype=angle_distribution.location.dtype)
+    p_change = torch.softmax(change_logits, dim=-1)[..., 1]
+    return (angle_distribution.log_prob(sampled_angle) * active,
+            angle_distribution.entropy_per_angle() * p_change)
