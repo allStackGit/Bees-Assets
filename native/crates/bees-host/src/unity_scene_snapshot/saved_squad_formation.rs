@@ -40,6 +40,10 @@ pub struct NativeSavedSquadFormation {
     /// clear space near its intended starting point.
     #[serde(default, skip_serializing_if = "is_false")]
     pub seek_clear_deployment: bool,
+    /// Newly edited layouts use the actual ship hulls. Old saved and
+    /// recorded layouts retain their original clearance behavior.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub exact_hull_clearance: bool,
 }
 
 impl NativeSavedSquadFormation {
@@ -47,7 +51,7 @@ impl NativeSavedSquadFormation {
         Self {
             kind: NativeSquadFormationKind::Authored, max_width: 5,
             clockwise_quarters: 0, mirrored: false, translation: [0, 0],
-            seek_clear_deployment: false,
+            seek_clear_deployment: false, exact_hull_clearance: false,
         }
     }
 
@@ -298,6 +302,7 @@ impl NativePhysicalScene {
         let mut targets: HashMap<i64, Vec2> = HashMap::new();
         let mut offsets: HashMap<i64, Vec2> = HashMap::new();
         let mut family_owners = HashMap::new();
+        let mut exact_members = HashSet::new();
         let mut changed_squads = 0;
         let obstacles = if settings.iter().any(|entry|
             entry.formation.is_some_and(|form| form.seek_clear_deployment))
@@ -427,6 +432,9 @@ impl NativePhysicalScene {
                         return Err(invalid("formation moves a physical ship through two owners"));
                     }
                     family_owners.insert(family_id, id);
+                    if formation.exact_hull_clearance {
+                        exact_members.insert(family_id);
+                    }
                 }
                 if !authored || custom.is_some() { offsets.insert(id, offset); }
             }
@@ -441,25 +449,52 @@ impl NativePhysicalScene {
             changed_squads += 1;
         }
         if targets.is_empty() { return Ok(0); }
-        // All owner changes are checked before any source scene mutation.
-        // Compare final AABBs, not just squad centers: mixed original hulls
-        // have different collider dimensions and may not fit the Unity grid.
+        // Build final collider poses once per route, and only for saves
+        // that use real hull clearance. Mixed old/new pairs use the exact
+        // contact check whenever either member carries a new edit.
+        let mut hulls = HashMap::new();
+        if !exact_members.is_empty() {
+            for entity in &self.entities {
+                let NativeAuthoredEntity::Ship(ship) = entity else { continue };
+                if ship.vitals.is_dead() { continue; }
+                let mut motion = ship.motion.clone();
+                if let Some(&position) = targets.get(&ship.entity_id) { motion.position = position; }
+                let asset = assets.ship_catalog().by_type(ship.ship_type)
+                    .ok_or(NativeSnapshotError::InvalidShip(ship.entity_id))?;
+                let hull = asset.spawn_physics_body(ship.entity_id, motion)
+                    .map_err(|_| NativeSnapshotError::InvalidShip(ship.entity_id))?;
+                hulls.insert(ship.entity_id, hull);
+            }
+        }
         for entity in &self.entities {
             let NativeAuthoredEntity::Ship(ship) = entity else { continue };
             let Some(&destination) = targets.get(&ship.entity_id) else { continue };
             let half_width = ship.game_movement.half_width.max(1.0);
             let half_height = ship.game_movement.half_height.max(1.0);
-            if !self.campaign_position_allowed(
-                ship.motion.position, destination, half_width.max(half_height),
-            ) {
+            let exact = exact_members.contains(&ship.entity_id);
+            let original = ship.motion.position;
+            let in_bounds = if exact && !ship.vitals.is_dead() {
+                hulls.get(&ship.entity_id).and_then(|hull| hull.primary_bounds()).is_some_and(|hull| {
+                    let authored_on_map = original.x >= self.bounds.min.x && original.x <= self.bounds.max.x &&
+                        original.y >= self.bounds.min.y && original.y <= self.bounds.max.y;
+                    !authored_on_map || (hull.min.x >= self.bounds.min.x && hull.max.x <= self.bounds.max.x &&
+                        hull.min.y >= self.bounds.min.y && hull.max.y <= self.bounds.max.y)
+                })
+            } else {
+                self.campaign_position_allowed(original, destination, half_width.max(half_height))
+            };
+            if !in_bounds {
                 return Err(invalid("formation places a fleet hull outside the authored Level"));
             }
             let family = family_owners.get(&ship.entity_id);
             if self.entities.iter().any(|other| match other {
                 NativeAuthoredEntity::Ship(peer) if peer.entity_id != ship.entity_id &&
                     (family.is_none() || family != family_owners.get(&peer.entity_id)) => {
-                    let peer_pos = targets.get(&peer.entity_id)
-                        .copied().unwrap_or(peer.motion.position);
+                    if exact || exact_members.contains(&peer.entity_id) {
+                        return hulls.get(&ship.entity_id).zip(hulls.get(&peer.entity_id))
+                            .is_some_and(|(left, right)| left.primary_overlaps_ship(right));
+                    }
+                    let peer_pos = targets.get(&peer.entity_id).copied().unwrap_or(peer.motion.position);
                     overlaps_formation_hull(destination, Vec2::new(half_width, half_height),
                         peer_pos, Vec2::new(
                             peer.game_movement.half_width.max(1.0),

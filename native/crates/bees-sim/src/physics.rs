@@ -653,6 +653,21 @@ impl ShipBody {
         if self.active { self.collider.bounds } else { None }
     }
 
+    /// Exact primary-hull contact at the current poses, independent of
+    /// contact history and any healing, warp or selection triggers.
+    pub fn primary_overlaps_ship(&self, other: &Self) -> bool {
+        if !self.active || !other.active { return false; }
+        let left_pose = Pose { position: self.motion.position, rotation_degrees: self.motion.rotation_degrees };
+        let right_pose = Pose { position: other.motion.position, rotation_degrees: other.motion.rotation_degrees };
+        if other.collider.cached_pose == Some(right_pose) {
+            self.collider.overlaps_at_pose(&other.collider, left_pose)
+        } else {
+            let mut collider = other.collider.clone();
+            collider.update(right_pose);
+            self.collider.overlaps_at_pose(&collider, left_pose)
+        }
+    }
+
     /// Beehive.HealCollider must be provided by the real ship asset.
     /// The child trigger follows the same transform as its owner.
     pub fn set_healing_zone(

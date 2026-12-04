@@ -7449,7 +7449,7 @@ fn parse_squad_formation_setting(value: &str) -> io::Result<NativeSavedSquadForm
     };
     let formation = NativeSavedSquadFormation {
         kind, max_width, clockwise_quarters, mirrored, translation,
-        seek_clear_deployment: false,
+        seek_clear_deployment: false, exact_hull_clearance: false,
     };
     if !formation.is_valid() {
         return Err(invalid("formation width must be 1..32"));
@@ -7479,6 +7479,9 @@ fn run_set_saved_squad_tactics(
     }
     let prior_formation = prior.as_ref().and_then(|saved| saved.formation);
     if entry.formation.is_none() { entry.formation = prior_formation; }
+    if let Some(formation) = &mut entry.formation {
+        formation.exact_hull_clearance = prior_formation.is_some_and(|prior| prior.exact_hull_clearance);
+    }
     if entry.formation.is_some_and(|form| !form.is_valid()) || !entry.placements_valid() {
         return Err(invalid("invalid saved squad formation or FleetShip placements").into());
     }
@@ -7507,6 +7510,9 @@ fn run_set_saved_squad_tactics(
     let geometry_changed = entry.formation.unwrap_or_else(NativeSavedSquadFormation::authored) !=
         prior_formation.unwrap_or_else(NativeSavedSquadFormation::authored) ||
         merged.as_slice() != prior_placements;
+    if geometry_changed {
+        entry.formation.get_or_insert_with(NativeSavedSquadFormation::authored).exact_hull_clearance = true;
+    }
     entry.placements = Some(merged);
     if !entry.placements_valid() {
         return Err(invalid("invalid merged FleetShip placements").into());
