@@ -19,8 +19,10 @@ from bees_log_categories import log_category
 
 import os
 import queue
+import threading
 import time
 import weakref
+from collections import deque
 from typing import Any, Dict, List, Optional
 
 import bees_elastic_wan_training as elastic
@@ -175,6 +177,7 @@ class ZeroLocalElasticWanEnvManagerMixin(elastic.ElasticWanEnvManagerMixin):
         self._bees_wan_timeout = max(1.0, float(run_options.env_settings.timeout_wait))
         self._bees_wan_initial_reset = False
         self._bees_abandoned_reservations = queue.SimpleQueue()
+        self._bees_ghost_steps = queue.SimpleQueue()
         self._bees_wan_broker = IsolatedElasticWanBroker(
             options,
             run_options,
@@ -370,10 +373,9 @@ class ZeroLocalElasticWanEnvManagerMixin(elastic.ElasticWanEnvManagerMixin):
         for batch in batches:
             # Ghost data was filtered at the remote worker. Preserve the
             # GhostTrainer snapshot schedule without shipping opponent observations.
-            self._bees_pending_ghost_steps = (
-                getattr(self, "_bees_pending_ghost_steps", 0)
-                + int(batch.get("ghost_steps", 0))
-            )
+            ghost_steps = int(batch.get("ghost_steps", 0))
+            if ghost_steps:
+                self._bees_ghost_steps.put(ghost_steps)
             for trajectory in batch["trajectories"]:
                 manager = self.agent_managers.get(trajectory.behavior_id)
                 if manager is None:
@@ -555,6 +557,7 @@ def install_elastic_wan_env_manager(
     import mlagents.trainers.learn as learn
     from mlagents.trainers.agent_processor import AgentManagerQueue
     from mlagents.trainers.env_manager import EnvManager
+    from mlagents.trainers.ghost.trainer import GhostTrainer
     from mlagents.trainers.trainer_controller import TrainerController
 
     actual = mlagents.trainers.__version__
@@ -567,10 +570,43 @@ def install_elastic_wan_env_manager(
     original_manager = learn.SubprocessEnvManager
     original_advance = TrainerController.advance
     original_queue_get_nowait = AgentManagerQueue.get_nowait
-    # The self-play trainer, not the broker's asynchronously published team
-    # assignment, determines whether an outer-queue trajectory is discarded.
-    # Capture the decision on the same learner thread before each advance.
-    ghost_learning_queues: Dict[int, Optional[int]] = {}
+    original_queue_qsize = AgentManagerQueue.qsize
+    original_ghost_advance = GhostTrainer.advance
+    # This installation owns one learner environment manager. GhostTrainer
+    # runs on its own thread when threaded=True, so only that thread may
+    # decide which team receives data and mutate ghost_step.
+    manager = None
+    ghost_context = threading.local()
+    published_team = None
+
+    def apply_ghost_steps(trainer, env_manager):
+        while True:
+            try:
+                trainer.ghost_step += env_manager._bees_ghost_steps.get_nowait()
+            except queue.Empty:
+                break
+
+    def ghost_advance(trainer):
+        nonlocal published_team
+        if manager is None:
+            return original_ghost_advance(trainer)
+        team = trainer._learning_team
+        broker = manager._bees_wan_broker
+        if team in (0, 1) and team != published_team:
+            broker.observe_learning_team(team)
+            published_team = team
+        apply_ghost_steps(trainer, manager)
+        ghost_context.queues = {id(q): team for q in trainer.trajectory_queues}
+        ghost_context.cohorts = {}
+        try:
+            return original_ghost_advance(trainer)
+        finally:
+            ghost_context.queues = {}
+            ghost_context.cohorts = {}
+            team = trainer._learning_team
+            if team in (0, 1) and team != published_team:
+                broker.observe_learning_team(team)
+                published_team = team
 
     if threaded_mode:
         def disposition(queue_self, item):
@@ -578,13 +614,29 @@ def install_elastic_wan_env_manager(
             # inner unsuffixed PPO queue represents useful learning data.
             delivered = queue_self.behavior_id != item.trajectory.behavior_id
             ghost = False
-            if not delivered and id(queue_self) in ghost_learning_queues:
+            queues = getattr(ghost_context, "queues", {})
+            if not delivered and id(queue_self) in queues:
                 team = item.trajectory.behavior_id.partition("?team=")[2]
-                learning_team = ghost_learning_queues[id(queue_self)]
+                learning_team = queues[id(queue_self)]
                 ghost = team in ("0", "1") and int(team) != learning_team
             return delivered, ghost
 
         def version_checked_get_nowait(queue_self: Any) -> Any:
+            cohort = getattr(ghost_context, "cohorts", {}).get(id(queue_self))
+            if cohort is not None:
+                # Stock GhostTrainer iterates exactly the qsize snapshot taken
+                # on this thread. Never prefetch beyond that snapshot.
+                while not cohort["ready"]:
+                    if cohort["remaining"] <= 0:
+                        raise AgentManagerQueue.Empty("Ghost trajectory snapshot exhausted.")
+                    items, removed = version_checked_drain(
+                        queue_self, cohort["remaining"], float("inf"), outer=True,
+                    )
+                    cohort["remaining"] -= removed
+                    if not removed:
+                        raise AgentManagerQueue.Empty("Ghost trajectory snapshot exhausted.")
+                    cohort["ready"].extend(items)
+                return cohort["ready"].popleft()
             while True:
                 item = original_queue_get_nowait(queue_self)
                 if not isinstance(item, _VersionedTrajectory):
@@ -593,7 +645,7 @@ def install_elastic_wan_env_manager(
                 if item.consume(delivered=delivered, ghost=ghost):
                     return item
 
-        def version_checked_drain(queue_self, maximum, experience_budget):
+        def version_checked_drain(queue_self, maximum, experience_budget, *, outer=False):
             # Remove only the bounded cohort this consumer will actually stage.
             # The broker remains the sole authority for freshness and accounting.
             candidates = []
@@ -611,7 +663,7 @@ def install_elastic_wan_env_manager(
             grouped = {}
             for index, item in enumerate(candidates):
                 if isinstance(item, _VersionedTrajectory):
-                    delivered, ghost = disposition(queue_self, item)
+                    delivered, ghost = disposition(queue_self, item) if outer else (True, False)
                     grouped.setdefault(item.broker, []).append((index, item, delivered, ghost))
             for owner, records in grouped.items():
                 lags = owner.consume_versioned_trajectories([
@@ -624,11 +676,22 @@ def install_elastic_wan_env_manager(
                     accepted[index] = item.apply_consumption(lag, delivered=delivered, ghost=ghost)
             return [item for item, keep in zip(candidates, accepted) if keep], len(candidates)
 
+        def version_checked_qsize(queue_self):
+            size = original_queue_qsize(queue_self)
+            if id(queue_self) in getattr(ghost_context, "queues", {}):
+                ghost_context.cohorts[id(queue_self)] = {
+                    "remaining": size, "ready": deque(),
+                }
+            return size
+
         AgentManagerQueue.get_nowait = version_checked_get_nowait
+        AgentManagerQueue.qsize = version_checked_qsize
         AgentManagerQueue._bees_drain_trajectories = version_checked_drain
+        GhostTrainer.advance = ghost_advance
 
     class ZeroLocalElasticWanEnvManager(ZeroLocalElasticWanEnvManagerMixin, EnvManager):
         def __init__(self, env_factory: Any, run_options: Any, n_env: int = 1):
+            nonlocal manager
             effective_n_env = 0 if force_zero_local else n_env
             self._bees_elastic_initialize(
                 options,
@@ -639,6 +702,7 @@ def install_elastic_wan_env_manager(
                 threaded_mode=threaded_mode,
                 max_policy_lag=max_policy_lag,
             )
+            manager = self
 
     def monitored_advance(controller: Any, env_manager: Any) -> int:
         from bees_mlagents_ppo_compat import poca_update_busy_seconds_total
@@ -647,41 +711,21 @@ def install_elastic_wan_env_manager(
         broker = getattr(env_manager, "_bees_wan_broker", None)
         if broker is not None and threaded_mode:
             env_manager._release_abandoned_reservations()
-            ghost_learning_queues.clear()
-            for trainer in controller.trainers.values():
-                if hasattr(trainer, "_learning_team"):
-                    ghost_learning_queues.update({
-                        id(q): trainer._learning_team for q in trainer.trajectory_queues
-                    })
+        # Threaded policy publications are counted by their broker owner.
+        # The controller only needs a starting epoch in synchronous mode.
         starting_policy_epoch = (
-            broker.policy_publication_epoch() if broker is not None else 0
+            broker.policy_publication_epoch() if broker is not None and not threaded_mode else 0
         )
-        if broker is not None and threaded_mode:
-            for trainer in controller.trainers.values():
-                if hasattr(trainer, "_learning_team"):
-                    broker.observe_learning_team(trainer._learning_team)
-                    break
-        pending_ghost = int(getattr(env_manager, "_bees_pending_ghost_steps", 0))
-        if pending_ghost:
+        if not threaded_mode:
             ghost_trainers = [
                 trainer for trainer in controller.trainers.values()
                 if hasattr(trainer, "ghost_step")
             ]
-            if len(ghost_trainers) != 1:
-                raise RuntimeError("Cannot apply ghost-step metadata without one self-play trainer")
-            ghost_trainers[0].ghost_step += pending_ghost
-            env_manager._bees_pending_ghost_steps = 0
+            if len(ghost_trainers) == 1:
+                apply_ghost_steps(ghost_trainers[0], env_manager)
         result = original_advance(controller, env_manager)
         if broker is not None and threaded_mode:
             env_manager._release_abandoned_reservations()
-        # GhostTrainer can switch teams inside advance, including without a
-        # new policy publication. Publish the new assignment immediately.
-        learning_team = None
-        if broker is not None and threaded_mode:
-            for trainer in controller.trainers.values():
-                if hasattr(trainer, "_learning_team"):
-                    learning_team = trainer._learning_team
-                    break
         if broker is not None:
             steps = []
             ghost_discarded = 0
@@ -722,7 +766,7 @@ def install_elastic_wan_env_manager(
                 "poca_staged_experiences": poca_staged,
                 "poca_update_buffer_experiences": poca_buffer,
                 "ppo_updates_in_flight": updates_in_flight,
-            },learning_team)
+            })
         return result
 
     learn.SubprocessEnvManager = ZeroLocalElasticWanEnvManager
@@ -731,11 +775,18 @@ def install_elastic_wan_env_manager(
         original_manager,
         original_advance,
         original_queue_get_nowait if threaded_mode else None,
+        original_queue_qsize if threaded_mode else None,
+        original_ghost_advance if threaded_mode else None,
     )
 
 
 def restore_elastic_wan_env_manager(patch: Optional[elastic.ElasticWanPatch]) -> None:
     if patch is not None and patch.agent_queue_get_nowait is not None:
         from mlagents.trainers.agent_processor import AgentManagerQueue
+        from mlagents.trainers.ghost.trainer import GhostTrainer
         del AgentManagerQueue._bees_drain_trajectories
+        if patch.agent_queue_qsize is not None:
+            AgentManagerQueue.qsize = patch.agent_queue_qsize
+        if patch.ghost_trainer_advance is not None:
+            GhostTrainer.advance = patch.ghost_trainer_advance
     elastic.restore_elastic_wan_env_manager(patch)

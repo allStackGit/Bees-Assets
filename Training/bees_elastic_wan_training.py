@@ -1822,6 +1822,8 @@ class ElasticWanPatch:
     env_manager_class: Any
     trainer_controller_advance: Any
     agent_queue_get_nowait: Any = None
+    agent_queue_qsize: Any = None
+    ghost_trainer_advance: Any = None
 
 
 class ElasticWanEnvManagerMixin:

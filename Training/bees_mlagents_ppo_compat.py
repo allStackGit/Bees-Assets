@@ -6991,8 +6991,32 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             nonlocal pending_experiences
             if not pending:
                 return
+            # Staging already released each remote reservation. Revalidate
+            # the entire value-inference cohort with one broker transaction,
+            # including stale-disposal accounting, just before it is used.
             cohorts = {}
-            current = [record for record in pending if still_current(record[0], cohorts)]
+            accepted = [True] * len(pending)
+            grouped = {}
+            for index, (trajectory, _) in enumerate(pending):
+                request = getattr(trajectory, "consumption_request", None)
+                if callable(request):
+                    grouped.setdefault(trajectory.broker, []).append((index, trajectory))
+                else:
+                    accepted[index] = still_current(trajectory, cohorts)
+            for owner, records in grouped.items():
+                for start in range(0, len(records), 256):
+                    chunk = records[start:start + 256]
+                    lags = owner.consume_versioned_trajectories([
+                        trajectory.consumption_request(delivered=False, ghost=False)
+                        for _, trajectory in chunk
+                    ])
+                    if len(lags) != len(chunk):
+                        raise RuntimeError("Incomplete broker freshness validation.")
+                    for (index, trajectory), lag in zip(chunk, lags):
+                        accepted[index] = trajectory.apply_consumption(
+                            lag, delivered=False, ghost=False,
+                        )
+            current = [record for record, keep in zip(pending, accepted) if keep]
             if current:
                 _process_prepared_poca_trajectory_batch(
                     trainer,
