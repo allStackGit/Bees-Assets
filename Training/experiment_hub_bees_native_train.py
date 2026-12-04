@@ -1952,8 +1952,11 @@ def main():
                 local_ids.add(str(json.loads(report.read_text())["actor_id"]))
             if len(local_ids)!=collectors or not local_ids.issubset(registered):
                 return None
-            return tuple(sorted((key,value) for key,value in registered.items()
-                                if key not in local_ids))
+            profiles=snapshot.get("registered_execution_profiles",{})
+            if not isinstance(profiles,dict):
+                return None
+            return tuple(sorted((key,value,tuple(profiles.get(key) or ()))
+                                for key,value in registered.items() if key not in local_ids))
         except (OSError,ValueError,KeyError,TypeError):
             return None
 
