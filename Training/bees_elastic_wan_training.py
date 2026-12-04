@@ -1331,7 +1331,13 @@ class ElasticWanBroker(base.WanActorBroker):
         step_count = 0
         estimated_bytes = 1024
         team_steps: Dict[str, int] = collections.defaultdict(int)
-        from bees_wan_transport import PreparedPocaTrajectory, supports_prepared_poca
+        from bees_wan_transport import (
+            PreparedPocaTrajectory, supports_prepared_poca, supports_full_team_returns,
+        )
+        require_observed_returns = self.threaded_mode and all(
+            supports_full_team_returns(settings)
+            for settings in self.run_options.behaviors.values()
+        )
 
         for trajectory in trajectories:
             behavior_id = getattr(trajectory, "behavior_id", None)
@@ -1352,6 +1358,10 @@ class ElasticWanBroker(base.WanActorBroker):
                 raise ValueError(
                     f"trajectory agent {agent_id!r} is outside actor {actor_id}'s worker assignment"
                 )
+            if require_observed_returns and (
+                    type(trajectory) is not PreparedPocaTrajectory
+                    or getattr(trajectory, "observed_team_tail", None) is None):
+                raise ValueError("This full-team return session requires observed team reward suffixes.")
             if type(trajectory) is PreparedPocaTrajectory:
                 if (not self.threaded_mode or serialized_payload is None
                         or not supports_prepared_poca(self.run_options.behaviors[behavior_id.partition("?")[0]])):

@@ -5,6 +5,7 @@ cohort during retries or choose raw on an unmeasured slow link.
 """
 from __future__ import annotations
 
+import math
 import pickle
 import struct
 from dataclasses import dataclass
@@ -107,6 +108,22 @@ class TrajectoryExtent:
 
 
 @dataclass
+class ObservedTeamTrajectory:
+    """Real ship decisions plus the reward suffix observed after this segment.
+
+    Policy versions belong to the original decisions, not the later completion.
+    The uploader materializes the normal prepared POCA buffer without copying
+    or manufacturing post-death observations.
+    """
+    trajectory: Any
+    observed_team_tail: float
+    collection_policy_versions: dict
+
+    def __getattr__(self, name):
+        return getattr(object.__getattribute__(self, "trajectory"), name)
+
+
+@dataclass
 class PreparedPocaTrajectory:
     """Materialize stock ML-Agents 1.1.0 AgentBuffer on the rollout uploader.
 
@@ -123,6 +140,7 @@ class PreparedPocaTrajectory:
     next_group_obs: Any
     all_group_dones_reached: bool
     buffer: Any
+    observed_team_tail: float | None = None
 
     @classmethod
     def from_trajectory(cls, trajectory):
@@ -134,6 +152,7 @@ class PreparedPocaTrajectory:
             )),
             trajectory.next_obs, trajectory.next_group_obs,
             trajectory.all_group_dones_reached, trajectory.to_agentbuffer(),
+            getattr(trajectory, "observed_team_tail", None),
         )
 
     @property
@@ -168,6 +187,10 @@ class PreparedPocaTrajectory:
                 or self.buffer.num_experiences != self.steps.count
                 or any(len(field) != self.steps.count for field in self.buffer.values())):
             raise ValueError("Prepared POCA trajectory has an invalid experience count or buffer.")
+        tail = getattr(self, "observed_team_tail", None)
+        if tail is not None and (not isinstance(tail, (int, float))
+                                 or isinstance(tail, bool) or not math.isfinite(tail)):
+            raise ValueError("Prepared POCA trajectory has a nonfinite observed team return.")
         terminal = self.steps.terminal
         required = (BufferKey.ENVIRONMENT_REWARDS, BufferKey.GROUP_REWARD,
                     BufferKey.DONE, BufferKey.GROUP_DONES)
@@ -182,6 +205,19 @@ class PreparedPocaTrajectory:
 def supports_prepared_poca(settings):
     return (getattr(settings, "trainer_type", None) == "poca"
             and getattr(getattr(settings, "network_settings", None), "memory", None) is None)
+
+
+def supports_full_team_returns(settings):
+    """Use observed suffixes only for the undiscounted extrinsic Monte Carlo objective."""
+    if not supports_prepared_poca(settings):
+        return False
+    if float(getattr(settings.hyperparameters, "lambd", 0)) != 1.0:
+        return False
+    signals = {
+        getattr(key, "value", key): value
+        for key, value in getattr(settings, "reward_signals", {}).items()
+    }
+    return set(signals) == {"extrinsic"} and float(signals["extrinsic"].gamma) == 1.0
 
 
 class UploadEncoding:

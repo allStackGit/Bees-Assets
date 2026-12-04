@@ -1745,7 +1745,154 @@ def _drain_inflight_without_training(manager: Any, worker_offset: int, timeout_s
     return 0
 
 
-def _clear_partial_trajectories(manager: Any) -> None:
+def _full_team_agent_manager_type():
+    """Collector-side owner of incomplete team returns, before WAN admission."""
+    from mlagents.trainers.agent_processor import AgentManager
+    from mlagents.trainers.behavior_id_utils import get_global_agent_id, get_global_group_id
+    from mlagents.trainers.trajectory import Trajectory
+    from bees_mlagents_learn import _decode_explicit_outcome_marker
+    from bees_wan_transport import ObservedTeamTrajectory
+
+    end_prefix = "Bees/FullTeamReturns/End/"
+
+    class FullTeamAgentManager(AgentManager):
+        def __init__(self, *args, versions, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._versions = versions
+            self._team_totals = {}
+            self._pending_team_segments = {}
+            self._expected_team_ends = set()
+            self._segment_ends = {}
+            # Stock AgentProcessor still builds every real transition; intercept
+            # publication only. The normal queue receives completed targets.
+            self._trajectory_queues = [self]
+
+        def _hold(self, trajectory, endpoint):
+            worker, group, total = endpoint
+            self._pending_team_segments.setdefault((worker, group), []).append(
+                (trajectory, total, dict(self._versions()))
+            )
+
+        def put(self, trajectory):
+            self._hold(trajectory, self._segment_ends[trajectory.agent_id])
+
+        def add_experiences(self, decision_steps, terminal_steps, worker_id, previous_action):
+            self._segment_ends = {}
+            try:
+                for steps, terminal in ((terminal_steps, True), (decision_steps, False)):
+                    for index, local_agent in enumerate(steps.agent_id):
+                        agent = get_global_agent_id(worker_id, local_agent)
+                        group = int(steps.group_id[index])
+                        raw = float(steps.group_reward[index])
+                        if group <= 0:
+                            raise RuntimeError("Full team returns require a real Unity agent group.")
+                        result, total = _decode_explicit_outcome_marker(raw) if terminal else (None, raw)
+                        if not math.isfinite(total):
+                            raise RuntimeError("Nonfinite Unity cumulative team reward.")
+                        if result is not None:
+                            self._expected_team_ends.add((worker_id, group))
+                        previous = self._team_totals.get(agent)
+                        has_previous = agent in self._last_step_result
+                        if has_previous and (previous is None or previous[:2] != (worker_id, group)):
+                            raise RuntimeError("Unity team reward identity changed within a ship trajectory.")
+                        # The initial observation precedes the first action and
+                        # does not itself contribute a reward to any transition.
+                        delta = total - previous[2] if has_previous else 0.0
+                        # Retain the original explicit outcome marker for stock GhostTrainer.
+                        steps.group_reward[index] = delta + (raw - total if result is not None else 0.0)
+                        endpoint = (worker_id, group, total)
+                        self._segment_ends[agent] = endpoint
+                        if terminal:
+                            self._team_totals.pop(agent, None)
+                        else:
+                            self._team_totals[agent] = endpoint
+                super().add_experiences(decision_steps, terminal_steps, worker_id, previous_action)
+            finally:
+                self._segment_ends.clear()
+
+        def record_environment_stats(self, env_stats, worker_id):
+            finished = set()
+            ordinary = {}
+            for key, values in env_stats.items():
+                if not key.startswith(end_prefix):
+                    ordinary[key] = values
+                    continue
+                group = int(key[len(end_prefix):])
+                identity = (worker_id, group)
+                if len(values) != 1 or not math.isfinite(float(values[0][0])):
+                    raise RuntimeError("Invalid or duplicate Unity team completion record.")
+                final_total = float(values[0][0])
+                finished.add(identity)
+                for trajectory, endpoint, versions in self._pending_team_segments.pop(identity, ()):
+                    self.trajectory_queue.put(ObservedTeamTrajectory(
+                        trajectory, final_total - endpoint, versions,
+                    ))
+            expected = {identity for identity in self._expected_team_ends if identity[0] == worker_id}
+            if not expected.issubset(finished):
+                raise RuntimeError(
+                    "Full team returns require a matching Unity player with authoritative team completion records."
+                )
+            self._expected_team_ends.difference_update(expected)
+            super().record_environment_stats(ordinary, worker_id)
+
+        def seal_policy_segments(self):
+            # Policy synchronization must not relabel the old partial segment
+            # or discard its genuine decisions just because the horizon was not reached.
+            for agent, experiences in list(self._experience_buffers.items()):
+                if not experiences:
+                    continue
+                endpoint = self._team_totals.get(agent)
+                stored = self._last_step_result.get(agent)
+                if endpoint is None or stored is None:
+                    raise RuntimeError("Incomplete full-return segment at policy synchronization.")
+                worker, group, _ = endpoint
+                next_obs = stored[0].obs
+                group_id = get_global_group_id(worker, group)
+                next_group_obs = [
+                    obs for mate, obs in self._current_group_obs.get(group_id, {}).items()
+                    if mate != agent
+                ]
+                self._hold(Trajectory(
+                    steps=experiences, agent_id=agent, next_obs=next_obs,
+                    next_group_obs=next_group_obs, behavior_id=self._behavior_id,
+                ), endpoint)
+                self._experience_buffers[agent] = []
+
+        def prune_team_returns(self, versions, max_lag):
+            for identity, records in list(self._pending_team_segments.items()):
+                current = [
+                    record for record in records
+                    if set(record[2]) == set(versions) and all(
+                        0 <= versions[key] - version <= max_lag
+                        for key, version in record[2].items()
+                    )
+                ]
+                if current:
+                    self._pending_team_segments[identity] = current
+                else:
+                    del self._pending_team_segments[identity]
+
+        def clear_team_returns(self, worker_id=None, *, preserve_pending=False):
+            for agent, endpoint in list(self._team_totals.items()):
+                if worker_id is None or endpoint[0] == worker_id:
+                    del self._team_totals[agent]
+            if not preserve_pending:
+                for identity in list(self._pending_team_segments):
+                    if worker_id is None or identity[0] == worker_id:
+                        del self._pending_team_segments[identity]
+            self._expected_team_ends = {
+                identity for identity in self._expected_team_ends
+                if worker_id is not None and identity[0] != worker_id
+            }
+
+        def end_episode(self):
+            self.clear_team_returns()
+            super().end_episode()
+
+    return FullTeamAgentManager
+
+
+def _clear_partial_trajectories(manager: Any, *, preserve_team_returns=False) -> None:
     """Clear every per-agent state fragment before a new policy starts acting.
 
     ML-Agents' AgentManager.end_episode() only iterates agents that already have an
@@ -1763,6 +1910,9 @@ def _clear_partial_trajectories(manager: Any) -> None:
     group_state_names = ("_current_group_obs", "_group_status")
 
     for agent_manager in manager.agent_managers.values():
+        clear_returns = getattr(agent_manager, "clear_team_returns", None)
+        if clear_returns is not None:
+            clear_returns(preserve_pending=preserve_team_returns)
         agent_ids = set()
         for name in state_names:
             values = getattr(agent_manager, name, None)
@@ -2174,6 +2324,14 @@ class ActorSession:
             env_count=self.max_envs,
         )
         options.engine_settings.no_graphics = not self.graphics
+        from bees_wan_transport import supports_full_team_returns
+
+        if (self.session.get("prepared_poca_trajectories") is True
+                and options.behaviors
+                and all(supports_full_team_returns(settings) for settings in options.behaviors.values())):
+            options.env_settings.env_args = [
+                *(options.env_settings.env_args or []), "--bees-full-team-returns",
+            ]
         if not self.graphics:
             # A simulation population supplies parallelism across players;
             # do not create a host-sized Unity JobQueue in every process.
@@ -2381,6 +2539,11 @@ class ActorSession:
         prepared_behaviors = set()
         from bees_wan_transport import supports_prepared_poca
 
+        full_team_returns = "--bees-full-team-returns" in (options.env_settings.env_args or [])
+        manager_type = _full_team_agent_manager_type() if full_team_returns else AgentManager
+        if full_team_returns:
+            print("[Bees WAN actor] observed full-team Monte Carlo returns enabled.", flush=True)
+
         for behavior_id, spec in behavior_specs.items():
             parsed = BehaviorIdentifiers.from_name_behavior_id(behavior_id)
             trainer_settings = options.behaviors[parsed.brain_name]
@@ -2408,12 +2571,13 @@ class ActorSession:
 
                 template.actor.get_action_and_stats = profiled_forward
             horizon = rollout_horizon(trainer_settings, self.total_envs)
-            manager = AgentManager(
+            manager = manager_type(
                 template,
                 behavior_id,
                 _DiscardingActorStatsReporter(f"WANActor{self.actor_id}/{behavior_id}"),
                 horizon,
                 threaded=False,
+                **({"versions": lambda: self.policy_versions} if full_team_returns else {}),
             )
             self._rollout_horizons[behavior_id] = horizon
             self.templates[behavior_id] = template
@@ -2680,7 +2844,12 @@ class ActorSession:
             with self._throughput_lock:
                 self._completed_unity_steps_total += completed
             self._queue_completed_trajectories()
-        _clear_partial_trajectories(self.manager)
+            for manager in self.manager.agent_managers.values():
+                seal = getattr(manager, "seal_policy_segments", None)
+                if seal is not None:
+                    seal()
+                    manager.prune_team_returns(remote_versions, int(self.session["max_policy_lag"]))
+        _clear_partial_trajectories(self.manager, preserve_team_returns=retain_completed)
         # Completed upload cohorts already carry immutable policy versions.
         # In elastic mode a policy-only publication does not invalidate a
         # cohort within the configured lag. The broker remains authoritative
@@ -2992,10 +3161,23 @@ class ActorSession:
             self._rollout_profiler.observe(
                 "trajectory_collection", time.perf_counter() - collect_started
             )
-        trajectories, ghost_steps, learning_team_epoch = self._prepare_upload_trajectories(
-            trajectories
-        )
-        if trajectories or ghost_steps:
+        # A delayed return can finish under a newer policy. Upload only
+        # under the actual behavior-policy cohort that generated its actions.
+        cohorts = {}
+        current_versions = dict(self.policy_versions)
+        max_lag = int(self.session.get("max_policy_lag", 0))
+        for trajectory in trajectories:
+            versions = getattr(trajectory, "collection_policy_versions", current_versions)
+            if set(versions) != set(current_versions) or any(
+                not 0 <= current_versions[key] - version <= max_lag
+                for key, version in versions.items()
+            ):
+                continue
+            cohorts.setdefault(tuple(sorted(versions.items())), []).append(trajectory)
+        for versions, cohort in cohorts.items():
+            trajectories, ghost_steps, learning_team_epoch = self._prepare_upload_trajectories(cohort)
+            if not trajectories and not ghost_steps:
+                continue
             # One actor generally emits one compact cohort batch. The 256-trajectory ceiling can
             # represent 32 environments with up to eight policy agents each (e.g. 4v4) while the
             # bounded queue still provides backpressure when Exeter is saturated.
@@ -3006,7 +3188,7 @@ class ActorSession:
                     "session_id": self.session_id,
                     "actor_id": self.actor_id,
                     "control_epoch": self.control_epoch,
-                    "policy_versions": dict(self.policy_versions),
+                    "policy_versions": dict(versions),
                     "trajectories": trajectories[start : start + MAX_TRAJECTORIES_PER_UPLOAD],
                 }
                 if learning_team_epoch is not None:

@@ -85,6 +85,15 @@ internal sealed class RlOneVsOneAgent : Agent
         new Dictionary<Level, Dictionary<int, int>>();
     private static readonly Dictionary<Level, Dictionary<int, SimpleMultiAgentGroup>> AgentGroups =
         new Dictionary<Level, Dictionary<int, SimpleMultiAgentGroup>>();
+    // Negotiated only by the full-return WAN collector. On this wire, groupReward
+    // is the team's cumulative real reward at the instant an observation is sent.
+    // The collector converts it back to per-transition rewards before ML-Agents.
+    private static readonly bool FullTeamReturns = System.Array.IndexOf(
+        System.Environment.GetCommandLineArgs(), "--bees-full-team-returns") >= 0;
+    private static readonly Dictionary<SimpleMultiAgentGroup, float> FullTeamRewardTotals =
+        new Dictionary<SimpleMultiAgentGroup, float>();
+    private const string FullTeamReturnEndPrefix = "Bees/FullTeamReturns/End/";
+
     private static bool _invalidEnvironmentReported;
     private static int _lastProvisionFrame = -1;
 
@@ -266,6 +275,10 @@ internal sealed class RlOneVsOneAgent : Agent
         {
             group = new SimpleMultiAgentGroup();
             groups[key] = group;
+            if (FullTeamReturns)
+            {
+                FullTeamRewardTotals[group] = 0f;
+            }
         }
         return group;
     }
@@ -280,6 +293,7 @@ internal sealed class RlOneVsOneAgent : Agent
             }
         }
         AgentGroups.Clear();
+        FullTeamRewardTotals.Clear();
         for (int i = 0; i < Instances.Count; i++)
         {
             if (Instances[i] != null)
@@ -300,6 +314,7 @@ internal sealed class RlOneVsOneAgent : Agent
         int key = AgentCountKey(side, teamId);
         if (groups.TryGetValue(key, out SimpleMultiAgentGroup group))
         {
+            FullTeamRewardTotals.Remove(group);
             group?.Dispose();
             groups.Remove(key);
         }
@@ -429,6 +444,16 @@ internal sealed class RlOneVsOneAgent : Agent
     {
         ResetWeaponAimDirections();
         Instances.Add(this);
+        if (FullTeamReturns)
+        {
+            // One ledger per actual group, including periods with no living policy ship.
+            RlOneVsOneEpisodeCoordinator.TsvRewardOccurred -= RecordFullTeamReward;
+            RlOneVsOneEpisodeCoordinator.TsvRewardOccurred += RecordFullTeamReward;
+            RlOneVsOneEpisodeCoordinator.EconomicRewardOccurred -= RecordFullTeamReward;
+            RlOneVsOneEpisodeCoordinator.EconomicRewardOccurred += RecordFullTeamReward;
+            RlOneVsOneEpisodeCoordinator.EpisodeEnded -= FinishFullTeamReturns;
+            RlOneVsOneEpisodeCoordinator.EpisodeEnded += FinishFullTeamReturns;
+        }
         RlOneVsOneEpisodeCoordinator.TsvRewardOccurred += HandleTsvRewardOccurred;
         RlOneVsOneEpisodeCoordinator.EconomicRewardOccurred += HandleEconomicRewardOccurred;
         RlOneVsOneEpisodeCoordinator.EpisodeEnded += HandleEpisodeEnded;
@@ -491,6 +516,7 @@ internal sealed class RlOneVsOneAgent : Agent
         if (_decisionCounter >= RlOneVsOneTrainingBootstrap.CurrentDecisionPeriod)
         {
             _decisionCounter = 0;
+            RefreshFullTeamReward();
             RequestDecision();
         }
     }
@@ -976,9 +1002,59 @@ internal sealed class RlOneVsOneAgent : Agent
         return true;
     }
 
+    private void RefreshFullTeamReward()
+    {
+        if (FullTeamReturns && _agentGroup != null &&
+            FullTeamRewardTotals.TryGetValue(_agentGroup, out float total))
+        {
+            _agentGroup.SetGroupReward(total);
+        }
+    }
+
+    private static void RecordFullTeamReward(Level level, int side, float reward)
+    {
+        int teamId = RlOneVsOneEpisodeCoordinator.GetAssignedOrNextTeamIdForSide(level, side);
+        SimpleMultiAgentGroup group = GetAgentGroup(level, side, teamId, false);
+        if (group == null || !FullTeamRewardTotals.TryGetValue(group, out float total))
+        {
+            return;
+        }
+        total += reward;
+        FullTeamRewardTotals[group] = total;
+        group.SetGroupReward(total);
+    }
+
+    private static void FinishFullTeamReturns(Level level, RlOneVsOneEpisodeCoordinator.EpisodeResult result)
+    {
+        int beeSide = ConfigData.Configuration.BeeSide;
+        int humanSide = ConfigData.Configuration.HumanSide;
+        FinishFullTeamReturn(level, beeSide, result.BeeTeamId,
+            result.BeeTerminalReward + result.BeeTimeReward + result.BeeRetainedMiningReward, result);
+        FinishFullTeamReturn(level, humanSide, result.HumanTeamId,
+            result.HumanTerminalReward + result.HumanTimeReward + result.HumanRetainedMiningReward, result);
+    }
+
+    private static void FinishFullTeamReturn(Level level, int side, int teamId, float reward,
+        RlOneVsOneEpisodeCoordinator.EpisodeResult result)
+    {
+        SimpleMultiAgentGroup group = GetAgentGroup(level, side, teamId, false);
+        if (group == null || !FullTeamRewardTotals.TryGetValue(group, out float total))
+        {
+            return;
+        }
+        total += reward;
+        // This separate end record is authoritative even if the last controllable
+        // ship died earlier. The ELO marker remains transport-only.
+        Academy.Instance.StatsRecorder.Add(FullTeamReturnEndPrefix + group.GetId(), total);
+        FullTeamRewardTotals[group] = total + GetExplicitOutcomeMarker(side, result);
+        group.SetGroupReward(FullTeamRewardTotals[group]);
+        group.EndGroupEpisode();
+        ReleaseAgentGroup(level, side, teamId);
+    }
+
     private void HandleTsvRewardOccurred(Level level, int side, float reward)
     {
-        if (level == _level && side == _side && IsGroupRewardRepresentative())
+        if (!FullTeamReturns && level == _level && side == _side && IsGroupRewardRepresentative())
         {
             _agentGroup?.AddGroupReward(reward);
         }
@@ -986,7 +1062,7 @@ internal sealed class RlOneVsOneAgent : Agent
 
     private void HandleEconomicRewardOccurred(Level level, int side, float reward)
     {
-        if (level == _level && side == _side && IsGroupRewardRepresentative())
+        if (!FullTeamReturns && level == _level && side == _side && IsGroupRewardRepresentative())
         {
             _agentGroup?.AddGroupReward(reward);
         }
@@ -994,7 +1070,7 @@ internal sealed class RlOneVsOneAgent : Agent
 
     private void HandleEpisodeEnded(Level level, RlOneVsOneEpisodeCoordinator.EpisodeResult result)
     {
-        if (level != _level)
+        if (FullTeamReturns || level != _level)
         {
             return;
         }
@@ -1204,6 +1280,7 @@ internal sealed class RlOneVsOneAgent : Agent
             // End this ship-controller trajectory before recycling the controller for a spawned
             // replacement. CollectObservations is forced to zeros during the terminal notification
             // so it cannot bind the replacement prematurely while EndEpisode is resetting.
+            RefreshFullTeamReward();
             EndEpisode();
         }
         finally

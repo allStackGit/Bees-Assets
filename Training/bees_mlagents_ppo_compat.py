@@ -2265,12 +2265,25 @@ def _complete_poca_trajectory(
             RewardSignalUtil.value_estimates_key(name)
         ].get_batch()
 
+        observed_tail = getattr(trajectory, "observed_team_tail", None)
+        continuation = value_next[name]
+        if observed_tail is not None:
+            signal = trainer.optimizer.reward_signals[name]
+            if (name != "extrinsic" or signal.gamma != 1.0
+                    or trainer.hyperparameters.lambd != 1.0
+                    or len(trainer.optimizer.reward_signals) != 1):
+                raise RuntimeError("Observed team returns require undiscounted extrinsic Monte Carlo targets.")
+            # The segment's actual group rewards remain unchanged. Its suffix
+            # includes only subsequent team rewards, never individual rewards
+            # after this ship's death or fabricated decisions.
+            continuation = float(observed_tail) * signal.strength
+
         lambd_returns = lambda_return(
             r=local_rewards,
             value_estimates=v_estimates,
             gamma=trainer.optimizer.reward_signals[name].gamma,
             lambd=trainer.hyperparameters.lambd,
-            value_next=value_next[name],
+            value_next=continuation,
         )
         local_advantage = (
             np.asarray(lambd_returns)
@@ -7206,7 +7219,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 and trainer.get_step + trajectory_experiences >= boundary
             ):
                 if still_current(trajectory, {}):
-                    original_poca_process_trajectory(trainer, trajectory)
+                    if getattr(trajectory, "observed_team_tail", None) is None:
+                        original_poca_process_trajectory(trainer, trajectory)
+                    else:
+                        _process_prepared_poca_trajectory_batch(trainer, [trajectory], [buffer])
                 continue
 
             if not trajectory.steps:

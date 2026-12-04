@@ -377,6 +377,9 @@ class ElasticActorSession(worker.ActorSession):
     def _cleanup_worker_agent_state(self, global_worker_id: int) -> None:
         prefix = f"agent_{int(global_worker_id)}-"
         for agent_manager in self.manager.agent_managers.values():
+            clear_returns = getattr(agent_manager, "clear_team_returns", None)
+            if clear_returns is not None:
+                clear_returns(global_worker_id)
             agent_ids = set()
             for name in (
                 "_experience_buffers",
