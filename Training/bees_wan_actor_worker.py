@@ -2100,7 +2100,8 @@ class ActorSession:
             int(options.env_settings.seed),
             session_id=self.session_id,
             worker_offset=self.worker_offset,
-            env_count=self.env_count,
+            # Future live growth must not overflow Unity's int32 seed field.
+            env_count=self.max_envs,
         )
         options.engine_settings.no_graphics = not self.graphics
         if not self.graphics:

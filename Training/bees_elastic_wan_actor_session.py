@@ -95,6 +95,7 @@ class ElasticActorSession(worker.ActorSession):
             # corresponding worker range. Local downscale can lead this value while
             # pre-downscale trajectory uploads finish.
             "actor_id": int(self.actor_id),
+            "actor_count": 1,
             "env_count": int(self._registered_env_count),
             "local_env_count": int(self.env_count),
             "resize_in_progress": bool(self._pending_scale_up is not None or
@@ -932,15 +933,25 @@ class ElasticActorSession(worker.ActorSession):
                     actor_bytes += int(memory.private if os.name == "nt" else memory.rss)
                 except psutil.NoSuchProcess:
                     continue
+                except psutil.Error:
+                    # Fall back to the conservative job-wide estimate; RAM
+                    # safety must not depend on per-child diagnostic access.
+                    actor_bytes = used
+                    break
             capacity["actor_memory_bytes"] = actor_bytes
         vram = 0.0
         shared_metrics = os.environ.get("BEES_REMOTE_SHARED_INFERENCE_METRICS")
         if shared_metrics:
             import json
-            record = json.loads(Path(shared_metrics).read_text(encoding="utf-8"))
-            vram = float(record["gpu_memory_used_fraction"])
-            if not (0 <= vram <= 1 and 0 <= time.monotonic()-record["sampled_monotonic"] <= 20):
-                raise ValueError("Shared inference GPU capacity telemetry is stale or invalid.")
+            try:
+                record = json.loads(Path(shared_metrics).read_text(encoding="utf-8"))
+                vram = float(record["gpu_memory_used_fraction"])
+                if not (0 <= vram <= 1 and 0 <= time.monotonic()-record["sampled_monotonic"] <= 20):
+                    raise ValueError("Shared inference GPU capacity telemetry is stale or invalid.")
+            except (OSError, ValueError, KeyError, TypeError):
+                # Missing device telemetry forbids growth, but must not
+                # suppress an independently measured RAM safety contraction.
+                vram = 1.0
         elif self.torch_device != "cpu":
             # Query the exact device used by the actor, through PyTorch's
             # CUDA/ROCm interface. No assumption about GPU manufacturer or
@@ -1317,6 +1328,9 @@ class ElasticActorSession(worker.ActorSession):
         others=tuple(sorted((str(key),value,tuple(profiles[str(key)]),revisions[str(key)])
                             for key,value in registered.items() if str(key)!=str(self.actor_id)))
         if capacity["other_topology"] is None:
+            if self._group_capacity and capacity.get("memory_topology") != others:
+                capacity["memory"].clear()
+                capacity["memory_topology"] = others
             capacity["other_topology"] = others
         elif capacity["other_topology"] != others:
             capacity["memory"].clear()

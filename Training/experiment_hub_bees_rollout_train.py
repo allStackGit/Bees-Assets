@@ -357,6 +357,7 @@ def main(argv=None) -> int:
                         ("learner_consumed_steps_per_sec","actor_consumed_steps_per_second","rate"),
                         ("accepted_steps_total","actor_accepted_steps","count"),
                         ("accepted_steps_per_sec","actor_accepted_steps_per_second","rate"),
+                        ("actor_count","actor_process_count","count"),
                         ("env_count","actor_active_environments","count"),
                         ("adaptive_target","actor_target_environments","count"),
                         ("adaptive_memory_bytes","actor_adaptive_memory_bytes","count"),
