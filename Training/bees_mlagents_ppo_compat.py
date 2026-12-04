@@ -7368,6 +7368,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         _POCA_UPDATE_CACHE_STATE.dual_minibatches = 0
         _POCA_UPDATE_CACHE_STATE.dual_rows = 0
         _POCA_UPDATE_CACHE_STATE.dual_attempts = 0
+        _POCA_UPDATE_CACHE_STATE.dual_busy = 0
+        _POCA_UPDATE_CACHE_STATE.dual_memory_rejections = 0
+        _POCA_UPDATE_CACHE_STATE.dual_forward_oom = 0
         from bees_hub_live_metrics import secondary_learner_share
         _POCA_UPDATE_CACHE_STATE.dual_share = secondary_learner_share()
         # Only the complete trainer update owns these detached statistics;
@@ -7872,6 +7875,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             "secondary_minibatches": int(getattr(_POCA_UPDATE_CACHE_STATE, "dual_minibatches", 0)),
             "secondary_rows": int(getattr(_POCA_UPDATE_CACHE_STATE, "dual_rows", 0)),
             "secondary_attempts": int(getattr(_POCA_UPDATE_CACHE_STATE, "dual_attempts", 0)),
+            "secondary_busy": int(getattr(_POCA_UPDATE_CACHE_STATE, "dual_busy", 0)),
+            "secondary_memory_rejections": int(getattr(_POCA_UPDATE_CACHE_STATE, "dual_memory_rejections", 0)),
+            "secondary_forward_oom": int(getattr(_POCA_UPDATE_CACHE_STATE, "dual_forward_oom", 0)),
             "fixed_cache_bytes": int(device_cache["bytes"]),
             "gpu_fixed_cache_bytes": int(device_cache["bytes"]) if device_cache["storage"] == "cuda" else 0,
             "group_cache_bytes": int(device_cache["group_bytes"]),
@@ -8393,11 +8399,26 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 return graph_update
 
         share = getattr(_POCA_UPDATE_CACHE_STATE, "admitted_dual_share", 0)
-        parallel_forward = (
-            _poca_dual_device_forward(
-                self, current_obs, actions, act_masks, groupmate_obs,
-                groupmate_actions, cached, share,
-            ) if share else _poca_parallel_forward(
+        parallel_forward = None
+        if share and actor_update:
+            try:
+                parallel_forward = _poca_dual_device_forward(
+                    self, current_obs, actions, act_masks, groupmate_obs,
+                    groupmate_actions, cached, share,
+                )
+            except torch.cuda.OutOfMemoryError:
+                # No backward or optimizer step has happened. The helper
+                # restored all temporary parameters and thread-local state.
+                # The authoritative running max was advanced by exactly the
+                # full batch's mask, so the ordinary forward remains valid.
+                _POCA_UPDATE_CACHE_STATE.dual_forward_oom += 1
+                _POCA_UPDATE_CACHE_STATE.admitted_dual_share = 0
+                share = 0
+            if parallel_forward is None:
+                torch.cuda.synchronize(1)
+                torch.cuda.empty_cache()
+        elif actor_update:
+            parallel_forward = _poca_parallel_forward(
                 self,
                 current_obs,
                 actions,
@@ -8409,9 +8430,6 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 baseline_memories,
                 cached,
             )
-            if actor_update
-            else None
-        )
         if parallel_forward is None:
             log_probs = None
             entropy = None
@@ -8711,7 +8729,15 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             if eligible:
                 _POCA_UPDATE_CACHE_STATE.dual_attempts += 1
                 with try_gpu_slot(os.environ.get("BEES_SECONDARY_LEARNER_GPU_LOCK"), 1) as admitted:
-                    if admitted:
+                    if not admitted:
+                        _POCA_UPDATE_CACHE_STATE.dual_busy += 1
+                    else:
+                        # Retain a hard half-device allocator ceiling for
+                        # borrowed work; the primary inference process must
+                        # be able to allocate its models and next batch.
+                        if not getattr(self, "_bees_secondary_allocator_capped", False):
+                            torch.cuda.set_per_process_memory_fraction(0.50, 1)
+                            self._bees_secondary_allocator_capped = True
                         free, total = torch.cuda.mem_get_info(1)
                         # Require measured primary workspace headroom; never
                         # borrow an inference GPU just because it is idle.
@@ -8719,20 +8745,34 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         cache = getattr(_POCA_UPDATE_CACHE_STATE, "cache", None)
                         shape = _poca_workspace_shape(cache, cached["current_obs"][0].shape[0])
                         reserve, comparable = _poca_workspace_reserve(workspace, shape, total)
-                        model_bytes = sum(p.numel() * p.element_size()
-                                          for module in (self.policy.actor, self.critic)
-                                          for p in module.parameters())
+                        model_bytes = getattr(self, "_bees_secondary_model_bytes", None)
+                        if model_bytes is None:
+                            model_bytes = sum(p.numel() * p.element_size()
+                                              for module in (self.policy.actor, self.critic)
+                                              for p in module.parameters())
+                            self._bees_secondary_model_bytes = model_bytes
                         input_bytes = _poca_tensor_cache_nbytes(cached)
-                        if comparable and free >= reserve + 3 * model_bytes + input_bytes:
+                        allocated = torch.cuda.memory_allocated(1)
+                        reserved = torch.cuda.memory_reserved(1)
+                        reusable = max(0, reserved - allocated)
+                        workspace_bytes = int(1.5 * workspace["peak_extra_bytes"]) if comparable else 0
+                        request_bytes = workspace_bytes + 3 * model_bytes + input_bytes
+                        # Linux HIP physical allocations are reclaimable by
+                        # this allocator. Never count them as new capacity
+                        # for the other process, and keep its reserve.
+                        if (comparable and free + reusable >= reserve + 3 * model_bytes + input_bytes
+                                and request_bytes <= int(total * 0.50) - allocated):
                             _POCA_UPDATE_CACHE_STATE.admitted_dual_share = share
                             try:
                                 result = profiled_poca_update(self, batch, num_sequences)
-                                _POCA_UPDATE_CACHE_STATE.dual_minibatches += 1
-                                size = cached["current_obs"][0].shape[0]
-                                _POCA_UPDATE_CACHE_STATE.dual_rows += max(1, min(size-1, size*share//100))
+                                if _POCA_UPDATE_CACHE_STATE.admitted_dual_share:
+                                    _POCA_UPDATE_CACHE_STATE.dual_minibatches += 1
+                                    size = cached["current_obs"][0].shape[0]
+                                    _POCA_UPDATE_CACHE_STATE.dual_rows += max(1, min(size-1, size*share//100))
                                 return result
                             finally:
                                 _POCA_UPDATE_CACHE_STATE.admitted_dual_share = 0
+                        _POCA_UPDATE_CACHE_STATE.dual_memory_rejections += 1
             return profiled_poca_update(self, batch, num_sequences)
         finally:
             _poca_cuda_timing_end(cuda_timing)
