@@ -22,6 +22,7 @@ class CompactObservationPool:
         self.offsets = offsets
         self.positions = positions
         self.values = values
+        self.weapon_index = None
 
     @property
     def shape(self):
@@ -107,7 +108,9 @@ class CompactObservationPool:
     def to(self, device):
         if self.device == device:
             return self
-        return type(self)(self.width, self.offsets, self.positions, self.values.to(device=device))
+        result = type(self)(self.width, self.offsets, self.positions, self.values.to(device=device))
+        result.weapon_index = self.weapon_index
+        return result
 
     def _selection(self, ids):
         ids = np.asarray(ids, dtype=np.int64)
@@ -120,7 +123,7 @@ class CompactObservationPool:
         packed_ids += np.arange(int(offsets[-1]), dtype=np.int64)
         return counts, offsets, packed_ids
 
-    def subset(self, ids, device=None, *, pin=False):
+    def subset(self, ids, device=None, *, pin=False, keep_metadata=False):
         counts, offsets, packed_ids = self._selection(ids)
         positions = self.positions[packed_ids]
         values = self.values.index_select(
@@ -130,7 +133,10 @@ class CompactObservationPool:
             values = values.pin_memory()
         if device is not None:
             values = values.to(device=device, non_blocking=pin)
-        return type(self)(self.width, offsets, positions, values)
+        result = type(self)(self.width, offsets, positions, values)
+        if keep_metadata and self.weapon_index is not None:
+            result.weapon_index = self.weapon_index.subset(ids)
+        return result
 
     def select(self, ids, device, *, non_blocking=False):
         selected = self.subset(ids, pin=non_blocking and device.type == "cuda")
@@ -149,3 +155,98 @@ class CompactObservationPool:
                 index = index.pin_memory()
             target.index_copy_(0, index.to(device=device, non_blocking=non_blocking), values)
         return target.reshape(len(self), self.blocks * BLOCK)[:, :self.width]
+
+
+class WeaponSetIndex:
+    """Exact observed weapon-set IDs, interned once per immutable pool."""
+
+    def __init__(self, ids, active):
+        self.ids = ids
+        self.active = active
+
+    @classmethod
+    def build(cls, sources, presence, *, max_bytes):
+        from bees_mlagents_structured_policy import (
+            PARENT_START, PARENT_SIZE, ALLY_START, ALLY_SIZE, ENEMY_START,
+            ENEMY_SIZE, ENTITY_BASE_SIZE, OBSERVED_WEAPON_SIZE,
+        )
+
+        if presence is None:
+            return None
+        families = {
+            "parent": (PARENT_START, PARENT_SIZE),
+            "allies": (ALLY_START, ALLY_SIZE),
+            "enemies": (ENEMY_START, ENEMY_SIZE),
+        }
+        masks = {name: presence[name] for name in families}
+        rows = len(masks["parent"])
+        counts = {name: int(mask.sum()) for name, mask in masks.items()}
+        total = sum(counts.values())
+        width = ENEMY_SIZE - ENTITY_BASE_SIZE
+        # Account for full keys, sort/inverse workspace and persistent IDs.
+        # Avoid a large sort for late-curriculum fleets unless RAM permits.
+        ids_bytes = sum(mask.size * 4 for mask in masks.values())
+        if not total or ids_bytes + total * (width * 4 * 3 + 32) > max_bytes:
+            return None
+
+        ids = {name: np.full(mask.shape, -1, dtype=np.int32)
+               for name, mask in masks.items()}
+        sets = np.empty((total, width), dtype=np.float32)
+        cursor = 0
+        row_offset = 0
+        for tensor, selected_ids in sources:
+            array = tensor.detach().numpy()
+            count = len(array) if selected_ids is None else len(selected_ids)
+            for start in range(0, count, CHUNK_ROWS):
+                selected = (array[start:start+CHUNK_ROWS] if selected_ids is None
+                            else array[selected_ids[start:start+CHUNK_ROWS]])
+                lo = row_offset + start
+                hi = lo + len(selected)
+                for name, (base, stride) in families.items():
+                    local_rows, slots = np.nonzero(masks[name][lo:hi])
+                    n = len(local_rows)
+                    if n == 0:
+                        continue
+                    columns = base + slots[:, None] * stride + ENTITY_BASE_SIZE + np.arange(width)
+                    sets[cursor:cursor+n] = selected[local_rows[:, None], columns]
+                    ids[name][lo+local_rows, slots] = np.arange(cursor, cursor+n, dtype=np.int32)
+                    cursor += n
+            row_offset += count
+        if cursor != total or row_offset != rows:
+            raise RuntimeError("Weapon metadata does not describe the compact observation pool.")
+        keys = sets.view(np.dtype((np.void, width * 4))).reshape(-1)
+        _, first, inverse = np.unique(keys, return_index=True, return_inverse=True)
+        # Retain only useful deduplication metadata.
+        if len(first) * 2 > total:
+            return None
+        for name, values in ids.items():
+            valid = values >= 0
+            values[valid] = inverse[values[valid]].astype(np.int32, copy=False)
+        active = sets[first].reshape(len(first), -1, OBSERVED_WEAPON_SIZE)[:, :, 0] > 0.0
+        return cls(ids, active)
+
+    def subset(self, rows):
+        return type(self)({name: ids[rows] for name, ids in self.ids.items()}, self.active)
+
+    def add_plan(self, plan, rows):
+        """Attach exact intra-minibatch reuse metadata to an occupied-slot plan."""
+        if plan is None:
+            return
+        rows = np.asarray(rows, dtype=np.int64)
+        scope = plan["full"]
+        parts = []
+        for name in ("parent", "allies", "enemies"):
+            entry = scope[name]
+            row, slot = np.divmod(entry["active"].numpy(), entry["slot_count"])
+            parts.append(self.ids[name][rows[row], slot])
+        ids = np.concatenate(parts)
+        if len(ids) == 0 or (ids < 0).any():
+            return
+        unique, first, inverse = np.unique(ids, return_index=True, return_inverse=True)
+        if len(unique) * 2 <= len(ids):
+            scope["entity_weapon_sets"] = {
+                "input_rows": int(len(ids)),
+                "unique": torch.from_numpy(first.astype(np.int64, copy=False)),
+                "inverse": torch.from_numpy(inverse.astype(np.int64, copy=False)),
+                "active": torch.from_numpy(np.flatnonzero(self.active[unique].reshape(-1))),
+            }
