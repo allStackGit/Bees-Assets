@@ -67,7 +67,10 @@ class ElasticActorSession(worker.ActorSession):
                 "local_direction": 1, "local_deadline": time.monotonic()+15,
                 "local_pressure": None, "local_reason": "initial worker calibration",
                 "local_selected_rate": None, "local_selected_count": None,
+                "local_axis": "environments", "local_choices": {},
+                "local_pass": 0,
             }
+            self._active_upload_workers=1
 
     def start(self) -> None:
         super().start()
@@ -114,6 +117,7 @@ class ElasticActorSession(worker.ActorSession):
             payload["adaptive_target"] = self._desired_env_count()
             payload["adaptive_local_discovery"] = capacity["local_discovery"]
             payload["adaptive_local_reason"] = capacity["local_reason"]
+            payload["adaptive_local_axis"] = capacity["local_axis"]
             if capacity["local_selected_rate"] is not None:
                 payload["adaptive_local_accepted_steps_per_sec"] = capacity["local_selected_rate"]
                 payload["adaptive_local_selected_envs"] = capacity["local_selected_count"]
@@ -918,43 +922,76 @@ class ElasticActorSession(worker.ActorSession):
 
     def _discover_remote_population(self, state, capacity, desired, stable,
                                     used, limit, available, vram, now, target):
-        """Calibrate independent workers concurrently while the learner has room.
+        """Independent coordinate search over simulation, inference and transport.
 
-        Local accepted experience rate is a supply-side objective, not the
-        global training objective. Stop measuring it as soon as downstream
-        backpressure contaminates the experiment. The existing exclusive
-        marginal-throughput search handles the remaining coupled system.
+        Accepted experience throughput is comparable only without downstream
+        congestion. Hold other local controls fixed during each coordinate
+        measurement. Once the central pipeline is constrained, the existing
+        exclusive marginal-throughput search becomes authoritative.
         """
         from bees_capacity_search import best_population, next_population_probe
 
-        rates = capacity["local_rates"]
+        axis=capacity["local_axis"]
+        rates=capacity["local_rates"]
+        choices=capacity["local_choices"]
+        current=(desired if axis=="environments" else
+                 self._requested_inference_threads if axis=="inference_threads" else
+                 self._active_upload_workers)
 
-        def finish(reason, *, rollback=True):
-            best = best_population(rates) if rates else self.env_count
-            if not rollback:
-                best = self.env_count
-            capacity["local_selected_rate"] = rates.get(best)
-            capacity["local_selected_count"] = best
+        def set_axis(value):
+            if axis=="environments":
+                if value!=desired:
+                    target(value,"retain measured worker capacity")
+            elif axis=="inference_threads":
+                self._requested_inference_threads=value
+            else:
+                self._active_upload_workers=value
+            capacity.update(local_sample=None,local_deadline=now+15,peak_memory=0)
+
+        def complete(reason, *, next_axis=True):
+            best=best_population(rates) if rates else (
+                self.env_count if axis=="environments" else current)
+            if best is not None:
+                set_axis(best)
+                choices[axis]={"value":best,"rate":rates.get(best)}
+            if axis=="environments":
+                capacity["local_selected_count"]=best
+                capacity["local_selected_rate"]=rates.get(best)
+            axes=["environments"]
+            if (self.torch_device=="cpu" and self.torch_threads is None
+                    and self._local_inference is None and (self._effective_actor_cpus or 1)>1):
+                axes.append("inference_threads")
+            if self.upload_workers>1:
+                axes.append("upload_lanes")
+            following=axes.index(axis)+1
+            if next_axis and following<len(axes):
+                capacity.update(local_axis=axes[following],local_rates={},
+                                local_direction=1,local_pressure=None,local_reason=reason)
+                return
+            # A second environment search measures the interaction with the
+            # selected inference/transport settings, rather than treating
+            # their startup configuration as immutable.
+            if next_axis and capacity["local_pass"]==0 and len(axes)>1:
+                capacity.update(local_axis="environments",local_rates={},local_direction=1,
+                                local_pressure=None,local_pass=1,local_reason=reason)
+                return
+            retained=choices.get("environments",{}).get("value",self.env_count)
             capacity.update(local_discovery=False,local_reason=reason,
                             local_sample=None,local_pressure=None,
-                            best_count=best,best_rate=None,rates={},
+                            best_count=retained,best_rate=None,rates={},
                             direction=1,sample=None,completion_seen=None,
                             other_topology=None,trial_started=None)
-            if rollback and best!=desired:
-                target(best,"retain independently measured worker capacity")
-            # Spread subsequent exclusive cluster trials across actors.
-            # No worker must finish a global trial before another can
-            # discover its own initial capacity.
-            capacity["retry_at"] = now+30+(self.actor_id%16)*10
+            capacity["retry_at"]=now+30+(self.actor_id%16)*10
             print(f"[Bees remote capacity] local discovery finished: {reason}; "
-                  f"retained_envs={best} accepted_steps_per_sec={rates.get(best)}",flush=True)
+                  f"choices={choices}",flush=True)
 
-        if self._resize_failed_target == desired:
-            finish("Unity rejected local population")
+        if self._resize_failed_target==desired:
+            complete("Unity rejected local population",next_axis=False)
             return
-        if not stable:
-            capacity["local_sample"]=None
-            capacity["local_deadline"]=now+15
+        if (not stable or current is None
+                or self._requested_inference_threads!=self._actual_inference_threads
+                or self._upload_inflight>self._active_upload_workers):
+            capacity.update(local_sample=None,local_deadline=now+15)
             return
         if now<capacity["local_deadline"]:
             return
@@ -964,31 +1001,28 @@ class ElasticActorSession(worker.ActorSession):
                 "upload_rejected_body_budget_total","upload_decoder_waits_total")
         values=[state.get(key) for key in fields]
         if any(type(value) is not int or value<0 for value in values):
-            finish("broker supply telemetry unavailable",rollback=False)
+            complete("broker supply telemetry unavailable",next_axis=False)
             return
         pending,pending_limit,queued,queue_limit,backpressure,body_rejects,decode_waits=values
         if not pending_limit or not queue_limit:
-            finish("broker supply limits unavailable",rollback=False)
+            complete("broker supply limits unavailable",next_axis=False)
             return
         pressure=(backpressure,body_rejects,decode_waits)
         previous_pressure=capacity["local_pressure"]
         capacity["local_pressure"]=pressure
-        congested=(pending>=0.8*pending_limit or queued>=0.8*queue_limit or
-                   (previous_pressure is not None and
-                    any(current>previous for current,previous in
-                        zip(pressure[:2],previous_pressure[:2]))))
-        if congested:
-            # Do not infer CPU saturation from a globally blocked uploader.
-            # Keep the existing population if no clean point was measured.
-            finish("central supply pressure; switch to coupled throughput tuning")
+        if (pending>=0.8*pending_limit or queued>=0.8*queue_limit or
+                (previous_pressure is not None and
+                 any(value>previous for value,previous in zip(pressure,previous_pressure)))):
+            complete("central supply pressure; switch to coupled throughput tuning",next_axis=False)
             return
+
         capacity["peak_memory"]=max(capacity["peak_memory"],used)
         with self._throughput_lock:
             accepted=self._accepted_steps_total
             staged=self._staged_steps_total
-        sample=(now,accepted,staged,desired,used)
+        sample=(now,accepted,staged,current)
         previous=capacity["local_sample"]
-        if previous is None or previous[3]!=desired:
+        if previous is None or previous[3]!=current:
             capacity["local_sample"]=sample
             return
         elapsed=now-previous[0]
@@ -996,34 +1030,36 @@ class ElasticActorSession(worker.ActorSession):
             return
         if accepted<=previous[1]:
             if elapsed>=120:
-                finish("no completed uploads during local measurement")
+                complete("no completed uploads during local measurement",next_axis=False)
             return
         rate=(accepted-previous[1])/elapsed
         capacity["local_sample"]=None
-        capacity["peak_memory"]=max(capacity["peak_memory"],used,previous[4])
         peak=capacity["peak_memory"]
-        capacity["memory"][desired]=max(capacity["memory"].get(desired,0),peak)
         memory=capacity["memory"]
+        memory[desired]=max(memory.get(desired,0),peak)
         slopes=[(memory[desired]-value)/(desired-count)
                 for count,value in memory.items()
                 if count<desired and value<memory[desired]]
         marginal=max(slopes,default=memory[desired]/desired)
         room=int(max(0,min(0.75*limit-peak,available-512*1048576))/max(1,marginal))
-        rates[desired]=rate
-        upper=min(MAX_DYNAMIC_ENVS,desired+room)
-        if vram>=0.90:
-            upper=desired
-        candidate,direction=next_population_probe(rates,desired,1,upper,
-                                                  capacity["local_direction"])
+        rates[current]=rate
+        if axis=="environments":
+            upper=min(MAX_DYNAMIC_ENVS,desired+room)
+            if vram>=0.90:
+                upper=desired
+        elif axis=="inference_threads":
+            upper=self._effective_actor_cpus
+        else:
+            upper=self.upload_workers
+        candidate,direction=next_population_probe(rates,current,1,upper,capacity["local_direction"])
         capacity["local_direction"]=direction
-        print(f"[Bees remote capacity] independently measured envs={desired} "
+        print(f"[Bees remote capacity] axis={axis} value={current} "
               f"accepted_steps_per_sec={rate:.2f} staged_steps_per_sec="
               f"{(staged-previous[2])/elapsed:.2f} ram={peak/limit:.1%}",flush=True)
         if candidate is None:
-            finish("independent neighboring populations exhausted")
+            complete("independent neighboring allocations exhausted")
         else:
-            target(candidate,"measure independent worker supply throughput")
-            capacity["local_deadline"]=now+15
+            set_axis(candidate)
             capacity["local_reason"]="measuring worker supply"
 
     def _adapt_remote_capacity(self, state: Mapping[str, Any]) -> None:
