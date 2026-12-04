@@ -4275,17 +4275,20 @@ pub fn connect_remote_with_trust(
         let elapsed=now.duration_since(previous_frame).as_secs_f32().min(0.1);
         previous_frame=now;
         let menu_action_consumed=show_battle_menu;
+        let source_shortcut = controls.has_source_chord(&window);
         let mut menu_surrender_requested=false;
         // Shift+F5 opens portable settings without sending player input.
         // The existing help modal suspends commands but not network reads.
         let shift_pressed=window.is_key_down(Key::LeftShift) ||
             window.is_key_down(Key::RightShift);
-        if surrender_confirmation.is_none() && !held_fire_active &&
-            !show_battle_menu && shift_pressed &&
-            window.is_key_pressed(Key::F5,KeyRepeat::No)
+        let settings_key = shift_pressed && window.is_key_pressed(Key::F5, KeyRepeat::No);
+        let close_controls = controls_open && !controls.editing_binding() &&
+            (settings_key || window.is_key_pressed(Key::Escape, KeyRepeat::No));
+        if !controls_open && !source_shortcut && settings_key &&
+            surrender_confirmation.is_none() && !held_fire_active && !show_battle_menu
         {
-            controls_open=!controls_open;
-            show_controls_help=controls_open;
+            controls_open = true;
+            show_controls_help = true;
             show_codex=false;show_campaign_rewards=false;
             shooting_menu=false;shooting_press=None;
             mode=None;patrol_start=None;drag_start=None;right_press=None;
@@ -4294,7 +4297,7 @@ pub fn connect_remote_with_trust(
             last_left=window.get_mouse_down(MouseButton::Left);
             last_right=window.get_mouse_down(MouseButton::Right);
         }
-        if controls_open {
+        if controls_open && !close_controls {
             controls.edit(&window);
             window.set_target_fps(controls.render_fps(30));
         }
@@ -4339,7 +4342,7 @@ pub fn connect_remote_with_trust(
             }
         }
         if surrender_confirmation.is_none() && !menu_action_consumed &&
-            !controls_open &&
+            !controls_open && (!source_shortcut || show_controls_help) &&
             window.is_key_pressed(Key::F1, KeyRepeat::No) && !held_fire_active {
             show_codex=false;
             show_campaign_rewards=false;
@@ -4356,7 +4359,7 @@ pub fn connect_remote_with_trust(
             last_right=window.get_mouse_down(MouseButton::Right);
         }
         if surrender_confirmation.is_none() && !menu_action_consumed &&
-            !controls_open &&
+            !controls_open && (!source_shortcut || show_controls_help) &&
             window.is_key_pressed(Key::F2, KeyRepeat::No) && !held_fire_active {
             show_codex=!show_codex;
             show_campaign_rewards=false;
@@ -4371,7 +4374,7 @@ pub fn connect_remote_with_trust(
             last_right=window.get_mouse_down(MouseButton::Right);
         }
         if surrender_confirmation.is_none() && !menu_action_consumed &&
-            !show_battle_menu && !controls_open &&
+            !show_battle_menu && !controls_open && (!source_shortcut || show_campaign_rewards) &&
             window.is_key_pressed(Key::F9,KeyRepeat::No) && !held_fire_active
         {
             if show_campaign_rewards {
@@ -4433,7 +4436,7 @@ pub fn connect_remote_with_trust(
                 }
             }
         }
-        if !show_controls_help && window.is_key_pressed(Key::F6, KeyRepeat::No) {
+        if !show_controls_help && !source_shortcut && window.is_key_pressed(Key::F6, KeyRepeat::No) {
             if window.is_key_down(Key::LeftShift)||window.is_key_down(Key::RightShift) {
                 let authored=peer.state.as_ref().and_then(|s|
                     s["camera_edge_scrolling"].as_bool()).unwrap_or(false);
@@ -4454,9 +4457,7 @@ pub fn connect_remote_with_trust(
             shooting_press = None;
         }
         if !opening_hud_locked && !show_controls_help && !show_codex && !show_campaign_rewards &&
-            controls.pressed(&window,"Mini Map",KeyRepeat::No) &&
-            !window.is_key_down(Key::LeftShift) &&
-            !window.is_key_down(Key::RightShift)
+            controls.pressed(&window,"Mini Map",KeyRepeat::No)
         {
             show_minimap=!show_minimap;
             minimap_toggle_press=false;
@@ -4464,16 +4465,17 @@ pub fn connect_remote_with_trust(
             peer.notice=if show_minimap { "Minimap visible".into() }
                 else { "Minimap hidden".into() };
         }
-        if !show_controls_help && window.is_key_pressed(Key::F8, KeyRepeat::No) {
+        if !show_controls_help && !source_shortcut && window.is_key_pressed(Key::F8, KeyRepeat::No) {
             show_diagnostics=!show_diagnostics;
         }
-        if !controls_open && window.is_key_pressed(Key::F7, KeyRepeat::No) {
+        if !controls_open && !source_shortcut && window.is_key_pressed(Key::F7, KeyRepeat::No) {
             peer.notice=if audio.toggle_muted() {
                 "Native audio muted".into()
             } else { "Native audio enabled".into() };
         }
-        let lower = window.is_key_pressed(Key::F10, KeyRepeat::No);
-        let higher = window.is_key_pressed(Key::F11, KeyRepeat::No);
+        let adjust_audio = !controls_open && !source_shortcut;
+        let lower = adjust_audio && window.is_key_pressed(Key::F10, KeyRepeat::No);
+        let higher = adjust_audio && window.is_key_pressed(Key::F11, KeyRepeat::No);
         if lower || higher {
             let music = window.is_key_down(Key::LeftShift) ||
                 window.is_key_down(Key::RightShift);
@@ -4506,7 +4508,7 @@ pub fn connect_remote_with_trust(
                 }
             }
         }
-        if !show_controls_help && window.is_key_pressed(Key::Space, KeyRepeat::No) {
+        if !show_controls_help && !source_shortcut && window.is_key_pressed(Key::Space, KeyRepeat::No) {
             if peer.spectator && !peer.time_control_authorized {
                 soundtrack_paused=!soundtrack_paused;
                 peer.notice=if soundtrack_paused {
@@ -4523,7 +4525,7 @@ pub fn connect_remote_with_trust(
                 }
             }
         }
-        if !show_controls_help && peer.time_control_authorized &&
+        if !show_controls_help && peer.time_control_authorized && !source_shortcut &&
             !window.is_key_down(Key::LeftShift) &&
             !window.is_key_down(Key::RightShift) &&
             window.is_key_pressed(Key::N, KeyRepeat::No)
@@ -4540,7 +4542,7 @@ pub fn connect_remote_with_trust(
             }
         }
         if !show_controls_help && !peer.spectator &&
-            !show_battle_menu && surrender_confirmation.is_none() &&
+            !show_battle_menu && surrender_confirmation.is_none() && !source_shortcut &&
             window.is_key_down(Key::LeftShift) &&
             window.is_key_pressed(Key::F4,KeyRepeat::No) {
             if let Err(error)=peer.request_forfeit() {
@@ -4553,8 +4555,11 @@ pub fn connect_remote_with_trust(
         // Backspace mirrors the local tactical client's cancellation
         // without closing the battle. Escape still exits only when no
         // targeting or shooting UI is active.
-        let cancel = window.is_key_pressed(Key::Backspace, KeyRepeat::No);
-        let escape = controls.menu_pressed(&window);
+        let cancel = (!source_shortcut || shooting_menu || surrender_confirmation.is_some()) &&
+            window.is_key_pressed(Key::Backspace, KeyRepeat::No);
+        let escape_available = !source_shortcut || show_controls_help ||
+            shooting_menu || surrender_confirmation.is_some();
+        let escape = controls.menu_pressed(&window, escape_available);
         if surrender_confirmation.is_some() && (escape || cancel) {
             surrender_confirmation=None;
         } else if !controls_open && !menu_action_consumed && escape && show_controls_help {
@@ -4623,7 +4628,8 @@ pub fn connect_remote_with_trust(
             peer.battle_result_receipt.is_none() &&
             peer.notice!="Host restarted: original battle cannot be resumed";
         let requested_reconnect=surrender_confirmation.is_none() &&
-            !show_controls_help && window.is_key_pressed(Key::F5, KeyRepeat::No);
+            !show_controls_help && (!peer.connected || !source_shortcut) &&
+            window.is_key_pressed(Key::F5, KeyRepeat::No);
         if reconnect_task.is_none() &&
             (requested_reconnect || auto_reconnect && now>=next_reconnect_at)
         {
@@ -5069,7 +5075,7 @@ pub fn connect_remote_with_trust(
                     peer.notice=error.to_string();
                 }
             }
-        } else if !menu_action_consumed && window.is_active() &&
+        } else if !menu_action_consumed && window.is_active() && !source_shortcut &&
             window.is_key_pressed(Key::F4,KeyRepeat::No) &&
             !window.is_key_down(Key::LeftShift) &&
             !window.is_key_down(Key::RightShift) {
@@ -5095,7 +5101,7 @@ pub fn connect_remote_with_trust(
         let speed_clicked = hud_button_clicked(&mut speed_button_press, speed_hovered,
             window.get_mouse_down(MouseButton::Left), last_left);
         if let Some((world, revision)) = speed_scope.filter(|_| speed_ready &&
-            (speed_clicked || window.is_key_pressed(Key::F12, KeyRepeat::No)))
+            (speed_clicked || !source_shortcut && window.is_key_pressed(Key::F12, KeyRepeat::No)))
         {
             speed_button_press = false;
             match peer.request_cycle_speed(world, revision) {
@@ -5119,7 +5125,7 @@ pub fn connect_remote_with_trust(
         let clicked_retreat = hud_button_clicked(&mut retreat_button_press, retreat_hovered,
             window.get_mouse_down(MouseButton::Left), last_left);
         if let Some(state) = retreat_state.filter(|_| window.is_active() &&
-            (clicked_retreat || window.is_key_pressed(Key::F3, KeyRepeat::No)))
+            (clicked_retreat || !source_shortcut && window.is_key_pressed(Key::F3, KeyRepeat::No)))
         {
             let action = json!({"kind": "activate_retreat", "input": {
                 "world_id": state["world_id"], "episode_revision": state["episode_revision"],
@@ -5227,8 +5233,7 @@ pub fn connect_remote_with_trust(
                 // command; Shift+I remains the Circle tactical shortcut.
                 if controls.command_for_key(&window, key, "Mini Map") { continue; }
                 let numbered = controls.squad_number_for_key(&window, key);
-                let source_chord = controls.has_source_chord(&window);
-                let cycle = !source_chord && (key == Key::Tab ||
+                let cycle = !source_shortcut && (key == Key::Tab ||
                     (!shift && matches!(key, Key::PageUp | Key::PageDown)));
                 if numbered.is_some() || cycle {
                     if held_fire_active { continue; }
@@ -5272,7 +5277,7 @@ pub fn connect_remote_with_trust(
                     }
                     continue;
                 }
-                if shift && !source_chord && matches!(key, Key::PageUp | Key::PageDown) {
+                if shift && !source_shortcut && matches!(key, Key::PageUp | Key::PageDown) {
                     let current=first_selected(peer.state.as_ref(),&selected)
                         .and_then(|s|s["shooting"].as_u64()).unwrap_or(1).clamp(1,40);
                     let next=if key==Key::PageUp{(current+1).min(40)}
@@ -5285,7 +5290,7 @@ pub fn connect_remote_with_trust(
                 }
                 // Legacy targeting gestures are available when the chord
                 // is free in the source shooting and tactical bindings.
-                let shifted_action = if shift && !control && !source_chord &&
+                let shifted_action = if shift && !control && !source_shortcut &&
                     !controls.has_native_tactical_chord(&window, key)
                 {
                     match key {
@@ -5297,7 +5302,7 @@ pub fn connect_remote_with_trust(
                         _=>None,
                     }
                 } else { None };
-                let action=if key == Key::A && control && !source_chord {
+                let action=if key == Key::A && control && !source_shortcut {
                     Some(HudAction::SelectAll)
                 } else if shifted_action.is_some() {
                     shifted_action
@@ -6524,6 +6529,10 @@ pub fn connect_remote_with_trust(
         peer.metrics.present_seconds+=present_seconds;
         peer.metrics.present_max_seconds=peer.metrics.present_max_seconds.max(present_seconds);
         peer.metrics.frames_rendered += 1;
+        if close_controls {
+            controls_open = false;
+            show_controls_help = false;
+        }
     }
     let session_seconds = started.elapsed().as_secs_f64();
     println!("{}",json!({

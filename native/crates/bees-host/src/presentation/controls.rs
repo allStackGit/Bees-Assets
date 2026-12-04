@@ -405,8 +405,9 @@ pub fn show_control_settings_for_profile(profile_root: Option<&Path>) -> Result<
     window.set_target_fps(30);
     let mut pixels = vec![0; WIDTH * HEIGHT];
     while window.is_open() {
-        if window.is_key_pressed(Key::F5, KeyRepeat::No) ||
-            (controls.mode == EditMode::Navigate && window.is_key_pressed(Key::Escape, KeyRepeat::No)) {
+        if !controls.editing_binding() && (window.is_key_pressed(Key::F5, KeyRepeat::No) ||
+            window.is_key_pressed(Key::Escape, KeyRepeat::No))
+        {
             break;
         }
         controls.edit(&window);
@@ -817,9 +818,13 @@ impl NativeControls {
         self.unity.claimed(window)
     }
 
-    pub(crate) fn menu_pressed(&self, window: &Window) -> bool {
-        window.is_key_pressed(Key::Escape, KeyRepeat::No) ||
+    pub(crate) fn menu_pressed(&self, window: &Window, allow_escape: bool) -> bool {
+        (allow_escape && window.is_key_pressed(Key::Escape, KeyRepeat::No)) ||
             self.unity.pressed("Open Menu", window, KeyRepeat::No) == Some(true)
+    }
+
+    pub(crate) fn editing_binding(&self) -> bool {
+        self.mode != EditMode::Navigate
     }
 
     pub(crate) fn squad_number_for_key(&self, window: &Window, key: Key) -> Option<u8> {

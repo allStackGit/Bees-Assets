@@ -1096,8 +1096,12 @@ impl NativeClient {
             self.previous_frame = self.next_step;
             return Ok(NativeClientAction::Wait);
         }
-        // The menu shortcut keeps playback and terminal close semantics.
-        if self.controls.menu_pressed(&self.window) {
+        let source_shortcut = self.controls.has_source_chord(&self.window);
+        let escape_available = !source_shortcut || self.show_controls_help ||
+            self.renderer.show_shooting_menu || self.result_controls.is_some() ||
+            view.terminal_result.is_some();
+        // Escape still closes open overlays, even when rebound in battle.
+        if !self.controls_open && self.controls.menu_pressed(&self.window, escape_available) {
             if self.show_controls_help {
                 self.show_controls_help = false;
                 self.codex_open = false;
@@ -1128,10 +1132,22 @@ impl NativeClient {
         }
         // The original Settings menu is a client-only modal. A rebind
         // modifies the shared local configuration, never a gameplay input.
-        if self.result_controls.is_none() && self.held_fire_target.is_none() &&
-            self.window.is_key_pressed(Key::F5,KeyRepeat::No)
+        let settings_key = self.window.is_key_pressed(Key::F5, KeyRepeat::No);
+        if self.controls_open && !self.controls.editing_binding() &&
+            (settings_key || self.window.is_key_pressed(Key::Escape, KeyRepeat::No))
         {
-            self.controls_open=!self.controls_open;
+            self.controls_open = false;
+            self.left_was_down = self.window.get_mouse_down(MouseButton::Left);
+            self.right_was_down = self.window.get_mouse_down(MouseButton::Right);
+            self.window.update();
+            self.next_step = Instant::now();
+            self.previous_frame = self.next_step;
+            return Ok(NativeClientAction::Wait);
+        }
+        if !self.controls_open && !source_shortcut && settings_key &&
+            self.result_controls.is_none() && self.held_fire_target.is_none()
+        {
+            self.controls_open = true;
             self.next_step=Instant::now();
             self.shooting_press=None;
             self.right_press=None;
@@ -1304,7 +1320,8 @@ impl NativeClient {
         } else {
             self.result_press = None;
         }
-        if self.window.is_key_pressed(Key::F1, KeyRepeat::No) &&
+        if (!source_shortcut || self.show_controls_help) &&
+            self.window.is_key_pressed(Key::F1, KeyRepeat::No) &&
             self.held_fire_target.is_none() && !self.battle_menu_open
         {
             self.codex_open = false;
@@ -1367,7 +1384,8 @@ impl NativeClient {
             self.held_fire_target = None;
         }
         self.renderer.selection.synchronize(&view);
-        if self.window.is_key_pressed(Key::F2, KeyRepeat::No) &&
+        if (!source_shortcut || self.show_controls_help) &&
+            self.window.is_key_pressed(Key::F2, KeyRepeat::No) &&
             self.held_fire_target.is_none()
         {
             self.codex_open = !self.codex_open;
@@ -1590,7 +1608,7 @@ impl NativeClient {
         let clicked_retreat = crate::presentation::hud_button_clicked(&mut self.retreat_button_press,
             retreat_hovered, retreat_left_down, self.left_was_down);
         if let Some(side) = retreat_side.filter(|_| self.window.is_active() &&
-            (clicked_retreat || self.window.is_key_pressed(Key::F3, KeyRepeat::No)))
+            (clicked_retreat || !source_shortcut && self.window.is_key_pressed(Key::F3, KeyRepeat::No)))
         {
             if clicked_retreat {
                 self.left_was_down = false;
@@ -1608,7 +1626,7 @@ impl NativeClient {
         }
         if !self.playback && !self.show_controls_help && !briefing &&
             self.held_fire_target.is_none() && view.terminal_result.is_none() &&
-            self.window.is_active() && self.window.is_key_pressed(Key::F4, KeyRepeat::No) {
+            self.window.is_active() && !source_shortcut && self.window.is_key_pressed(Key::F4, KeyRepeat::No) {
             if self.squad_practice { return Ok(NativeClientAction::Quit); }
             if let Some(side) = view.player_authority.player_viewer_side() {
                 if view.can_surrender(side) {
@@ -1640,7 +1658,7 @@ impl NativeClient {
             speed_hovered, retreat_left_down, self.left_was_down);
         // Speed changes only the pacing of the existing fixed world step.
         if speed_available && self.window.is_active() &&
-            (speed_clicked || self.window.is_key_pressed(Key::F12, KeyRepeat::No)) {
+            (speed_clicked || !source_shortcut && self.window.is_key_pressed(Key::F12, KeyRepeat::No)) {
             self.speed_button_press = false;
             if speed_clicked {
                 self.speed_button_clicks += 1;
@@ -1655,14 +1673,14 @@ impl NativeClient {
                 _ => "Game speed 1x",
             };
         }
-        if !self.show_controls_help &&
+        if !self.show_controls_help && !source_shortcut &&
             self.window.is_key_pressed(Key::Space, KeyRepeat::No)
         {
             self.paused = !self.paused;
             self.next_step = now;
         }
         self.audio.set_paused(self.paused || self.show_controls_help);
-        if self.window.is_active() && self.window.is_key_pressed(Key::F7, KeyRepeat::No) {
+        if self.window.is_active() && !source_shortcut && self.window.is_key_pressed(Key::F7, KeyRepeat::No) {
             let shifted=self.window.is_key_down(Key::LeftShift) ||
                 self.window.is_key_down(Key::RightShift);
             if shifted {
@@ -1683,7 +1701,7 @@ impl NativeClient {
         // soundtrack/effect voices, including source WarpGate loops. Shift
         // adjusts the music channel; unmodified F10/F11 adjust effects.
         // No audio mixer work is added to the physical game or PPO loop.
-        if self.window.is_active() {
+        if self.window.is_active() && !source_shortcut {
             let decrease = self.window.is_key_pressed(Key::F10, KeyRepeat::No);
             let increase = self.window.is_key_pressed(Key::F11, KeyRepeat::No);
             if decrease || increase {
@@ -1699,7 +1717,7 @@ impl NativeClient {
                 };
             }
         }
-        if self.window.is_active() && self.window.is_key_pressed(Key::F8, KeyRepeat::No) {
+        if self.window.is_active() && !source_shortcut && self.window.is_key_pressed(Key::F8, KeyRepeat::No) {
             self.performance.enabled = !self.performance.enabled;
             // A disabled interval must not dilute the next measured SPS.
             self.performance.sampled = false;
@@ -1710,7 +1728,7 @@ impl NativeClient {
             self.performance.present_at_start = self.window_update_wall_seconds;
             self.performance.clamps_at_start = self.pacing_lag_clamps;
         }
-        if !self.show_controls_help && self.window.is_active() &&
+        if !self.show_controls_help && self.window.is_active() && !source_shortcut &&
             self.window.is_key_pressed(Key::F9, KeyRepeat::No) &&
             self.held_fire_target.is_none()
         {
@@ -1762,11 +1780,11 @@ impl NativeClient {
             self.minimap_toggle_press = false;
             if !self.renderer.show_minimap { self.minimap_dragging = false; }
         }
-        let single_step = self.paused && !self.show_controls_help &&
+        let single_step = self.paused && !self.show_controls_help && !source_shortcut &&
             !self.window.is_key_down(Key::LeftShift) &&
             !self.window.is_key_down(Key::RightShift) &&
             self.window.is_key_pressed(Key::N, KeyRepeat::No);
-        if !self.show_controls_help && self.window.is_key_pressed(Key::Tab, KeyRepeat::No) &&
+        if !self.show_controls_help && !source_shortcut && self.window.is_key_pressed(Key::Tab, KeyRepeat::No) &&
             world_count > 1 && self.held_fire_target.is_none() {
             self.selected_world = (self.selected_world + 1) % world_count;
             self.renderer.set_map_background(
@@ -1804,7 +1822,7 @@ impl NativeClient {
             self.spectator_follow = None;
             self.renderer.camera = NativeCamera::fit(self.bounds, width, height);
         }
-        if self.window.is_active() && self.window.is_key_pressed(Key::F6, KeyRepeat::No) {
+        if self.window.is_active() && !source_shortcut && self.window.is_key_pressed(Key::F6, KeyRepeat::No) {
             self.input_feedback = self.controls.toggle_edge_scrolling(self.source_edge_scrolling);
         }
         let speed = 500.0 * elapsed / self.renderer.camera.pixels_per_unit;
@@ -2116,7 +2134,7 @@ impl NativeClient {
              ((self.window.is_key_down(Key::LeftCtrl) ||
                self.window.is_key_down(Key::RightCtrl)) &&
               self.window.is_key_pressed(Key::A, KeyRepeat::No) &&
-              !self.controls.has_source_chord(&self.window)))
+              !source_shortcut))
         {
             self.renderer.selection.select_all_player_squads(&view);
             self.renderer.selected_ship = self.renderer.selection
@@ -2138,7 +2156,7 @@ impl NativeClient {
             );
             let was_numbered = selected.is_some();
             let selected = selected.or_else(|| {
-                if self.controls.has_source_chord(&self.window) { return None; }
+                if source_shortcut { return None; }
                 let forward = self.window.is_key_pressed(
                     Key::PageDown, KeyRepeat::No);
                 let backward = self.window.is_key_pressed(
@@ -2224,7 +2242,7 @@ impl NativeClient {
                     }
                 }
             }
-            if self.window.is_key_pressed(Key::Backspace, KeyRepeat::No) {
+            if !source_shortcut && self.window.is_key_pressed(Key::Backspace, KeyRepeat::No) {
                 self.support_mode = None;
                 self.selection_drag = None;
                 self.renderer.selection_box = None;
