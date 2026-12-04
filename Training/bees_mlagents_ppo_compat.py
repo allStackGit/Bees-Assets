@@ -752,6 +752,7 @@ def _structured_training_slot_limits(
     *,
     include_group_observations: bool = True,
     current_observations_cpu=None,
+    packed_group_observations=None,
 ):
     """Find occupied structured-slot prefixes needed by the active structured encoders."""
 
@@ -833,8 +834,14 @@ def _structured_training_slot_limits(
     highest = {name: 0 for name in families}
     entity_weapon_highest = 0
 
+    def saturated():
+        return (entity_weapon_highest == ENTITY_WEAPON_COUNT and
+                all(highest[name] == count for name, (_, count, _) in families.items()))
+
     def scan(values):
         nonlocal entity_weapon_highest
+        if saturated():
+            return
         candidate = np.asarray(values, dtype=np.float32)
         if candidate.ndim == 1:
             if candidate.shape[0] != BEES_OBSERVATION_SIZE:
@@ -844,7 +851,12 @@ def _structured_training_slot_limits(
             return
 
         for name, indices in presence_indices.items():
-            presence = candidate[:, indices]
+            if highest[name] == len(indices):
+                continue
+            # A prefix already known to be occupied cannot increase the
+            # required slot limit. Read only the remaining columns.
+            previous = highest[name]
+            presence = candidate[:, indices[previous:]]
             occupied = np.any(
                 np.isfinite(presence) & (presence > 0.0),
                 axis=0,
@@ -853,33 +865,52 @@ def _structured_training_slot_limits(
             if occupied_indices.size:
                 highest[name] = max(
                     highest[name],
-                    int(occupied_indices[-1]) + 1,
+                    previous + int(occupied_indices[-1]) + 1,
                 )
 
-        for weapon_index, indices in enumerate(weapon_presence_indices):
-            presence = candidate[:, indices]
+        for weapon_index in range(ENTITY_WEAPON_COUNT - 1, entity_weapon_highest - 1, -1):
+            presence = candidate[:, weapon_presence_indices[weapon_index]]
             if np.any(np.isfinite(presence) & (presence > 0.0)):
-                entity_weapon_highest = max(
-                    entity_weapon_highest,
-                    weapon_index + 1,
-                )
+                entity_weapon_highest = weapon_index + 1
+                break
 
-    scan(current)
+    def scan_matrix(values):
+        # Bound column-gather temporaries even with a very large PPO buffer.
+        for start in range(0, len(values), 2048):
+            if saturated():
+                break
+            scan(values[start:start + 2048])
 
-    if include_group_observations:
-        # Generic POCA feeds full groupmate observations through the structured
-        # encoder, so its slot limits must include group rows. The factorized
-        # critic never does; scanning those 7,743-wide rows would recreate the
-        # dominant CPU data multiplication that this learner removes.
-        group_field = batch[GroupObsUtil.get_name_at(0)]
-        group_chunk = []
-        for group_entry in group_field:
-            group_chunk.extend(group_entry)
-            while len(group_chunk) >= 128:
-                scan(np.asarray(group_chunk[:128], dtype=np.float32))
-                del group_chunk[:128]
-        if group_chunk:
-            scan(np.asarray(group_chunk, dtype=np.float32))
+    scan_matrix(current)
+
+    if include_group_observations and not saturated():
+        if isinstance(packed_group_observations, _PocaPackedGroupObs):
+            # Every position references the complete immutable unique pool.
+            # Scanning shared storage once gives exactly the same occupied
+            # prefixes as scanning the repeated original group rows.
+            seen = set()
+            for field in packed_group_observations.fields:
+                for position in field:
+                    if saturated():
+                        break
+                    if position is None or id(position.values) in seen:
+                        continue
+                    seen.add(id(position.values))
+                    scan_matrix(position.values.numpy())
+        else:
+            # Ragged caches still need every occupied group position, but
+            # stop once all prefix limits have reached their legal maxima.
+            group_field = batch[GroupObsUtil.get_name_at(0)]
+            group_chunk = []
+            for group_entry in group_field:
+                if saturated():
+                    break
+                group_chunk.extend(group_entry)
+                while len(group_chunk) >= 128 and not saturated():
+                    scan(group_chunk[:128])
+                    del group_chunk[:128]
+            if group_chunk and not saturated():
+                scan(group_chunk)
 
     def add_extra(value):
         if isinstance(value, (list, tuple)):
@@ -3089,6 +3120,7 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
             buffer,
             include_group_observations=not factorized_group_obs,
             current_observations_cpu=current_obs[0],
+            packed_group_observations=groupmate_obs,
         ),
         "storage": "cpu",
     }
