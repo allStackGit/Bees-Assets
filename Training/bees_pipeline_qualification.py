@@ -275,6 +275,8 @@ def ppo(root, options, behavior, spec, policy, records, *, updates=1, snapshot=N
     distinct = sum(len(record.steps) for record in records)
     if not distinct:
         raise RuntimeError("Empty disposable PPO fixture.")
+    from bees_hub_live_metrics import kernel_dispatch_counts
+    dispatch_start = kernel_dispatch_counts()
     measured = []
     for update in range(updates):
         started = time.perf_counter()
@@ -330,13 +332,18 @@ def ppo(root, options, behavior, spec, policy, records, *, updates=1, snapshot=N
             if not all(torch.isfinite(value).all().item() for value in state.values()
                        if torch.is_tensor(value)):
                 raise RuntimeError("MA-POCA qualification generated nonfinite optimizer state.")
+    dispatches = {key:value-dispatch_start.get(key,0)
+                  for key,value in kernel_dispatch_counts().items()
+                  if value>dispatch_start.get(key,0)}
     return {"component":"disposable_poca_update",
             **measured[-1], "learner_kernel_requests":learner_kernel_requests(),
+            "kernel_python_dispatches":dispatches,
             "distinct_fixture_experiences":distinct,
             "replayed_fixture":updates>1 or any(row["experiences"]>distinct for row in measured),
             "minibatch_size":settings.hyperparameters.batch_size,
             "epochs":settings.hyperparameters.num_epoch,
-            "update_measurements":measured, "weights_saved":False}
+            "update_measurements":measured, "weights_saved":False,
+            "temporary_comparison_state":snapshot is not None}
 
 
 def _learner_comparison_worker(fixture, destination, selector, requests, updates):
@@ -477,6 +484,21 @@ def compare_learner_kernels(root, job, options, behavior, spec, policy, records,
             rows = metrics["update_measurements"][1:]
             return sum(row["experiences"] for row in rows)/sum(row["update_seconds"] for row in rows)
         before,after = steady_rate(reference["metrics"]),steady_rate(candidate["metrics"])
+        dispatches = candidate["metrics"]["kernel_python_dispatches"]
+        def used(*names):
+            return any(count>0 and key.split(":")[0] in names
+                       for key,count in dispatches.items())
+        observed = {
+            "BEES_LEARNER_FUSED_LOSSES":all(used(name) for name in (
+                "fused_policy","fused_value","fused_gaussian","fused_categorical")),
+            "BEES_PACKED_ATTENTION_TRITON":used("packed_attention"),
+            "BEES_LEARNER_BF16":used("bf16_linear","bf16_batched_linear"),
+            "BEES_LEARNER_SDPA":used("sdpa_api"),
+            "BEES_LEARNER_CUDA_GRAPHS":any(
+                row.get("graph_full_replays",0)>0 or row.get("graph_adam_replays",0)>0
+                for row in candidate["metrics"]["update_measurements"]),
+        }
+        missing = sorted(key for key in requests if not observed[key])
         within_tolerance = None if max_relative_update_error is None else all(
             numerical[role]["relative_update_error"] is not None
             and numerical[role]["relative_update_error"]<=max_relative_update_error
@@ -485,11 +507,15 @@ def compare_learner_kernels(root, job, options, behavior, spec, policy, records,
             "reference":reference["metrics"],"candidate":candidate["metrics"],
             "reference_steady_update_sps":before,"candidate_steady_update_sps":after,
             "steady_speedup":after/before,"numerical":numerical,
+            "requested_modes_not_exercised":missing,
+            "all_requested_modes_exercised":not missing,
             "max_relative_update_error":max_relative_update_error,
             "within_tolerance":within_tolerance,
             "scope":"single-device disposable repeated fixture; not live SPS or policy-quality equivalence"}
         reports.append(report)
         print(json.dumps(report,allow_nan=False),flush=True)
+    if any(not report["all_requested_modes_exercised"] for report in reports):
+        raise RuntimeError("The fixture did not exercise every requested kernel mode; inspect dispatch and graph replay counts.")
     if max_relative_update_error is not None and any(
             report["within_tolerance"] is not True for report in reports):
         raise RuntimeError("Candidate exceeded the requested parameter-update divergence bound.")
