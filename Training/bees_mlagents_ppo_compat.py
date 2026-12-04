@@ -5054,6 +5054,156 @@ def _poca_prepare_parallel_max_agents(optimizer, groupmate_counts) -> None:
         current.copy_(torch.maximum(current, candidate))
 
 
+def _poca_dual_options_compatible():
+    opts = _POCA_OPTIMIZATIONS
+    return (
+        opts.stream_shards == 1
+        and not opts.critic_baseline_overlap
+        and not opts.minibatch_prefetch
+    )
+
+
+def _poca_release_dual_graphs(optimizer, device=None):
+    """Retire graph-owned storage only at a completed shard boundary."""
+    states = getattr(optimizer, "_bees_dual_graphs", None)
+    if not states:
+        return False
+    keys = tuple(states) if device is None else (device.index,)
+    released = False
+    for key in keys:
+        state = states.pop(key, None)
+        if state is None:
+            continue
+        if state.get("graph") is not None:
+            released = True
+            for parameter, grad in state["gradients"]:
+                if parameter.grad is grad:
+                    parameter.grad = None
+    return released
+
+
+def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, execute):
+    """Capture one device-local forward/backward, never the optimizer step.
+
+    The caller serializes graph setup across devices and holds both GPU
+    leases. Replay uses stable device-local input and parameter storage.
+    Layouts that change execution or gradient participation remain eager.
+    """
+    from mlagents.torch_utils import torch
+
+    states = getattr(optimizer, "_bees_dual_graphs", None)
+    if states is None:
+        states = optimizer._bees_dual_graphs = {}
+    state = states.setdefault(device.index, {})
+    if state.get("disabled"):
+        return None
+    leaves = []
+    parameters = tuple(t for t in tensors.values() if t.requires_grad)
+    signature = (
+        _poca_graph_inputs_layout(live, leaves),
+        tuple((name, id(tensor), tensor.data_ptr(), tuple(tensor.shape), tensor.dtype,
+               tensor.requires_grad) for name, tensor in sorted(tensors.items())),
+        tuple(module.training for module in modules.modules()),
+    )
+    if state.get("graph") is not None:
+        if state["signature"] != signature:
+            _poca_release_dual_graphs(optimizer, device)
+            states[device.index] = {"disabled": True}
+            return None
+        _poca_copy_full_cuda_graph_inputs(state["inputs"], leaves)
+        # Both the ordinary zero_grad and replica refresh clear .grad
+        # between minibatches. Reattach only the captured active leaves.
+        for parameter, grad in state["gradients"]:
+            parameter.grad = grad
+        state["graph"].replay()
+        _POCA_TIMING_STATE.graph_replays = int(
+            getattr(_POCA_TIMING_STATE, "graph_replays", 0)
+        ) + 1
+        _POCA_TIMING_STATE.dual_graph_replays = int(
+            getattr(_POCA_TIMING_STATE, "dual_graph_replays", 0)
+        ) + 1
+        return state["outputs"]
+
+    if state.get("signature") != signature:
+        # Require repeated exact layouts before spending graph setup time.
+        states[device.index] = {"signature": signature}
+        return None
+
+    if "warm_active" not in state:
+        stream = torch.cuda.Stream(device=device)
+        stream.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.stream(stream):
+            outputs = execute(live)
+        # This is the real minibatch backward, not an extra optimizer
+        # step. Synchronize once so no side-stream allocation escapes.
+        stream.synchronize()
+        state["stream"] = stream
+        state["warm_active"] = tuple(id(p) for p in parameters if p.grad is not None)
+        _POCA_TIMING_STATE.graph_warmups = int(
+            getattr(_POCA_TIMING_STATE, "graph_warmups", 0)
+        ) + 1
+        return outputs
+
+    # The measured full-minibatch eager workspace is a conservative bound
+    # for either shard. Require spare physical VRAM in addition to the
+    # graph-owned input buffers and the inference owner's reserve.
+    shape = _poca_workspace_shape({
+        "groupmate_counts": counts, "slot_limits": live["slot_limits"],
+    }, live["args"][0][0].shape[0])
+    free, total = torch.cuda.mem_get_info(device.index)
+    reserve, comparable = _poca_workspace_reserve(
+        getattr(optimizer, "_bees_single_device_workspace", None), shape, total
+    )
+    static_bytes = sum(t.numel() * t.element_size() for t in leaves)
+    inference_reserve = (
+        getattr(optimizer, "_bees_secondary_inference_reserve", 0)
+        if device.index == 1 else 0
+    )
+    budget = getattr(optimizer, "_bees_secondary_budget", total) if device.index == 1 else total
+    if (
+        not comparable
+        or free < reserve + static_bytes + inference_reserve
+        or torch.cuda.memory_allocated(device.index) + reserve + static_bytes > budget
+    ):
+        states[device.index] = {"disabled": True}
+        _POCA_TIMING_STATE.graph_memory_skips = int(
+            getattr(_POCA_TIMING_STATE, "graph_memory_skips", 0)
+        ) + 1
+        return None
+
+    # No other device submission is allowed while capturing. The two
+    # independent graphs replay asynchronously on their respective streams.
+    torch.cuda.synchronize(0)
+    torch.cuda.synchronize(1)
+    static = _poca_transform_selected_minibatch(live, lambda tensor: tensor.detach().clone())
+    for parameter in parameters:
+        parameter.grad = None
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=state["stream"], capture_error_mode="thread_local"):
+        outputs = execute(static)
+    active = tuple(id(p) for p in parameters if p.grad is not None)
+    if active != state["warm_active"]:
+        for parameter in parameters:
+            parameter.grad = None
+        states[device.index] = {"disabled": True}
+        return None
+    # Capture records work; replay is the first actual backward.
+    graph.replay()
+    static_leaves = []
+    _poca_graph_inputs_layout(static, static_leaves)
+    state.update(
+        graph=graph, static=static, inputs=static_leaves, outputs=outputs,
+        gradients=tuple((p, p.grad) for p in parameters if p.grad is not None),
+    )
+    _POCA_TIMING_STATE.graph_captures = int(
+        getattr(_POCA_TIMING_STATE, "graph_captures", 0)
+    ) + 1
+    _POCA_TIMING_STATE.dual_graph_captures = int(
+        getattr(_POCA_TIMING_STATE, "dual_graph_captures", 0)
+    ) + 1
+    return outputs
+
+
 def _poca_dual_device_forward(
     optimizer, current_obs, actions, act_masks, groupmate_obs, groupmate_actions, cached, share,
     *, forward_source=None, secondary_rows=None, shard_loss=None, shard_targets=None,
@@ -5232,12 +5382,64 @@ def _poca_dual_device_forward(
                     event_start = torch.cuda.Event(enable_timing=True)
                     event_end = torch.cuda.Event(enable_timing=True)
                     event_start.record()
-                if secondary_shard:
-                    output = torch.func.functional_call(replica, replica_state, args, strict=True)
-                else:
-                    output = shard(*args)
-                if shard_loss is not None:
-                    output = shard_loss(output, shard_targets(start, end, device))
+                targets = None if shard_loss is None else shard_targets(start, end, device)
+
+                def forward(args):
+                    if secondary_shard:
+                        return torch.func.functional_call(replica, replica_state, args, strict=True)
+                    return shard(*args)
+
+                output = None
+                if targets is not None and _POCA_OPTIMIZATIONS.cuda_graphs:
+                    # The graph owns every changing tensor and every Python
+                    # branch decision. Use finite, bucketed group padding or
+                    # gather from the true deduplicated encoding.
+                    counts = cached["groupmate_counts"][start:end]
+                    dedup = getattr(_POCA_GROUP_BATCH_STATE, "dedup_plan", None)
+                    graph_plan, _ = _poca_build_group_cuda_graph_plan(
+                        counts, len(groups), focal[0], dedup
+                    )
+                    if graph_plan is not None:
+                        def place(tensor):
+                            return tensor.to(device=device, non_blocking=True)
+                        graph_dedup = None if dedup is None else {
+                            "unique_obs": dedup["unique_obs"],
+                            "current_inverse": dedup["current_inverse"],
+                            "packed_entity_plan": dedup.get("packed_entity_plan"),
+                        }
+                        live = _poca_transform_selected_minibatch({
+                            "args": args, "targets": targets,
+                            "dimension_mask": _POLICY_DIMENSION_MASK_STATE.mask,
+                            "group_plan": graph_plan, "dedup_plan": graph_dedup,
+                            "slot_limits": dict(slot_limits or {}),
+                        }, place)
+                        module = replica if secondary_shard else shard
+                        tensors = replica_state if secondary_shard else dict(
+                            (*shard.named_parameters(), *shard.named_buffers())
+                        )
+
+                        def execute(inputs):
+                            _POCA_GROUP_BATCH_STATE.graph_plan = inputs["group_plan"]
+                            _POCA_GROUP_BATCH_STATE.dedup_plan = inputs["dedup_plan"]
+                            _POCA_GROUP_BATCH_STATE.encoded_cache = {}
+                            _POLICY_DIMENSION_MASK_STATE.mask = inputs["dimension_mask"]
+                            try:
+                                return shard_loss(forward(inputs["args"]), inputs["targets"])
+                            finally:
+                                _POCA_GROUP_BATCH_STATE.graph_plan = None
+                                _POCA_GROUP_BATCH_STATE.dedup_plan = dedup
+                                _POCA_GROUP_BATCH_STATE.encoded_cache = {}
+                                _POLICY_DIMENSION_MASK_STATE.mask = live["dimension_mask"]
+
+                        output = _poca_device_shard_graph(
+                            optimizer, device, live, tensors, module, counts, execute
+                        )
+                    else:
+                        _poca_release_dual_graphs(optimizer, device)
+                if output is None:
+                    output = forward(args)
+                    if targets is not None:
+                        output = shard_loss(output, targets)
                 if sample_timing:
                     event_end.record()
                     work = int((cached["groupmate_counts"][start:end]+1).sum())
@@ -5275,9 +5477,9 @@ def _poca_dual_device_forward(
         if pairs:
             _POCA_UPDATE_CACHE_STATE.secondary_gradients = pairs
 
-        if executor is None:
-            # Trajectory/bootstrap work outside the PPO update retains the
-            # synchronous submission path and does not create a thread pool.
+        if executor is None or (shard_loss is not None and _POCA_OPTIMIZATIONS.cuda_graphs):
+            # Graph setup cannot overlap other CUDA submissions in this
+            # process. Replay still queues independent work on both devices.
             right = run(split, size, secondary, True, replica, state)
             left = run(0, split, primary, False)
         else:
@@ -8289,9 +8491,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         # train in all configured epochs. Do not count minibatches based on
         # retired factorized-critic logic.
         total_minibatches = num_epoch * (buffer_length // batch_size)
+        dual_enabled = bool(requested_secondary_share and _poca_dual_options_compatible())
         cpu_preparer = (
             _PocaCpuMinibatchPreparer(tensor_cache)
-            if tensor_cache is not None
+            if tensor_cache is not None and not dual_enabled
             else None
         )
         prefetcher = (
@@ -8432,8 +8635,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             if _POCA_UPDATE_CACHE_STATE.dual_share:
                 from concurrent.futures import ThreadPoolExecutor
                 _POCA_UPDATE_CACHE_STATE.dual_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bees-poca-secondary")
-                if (tensor_cache is not None and not _POCA_OPTIMIZATIONS.effective_sync_cleanup
-                        and not _POCA_OPTIMIZATIONS.minibatch_prefetch):
+                if tensor_cache is not None and dual_enabled:
                     _POCA_UPDATE_CACHE_STATE.dual_plan_prefetcher = _PocaDualPlanPrefetcher()
             gradient_noise = _sample_poca_gradient_noise(
                 self, update_buffer, tensor_cache, batch_size,
@@ -8701,6 +8903,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             if tensor_cache is not None:
                 tensor_cache.pop("_dual_observation_shards", None)
                 tensor_cache.pop("_dual_residency_attempted", None)
+            _poca_release_dual_graphs(self.optimizer)
             _POCA_UPDATE_CACHE_STATE.cache = None
             _POCA_UPDATE_CACHE_STATE.indices = None
             _POCA_UPDATE_CACHE_STATE.minibatch = None
@@ -9598,6 +9801,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 # Local backward may have completed on one shard, but Adam
                 # has not run. Discard partial gradients before eager fallback.
                 self.optimizer.zero_grad(set_to_none=True)
+                _poca_release_dual_graphs(self)
                 exchange = getattr(self, "_bees_secondary_exchange", None)
                 if exchange is not None:
                     exchange.clear()
@@ -9836,8 +10040,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             and self.policy.sequence_length == 1
             and getattr(_POCA_UPDATE_CACHE_STATE, "actor_update", True)
             and not getattr(self, "_bees_factorized_poca", False)
-            and not _POCA_OPTIMIZATIONS.effective_sync_cleanup
-            and not _POCA_OPTIMIZATIONS.minibatch_prefetch
+            and _poca_dual_options_compatible()
             and default_device().type == "cuda"
             and torch.cuda.is_available() and torch.cuda.device_count() == 2
             and torch.cuda.current_device() == 0
@@ -9869,6 +10072,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         input_bytes = rows*(1+shape["max_groupmates"])*(BEES_OBSERVATION_SIZE*8+4096)
                         if _poca_secondary_memory_admitted(self,shape,input_bytes):
                             break
+                        if _poca_release_dual_graphs(self, torch.device("cuda", 1)):
+                            with torch.cuda.device(1):
+                                torch.cuda.empty_cache()
+                            continue
                         if cache.pop("_dual_observation_shards", None) is not None:
                             indices, rows = original_indices, requested_rows
                             continue
