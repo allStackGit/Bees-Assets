@@ -5752,6 +5752,29 @@ def _poca_release_dual_graphs(optimizer, device=None):
     return released
 
 
+def _poca_graph_candidate_ready(state, signature):
+    """Identify a recurring layout without requiring consecutive matches.
+
+    At most sixteen minibatches' signatures are examined before abandoning
+    discovery for this frozen update. A chosen layout owns one capture
+    stream and at most one graph; other layouts remain eager.
+    """
+    attempts = state.get("discovery_attempts", 0)
+    if attempts >= 16:
+        return False, True
+    state["discovery_attempts"] = attempts + 1
+    candidate = state.get("candidate_signature")
+    if candidate is not None:
+        return signature == candidate, False
+    seen = state.setdefault("candidate_layouts", [])
+    if signature in seen:
+        state["candidate_signature"] = signature
+        state.pop("candidate_layouts", None)
+        return True, False
+    seen.append(signature)
+    return False, False
+
+
 def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, execute):
     """Capture one device-local forward/backward, never the optimizer step.
 
@@ -5809,18 +5832,15 @@ def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, 
         ) + 1
         return state["outputs"]
 
-    if state.get("signature") != signature:
-        # Bound the discovery cost on ragged workloads. If four distinct
-        # consecutive candidates fail to produce a stable layout, keep this
-        # shard eager for the remainder of the frozen update.
-        misses = state.get("misses", 0) + int("signature" in state)
-        states[device.index] = (
-            {"disabled": True} if misses >= 4 else
-            {"signature": signature, "misses": misses}
-        )
+    ready, exhausted = _poca_graph_candidate_ready(state, signature)
+    if exhausted:
+        states[device.index] = {"disabled": True}
+        return None
+    if not ready:
         return None
 
     if "warm_active" not in state:
+        state["signature"] = signature
         stream = torch.cuda.Stream(device=device)
         stream.wait_stream(torch.cuda.current_stream(device))
         with torch.cuda.stream(stream):
@@ -7564,7 +7584,6 @@ def _poca_full_cuda_graph_update(
             "device": device,
             "capture_warmed": False,
             "candidate_signature": None,
-            "candidate_hits": 0,
         }
         optimizer._bees_full_cuda_graph_state = state
 
@@ -7644,13 +7663,20 @@ def _poca_full_cuda_graph_update(
             **_entropy_coefficient_stats(decay_bet),
         }
 
-    # Do not probe/trim the allocator for every changing packed layout.
-    if state["candidate_signature"] != signature:
-        state["candidate_signature"] = signature
-        state["candidate_hits"] = 1
-        state["capture_warmed"] = False
+    # Recurring layouts need not appear consecutively. Do not allocate
+    # private pools for every distinct packed layout or probe indefinitely.
+    ready, exhausted = _poca_graph_candidate_ready(state, signature)
+    if exhausted:
+        _poca_release_full_cuda_graph(optimizer)
+        optimizer._bees_full_cuda_graph_disabled = True
         return None
-    state["candidate_hits"] += 1
+    if not ready:
+        return None
+    if state["capture_warmed"] and tuple(id(p) for p in active) != state["warm_active"]:
+        # The last eager minibatch may have had a different active set.
+        # Run this occurrence eagerly rather than capture an Adam step
+        # whose state initialization has not been qualified.
+        return None
 
     # Graphs pin private allocations. Account for the newly owned input
     # buffers and a measured, comparable eager workspace, not just a
