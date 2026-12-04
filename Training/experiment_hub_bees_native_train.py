@@ -1953,10 +1953,14 @@ def main():
             if len(local_ids)!=collectors or not local_ids.issubset(registered):
                 return None
             profiles=snapshot.get("registered_execution_profiles",{})
-            if not isinstance(profiles,dict):
+            revisions=snapshot.get("registered_execution_revisions",{})
+            remote_ids=registered.keys()-local_ids
+            if (not isinstance(profiles,dict) or not isinstance(revisions,dict)
+                    or any(not profiles.get(key) or type(revisions.get(key)) is not int
+                           for key in remote_ids)):
                 return None
-            return tuple(sorted((key,value,tuple(profiles.get(key) or ()))
-                                for key,value in registered.items() if key not in local_ids))
+            return tuple(sorted((key,registered[key],tuple(profiles[key]),revisions[key])
+                                for key in remote_ids))
         except (OSError,ValueError,KeyError,TypeError):
             return None
 
