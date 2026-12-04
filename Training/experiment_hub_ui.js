@@ -315,6 +315,23 @@ function hubComparisonPoints(run) {
     return evaluated.length?[...training,...evaluated].sort((a,b)=>
         (a.steps_completed??0)-(b.steps_completed??0)):training;
 }
+function hubBeesCurriculumSummary(job,step) {
+    const stages=job?.frozen_parameters?.curriculum?.stages;
+    if(job?.project_id!=='bees_native'||!Array.isArray(stages)||!stages.length)return '';
+    let remaining=Math.max(0,Number.isSafeInteger(step)?step:0);
+    for(const [i,stage] of stages.entries()) {
+        if(remaining<stage.steps||i===stages.length-1) {
+            const done=Math.min(remaining,stage.steps);
+            const next=stages[i+1];
+            return 'Scheduled stage '+(i+1)+'/'+stages.length+' · '+stage.name+
+                ' · '+done.toLocaleString()+'/'+stage.steps.toLocaleString()+' learning steps'+
+                (next?' · Next: '+next.name+
+                    ((next.environment_args||[]).length?' ('+next.environment_args.join(', ')+')':''):'');
+        }
+        remaining-=stage.steps;
+    }
+    return '';
+}
 function hubJobLabel(job) {
     const configuration=job?.configuration_name||job?.configuration_id||'Unnamed run';
     const base=job?.run_name?job.run_name+' · '+configuration:configuration;
@@ -4868,7 +4885,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const panel=document.createElement('fieldset');
         panel.dataset.beesCurriculum='1';
         const legend=document.createElement('legend');
-        legend.textContent='Curriculum (saved draft)';
+        legend.textContent='Curriculum';
         panel.append(legend);
         const toggle=document.createElement('label');
         const enabled=document.createElement('input');
@@ -4880,10 +4897,10 @@ document.addEventListener('DOMContentLoaded', () => {
         body.hidden=!enabled.checked;
         const notice=document.createElement('p');
         notice.className='muted';
-        notice.textContent='Save a reproducible stage definition in this Design revision. Execution is unavailable until the Bees learner supports stage transitions and earlier-environment sampling.';
+        notice.textContent='Stage thresholds are fixed learning-step totals. New battles sample the active stage or designated earlier stages; existing battles finish normally. Requires a curriculum-capable Unity build and isolated collectors. Evaluations monitor progress without changing the schedule.';
         body.append(notice);
         const replayLabel=document.createElement('label');
-        replayLabel.textContent='Earlier-environment sampling (%)';
+        replayLabel.textContent='Earlier-environment battle sampling (%)';
         const replay=document.createElement('input');
         replay.type='number';replay.min='0';replay.max='99.99';replay.step='any';
         replay.dataset.curriculumReplay='1';
@@ -7859,6 +7876,8 @@ document.addEventListener('DOMContentLoaded', () => {
             ].filter(Boolean);
             learningCell.append(recordHeading(measuredProgress.join(' · ')||
                 'No progress reported'));
+            const curriculumSummary=hubBeesCurriculumSummary(j,update);
+            if(curriculumSummary)learningCell.append(recordHeading(curriculumSummary));
             const fullLearning=learningSummary(j)+evaluation+availability+regressionText;
             if(fullLearning&&fullLearning!=='—')
                 learningCell.append(recordDetail('job-progress:'+j.id,
@@ -8703,7 +8722,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 (j.capacity_released_at?' · capacity released':'')+
                 (['finished','stopped','failed','unverified'].includes(j.status)&&
                     j.execution_diagnostic?' · '+j.execution_diagnostic:''));
-            cell(tr,learningSummary(j));
+            cell(tr,[hubBeesCurriculumSummary(j,progress?.steps_completed),learningSummary(j)].filter(Boolean).join(' · '));
             cell(tr,progress?.source_modified_at
                 ?new Date(progress.source_modified_at).toLocaleString():'—');
             const final=j.final_resource_usage;

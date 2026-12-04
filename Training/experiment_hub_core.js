@@ -58,6 +58,7 @@ function supportsJobRuntime(machine,job) {
                 Boolean(job.lease_id))&&
             machine?.installed_projects?.includes('bees_native')&&
             beesTrainerSettings.supports(pinned,job.frozen_parameters?.hyperparameters||{})&&
+            (!job.frozen_parameters?.curriculum||pinned?.curriculum_sampling===true)&&
             (!(job.frozen_parameters?.local_collectors>0)&&job.frozen_parameters?.inference_device!=='cpu'||
                 pinned?.fields?.some(field=>field.key==='local_collectors'))&&
             (job.frozen_parameters?.inference_device!=='separate'||beesSplitGpu(job,machine))&&
@@ -737,8 +738,8 @@ function validateBeesNativeDefinition(projectId,parameters,resources=null) {
         const resolved=resolveCurriculum(parameters.environment_args??[],parameters.curriculum);
         if(parameters.max_steps!==resolved.total_steps)
             throw Error('Bees curriculum total must equal the Design training step target.');
-        if(resources!==null)
-            throw Error('This saved curriculum is a draft. The Bees learner does not yet support executing curriculum stage transitions and earlier-environment sampling.');
+        if(!local)
+            throw Error('Bees curriculum requires isolated collectors (automatic or explicit).');
     }
     validateBeesEvaluation(parameters);
     if(validateHistoricalOpponents(parameters).length&&!local)
@@ -758,6 +759,8 @@ function validateBeesFinalEvaluation(projectId,parameters,configuration) {
     if(projectId!=='bees_native')return;
     const monitor=monitoringPolicy(configuration.evaluation_monitor);
     const stop=evaluationPolicy(configuration.evaluation_stop);
+    if(parameters.curriculum&&stop)
+        throw Error('Fixed Bees curricula support independent monitoring, not evaluation-triggered training stops.');
     if(!monitor&&!stop) {
         if(parameters.evaluation_profile==='design-v1')throw Error('Enable checkpoint monitoring for the saved Bees evaluation.');
         return;
@@ -1260,6 +1263,13 @@ function candidateEvaluationPolicy(job) {
 // exact bytes used for native checkpoint continuation. Training charts and
 // a checkpoint-ready flag alone cannot select a winning model.
 function validateBeesContinuation(parent,frozen) {
+    if(parent.frozen_parameters?.curriculum||frozen.curriculum) {
+        const old=parent.frozen_parameters;
+        if(!old?.curriculum||!frozen.curriculum||
+            JSON.stringify(resolveCurriculum(old.environment_args??[],old.curriculum))!==
+            JSON.stringify(resolveCurriculum(frozen.environment_args??[],frozen.curriculum)))
+            throw Error('Checkpoint continuation must preserve the original frozen Bees curriculum.');
+    }
     if((parent.frozen_parameters?.wan_actors||0)>0||
         (frozen.wan_actors||0)>0) {
         if(!(parent.frozen_parameters?.wan_actors>0&&frozen.wan_actors>0)||
