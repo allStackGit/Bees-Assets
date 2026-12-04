@@ -5056,7 +5056,7 @@ def _poca_prepare_parallel_max_agents(optimizer, groupmate_counts) -> None:
 
 def _poca_dual_device_forward(
     optimizer, current_obs, actions, act_masks, groupmate_obs, groupmate_actions, cached, share,
-    *, forward_source=None, secondary_rows=None, shard_loss=None,
+    *, forward_source=None, secondary_rows=None, shard_loss=None, shard_targets=None,
 ):
     """Two device-local shards of one logical minibatch.
 
@@ -5237,7 +5237,7 @@ def _poca_dual_device_forward(
                 else:
                     output = shard(*args)
                 if shard_loss is not None:
-                    output = shard_loss(start, end, device, output)
+                    output = shard_loss(output, shard_targets(start, end, device))
                 if sample_timing:
                     event_end.record()
                     work = int((cached["groupmate_counts"][start:end]+1).sum())
@@ -9032,22 +9032,18 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             masks = masks.to(sample_weights.dtype) * sample_weights
 
         masks = masks.to(tensor.device)
-        if tensor.ndim == 0:
-            weighted = tensor * masks
-            denominator = (torch.ones_like(tensor) * masks).float().sum()
-        else:
-            reverse_dims = tuple(range(tensor.ndim - 1, -1, -1))
-            permuted = tensor.permute(*reverse_dims)
-            weighted = permuted * masks
-            denominator = (
-                torch.ones_like(permuted) * masks
-            ).float().sum()
+        permuted = tensor if tensor.ndim == 0 else tensor.permute(
+            *range(tensor.ndim - 1, -1, -1)
+        )
+        weighted = permuted * masks
         global_mass = getattr(_POLICY_DIMENSION_MASK_STATE, "global_mean_mass", None)
         if global_mass is not None:
             # Masked_mean broadcasts a row mask across every nonbatch
             # dimension. All shards share the original total row mass.
             multiplicity = 1 if tensor.ndim == 0 else tensor.numel() // masks.numel()
             denominator = global_mass * multiplicity
+        else:
+            denominator = (torch.ones_like(permuted) * masks).float().sum()
         return weighted.sum() / torch.clamp(denominator, min=1.0)
 
     def masked_policy_loss(
@@ -9523,7 +9519,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             _poca_release_full_cuda_graph(self.optimizer)
             dimension_mask = getattr(_POLICY_DIMENSION_MASK_STATE, "mask", None)
             sample_weights = getattr(_POLICY_DIMENSION_MASK_STATE, "sample_weights", None)
-            shard_loss = None
+            shard_loss = shard_targets = None
             if (
                 gradient_noise_probe is None
                 and dimension_mask is not None
@@ -9540,32 +9536,43 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     policy_mass = (row_weights.unsqueeze(-1) * dimension_mask).sum()
                 self.optimizer.zero_grad(set_to_none=True)
 
-                def shard_loss(start, end, device, output):
-                    probs, entropy, values, baselines = output
+                def shard_targets(start, end, device):
                     def select(tensor):
                         return tensor[start:end].to(device=device, non_blocking=True)
-                    def select_dict(values):
-                        return {name: select(value) for name, value in values.items()}
+                    return {
+                        "sample_weights": select(sample_weights),
+                        "mean_mass": mean_mass.to(device, non_blocking=True),
+                        "policy_mass": policy_mass.to(device, non_blocking=True),
+                        "masks": select(loss_masks),
+                        "advantages": select(advantages),
+                        "old_log_probs": select(old_log_probs),
+                        "returns": {name: select(value) for name, value in returns.items()},
+                        "old_values": {name: select(value) for name, value in old_values.items()},
+                        "old_baselines": {name: select(value) for name, value in old_baseline_values.items()},
+                        "epsilon": decay_eps, "beta": decay_bet,
+                    }
+
+                def shard_loss(output, targets):
+                    probs, entropy, values, baselines = output
                     previous_weights = getattr(_POLICY_DIMENSION_MASK_STATE, "sample_weights", None)
                     previous_mean = getattr(_POLICY_DIMENSION_MASK_STATE, "global_mean_mass", None)
                     previous_policy = getattr(_POLICY_DIMENSION_MASK_STATE, "global_policy_mass", None)
-                    _POLICY_DIMENSION_MASK_STATE.sample_weights = select(sample_weights)
-                    _POLICY_DIMENSION_MASK_STATE.global_mean_mass = mean_mass.to(device, non_blocking=True)
-                    _POLICY_DIMENSION_MASK_STATE.global_policy_mass = policy_mass.to(device, non_blocking=True)
+                    _POLICY_DIMENSION_MASK_STATE.sample_weights = targets["sample_weights"]
+                    _POLICY_DIMENSION_MASK_STATE.global_mean_mass = targets["mean_mass"]
+                    _POLICY_DIMENSION_MASK_STATE.global_policy_mass = targets["policy_mass"]
                     try:
-                        masks = select(loss_masks)
-                        local_returns = select_dict(returns)
+                        masks, epsilon = targets["masks"], targets["epsilon"]
                         policy = ModelUtils.trust_region_policy_loss(
-                            select(advantages), probs.flatten(), select(old_log_probs), masks, decay_eps
+                            targets["advantages"], probs.flatten(), targets["old_log_probs"], masks, epsilon
                         )
                         value = ModelUtils.trust_region_value_loss(
-                            values, select_dict(old_values), local_returns, decay_eps, masks
+                            values, targets["old_values"], targets["returns"], epsilon, masks
                         )
                         baseline = ModelUtils.trust_region_value_loss(
-                            baselines, select_dict(old_baseline_values), local_returns, decay_eps, masks
+                            baselines, targets["old_baselines"], targets["returns"], epsilon, masks
                         )
                         objective = policy + 0.5 * (value + 0.5 * baseline) - (
-                            _entropy_loss_scale(decay_bet) * ModelUtils.masked_mean(entropy, masks)
+                            _entropy_loss_scale(targets["beta"]) * ModelUtils.masked_mean(entropy, masks)
                         )
                         objective.backward()
                         return policy.detach(), value.detach(), baseline.detach()
@@ -9583,7 +9590,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         if cached.get("observations_deferred") else None
                     ),
                     secondary_rows=_POCA_UPDATE_CACHE_STATE.admitted_dual_rows,
-                    shard_loss=shard_loss,
+                    shard_loss=shard_loss, shard_targets=shard_targets,
                 )
                 if shard_loss is not None:
                     local_losses = parallel_forward
