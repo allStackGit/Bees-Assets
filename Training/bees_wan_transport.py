@@ -78,7 +78,7 @@ def validate_curriculum(plan, max_steps=None):
         raise ValueError("Invalid Bees curriculum stage count.")
     total = 0
     for index, stage in enumerate(stages, 1):
-        if not isinstance(stage, dict) or set(stage) != {
+        if not isinstance(stage, dict) or set(stage) - {"self_play"} != {
             "index", "name", "steps", "start_step", "end_step",
             "environment_args", "replay_stages", "replay_fraction",
         }:
@@ -92,6 +92,12 @@ def validate_curriculum(plan, max_steps=None):
                 or stage["end_step"] != total + stage["steps"]):
             raise ValueError("Invalid Bees curriculum learning-step interval.")
         total = stage["end_step"]
+        if "self_play" in stage:
+            self_play = stage["self_play"]
+            if (not isinstance(self_play, dict) or set(self_play) != {"latest_ratio"}
+                    or type(self_play["latest_ratio"]) not in (int, float)
+                    or not 0 <= self_play["latest_ratio"] <= 1):
+                raise ValueError("Invalid Bees curriculum latest-opponent probability.")
         args = stage["environment_args"]
         earlier = stage["replay_stages"]
         fraction = stage["replay_fraction"]

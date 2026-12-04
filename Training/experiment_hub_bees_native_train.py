@@ -1304,6 +1304,9 @@ def main():
             ratio = float(self_play["play_against_latest_model_ratio"])
             if not math.isfinite(ratio) or not 0 <= ratio <= 1:
                 raise ValueError("Invalid self-play latest-opponent probability.")
+            if ratio == 1 and any(stage.get("self_play", {}).get("latest_ratio", 1) < 1
+                                  for stage in job.get("curriculum", {}).get("stages", [])):
+                raise ValueError("Reserve historical controller roles for the curriculum with a base latest-opponent probability below 1.")
             environment_args.extend([HYBRID_SELF_PLAY_FLAG, str(ratio)])
     command=[
         sys.executable,"-B",str(training_script),str(trainer),

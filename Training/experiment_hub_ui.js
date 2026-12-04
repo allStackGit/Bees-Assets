@@ -4857,7 +4857,12 @@ document.addEventListener('DOMContentLoaded', () => {
                 .map(input=>Number(input.value));
             if(!name||!Number.isSafeInteger(steps)||steps<1000)
                 throw Error('Stage '+(i+1)+' needs a name and at least 1,000 steps.');
-            return {name,steps,environment_args,replay_stages};
+            const ratioText=row.querySelector('[data-stage-latest-ratio]').value.trim();
+            const ratio=Number(ratioText)/100;
+            if(ratioText&&(!Number.isFinite(ratio)||ratio<0||ratio>1))
+                throw Error('Stage '+(i+1)+' latest opponent probability must be between 0 and 100.');
+            return {name,steps,environment_args,replay_stages,
+                ...(ratioText?{self_play_latest_ratio:ratio}:{})};
         });
         const total=stages.reduce((n,stage)=>n+stage.steps,0);
         if(!Number.isSafeInteger(total)||total>100000000000)
@@ -4870,8 +4875,9 @@ document.addEventListener('DOMContentLoaded', () => {
         // The server performs authoritative validation of the resolved stages.
         const flag=arg=>arg.split('=')[0].toLowerCase();
         const inherited=new Map((parameters.environment_args||[]).map(arg=>[flag(arg),arg]));
-        let start=0;
+        let start=0,latestRatio=parameters.hyperparameters?.self_play_latest_ratio;
         for(const [i,stage] of stages.entries()) {
+            latestRatio=stage.self_play_latest_ratio??latestRatio;
             const changes=new Map(stage.environment_args.map(arg=>[flag(arg),arg]));
             if(changes.has('--rl-map-size')) {
                 inherited.delete('--rl-map-size-min');
@@ -4884,6 +4890,7 @@ document.addEventListener('DOMContentLoaded', () => {
             rows[i].querySelector('[data-stage-preview]').textContent=
                 'Steps '+start.toLocaleString()+'–'+end.toLocaleString()+
                 ' · earlier-environment experience target '+(stage.replay_stages.length?fraction*100:0)+'%'+
+                (latestRatio===undefined?'':' · current/current battles '+(100*latestRatio)+'%')+
                 '\n'+([...inherited.values()].join('\n')||'(Unity defaults)');
             start=end;
         }
@@ -4939,6 +4946,10 @@ document.addEventListener('DOMContentLoaded', () => {
             field('Name',name,'stageName',stage.name);
             const steps=document.createElement('input');steps.type='number';steps.min='1000';steps.step='1';
             field('Learning steps',steps,'stageSteps',stage.steps);
+            const latest=document.createElement('input');latest.type='number';latest.min='0';latest.max='100';latest.step='any';
+            latest.placeholder='Inherit';
+            field('Current/current battles (%) — blank inherits; base training ratio must be below 100% to enable history later',latest,
+                'stageLatestRatio',stage.self_play_latest_ratio===undefined?'':100*stage.self_play_latest_ratio);
             const args=document.createElement('textarea');args.rows=3;
             field('Environment overrides (only changed Unity options, one per line)',args,
                 'stageOverrides',(stage.environment_args||[]).join('\n'));
@@ -4960,7 +4971,7 @@ document.addEventListener('DOMContentLoaded', () => {
             stages.append(row);
         }
         for(const stage of parameters.curriculum?.stages||[
-            {name:'Initial stage',steps:parameters.max_steps??100000,environment_args:[]},
+            {name:'Initial stage',steps:parameters.max_steps??100000,environment_args:[],self_play_latest_ratio:1},
         ])addStage(stage);
         const add=button('Add stage',()=>{
             addStage({name:'Stage '+(stages.children.length+1),

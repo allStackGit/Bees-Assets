@@ -123,7 +123,7 @@ const SCHEMA=[
   [
     "self_play_latest_ratio",
     "Latest self-play opponent probability (current/current match probability in hybrid)",
-    0.2,
+    0.8,
     0,
     1,
     false,

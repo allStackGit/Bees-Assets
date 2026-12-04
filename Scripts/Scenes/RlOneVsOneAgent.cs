@@ -191,6 +191,10 @@ internal sealed class RlOneVsOneAgent : Agent
         if (hybridRatio.HasValue)
         {
             Academy.Instance.StatsRecorder.Add("Bees/HybridSelfPlay/RoleABI", (float)hybridRatio.Value);
+            if (RlOneVsOneTrainingBootstrap.HasCurriculumSelfPlayOverrides)
+            {
+                Academy.Instance.StatsRecorder.Add("Bees/HybridSelfPlay/CurriculumABI", 1f);
+            }
         }
 
         Debug.Log($"RL policy ABI v{RlPolicySchema.Version} {RlPolicySchema.Signature} " +

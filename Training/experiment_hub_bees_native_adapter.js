@@ -111,6 +111,9 @@ function normalize(parameters,context,approved) {
     if(curriculum&&((overrides.lambd??approved.trainer_defaults.lambd)!==1||
         (overrides.gamma??approved.trainer_defaults.gamma)!==1))
         throw Error('Curriculum experience allocation requires full-team returns (gamma=lambda=1).');
+    if(curriculum&&curriculum.stages.some(stage=>stage.self_play?.latest_ratio<1)&&
+        (overrides.self_play_latest_ratio??approved.trainer_defaults.self_play_latest_ratio)===1)
+        throw Error('Set the training latest opponent probability below 100% to reserve historical controller roles for this curriculum.');
     const batching=parameters.batch_inference??true;
     if(typeof batching!=='boolean')
         throw Error('Bees batched cross-worker inference must be a boolean.');

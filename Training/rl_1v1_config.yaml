@@ -41,5 +41,5 @@ behaviors:
       team_change: 500000
       swap_steps: 500000
       window: 30
-      play_against_latest_model_ratio: 0.20
+      play_against_latest_model_ratio: 0.80
       initial_elo: 1200.0

@@ -47,11 +47,18 @@ internal static class RlOneVsOneTrainingBootstrap
     private const string CurriculumArgument = "--rl-curriculum-json=";
 
     [Serializable]
+    private sealed class CurriculumSelfPlay
+    {
+        public float latest_ratio;
+    }
+
+    [Serializable]
     private sealed class CurriculumStage
     {
         public string[] environment_args;
         public int[] replay_stages;
         public float replay_fraction;
+        public CurriculumSelfPlay self_play;
     }
 
     [Serializable]
@@ -145,6 +152,13 @@ internal static class RlOneVsOneTrainingBootstrap
             var stageArgs = new List<string>(common);
             stageArgs.AddRange(stage.environment_args);
             options[i] = RlOneVsOneTrainingOptions.Parse(stageArgs.ToArray());
+            if (stage.self_play != null &&
+                (float.IsNaN(stage.self_play.latest_ratio) || stage.self_play.latest_ratio < 0f ||
+                 stage.self_play.latest_ratio > 1f || !options[i].HybridSelfPlayLatestRatio.HasValue ||
+                 (stage.self_play.latest_ratio < 1f && options[i].HybridSelfPlayLatestRatio.Value >= 1d)))
+            {
+                throw new ArgumentException("Invalid curriculum self-play probability or missing historical controller roles.");
+            }
         }
         ValidateReplayProbability(plan.stages[plan.initial_stage - 1], plan.initial_replay_probability);
         _curriculumOptions = options;
@@ -286,6 +300,13 @@ internal static class RlOneVsOneTrainingBootstrap
     }
     internal static int CurrentDecisionPeriod => RuntimeOptions.DecisionPeriod;
     internal static double? CurrentHybridSelfPlayLatestRatio => RuntimeOptions.HybridSelfPlayLatestRatio;
+    // Use the scheduled stage even when replaying an earlier environment.
+    // Keep the original role ABI fixed for the whole job.
+    internal static double? CurrentBattleSelfPlayLatestRatio =>
+        _curriculum?.stages[_curriculumScheduledStage - 1].self_play is CurriculumSelfPlay selfPlay
+            ? (double?)selfPlay.latest_ratio : CurrentHybridSelfPlayLatestRatio;
+    internal static bool HasCurriculumSelfPlayOverrides =>
+        _curriculum != null && Array.Exists(_curriculum.stages, stage => stage.self_play != null);
     internal static bool UsesHistoricalControllerSlots =>
         CurrentHybridSelfPlayLatestRatio.HasValue && CurrentHybridSelfPlayLatestRatio.Value < 1d;
     internal static bool CurrentMovementDisabled => RuntimeOptions.MovementDisabled;

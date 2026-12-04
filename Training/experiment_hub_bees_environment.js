@@ -116,12 +116,12 @@ function resolveCurriculum(base,plan) {
     const fraction=plan.replay_fraction??0.2;
     if(typeof fraction!=='number'||!Number.isFinite(fraction)||fraction<0||fraction>=1)
         throw Error('Earlier-environment fraction must be at least 0 and less than 1.');
-    let args=validateEnvironmentArgs(base),total=0;
+    let args=validateEnvironmentArgs(base),total=0,latestRatio;
     const names=new Set(),resolved=[];
     for(const [i,stage] of plan.stages.entries()) {
         const index=i+1;
         if(!stage||typeof stage!=='object'||Array.isArray(stage)||
-            Object.keys(stage).some(k=>!['name','steps','environment_args','replay_stages'].includes(k))||
+            Object.keys(stage).some(k=>!['name','steps','environment_args','replay_stages','self_play_latest_ratio'].includes(k))||
             typeof stage.name!=='string'||!stage.name.trim()||stage.name.length>100||
             /[\r\n\x00]/.test(stage.name)||
             !Number.isSafeInteger(stage.steps)||stage.steps<1000||
@@ -134,11 +134,18 @@ function resolveCurriculum(base,plan) {
         if(!Array.isArray(earlier)||new Set(earlier).size!==earlier.length||
             earlier.some(n=>!Number.isSafeInteger(n)||n<1||n>=index))
             throw Error('Curriculum stage '+index+' may replay only distinct earlier stage numbers.');
+        if(Object.hasOwn(stage,'self_play_latest_ratio')) {
+            const ratio=stage.self_play_latest_ratio;
+            if(typeof ratio!=='number'||!Number.isFinite(ratio)||ratio<0||ratio>1)
+                throw Error('Curriculum stage '+index+' latest opponent probability must be in [0, 1].');
+            latestRatio=ratio;
+        }
         args=mergeEnvironmentArgs(args,stage.environment_args??[]);
         const start=total;total+=stage.steps;
         resolved.push({index,name:title,steps:stage.steps,start_step:start,end_step:total,
             environment_args:args.slice(),replay_stages:earlier.slice(),
-            replay_fraction:earlier.length?fraction:0});
+            replay_fraction:earlier.length?fraction:0,
+            ...(latestRatio===undefined?{}:{self_play:{latest_ratio:latestRatio}})});
     }
     const result={total_steps:total,stages:resolved};
     // Resolved stage lists travel to Windows and Linux Unity actors in one argument.

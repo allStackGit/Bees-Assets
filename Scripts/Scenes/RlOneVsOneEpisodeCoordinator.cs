@@ -397,7 +397,7 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
     private static int GetPolicyTeamIdForSide(Level level, int side, int episodeNumber)
     {
         int teamId = GetTeamIdForSide(side, episodeNumber);
-        double? latestRatio = RlOneVsOneTrainingBootstrap.CurrentHybridSelfPlayLatestRatio;
+        double? latestRatio = RlOneVsOneTrainingBootstrap.CurrentBattleSelfPlayLatestRatio;
         if (teamId < 0 || level == null || !latestRatio.HasValue || latestRatio.Value >= 1d)
         {
             return teamId;

@@ -1700,7 +1700,7 @@ def _expand_hybrid_behavior_specs(specs, ratio):
     return {name: specs.get(name, spec) for name in sorted(expected)}
 
 
-def _hybrid_environment_factory(factory, ratio):
+def _hybrid_environment_factory(factory, ratio, curriculum_self_play=False):
     """Verify each player build on reset, and any newly discovered real role."""
     def create(worker_id, side_channels):
         from mlagents_envs.side_channel.stats_side_channel import StatsSideChannel
@@ -1736,6 +1736,10 @@ def _hybrid_environment_factory(factory, ratio):
                 if (len(marker) != 1
                         or not math.isclose(float(marker[0][0]), ratio, rel_tol=0, abs_tol=1e-6)):
                     raise RuntimeError("Unity player did not confirm hybrid role ABI; rebuild the training player.")
+                if curriculum_self_play:
+                    marker = stats.stats.pop("Bees/HybridSelfPlay/CurriculumABI", ())
+                    if len(marker) != 1 or float(marker[0][0]) != 1.0:
+                        raise RuntimeError("Unity player lacks curriculum self-play overrides; rebuild the training player.")
                 verified = True
             validate_specs()
 
@@ -2629,10 +2633,12 @@ class ActorSession:
             options.env_settings.env_args,
             run_logs_dir,
         )
-        from bees_wan_transport import hybrid_self_play_ratio
+        from bees_wan_transport import hybrid_self_play_ratio, curriculum_from_options
         hybrid_ratio = hybrid_self_play_ratio(options)
         if hybrid_ratio is not None:
-            factory = _hybrid_environment_factory(factory, hybrid_ratio)
+            curriculum = curriculum_from_options(options)
+            factory = _hybrid_environment_factory(factory, hybrid_ratio, bool(curriculum and any(
+                "self_play" in stage for stage in curriculum["stages"])))
         self.manager = SubprocessEnvManager(factory, options, self.env_count)
 
         self._report_startup_phase("waiting-initial-control")
