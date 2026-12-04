@@ -9,7 +9,7 @@ use crate::game_audio::NativeGameAudio;
 
 use super::{text, NativeCampaignEndingAwards, codex::{native_codex, codex_lines}};
 use crate::unity_scene_snapshot::{NativeSquadColorSetting, NativeSavedSquadFormation,
-    NativeSavedShipPlacement, NativeSquadFormationKind};
+    NativeSavedShipPlacement, NativeSavedSquadTactics, NativeSquadFormationKind};
 use crate::fleet_inventory::NativePlayerMatchCounts;
 
 /// The on-screen palette is a convenience; the CLI accepts any RGB.
@@ -686,11 +686,12 @@ pub fn select_battle(
     codex_types: Option<&[u8]>,
     practice_missions: &[bool],
     career_stats: NativeCampaignMenuStats,
+    rejected_tactics: Option<(&NativeSavedSquadTactics, &str)>,
 ) -> Result<Option<NativeBattleMenuAction>, minifb::Error> {
     select_battle_inner(rows, selected, launch_failed, fleet_rows, squad_rows,
         ranking_rows, squad_ranking_rows, shop_rows, banked_tsv,
         transfer_rows, create_rows, tactics_rows,
-        delete_rows, name_rows, codex_types, practice_missions, Some(career_stats), None)
+        delete_rows, name_rows, codex_types, practice_missions, Some(career_stats), None, rejected_tactics)
 }
 
 /// The packaged-game launcher uses the same list renderer without exposing
@@ -705,7 +706,7 @@ pub fn select_library_list(
     title: &str, rows: &[BattleMenuRow<'_>], selected: &mut usize, launch_failed: bool,
 ) -> Result<Option<usize>, minifb::Error> {
     match select_battle_inner(rows, selected, launch_failed,
-        &[], &[], None, None, &[], 0, &[], &[], &[], &[], &[], None, &[], None, Some(title))? {
+        &[], &[], None, None, &[], 0, &[], &[], &[], &[], &[], None, &[], None, Some(title), None)? {
         Some(NativeBattleMenuAction::Play(index)) => Ok(Some(index)),
         _ => Ok(None),
     }
@@ -1297,6 +1298,7 @@ fn select_battle_inner(
     practice_missions: &[bool],
     career_stats: Option<NativeCampaignMenuStats>,
     library_title: Option<&str>,
+    rejected_tactics: Option<(&NativeSavedSquadTactics, &str)>,
 ) -> Result<Option<NativeBattleMenuAction>, minifb::Error> {
     let library_mode = library_title.is_some();
     if rows.is_empty() { return Ok(None); }
@@ -1331,7 +1333,10 @@ fn select_battle_inner(
     let mut show_create = false;
     let mut reserve_draft: Option<ReserveSquadDraft> = None;
     let mut show_delete = false;
-    let mut show_tactics = false;
+    let rejected_row = rejected_tactics.and_then(|(edit, _)|
+        tactics_rows.iter().position(|row| row.side == edit.side && row.saved_squad_id == edit.saved_squad_id));
+    let mut tactics_error = rejected_row.and(rejected_tactics.map(|(_, error)| error));
+    let mut show_tactics = rejected_row.is_some();
     let mut tactic_edit_index: Option<usize> = None;
     let mut tactic_strategy = 1_u8;
     let mut tactic_chase = None;
@@ -1351,14 +1356,24 @@ fn select_battle_inner(
     let mut name_selected = 0_usize;
     let mut name_first = 0_usize;
     let mut name_input = String::new();
-    let mut shop_selected = 0_usize;
-    let mut shop_first = 0_usize;
+    let mut shop_selected = rejected_row.unwrap_or(0);
+    let mut shop_first = (shop_selected / PAGE_SIZE) * PAGE_SIZE;
     // A local, unpublished shop selection, not another career inventory.
     // Only the resulting BuyFleet action can reach the native ledger.
     let mut shop_cart = Vec::<ShipyardCartLine>::new();
     let mut shop_quantity = 1u32;
     let mut fleet_selected = 0_usize;
     let mut fleet_first = 0_usize;
+    if let (Some(index), Some((edit, _))) = (rejected_row, rejected_tactics) {
+        tactic_edit_index = Some(index);
+        tactic_strategy = edit.shooting_strategy_id;
+        tactic_chase = edit.should_chase;
+        tactic_cease_fire = edit.cease_fire;
+        tactic_match_speed = edit.match_speed.unwrap_or(tactics_rows[index].match_speed);
+        tactic_color = edit.color_setting.unwrap_or(tactics_rows[index].color_setting);
+        tactic_formation = edit.formation.unwrap_or(tactics_rows[index].formation);
+        tactic_placements = edit.placements.clone().unwrap_or_default();
+    }
     while window.is_open() {
         if let Some(hex) = hex_color_input.as_mut() {
             // Full RGB input is modal: digits/letters must never activate
@@ -1912,6 +1927,7 @@ fn select_battle_inner(
             if show_tactics {
                 if let Some(row) = tactics_rows.get(shop_selected) {
                     if tactic_edit_index != Some(shop_selected) {
+                        tactics_error = None;
                         tactic_edit_index = Some(shop_selected);
                         tactic_strategy = row.shooting_strategy_id;
                         tactic_chase = row.should_chase;
@@ -2108,7 +2124,9 @@ fn select_battle_inner(
                             if (y - LIST_TOP) % ROW_HEIGHT < ROW_HEIGHT - 4 {
                                 if show_tactics || show_delete || show_shop || show_transfer {
                                     // Fleet edits ask for Enter after selection.
-                                    if show_tactics { tactic_edit_index = None; }
+                                    if show_tactics && tactic_edit_index != Some(index) {
+                                        tactic_edit_index = None;
+                                    }
                                 } else if let Some(action) = choose(index, tactic_edit_index,
                                     tactic_strategy, tactic_chase, tactic_cease_fire,
                                     tactic_match_speed, tactic_color, tactic_formation,
@@ -2266,7 +2284,10 @@ fn select_battle_inner(
                 let title = text::fit(if show_tactics { &tactical_label } else { label }, 560);
                 text::draw_centered(&mut pixels, WIDTH, top + 8, &title, 1, TEXT);
             }
-            if count > PAGE_SIZE {
+            if let Some(error) = tactics_error.filter(|_| show_tactics) {
+                let message = format!("Formation draft: {}", error.lines().next().unwrap_or(error));
+                text::draw_centered(&mut pixels, WIDTH, 417, text::fit(&message, 714), 1, [254, 170, 150]);
+            } else if count > PAGE_SIZE {
                 let page = format!("{}-{} of {} choices", shop_first + 1,
                     (shop_first + PAGE_SIZE).min(count), count);
                 text::draw_centered(&mut pixels, WIDTH, 417, &page, 1, MUTED);

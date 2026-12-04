@@ -12474,6 +12474,7 @@ fn run_campaign_game_menu(
     let mut launch_failed = false;
     let mut menu_audio = bees_host::game_audio::NativeGameAudio::new();
     let mut feedback = None;
+    let mut rejected_tactics = None::<(NativeSavedSquadTactics, String)>;
     let audio_preferences = career_saves::profile_root(output_root)
         .map(Path::to_owned).unwrap_or_else(|| default_native_user_save_root(root))
         .join("audio-settings.json");
@@ -13006,7 +13007,8 @@ fn run_campaign_game_menu(
                     total_mined_tsv: counts.player_minerals_mined,
                     match_history_complete,
                 }
-            });
+            }, rejected_tactics.as_ref().map(|(edit, error)| (edit, error.as_str())));
+        rejected_tactics = None;
         menu_audio.set_paused(true);
         let Some(action) = action? else { break };
         let index = match action {
@@ -13094,20 +13096,22 @@ fn run_campaign_game_menu(
                 side, saved_squad_id, shooting_strategy_id, should_chase, cease_fire,
                 match_speed, color_setting, formation, placements,
             } => {
+                let edit = NativeSavedSquadTactics {
+                    side, saved_squad_id, shooting_strategy_id, should_chase, cease_fire,
+                    match_speed: Some(match_speed),
+                    color_setting: Some(color_setting),
+                    formation: Some(formation),
+                    placements: Some(placements),
+                };
                 let result = run_set_saved_squad_tactics(
-                    &catalog_path, output_root, NativeSavedSquadTactics {
-                        side, saved_squad_id, shooting_strategy_id, should_chase, cease_fire,
-                        match_speed: Some(match_speed),
-                        color_setting: Some(color_setting),
-                        formation: Some(formation),
-                        placements: Some(placements),
-                    }, true,
+                    &catalog_path, output_root, edit.clone(), true,
                 );
                 progress = catalog.load_progress(output_root)?;
                 launch_failed = result.is_err();
                 feedback = result.is_ok().then_some(NativeUiFeedback::Saved);
                 if let Err(error) = result {
                     eprintln!("Could not save tactics for Squad #{saved_squad_id}: {error}");
+                    rejected_tactics = Some((edit, error.to_string()));
                 }
                 continue;
             }
@@ -13117,7 +13121,6 @@ fn run_campaign_game_menu(
                 );
                 progress = catalog.load_progress(output_root)?;
                 launch_failed = result.is_err();
-                feedback = result.is_ok().then_some(NativeUiFeedback::Saved);
                 feedback = result.is_ok().then_some(NativeUiFeedback::Saved);
                 if let Err(error) = result {
                     eprintln!("Could not purchase the selected mixed fleet: {error}");
