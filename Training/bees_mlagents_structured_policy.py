@@ -36,6 +36,7 @@ from mlagents.trainers.torch_entities.encoders import VectorInput
 from mlagents.trainers.torch_entities.layers import (
     Initialization,
     LinearEncoder,
+    Swish,
     linear_layer,
 )
 from mlagents.trainers.torch_entities.networks import (
@@ -434,8 +435,69 @@ def _is_bees_action_spec(action_spec) -> bool:
     )
 
 
+# Qualification only: BF16 affects learned activations/gradients, unlike
+# the FP32 launch consolidation. Never enable it implicitly for a job.
+_LEARNER_BF16 = os.environ.get("BEES_LEARNER_BF16") == "1"
+_LEARNER_BF16_DEVICES = {}
+
+
+def learner_linear(values, weight, bias=None):
+    """Use native BF16 GEMM only for sufficiently large aligned learner work.
+
+    Parameters, optimizer state, nonlinearity inputs, normalization, masks,
+    attention probabilities, action distributions and PPO losses stay FP32.
+    The cast cache must not survive functional_call replica refreshes or
+    optimizer steps. CPU, inference and ONNX use the original precision.
+    """
+    if (_LEARNER_BF16 and torch.is_grad_enabled()
+            and values.device.type == "cuda" and values.dtype == torch.float32
+            and weight.dtype == torch.float32 and not torch.onnx.is_in_onnx_export()
+            and weight.shape[0] >= 32 and weight.shape[1] >= 32
+            and weight.shape[0] % 8 == 0 and weight.shape[1] % 8 == 0
+            and values.numel() // weight.shape[1] >= 256):
+        device = values.device
+        supported = _LEARNER_BF16_DEVICES.get(device)
+        if supported is None:
+            with torch.cuda.device(device):
+                supported = bool(torch.cuda.is_bf16_supported(including_emulation=False))
+            _LEARNER_BF16_DEVICES[device] = supported
+        if supported:
+            with torch.autocast(device_type="cuda", dtype=torch.bfloat16, cache_enabled=False):
+                projected = torch.nn.functional.linear(values, weight, bias)
+            return projected.float()
+    return torch.nn.functional.linear(values, weight, bias)
+
+
+def _learner_sequence(layers, values):
+    for layer in layers:
+        if type(layer) is nn.Linear and _LEARNER_BF16:
+            values = learner_linear(values, layer.weight, layer.bias)
+        elif type(layer) is Swish:
+            # ML-Agents Swish is x * sigmoid(x). The native operation fuses
+            # its forward and backward pointwise work.
+            values = torch.nn.functional.silu(values)
+        else:
+            values = layer(values)
+    return values
+
+
+def learner_linear_encoder(module, values):
+    if (type(module) is LinearEncoder and values.device.type == "cuda"
+            and values.dtype == torch.float32 and not torch.onnx.is_in_onnx_export()):
+        return _learner_sequence(module.seq_layers, values)
+    return module(values)
+
+
+class _LearnerMLP(nn.Sequential):
+    def forward(self, values):
+        if (_LEARNER_BF16 and values.device.type == "cuda"
+                and torch.is_grad_enabled() and not torch.onnx.is_in_onnx_export()):
+            return _learner_sequence(self, values)
+        return super().forward(values)
+
+
 def _mlp(input_size: int, output_size: int) -> nn.Sequential:
-    return nn.Sequential(
+    return _LearnerMLP(
         linear_layer(
             input_size,
             output_size,
@@ -2098,7 +2160,7 @@ class BeesStructuredNetworkBody(nn.Module):
             weapon_end = CONTEXT_SIZE + BEES_WEAPON_SLOTS * WEAPON_SLOT_EMBED
             weapons = structured[:, CONTEXT_SIZE:weapon_end]
             faction = structured[:, weapon_end : weapon_end + 1]
-            encoded = self.trunk(torch.cat([context, faction], dim=1))
+            encoded = learner_linear_encoder(self.trunk, torch.cat([context, faction], dim=1))
             return torch.cat([encoded, weapons, faction], dim=1)
 
         # Both factions use the same encoder, trunk and action heads. Their
