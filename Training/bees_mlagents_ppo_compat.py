@@ -6230,6 +6230,10 @@ def _poca_dual_device_forward(
                 if exchange_stream is None:
                     exchange_stream = torch.cuda.Stream(device=primary)
                     optimizer._bees_gradient_exchange_stream = exchange_stream
+                # Secondary action/target slices originate on the primary.
+                # Fence only their producers, not the primary forward or
+                # backward that is about to be submitted concurrently.
+                exchange_stream.wait_stream(primary_stream)
 
             def submit_secondary():
                 # Autograd/inference modes, streams and structured metadata
@@ -6239,7 +6243,7 @@ def _poca_dual_device_forward(
                 names = ("graph_replays", "dual_graph_replays")
                 before = tuple(int(getattr(_POCA_TIMING_STATE, name, 0)) for name in names)
                 with torch.inference_mode(inference_mode), torch.set_grad_enabled(grad_enabled):
-                    with torch.cuda.stream(primary_stream), torch.cuda.stream(secondary_stream):
+                    with torch.cuda.stream(exchange_stream or primary_stream), torch.cuda.stream(secondary_stream):
                         output = run(split, size, secondary, True, replica, state)
                 increments = tuple(int(getattr(_POCA_TIMING_STATE, name, 0)) - count
                                    for name, count in zip(names, before))
