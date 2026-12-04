@@ -4745,7 +4745,9 @@ document.addEventListener('DOMContentLoaded', () => {
             ...(choice.entry.fields.some(f=>f.key==='local_collectors')
                 ?{local_collectors:-1,inference_device:'auto',max_policy_lag:1}:{}),
             seed:42,evaluation_seed:42,device:'cuda',
-            hyperparameters:{},
+            hyperparameters:Object.fromEntries(choice.entry.fields.filter(field=>
+                field.key.startsWith('hyperparameters.beta_')).map(field=>[
+                    field.key.slice('hyperparameters.'.length),field.default])),
         };
         if(project==='courier')return {
             config_sha256:choice.entry.config_sha256,
@@ -4873,6 +4875,8 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         const overrides={...parameters.design_overrides};
         const beesEnv=new Map();
+        const legacyEntropy=parameters.hyperparameters?.beta??
+            choice.entry.fields.find(field=>field.key==='hyperparameters.beta')?.default;
         for(const field of choice.entry.fields) {
             const input=controls.find(el=>el.dataset.designKey===field.key);
             if(!input)throw Error('Reload Design: a project parameter field is missing.');
@@ -4895,7 +4899,12 @@ document.addEventListener('DOMContentLoaded', () => {
                 }else if(field.key.startsWith('hyperparameters.')) {
                     const name=field.key.slice('hyperparameters.'.length);
                     if(!parameters.hyperparameters)parameters.hyperparameters={};
-                    if(value===field.default)delete parameters.hyperparameters[name];
+                    if(name.startsWith('beta_')) {
+                        // New designs explicitly pin all five defaults; old
+                        // scalar-only designs keep their actual fallback unless edited.
+                        if(Object.hasOwn(parameters.hyperparameters,name)||value!==legacyEntropy)
+                            parameters.hyperparameters[name]=value;
+                    }else if(value===field.default)delete parameters.hyperparameters[name];
                     else parameters.hyperparameters[name]=value;
                 }else parameters[field.key]=value;
             }else if(value===field.default)delete overrides[field.key];
@@ -5206,6 +5215,11 @@ document.addEventListener('DOMContentLoaded', () => {
             if(project!=='bees_native')
                 return parameters.design_overrides?.[field.key]??field.default;
             if(field.key.startsWith('environment_args.'))return beesArgumentValue(parameters,field);
+            if(field.key.startsWith('hyperparameters.beta_')) {
+                const name=field.key.slice('hyperparameters.'.length);
+                return parameters.hyperparameters?.[name]??parameters.hyperparameters?.beta??
+                    entry.fields.find(item=>item.key==='hyperparameters.beta')?.default??field.default;
+            }
             let value=parameters;
             for(const segment of field.key.split('.')) {
                 if(value==null||!Object.hasOwn(value,segment))
