@@ -1791,6 +1791,21 @@ def main():
         else:
             set_count(target,"measure coarse-to-fine optimizer throughput")
 
+    def gpu_route_memory():
+        primary=leased_vram_ratio([leased_pcis[0]])
+        secondary=leased_vram_ratio([leased_pcis[1]])
+        return primary,secondary
+
+    def gpu_route_memory_safe(index, ratios):
+        primary,secondary=ratios
+        if primary is None or secondary is None:
+            return False
+        share,overflow_slots=decode_gpu_route(index)
+        # Independent safety guards: do not disable secondary training
+        # merely because the primary learner is using its own VRAM.
+        # Secondary admission itself reserves measured inference headroom.
+        return (not overflow_slots or primary<0.85) and (not share or secondary<0.95)
+
     def adapt_gpu_placement():
         # Coordinate with the population search: never attribute a simultaneous
         # Unity resize to a change in GPU placement.
@@ -1798,7 +1813,8 @@ def main():
             return
         state=gpu_trial
         now=time.monotonic()
-        ratio=leased_vram_ratio(leased_pcis)
+        ratios=gpu_route_memory()
+        ratio=max((value for value in ratios if value is not None),default=0.0)
         def route(count,reason):
             share,overflow_count=decode_gpu_route(count)
             for path,value in ((overflow_route,overflow_count),(secondary_share_path,share)):
@@ -1808,11 +1824,11 @@ def main():
             state.update(count=count,sample=None,deadline=now+30,trial_started=now)
             print(f"[Bees GPU placement] secondary_ppo_percent={share} overflow_request_slots={overflow_count}/{collectors}: {reason}",flush=True)
 
-        if ratio is None or ratio>=0.85:
+        if not gpu_route_memory_safe(state["count"],ratios):
             if state["count"]:
-                route(0,"learner VRAM headroom unavailable")
+                route(0,"borrowed GPU headroom unavailable")
             state.update(best_count=0,best_rate=None,best_cost=None,
-                         settled=True,retry_at=now+1800,rates={},reason="learner VRAM headroom",
+                         settled=True,retry_at=now+1800,rates={},reason="borrowed GPU headroom",
                          population=adaptive_state["best_count"])
             return
         if not adaptive_state["settled"] or adaptive_state["planned_targets"] is not None:
@@ -1887,20 +1903,25 @@ def main():
             "secondary_minibatches":dual_batches,"secondary_attempts":attempts,
             "secondary_rows":dual_rows}
         eligible=[n for n,row in state["rates"].items()
-                  if not row["secondary_share"] or row["secondary_minibatches"]>0]
+                  if gpu_route_memory_safe(n,ratios)
+                  and (not row["secondary_share"] or row["secondary_minibatches"]>0)]
         best_count=max(eligible,key=lambda n:(state["rates"][n]["rate"],-n))
         best=state["rates"][best_count]
         state.update(best_count=best_count,best_rate=best["rate"],best_cost=best["cost"])
         # A mixed GPU route can be worse than the dedicated-only baseline
         # even when a larger mixed route wins. Measure all feasible routes
         # rather than assuming the first negative marginal result is final.
-        if state["count"]>=len(gpu_shares)*gpu_route_width-1 or ratio>=0.85:
+        # Skip candidates whose optional borrowing is currently unsafe,
+        # but do not terminate the other device's placement search.
+        following=next((index for index in range(state["count"]+1,len(gpu_shares)*gpu_route_width)
+                        if gpu_route_memory_safe(index,ratios)),None)
+        if following is None:
             if state["count"]!=best_count:
                 route(best_count,"retain best measured GPU placement")
             state.update(settled=True,retry_at=now+1800,
                          reason="measured feasible GPU routes exhausted")
             return
-        route(state["count"]+1,"measure combined inference and optimizer placement")
+        route(following,"measure combined inference and optimizer placement")
 
     def external_topology():
         if not native_wan:
@@ -1958,8 +1979,7 @@ def main():
                     retry_at=0.0,population=None,reason="population safety contraction")
         # Check learner VRAM even during the environment phase.
         if overflow_route is not None and gpu_trial["count"]:
-            ratio=leased_vram_ratio(leased_pcis)
-            if ratio is None or ratio>=0.85:
+            if not gpu_route_memory_safe(gpu_trial["count"],gpu_route_memory()):
                 adapt_gpu_placement()
         # Keep the trial lock through rollback and the final settling period.
         # The remote broker may not measure a competing topology in that time.
