@@ -168,7 +168,7 @@ class DeviceExchange:
                 replica.grad = None
 
 
-def secondary_row_count(groupmate_counts, share, *, work=None):
+def secondary_row_count(groupmate_counts, share, *, work=None, alignment=1):
     """Choose a contiguous suffix by estimated encoding work, not row count.
 
     Each focal row and each actual group observation needs encoding. Keep
@@ -187,8 +187,21 @@ def secondary_row_count(groupmate_counts, share, *, work=None):
         if work.shape != counts.shape or not np.all(np.isfinite(work) & (work > 0)):
             raise ValueError("Invalid estimated POCA row work.")
     cumulative = np.cumsum(work[::-1], dtype=np.float64)[:-1]
-    target = float(work.sum()) * share / 100.0
-    return int(np.argmin(np.abs(cumulative-target))) + 1
+    total = float(work.sum())
+    target = total * share / 100.0
+    error = np.abs(cumulative-target)
+    best = int(np.argmin(error)) + 1
+    # Stable shard row counts improve graph reuse. Round toward the
+    # closest aligned suffix only when the extra imbalance is negligible:
+    # at most 1% of total work and 5% of the smaller shard's target.
+    # Never borrow more work than the original unaligned choice.
+    alignment = max(1, int(alignment))
+    aligned = best // alignment * alignment
+    if aligned and aligned != best:
+        tolerance = min(0.01*total, 0.05*min(target, total-target))
+        if error[aligned-1] <= error[best-1] + tolerance:
+            return aligned
+    return best
 
 
 class WorkBalance:
