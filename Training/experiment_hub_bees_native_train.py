@@ -1106,6 +1106,7 @@ def main():
     job=inspect_job(Path(args.job).absolute())
     learner_gpu_env = {}
     collector_gpu_env = {}
+    dual_learner_env = {}
     leased_pcis = []
     if job["device"]=="cuda":
         expected = job["expected_gpu_pci"]
@@ -1135,7 +1136,10 @@ def main():
             collector_gpu_env = {"HIP_VISIBLE_DEVICES": str(observed.index(ids[1]))}
             probe_gpu([ids[0]], learner_gpu_env)
             probe_gpu([ids[1]], collector_gpu_env)
-            print(f"[Bees GPU split] PPO={ids[0]} inference={ids[1]}",flush=True)
+            dual_learner_env = {"HIP_VISIBLE_DEVICES": ",".join(str(observed.index(pci)) for pci in ids)}
+            if probe_gpu(ids, dual_learner_env) != ids:
+                raise RuntimeError("Two-device learner GPU order does not match its lease.")
+            print(f"[Bees GPU allocation] primary PPO={ids[0]}, primary inference={ids[1]}; both eligible for PPO",flush=True)
     resume=stage_parent_checkpoint(root,job)
     initial_step=0
     if resume:
@@ -1199,11 +1203,21 @@ def main():
         command[flag_index:flag_index]=["--bees-torch-threads",str(learner_threads)]
     if learner_gpu_env:
         child_env.pop('CUDA_VISIBLE_DEVICES', None)
-        child_env.update(learner_gpu_env)
-    # Only dual-GPU automatic jobs can borrow the learner device. The
-    # placement trial remains disabled until actual PPO and VRAM evidence.
-    overflow_enabled = bool(learner_gpu_env and collector_gpu_env and job.get("auto_envs"))
+        child_env.update(dual_learner_env or learner_gpu_env)
+    # The primary learner and inference owner each retain priority on
+    # their respective devices. Both can lend otherwise idle compute.
+    dual_enabled = bool(dual_learner_env and actor_pipeline)
+    overflow_enabled = bool(dual_enabled and job.get("auto_envs"))
     gpu_lock = root/"learner-gpu"
+    inference_gpu_lock = root/"inference-gpu"
+    secondary_share_path = root/"secondary-learner-share"
+    if dual_enabled:
+        # Manual fixed-population jobs preserve their explicit placement.
+        # Automatic jobs begin at the single-GPU reference and measure
+        # alternative logical minibatch shares at the same recipe.
+        secondary_share_path.write_text("0\n",encoding="ascii")
+        child_env["BEES_SECONDARY_LEARNER_GPU_LOCK"]=str(inference_gpu_lock)
+        child_env["BEES_SECONDARY_LEARNER_SHARE"]=str(secondary_share_path)
     if overflow_enabled:
         child_env["BEES_LEARNER_GPU_LOCK"]=str(gpu_lock)
     capacity_lock = root/"capacity-trial.lock"
@@ -1348,6 +1362,14 @@ def main():
     overflow_route=None
     capacity_handle=None
     from bees_capacity_search import best_population, next_population_probe
+    # Trial IDs encode (secondary optimizer share, overflow collector count).
+    # Keep the old count-based state machine and use a single atomic route
+    # decision for the pair. IDs are internal, not environment counts.
+    gpu_shares=(0,50,25,75) if dual_enabled else (0,)
+    gpu_route_width=collectors+1
+    def decode_gpu_route(index):
+        share_index, overflow_count=divmod(index,gpu_route_width)
+        return gpu_shares[share_index],overflow_count
     gpu_trial={"count":0,"best_count":0,"best_rate":None,"best_cost":None,
                "sample":None,"deadline":0.0,"settled":False,"retry_at":0.0,"trial_started":None,
                "rates":{},"reason":None,"population":None}
@@ -1436,7 +1458,7 @@ def main():
         cpu_budget=job["cpu_quota"]
         nonlocal inference_directory, overflow_route
         actor_device=job["device"] if job.get("inference_device") in ("learner","separate") else "cpu"
-        shared_gpu = actor_device == "cuda" and (collectors > 1 or overflow_enabled)
+        shared_gpu = actor_device == "cuda" and (collectors > 1 or dual_enabled)
         threads=1 if actor_device=="cuda" else min(64,max(1,cpu_budget//(2*collectors)))
         if shared_gpu:
             # Only this process receives the local inference GPU. The actor
@@ -1451,8 +1473,12 @@ def main():
                     os.chmod(secret.name,0o600)
                     secret.write(secrets.token_bytes(32))
                 owner_env=child_env.copy()
-                owner_env.pop("BEES_LEARNER_GPU_LOCK",None)
+                for key in ("BEES_LEARNER_GPU_LOCK","BEES_SECONDARY_LEARNER_GPU_LOCK",
+                            "BEES_SECONDARY_LEARNER_SHARE","BEES_PRIMARY_INFERENCE_GPU_LOCK"):
+                    owner_env.pop(key,None)
                 owner_env.update(selector)
+                if dual_enabled and not borrow:
+                    owner_env["BEES_PRIMARY_INFERENCE_GPU_LOCK"]=str(inference_gpu_lock)
                 owner_env.update({"OMP_NUM_THREADS":"1","MKL_NUM_THREADS":"1",
                                   "OPENBLAS_NUM_THREADS":"1","BEES_HUB_EVAL_THREADS":"1",
                                   "BEES_LOCAL_INFERENCE_METRICS_PATH":str(root/metric_file)})
@@ -1502,6 +1528,7 @@ def main():
                         "BEES_LOCAL_INFERENCE_ROUTE":str(overflow_route),
                         "BEES_LOCAL_INFERENCE_COLLECTOR_INDEX":str(index)})
             for key in (ROOT_ENV,JOB_ENV,"BEES_HUB_CHECKPOINT_EVALUATION","BEES_LEARNER_GPU_LOCK",
+                        "BEES_SECONDARY_LEARNER_GPU_LOCK","BEES_SECONDARY_LEARNER_SHARE",
                         "BEES_HUB_WAN_STATUS_PATH","BEES_HUB_WAN_JOB_ID"):
                 actor_env.pop(key,None)
             actor_root=episode_root/f"collector-{index}"
@@ -1761,13 +1788,15 @@ def main():
             return
         state=gpu_trial
         now=time.monotonic()
-        ratio=leased_vram_ratio([leased_pcis[0]])
+        ratio=leased_vram_ratio(leased_pcis)
         def route(count,reason):
-            temp=overflow_route.with_suffix(".tmp")
-            temp.write_text(str(count)+"\n",encoding="ascii")
-            os.replace(temp,overflow_route)
+            share,overflow_count=decode_gpu_route(count)
+            for path,value in ((overflow_route,overflow_count),(secondary_share_path,share)):
+                temp=path.with_suffix(".tmp")
+                temp.write_text(str(value)+"\n",encoding="ascii")
+                os.replace(temp,path)
             state.update(count=count,sample=None,deadline=now+30,trial_started=now)
-            print(f"[Bees GPU placement] overflow_collectors={count}: {reason}",flush=True)
+            print(f"[Bees GPU placement] secondary_ppo_percent={share} overflow_collectors={overflow_count}: {reason}",flush=True)
 
         if ratio is None or ratio>=0.85:
             if state["count"]:
@@ -1808,8 +1837,16 @@ def main():
         ppo=progress._live_sample("ppo-live")
         if ppo is None or ppo["sampled_monotonic"]<=state["deadline"]:
             return
+        requested_share,overflow_count=decode_gpu_route(state["count"])
+        # The learner snapshots placement at the update boundary. Do not
+        # measure a previous route that was still finishing an update.
+        if ppo.get("secondary_share",0)!=requested_share:
+            return
         sample=(ppo["sampled_monotonic"],ppo["updates"],
-                ppo["total_minibatches"],ppo["total_seconds"])
+                ppo["total_minibatches"],ppo["total_seconds"],
+                ppo.get("total_secondary_minibatches",0),
+                ppo.get("total_secondary_attempts",0),
+                ppo.get("total_secondary_rows",0))
         if state["sample"] is None:
             state["sample"]=sample
             return
@@ -1826,22 +1863,34 @@ def main():
             return
         cost=busy/minibatches
         state["sample"]=None
-        print(f"[Bees GPU placement] count={state['count']} completed_minibatches_per_second={rate:.2f} "
-              f"ppo_seconds_per_minibatch={cost:.6f} learner_vram={ratio:.1%}",flush=True)
-        state["rates"][state["count"]]={"rate":rate,"cost":cost}
-        best_count=max(state["rates"],key=lambda n:(state["rates"][n]["rate"],-n))
+        dual_batches=sample[4]-previous[4]
+        attempts=sample[5]-previous[5]
+        dual_rows=sample[6]-previous[6]
+        print(f"[Bees GPU placement] secondary_ppo_percent={requested_share} "
+              f"overflow_collectors={overflow_count} completed_minibatches_per_second={rate:.2f} "
+              f"ppo_seconds_per_minibatch={cost:.6f} leased_vram={ratio:.1%} "
+              f"secondary_minibatches={dual_batches}/{minibatches}",flush=True)
+        # A nonzero request that never executed any secondary work is not
+        # evidence of a working two-device arrangement.
+        state["rates"][state["count"]]={"rate":rate,"cost":cost,
+            "secondary_share":requested_share,"overflow_collectors":overflow_count,
+            "secondary_minibatches":dual_batches,"secondary_attempts":attempts,
+            "secondary_rows":dual_rows}
+        eligible=[n for n,row in state["rates"].items()
+                  if not row["secondary_share"] or row["secondary_minibatches"]>0]
+        best_count=max(eligible,key=lambda n:(state["rates"][n]["rate"],-n))
         best=state["rates"][best_count]
         state.update(best_count=best_count,best_rate=best["rate"],best_cost=best["cost"])
         # A mixed GPU route can be worse than the dedicated-only baseline
         # even when a larger mixed route wins. Measure all feasible routes
         # rather than assuming the first negative marginal result is final.
-        if state["count"]>=collectors or ratio>=0.85:
+        if state["count"]>=len(gpu_shares)*gpu_route_width-1 or ratio>=0.85:
             if state["count"]!=best_count:
                 route(best_count,"retain best measured GPU placement")
             state.update(settled=True,retry_at=now+1800,
                          reason="measured feasible GPU routes exhausted")
             return
-        route(state["count"]+1,"measure learner-GPU inference capacity")
+        route(state["count"]+1,"measure combined inference and optimizer placement")
 
     def external_topology():
         if not native_wan:
@@ -1899,7 +1948,7 @@ def main():
                     retry_at=0.0,population=None,reason="population safety contraction")
         # Check learner VRAM even during the environment phase.
         if overflow_route is not None and gpu_trial["count"]:
-            ratio=leased_vram_ratio([leased_pcis[0]])
+            ratio=leased_vram_ratio(leased_pcis)
             if ratio is None or ratio>=0.85:
                 adapt_gpu_placement()
         # Keep the trial lock through rollback and the final settling period.
@@ -1956,8 +2005,10 @@ def main():
                 "rates":adaptive_state["rates"],"reason":adaptive_state["reason"],
                 "measured_route":adaptive_state["measured_route"],
                 "transition_seconds":adaptive_state["transition_seconds"]}
+            share,overflow_count=decode_gpu_route(gpu_trial["count"])
             gpu={"enabled":overflow_route is not None,
                  "settled":gpu_trial["settled"],"route":gpu_trial["count"],
+                 "secondary_share":share,"overflow_collectors":overflow_count,
                  "best":gpu_trial["best_count"],"population":gpu_trial["population"],
                  "rates":gpu_trial["rates"],"reason":gpu_trial["reason"]}
             settled=bool(environment["settled"] and not environment["transitioning"] and
