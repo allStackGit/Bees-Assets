@@ -3959,8 +3959,8 @@ class _PocaDualPlanPrefetcher:
         return plans
 
     def discard(self):
-        # No tensor or device ownership is retained by this task. Consume its
-        # result before submitting another to keep the queue strictly bounded.
+        # Only immutable CPU rows/metadata and bounded pinned storage can
+        # survive in this task. Consume it before scheduling another one.
         future, self.pending = self.pending, None
         if future is not None:
             if not future.cancel():
