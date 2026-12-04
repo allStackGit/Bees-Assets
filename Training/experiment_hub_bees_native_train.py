@@ -636,7 +636,8 @@ class EventProgress:
                            "secondary_busy","secondary_memory_rejections","secondary_forward_oom",
                            "total_secondary_minibatches","total_secondary_attempts","total_secondary_rows",
                            "total_secondary_busy","total_secondary_memory_rejections","total_secondary_forward_oom",
-                           "total_secondary_value_batches","total_secondary_value_rows"):
+                           "total_secondary_value_batches","total_secondary_value_rows",
+                           "secondary_shrunk_minibatches","total_secondary_shrunk_minibatches"):
                 value=ppo.get(source)
                 if type(value) is int and 0<=value<=1e12:
                     metrics["ppo_"+source]={"value":value,"unit":"count"}
@@ -1534,7 +1535,8 @@ def main():
                 if overflow_enabled:
                     actor_env.update({"BEES_LOCAL_INFERENCE_OVERFLOW":str(secondary),
                         "BEES_LOCAL_INFERENCE_ROUTE":str(overflow_route),
-                        "BEES_LOCAL_INFERENCE_COLLECTOR_INDEX":str(index)})
+                        "BEES_LOCAL_INFERENCE_COLLECTOR_INDEX":str(index),
+                        "BEES_LOCAL_INFERENCE_COLLECTOR_COUNT":str(collectors)})
             for key in (ROOT_ENV,JOB_ENV,"BEES_HUB_CHECKPOINT_EVALUATION","BEES_LEARNER_GPU_LOCK",
                         "BEES_SECONDARY_LEARNER_GPU_LOCK","BEES_SECONDARY_LEARNER_SHARE",
                         "BEES_HUB_WAN_STATUS_PATH","BEES_HUB_WAN_JOB_ID"):
@@ -1804,7 +1806,7 @@ def main():
                 temp.write_text(str(value)+"\n",encoding="ascii")
                 os.replace(temp,path)
             state.update(count=count,sample=None,deadline=now+30,trial_started=now)
-            print(f"[Bees GPU placement] secondary_ppo_percent={share} overflow_collectors={overflow_count}: {reason}",flush=True)
+            print(f"[Bees GPU placement] secondary_ppo_percent={share} overflow_request_slots={overflow_count}/{collectors}: {reason}",flush=True)
 
         if ratio is None or ratio>=0.85:
             if state["count"]:
@@ -1875,13 +1877,13 @@ def main():
         attempts=sample[5]-previous[5]
         dual_rows=sample[6]-previous[6]
         print(f"[Bees GPU placement] secondary_ppo_percent={requested_share} "
-              f"overflow_collectors={overflow_count} completed_minibatches_per_second={rate:.2f} "
+              f"overflow_request_slots={overflow_count}/{collectors} completed_minibatches_per_second={rate:.2f} "
               f"ppo_seconds_per_minibatch={cost:.6f} leased_vram={ratio:.1%} "
               f"secondary_minibatches={dual_batches}/{minibatches}",flush=True)
         # A nonzero request that never executed any secondary work is not
         # evidence of a working two-device arrangement.
         state["rates"][state["count"]]={"rate":rate,"cost":cost,
-            "secondary_share":requested_share,"overflow_collectors":overflow_count,
+            "secondary_share":requested_share,"overflow_request_slots":overflow_count,"overflow_request_slots_total":collectors,
             "secondary_minibatches":dual_batches,"secondary_attempts":attempts,
             "secondary_rows":dual_rows}
         eligible=[n for n,row in state["rates"].items()
@@ -2016,7 +2018,7 @@ def main():
             share,overflow_count=decode_gpu_route(gpu_trial["count"])
             gpu={"enabled":overflow_route is not None,
                  "settled":gpu_trial["settled"],"route":gpu_trial["count"],
-                 "secondary_share":share,"overflow_collectors":overflow_count,
+                 "secondary_share":share,"overflow_request_slots":overflow_count,"overflow_request_slots_total":collectors,
                  "best":gpu_trial["best_count"],"population":gpu_trial["population"],
                  "rates":gpu_trial["rates"],"reason":gpu_trial["reason"]}
             settled=bool(environment["settled"] and not environment["transitioning"] and
