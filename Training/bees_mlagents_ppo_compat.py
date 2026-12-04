@@ -3808,6 +3808,48 @@ def _poca_resolve_forward_source(cache, indices, device):
     return source, indices
 
 
+def _poca_forward_input_bytes(cache, indices, device):
+    """Conservative input allocation bound for the selected exact compact union."""
+    import numpy as np
+    from bees_poca_compact_observations import CompactObservationPool, BLOCK
+
+    source, local = _poca_resolve_forward_source(cache, indices, device)
+    counts = source["groupmate_counts"][local]
+    maximum = int(counts.max()) if len(counts) else 0
+    dense = len(local) * (1 + maximum) * (BEES_OBSERVATION_SIZE * 8 + 4096)
+    if len(source["current_obs"]) != 1:
+        return dense
+    pool = source["current_obs"][0]
+    if (not isinstance(pool, CompactObservationPool)
+            or pool.feature_counts is None or source.get("_dual_focal_presence") is None):
+        return dense
+    ids = local
+    if maximum:
+        group = source.get("groupmate_obs")
+        if not isinstance(group, _PocaPackedGroupObs) or len(group.fields) != 1:
+            return dense
+        extras = []
+        for position in range(maximum):
+            entry = group.fields[0][position]
+            if entry is None or entry.values is not pool or entry.presence is None:
+                return dense
+            selected = entry.lookup[local[counts > position]]
+            if (selected < 0).any():
+                return dense
+            extras.append(selected)
+        union = np.unique(np.concatenate(extras))
+        ids = np.concatenate((local, union[~np.isin(union, local)]))
+    feature_elements = int(pool.feature_counts[ids].sum(dtype=np.int64))
+    blocks = int((pool.offsets[ids+1] - pool.offsets[ids]).sum(dtype=np.int64))
+    # Account for the block lookup, packed copies, wide gather-index
+    # temporaries, final features, and per-member action/mask workspace.
+    # This supplements, rather than replaces, the measured model workspace.
+    return (len(ids) * pool.blocks * 8
+            + (blocks + 1) * BLOCK * 8
+            + feature_elements * 48
+            + len(local) * (1 + maximum) * 4096)
+
+
 def _poca_dual_presence(tensor, limits):
     """Extract compact, exact occupied-slot metadata before device promotion."""
     import numpy as np
@@ -3975,6 +4017,7 @@ def _poca_compact_frozen_observations(cache):
             fields, metadata_bytes + focal_ids.nbytes,
             input_rows=group.input_rows, unique_rows=len(pool),
             focal_ids=focal_ids)
+    pool.prepare_feature_counts(presence)
     # Global exact weapon identities survive promotion and resident subset
     # creation. Do not repeat the full-width bitwise sort every minibatch.
     _, available = _poca_cpu_resources()
@@ -3991,7 +4034,9 @@ def _poca_compact_frozen_observations(cache):
                     sum(ids.nbytes for ids in pool.weapon_index.ids.values())
                     + pool.weapon_index.active.nbytes)
     cache["compact_observation_dense_bytes"] = int(dense_bytes)
-    cache["compact_observation_packed_bytes"] = int(pool.nbytes + weapon_bytes)
+    cache["compact_observation_packed_bytes"] = int(
+        pool.nbytes + weapon_bytes + (0 if pool.feature_counts is None else pool.feature_counts.nbytes)
+    )
     cache["compact_observation_unique_rows"] = len(pool)
     cache["current_obs"] = [pool]
 
@@ -4411,6 +4456,11 @@ class _PocaDualPlanPrefetcher:
                             + len(local) * (maximum * 32 + 4096))
             else:
                 required = len(local) * (1 + maximum) * (BEES_OBSERVATION_SIZE * 8 + 4096)
+            # For the compact path use the same actual-union bound as GPU
+            # admission. The snapshot is already the resolved local source.
+            from bees_poca_compact_observations import CompactObservationPool
+            if isinstance(source["current_obs"][0], CompactObservationPool):
+                required = _poca_forward_input_bytes(source, local, device)
             if required <= room:
                 # Source ownership extends through the producer barrier.
                 try:
@@ -10696,7 +10746,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         counts = cache["groupmate_counts"][indices[-rows:]]
                         shape = _poca_workspace_shape(cache, rows)
                         shape["max_groupmates"] = int(counts.max()) if counts.size else 0
-                        input_bytes = rows*(1+shape["max_groupmates"])*(BEES_OBSERVATION_SIZE*8+4096)
+                        input_bytes = _poca_forward_input_bytes(
+                            cache, indices[-rows:], torch.device("cuda", 1)
+                        )
                         if _poca_secondary_memory_admitted(self,shape,input_bytes):
                             break
                         if _poca_release_dual_graphs(self, torch.device("cuda", 1)):
