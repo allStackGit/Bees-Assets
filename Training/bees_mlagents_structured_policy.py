@@ -218,44 +218,60 @@ if _PACKED_ATTENTION_TRITON:
         tl.store(Weights + i, e / d, valid)
         tl.store(Unclamped + row, (denominator >= 1.0e-6).to(tl.float32))
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["CAPACITY"])
     def _packed_attention_backward(
         X, Q, K, Offsets, Out, Weights, Unclamped, Grad, DX, DQ, DK,
         WIDTH: tl.constexpr, ATTENTION: tl.constexpr, Q_STRIDE: tl.constexpr,
         INV_SCALE: tl.constexpr, S: tl.constexpr, F: tl.constexpr, A: tl.constexpr,
+        CAPACITY, PAD_GROUPS: tl.constexpr,
     ):
         row = tl.program_id(0)
-        start = tl.load(Offsets + row)
-        end = tl.load(Offsets + row + 1)
-        i = start + tl.arange(0, S)
-        f = tl.arange(0, F)
-        a = tl.arange(0, A)
-        valid = i < end
-        feature = f < WIDTH
-        x = tl.load(X + i[:, None] * WIDTH + f[None, :],
-                    valid[:, None] & feature[None, :], other=0.0)
-        g = tl.load(Grad + row * WIDTH + f, feature, other=0.0)
-        out = tl.load(Out + row * WIDTH + f, feature, other=0.0)
-        unclamped = tl.load(Unclamped + row)
-        w = tl.load(Weights + i, valid, other=0.0)
-        # The maximum is detached; the denominator contributes a gradient
-        # only when its clamp is inactive.
-        correction = tl.sum(g * out, 0) * unclamped
-        ds = w * (tl.sum(x * g[None, :], 1) - correction) * INV_SCALE
-        ds = tl.where(valid, ds, 0.0)
-        tl.store(DX + i[:, None] * WIDTH + f[None, :],
-                 w[:, None] * g[None, :], valid[:, None] & feature[None, :])
-        q = tl.load(Q + row * Q_STRIDE + a, a < ATTENTION, other=0.0)
-        k = tl.load(K + i[:, None] * ATTENTION + a[None, :],
-                    valid[:, None] & (a[None, :] < ATTENTION), other=0.0)
-        tl.store(DQ + row * ATTENTION + a,
-                 tl.sum(k * ds[:, None], 0), a < ATTENTION)
-        tl.store(DK + i[:, None] * ATTENTION + a[None, :],
-                 q[None, :] * ds[:, None], valid[:, None] & (a[None, :] < ATTENTION))
+        rows = tl.num_programs(0) - PAD_GROUPS
+        if PAD_GROUPS == 0 or row < rows:
+            start = tl.load(Offsets + row)
+            end = tl.load(Offsets + row + 1)
+            i = start + tl.arange(0, S)
+            f = tl.arange(0, F)
+            a = tl.arange(0, A)
+            valid = i < end
+            feature = f < WIDTH
+            x = tl.load(X + i[:, None] * WIDTH + f[None, :],
+                        valid[:, None] & feature[None, :], other=0.0)
+            g = tl.load(Grad + row * WIDTH + f, feature, other=0.0)
+            out = tl.load(Out + row * WIDTH + f, feature, other=0.0)
+            unclamped = tl.load(Unclamped + row)
+            w = tl.load(Weights + i, valid, other=0.0)
+            # The maximum is detached; the denominator contributes a gradient
+            # only when its clamp is inactive.
+            correction = tl.sum(g * out, 0) * unclamped
+            ds = w * (tl.sum(x * g[None, :], 1) - correction) * INV_SCALE
+            ds = tl.where(valid, ds, 0.0)
+            tl.store(DX + i[:, None] * WIDTH + f[None, :],
+                     w[:, None] * g[None, :], valid[:, None] & feature[None, :])
+            q = tl.load(Q + row * Q_STRIDE + a, a < ATTENTION, other=0.0)
+            k = tl.load(K + i[:, None] * ATTENTION + a[None, :],
+                        valid[:, None] & (a[None, :] < ATTENTION), other=0.0)
+            tl.store(DQ + row * ATTENTION + a,
+                     tl.sum(k * ds[:, None], 0), a < ATTENTION)
+            tl.store(DK + i[:, None] * ATTENTION + a[None, :],
+                     q[None, :] * ds[:, None], valid[:, None] & (a[None, :] < ATTENTION))
+        else:
+            # CSR offsets exclude the finite graph sentinels. Their key and
+            # entity gradients must be zero, not uninitialized. A handful
+            # of extra programs clear only the trailing padding, avoiding
+            # a full-buffer zero-fill and another kernel launch.
+            first = tl.load(Offsets + rows)
+            i = first + (row - rows) * 16 + tl.arange(0, 16)
+            f = tl.arange(0, F)
+            a = tl.arange(0, A)
+            tl.store(DX + i[:, None] * WIDTH + f[None, :], 0.0,
+                     (i[:, None] < CAPACITY) & (f[None, :] < WIDTH))
+            tl.store(DK + i[:, None] * ATTENTION + a[None, :], 0.0,
+                     (i[:, None] < CAPACITY) & (a[None, :] < ATTENTION))
 
     class _FusedPackedAttention(torch.autograd.Function):
         @staticmethod
-        def forward(ctx, entities, q, k, presence, offsets, max_count, inv_scale):
+        def forward(ctx, entities, q, k, presence, offsets, max_count, inv_scale, padding_bound):
             batch_size, attention = q.shape
             width = entities.shape[1]
             out = entities.new_empty((batch_size, width))
@@ -270,7 +286,7 @@ if _PACKED_ATTENTION_TRITON:
                     width, attention, q.stride(0), inv_scale, s, f, a, num_warps=4,
                 )
             ctx.save_for_backward(entities, q, k, offsets, out, weights, unclamped)
-            ctx.tile = (s, f, a, inv_scale)
+            ctx.tile = (s, f, a, inv_scale, triton.cdiv(padding_bound, 16))
             return out
 
         @staticmethod
@@ -281,15 +297,15 @@ if _PACKED_ATTENTION_TRITON:
             # wider combined projection. Autograd maps it back to the view.
             dq = torch.empty_like(q, memory_format=torch.contiguous_format)
             dk = torch.empty_like(k)
-            s, f, a, inv_scale = ctx.tile
+            s, f, a, inv_scale, pad_groups = ctx.tile
             with torch.cuda.device(entities.device):
-                _packed_attention_backward[(out.shape[0],)](
+                _packed_attention_backward[(out.shape[0] + pad_groups,)](
                     entities, q, k, offsets, out, weights, unclamped,
                     grad.contiguous(), dx, dq, dk,
                     entities.shape[1], q.shape[1], q.stride(0), inv_scale, s, f, a,
-                    num_warps=4,
+                    entities.shape[0], pad_groups, num_warps=4,
                 )
-            return dx, dq, dk, None, None, None, None
+            return dx, dq, dk, None, None, None, None, None
 
 
 def _packed_training_slots(
@@ -324,7 +340,8 @@ def _packed_training_slots(
         metadata = entry.get("attention_segments")
         if metadata is not None:
             offsets, max_count = metadata
-            segments = (offsets.to(device=device, non_blocking=True), max_count)
+            segments = (offsets.to(device=device, non_blocking=True), max_count,
+                        int(entry.get("attention_padding", 0)))
     return active.to(dtype=torch.long), bool(entry.get("single_occupied", False)), segments
 
 
@@ -677,8 +694,8 @@ class _MaskedAttentionPool(nn.Module):
         k = self.key(entities)
         if (
             _PACKED_ATTENTION_TRITON
-            and not padded
             and segments is not None
+            and (not padded or segments[2] > 0)
             and entities.device.type == "cuda"
             and entities.dtype == q.dtype == k.dtype == presence.dtype == torch.float32
             and not presence.requires_grad
@@ -687,9 +704,10 @@ class _MaskedAttentionPool(nn.Module):
             and q.stride(1) == 1
             and all(t.is_contiguous() for t in (entities, k, presence))
         ):
-            offsets, max_count = segments
+            offsets, max_count, padding_bound = segments
             return _FusedPackedAttention.apply(
-                entities, q, k, presence, offsets, max_count, 1.0 / self.scale
+                entities, q, k, presence, offsets, max_count, 1.0 / self.scale,
+                padding_bound,
             )
 
         safe_indices = flat_indices.clamp_min(0) if padded else flat_indices
