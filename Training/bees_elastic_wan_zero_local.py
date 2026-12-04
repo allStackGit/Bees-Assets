@@ -443,11 +443,9 @@ class ZeroLocalElasticWanEnvManagerMixin(elastic.ElasticWanEnvManagerMixin):
             return batch
 
     def _inject_remote_batches(self) -> None:
-        active = self._bees_wan_broker.active_actor_snapshot()
-        # The broker independently bounds transfer experiences and bytes.
-        # Request enough small upload batches to fill a POCA evaluation batch
-        # rather than only two per actor on each learner advance.
-        maximum = max(16, len(active) * 8)
+        # Broker already bounds total experiences and serialized bytes.
+        # No separate topology RPC is needed for each learner drain.
+        maximum = self._bees_wan_options.max_queued_batches
         if not self._bees_wan_options.worker_diagnostics:
             self._inject_batches(self._bees_wan_broker.drain_current_batches(maximum))
             return
@@ -494,7 +492,6 @@ class ZeroLocalElasticWanEnvManagerMixin(elastic.ElasticWanEnvManagerMixin):
         if self._bees_local_manager is not None:
             local_steps = self._bees_local_manager._step()
             self._inject_remote_batches()
-            self._bees_wan_broker.report_capacity()
             return local_steps
 
         # With no local simulator there is intentionally nothing to advance until at least one
@@ -504,7 +501,6 @@ class ZeroLocalElasticWanEnvManagerMixin(elastic.ElasticWanEnvManagerMixin):
         if first is not None:
             self._inject_batches((first,))
         self._inject_remote_batches()
-        self._bees_wan_broker.report_capacity()
 
         from mlagents.trainers.env_manager import EnvironmentStep
 
@@ -636,13 +632,13 @@ def install_elastic_wan_env_manager(
             env_manager._release_abandoned_reservations()
         # GhostTrainer can switch teams inside advance, including without a
         # new policy publication. Publish the new assignment immediately.
+        learning_team = None
         if broker is not None and threaded_mode:
             for trainer in controller.trainers.values():
                 if hasattr(trainer, "_learning_team"):
-                    broker.observe_learning_team(trainer._learning_team)
+                    learning_team = trainer._learning_team
                     break
         if broker is not None:
-            broker.complete_policy_cycle(starting_policy_epoch)
             steps = []
             ghost_discarded = 0
             ghost_queue = 0
@@ -672,12 +668,9 @@ def install_elastic_wan_env_manager(
                 updates_in_flight += int(
                     getattr(wrapped, "_bees_poca_update_future", None) is not None
                 )
-            if steps:
-                broker.observe_trainer_step(max(steps))
-            broker.observe_optimizer_busy_seconds(
-                poca_update_busy_seconds_total()
-            )
-            broker.observe_pipeline({
+            broker.observe_learner_advance(
+                starting_policy_epoch,max(steps) if steps else None,
+                poca_update_busy_seconds_total(),{
                 **completed_ppo_work(),
                 "ghost_discarded_steps_total": ghost_discarded,
                 "ghost_input_queue_depth": ghost_queue,
@@ -685,7 +678,7 @@ def install_elastic_wan_env_manager(
                 "poca_staged_experiences": poca_staged,
                 "poca_update_buffer_experiences": poca_buffer,
                 "ppo_updates_in_flight": updates_in_flight,
-            })
+            },learning_team)
         return result
 
     learn.SubprocessEnvManager = ZeroLocalElasticWanEnvManager
