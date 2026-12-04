@@ -33,8 +33,8 @@ if triton is not None:
     @triton.jit(do_not_specialize=["N", "LOW", "HIGH"])
     def _policy_forward(LOGP, OLD, ADV, MASK, DIM, SAMPLE, PART_LOSS,
                         PART_MASS, DERIV, N, D: tl.constexpr,
-                        LOW, HIGH, HAS_SAMPLE: tl.constexpr,
-                        HAS_GLOBAL_MASS: tl.constexpr, B: tl.constexpr):
+                        LOW, HIGH, COEFFICIENTS, DYNAMIC: tl.constexpr,
+                        HAS_SAMPLE: tl.constexpr, HAS_GLOBAL_MASS: tl.constexpr, B: tl.constexpr):
         i = tl.program_id(0) * B + tl.arange(0, B)
         valid = i < N
         row = i // D
@@ -47,8 +47,12 @@ if triton is not None:
         ratio = tl.exp(lp-old)
         # Compute the bounds on the host before conversion to FP32, as in
         # the reference torch.clamp, rather than rounding epsilon first.
-        low = LOW
-        high = HIGH
+        if DYNAMIC:
+            low = tl.load(COEFFICIENTS)
+            high = tl.load(COEFFICIENTS+1)
+        else:
+            low = LOW
+            high = HIGH
         clipped = tl.minimum(tl.maximum(ratio, low), high)
         a = ratio*adv
         b = clipped*adv
@@ -72,7 +76,11 @@ if triton is not None:
     @triton.jit(do_not_specialize=["ROWS", "BLOCKS", "EPS"])
     def _value_forward(VALUES, OLD, RETURNS, WEIGHT, PART, DERIV,
                        ROWS, HEADS: tl.constexpr, BLOCKS,
-                       EPS, B: tl.constexpr):
+                       EPS, COEFFICIENTS, DYNAMIC: tl.constexpr, B: tl.constexpr):
+        if DYNAMIC:
+            epsilon = tl.load(COEFFICIENTS+2)
+        else:
+            epsilon = EPS
         block = tl.program_id(0)
         head = tl.program_id(1)
         role = tl.program_id(2)
@@ -84,14 +92,14 @@ if triton is not None:
         target = tl.load(RETURNS+head*ROWS+i, valid, 0.0)
         weight = tl.load(WEIGHT+i, valid, 0.0)
         change = pred-old
-        clipped = old+tl.minimum(tl.maximum(change, -EPS), EPS)
+        clipped = old+tl.minimum(tl.maximum(change, -epsilon), epsilon)
         da = target-pred
         db = target-clipped
         a = da*da
         b = db*db
         choose_a = tl.where(a > b, 1.0, tl.where(a == b, 0.5, 0.0))
         choose_b = tl.where(b > a, 1.0, tl.where(a == b, 0.5, 0.0))
-        inside = ((change >= -EPS) & (change <= EPS)).to(tl.float32)
+        inside = ((change >= -epsilon) & (change <= epsilon)).to(tl.float32)
         derivative = -2.0*(choose_a*da+choose_b*db*inside)*weight
         loss = tl.maximum(a, b)*weight
         bad = (a != a) | (b != b)
@@ -223,11 +231,14 @@ class _PolicyLoss(torch.autograd.Function):
         partial = current.new_empty(grid)
         masses = current.new_empty(grid) if global_mass is None else global_mass
         derivative = torch.empty_like(current)
+        dynamic = torch.is_tensor(epsilon)
+        low, high = (0.0, 0.0) if dynamic else (1.0-epsilon, 1.0+epsilon)
         with torch.cuda.device(current.device):
             _policy_forward[grid](
                 current, old, advantages, mask, dimensions,
                 current if sample is None else sample, partial, masses, derivative,
-                n, current.shape[1], 1.0-epsilon, 1.0+epsilon,
+                n, current.shape[1], low, high,
+                epsilon if dynamic else current, dynamic,
                 sample is not None, global_mass is not None, BLOCK,
                 enable_fp_fusion=False,
             )
@@ -250,10 +261,12 @@ class _ValueLosses(torch.autograd.Function):
         blocks = triton.cdiv(rows, BLOCK)
         partial = predictions.new_empty((2, heads, blocks))
         derivative = torch.empty_like(predictions)
+        dynamic = torch.is_tensor(epsilon)
         with torch.cuda.device(predictions.device):
             _value_forward[(blocks, heads, 2)](
                 predictions, old, returns, weights, partial, derivative,
-                rows, heads, blocks, epsilon, BLOCK, enable_fp_fusion=False,
+                rows, heads, blocks, 0.0 if dynamic else epsilon,
+                epsilon if dynamic else predictions, dynamic, BLOCK, enable_fp_fusion=False,
             )
         denominator = mass.clamp_min(1.0)*heads
         ctx.save_for_backward(derivative, denominator)
@@ -320,7 +333,11 @@ def policy_loss(current, old, advantages, mask, dimensions, sample, global_mass,
             or (sample is not None and sample.dtype != torch.float32)
             or (global_mass is not None and global_mass.dtype != torch.float32)):
         return None
-    result = _PolicyLoss.apply(current, old, advantages, mask, dimensions, sample, global_mass, float(epsilon))
+    if torch.is_tensor(epsilon):
+        if (epsilon.device != current.device or epsilon.dtype != torch.float32
+                or epsilon.shape != (4,) or not epsilon.is_contiguous() or epsilon.requires_grad):
+            return None
+    result = _PolicyLoss.apply(current, old, advantages, mask, dimensions, sample, global_mass, epsilon)
     record_kernel_dispatch("fused_policy", current.device)
     return result
 
@@ -370,7 +387,11 @@ def paired_value_losses(values, baselines, old_values, old_baselines, returns,
     predictions = torch.stack(current).reshape(2, heads, rows)
     old = torch.stack(targets[:2*heads]).reshape(2, heads, rows)
     target = torch.stack(targets[2*heads:])
-    result = tuple(_ValueLosses.apply(predictions, old, target, weights, mass, float(epsilon)).unbind(0))
+    if torch.is_tensor(epsilon):
+        if (epsilon.device != reference.device or epsilon.dtype != torch.float32
+                or epsilon.shape != (4,) or not epsilon.is_contiguous() or epsilon.requires_grad):
+            return None
+    result = tuple(_ValueLosses.apply(predictions, old, target, weights, mass, epsilon).unbind(0))
     record_kernel_dispatch("fused_value", predictions.device)
     return result
 
