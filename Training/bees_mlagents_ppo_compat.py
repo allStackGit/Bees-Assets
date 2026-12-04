@@ -3895,7 +3895,8 @@ def _poca_residual_attention(module, inp, mask):
     heads = module.attention.n_heads
     head_size = module.attention.head_size
     norm = F.layer_norm(inp, (embedding,), eps=1e-5)
-    qkv = F.linear(norm, *packed).reshape(batch, width, 3, heads, head_size)
+    from bees_mlagents_structured_policy import learner_linear
+    qkv = learner_linear(norm, *packed).reshape(batch, width, 3, heads, head_size)
     if width == 1:
         # Softmax over one finite score is exactly one. Still project Q/K:
         # the combined linear backward writes zero gradients to their
@@ -3917,7 +3918,10 @@ def _poca_residual_attention(module, inp, mask):
         weights = torch.softmax(scores, dim=-1).reshape(batch * heads, width, width)
         output = torch.bmm(weights, v).reshape(batch, heads, width, head_size)
         output = output.transpose(1, 2).reshape(batch, width, embedding)
-    output = F.layer_norm(module.fc_out(output) + norm, (embedding,), eps=1e-5)
+    output = F.layer_norm(
+        learner_linear(output, module.fc_out.weight, module.fc_out.bias) + norm,
+        (embedding,), eps=1e-5,
+    )
     present = 1.0 - mask
     return (output * present.unsqueeze(-1)).sum(dim=1) / (
         present.sum(dim=1, keepdim=True) + module.EPSILON
@@ -8196,7 +8200,14 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             return values.reshape(-1, values.shape[-1]).index_select(0, indices).unsqueeze(1)
 
         def project_members(encoder, values, indices, width):
-            result = encoder(None, values)
+            from mlagents.trainers.torch_entities.attention import EntityEmbedding
+            from bees_mlagents_structured_policy import learner_linear_encoder
+            if (type(encoder) is EntityEmbedding and encoder.self_size == 0
+                    and encoder.entity_num_max_elements < 0
+                    and values.device.type == "cuda" and not torch.onnx.is_in_onnx_export()):
+                result = learner_linear_encoder(encoder.self_ent_encoder, values)
+            else:
+                result = encoder(None, values)
             if indices is None:
                 return result
             return result.new_zeros((batch_size * width, result.shape[-1])).index_copy(
@@ -8440,7 +8451,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 normalization_max = self._current_max_agents
 
         num_agents = num_agents * 2.0 / normalization_max - 1
-        encoding = self.linear_encoder(encoded_state)
+        from bees_mlagents_structured_policy import learner_linear_encoder
+        encoding = learner_linear_encoder(self.linear_encoder, encoded_state)
         if self.use_lstm:
             encoding = encoding.reshape([-1, sequence_length, self.h_size])
             encoding, memories = self.lstm(encoding, memories)
