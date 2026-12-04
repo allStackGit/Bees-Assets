@@ -91,6 +91,7 @@ class DeviceExchange:
                     previous = None
                 same_layout = previous is not None and previous[0]==layout
                 changed = []
+                changed_indices = []
                 offset = 0
                 for i,(name,value,parameter) in enumerate(entries):
                     end = offset+value.numel()
@@ -103,6 +104,7 @@ class DeviceExchange:
                             or versions[i] is None
                             or previous[1][i]!=versions[i]):
                         changed.append((offset,end,value))
+                        changed_indices.append(i)
                     offset = end
                 copied = sum(end-start for start,end,_ in changed)
                 if changed:
@@ -156,12 +158,29 @@ class DeviceExchange:
                 with torch.inference_mode(False), torch.no_grad():
                     for _, value, parameter in entries:
                         end = offset + value.numel()
-                        replica = target[offset:end].view(value.shape).detach()
+                        # Disjoint slices of one flat allocation must not share
+                        # an autograd version counter. A detached view still
+                        # shares it: projecting either Gaussian log_sigma in
+                        # place would invalidate unrelated saved linear weights.
+                        # set_ attaches the storage to an independent tensor
+                        # without allocating or copying its data.
+                        replica = torch.empty(0, device=device, dtype=dtype).set_(
+                            target.untyped_storage(), offset, value.shape
+                        )
                         offset = end
                         if parameter and value.requires_grad:
                             replica.requires_grad_(True)
                         views.append(replica)
                 cached = self.views[key] = (layout, tuple(views))
+            # The bulk copies above write through the flat tensor, not
+            # through the independent leaves. Explicitly mark exactly the
+            # refreshed tensors as mutated, before any new forward begins.
+            # This preserves autograd's protection against real mutations
+            # while keeping the coalesced peer-transfer layout.
+            if changed_indices:
+                torch.autograd.graph.increment_version(
+                    [cached[1][i] for i in changed_indices]
+                )
             for (name, value, parameter), replica in zip(entries, cached[1]):
                 if parameter and value.requires_grad:
                     replica.grad = None
