@@ -676,6 +676,7 @@ class EventProgress:
                 if type(value) is int and 0<=value<=2**50:
                     metrics["ppo_"+source]={"value":value,"unit":"count"}
             for source in ("secondary_share","secondary_minibatches","secondary_attempts","secondary_rows",
+                           "secondary_resident_rows","secondary_resident_bytes",
                            "secondary_busy","secondary_memory_rejections","secondary_forward_oom",
                            "total_secondary_minibatches","total_secondary_attempts","total_secondary_rows",
                            "total_secondary_busy","total_secondary_memory_rejections","total_secondary_forward_oom",
@@ -1283,10 +1284,11 @@ def main():
     inference_gpu_lock = root/"inference-gpu"
     secondary_share_path = root/"secondary-learner-share"
     if dual_enabled:
-        # Manual fixed-population jobs preserve their explicit placement.
-        # Automatic jobs begin at the single-GPU reference and measure
-        # alternative logical minibatch shares at the same recipe.
-        secondary_share_path.write_text("0\n",encoding="ascii")
+        # Automatic dual-GPU jobs begin with a provisional balanced route.
+        # The first update still establishes the single-device workspace
+        # reference before memory admission allows secondary work. After the
+        # initial population search, compare all routes including zero share.
+        secondary_share_path.write_text("50\n" if overflow_enabled else "0\n",encoding="ascii")
         child_env["BEES_SECONDARY_LEARNER_GPU_LOCK"]=str(inference_gpu_lock)
         child_env["BEES_SECONDARY_LEARNER_SHARE"]=str(secondary_share_path)
     if overflow_enabled:
@@ -1441,8 +1443,9 @@ def main():
     def decode_gpu_route(index):
         share_index, overflow_count=divmod(index,gpu_route_width)
         return gpu_shares[share_index],overflow_count
-    gpu_trial={"count":0,"best_count":0,"best_rate":None,"best_cost":None,
-               "sample":None,"deadline":0.0,"settled":False,"retry_at":0.0,"trial_started":None,
+    initial_gpu_route = gpu_route_width if overflow_enabled else 0
+    gpu_trial={"count":initial_gpu_route,"best_count":initial_gpu_route,"best_rate":None,"best_cost":None,
+               "sample":None,"deadline":0.0,"settled":True,"retry_at":0.0,"trial_started":None,
                "rates":{},"reason":None,"population":None}
     local_workers=[]
     adaptive_targets=[]
@@ -1452,7 +1455,7 @@ def main():
                     "vram_warning":False,"retry_at":0.0,
                     "direction":1,"start_count":None,"planned_targets":None,
                     "transition_started":None,"transition_seconds":0.0,
-                    "measured_route":0,"trial_started":None,
+                    "measured_route":initial_gpu_route,"trial_started":None,
                     "rates":{},"reason":None,"external_topology":None,
                     "telemetry_lost_at":None,"telemetry_retry_at":0.0}
     stopped=False

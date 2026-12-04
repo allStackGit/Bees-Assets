@@ -130,6 +130,7 @@ def publish_ppo_update(seconds: float, materialize_seconds: float,
                     "gpu_group_cache_bytes", "peak_workspace_bytes", "gpu_cache_reserve_bytes",
                     "device_cache_copy_seconds", "group_cache_copy_seconds",
                     "secondary_share", "secondary_minibatches", "secondary_attempts", "secondary_rows",
+                    "secondary_resident_rows", "secondary_resident_bytes",
                     "secondary_busy", "secondary_memory_rejections", "secondary_forward_oom",
                     "secondary_shrunk_minibatches", "secondary_admission_budget_bytes",
                     "secondary_inference_growth_reserve_bytes",
@@ -204,6 +205,21 @@ def try_gpu_slot(path, device_index=None):
         finally:
             if admitted:
                 torch.cuda.synchronize(device_index)
+
+
+@contextmanager
+def secondary_learner_slot():
+    """An explicitly selected learner shard queues for its assigned GPU.
+
+    Release at the logical minibatch boundary so inference can still run.
+    Do not hold this lease while awaiting rollout data.
+    """
+    path = os.environ.get("BEES_SECONDARY_LEARNER_GPU_LOCK")
+    if not path:
+        yield False
+        return
+    with gpu_priority(path, 1):
+        yield True
 
 
 @contextmanager
