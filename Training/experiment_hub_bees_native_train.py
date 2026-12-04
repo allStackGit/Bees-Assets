@@ -573,7 +573,7 @@ class EventProgress:
         filename=self.root/(name+".json")
         if not filename.exists():
             return None
-        if filename.is_symlink() or not filename.is_file() or filename.stat().st_size>(16384 if name.startswith("policy-lag-") else 4096):
+        if filename.is_symlink() or not filename.is_file() or filename.stat().st_size>(16384 if name.startswith("policy-lag-") or name=="ppo-live" else 4096):
             raise ValueError("Invalid local Bees learner telemetry file.")
         data=json.loads(filename.read_text(encoding="utf-8"))
         if (not isinstance(data,dict) or data.get("schema_version")!=1 or
@@ -728,12 +728,35 @@ class EventProgress:
                 value=ppo.get(source)
                 if type(value) is int and 0<=value<=1e12:
                     metrics["ppo_"+source]={"value":value,"unit":"count"}
+            for source in ("optimizer_rows","first_epoch_rows","total_buffer_experiences",
+                           "total_optimizer_rows","total_first_epoch_rows",
+                           "graph_full_captures","graph_full_replays",
+                           "graph_adam_captures","graph_adam_replays",
+                           "graph_layout_skips","graph_memory_skips",
+                           "dual_graph_captures","dual_graph_replays",
+                           "total_graph_full_captures","total_graph_full_replays",
+                           "total_graph_adam_captures","total_graph_adam_replays",
+                           "total_graph_layout_skips","total_graph_memory_skips",
+                           "total_dual_graph_captures","total_dual_graph_replays"):
+                value=ppo.get(source)
+                if type(value) is int and 0<=value<=1e12:
+                    metrics["ppo_"+source]={"value":value,"unit":"count"}
             if ppo["update_seconds"]>0:
                 metrics["ppo_minibatches_per_second"]={
                     "value":ppo["minibatches"]/ppo["update_seconds"],"unit":"rate"}
+                for source in ("first_epoch_rows","optimizer_rows"):
+                    value=ppo.get(source)
+                    if type(value) is int and value>=0:
+                        metrics["ppo_"+source+"_per_update_second"]={
+                            "value":value/ppo["update_seconds"],"unit":"rate"}
             if elapsed>0:
                 metrics["ppo_busy_fraction"]={
                     "value":min(1.0,ppo["total_seconds"]/elapsed),"unit":"ratio"}
+                for source in ("total_first_epoch_rows","total_optimizer_rows","total_buffer_experiences"):
+                    value=ppo.get(source)
+                    if type(value) is int and value>=0:
+                        metrics["ppo_"+source.removeprefix("total_")+"_per_wall_second"]={
+                            "value":value/elapsed,"unit":"rate"}
         status=self.root/"wan-status.json"
         if status.exists() or status.is_symlink():
             if status.is_symlink() or not status.is_file() or status.stat().st_size>8192:
