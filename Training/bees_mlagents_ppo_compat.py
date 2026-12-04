@@ -6026,6 +6026,8 @@ def _poca_dual_device_forward(
     slot_limits = None if cached is None else cached.get("slot_limits")
     timings = {}
     packed_secondary_gradients = None
+    secondary_losses_on_primary = None
+    exchange_stream = None
     # Sample real device work without adding a device synchronization.
     # Only PPO uses the timing model; no-grad value work has different costs.
     sample_timing = (
@@ -6035,7 +6037,7 @@ def _poca_dual_device_forward(
     )
 
     def run(start, end, device, secondary_shard, replica=None, replica_state=None):
-        nonlocal packed_secondary_gradients
+        nonlocal packed_secondary_gradients, secondary_losses_on_primary
 
         def move(value):
             return value[start:end].to(device=device, non_blocking=True)
@@ -6157,6 +6159,18 @@ def _poca_dual_device_forward(
                     # Queue the coalescing kernel now, rather than after
                     # both shards have finished submitting their backwards.
                     packed_secondary_gradients = exchange.pack_gradients(pairs)
+                    if exchange_stream is not None:
+                        # Copy on a destination stream independent of the
+                        # primary backward. PyTorch orders cross-device
+                        # copies with the producing secondary stream.
+                        with torch.cuda.stream(exchange_stream):
+                            packed_secondary_gradients = [
+                                (destination, source.to(destination, non_blocking=True), entries)
+                                for destination, source, entries in packed_secondary_gradients
+                            ]
+                            secondary_losses_on_primary = torch.stack(output).to(
+                                primary, non_blocking=True
+                            )
                 return output
             finally:
                 _POCA_GROUP_BATCH_STATE.dedup_plan = prior_dedup
@@ -6209,6 +6223,13 @@ def _poca_dual_device_forward(
             inference_mode = torch.is_inference_mode_enabled()
             primary_stream = torch.cuda.current_stream(primary)
             secondary_stream = torch.cuda.current_stream(secondary)
+            if shard_loss is not None:
+                # Never overlap extra stream submissions with graph capture.
+                # At this point both shards have captured or disabled graphs.
+                exchange_stream = getattr(optimizer, "_bees_gradient_exchange_stream", None)
+                if exchange_stream is None:
+                    exchange_stream = torch.cuda.Stream(device=primary)
+                    optimizer._bees_gradient_exchange_stream = exchange_stream
 
             def submit_secondary():
                 # Autograd/inference modes, streams and structured metadata
@@ -6243,11 +6264,18 @@ def _poca_dual_device_forward(
             optimizer._bees_dual_timing = (timings[False],timings[True])
 
         if shard_loss is not None:
-            # The producing submission stream has already queued the pack.
-            # Reduce only after both backwards, on the owning update thread.
+            if exchange_stream is not None:
+                # Wait only at the reduction boundary. Record the consumer
+                # stream so temporary destination storage cannot be recycled
+                # while authoritative gradients or loss statistics use it.
+                consumer = torch.cuda.current_stream(primary)
+                consumer.wait_stream(exchange_stream)
+                for _, packed, _ in packed_secondary_gradients:
+                    packed.record_stream(consumer)
+                secondary_losses_on_primary.record_stream(consumer)
+                right = secondary_losses_on_primary.unbind(0)
             _POCA_UPDATE_CACHE_STATE.secondary_gradients = (pairs, packed_secondary_gradients)
-            # These are contributions to one objective, not averages of
-            # independently normalized shard losses. Transfer only scalars.
+            # Contributions to one objective, never independently normalized.
             return tuple(a + b.to(primary, non_blocking=True) for a, b in zip(left, right))
 
         def join(a, b):
@@ -6273,6 +6301,12 @@ def _poca_dual_device_forward(
                 {name: join(value, right[2][name]) for name, value in left[2].items()},
                 None if left[3] is None else
                 {name: join(value, right[3][name]) for name, value in left[3].items()})
+    except BaseException:
+        # OOM fallback must not race an in-flight peer copy or release a
+        # device lease while the exchange stream still has outstanding work.
+        if exchange_stream is not None:
+            exchange_stream.synchronize()
+        raise
     finally:
         _POCA_GROUP_BATCH_STATE.valid_rows = valid_rows
         _POCA_GROUP_BATCH_STATE.encoded_cache = encoded_cache
