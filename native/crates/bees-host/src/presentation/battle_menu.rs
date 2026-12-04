@@ -3,6 +3,7 @@
 use minifb::{Key, KeyRepeat, MouseButton, ScaleMode, Window, WindowOptions};
 use std::time::Instant;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::game_audio::NativeGameAudio;
 
@@ -229,6 +230,15 @@ pub struct NativeCreateSquadMenuRow {
     pub title: String,
     pub side: i32,
     pub template_saved_squad_id: i64,
+    pub reserve_ships: Arc<[(i64, String)]>,
+    pub squad_capacity: usize,
+}
+
+struct ReserveSquadDraft {
+    template: usize,
+    selected: usize,
+    first: usize,
+    ships: Vec<i64>,
 }
 
 /// Only generated SavedSquads can be retired. Their FleetShips return
@@ -273,6 +283,7 @@ pub enum NativeBattleMenuAction {
     Practice(usize),
     CreateSquad { side: i32, template_saved_squad_id: i64 },
     DuplicateSquad { side: i32, template_saved_squad_id: i64 },
+    FormSquad { side: i32, template_saved_squad_id: i64, fleet_ship_ids: Vec<i64> },
     DeleteSquad { side: i32, saved_squad_id: i64 },
     NameSquad { side: i32, saved_squad_id: i64, name: String },
     NameFleetShip { side: i32, fleet_ship_id: i64, name: String },
@@ -1245,6 +1256,7 @@ fn select_battle_inner(
     let mut show_shop = false;
     let mut show_transfer = false;
     let mut show_create = false;
+    let mut reserve_draft: Option<ReserveSquadDraft> = None;
     let mut show_delete = false;
     let mut show_tactics = false;
     let mut tactic_edit_index: Option<usize> = None;
@@ -1324,7 +1336,9 @@ fn select_battle_inner(
         // ships, changing tactics or renaming a squad should not have to
         // abandon the entire battle launcher to reach mission selection.
         if window.is_key_pressed(Key::Escape, KeyRepeat::No) {
-            if show_codex {
+            if reserve_draft.take().is_some() {
+                // The template view remains selected behind the draft.
+            } else if show_codex {
                 show_codex = false;
             } else if show_names {
                 show_names = false;
@@ -1351,6 +1365,69 @@ fn select_battle_inner(
             // Otherwise one keypress would close the submenu and immediately
             // exit the parent battle launcher on the same stale input state.
             window.update();
+            continue;
+        }
+        if let Some(draft) = &mut reserve_draft {
+            let template = &create_rows[draft.template];
+            let rows = &template.reserve_ships;
+            navigate_rows(&window, &mut draft.selected, &mut draft.first, rows.len());
+            let pressed = window.get_mouse_down(MouseButton::Left);
+            let clicked = if pressed && !mouse_down {
+                super::virtual_window_mouse(&window, WIDTH, HEIGHT).and_then(|(x, y)| {
+                    let y = y as usize;
+                    if !(100.0..700.0).contains(&x) ||
+                        !(LIST_TOP..LIST_TOP + PAGE_SIZE * ROW_HEIGHT).contains(&y)
+                    { return None; }
+                    let index = draft.first + (y - LIST_TOP) / ROW_HEIGHT;
+                    (index < rows.len() && (y - LIST_TOP) % ROW_HEIGHT < ROW_HEIGHT - 4)
+                        .then_some(index)
+                })
+            } else { None };
+            mouse_down = pressed;
+            if let Some(index) = clicked.or_else(||
+                window.is_key_pressed(Key::Space, KeyRepeat::No).then_some(draft.selected))
+            {
+                draft.selected = index;
+                let id = rows[index].0;
+                if let Some(index) = draft.ships.iter().position(|&ship| ship == id) {
+                    draft.ships.remove(index);
+                } else if draft.ships.len() < template.squad_capacity {
+                    draft.ships.push(id);
+                }
+            }
+            if !draft.ships.is_empty() && window.is_key_pressed(Key::Enter, KeyRepeat::No) {
+                return Ok(Some(NativeBattleMenuAction::FormSquad {
+                    side: template.side,
+                    template_saved_squad_id: template.template_saved_squad_id,
+                    fleet_ship_ids: std::mem::take(&mut draft.ships),
+                }));
+            }
+            pixels.fill(0x080e19);
+            text::draw_centered(&mut pixels, WIDTH, 24, "Form squad from reserve", 2, TEXT);
+            text::draw_centered(&mut pixels, WIDTH, 63, text::fit(&template.title, 560), 1, MUTED);
+            text::draw_centered(&mut pixels, WIDTH, 87,
+                &format!("{} / {} ships selected", draft.ships.len(), template.squad_capacity), 1, TEXT);
+            for (index, (id, label)) in rows.iter().enumerate().skip(draft.first).take(PAGE_SIZE) {
+                let top = LIST_TOP + (index - draft.first) * ROW_HEIGHT;
+                let focused = draft.selected == index;
+                for y in top..top + ROW_HEIGHT - 4 {
+                    pixels[y * WIDTH + 100..y * WIDTH + 700].fill(
+                        if focused { 0x294a66 } else { 0x142235 });
+                }
+                let picked = draft.ships.contains(id);
+                text::draw_at(&mut pixels, WIDTH, 118, top + 8,
+                    if picked { "[x]" } else { "[ ]" }, 1, TEXT);
+                text::draw_at(&mut pixels, WIDTH, 154, top + 8, text::fit(label, 520), 1, TEXT);
+            }
+            if rows.len() > PAGE_SIZE {
+                text::draw_centered(&mut pixels, WIDTH, 417,
+                    &format!("{}-{} of {} reserve ships", draft.first + 1,
+                        (draft.first + PAGE_SIZE).min(rows.len()), rows.len()), 1, MUTED);
+            }
+            text::draw_centered(&mut pixels, WIDTH, 441,
+                "Up/Down browse   Space or click selects   Enter forms squad   Esc back",
+                1, MUTED);
+            window.update_with_buffer(&pixels, WIDTH, HEIGHT)?;
             continue;
         }
         if !library_mode && !show_tactics && !show_names &&
@@ -1573,7 +1650,7 @@ fn select_battle_inner(
                 continue;
             }
         }
-        if !library_mode && !show_tactics &&
+        if !library_mode && !show_tactics && !show_create &&
             window.is_key_pressed(Key::F, KeyRepeat::No) {
             ranking_metric = None;
             career_view = if career_view == Some(false) && !show_shop && !show_transfer && !show_create {
@@ -1629,7 +1706,7 @@ fn select_battle_inner(
             tactic_edit_index = None;
             career_view = None;
         }
-        if !library_mode && window.is_key_pressed(Key::D, KeyRepeat::No) {
+        if !library_mode && !show_create && window.is_key_pressed(Key::D, KeyRepeat::No) {
             show_delete = !show_delete;
             show_shop = false;
             show_transfer = false;
@@ -1902,6 +1979,17 @@ fn select_battle_inner(
                     }
                 }
             }
+            if show_create && window.is_key_pressed(Key::F, KeyRepeat::No) &&
+                create_rows.get(shop_selected).is_some_and(|row|
+                    row.squad_capacity > 0 && !row.reserve_ships.is_empty())
+            {
+                reserve_draft = Some(ReserveSquadDraft {
+                    template: shop_selected, selected: 0, first: 0, ships: Vec::new(),
+                });
+                mouse_down = window.get_mouse_down(MouseButton::Left);
+                window.update();
+                continue;
+            }
             if show_create && window.is_key_pressed(Key::D, KeyRepeat::No) {
                 if let Some(row) = create_rows.get(shop_selected) {
                     return Ok(Some(NativeBattleMenuAction::DuplicateSquad {
@@ -2018,7 +2106,12 @@ fn select_battle_inner(
             } else if !show_shop {
                 text::draw_centered(&mut pixels, WIDTH, 78,
                     if show_transfer { "Move owned ships between saved squads (no TSV cost)" }
-                    else if show_create { "Enter: empty template   D: duplicate squad using matching reserve FleetShips" }
+                    else if show_create {
+                        if create_rows.get(shop_selected).is_some_and(|row|
+                            row.squad_capacity > 0 && !row.reserve_ships.is_empty())
+                        { "Enter creates empty   D duplicates   F selects reserve ships" }
+                        else { "Enter creates empty   D duplicates" }
+                    }
                     else { "Released ships can fill matching vacancies or return to reserve" }, 1, MUTED);
             }
             let (cart_ships, cart_tsv) = shipyard_cart_total(&shop_cart);

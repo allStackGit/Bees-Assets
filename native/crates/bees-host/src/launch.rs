@@ -12529,6 +12529,7 @@ fn run_campaign_game_menu(
         let mut transfer_rows = Vec::new();
         let mut squad_batches = BTreeMap::<(i32, i64), Vec<i64>>::new();
         let mut reserve_classes = BTreeMap::<(i32, u8), Vec<i64>>::new();
+        let mut reserve_for_creation = HashMap::<i32, Vec<(i64, String)>>::new();
         // The shop can contain classes from both player sides. Build the
         // transfer picker once per side rather than taking only the first
         // class's side or repeating its purchased FleetShips.
@@ -12553,6 +12554,10 @@ fn run_campaign_game_menu(
                     Some(name) => format!("{name} ({class} #{})", purchased.fleet_ship_id),
                     None => format!("{class} #{}", purchased.fleet_ship_id),
                 };
+                if purchased.saved_squad_id == 0 {
+                    reserve_for_creation.entry(side).or_default()
+                        .push((purchased.fleet_ship_id, label.clone()));
+                }
                 if purchased.saved_squad_id != 0 {
                     transfer_rows.push(NativeTransferMenuRow {
                         title: format!(
@@ -12599,6 +12604,9 @@ fn run_campaign_game_menu(
                 Some(name) => format!("{name} ({class} #{fleet_id})"),
                 None => format!("{class} #{fleet_id}"),
             };
+            if current_squad == 0 {
+                reserve_for_creation.entry(side).or_default().push((fleet_id, label.clone()));
+            }
             if current_squad != 0 {
                 transfer_rows.push(NativeTransferMenuRow {
                     title: format!(
@@ -12694,12 +12702,19 @@ fn run_campaign_game_menu(
                 }
             }
         }
+        let reserve_for_creation = reserve_for_creation.into_iter().map(|(side, mut rows)| {
+            rows.sort_unstable_by_key(|row| row.0);
+            rows.dedup_by_key(|row| row.0);
+            (side, Arc::<[(i64, String)]>::from(rows))
+        }).collect::<HashMap<_, _>>();
         let create_rows = squad_templates.into_iter().map(|(side, template)| {
             NativeCreateSquadMenuRow {
-                title: format!("New player Squad (Side {}) from {}",
-                    side, progress.squad_label(template)),
+                title: format!("Side {}  {}", side, progress.squad_label(template)),
                 side,
                 template_saved_squad_id: template,
+                reserve_ships: reserve_for_creation.get(&side).cloned()
+                    .unwrap_or_else(|| Arc::from(Vec::new())),
+                squad_capacity: catalog.max_squad_ships.unwrap_or(0) as usize,
             }
         }).collect::<Vec<_>>();
         // Read actual source squad preferences rather than inventing
@@ -12897,6 +12912,18 @@ fn run_campaign_game_menu(
                 launch_failed = result.is_err();
                 if let Err(error) = result {
                     eprintln!("Could not duplicate SavedSquad #{template_saved_squad_id}: {error}");
+                }
+                continue;
+            }
+            NativeBattleMenuAction::FormSquad { side, template_saved_squad_id, fleet_ship_ids } => {
+                let result = create_populated_campaign_squad(
+                    &catalog_path, output_root, side, template_saved_squad_id, Some(&fleet_ship_ids),
+                );
+                progress = catalog.load_progress(output_root)?;
+                launch_failed = result.is_err();
+                feedback = result.is_ok().then_some(NativeUiFeedback::Saved);
+                if let Err(error) = result {
+                    eprintln!("Could not form a squad from reserve: {error}");
                 }
                 continue;
             }
