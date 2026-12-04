@@ -8,6 +8,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import secrets
+import subprocess
 import signal
 import sys
 import tempfile
@@ -132,6 +134,8 @@ def run_group(args: Any) -> int:
     parent_metrics = Path(parent_metrics_value).expanduser().resolve() if parent_metrics_value else None
 
     children: list[dict[str, Any]] = []
+    inference_owner = None
+    state_directory = None
     phase_started = time.time()
     previous_state = ""
     current_target = args.envs
@@ -144,150 +148,190 @@ def run_group(args: Any) -> int:
         available_cpus=min(available_cpus,max(1,int(inherited)))
     torch_threads_per_actor = max(1, available_cpus // args.actors)
     try:
-        with tempfile.TemporaryDirectory(prefix="bees-wan-actors-") as temp:
-            state_root = Path(temp)
-            target_paths: list[Path] = []
-            for index, envs in enumerate(allocations):
-                actor_key = (args.actor_key if index == 0 else hashlib.sha256(
-                    f"{args.actor_key}:actor:{index}".encode("utf-8")
-                ).hexdigest()[:32])
-                child_env = os.environ.copy()
-                child_env["BEES_ACTOR_CPU_BUDGET"]=str(max(1,available_cpus//args.actors+
-                    (index<available_cpus%args.actors)))
-                if args.torch_device.lower() == "cpu":
-                    if args.torch_threads is not None:
-                        child_env["OMP_NUM_THREADS"] = str(args.torch_threads)
-                        child_env["MKL_NUM_THREADS"] = str(args.torch_threads)
-                    else:
-                        child_env.setdefault("OMP_NUM_THREADS", str(torch_threads_per_actor))
-                        child_env.setdefault("MKL_NUM_THREADS", str(torch_threads_per_actor))
-                health_file = state_root / f"health-{index}.json"
-                health_token = configure_child_health(child_env, health_file)
-                metrics_file = state_root / f"throughput-{index}.json"
-                child_env[worker.THROUGHPUT_METRICS_ENV] = str(metrics_file)
-                target_file = state_root / f"env-target-{index}.txt"
-                atomic_write_text(target_file, f"{envs}\n", encoding="ascii")
-                target_paths.append(target_file)
-                child_env[session_module.WORKER_ENVS_TARGET_ENV] = str(target_file)
-                command = [
-                    sys.executable, "-u", str(Path(__file__).resolve().with_name(
-                        "bees_elastic_wan_actor_worker.py")),
-                    "--actor-key", actor_key, "--actors", "1",
-                    "--envs", str(envs),
-                    "--local-base-port", str(args.local_base_port + 64 * index),
-                    "--broker-host", args.broker_host,
-                    "--broker-port", str(args.broker_port),
-                    "--env", str(args.env),
-                    "--auth-token-file", str(args.auth_token_file),
-                    "--torch-device", args.torch_device,
-                    "--upload-queue", str(args.upload_queue),
-                    "--upload-workers", str(args.upload_workers),
-                    "--reconnect-seconds", str(args.reconnect_seconds),
-                ]
-                if args.torch_threads is not None:
-                    command.extend(["--torch-threads", str(args.torch_threads)])
-                if args.graphics:
-                    command.append("--graphics")
-                process = popen_owned(
-                    command, env=child_env, start_new_session=(os.name != "nt")
-                )
-                children.append({
-                    "process": process, "health_file": health_file,
-                    "health_token": health_token, "metrics_file": metrics_file,
+        state_directory = tempfile.TemporaryDirectory(prefix="bees-wan-actors-")
+        state_root = Path(state_directory.name)
+        # One visible accelerator has one model/inference owner, not one
+        # CUDA context and policy copy per independent Unity actor.
+        shared_gpu = args.torch_device.lower() == "cuda" and args.broker_host in (
+            "127.0.0.1", "localhost", "::1",
+        )
+        inference_directory = None
+        if shared_gpu:
+            inference_directory = state_root / "inference"
+            inference_directory.mkdir(mode=0o700)
+            with (inference_directory / "key").open("xb") as handle:
+                if os.name != "nt":
+                    os.chmod(handle.name, 0o600)
+                handle.write(secrets.token_bytes(32))
+            owner_env = os.environ.copy()
+            owner_env.update({
+                "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1",
+                "OPENBLAS_NUM_THREADS": "1", "BEES_HUB_EVAL_THREADS": "1",
+            })
+            inference_owner = popen_owned([
+                sys.executable, "-u", str(Path(worker.__file__).resolve()),
+                "--local-inference-owner", str(inference_directory),
+            ], env=owner_env, start_new_session=(os.name != "nt"))
+            deadline = time.monotonic() + 90
+            while not (inference_directory / "ready").is_file():
+                if inference_owner.poll() is not None or time.monotonic() >= deadline:
+                    raise RuntimeError("Shared remote GPU inference owner failed to start.")
+                if stop.wait(0.1) or (managed_stop and Path(managed_stop).is_file()):
+                    return 0
+
+        target_paths: list[Path] = []
+        for index, envs in enumerate(allocations):
+            actor_key = (args.actor_key if index == 0 else hashlib.sha256(
+                f"{args.actor_key}:actor:{index}".encode("utf-8")
+            ).hexdigest()[:32])
+            child_env = os.environ.copy()
+            child_env["BEES_ACTOR_CPU_BUDGET"]=str(max(1,available_cpus//args.actors+
+                (index<available_cpus%args.actors)))
+            if shared_gpu:
+                child_env.update({
+                    worker.LOCAL_INFERENCE_ENV: str(inference_directory),
+                    "CUDA_VISIBLE_DEVICES": "", "HIP_VISIBLE_DEVICES": "",
+                    "ROCR_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "1",
+                    "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1",
                 })
-                print(
-                    f"[Bees WAN multi] actor={index + 1}/{args.actors} "
-                    f"envs={envs} base_port={args.local_base_port + 64 * index} "
-                    f"key={actor_key[:8]} "
-                    f"cpu_threads={child_env.get('OMP_NUM_THREADS', 'default')}", flush=True,
-                )
+            elif args.torch_device.lower() == "cpu":
+                if args.torch_threads is not None:
+                    child_env["OMP_NUM_THREADS"] = str(args.torch_threads)
+                    child_env["MKL_NUM_THREADS"] = str(args.torch_threads)
+                else:
+                    child_env.setdefault("OMP_NUM_THREADS", str(torch_threads_per_actor))
+                    child_env.setdefault("MKL_NUM_THREADS", str(torch_threads_per_actor))
+            health_file = state_root / f"health-{index}.json"
+            health_token = configure_child_health(child_env, health_file)
+            metrics_file = state_root / f"throughput-{index}.json"
+            child_env[worker.THROUGHPUT_METRICS_ENV] = str(metrics_file)
+            target_file = state_root / f"env-target-{index}.txt"
+            atomic_write_text(target_file, f"{envs}\n", encoding="ascii")
+            target_paths.append(target_file)
+            child_env[session_module.WORKER_ENVS_TARGET_ENV] = str(target_file)
+            command = [
+                sys.executable, "-u", str(Path(__file__).resolve().with_name(
+                    "bees_elastic_wan_actor_worker.py")),
+                "--actor-key", actor_key, "--actors", "1",
+                "--envs", str(envs),
+                "--local-base-port", str(args.local_base_port + 64 * index),
+                "--broker-host", args.broker_host,
+                "--broker-port", str(args.broker_port),
+                "--env", str(args.env),
+                "--auth-token-file", str(args.auth_token_file),
+                "--torch-device", "cpu" if shared_gpu else args.torch_device,
+                "--upload-queue", str(args.upload_queue),
+                "--upload-workers", str(args.upload_workers),
+                "--reconnect-seconds", str(args.reconnect_seconds),
+            ]
+            if shared_gpu:
+                command.extend(["--torch-threads", "1"])
+            elif args.torch_threads is not None:
+                command.extend(["--torch-threads", str(args.torch_threads)])
+            if args.graphics:
+                command.append("--graphics")
+            process = popen_owned(
+                command, env=child_env, start_new_session=(os.name != "nt")
+            )
+            children.append({
+                "process": process, "health_file": health_file,
+                "health_token": health_token, "metrics_file": metrics_file,
+            })
+            print(
+                f"[Bees WAN multi] actor={index + 1}/{args.actors} "
+                f"envs={envs} base_port={args.local_base_port + 64 * index} "
+                f"key={actor_key[:8]} "
+                f"cpu_threads={child_env.get('OMP_NUM_THREADS', 'default')}", flush=True,
+            )
 
-            while not stop.wait(1.0):
-                if managed_stop and Path(managed_stop).is_file():
-                    break
-                for index, child in enumerate(children):
-                    exit_code = child["process"].poll()
-                    if exit_code is not None:
-                        raise RuntimeError(
-                            f"independent actor {index + 1} exited with code {exit_code}"
-                        )
-
-                if total_target_value:
-                    try:
-                        raw = Path(total_target_value).read_text(encoding="ascii").strip()
-                        desired = int(raw)
-                    except (OSError, ValueError):
-                        desired = current_target
-                    if desired != current_target:
-                        if not args.actors <= desired <= 64:
-                            print(
-                                f"[Bees WAN multi] invalid total env target {desired}; "
-                                f"must be between {args.actors} and 64; preserving {current_target}.",
-                                file=sys.stderr, flush=True,
-                            )
-                        else:
-                            next_allocations = partition_environments(desired, args.actors)
-                            for target_file, envs in zip(target_paths, next_allocations):
-                                atomic_write_text(target_file, f"{envs}\n", encoding="ascii")
-                            print(
-                                f"[Bees WAN multi] live env target {current_target}->{desired} "
-                                f"per_actor={next_allocations}", flush=True,
-                            )
-                            current_target = desired
-
-                health = [read_managed_health(child["health_file"], child["health_token"])
-                          for child in children]
-                all_running = all(
-                    isinstance(h, dict) and h.get("state") == "ready"
-                    and h.get("details", {}).get("phase") == "running"
-                    and isinstance(h.get("details", {}).get("progress_unix_seconds"), (int, float))
-                    for h in health
-                )
-                all_ready = all(isinstance(h, dict) and h.get("state") == "ready"
-                                for h in health)
-                state = "ready" if all_ready else "starting"
-                phase = ("running" if all_running else
-                         "waiting-for-actors" if all_ready else "starting-actors")
-                if state != previous_state:
-                    phase_started = time.time()
-                    previous_state = state
-                details: dict[str, Any] = {
-                    "component": "elastic-wan-actor", "phase": phase,
-                    "phase_started_unix_seconds": phase_started,
-                    "env_count": current_target, "actor_count": args.actors,
-                }
-                if all_running:
-                    details["progress_unix_seconds"] = min(
-                        float(h["details"]["progress_unix_seconds"]) for h in health
+        while not stop.wait(1.0):
+            if managed_stop and Path(managed_stop).is_file():
+                break
+            if inference_owner is not None and inference_owner.poll() is not None:
+                raise RuntimeError("Shared remote GPU inference owner exited.")
+            for index, child in enumerate(children):
+                exit_code = child["process"].poll()
+                if exit_code is not None:
+                    raise RuntimeError(
+                        f"independent actor {index + 1} exited with code {exit_code}"
                     )
-                write_managed_health(state, details=details)
 
-                values = [_read_json(child["metrics_file"]) for child in children]
-                if all(isinstance(v.get("env_count"), int) and
-                       1 <= v["env_count"] <= 64 for v in values):
-                    aggregated = _sum_metrics(values, args.actors)
-                    if parent_metrics is not None:
-                        try:
-                            atomic_write_text(
-                                parent_metrics, json.dumps(aggregated, sort_keys=True) + "\n",
-                                encoding="utf-8",
-                            )
-                        except OSError:
-                            pass
-                    now = time.monotonic()
-                    if now - last_report >= 30:
-                        last_report = now
-                        rates = [round(float(v.get("accepted_steps_per_sec", 0)), 1)
-                                 for v in values]
+            if total_target_value:
+                try:
+                    raw = Path(total_target_value).read_text(encoding="ascii").strip()
+                    desired = int(raw)
+                except (OSError, ValueError):
+                    desired = current_target
+                if desired != current_target:
+                    if not args.actors <= desired <= 64:
                         print(
-                            f"[Bees WAN multi] actors={args.actors} "
-                            f"registered_envs={aggregated['env_count']} "
-                            f"accepted_steps_per_sec={sum(rates):.1f} "
-                            f"per_actor={rates} "
-                            f"upload_queue={aggregated.get('upload_queue_depth', 0)}",
-                            flush=True,
+                            f"[Bees WAN multi] invalid total env target {desired}; "
+                            f"must be between {args.actors} and 64; preserving {current_target}.",
+                            file=sys.stderr, flush=True,
                         )
-            return 0
+                    else:
+                        next_allocations = partition_environments(desired, args.actors)
+                        for target_file, envs in zip(target_paths, next_allocations):
+                            atomic_write_text(target_file, f"{envs}\n", encoding="ascii")
+                        print(
+                            f"[Bees WAN multi] live env target {current_target}->{desired} "
+                            f"per_actor={next_allocations}", flush=True,
+                        )
+                        current_target = desired
+
+            health = [read_managed_health(child["health_file"], child["health_token"])
+                      for child in children]
+            all_running = all(
+                isinstance(h, dict) and h.get("state") == "ready"
+                and h.get("details", {}).get("phase") == "running"
+                and isinstance(h.get("details", {}).get("progress_unix_seconds"), (int, float))
+                for h in health
+            )
+            all_ready = all(isinstance(h, dict) and h.get("state") == "ready"
+                            for h in health)
+            state = "ready" if all_ready else "starting"
+            phase = ("running" if all_running else
+                     "waiting-for-actors" if all_ready else "starting-actors")
+            if state != previous_state:
+                phase_started = time.time()
+                previous_state = state
+            details: dict[str, Any] = {
+                "component": "elastic-wan-actor", "phase": phase,
+                "phase_started_unix_seconds": phase_started,
+                "env_count": current_target, "actor_count": args.actors,
+            }
+            if all_running:
+                details["progress_unix_seconds"] = min(
+                    float(h["details"]["progress_unix_seconds"]) for h in health
+                )
+            write_managed_health(state, details=details)
+
+            values = [_read_json(child["metrics_file"]) for child in children]
+            if all(isinstance(v.get("env_count"), int) and
+                   1 <= v["env_count"] <= 64 for v in values):
+                aggregated = _sum_metrics(values, args.actors)
+                if parent_metrics is not None:
+                    try:
+                        atomic_write_text(
+                            parent_metrics, json.dumps(aggregated, sort_keys=True) + "\n",
+                            encoding="utf-8",
+                        )
+                    except OSError:
+                        pass
+                now = time.monotonic()
+                if now - last_report >= 30:
+                    last_report = now
+                    rates = [round(float(v.get("accepted_steps_per_sec", 0)), 1)
+                             for v in values]
+                    print(
+                        f"[Bees WAN multi] actors={args.actors} "
+                        f"registered_envs={aggregated['env_count']} "
+                        f"accepted_steps_per_sec={sum(rates):.1f} "
+                        f"per_actor={rates} "
+                        f"upload_queue={aggregated.get('upload_queue_depth', 0)}",
+                        flush=True,
+                    )
+        return 0
     except Exception as exc:
         write_managed_health("error", error=f"{type(exc).__name__}: {exc}",
                              details={"component": "elastic-wan-actor", "actor_count": args.actors})
@@ -308,5 +352,16 @@ def run_group(args: Any) -> int:
                 except Exception:
                     process.kill()
                     process.wait()
-        signal.signal(signal.SIGINT, previous_int)
-        signal.signal(signal.SIGTERM, previous_term)
+        try:
+            if inference_owner is not None and inference_owner.poll() is None:
+                inference_owner.terminate()
+                try:
+                    inference_owner.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    inference_owner.kill()
+                    inference_owner.wait(timeout=10)
+        finally:
+            if state_directory is not None:
+                state_directory.cleanup()
+            signal.signal(signal.SIGINT, previous_int)
+            signal.signal(signal.SIGTERM, previous_term)

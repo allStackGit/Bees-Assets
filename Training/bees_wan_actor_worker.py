@@ -192,16 +192,24 @@ class LocalInferencePool:
             self.primary_only.clear()
 
 
+def local_inference_endpoint(directory: Path):
+    """Private authenticated machine-local endpoint, on Linux or Windows."""
+    key = (directory / "key").read_bytes()
+    if len(key) != 32:
+        raise RuntimeError("Invalid shared inference owner authentication key.")
+    if os.name == "nt":
+        return r"\\.\pipe\bees-inference-" + hashlib.sha256(key).hexdigest(), "AF_PIPE", key
+    return str(directory / "inference.sock"), "AF_UNIX", key
+
+
 class LocalInferenceClient:
     """Private job-local IPC; each collector has one synchronous outstanding call."""
 
     def __init__(self, directory: Path):
         from multiprocessing.connection import Client
 
-        self.connection = Client(
-            str(directory / "inference.sock"), family="AF_UNIX",
-            authkey=(directory / "key").read_bytes(),
-        )
+        address, family, key = local_inference_endpoint(directory)
+        self.connection = Client(address, family=family, authkey=key)
 
     def request(self, *message):
         # Plain pickle over an authenticated private socket avoids CUDA tensor
@@ -351,10 +359,8 @@ def run_local_inference_owner(directory: Path) -> int:
     last_metric_at = 0.0
     last_memory_signature = None
     shared_primary = bool(os.environ.get("BEES_PRIMARY_INFERENCE_GPU_LOCK"))
-    listener = Listener(
-        str(directory / "inference.sock"), family="AF_UNIX", backlog=16,
-        authkey=(directory / "key").read_bytes(),
-    )
+    address, family, key = local_inference_endpoint(directory)
+    listener = Listener(address, family=family, backlog=16, authkey=key)
 
     def submit(owner, message):
         result = queue.Queue(maxsize=1)
@@ -448,6 +454,7 @@ def run_local_inference_owner(directory: Path) -> int:
         last_metric_at = now
 
     threading.Thread(target=accept, daemon=True, name="bees-local-inference-listener").start()
+    atomic_write_text(directory / "ready", "ready\n", encoding="ascii")
     print("[Bees local inference] Shared GPU owner ready.", flush=True)
     try:
         while True:
