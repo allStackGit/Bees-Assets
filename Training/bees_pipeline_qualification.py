@@ -1021,7 +1021,7 @@ def adaptive_lifecycle(job, seconds, target_sps=None):
     import psutil
     from bees_release_runtime import _entries_from_files, _runtime_source_files, _runtime_version
     from bees_unity_worker_runtime import clone_or_copy
-    from experiment_hub_bees_native_train import inspect_job, require_file
+    from experiment_hub_bees_native_train import inspect_job, require_file, native_gpu_kernel_environment
 
     if os.name != "posix" or not job.get("local_collectors"):
         raise ValueError("Adaptive qualification requires Linux and isolated local collectors.")
@@ -1080,7 +1080,11 @@ def adaptive_lifecycle(job, seconds, target_sps=None):
         # or importing its stop marker, runtime override or credentials.
         env = {key:value for key,value in os.environ.items()
                if not key.startswith("BEES_")}
-        env.update(learner_kernel_requests())
+        # Match native defaults; explicit zero overrides remain meaningful
+        # so a reference run can disable individual or all accelerated paths.
+        kernel_environment = native_gpu_kernel_environment(scratch["device"],os.environ)
+        env.update(kernel_environment)
+        adaptive_requests = {key:value for key,value in kernel_environment.items() if value=="1"}
         command = [sys.executable, "-B", str(runtime/"experiment_hub_bees_native_train.py"),
                    "--job", str(definition)]
         print(json.dumps({"component":"adaptive_lifecycle_start",
@@ -1088,7 +1092,8 @@ def adaptive_lifecycle(job, seconds, target_sps=None):
             "initial_environments":scratch["num_envs"], "collectors":scratch["local_collectors"],
             "cpu_quota":scratch["cpu_quota"], "expected_gpu_pci":scratch["expected_gpu_pci"],
             "scope":"local disposable production supervisor",
-            "learner_kernel_requests": learner_kernel_requests(),
+            "learner_kernel_requests": adaptive_requests,
+            "learner_kernel_environment": kernel_environment,
             "target_first_epoch_sps": target_sps,
             "remote_actors":0, "evaluation_enabled":False}), flush=True)
         process = subprocess.Popen(command, env=env, start_new_session=True)
@@ -1409,7 +1414,8 @@ def adaptive_lifecycle(job, seconds, target_sps=None):
             "completed_minibatches_per_second":minibatches/elapsed if elapsed>0 else None,
             "optimizer_counter_deltas":optimizer_deltas,
             "optimizer_rows_per_second":optimizer_rates,
-            "learner_kernel_requests":learner_kernel_requests(),
+            "learner_kernel_requests":adaptive_requests,
+            "learner_kernel_environment":kernel_environment,
             # Python dispatches include capture-time submissions. Replay
             # counters separately identify work executed from cached graphs.
             "kernel_python_dispatches_since_launch":last_ppo.get("kernel_python_dispatches", {}),
