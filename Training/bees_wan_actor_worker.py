@@ -2611,6 +2611,7 @@ class ActorSession:
                     int(state.get("policy_epoch", -1)) != self.policy_epoch
                     or int(state.get("control_epoch", -1)) != self.control_epoch
                 ):
+                    self._prefetch_policy_cohort(state)
                     self._state_changed.set()
                     while (
                         self._state_changed.is_set()
@@ -2885,13 +2886,14 @@ class ActorSession:
                     "trajectory_processing", time.perf_counter() - process_started
                 )
             self._report_runtime_progress()
-            # Issue the next actions before upload backpressure can stall
-            # the rollout thread. No new work after an observed epoch change.
+            # Reconcile retirement before dispatching newly idle workers.
+            # Issue their next actions before upload backpressure can stall
+            # the rollout thread, but not after an observed epoch change.
             if not (self._state_changed.is_set() or self._stale.is_set() or self._session_changed.is_set()):
+                self._reconcile_env_count()
                 self.manager._queue_steps()
             self._queue_completed_trajectories()
             self._rollout_profiler.maybe_report()
-            self._reconcile_env_count()
 
 
 def _parser() -> argparse.ArgumentParser:
