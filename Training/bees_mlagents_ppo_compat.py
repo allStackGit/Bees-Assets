@@ -7355,6 +7355,17 @@ def _poca_copy_full_cuda_graph_inputs(static_tensors, live_tensors) -> None:
 def _poca_release_full_cuda_graph(optimizer) -> None:
     if optimizer is None:
         return
+    state = getattr(optimizer, "_bees_full_cuda_graph_state", None)
+    if state is not None and state.get("graph") is not None:
+        from mlagents.torch_utils import torch
+
+        # Finish the last use of private graph storage before relinquishing
+        # it. Do not keep captured gradients alive through a later eager
+        # forward or clear gradients owned by an intervening eager batch.
+        torch.cuda.synchronize(state["device"])
+        for parameter, grad in state["grads"]:
+            if grad is not None and parameter.grad is grad:
+                parameter.grad = None
     optimizer._bees_full_cuda_graph_state = None
     optimizer._bees_full_cuda_graph_managed = False
 
@@ -7512,6 +7523,7 @@ def _poca_full_cuda_graph_update(
             "outputs": None,
             "grads": None,
             "capture_stream": torch.cuda.Stream(),
+            "device": device,
             "capture_warmed": False,
             "candidate_signature": None,
             "candidate_hits": 0,
@@ -7541,10 +7553,19 @@ def _poca_full_cuda_graph_update(
 
     if state["graph"] is not None:
         if state["signature"] != signature:
-            # An obsolete graph pins VRAM even when nothing can replay it.
-            # Stop trying full-graph capture for this PPO update.
-            _poca_release_full_cuda_graph(optimizer)
-            optimizer._bees_full_cuda_graph_disabled = True
+            # Reuse this capture if its layout recurs, but do not retain a
+            # private pool at the expense of the next eager minibatch.
+            free, total = torch.cuda.mem_get_info(device)
+            shape = _poca_workspace_shape(cached, int(current_obs[0].shape[0]))
+            reserve, comparable = _poca_workspace_reserve(
+                getattr(poca_optimizer, "_bees_single_device_workspace", None), shape, total
+            )
+            if comparable and free >= reserve:
+                # The eager Adam step must not create a second graph pool.
+                optimizer._bees_full_cuda_graph_managed = True
+            else:
+                _poca_release_full_cuda_graph(optimizer)
+                optimizer._bees_full_cuda_graph_disabled = True
             _POCA_TIMING_STATE.graph_skips = int(
                 getattr(_POCA_TIMING_STATE, "graph_skips", 0)
             ) + 1
@@ -7560,6 +7581,10 @@ def _poca_full_cuda_graph_update(
             time.perf_counter() - copy_started,
         )
         replay_started = time.perf_counter()
+        # An intervening eager minibatch may have replaced .grad. Restore
+        # exactly the captured active set, including None for unused leaves.
+        for parameter, grad in state["grads"]:
+            parameter.grad = grad
         state["graph"].replay()
         _POCA_TIMING_STATE.graph_replays = int(
             getattr(_POCA_TIMING_STATE, "graph_replays", 0)
@@ -7713,27 +7738,33 @@ def _poca_full_cuda_graph_update(
 
         capture_stream = state["capture_stream"]
         if not state["capture_warmed"]:
-            # PyTorch warms graph workloads on the same side stream before
-            # capture so cuBLAS/cuDNN/workspace initialization happens outside
-            # cudaStreamBeginCapture. Do the exact graph-safe forward/backward
-            # path once, but deliberately do not step Adam; the enclosing eager
-            # PPO path will apply this minibatch's one real optimizer step.
+            # Warm the exact graph-safe forward/backward on the capture
+            # stream and use its gradients for this real optimizer step.
+            # Recomputing the same minibatch eagerly would discard useful
+            # work. The next matching minibatch captures its own step.
             torch.cuda.synchronize()
             optimizer.zero_grad(set_to_none=True)
             with torch.cuda.stream(capture_stream):
-                graph_body(optimizer_step=False)
+                policy_loss, value_loss, baseline_loss = graph_body(optimizer_step=False)
             capture_stream.synchronize()
             state["warm_active"] = tuple(id(parameter) for parameter in trainable
                                          if parameter.grad is not None)
-            optimizer.zero_grad(set_to_none=True)
+            optimizer.step()
             state["capture_warmed"] = True
             _POCA_TIMING_STATE.graph_warmups = int(
                 getattr(_POCA_TIMING_STATE, "graph_warmups", 0)
             ) + 1
-            return None
+            return {
+                "Losses/Policy Loss": torch.abs(policy_loss).detach(),
+                "Losses/Value Loss": value_loss.detach(),
+                "Losses/Baseline Loss": baseline_loss.detach(),
+                "Policy/Learning Rate": decay_lr,
+                "Policy/Epsilon": decay_eps,
+                **_entropy_coefficient_stats(decay_bet),
+            }
 
-        # Warmup is not an optimizer step. The preceding eager minibatch
-        # must have initialized the identical active parameter set.
+        # The preceding warmup/eager step must have initialized the
+        # identical active parameter set.
         if tuple(id(parameter) for parameter in active) != state.get("warm_active"):
             _poca_release_full_cuda_graph(optimizer)
             optimizer._bees_full_cuda_graph_disabled = True
@@ -7771,8 +7802,7 @@ def _poca_full_cuda_graph_update(
         baseline_loss,
     )
     state["grads"] = tuple(
-        parameter.grad
-        for parameter in trainable
+        (parameter, parameter.grad) for parameter in trainable
     )
     _POCA_TIMING_STATE.graph_captures = int(
         getattr(_POCA_TIMING_STATE, "graph_captures", 0)
