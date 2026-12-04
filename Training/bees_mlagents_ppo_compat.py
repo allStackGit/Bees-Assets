@@ -5397,6 +5397,16 @@ def _poca_build_packed_entity_plan(current_obs, slot_limits):
                     ).astype(np.int64, copy=False)
                 ),
             }
+        else:
+            # Low occupancy is independently useful even when there are
+            # too few identical weapon sets to justify deduplication.
+            occupied = weapon_sets.reshape(input_rows, -1, 5)[:, :, 0].reshape(-1) > 0.0
+            active = np.flatnonzero(occupied)
+            if 0 < active.size * 2 <= occupied.size:
+                plan[scope]["entity_weapon_sets"] = {
+                    "input_rows": input_rows,
+                    "active": torch.from_numpy(active.astype(np.int64, copy=False)),
+                }
     return plan
 
 
@@ -7259,7 +7269,7 @@ def _poca_graph_bucket_packed_plan(plan, quantum, *, batch_size=None):
     weapon = source.get("entity_weapon_sets")
     if weapon is not None:
         family_names = ("parent", "allies", "enemies")
-        device = weapon["unique"].device
+        device = weapon["active"].device
         mapped = []
         old_total = sum(old_sizes[name] for name in family_names)
         new_total = sum(new_sizes[name] for name in family_names)
@@ -7273,9 +7283,23 @@ def _poca_graph_bucket_packed_plan(plan, quantum, *, batch_size=None):
                 if sentinel is None:
                     sentinel = offset + count
             offset += size
-        if (sentinel is not None and old_total == int(weapon["input_rows"])
-                and weapon["inverse"].numel() == old_total):
-            old_to_new = torch.cat(mapped)
+        if sentinel is None or old_total != int(weapon["input_rows"]):
+            return plan
+        old_to_new = torch.cat(mapped)
+        if "unique" not in weapon:
+            from bees_mlagents_structured_policy import ENTITY_WEAPON_COUNT
+            active = weapon["active"]
+            # Non-deduplicated weapons refer to the concatenated entity
+            # rows. Remap around each family's inserted graph sentinels.
+            remapped = (old_to_new.index_select(0, active // ENTITY_WEAPON_COUNT)
+                        * ENTITY_WEAPON_COUNT + active % ENTITY_WEAPON_COUNT)
+            scope["entity_weapon_sets"] = {
+                "input_rows": new_total,
+                "active": pad(remapped, capacity(int(active.numel())), -1),
+                "active_padded": True,
+            }
+        elif weapon["inverse"].numel() == old_total:
+            old_to_new = old_to_new.to(weapon["unique"].device)
             unique = old_to_new.index_select(0, weapon["unique"])
             real_unique = int(unique.numel())
             unique = pad(unique, capacity(real_unique), sentinel)
