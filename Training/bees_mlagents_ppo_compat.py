@@ -1997,20 +1997,27 @@ def _evaluate_poca_trajectory_batch(
             )
             _POCA_GROUP_BATCH_STATE.valid_rows = current_valid_rows
             _POCA_GROUP_BATCH_STATE.encoded_cache = {}
-            all_obs = [current_obs] + groupmate_obs
-            with learner_stage("trajectory.critic_current"):
-                value_estimates, _ = trainer.optimizer.critic.critic_pass(
-                    all_obs,
-                    memories=None,
-                    sequence_length=merged.num_experiences,
-                )
-            with learner_stage("trajectory.critic_baseline"):
-                baseline_estimates, _ = trainer.optimizer.critic.baseline(
-                    current_obs,
-                    (groupmate_obs, groupmate_actions),
-                    memories=None,
-                    sequence_length=merged.num_experiences,
-                )
+            with learner_stage("trajectory.dual_device_values"):
+                shared_values = _poca_try_dual_values(
+                    trainer.optimizer, current_obs, groupmate_obs, groupmate_actions,
+                    current_counts, slot_limits)
+            if shared_values is not None:
+                value_estimates, baseline_estimates = shared_values
+            else:
+                all_obs = [current_obs] + groupmate_obs
+                with learner_stage("trajectory.critic_current"):
+                    value_estimates, _ = trainer.optimizer.critic.critic_pass(
+                        all_obs,
+                        memories=None,
+                        sequence_length=merged.num_experiences,
+                    )
+                with learner_stage("trajectory.critic_baseline"):
+                    baseline_estimates, _ = trainer.optimizer.critic.baseline(
+                        current_obs,
+                        (groupmate_obs, groupmate_actions),
+                        memories=None,
+                        sequence_length=merged.num_experiences,
+                    )
 
             with learner_stage("trajectory.bootstrap_observations"):
                 next_obs = [
@@ -2035,11 +2042,16 @@ def _evaluate_poca_trajectory_batch(
             _POCA_GROUP_BATCH_STATE.valid_rows = next_valid_rows
             _POCA_GROUP_BATCH_STATE.encoded_cache = {}
             with learner_stage("trajectory.critic_bootstrap"):
-                next_value_estimates, _ = trainer.optimizer.critic.critic_pass(
-                    [next_obs] + next_groupmate_obs,
-                    memories=None,
-                    sequence_length=next_buffer.num_experiences,
-                )
+                shared_bootstrap = _poca_try_dual_values(
+                    trainer.optimizer, next_obs, next_groupmate_obs, None, next_counts, slot_limits)
+                if shared_bootstrap is not None:
+                    next_value_estimates = shared_bootstrap[0]
+                else:
+                    next_value_estimates, _ = trainer.optimizer.critic.critic_pass(
+                        [next_obs] + next_groupmate_obs,
+                        memories=None,
+                        sequence_length=next_buffer.num_experiences,
+                    )
     finally:
         reset_training_slot_limits(slot_token)
         _POCA_GROUP_BATCH_STATE.valid_rows = None
@@ -4415,17 +4427,22 @@ def _poca_dual_device_forward(
     class Shard(torch.nn.Module):
         def __init__(self):
             super().__init__()
-            self.actor = optimizer.policy.actor
+            if actions is not None:
+                self.actor = optimizer.policy.actor
             self.critic = optimizer.critic
 
         def forward(self, observations, action, masks, group, group_actions):
-            actor = self.actor.get_stats(observations, action, masks=masks,
-                                         memories=[], sequence_length=1)
+            actor = (self.actor.get_stats(observations, action, masks=masks,
+                                          memories=[], sequence_length=1)
+                     if action is not None else None)
             values, _ = self.critic.critic_pass(
                 [observations] + group, memories=[], sequence_length=1)
-            baselines, _ = self.critic.baseline(
-                observations, (group, group_actions), memories=[], sequence_length=1)
-            return actor["log_probs"], actor["entropy"], values, baselines
+            baselines = None
+            if group_actions is not None:
+                baselines, _ = self.critic.baseline(
+                    observations, (group, group_actions), memories=[], sequence_length=1)
+            return (None if actor is None else actor["log_probs"],
+                    None if actor is None else actor["entropy"], values, baselines)
 
     shard = Shard()
     # Both critic passes see the same set of present agents. Advance the
@@ -4441,7 +4458,7 @@ def _poca_dual_device_forward(
     encoded_cache = _POCA_GROUP_BATCH_STATE.encoded_cache
     frozen = getattr(_POCA_GROUP_BATCH_STATE, "freeze_max_agents", False)
     dimension_mask = _POLICY_DIMENSION_MASK_STATE.mask
-    faction_rows = cached["faction_rows"]
+    faction_rows = None if cached is None else cached["faction_rows"]
 
     def run(start, end, device, secondary_shard):
         def move(value):
@@ -4466,9 +4483,11 @@ def _poca_dual_device_forward(
             faction = set_training_faction_rows(_poca_shard_faction_rows(faction_rows, start, end))
             packed = set_training_packed_entity_plan(None)
             try:
-                args = ([move(t) for t in current_obs], move_action(actions), move(act_masks),
+                args = ([move(t) for t in current_obs],
+                        None if actions is None else move_action(actions),
+                        None if act_masks is None else move(act_masks),
                         [[move(t) for t in member] for member in groupmate_obs],
-                        [move_action(a) for a in groupmate_actions])
+                        None if groupmate_actions is None else [move_action(a) for a in groupmate_actions])
                 if secondary_shard:
                     # Copy differentiably, not through state_dict/load_weights.
                     # functional_call restores authoritative parameters even
@@ -4503,19 +4522,91 @@ def _poca_dual_device_forward(
                 raise RuntimeError("POCA shard action schema differs.")
             return [join(x, y) for x, y in zip(a, b)]
 
-        probs = ActionLogProbs(
+        probs = None if left[0] is None else ActionLogProbs(
             join(left[0].continuous_tensor, right[0].continuous_tensor),
             join_list(left[0].discrete_list, right[0].discrete_list),
             join_list(left[0].all_discrete_list, right[0].all_discrete_list),
         )
         return (probs, join(left[1], right[1]),
                 {name: join(value, right[2][name]) for name, value in left[2].items()},
+                None if left[3] is None else
                 {name: join(value, right[3][name]) for name, value in left[3].items()})
     finally:
         _POCA_GROUP_BATCH_STATE.valid_rows = valid_rows
         _POCA_GROUP_BATCH_STATE.encoded_cache = encoded_cache
         _POCA_GROUP_BATCH_STATE.freeze_max_agents = frozen
         _POLICY_DIMENSION_MASK_STATE.mask = dimension_mask
+
+
+def _poca_secondary_memory_admitted(optimizer, shape, input_bytes):
+    """Shared admission check for optimizer and no-grad value shards.
+
+    Called only while owning the secondary-device slot. Keep the
+    independent inference allocator at least half the physical device.
+    """
+    from mlagents.torch_utils import torch
+
+    if not getattr(optimizer, "_bees_secondary_allocator_capped", False):
+        torch.cuda.set_per_process_memory_fraction(0.50, 1)
+        optimizer._bees_secondary_allocator_capped = True
+    free, total = torch.cuda.mem_get_info(1)
+    workspace = getattr(optimizer, "_bees_workspace", None)
+    reserve, comparable = _poca_workspace_reserve(workspace, shape, total)
+    if not comparable:
+        return False
+    model_bytes = getattr(optimizer, "_bees_secondary_model_bytes", None)
+    if model_bytes is None:
+        model_bytes = sum(p.numel() * p.element_size()
+                          for module in (optimizer.policy.actor, optimizer.critic)
+                          for p in module.parameters())
+        optimizer._bees_secondary_model_bytes = model_bytes
+    allocated = torch.cuda.memory_allocated(1)
+    reserved = torch.cuda.memory_reserved(1)
+    reusable = max(0, reserved - allocated)
+    workspace_bytes = int(1.5 * workspace["peak_extra_bytes"])
+    request_bytes = workspace_bytes + 3 * model_bytes + input_bytes
+    return (free + reusable >= reserve + 3 * model_bytes + input_bytes
+            and request_bytes <= int(total * 0.50) - allocated)
+
+
+def _poca_try_dual_values(optimizer, current_obs, group_obs, group_actions, counts, slot_limits):
+    """Borrow the inference accelerator for exact no-grad value/bootstrap rows."""
+    from mlagents.torch_utils import torch
+    from bees_hub_live_metrics import (
+        secondary_learner_share, try_gpu_slot, record_secondary_value_batch,
+    )
+
+    share = secondary_learner_share()
+    size = int(current_obs[0].shape[0])
+    if (not share or size < 2 or current_obs[0].device != torch.device("cuda", 0)
+            or torch.cuda.device_count() != 2
+            or optimizer.policy.use_recurrent
+            or getattr(optimizer, "_bees_factorized_poca", False)
+            or not isinstance(optimizer.critic, torch.nn.Module)
+            or not hasattr(getattr(optimizer.critic, "network_body", None), "_current_max_agents")):
+        return None
+    rows = max(1, min(size-1, size*share//100))
+    # No-grad evaluation can borrow only a shard inside the measured
+    # training workspace envelope. The full primary batch remains unchanged.
+    shape = {"batch_size": rows, "max_groupmates": int(counts.max()) if counts.size else 0,
+             "slot_limits": dict(slot_limits or {})}
+    with try_gpu_slot(os.environ.get("BEES_SECONDARY_LEARNER_GPU_LOCK"), 1) as admitted:
+        if not admitted or not _poca_secondary_memory_admitted(
+                optimizer, shape, _poca_tensor_cache_nbytes((current_obs, group_obs, group_actions))):
+            return None
+        try:
+            _, _, values, baselines = _poca_dual_device_forward(
+                optimizer, current_obs, None, None, group_obs, group_actions, None, share)
+        except torch.cuda.OutOfMemoryError:
+            pass
+        else:
+            record_secondary_value_batch(rows)
+            return values, baselines
+        # No mutable optimizer work occurred; restore the ordinary value
+        # evaluation after releasing failed temporary allocations.
+        torch.cuda.synchronize(1)
+        torch.cuda.empty_cache()
+    return None
 
 
 def _poca_parallel_forward(
@@ -8732,36 +8823,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     if not admitted:
                         _POCA_UPDATE_CACHE_STATE.dual_busy += 1
                     else:
-                        # Retain a hard half-device allocator ceiling for
-                        # borrowed work; the primary inference process must
-                        # be able to allocate its models and next batch.
-                        if not getattr(self, "_bees_secondary_allocator_capped", False):
-                            torch.cuda.set_per_process_memory_fraction(0.50, 1)
-                            self._bees_secondary_allocator_capped = True
-                        free, total = torch.cuda.mem_get_info(1)
-                        # Require measured primary workspace headroom; never
-                        # borrow an inference GPU just because it is idle.
-                        workspace = getattr(self, "_bees_workspace", None)
                         cache = getattr(_POCA_UPDATE_CACHE_STATE, "cache", None)
                         shape = _poca_workspace_shape(cache, cached["current_obs"][0].shape[0])
-                        reserve, comparable = _poca_workspace_reserve(workspace, shape, total)
-                        model_bytes = getattr(self, "_bees_secondary_model_bytes", None)
-                        if model_bytes is None:
-                            model_bytes = sum(p.numel() * p.element_size()
-                                              for module in (self.policy.actor, self.critic)
-                                              for p in module.parameters())
-                            self._bees_secondary_model_bytes = model_bytes
-                        input_bytes = _poca_tensor_cache_nbytes(cached)
-                        allocated = torch.cuda.memory_allocated(1)
-                        reserved = torch.cuda.memory_reserved(1)
-                        reusable = max(0, reserved - allocated)
-                        workspace_bytes = int(1.5 * workspace["peak_extra_bytes"]) if comparable else 0
-                        request_bytes = workspace_bytes + 3 * model_bytes + input_bytes
-                        # Linux HIP physical allocations are reclaimable by
-                        # this allocator. Never count them as new capacity
-                        # for the other process, and keep its reserve.
-                        if (comparable and free + reusable >= reserve + 3 * model_bytes + input_bytes
-                                and request_bytes <= int(total * 0.50) - allocated):
+                        if _poca_secondary_memory_admitted(
+                                self, shape, _poca_tensor_cache_nbytes(cached)):
                             _POCA_UPDATE_CACHE_STATE.admitted_dual_share = share
                             try:
                                 result = profiled_poca_update(self, batch, num_sequences)
