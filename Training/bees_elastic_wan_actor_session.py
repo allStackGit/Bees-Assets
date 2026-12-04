@@ -62,7 +62,7 @@ class ElasticActorSession(worker.ActorSession):
                 "best_count": int(self.env_count), "direction": 1,
                 "start_count": int(self.env_count), "deadline": 0.0,
                 "memory": {}, "memory_bytes": None, "peak_memory": 0,
-                "other_topology": None,
+                "other_topology": None, "completion_seen": None,
             }
 
     def start(self) -> None:
@@ -911,14 +911,15 @@ class ElasticActorSession(worker.ActorSession):
         def target(count, reason):
             count = max(1, min(MAX_DYNAMIC_ENVS, int(count)))
             worker.atomic_write_text(self._env_target_path, str(count) + "\n", encoding="ascii")
-            capacity.update(sample=None, peak_memory=0, deadline=now+30)
+            capacity.update(sample=None, completion_seen=None, peak_memory=0, deadline=now+30)
             print(f"[Bees remote capacity] envs={desired}->{count}: {reason}", flush=True)
 
         def settle(count, reason):
             if count != desired:
                 target(count, reason)
             capacity.update(retry_at=now+1800, sample=None, peak_memory=0,
-                            best_count=count,best_rate=None,direction=1,other_topology=None)
+                            best_count=count,best_rate=None,direction=1,other_topology=None,
+                            completion_seen=None)
             # Retain the grant through rollback, until registration matches.
             capacity["releasing"] = True
 
@@ -974,7 +975,7 @@ class ElasticActorSession(worker.ActorSession):
             settle(self.env_count, "Unity rejected the requested environment count")
             return
         if not stable or now < capacity["deadline"]:
-            capacity["sample"] = None
+            capacity.update(sample=None, completion_seen=None)
             return
 
         others = tuple(sorted((str(key), value) for key, value in registered.items()
@@ -985,16 +986,29 @@ class ElasticActorSession(worker.ActorSession):
             settle(capacity["best_count"], "another actor's topology changed")
             return
         capacity["peak_memory"] = max(capacity["peak_memory"], used)
-        current = (now, int(state["trainer_step"]), int(state["learning_team_epoch"]),
-                   int(state["topology_epoch"]), int(state["policy_cycle"]))
+        # Compare only completed learner work, on the learner's clock.
+        # Never use a cached completion from before this topology settled.
+        completed = state.get("completed_ppo_monotonic_ns")
+        updates = state.get("completed_ppo_updates")
+        minibatches = state.get("completed_ppo_minibatches")
+        if any(type(value) is not int or value <= 0
+               for value in (completed, updates, minibatches)):
+            return
+        current = (completed, updates, minibatches, int(state["topology_epoch"]))
         baseline = capacity["sample"]
-        if baseline is None or current[2:4] != baseline[2:4]:
+        seen = capacity["completion_seen"]
+        if seen is None:
+            capacity["completion_seen"] = completed
+            return
+        if completed <= seen:
+            return
+        if baseline is None or current[3] != baseline[3]:
             capacity["sample"] = current
             return
-        elapsed = now - baseline[0]
-        if elapsed < 120 or current[4] <= baseline[4]:
+        elapsed = (current[0] - baseline[0]) / 1e9
+        if elapsed < 120 or current[1] - baseline[1] < 2:
             return
-        rate = (current[1] - baseline[1]) / elapsed
+        rate = (current[2] - baseline[2]) / elapsed
         if rate <= 0:
             capacity["sample"] = current
             return
@@ -1006,7 +1020,7 @@ class ElasticActorSession(worker.ActorSession):
                   if count<desired and value<memory[desired]]
         marginal = max(slopes, default=memory[desired]/desired)
         room = int(max(0, min(0.75*limit-peak, available-512*1048576))/max(1,marginal))
-        print(f"[Bees remote capacity] measured envs={desired} learner_sps={rate:.2f} "
+        print(f"[Bees remote capacity] measured envs={desired} completed_minibatches_per_second={rate:.2f} "
               f"ram={peak/limit:.1%} vram={vram:.1%}", flush=True)
         best = capacity["best_rate"]
         if best is not None and (rate < best*1.05 or vram >= 0.95):
@@ -1031,7 +1045,7 @@ class ElasticActorSession(worker.ActorSession):
         if next_count == desired:
             settle(desired, "measured resource/throughput limit")
         else:
-            target(next_count, "measure marginal learner-consumed throughput")
+            target(next_count, "measure marginal completed optimizer throughput")
 
     def _watch_loop(self) -> None:
         while not self._upload_stop.is_set() and not self.stop.is_set():
