@@ -258,11 +258,12 @@ def run_group(args: Any) -> int:
         return sample
 
     def probe_has_lock(value):
-        sample = value.get("process_measurement")
-        return (value.get("process_probe_granted") is True and isinstance(sample, dict)
-                and sample.get("exclusive") is True
-                and isinstance(sample.get("observed"), (int,float))
-                and 0 <= time.monotonic()-sample["observed"] <= 25)
+        granted_at = value.get("process_probe_granted_at")
+        # A new allocation invalidates the measurement, not the separately
+        # renewed exclusive lease. The broker lease lasts 45 seconds.
+        return (value.get("process_probe_granted") is True
+                and isinstance(granted_at, (int,float))
+                and 0 <= time.monotonic()-granted_at <= 25)
 
     def probe_window(p, sample, count):
         """Measure nonoverlapping completed optimizer work on the broker clock."""
@@ -558,7 +559,7 @@ def run_group(args: Any) -> int:
                                 elif isinstance(rate, dict):
                                     base = probe["baseline"]["optimizer"]
                                     improved = rate["optimizer"] > base*1.05
-                                    equivalent = rate["optimizer"] >= base*0.95 and count < probe["original"]
+                                    equivalent = rate["optimizer"] >= base and count < probe["original"]
                                     print(f"[Bees WAN process search] {probe['original']}={base:.3f} "
                                           f"{count}={rate['optimizer']:.3f} completed minibatches/sec; "
                                           f"machine consumption={rate['consumed']:.1f}/sec", flush=True)
@@ -568,6 +569,7 @@ def run_group(args: Any) -> int:
                                         begin_restore("no measured throughput improvement")
                     elif phase == "restore":
                         if now >= probe["deadline"]:
+                            print("[Bees WAN process search] rollback could not fully restore the measured profile; retaining safe live layout", flush=True)
                             finish_probe(count)
                         elif count == probe["original"] and ready:
                             if not probe.get("restore_profile_applied"):
@@ -613,8 +615,10 @@ def run_group(args: Any) -> int:
                             transition["deadline"] = now
                         settled = authorized and all(allocation_applied(c, v) for c, v in zip(children, values))
                         if settled and probe is not None:
-                            settled = all(c["allocation"]["profile"] is None or p==c["allocation"]["profile"]
-                                          for c,p in zip(children,live_profiles(values) or [])) and live_profiles(values) is not None
+                            live = live_profiles(values)
+                            settled = live is not None and all(
+                                c["allocation"]["profile"] is None or p == c["allocation"]["profile"]
+                                for c,p in zip(children,live))
                         if settled:
                             memory = [v.get("adaptive_memory_bytes") for v in values]
                             limit = int(os.environ["BEES_REMOTE_ADAPT_RAM_MB"])*1048576

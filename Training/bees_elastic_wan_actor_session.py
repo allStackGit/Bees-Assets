@@ -73,6 +73,7 @@ class ElasticActorSession(worker.ActorSession):
         self._group_sample = None
         self._group_rate = None
         self._process_probe_granted = False
+        self._process_probe_granted_at = None
         self._process_measurement = None
         target_path = os.environ.get(WORKER_ENVS_TARGET_ENV, "").strip()
         self._env_target_path = (
@@ -158,6 +159,7 @@ class ElasticActorSession(worker.ActorSession):
         if self._process_probe_granted and not value["process_probe"]:
             self.client.capacity_trial(self.session_id, "release")
             self._process_probe_granted = False
+            self._process_probe_granted_at = None
         if previous is not None:
             if previous["supply_granted"]:
                 self.client.capacity_trial(self.session_id, "supply-release")
@@ -235,6 +237,7 @@ class ElasticActorSession(worker.ActorSession):
                 payload["group_consumed_steps_per_sec"] = self._group_rate
         if self._allocation is not None:
             payload["process_probe_granted"] = self._process_probe_granted
+            payload["process_probe_granted_at"] = self._process_probe_granted_at
             if self._process_measurement is not None:
                 payload["process_measurement"] = self._process_measurement
             payload["allocation_revision"] = self._allocation["revision"]
@@ -1436,8 +1439,10 @@ class ElasticActorSession(worker.ActorSession):
                 # The permanent first actor is the machine trial owner. The
                 # ordinary capacity lock excludes other machines and learners.
                 self._process_probe_granted = self.client.capacity_trial(self.session_id, "acquire")
+                self._process_probe_granted_at = time.monotonic() if self._process_probe_granted else None
             else:
                 self._process_probe_granted = False
+                self._process_probe_granted_at = None
         desired = self._desired_env_count()
         axes=["environments"]
         if (self.torch_device=="cpu" and self.torch_threads is None
