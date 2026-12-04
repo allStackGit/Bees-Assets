@@ -201,6 +201,9 @@ const METRICS=Object.freeze(['training_steps','training_steps_this_job','elapsed
     'wan_consumed_stale_steps_total','wan_discarded_stale_steps_total',
     'wan_ppo_delivered_steps_total',
     'policy_lag_counts_update','policy_lag_probe_update',
+    ...['pending_expired','unfinished_reset','queue_flushed','upload_rejected','completed_expired','enqueue_aborted',
+        ...['0_5','5_15','15_30','30_60','60_120','120_240','240_plus','unknown'].map(b=>'duration_'+b)]
+        .map(key=>'policy_lag_collector_'+key+'_total'),
     ...['0_5','5_15','15_30','30_60','60_120','120_240','240_plus','unknown'].flatMap(bucket=>
         ['accepted_total','delivered_total','discarded_total'].map(suffix=>'policy_lag_duration_'+bucket+'_'+suffix)),
     ...[...Array.from({length:9},(_,i)=>String(i)),'9_15','16_31','32_plus','unknown'].flatMap(bucket=>[

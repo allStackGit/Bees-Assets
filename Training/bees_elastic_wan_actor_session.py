@@ -804,6 +804,7 @@ class ElasticActorSession(worker.ActorSession):
                     "session_id": self.session_id,
                     "actor_id": self.actor_id,
                     "control_epoch": self.control_epoch,
+                    "collector_discards": self.collector_discard_snapshot(),
                     "execution_profile":[self._actual_inference_threads or 1,
                                          self._active_upload_workers,
                                          worker.READY_GATHER_MICROSECONDS[self._actual_gather_index]],

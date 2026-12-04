@@ -53,8 +53,8 @@ WAN_DIAGNOSTICS_FLAG = "--bees-wan-worker-diagnostics"
 WAN_WORKER_STRIDE_FLAG = "--bees-wan-worker-stride"
 THREADED_FLAG = "--bees-threaded"
 POLICY_LAG_FLAG = "--bees-max-policy-lag"
-DEFAULT_THREADED_MAX_POLICY_LAG = 1
 MAX_THREADED_POLICY_LAG = 2147483647
+DEFAULT_THREADED_MAX_POLICY_LAG = MAX_THREADED_POLICY_LAG
 BUILD_ID_ENV = "BEES_TRAINING_BUILD_ID"
 RUN_ID_ENV = "BEES_TRAINING_RUN_ID"
 COMPATIBILITY_KEY_ENV = "BEES_TRAINING_COMPATIBILITY_KEY"
@@ -519,6 +519,8 @@ class ElasticWanBroker(base.WanActorBroker):
         self._published_learner_update = 0
         self._policy_lag_steps = collections.Counter()
         self._battle_duration_steps = collections.Counter()
+        self._collector_discard_steps = collections.Counter()
+        self._collector_discard_by_actor = {}
         self._accepted_stale_batches = 0
         self._accepted_stale_steps = 0
         self._consumed_stale_trajectories = 0
@@ -842,6 +844,7 @@ class ElasticWanBroker(base.WanActorBroker):
                 self._counter_owners[actor_id] = owner
                 self._accepted_steps_by_actor[actor_id] = 0
                 self._consumed_steps_by_actor[actor_id] = 0
+                self._collector_discard_by_actor.pop(actor_id, None)
                 for lane in range(4):
                     self._upload_receipts.pop((actor_id, lane), None)
             if changed:
@@ -1123,6 +1126,18 @@ class ElasticWanBroker(base.WanActorBroker):
             self._active_snapshot_locked()
             self._validate_dynamic_owner_locked(actor_id, payload)
             super().acknowledge_reset(payload)
+            discards = payload.get('collector_discards')
+            if discards is not None:
+                from bees_hub_live_metrics import collector_discard_keys
+                if (not isinstance(discards, dict) or not set(discards).issubset(collector_discard_keys())
+                        or any(type(value) is not int or not 0 <= value <= 10**12 for value in discards.values())):
+                    raise ValueError('Invalid collector discard counters')
+                previous = self._collector_discard_by_actor.setdefault(actor_id, {})
+                for key, value in discards.items():
+                    delta = value - previous.get(key, 0)
+                    if delta > 0:
+                        self._collector_discard_steps[key] += delta
+                        previous[key] = value
             profile=payload.get("execution_profile")
             if profile is not None:
                 if (not isinstance(profile,list) or len(profile)!=3
@@ -1168,10 +1183,10 @@ class ElasticWanBroker(base.WanActorBroker):
             raise base.StaleActorStateError("central policy is not ready")
         if not isinstance(supplied, Mapping):
             raise base.StaleActorStateError("trajectory batch is missing policy_versions")
-        try:
-            normalized = {str(key): int(value) for key, value in supplied.items()}
-        except (TypeError, ValueError) as exc:
-            raise base.StaleActorStateError("trajectory policy_versions are malformed") from exc
+        if any(type(key) is not str or type(value) is not int or value <= 0
+               for key, value in supplied.items()):
+            raise base.StaleActorStateError("trajectory policy_versions are malformed")
+        normalized = dict(supplied)
         if set(normalized) != set(expected):
             raise base.StaleActorStateError(
                 f"trajectory policy behaviors {sorted(normalized)} != current behaviors {sorted(expected)}"
@@ -1185,7 +1200,8 @@ class ElasticWanBroker(base.WanActorBroker):
                     f"trajectory policy {behavior_name} version {supplied_version} is newer than "
                     f"central version {current_version}"
                 )
-            lag = max(lag, difference)
+            if self._hybrid_self_play_ratio is None or not behavior_name.endswith(('?team=2', '?team=3')):
+                lag = max(lag, difference)
         if self.max_policy_lag != MAX_THREADED_POLICY_LAG and lag > self.max_policy_lag:
             raise base.StaleActorStateError(
                 f"trajectory policy lag {lag} exceeds allowed lag {self.max_policy_lag}"
@@ -1259,9 +1275,12 @@ class ElasticWanBroker(base.WanActorBroker):
                 batch = self._trajectory_batches.get_nowait()
             except queue.Empty:
                 break
-            self._release_pending_experiences_locked(
-                int(batch.get("step_count", 0) or 0)
-            )
+            steps = int(batch.get("step_count", 0) or 0)
+            self._release_pending_experiences_locked(steps)
+            self._discarded_stale_batches += 1
+            self._discarded_stale_steps += steps
+            self._record_policy_lag_locked('discarded', batch.get('policy_versions'), steps)
+            self._record_duration_batch_locked('discarded', batch)
 
     def observe_learning_team(self, team_id: int) -> None:
         if self._hybrid_self_play_ratio is not None:
@@ -2103,11 +2122,13 @@ class ElasticWanBroker(base.WanActorBroker):
                 duplicate_uploads_total=self._duplicate_uploads_total,
                 **self.upload_admission_snapshot(),
             )
-            from bees_hub_live_metrics import policy_lag_buckets, battle_duration_buckets, publish_policy_lag
+            from bees_hub_live_metrics import policy_lag_buckets, battle_duration_buckets, collector_discard_keys, publish_policy_lag
             lag_counts = {f'policy_lag_{bucket}_{kind}_total': self._policy_lag_steps[(kind, bucket)]
                           for bucket in policy_lag_buckets() for kind in ('accepted', 'delivered', 'discarded')}
             lag_counts.update({f'policy_lag_duration_{bucket}_{kind}_total': self._battle_duration_steps[(kind, bucket)]
                                for bucket in battle_duration_buckets() for kind in ('accepted', 'delivered', 'discarded')})
+            lag_counts.update({f'policy_lag_collector_{key}_total': self._collector_discard_steps[key]
+                               for key in collector_discard_keys()})
         publish_policy_lag('policy-lag-broker-live', lag_counts)
         raw = json.dumps(value, separators=(",", ":"), allow_nan=False)
         if len(raw) > 8192:

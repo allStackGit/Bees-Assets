@@ -13,6 +13,7 @@ the next broker session, and rejoins using the same actor id.
 from __future__ import annotations
 
 import argparse
+import collections
 import copy
 import hashlib
 import http.client
@@ -1810,6 +1811,18 @@ def _drain_inflight_without_training(manager: Any, worker_offset: int, timeout_s
     return 0
 
 
+def _policy_versions_within_lag(current, supplied, max_lag):
+    if set(current) != set(supplied):
+        return False
+    for name, version in supplied.items():
+        if type(version) is not int or version <= 0 or version > current[name]:
+            return False
+        if (max_lag != 2147483647 and not name.endswith(('?team=2', '?team=3'))
+                and current[name] - version > max_lag):
+            return False
+    return True
+
+
 def _full_team_agent_manager_type():
     """Collector-side owner of incomplete team returns, before WAN admission."""
     from mlagents.trainers.agent_processor import AgentManager
@@ -1822,10 +1835,12 @@ def _full_team_agent_manager_type():
     duration_prefix = "Bees/FullTeamReturns/Duration/"
 
     class FullTeamAgentManager(AgentManager):
-        def __init__(self, *args, versions, retain_training=True, **kwargs):
+        def __init__(self, *args, versions, retain_training=True, record_discard=None, **kwargs):
             super().__init__(*args, **kwargs)
             self._versions = versions
             self._retain_training = retain_training
+            self._record_discard = record_discard or (lambda *args: None)
+            self._pruned_team_steps = collections.Counter()
             self._historical_steps = 0
             self._team_totals = {}
             self._pending_team_segments = {}
@@ -1907,6 +1922,9 @@ def _full_team_agent_manager_type():
                     raise RuntimeError("Invalid or duplicate Unity team completion record.")
                 final_total = float(values[0][0])
                 finished.add(identity)
+                pruned = self._pruned_team_steps.pop(identity, 0)
+                if pruned:
+                    self._record_discard('pending_expired', pruned, durations.get(identity))
                 for trajectory, endpoint, versions in self._pending_team_segments.pop(identity, ()):
                     self.trajectory_queue.put(ObservedTeamTrajectory(
                         trajectory, final_total - endpoint, versions, durations.get(identity),
@@ -1944,13 +1962,12 @@ def _full_team_agent_manager_type():
 
         def prune_team_returns(self, versions, max_lag):
             for identity, records in list(self._pending_team_segments.items()):
-                current = [
-                    record for record in records
-                    if set(record[2]) == set(versions) and all(
-                        0 <= versions[key] - version <= max_lag
-                        for key, version in record[2].items()
-                    )
-                ]
+                current = []
+                for record in records:
+                    if _policy_versions_within_lag(versions, record[2], max_lag):
+                        current.append(record)
+                    else:
+                        self._pruned_team_steps[identity] += len(record[0].steps)
                 if current:
                     self._pending_team_segments[identity] = current
                 else:
@@ -1963,7 +1980,16 @@ def _full_team_agent_manager_type():
             if not preserve_pending:
                 for identity in list(self._pending_team_segments):
                     if worker_id is None or identity[0] == worker_id:
-                        del self._pending_team_segments[identity]
+                        records = self._pending_team_segments.pop(identity)
+                        self._record_discard('unfinished_reset', sum(len(record[0].steps) for record in records), None)
+                for identity in list(self._pruned_team_steps):
+                    if worker_id is None or identity[0] == worker_id:
+                        self._record_discard('pending_expired', self._pruned_team_steps.pop(identity), None)
+                if self._retain_training:
+                    for agent, experiences in self._experience_buffers.items():
+                        if experiences and (worker_id is None or agent.startswith(f'agent_{worker_id}-')):
+                            self._record_discard('unfinished_reset', len(experiences), None)
+                            experiences.clear()
             self._expected_team_ends = {
                 identity for identity in self._expected_team_ends
                 if worker_id is not None and identity[0] != worker_id
@@ -2112,6 +2138,8 @@ class ActorSession:
             self._rollout_profiler if self._rollout_profiler.enabled else None
         )
         self._accepted_steps_total = 0
+        self._discard_metrics_lock = threading.Lock()
+        self._discard_metrics = collections.Counter()
         self._completed_unity_steps_total = 0
         self._staged_steps_total = 0
         self._staged_steps_per_sec = None
@@ -2674,6 +2702,7 @@ class ActorSession:
                 **({
                     "versions": lambda: self.policy_versions,
                     "retain_training": hybrid_ratio is None or is_current_self_play_behavior(behavior_id),
+                    "record_discard": self._record_collector_discard,
                 } if full_team_returns else {}),
             )
             self._rollout_horizons[behavior_id] = horizon
@@ -2763,8 +2792,7 @@ class ActorSession:
         versions=state.get("policy_versions")
         if not isinstance(versions,Mapping) or set(versions)!=set(self.policy_versions):
             return
-        if any(type(version) is not int or not 0<=version-self.policy_versions[name]<=self.session["max_policy_lag"]
-               for name,version in versions.items()):
+        if not _policy_versions_within_lag(versions, self.policy_versions, self.session["max_policy_lag"]):
             return
         for name,version in versions.items():
             if self.stop.is_set() or self._upload_stop.is_set() or self._stale.is_set():
@@ -3046,6 +3074,29 @@ class ActorSession:
             return any(worker >= first_removed_worker
                        for worker in self._upload_pending_workers.values())
 
+    def _record_collector_discard(self, reason, steps, duration):
+        from bees_hub_live_metrics import battle_duration_bucket
+        if steps <= 0:
+            return
+        with self._discard_metrics_lock:
+            self._discard_metrics[reason] += steps
+            self._discard_metrics['duration_' + battle_duration_bucket(duration)] += steps
+
+    def _record_discarded_trajectories(self, reason, trajectories):
+        from bees_hub_live_metrics import battle_duration_bucket
+        counts = collections.Counter()
+        for trajectory in trajectories:
+            counts[battle_duration_bucket(getattr(trajectory, 'battle_duration_seconds', None))] += len(trajectory.steps)
+        if counts:
+            with self._discard_metrics_lock:
+                self._discard_metrics[reason] += sum(counts.values())
+                for bucket, steps in counts.items():
+                    self._discard_metrics['duration_' + bucket] += steps
+
+    def collector_discard_snapshot(self):
+        with self._discard_metrics_lock:
+            return dict(self._discard_metrics)
+
     def _discard_queued_uploads(self) -> None:
         upload_lock = getattr(self, "_upload_pending_lock", None)
         if upload_lock is None:
@@ -3057,6 +3108,7 @@ class ActorSession:
                     removed = self._upload_queue.get_nowait()
                 except queue.Empty:
                     break
+                self._record_discarded_trajectories('queue_flushed', removed.get('trajectories', ()))
                 self._upload_pending_workers.pop(id(removed), None)
                 self._upload_pending -= 1
             if self._upload_pending == 0:
@@ -3131,6 +3183,7 @@ class ActorSession:
                         except BrokerBackpressure:
                             time.sleep(0.25)
                         except BrokerStaleActor:
+                            self._record_discarded_trajectories('upload_rejected', trajectories)
                             self._stale.set()
                             break
                         except BrokerSessionChanged:
@@ -3265,10 +3318,8 @@ class ActorSession:
         max_lag = int(self.session.get("max_policy_lag", 0))
         for trajectory in trajectories:
             versions = getattr(trajectory, "collection_policy_versions", current_versions)
-            if set(versions) != set(current_versions) or any(
-                not 0 <= current_versions[key] - version <= max_lag
-                for key, version in versions.items()
-            ):
+            if not _policy_versions_within_lag(current_versions, versions, max_lag):
+                self._record_discarded_trajectories('completed_expired', (trajectory,))
                 continue
             cohorts.setdefault(tuple(sorted(versions.items())), []).append(trajectory)
         # Frozen controllers discard observations at segmentation time, but
@@ -3304,6 +3355,7 @@ class ActorSession:
                 if ghost_steps:
                     payload["ghost_steps"] = ghost_steps if start == 0 else 0
                 if not self._enqueue_upload(payload):
+                    self._record_discarded_trajectories('enqueue_aborted', trajectories[start:])
                     break
 
     def run(self) -> None:

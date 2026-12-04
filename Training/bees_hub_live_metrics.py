@@ -104,6 +104,12 @@ def battle_duration_bucket(duration):
     return '240_plus'
 
 
+def collector_discard_keys():
+    return ('pending_expired','unfinished_reset','queue_flushed','upload_rejected',
+            'completed_expired','enqueue_aborted',
+            *('duration_' + bucket for bucket in battle_duration_buckets()))
+
+
 def publish_policy_lag(name, values):
     if configured():
         _publish(name, values, time.monotonic())
