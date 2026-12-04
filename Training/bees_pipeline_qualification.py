@@ -671,7 +671,8 @@ def live_pipeline(root, job, options, behavior, specs, policies, records,
             if overflow:
                 child_env.update({"BEES_LOCAL_INFERENCE_OVERFLOW":str(overflow),
                     "BEES_LOCAL_INFERENCE_ROUTE":str(route),
-                    "BEES_LOCAL_INFERENCE_COLLECTOR_INDEX":str(index)})
+                    "BEES_LOCAL_INFERENCE_COLLECTOR_INDEX":str(index),
+                    "BEES_LOCAL_INFERENCE_COLLECTOR_COUNT":str(clients)})
             processes.append(subprocess.Popen([sys.executable,"-B",
                 str(Path(__file__).with_name("bees_elastic_wan_actor_worker.py")),
                 "--actor-key",run+"-"+str(index),"--envs",str(count),
@@ -998,7 +999,8 @@ def adaptive_lifecycle(job, seconds):
                                     if span>=120 and update_delta>=2:
                                         confirmation={"population":population,"gpu_route":gpu["route"],
                                             "secondary_share":gpu.get("secondary_share",0),
-                                            "overflow_collectors":gpu.get("overflow_collectors",0),
+                                            "overflow_request_slots":gpu.get("overflow_request_slots",0),
+                                            "overflow_request_slots_total":gpu.get("overflow_request_slots_total",1),
                                             "secondary_minibatches":last_ppo.get("total_secondary_minibatches",0)-
                                                 confirmation_baseline.get("total_secondary_minibatches",0),
                                             "seconds":span,"updates":update_delta,
@@ -1070,7 +1072,8 @@ def adaptive_lifecycle(job, seconds):
         secondary_work={key:last_ppo.get("total_"+key,0)-first_ppo.get("total_"+key,0)
                         for key in ("secondary_minibatches","secondary_attempts","secondary_rows",
                                     "secondary_busy","secondary_memory_rejections","secondary_forward_oom",
-                                    "secondary_value_batches","secondary_value_rows")}
+                                    "secondary_value_batches","secondary_value_rows",
+                                    "secondary_shrunk_minibatches")}
         broker_deltas = {}
         if first_broker is not None and last_broker is not None:
             broker_deltas = {key:last_broker[key]-first_broker[key] for key in (
