@@ -824,7 +824,9 @@ def _trust_region_policy_loss_with_dimension_mask(
     weights = valid_steps * valid_dimensions
     if sample_weights is not None and sample_weights.shape[0] == weights.shape[0]:
         weights = weights * sample_weights.to(element_loss.dtype).unsqueeze(-1)
-    return (element_loss * weights).sum() / torch.clamp(weights.sum(), min=1.0)
+    global_mass = getattr(_POLICY_DIMENSION_MASK_STATE, "global_policy_mass", None)
+    denominator = weights.sum() if global_mass is None else global_mass
+    return (element_loss * weights).sum() / torch.clamp(denominator, min=1.0)
 
 
 def _structured_training_slot_limits(
@@ -5054,13 +5056,14 @@ def _poca_prepare_parallel_max_agents(optimizer, groupmate_counts) -> None:
 
 def _poca_dual_device_forward(
     optimizer, current_obs, actions, act_masks, groupmate_obs, groupmate_actions, cached, share,
-    *, forward_source=None, secondary_rows=None,
+    *, forward_source=None, secondary_rows=None, shard_loss=None,
 ):
-    """Differentiable second-device shard, with one full-minibatch loss on GPU 0.
+    """Two device-local shards of one logical minibatch.
 
-    Fresh functional parameter replicas receive gradients from the shared
-    loss; these are reduced into authoritative leaves before Adam. No second
-    optimizer, stale model, local loss reduction or independent normalizer.
+    When supplied, shard_loss uses the full minibatch's denominators and
+    returns detached loss contributions after local backward. Otherwise
+    join differentiable outputs for the existing full-batch loss or values.
+    Only the authoritative optimizer ever advances parameters.
     """
     from mlagents.torch_utils import torch
     from mlagents.trainers.torch_entities.agent_action import AgentAction
@@ -5233,6 +5236,8 @@ def _poca_dual_device_forward(
                     output = torch.func.functional_call(replica, replica_state, args, strict=True)
                 else:
                     output = shard(*args)
+                if shard_loss is not None:
+                    output = shard_loss(start, end, device, output)
                 if sample_timing:
                     event_end.record()
                     work = int((cached["groupmate_counts"][start:end]+1).sum())
@@ -5302,6 +5307,11 @@ def _poca_dual_device_forward(
             right = future.result()
         if sample_timing:
             optimizer._bees_dual_timing = (timings[False],timings[True])
+
+        if shard_loss is not None:
+            # These are contributions to one objective, not averages of
+            # independently normalized shard losses. Transfer only scalars.
+            return tuple(a + b.to(primary, non_blocking=True) for a, b in zip(left, right))
 
         def join(a, b):
             if a is None and b is None:
@@ -9032,6 +9042,12 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             denominator = (
                 torch.ones_like(permuted) * masks
             ).float().sum()
+        global_mass = getattr(_POLICY_DIMENSION_MASK_STATE, "global_mean_mass", None)
+        if global_mass is not None:
+            # Masked_mean broadcasts a row mask across every nonbatch
+            # dimension. All shards share the original total row mass.
+            multiplicity = 1 if tensor.ndim == 0 else tensor.numel() // masks.numel()
+            denominator = global_mass * multiplicity
         return weighted.sum() / torch.clamp(denominator, min=1.0)
 
     def masked_policy_loss(
@@ -9502,10 +9518,62 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
 
         share = getattr(_POCA_UPDATE_CACHE_STATE, "admitted_dual_share", 0)
         parallel_forward = None
+        local_losses = None
         if share and actor_update:
-            # The cross-device forward/backward is eager; only the reduced
-            # authoritative Adam step can reuse its stable captured layout.
             _poca_release_full_cuda_graph(self.optimizer)
+            dimension_mask = getattr(_POLICY_DIMENSION_MASK_STATE, "mask", None)
+            sample_weights = getattr(_POLICY_DIMENSION_MASK_STATE, "sample_weights", None)
+            shard_loss = None
+            if (
+                gradient_noise_probe is None
+                and dimension_mask is not None
+                and sample_weights is not None
+                and loss_masks.ndim == sample_weights.ndim == 1
+                and dimension_mask.shape == old_log_probs.shape
+                and dimension_mask.shape[0] == loss_masks.numel() == sample_weights.numel()
+            ):
+                with torch.no_grad():
+                    row_weights = loss_masks.to(sample_weights.dtype) * sample_weights
+                    # Compute denominators once from the full logical batch,
+                    # including inactive action dimensions and group weighting.
+                    mean_mass = row_weights.float().sum()
+                    policy_mass = (row_weights.unsqueeze(-1) * dimension_mask).sum()
+                self.optimizer.zero_grad(set_to_none=True)
+
+                def shard_loss(start, end, device, output):
+                    probs, entropy, values, baselines = output
+                    def select(tensor):
+                        return tensor[start:end].to(device=device, non_blocking=True)
+                    def select_dict(values):
+                        return {name: select(value) for name, value in values.items()}
+                    previous_weights = getattr(_POLICY_DIMENSION_MASK_STATE, "sample_weights", None)
+                    previous_mean = getattr(_POLICY_DIMENSION_MASK_STATE, "global_mean_mass", None)
+                    previous_policy = getattr(_POLICY_DIMENSION_MASK_STATE, "global_policy_mass", None)
+                    _POLICY_DIMENSION_MASK_STATE.sample_weights = select(sample_weights)
+                    _POLICY_DIMENSION_MASK_STATE.global_mean_mass = mean_mass.to(device, non_blocking=True)
+                    _POLICY_DIMENSION_MASK_STATE.global_policy_mass = policy_mass.to(device, non_blocking=True)
+                    try:
+                        masks = select(loss_masks)
+                        local_returns = select_dict(returns)
+                        policy = ModelUtils.trust_region_policy_loss(
+                            select(advantages), probs.flatten(), select(old_log_probs), masks, decay_eps
+                        )
+                        value = ModelUtils.trust_region_value_loss(
+                            values, select_dict(old_values), local_returns, decay_eps, masks
+                        )
+                        baseline = ModelUtils.trust_region_value_loss(
+                            baselines, select_dict(old_baseline_values), local_returns, decay_eps, masks
+                        )
+                        objective = policy + 0.5 * (value + 0.5 * baseline) - (
+                            _entropy_loss_scale(decay_bet) * ModelUtils.masked_mean(entropy, masks)
+                        )
+                        objective.backward()
+                        return policy.detach(), value.detach(), baseline.detach()
+                    finally:
+                        _POLICY_DIMENSION_MASK_STATE.sample_weights = previous_weights
+                        _POLICY_DIMENSION_MASK_STATE.global_mean_mass = previous_mean
+                        _POLICY_DIMENSION_MASK_STATE.global_policy_mass = previous_policy
+
             try:
                 parallel_forward = _poca_dual_device_forward(
                     self, current_obs, actions, act_masks, groupmate_obs,
@@ -9515,10 +9583,17 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         if cached.get("observations_deferred") else None
                     ),
                     secondary_rows=_POCA_UPDATE_CACHE_STATE.admitted_dual_rows,
+                    shard_loss=shard_loss,
                 )
+                if shard_loss is not None:
+                    local_losses = parallel_forward
             except torch.cuda.OutOfMemoryError:
-                # No backward or optimizer step has happened. The helper
-                # restored all temporary parameters and thread-local state.
+                # Local backward may have completed on one shard, but Adam
+                # has not run. Discard partial gradients before eager fallback.
+                self.optimizer.zero_grad(set_to_none=True)
+                exchange = getattr(self, "_bees_secondary_exchange", None)
+                if exchange is not None:
+                    exchange.clear()
                 # The authoritative running max was advanced by exactly the
                 # full batch's mask, so the ordinary forward remains valid.
                 _POCA_UPDATE_CACHE_STATE.dual_forward_oom += 1
@@ -9556,7 +9631,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 baseline_memories,
                 cached,
             )
-        if parallel_forward is None:
+        if local_losses is not None:
+            policy_loss, value_loss, baseline_loss = local_losses
+        elif parallel_forward is None:
             log_probs = None
             entropy = None
             if actor_update:
@@ -9613,41 +9690,42 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         else:
             log_probs, entropy, values, baselines = parallel_forward
 
-        if log_probs is not None:
-            log_probs = log_probs.flatten()
+        if local_losses is None:
+            if log_probs is not None:
+                log_probs = log_probs.flatten()
 
-        started = time.perf_counter()
-        baseline_loss = ModelUtils.trust_region_value_loss(
-            baselines,
-            old_baseline_values,
-            returns,
-            decay_eps,
-            loss_masks,
-        )
-        value_loss = ModelUtils.trust_region_value_loss(
-            values,
-            old_values,
-            returns,
-            decay_eps,
-            loss_masks,
-        )
-        if actor_update:
-            policy_loss = ModelUtils.trust_region_policy_loss(
-                advantages,
-                log_probs,
-                old_log_probs,
-                loss_masks,
+            started = time.perf_counter()
+            baseline_loss = ModelUtils.trust_region_value_loss(
+                baselines,
+                old_baseline_values,
+                returns,
                 decay_eps,
+                loss_masks,
             )
-            loss = (
-                policy_loss
-                + 0.5 * (value_loss + 0.5 * baseline_loss)
-                - _entropy_loss_scale(decay_bet) * ModelUtils.masked_mean(entropy, loss_masks)
+            value_loss = ModelUtils.trust_region_value_loss(
+                values,
+                old_values,
+                returns,
+                decay_eps,
+                loss_masks,
             )
-        else:
-            policy_loss = value_loss.detach().new_zeros(())
-            loss = 0.5 * (value_loss + 0.5 * baseline_loss)
-        _poca_record_timing("losses", time.perf_counter() - started)
+            if actor_update:
+                policy_loss = ModelUtils.trust_region_policy_loss(
+                    advantages,
+                    log_probs,
+                    old_log_probs,
+                    loss_masks,
+                    decay_eps,
+                )
+                loss = (
+                    policy_loss
+                    + 0.5 * (value_loss + 0.5 * baseline_loss)
+                    - _entropy_loss_scale(decay_bet) * ModelUtils.masked_mean(entropy, loss_masks)
+                )
+            else:
+                policy_loss = value_loss.detach().new_zeros(())
+                loss = 0.5 * (value_loss + 0.5 * baseline_loss)
+            _poca_record_timing("losses", time.perf_counter() - started)
 
         if gradient_noise_probe is not None:
             # autograd.grad leaves .grad and optimizer state untouched.
@@ -9662,14 +9740,16 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         # grad buffers here would turn formerly inactive parameters into
         # zero-gradient Adam updates when the computation graph changes.
         started = time.perf_counter()
-        self.optimizer.zero_grad(set_to_none=True)
+        if local_losses is None:
+            self.optimizer.zero_grad(set_to_none=True)
         _poca_record_timing("zero_grad", time.perf_counter() - started)
 
         started = time.perf_counter()
         cuda_timing = _poca_cuda_timing_begin("backward")
         nvtx = _poca_nsight_begin("Bees:backward")
         try:
-            loss.backward()
+            if local_losses is None:
+                loss.backward()
             if share:
                 # Reduce only gradients that participated in the secondary
                 # graph. An unused faction head must retain grad=None.
