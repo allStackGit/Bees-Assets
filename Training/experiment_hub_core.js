@@ -547,14 +547,14 @@ function object(value) {
     return value && typeof value === 'object' && !Array.isArray(value);
 }
 function copy(value) { return JSON.parse(JSON.stringify(value)); }
-// Preferred metrics are a bounded display-priority list, never extra trainer
+// Preferred metrics are a display-priority list, never extra trainer
 // measurements or a modification of the frozen optimizer configuration.
 function metricSelection(value) {
-    if(!Array.isArray(value)||value.length>96||
+    if(!Array.isArray(value)||
         value.some(key=>typeof key!=='string'||
             !/^[a-z][a-z0-9_]{0,63}$/.test(key))||
         new Set(value).size!==value.length)
-        throw Error('Select up to 96 distinct project metric names.');
+        throw Error('Select distinct valid project metric names.');
     return value.slice();
 }
 function name(value, label) {
@@ -694,7 +694,7 @@ function validateBeesNativeDefinition(projectId,parameters,resources=null) {
     const local=parameters.local_collectors??0;
     const maxEnvs=64*(local===-1?8:Math.max(1,local));
     const inference=parameters.inference_device??(local?'cpu':'learner');
-    const lag=parameters.max_policy_lag??1;
+    const lag=parameters.max_policy_lag??0;
     if(parameters.auto_envs!==undefined&&(typeof parameters.auto_envs!=='boolean'||(parameters.auto_envs&&!local)))
         throw Error('Adaptive environments require isolated local collectors.');
     if(!Number.isSafeInteger(local)||local< -1||local>8||
@@ -702,9 +702,9 @@ function validateBeesNativeDefinition(projectId,parameters,resources=null) {
         (parameters.envs>0&&parameters.envs<local)||
         !['learner','cpu','auto','separate'].includes(inference)||
         (inference==='separate'&&(!local||parameters.device!=='cuda'))||
-        !Number.isSafeInteger(lag)||lag<1||lag>32||
+        !Number.isSafeInteger(lag)||lag<0||lag>32||
         (!local&&inference==='cpu'&&parameters.batch_inference===false))
-        throw Error('Bees collectors need automatic (-1), inline (0) or 1–8 isolated actors, at most 64 environments per actor, valid inference placement and policy lag 1–32.');
+        throw Error('Bees collectors need automatic (-1), inline (0) or 1–8 isolated actors, at most 64 environments per actor, valid inference placement and policy lag 0 (unlimited) or 1–32.');
     const actors=parameters.wan_actors??0;
     const slots=parameters.wan_actor_slots??actors;
     const capacity=parameters.wan_actor_capacity??slots;
@@ -7683,7 +7683,7 @@ class ExperimentHub {
                 const supplyProfile=job=>{
                     const learner=snapshot.jobs.find(row=>row.id===job.frozen_parameters.learner_job_id);
                     const defaults={environment_args:[],hyperparameters:{},seed:null,
-                        batch_inference:true,max_policy_lag:1};
+                        batch_inference:true,max_policy_lag:0};
                     if(!learner||learner.assigned_machine_id!==owner.id||
                         Object.keys(defaults).some(key=>
                             JSON.stringify(learner.frozen_parameters?.[key]??defaults[key])!==

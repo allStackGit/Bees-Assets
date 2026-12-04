@@ -71,14 +71,14 @@ function normalize(parameters,context,approved) {
     const maxSteps=parameters.max_steps,envs=parameters.envs,seed=parameters.seed;
     const localCollectors=parameters.local_collectors??0;
     const inferenceDevice=parameters.inference_device??(localCollectors?'cpu':'learner');
-    const maxPolicyLag=parameters.max_policy_lag??1;
+    const maxPolicyLag=parameters.max_policy_lag??0;
     const autoEnvs=parameters.auto_envs??false;
     if(typeof autoEnvs!=='boolean'||(autoEnvs&&!localCollectors))
         throw Error('Adaptive Bees environment scaling requires isolated collectors.');
     if(!Number.isSafeInteger(localCollectors)||localCollectors<0||localCollectors>8||
         !['learner','cpu','separate'].includes(inferenceDevice)||
         (inferenceDevice==='separate'&&(!localCollectors||parameters.device!=='cuda'))||
-        !Number.isSafeInteger(maxPolicyLag)||maxPolicyLag<1||maxPolicyLag>32||
+        !Number.isSafeInteger(maxPolicyLag)||maxPolicyLag<0||maxPolicyLag>32||
         ((localCollectors>0||inferenceDevice==='cpu')&&!approved.local_collector_pipeline)||
         localCollectors>context.cpu_quota||envs<localCollectors||
         (!localCollectors&&inferenceDevice==='cpu'&&parameters.batch_inference===false))
@@ -194,6 +194,9 @@ const METRICS=Object.freeze(['training_steps','training_steps_this_job','elapsed
     'wan_active_actors','wan_active_environments',
     'wan_remote_steps_per_second','wan_trainer_steps_per_second',
     'wan_trajectory_queue_batches','wan_backpressure_last_minute',
+    'wan_accepted_learning_and_other_steps_total','wan_accepted_stale_steps_total',
+    'wan_consumed_stale_steps_total','wan_discarded_stale_steps_total',
+    'wan_ppo_delivered_steps_total',
     'shared_inference_batches','shared_inference_requests','shared_inference_agents',
     'shared_inference_forward_seconds','shared_inference_policy_loads',
     'shared_inference_active_policy_versions','shared_inference_clients',
@@ -474,8 +477,8 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                     section:'environment',type:'integer',default:-1,min:-1,max:8},
                 {key:'inference_device',label:'Policy inference device',
                     section:'training',type:'enum',default:'auto',options:['auto','learner','cpu','separate']},
-                {key:'max_policy_lag',label:'Maximum collector policy lag',
-                    section:'training',type:'integer',default:1,min:1,max:32},
+                {key:'max_policy_lag',label:'Maximum collector policy lag (0 = unlimited)',
+                    section:'training',type:'integer',default:0,min:0,max:32},
             ]:[])].map(field=>field.key==='evaluation_profile'&&designEvaluation
                 ?{...field,options:[...field.options,'design-v1']}:field.key==='envs'&&localCollectorPipeline
                 ?{...field,label:'Parallel Unity environments (0 = automatic)',min:0,max:512,default:0}:{...field}),

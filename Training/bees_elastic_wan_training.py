@@ -1148,7 +1148,7 @@ class ElasticWanBroker(base.WanActorBroker):
                     f"central version {current_version}"
                 )
             lag = max(lag, difference)
-        if lag > self.max_policy_lag:
+        if self.max_policy_lag != MAX_THREADED_POLICY_LAG and lag > self.max_policy_lag:
             raise base.StaleActorStateError(
                 f"trajectory policy lag {lag} exceeds allowed lag {self.max_policy_lag}"
             )

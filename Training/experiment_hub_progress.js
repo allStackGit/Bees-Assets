@@ -8,9 +8,7 @@ const safeInt=n=>Number.isSafeInteger(n)&&n>=0;
 // training, benchmark decisions, lease release, or policy promotion.
 const GENERIC_METRIC=/^[a-z][a-z0-9_]{0,63}$/;
 const GENERIC_UNITS=new Set(['scalar','ratio','count','rate','seconds','mb','bytes','milliseconds','watts']);
-// Preserve the complete native metric archive before chart downselection.
 // The agent's heartbeat retains its independent serialized payload limit.
-const MAX_SOURCE_METRICS=640;
 const MAX_TINYBRAINS_COLLECTORS=17;
 function validateGenericProgress(value,projectId) {
     const metrics=value?.metrics;
@@ -34,7 +32,7 @@ function validateGenericProgress(value,projectId) {
         new Date(value.source_modified_at).toISOString()!==value.source_modified_at||
         !safeInt(value.steps_completed)||
         !metrics||typeof metrics!=='object'||Array.isArray(metrics)||
-        Object.keys(metrics).length<1||Object.keys(metrics).length>MAX_SOURCE_METRICS)
+        Object.keys(metrics).length<1)
         throw Error('Invalid project-neutral progress report.');
     const normalized={};
     for(const [key,item] of Object.entries(metrics).sort(([a],[b])=>
@@ -57,21 +55,20 @@ function validateGenericProgress(value,projectId) {
         steps_completed:value.steps_completed,metrics:normalized,
     };
 }
-// Display data is intentionally bounded independently of the authoritative
-// project log. Host measurements are already validated by the coordinator,
-// but they must not disappear when a trainer reports more than 96 metrics.
+// Display selection is independent of the authoritative project log.
+// Host measurements are already validated by the coordinator.
 function selectChartMetrics(reported,observed,preferred,stepsCompleted) {
     const metrics={};
     let count=0;
     const retain=(name,value)=>{
-        if(value&&!Object.hasOwn(metrics,name)&&count<96) {
+        if(value&&!Object.hasOwn(metrics,name)) {
             metrics[name]=value;
             count++;
         }
     };
     if(Array.isArray(preferred)&&preferred.length) {
         // An explicit operator preference always wins. Unavailable requested
-        // metrics are not fabricated and do not consume the 96-field budget.
+        // metrics are not fabricated.
         for(const name of preferred)
             retain(name,Object.hasOwn(observed,name)?observed[name]:reported[name]);
         retain('total_ppo_updates',reported.total_ppo_updates);
@@ -80,13 +77,13 @@ function selectChartMetrics(reported,observed,preferred,stepsCompleted) {
         // Keep only real trainer clocks, never derive time from Hub heartbeats.
         for(const key of ['elapsed_training_seconds','active_training_time'])
             if(reported[key]?.unit==='seconds')retain(key,reported[key]);
-        // Spare chart slots still show observed host resources. The
+        // The chart also shows observed host resources. The
         // operator's requested metrics retain first priority; unrelated
         // trainer fields remain out of an explicitly selected view.
         for(const [name,value] of Object.entries(observed))retain(name,value);
     }else {
         // Without an explicit preference, retain observed host resources
-        // before filling the remaining slots from the trusted trainer data.
+        // before adding trusted trainer data.
         for(const [name,value] of Object.entries(observed))retain(name,value);
         retain('total_ppo_updates',reported.total_ppo_updates);
         for(const key of ['elapsed_training_seconds','active_training_time'])
@@ -475,7 +472,7 @@ function selectChartMetrics(reported,observed,preferred,stepsCompleted) {
             'training_remote_prev_prep_max_ratio'])
             retain(name,reported[name]);
         // Show measured stage pressure before unrelated high-cardinality
-        // project metrics consume the default 96-chart-field cache.
+        // project metrics are appended.
         for(const name of ['pipeline_cpu_lease_pressure',
             'pipeline_cpu_throttle_pressure','pipeline_ram_lease_pressure',
             'pipeline_gpu_host_busy_pressure',
@@ -1581,7 +1578,6 @@ class BottleneckEvidence {
         }
         // Optional derived measures must not crowd out project-owned source
         // metrics or violate the existing bounded wire contract.
-        const available=Math.max(0,MAX_SOURCE_METRICS-Object.keys(metrics).length);
         // Confirmed, sustained stage limitations matter more than optional
         // continuous ratios when nine profiled collectors approach the wire
         // limit. Never evict a project-owned source metric for a diagnosis.
@@ -1611,7 +1607,7 @@ class BottleneckEvidence {
             name.endsWith('_dominant')?5:
             name==='pipeline_timing_sample_count'?6:7;
         const additions=Object.entries(derived).sort(
-            ([a],[b])=>priority(a)-priority(b)).slice(0,available);
+            ([a],[b])=>priority(a)-priority(b));
         // A heavily instrumented job can approach the 32-KiB report limit.
         // Retain confirmed bottlenecks first and then as many of the
         // remaining measurements as fit, without widening the envelope.

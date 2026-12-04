@@ -195,7 +195,7 @@ def inspect_job(filename: Path, *, evaluation_only=False) -> dict:
         raise ValueError("Job directory does not match its frozen output root.")
     local_collectors = job.get("local_collectors", 0)
     inference_device = job.get("inference_device", "learner")
-    policy_lag = job.get("max_policy_lag", 1)
+    policy_lag = job.get("max_policy_lag", 0)
     cpu_quota = job.get("cpu_quota")
     wan_actors = job.get("wan_actors", 0)
     wan_slots = job.get("wan_actor_slots", wan_actors)
@@ -212,7 +212,7 @@ def inspect_job(filename: Path, *, evaluation_only=False) -> dict:
         or local_collectors + wan_slots > 72
         or inference_device not in ("learner", "cpu", "separate")
         or (inference_device == "separate" and (not local_collectors or job["device"] != "cuda"))
-        or type(policy_lag) is not int or not 1 <= policy_lag <= 32
+        or type(policy_lag) is not int or not 0 <= policy_lag <= 32
         or ("cpu_quota" in job and (type(cpu_quota) is not int or cpu_quota < 1))
         or (local_collectors and (cpu_quota is None or local_collectors > cpu_quota))
         or (not local_collectors and inference_device == "cpu" and not job["batch_inference"])):
@@ -1282,7 +1282,7 @@ def main():
             "--bees-wan-auth-token-file",key_file] if broker_enabled else []),
         *(["--bees-wan-worker-stride",str(MAX_NATIVE_REMOTE_ENVS)] if native_wan else []),
         *(["--bees-zero-local","--bees-threaded",
-            "--bees-max-policy-lag",str(job.get("max_policy_lag",1))] if actor_pipeline else []),
+            "--bees-max-policy-lag",str(job.get("max_policy_lag",0) or 2147483647)] if actor_pipeline else []),
         *(["--bees-cpu-inference"] if not actor_pipeline and
             job.get("inference_device")=="cpu" else []),
         *(["--env-args",*environment_args] if environment_args else []),

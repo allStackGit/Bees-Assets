@@ -1094,7 +1094,7 @@ function hubRolloutWeightRecommendation(run) {
 }
 
 // Preserve the operator's explicit chart selection while adding balanced
-// collector timing pairs when the bounded project-neutral chart has room.
+// collector timing pairs.
 // Full source telemetry remains in the separate observation archive.
 function hubDistributedMetricSelection(selected,remoteCount) {
     if(!Array.isArray(selected)||!Number.isSafeInteger(remoteCount)||
@@ -1106,11 +1106,9 @@ function hubDistributedMetricSelection(selected,remoteCount) {
         'collector_'+i+'_action_target',
     ]).flat()];
     const names=[...new Set([...selected,...required])];
-    if(names.length>96)
-        throw Error('Distributed collector metrics plus selected Train metrics exceed 96. Deselect unused metrics before queueing.');
     const includePair=(first,second)=>{
         const missing=[first,second].filter(name=>!names.includes(name));
-        if(names.length+missing.length<=96)names.push(...missing);
+        names.push(...missing);
     };
     for(let i=0;i<total;i++) {
         includePair('collector_'+i+'_rollout_engine_step_seconds',
@@ -1120,12 +1118,12 @@ function hubDistributedMetricSelection(selected,remoteCount) {
     }
     for(let i=0;i<total;i++) {
         const model='collector_'+i+'_model_prepare_seconds';
-        if(!names.includes(model)&&names.length<96)names.push(model);
+        if(!names.includes(model))names.push(model);
         const matchRate='collector_'+i+'_match_steps_per_second';
-        if(!names.includes(matchRate)&&names.length<96)names.push(matchRate);
+        if(!names.includes(matchRate))names.push(matchRate);
         if(i>0) {
             const roundtrip='collector_'+i+'_roundtrip_seconds';
-            if(!names.includes(roundtrip)&&names.length<96)names.push(roundtrip);
+            if(!names.includes(roundtrip))names.push(roundtrip);
         }
     }
     return names;
@@ -1528,7 +1526,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const comparisonMetricOverrides=new Map(
         Object.entries(savedView.compareMetrics||{}).filter(([key,metrics])=>
             /^[a-z][a-z0-9_-]{0,47}$/.test(key)&&Array.isArray(metrics)&&
-            metrics.length<=512&&metrics.every(metric=>
+            metrics.every(metric=>
                 typeof metric==='string'&&/^metric:[a-z0-9_]{1,100}$/.test(metric))));
     // Track which recommended evaluation metrics have already been offered
     // for this exact set of selected jobs. A manual deselection remains
@@ -1541,8 +1539,7 @@ document.addEventListener('DOMContentLoaded', () => {
             value.seen.every(metric=>typeof metric==='string'&&
                 /^metric:eval_[a-z0-9_]{1,95}$/.test(metric))));
     const jobMetricChoicesByProject=new Map();
-    if(Array.isArray(savedView.beesTrainMetrics)&&savedView.beesTrainMetrics.length<=96&&
-        savedView.beesTrainMetrics.every(key=>typeof key==='string'&&/^[a-z][a-z0-9_]{0,63}$/.test(key)))
+    if(Array.isArray(savedView.beesTrainMetrics)&&savedView.beesTrainMetrics.every(key=>typeof key==='string'&&/^[a-z][a-z0-9_]{0,63}$/.test(key)))
         jobMetricChoicesByProject.set('bees_native',new Set(savedView.beesTrainMetrics));
     function saveView() {
         try {
@@ -2368,9 +2365,6 @@ document.addEventListener('DOMContentLoaded', () => {
     function renderMetricPicker(selectId,pickerId) {
         const source=$(selectId),panel=$(pickerId);
         if(!source||!panel)return;
-        // Frozen Hub jobs accept up to 96 preferred chart metrics.
-        // Compare charts are intentionally not subject to this cap.
-        const selectionLimit=selectId==='hub-job-metrics'?96:null;
         if(!panel._metricView) {
             const toolbar=document.createElement('div');
             toolbar.className='hub-metric-toolbar';
@@ -2441,8 +2435,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 for(const [group,options] of [...groups].sort(([a],[b])=>
                     priority(a)-priority(b)||a.localeCompare(b))) {
                     // Operate on the complete category, even while a search
-                    // shows only some of its members. Train selection is
-                    // capped at 96; Compare has no artificial chart limit.
+                    // shows only some of its members.
                     const categoryOptions=[...source.options].filter(option=>
                         (option.dataset.category||'Other metrics')===group);
                     const selectedCount=categoryOptions.filter(option=>option.selected).length;
@@ -2459,24 +2452,12 @@ document.addEventListener('DOMContentLoaded', () => {
                     heading.setAttribute('aria-label',actionText+' metrics in '+group+
                         ' ('+selectedCount+' of '+categoryOptions.length+' selected)');
                     heading.title=allSelected?'Remove every metric in this category.'
-                        :'Select every metric in this category (up to the 96-metric Train limit).';
+                        :'Select every metric in this category.';
                     heading.addEventListener('click',()=>{
                         if(allSelected)for(const option of categoryOptions)option.selected=false;
-                        else {
-                            let slots=selectionLimit===null?Infinity:
-                                Math.max(0,selectionLimit-source.selectedOptions.length);
-                            for(const option of categoryOptions)
-                                if(!option.selected&&slots>0) {
-                                    option.selected=true;
-                                    slots--;
-                                }
-                        }
-                        const limited=!allSelected&&
-                            categoryOptions.some(option=>!option.selected);
+                        else for(const option of categoryOptions)option.selected=true;
                         source.dispatchEvent(new Event('change',{bubbles:true}));
                         draw();
-                        if(limited)
-                            count.textContent+=' · 96-metric limit: deselect other metrics to add the rest';
                     });
                     nodes.push(heading);
                     for(const option of [...options].sort((a,b)=>
@@ -2487,8 +2468,6 @@ document.addEventListener('DOMContentLoaded', () => {
                         const check=document.createElement('input');
                         check.type='checkbox';
                         check.checked=option.selected;
-                        check.disabled=!check.checked&&selectionLimit!==null&&
-                            source.selectedOptions.length>=selectionLimit;
                         check.dataset.metricValue=option.value;
                         check.title=option.dataset.description||'';
                         label.title=check.title;
@@ -2499,12 +2478,6 @@ document.addEventListener('DOMContentLoaded', () => {
                         note.textContent=option.dataset.displayNote??
                             option.textContent.slice(key.length).trim();
                         check.addEventListener('change',()=>{
-                            if(check.checked&&selectionLimit!==null&&
-                                source.selectedOptions.length>=selectionLimit) {
-                                check.checked=false;
-                                draw(option.value);
-                                return;
-                            }
                             option.selected=check.checked;
                             source.dispatchEvent(new Event('change',{bubbles:true}));
                             draw(option.value);
@@ -2542,7 +2515,6 @@ document.addEventListener('DOMContentLoaded', () => {
                     return remove;
                 }):[document.createTextNode('None selected')]));
                 count.textContent=source.selectedOptions.length+
-                    (selectionLimit===null?'':' / '+selectionLimit)+
                     ' selected · '+visible.length+' of '+
                     source.options.length+' shown';
                 if(focusKey!==null)
@@ -2553,15 +2525,8 @@ document.addEventListener('DOMContentLoaded', () => {
                         }
             }
             function toggle(checked,visibleOnly) {
-                let available=selectionLimit===null?Infinity:
-                    Math.max(0,selectionLimit-source.selectedOptions.length);
-                for(const option of visibleOnly?matches():[...source.options]) {
-                    if(!checked)option.selected=false;
-                    else if(!option.selected&&available>0) {
-                        option.selected=true;
-                        available--;
-                    }
-                }
+                for(const option of visibleOnly?matches():[...source.options])
+                    option.selected=checked;
                 source.dispatchEvent(new Event('change',{bubbles:true}));
                 draw();
             }
@@ -4743,7 +4708,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 ?{wan_key_fingerprint:choice.entry.wan_key_fingerprint}:{}),
             max_steps:100000,envs:choice.entry.fields.find(f=>f.key==='envs')?.default??8,
             ...(choice.entry.fields.some(f=>f.key==='local_collectors')
-                ?{local_collectors:-1,inference_device:'auto',max_policy_lag:1}:{}),
+                ?{local_collectors:-1,inference_device:'auto',max_policy_lag:0}:{}),
             seed:42,evaluation_seed:42,device:'cuda',
             hyperparameters:Object.fromEntries(choice.entry.fields.filter(field=>
                 field.key.startsWith('hyperparameters.beta_')).map(field=>[
