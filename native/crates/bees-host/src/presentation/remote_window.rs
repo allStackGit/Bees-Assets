@@ -35,7 +35,7 @@ use super::tactical_hud::{hud_button_clicked, retreat_button_rect, draw_retreat_
     DESTINATION_MARKER_RADIUS_PIXELS, INSPECT_SHIP_TOLERANCE_PIXELS, OBSTACLE_TARGET_TOLERANCE_PIXELS,
     SQUAD_SELECTION_RADIUS_SQUARED, SUPPORT_SHIP_TOLERANCE_PIXELS, battle_marker_color,
     shooting_hit, shooting_rect};
-use bees_hivemind::protocol::SHOOTING_STRATEGIES;
+use bees_hivemind::{protocol::SHOOTING_STRATEGIES, session::SquadLifetime};
 use crate::game_audio::NativeGameAudio;
 use crate::remote_tls::{client_tls_from_environment, client_tls_from_file, RemoteSocket};
 use crate::unity_scene_snapshot::{NativeCameraMotion, NativeMusicLocation, NativeMapBackdrop};
@@ -2047,12 +2047,21 @@ impl PeerClient {
         Ok(())
     }
 
-    fn selected_owners(state: &Value, selected: &[i64]) -> Vec<Value> {
-        state["squads"].as_array().into_iter().flatten()
-            .filter(|squad| squad["owned"] == true &&
-                squad["controllable"] == true &&
-                selected.contains(&squad["owner"]["squad_id"].as_i64().unwrap_or(-1)))
-            .map(|squad| squad["owner"].clone()).collect()
+    fn selected_owners(state: &Value, selected: &[i64]) -> Vec<SquadLifetime> {
+        if selected.is_empty() { return Vec::new(); }
+        // The vector carries the order in which squads were selected,
+        // which is distinct from the roster's authored display order.
+        let position: HashMap<_, _> = selected.iter().copied().enumerate().rev()
+            .map(|(index, id)| (id, index)).collect();
+        let mut owners = vec![None; selected.len()];
+        for squad in state["squads"].as_array().into_iter().flatten() {
+            if squad["owned"] != true || squad["controllable"] != true { continue; }
+            let Some(id) = squad["owner"]["squad_id"].as_i64() else { continue };
+            if let Some(&index) = position.get(&id) {
+                owners[index] = wire_squad_owner(squad);
+            }
+        }
+        owners.into_iter().flatten().collect()
     }
 
     fn order(&mut self, selected: &[i64], kind: &str, fields: Value) -> Result<(), Box<dyn Error>> {
@@ -2600,20 +2609,30 @@ fn draw_remote_minimap(
 }
 
 fn first_selected<'a>(state: Option<&'a Value>, selected: &[i64]) -> Option<&'a Value> {
-    state?.get("squads")?.as_array()?.iter().find(|squad|
-        squad["controllable"] == true && squad["owner"]["squad_id"]
-            .as_i64().is_some_and(|id| selected.contains(&id)))
+    let squads = state?.get("squads")?.as_array()?;
+    selected.iter().find_map(|&id| squads.iter().find(|squad|
+        squad["owned"] == true && squad["controllable"] == true &&
+        squad["owner"]["squad_id"].as_i64() == Some(id)))
+}
+
+fn wire_squad_owner(squad: &Value) -> Option<SquadLifetime> {
+    let owner = &squad["owner"];
+    let lifetime = SquadLifetime {
+        level_id: owner["level_id"].as_i64()?,
+        squad_id: owner["squad_id"].as_i64()?,
+        lifecycle_id: owner["lifecycle_id"].as_u64()?,
+    };
+    lifetime.valid().then_some(lifetime)
 }
 
 /// Numeric squad IDs can be reused after a source lifetime retires.
 /// Preserve the full authenticated lifetime across snapshot updates so an
 /// old UI selection cannot silently become a command for a replacement.
-fn selected_squad_lifetime(state: &Value, id: i64) -> Option<(i64, u64)> {
-    let squad=state["squads"].as_array()?.iter().find(|s|
-        s["controllable"]==true &&
-        s["owner"]["squad_id"].as_i64()==Some(id))?;
-    Some((squad["owner"]["level_id"].as_i64()?,
-          squad["owner"]["lifecycle_id"].as_u64()?))
+fn selected_squad_lifetime(state: &Value, id: i64) -> Option<SquadLifetime> {
+    let squad = state["squads"].as_array()?.iter().find(|s|
+        s["owned"] == true && s["controllable"] == true &&
+        s["owner"]["squad_id"].as_i64() == Some(id))?;
+    wire_squad_owner(squad)
 }
 
 fn squad_for_ship<'a>(state: &'a Value, id: i64, side: i64) -> Option<&'a Value> {
@@ -4240,7 +4259,7 @@ pub fn connect_remote_with_trust(
     // One actual selection receipt per source lifetime change, not per
     // network snapshot or pointer hover. Follows the same authenticated
     // input stream as native tactical commands.
-    let mut submitted_selection:Option<(u64,u64,Vec<Value>)>=None;
+    let mut submitted_selection:Option<(u64,u64,Vec<SquadLifetime>)>=None;
     let mut mode:Option<TargetMode>=None;
     let mut patrol_start:Option<Vec2>=None;
     let mut last_left=false;
@@ -4293,7 +4312,7 @@ pub fn connect_remote_with_trust(
     // One authenticated host/world/episode owns each discovery set.
     let mut codex_owner:Option<(String,u64,u64)>=None;
     let mut codex_last_tick:Option<u64>=None;
-    let mut sent_weapon_overlay: Option<(u64,u64,Vec<Value>)>=None;
+    let mut sent_weapon_overlay: Option<(u64,u64,Vec<SquadLifetime>)>=None;
     let mut shooting_menu=false;
     let mut shooting_focus=1_u8;
     let mut hud_press:Option<HudAction>=None;
@@ -4695,11 +4714,10 @@ pub fn connect_remote_with_trust(
         // Snapshot-scoped UI identity. Keep only selected lifetimes, not a
         // duplicate roster or any remote simulation state.
         let previous_snapshot=peer.metrics.snapshots;
-        let previously_selected: HashMap<i64, (i64,u64)> =
+        let previously_selected: HashMap<_, _> =
             peer.state.as_ref().map(|state|
-                selected.iter().filter_map(|&id|
-                    selected_squad_lifetime(state,id).map(|owner|(id,owner))
-                ).collect()
+                PeerClient::selected_owners(state, &selected).into_iter()
+                    .map(|owner| (owner.squad_id, owner)).collect()
             ).unwrap_or_default();
         // Reset the old view BEFORE reading the new connection's first
         // welcome/snapshot. Otherwise a fast host can deliver a valid first
