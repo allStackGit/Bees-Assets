@@ -6490,29 +6490,46 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             )
             return trajectory, buffer
 
+        def still_current(trajectory, cohorts):
+            current_lag = getattr(trajectory, "current_lag", None)
+            if not callable(current_lag):
+                return True
+            # All members of a versioned upload cohort have identical
+            # broker freshness. Query once per cohort immediately before
+            # its batched value inference, never cache across batches.
+            versions = getattr(trajectory, "policy_versions", None)
+            if versions is None:
+                valid = current_lag() is not None
+            else:
+                identity = (
+                    id(trajectory.broker), tuple(sorted(versions.items())),
+                    trajectory.control_epoch, trajectory.learning_team_epoch,
+                )
+                if identity not in cohorts:
+                    cohorts[identity] = current_lag() is not None
+                valid = cohorts[identity]
+            if not valid:
+                trajectory.mark_discarded()
+            return valid
+
         def flush_pending():
             nonlocal pending
             nonlocal pending_experiences
             if not pending:
                 return
-            _process_prepared_poca_trajectory_batch(
-                trainer,
-                [record[0] for record in pending],
-                [record[1] for record in pending],
-            )
+            cohorts = {}
+            current = [record for record in pending if still_current(record[0], cohorts)]
+            if current:
+                _process_prepared_poca_trajectory_batch(
+                    trainer,
+                    [record[0] for record in current],
+                    [record[1] for record in current],
+                )
             pending = []
             pending_experiences = 0
 
         while staged and not trainer._is_ready_update():
             trajectory, buffer = staged[0]
-            # A staged WAN trajectory may have waited through an async PPO
-            # update after its initial broker admission. Recheck the published
-            # generation before preparing it for the next update.
-            current_lag = getattr(trajectory, "current_lag", None)
-            if callable(current_lag) and current_lag() is None:
-                remove_staged()
-                trajectory.mark_discarded()
-                continue
             trajectory_experiences = len(trajectory.steps)
             boundary = next_bookkeeping_boundary()
 
@@ -6527,6 +6544,14 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 flush_pending()
                 continue
 
+            if (
+                pending
+                and pending_experiences + trajectory_experiences
+                > POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES
+            ):
+                flush_pending()
+                continue
+
             trajectory, buffer = remove_staged()
             if (
                 not pending
@@ -6534,20 +6559,15 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 and trainer.get_step != 0
                 and trainer.get_step + trajectory_experiences >= boundary
             ):
-                original_poca_process_trajectory(trainer, trajectory)
+                if still_current(trajectory, {}):
+                    original_poca_process_trajectory(trainer, trajectory)
                 continue
 
             if not trajectory.steps:
                 flush_pending()
-                original_poca_process_trajectory(trainer, trajectory)
+                if still_current(trajectory, {}):
+                    original_poca_process_trajectory(trainer, trajectory)
                 continue
-
-            if (
-                pending
-                and pending_experiences + trajectory_experiences
-                > POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES
-            ):
-                flush_pending()
 
             pending.append((trajectory, buffer))
             pending_experiences += trajectory_experiences
