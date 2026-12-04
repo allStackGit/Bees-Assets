@@ -10,6 +10,7 @@ class DeviceExchange:
     def __init__(self):
         self.storage = {}
         self.layouts = {}
+        self.views = {}
         self.dirty = set()
         self.transferred_bytes = 0
         self.skipped_bytes = 0
@@ -21,6 +22,7 @@ class DeviceExchange:
         self.dirty.clear()
 
     def clear(self):
+        self.views.clear()
         self.storage.clear()
         self.invalidate()
 
@@ -35,8 +37,11 @@ class DeviceExchange:
 
         Copy changed trainable parameters from the authoritative model.
         Refresh all buffers and nontrainable state, including normalization.
-        Keep individual leaf tensors so an unused parameter has no gradient
-        instead of a zero gradient. Invalidation handles non-Adam mutations.
+        Keep stable individual leaf tensors while the physical layout is
+        unchanged. Reset their gradients before each new forward: an unused
+        parameter must have no gradient, not a zero gradient. The caller
+        must complete backward/reduction before reusing the storage.
+        Invalidation handles non-Adam mutations without changing addresses.
         """
         import torch
 
@@ -57,15 +62,21 @@ class DeviceExchange:
             # Include identities and versions: the explicit Adam dirty set
             # covers fused updates; versions additionally detect ordinary
             # in-place changes. Retain no references to obsolete parameters.
-            layout = tuple((name,id(value),tuple(value.shape),parameter)
+            layout = tuple((name,id(value),tuple(value.shape),parameter,
+                            value.requires_grad)
                            for name,value,parameter in entries)
             versions = tuple(None if torch.is_inference(value) else value._version
                              for _,value,_ in entries)
             previous = self.layouts.get(key)
             with torch.no_grad():
                 if target is None or target.numel() < length:
-                    target = torch.empty(length,device=device,dtype=dtype)
+                    # Value/bootstrap calls may run inside inference_mode.
+                    # Persistent replica storage must remain a normal tensor
+                    # so a subsequent PPO forward can use autograd.
+                    with torch.inference_mode(False):
+                        target = torch.empty(length,device=device,dtype=dtype)
                     self.storage[key] = target
+                    self.views.pop(key, None)
                     previous = None
                 same_layout = previous is not None and previous[0]==layout
                 changed = []
@@ -99,14 +110,24 @@ class DeviceExchange:
                 self.skipped_bytes += (length-copied)*item_size
                 self.layouts[key] = (layout,versions)
                 self.dirty.difference_update(id(value) for _,value,_ in entries)
-            offset = 0
-            for name, value, parameter in entries:
-                end = offset + value.numel()
-                replica = target[offset:end].view(value.shape).detach()
-                offset = end
-                if training and parameter and value.requires_grad:
-                    replica.requires_grad_(True)
-                    pairs.append((value, replica))
+            cached = self.views.get(key)
+            if cached is None or cached[0] != layout:
+                views = []
+                offset = 0
+                with torch.inference_mode(False), torch.no_grad():
+                    for _, value, parameter in entries:
+                        end = offset + value.numel()
+                        replica = target[offset:end].view(value.shape).detach()
+                        offset = end
+                        if parameter and value.requires_grad:
+                            replica.requires_grad_(True)
+                        views.append(replica)
+                cached = self.views[key] = (layout, tuple(views))
+            for (name, value, parameter), replica in zip(entries, cached[1]):
+                if parameter and value.requires_grad:
+                    replica.grad = None
+                    if training:
+                        pairs.append((value, replica))
                 state[name] = replica
         return state, pairs
 
@@ -141,6 +162,10 @@ class DeviceExchange:
                 # rather than dispatching one addition per parameter.
                 if accumulated:
                     torch._foreach_add_(accumulated, contributions)
+            # Persistent leaf objects must not retain the secondary gradient
+            # storage after its coalesced contribution has been transferred.
+            for _, replica in pairs:
+                replica.grad = None
 
 
 def secondary_row_count(groupmate_counts, share):
