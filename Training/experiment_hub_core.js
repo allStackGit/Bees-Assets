@@ -673,7 +673,7 @@ function validateBeesNativeDefinition(projectId,parameters,resources=null) {
         'environment_args','worker_sha256','trainer_sha256','runtime_version',
         'evaluation_profile','evaluation_matches','evaluation_seed','evaluation_definition','batch_inference','checkpoint_interval',
         'wan_actors','wan_key_fingerprint','worker_payload_sha256',
-        'wan_release_sha256','local_collectors','inference_device','max_policy_lag','auto_envs','wan_actor_slots']);
+        'wan_release_sha256','local_collectors','inference_device','max_policy_lag','auto_envs','wan_actor_slots','wan_actor_capacity']);
     if(!object(parameters)||Object.keys(parameters).some(key=>!keys.has(key))||
         !SHA256.test(String(parameters.worker_sha256||''))||
         !SHA256.test(String(parameters.worker_payload_sha256||''))||
@@ -703,9 +703,11 @@ function validateBeesNativeDefinition(projectId,parameters,resources=null) {
         throw Error('Bees collectors need automatic (-1), inline (0) or 1–8 isolated actors, at most 64 environments per actor, valid inference placement and policy lag 1–32.');
     const actors=parameters.wan_actors??0;
     const slots=parameters.wan_actor_slots??actors;
+    const capacity=parameters.wan_actor_capacity??slots;
     if(!Number.isSafeInteger(actors)||actors<0||actors>64||
         !Number.isSafeInteger(slots)||slots<actors||slots>64||(!actors&&slots!==0)||
-        slots+Math.max(0,local)>72||
+        !Number.isSafeInteger(capacity)||capacity<slots||capacity>64||(!actors&&capacity!==0)||
+        capacity+Math.max(0,local)>72||
         actors>0&&(!SHA256.test(String(parameters.wan_key_fingerprint||''))||
             !SHA256.test(String(parameters.worker_payload_sha256||''))||
             !SHA256.test(String(parameters.wan_release_sha256||'')))||
@@ -7870,8 +7872,16 @@ class ExperimentHub {
             processCounts[choice]++;
             processSlots++;
         }
+        // Keep startup readiness distinct from the logical slot ceiling.
+        // Adaptive machines may later change their process population within
+        // the existing CPU lease, without renegotiating learner worker IDs.
+        const actorCapacity=Math.min(64,processCounts.reduce((sum,count,index)=>{
+            const actor=value.actors[index];
+            return sum+(actor.auto_envs===true?
+                Math.max(count,Math.min(8,resourceRequest(actor.resources).cpus)):count);
+        },0));
         const learner=this.queueIn(next,value.learner,{
-            ...learnerOverrides,wan_actor_slots:processSlots,
+            ...learnerOverrides,wan_actor_slots:processSlots,wan_actor_capacity:actorCapacity,
         },false,true);
         if(learner.project_id!=='bees_native'||learner.status!=='waiting_adapter'||
             learner.frozen_parameters.wan_actors!==value.actors.length)
