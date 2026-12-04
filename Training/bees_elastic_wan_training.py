@@ -844,9 +844,11 @@ class ElasticWanBroker(base.WanActorBroker):
                     break
                 self._condition.wait(remaining)
             active = self._active_snapshot_locked()
+            self._expire_capacity_trial_locked()
             return {
                 "session_id": self.session_id,
                 "policy_epoch": self._policy_epoch,
+                "capacity_trial_active": self._capacity_trial is not None,
                 "policy_cycle": self._policy_cycle,
                 "learning_team": self._learning_team_id,
                 "learning_team_epoch": self._learning_team_epoch,
