@@ -8182,22 +8182,17 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 dim=1,
             )
             if tuple(self.action_spec.discrete_branches) == BEES_DISCRETE_BRANCHES:
-                # Batch the five identical binary branches into one comparison
-                # rather than launching five one-hot scatter kernels. Inputs
-                # are discrete action IDs validated by the collector contract.
-                fire = torch.stack([
-                    torch.stack([a.discrete_list[i].reshape(batch_size)
-                                 for i in range(BEES_WEAPON_SLOTS)], dim=1)
-                    for a in actions
-                ], dim=1)
-                fire = (fire.unsqueeze(-1) == torch.arange(2, device=fire.device))
-                special = torch.stack([a.discrete_list[-1].reshape(batch_size)
-                                       for a in actions], dim=1)
-                special = special.unsqueeze(-1) == torch.arange(5, device=special.device)
+                # One stack and two one-hot operations irrespective of
+                # fleet size. Preserve the vendor's invalid-index checks.
+                discrete = torch.stack([
+                    branch.reshape(batch_size)
+                    for action in actions for branch in action.discrete_list
+                ], dim=1).reshape(batch_size, len(actions), len(BEES_DISCRETE_BRANCHES)).long()
+                fire = torch.nn.functional.one_hot(discrete[:, :, :-1], 2).flatten(start_dim=2)
+                special = torch.nn.functional.one_hot(discrete[:, :, -1], 5)
                 flat_actions = torch.cat((
                     continuous_actions,
-                    fire.flatten(start_dim=2).to(continuous_actions.dtype),
-                    special.to(continuous_actions.dtype),
+                    torch.cat((fire, special), dim=2).to(continuous_actions.dtype),
                 ), dim=2)
             else:
                 discrete_one_hot = []
@@ -11292,6 +11287,24 @@ def install_continuous_sigma_guard(
             self.log_sigma.clamp_(max=max_log_sigma)
         return original_forward(self, inputs)
 
+    def projected_std(distributions, mean):
+        # The Bees shared action head can project all means in two GEMMs.
+        # Keep the same in-place unconditional parameter projection and
+        # broadcast semantics as guarded_forward; conditional sigma stays
+        # on the vendor path. No change to checkpoint parameters.
+        if any(type(dist) is not GaussianDistribution or dist.conditional_sigma
+               for dist in distributions):
+            raise ValueError("Packed Gaussian means require unconditional sigma.")
+        movement, aim, communication = distributions
+        with torch.no_grad():
+            for dist in distributions:
+                dist.log_sigma.clamp_(max=max_log_sigma)
+        sigma = torch.cat((movement.log_sigma,
+                           aim.log_sigma.repeat(1, BEES_WEAPON_SLOTS),
+                           communication.log_sigma), dim=1)
+        return torch.exp(mean * 0 + sigma)
+
+    guarded_forward._bees_projected_std = projected_std
     GaussianDistribution.forward = guarded_forward
     _ORIGINAL_GAUSSIAN_FORWARD = original_forward
     return original_forward
