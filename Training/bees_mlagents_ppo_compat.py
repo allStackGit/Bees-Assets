@@ -3896,15 +3896,27 @@ def _poca_residual_attention(module, inp, mask):
     head_size = module.attention.head_size
     norm = F.layer_norm(inp, (embedding,), eps=1e-5)
     qkv = F.linear(norm, *packed).reshape(batch, width, 3, heads, head_size)
-    q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)
-    # Retain the pinned vendor's numerical key transform. Its in-place
-    # export workaround cannot operate on an unbound projection view.
-    k = (k - 1.0) + 1.0
-    scores = torch.matmul(q, k.transpose(-2, -1))
-    blocked = mask[:, None, None, :]
-    scores = (1.0 - blocked) * scores / math.sqrt(embedding) + blocked * module.attention.NEG_INF
-    weights = torch.softmax(scores, dim=-1)
-    output = torch.matmul(weights, v).transpose(1, 2).reshape(batch, width, embedding)
+    if width == 1:
+        # Softmax over one finite score is exactly one. Still project Q/K:
+        # the combined linear backward writes zero gradients to their
+        # parameter slices, preserving Adam momentum/participation.
+        output = qkv[:, :, 2].reshape(batch, width, embedding)
+    else:
+        q, k, v = qkv.permute(2, 0, 3, 1, 4).contiguous().unbind(0)
+        # Retain the pinned vendor's numerical key transform. Its in-place
+        # export workaround cannot operate on an unbound projection view.
+        k = (k - 1.0) + 1.0
+        # Explicit contiguous head layout avoids separate implicit copies
+        # when matmul flattens the batch and head dimensions.
+        q = q.reshape(batch * heads, width, head_size)
+        k = k.reshape(batch * heads, width, head_size)
+        v = v.reshape(batch * heads, width, head_size)
+        scores = torch.bmm(q, k.transpose(1, 2)).reshape(batch, heads, width, width)
+        blocked = mask[:, None, None, :]
+        scores = (1.0 - blocked) * scores / math.sqrt(embedding) + blocked * module.attention.NEG_INF
+        weights = torch.softmax(scores, dim=-1).reshape(batch * heads, width, width)
+        output = torch.bmm(weights, v).reshape(batch, heads, width, head_size)
+        output = output.transpose(1, 2).reshape(batch, width, embedding)
     output = F.layer_norm(module.fc_out(output) + norm, (embedding,), eps=1e-5)
     present = 1.0 - mask
     return (output * present.unsqueeze(-1)).sum(dim=1) / (
