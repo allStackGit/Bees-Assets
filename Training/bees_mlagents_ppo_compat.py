@@ -5770,8 +5770,23 @@ def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, 
     )
     if state.get("graph") is not None:
         if state["signature"] != signature:
-            _poca_release_dual_graphs(optimizer, device)
-            states[device.index] = {"disabled": True}
+            # One graph per shard, for the lifetime of this frozen update.
+            # A different minibatch shape is not a reason to discard a
+            # reusable capture. The eager path resets and computes its own
+            # gradients. Secondary memory admission already includes the
+            # live graph allocations; on the primary, conservatively check
+            # remaining physical headroom before retaining the private pool.
+            if device.index == 0:
+                shape = _poca_workspace_shape({
+                    "groupmate_counts": counts, "slot_limits": live["slot_limits"],
+                }, live["args"][0][0].shape[0])
+                free, total = torch.cuda.mem_get_info(device.index)
+                reserve, comparable = _poca_workspace_reserve(
+                    getattr(optimizer, "_bees_single_device_workspace", None), shape, total
+                )
+                if not comparable or free < reserve:
+                    _poca_release_dual_graphs(optimizer, device)
+                    states[device.index] = {"disabled": True}
             return None
         _poca_copy_full_cuda_graph_inputs(state["inputs"], leaves)
         # Both the ordinary zero_grad and replica refresh clear .grad
@@ -6109,6 +6124,9 @@ def _poca_dual_device_forward(
                             optimizer, device, live, tensors, module, counts, execute
                         )
                     else:
+                        # A plan that cannot be safely bucketed remains
+                        # eager. Release its graph pool rather than assume
+                        # the workspace bound covers this unsupported plan.
                         _poca_release_dual_graphs(optimizer, device)
                         states = getattr(optimizer, "_bees_dual_graphs", None)
                         if states is None:
@@ -6166,9 +6184,9 @@ def _poca_dual_device_forward(
         )
         if executor is None or graph_setup_possible:
             # Only discovery/warmup/capture require serialized submissions.
-            # A captured graph either replays or retires on a mismatch; it
-            # cannot recapture in this invocation. Once both shards are
-            # captured or disabled, submit their work independently.
+            # A captured graph either replays or runs eager on a mismatch;
+            # it cannot recapture in this invocation. Once both shards
+            # are captured or disabled, submit their work independently.
             right = run(split, size, secondary, True, replica, state)
             left = run(0, split, primary, False)
         else:
