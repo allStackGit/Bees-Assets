@@ -21,6 +21,9 @@ _last_step_sample = 0.0
 _update_count = 0
 _update_seconds = 0.0
 _minibatches = 0
+_update_phases = {"cpu_preparation_seconds": 0.0,
+                  "gpu_wait_seconds": 0.0,
+                  "gpu_phase_seconds": 0.0}
 # One immutable snapshot for the controller thread and async optimizer.
 _completed_ppo = (0, 0, 0)
 _failed = False
@@ -83,13 +86,22 @@ def completed_ppo_work() -> dict:
 
 
 def publish_ppo_update(seconds: float, materialize_seconds: float,
-                       minibatches: int, experiences: int) -> None:
+                       minibatches: int, experiences: int, *,
+                       cpu_preparation_seconds=None, gpu_wait_seconds=None,
+                       gpu_phase_seconds=None) -> None:
     global _update_count, _update_seconds, _minibatches, _completed_ppo
     if (not math.isfinite(seconds) or seconds <= 0 or
             not math.isfinite(materialize_seconds) or materialize_seconds < 0 or
             type(minibatches) is not int or minibatches < 1 or
             type(experiences) is not int or experiences < 1):
         return
+    phases = {"cpu_preparation_seconds": cpu_preparation_seconds,
+              "gpu_wait_seconds": gpu_wait_seconds,
+              "gpu_phase_seconds": gpu_phase_seconds}
+    phases = {key: value for key, value in phases.items()
+              if value is not None and math.isfinite(value) and value >= 0}
+    for key, value in phases.items():
+        _update_phases[key] += value
     _update_count += 1
     _update_seconds += seconds
     _minibatches += minibatches
@@ -102,6 +114,7 @@ def publish_ppo_update(seconds: float, materialize_seconds: float,
         "total_minibatches": _minibatches, "update_seconds": seconds,
         "materialize_seconds": materialize_seconds,
         "minibatches": minibatches, "experiences": experiences,
+        **phases, **{"total_" + key: _update_phases[key] for key in phases},
     }, completed_ns / 1e9)
 
 
