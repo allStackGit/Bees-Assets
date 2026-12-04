@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import queue
@@ -14,6 +15,7 @@ import bees_wan_actor_worker as worker
 
 
 WORKER_ENVS_TARGET_ENV = "BEES_TRAINING_WORKER_ENVS_FILE"
+MANAGED_ALLOCATION_ENV = "BEES_REMOTE_ALLOCATION_FILE"
 MAX_DYNAMIC_ENVS = 64
 WORKER_CLOSE_SECONDS = 10.0
 
@@ -59,28 +61,99 @@ class ElasticActorSession(worker.ActorSession):
         self._parallel_supply = self.session.get("parallel_supply_discovery") is True
         self._supply_group = os.environ.get("BEES_REMOTE_SUPPLY_GROUP")
         self._supply_group_size = int(os.environ.get("BEES_REMOTE_GROUP_SIZE", "1"))
+        allocation_path = os.environ.get(MANAGED_ALLOCATION_ENV, "").strip()
+        self._allocation_path = Path(allocation_path) if allocation_path else None
+        self._allocation = self._read_managed_allocation() if self._allocation_path else None
+        if self._allocation_path is not None and self._allocation is None:
+            raise RuntimeError("Managed actor allocation is unavailable at startup.")
+        if self._allocation is not None:
+            self._supply_group_size = self._allocation["group_size"]
+            if self.env_count > self._allocation["env_limit"]:
+                raise ValueError("Initial actor population exceeds its managed allocation.")
         if ram and self._env_target_path is not None:
             limit = int(ram) * 1048576
             if limit <= 0:
                 raise ValueError("Invalid remote adaptive RAM lease.")
-            self._remote_capacity = {
-                "limit": limit, "next_poll": 0.0, "retry_at": 0.0,
-                "granted": False, "sample": None, "best_rate": None,
-                "best_count": int(self.env_count), "direction": 1,
-                "start_count": int(self.env_count), "deadline": 0.0,
-                "memory": {}, "memory_bytes": None, "peak_memory": 0,
-                "other_topology": None, "completion_seen": None,"rates":{},
-                "local_discovery": self._parallel_supply or not self._group_capacity,
-                "supply_granted": False, "supply_started": None,
-                "local_sample": None, "local_rates": {},
-                "local_direction": 1, "local_deadline": time.monotonic()+15,
-                "local_pressure": None, "local_reason": "initial worker calibration",
-                "local_selected_rate": None, "local_selected_count": None,
-                "local_axis": None, "local_choices": {},
-                "local_pass": 0, "cpu_profiles": None, "cpu_profile_index": 0,
-                "global_axis_index":0,"global_best":None,
-            }
+            self._remote_capacity = self._new_remote_capacity(limit)
             self._active_upload_workers=1
+
+
+    def _new_remote_capacity(self, limit):
+        return {
+            "limit": limit, "next_poll": 0.0, "retry_at": 0.0,
+            "granted": False, "sample": None, "best_rate": None,
+            "best_count": int(self.env_count), "direction": 1,
+            "start_count": int(self.env_count), "deadline": 0.0,
+            "memory": {}, "memory_bytes": None, "peak_memory": 0,
+            "other_topology": None, "completion_seen": None,"rates":{},
+            "local_discovery": self._parallel_supply or not self._group_capacity,
+            "supply_granted": False, "supply_started": None,
+            "local_sample": None, "local_rates": {},
+            "local_direction": 1, "local_deadline": time.monotonic()+15,
+            "local_pressure": None, "local_reason": "initial worker calibration",
+            "local_selected_rate": None, "local_selected_count": None,
+            "local_axis": None, "local_choices": {},
+            "local_pass": 0, "cpu_profiles": None, "cpu_profile_index": 0,
+            "global_axis_index":0,"global_best":None,
+        }
+
+    @property
+    def _allocation_env_limit(self):
+        return self.max_envs if self._allocation is None else self._allocation["env_limit"]
+
+    @property
+    def _allocation_upload_limit(self):
+        return min(self.upload_workers, self._effective_actor_cpus or self.upload_workers)
+
+    def _read_managed_allocation(self):
+        try:
+            value = json.loads(self._allocation_path.read_text(encoding="ascii"))
+        except OSError:
+            return None
+        if (not isinstance(value, dict)
+                or set(value) != {"revision", "env_limit", "cpus", "group_size", "paused"}
+                or type(value["revision"]) is not int or value["revision"] < 0
+                or type(value["env_limit"]) is not int or not 1 <= value["env_limit"] <= self.max_envs
+                or type(value["cpus"]) is not int or value["cpus"] < 1
+                or type(value["group_size"]) is not int or not 1 <= value["group_size"] <= 8
+                or type(value["paused"]) is not bool):
+            raise ValueError("Invalid managed actor allocation.")
+        return value
+
+    def _refresh_managed_allocation(self):
+        """Watcher owns allocation changes and resets incompatible trial evidence.
+
+        The physical port reservation is immutable; only the logical ceiling,
+        Torch budget and upload-lane budget change. The rollout thread applies
+        its inference target and retires excess Unity workers normally.
+        """
+        if self._allocation_path is None:
+            return
+        value = self._read_managed_allocation()
+        if value is None or value == self._allocation:
+            return
+        if value["revision"] <= self._allocation["revision"]:
+            raise ValueError("Managed actor allocation revision did not advance.")
+        previous = self._remote_capacity
+        if previous is not None:
+            if previous["supply_granted"]:
+                self.client.capacity_trial(self.session_id, "supply-release")
+            if previous["granted"]:
+                self.client.capacity_trial(self.session_id, "release")
+        # Preserve the actor's current target where possible; never restore
+        # an earlier, larger target just because its ceiling later grows.
+        desired = self._desired_env_count()
+        worker.atomic_write_text(
+            self._env_target_path, str(min(desired, value["env_limit"])) + "\n", encoding="ascii")
+        self._effective_actor_cpus = value["cpus"]
+        self._active_upload_workers = min(self._active_upload_workers, self._allocation_upload_limit)
+        if self._requested_inference_threads is not None:
+            self._requested_inference_threads = min(self._requested_inference_threads, value["cpus"])
+        self._supply_group_size = value["group_size"]
+        self._allocation = value
+        if previous is not None:
+            self._remote_capacity = self._new_remote_capacity(previous["limit"])
+        self._write_throughput_metrics(force=True)
 
     def start(self) -> None:
         super().start()
@@ -106,6 +179,10 @@ class ElasticActorSession(worker.ActorSession):
             "resize_in_progress": bool(self._pending_scale_up is not None or
                 self._pending_retirement is not None or self._downscale_registration_pending),
         }
+        if self._allocation is not None:
+            payload["allocation_revision"] = self._allocation["revision"]
+            payload["allocation_env_limit"] = self._allocation["env_limit"]
+            payload["allocation_paused"] = self._allocation["paused"]
         if self.policy_cycle >= 0:
             payload["policy_cycle"] = int(self.policy_cycle)
         if self.learner_step >= 0:
@@ -181,7 +258,7 @@ class ElasticActorSession(worker.ActorSession):
             # antivirus, or indexing handles. Missing/unreadable for one reconciliation
             # tick therefore means "keep the current capacity and retry", not "kill the
             # WAN actor session". Malformed content below remains a hard error.
-            return int(self.env_count)
+            return min(int(self.env_count), self._allocation_env_limit)
         try:
             value = int(raw)
         except ValueError as exc:
@@ -190,7 +267,7 @@ class ElasticActorSession(worker.ActorSession):
             raise RuntimeError(
                 f"live worker env target must be in 1-{self.max_envs}, got {value}"
             )
-        return value
+        return min(value, self._allocation_env_limit)
 
     def _register_current_capacity(self) -> bool:
         if not self._behavior_specs:
@@ -439,7 +516,7 @@ class ElasticActorSession(worker.ActorSession):
 
         manager = self.manager
         local_worker_id = len(manager.env_workers)
-        if local_worker_id >= self.max_envs:
+        if local_worker_id >= self._allocation_env_limit:
             return False
 
         previous_count = int(self.env_count)
@@ -1072,7 +1149,7 @@ class ElasticActorSession(worker.ActorSession):
                 axes.append("cpu_profile")
             axes.append("inference_threads")
         axes.append("environments")
-        if self.upload_workers>1:
+        if self._allocation_upload_limit>1:
             axes.append("upload_lanes")
         axes.append("gather_window")
         if capacity["local_axis"] is None:
@@ -1088,7 +1165,7 @@ class ElasticActorSession(worker.ActorSession):
             # in every single-coordinate direction of an unsuitable start.
             room=int(max(0,min(0.75*limit-used,available-512*1048576))/
                      max(1,capacity.get("actor_memory_bytes",used)/max(1,desired)))
-            upper=min(self.max_envs,desired+room)
+            upper=min(self._allocation_env_limit,desired+room)
             populations={desired,max(1,upper//2),max(1,3*upper//4),upper}
             cpus=self._effective_actor_cpus
             thread_seeds={max(1,cpus//8),max(1,cpus//4)}
@@ -1243,7 +1320,7 @@ class ElasticActorSession(worker.ActorSession):
         if axis=="cpu_profile":
             upper=len(capacity["cpu_profiles"])-1
         elif axis=="environments":
-            upper=min(self.max_envs,desired+room)
+            upper=min(self._allocation_env_limit,desired+room)
             if vram>=0.90:
                 upper=desired
         elif axis=="inference_threads":
@@ -1251,10 +1328,10 @@ class ElasticActorSession(worker.ActorSession):
         elif axis=="gather_window":
             upper=len(worker.READY_GATHER_MICROSECONDS)-1 if self.env_count>1 else 0
         else:
-            upper=self.upload_workers
+            upper=self._allocation_upload_limit
         minimum=0 if axis=="gather_window" else 1
         if axis=="cpu_profile":
-            safe_envs=min(self.max_envs,desired+room)
+            safe_envs=min(self._allocation_env_limit,desired+room)
             candidate=next((index for index,(envs,_) in enumerate(capacity["cpu_profiles"])
                             if index not in rates and envs<=safe_envs),None)
         elif capacity["local_pass"]==0:
@@ -1274,9 +1351,11 @@ class ElasticActorSession(worker.ActorSession):
 
     def _adapt_remote_capacity(self, state: Mapping[str, Any]) -> None:
         """Independent supply discovery, then exclusive coupled throughput tuning."""
+        self._refresh_managed_allocation()
         capacity = self._remote_capacity
         if capacity is None:
             return
+        paused = self._allocation is not None and self._allocation["paused"]
         now = time.monotonic()
         if now < capacity["next_poll"]:
             return
@@ -1286,7 +1365,7 @@ class ElasticActorSession(worker.ActorSession):
         if (self.torch_device=="cpu" and self.torch_threads is None
                 and self._local_inference is None and (self._effective_actor_cpus or 1)>1):
             axes.append("inference_threads")
-        if self.upload_workers>1:
+        if self._allocation_upload_limit>1:
             axes.append("upload_lanes")
         axes.append("gather_window")
         index=capacity["global_axis_index"]%len(axes)
@@ -1298,7 +1377,7 @@ class ElasticActorSession(worker.ActorSession):
                     self._active_upload_workers)
 
         def target(count, reason):
-            count = max(1, min(self.max_envs, int(count)))
+            count = max(1, min(self._allocation_env_limit, int(count)))
             worker.atomic_write_text(self._env_target_path, str(count) + "\n", encoding="ascii")
             capacity.update(sample=None, completion_seen=None, peak_memory=0, deadline=now+30)
             print(f"[Bees remote capacity] envs={desired}->{count}: {reason}", flush=True)
@@ -1385,7 +1464,7 @@ class ElasticActorSession(worker.ActorSession):
                                     retry_at=now+30)
             return
         capacity["memory_bytes"] = used
-        if self._parallel_supply:
+        if self._parallel_supply and not paused:
             self._record_measured_supply_profile(state, capacity, stable, used, limit, vram)
         # Lease pressure always wins over trial ownership. A safety shrink
         # invalidates any other actor's measurement via the topology epoch.
@@ -1398,6 +1477,8 @@ class ElasticActorSession(worker.ActorSession):
                             retry_at=now+1800,releasing=True,rates={},
                             local_discovery=False,local_reason="RAM safety contraction",
                             local_sample=None,global_best=None)
+            return
+        if paused:
             return
         if capacity["local_discovery"]:
             if self._parallel_supply:
@@ -1528,7 +1609,7 @@ class ElasticActorSession(worker.ActorSession):
         capacity.update(best_rate=rates[best],global_best=best)
         if axis=="environments":
             capacity["best_count"]=best
-            upper=min(self.max_envs,desired+room)
+            upper=min(self._allocation_env_limit,desired+room)
             if vram>=0.90:
                 upper=desired
         elif axis=="inference_threads":
@@ -1536,7 +1617,7 @@ class ElasticActorSession(worker.ActorSession):
         elif axis=="gather_window":
             upper=len(worker.READY_GATHER_MICROSECONDS)-1 if desired>1 else 0
         else:
-            upper=self.upload_workers
+            upper=self._allocation_upload_limit
         minimum=0 if axis=="gather_window" else 1
         candidate,direction=next_population_probe(
             rates,allocation,minimum,upper,capacity["direction"])
