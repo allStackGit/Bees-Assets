@@ -7060,7 +7060,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         with learner_gpu_priority():
             lock_wait_seconds = time.perf_counter() - wait_started
             gpu_started = time.perf_counter()
-            completed_minibatches = _execute_poca_update(
+            completed_minibatches, cache_metrics = _execute_poca_update(
                 self, update_buffer, buffer_length, batch_size, update_started,
                 diagnostics_enabled, tensor_cache, materialize_seconds,
                 workload_profile, diagnostic_profile_seconds,
@@ -7072,7 +7072,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                            int(completed_minibatches), int(buffer_length),
                            cpu_preparation_seconds=cpu_preparation_seconds,
                            gpu_wait_seconds=lock_wait_seconds,
-                           gpu_phase_seconds=gpu_phase_seconds)
+                           gpu_phase_seconds=gpu_phase_seconds,
+                           cache_metrics=cache_metrics)
         return True
 
     def _execute_poca_update(
@@ -7705,15 +7706,30 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     flush=True,
                 )
 
+        peak_workspace = None
         if workspace_baseline is not None:
             # Cache tensors remain live until return, so peak minus the
             # post-promotion baseline measures extra optimizer workspace.
+            peak_workspace = max(0, int(torch.cuda.max_memory_allocated()) - workspace_baseline)
             self.optimizer._bees_workspace = {
                 **workspace_shape,
-                "peak_extra_bytes": max(0, int(torch.cuda.max_memory_allocated()) - workspace_baseline),
+                "peak_extra_bytes": peak_workspace,
             }
+        # Optional BC runs after the normal optimizer barrier. Even in a
+        # single-GPU job, completion must include its device work.
+        if self.optimizer.bc_module and default_device().type == "cuda":
+            torch.cuda.synchronize()
         update_buffer.reset_agent()
-        return completed_minibatches
+        return completed_minibatches, {
+            "fixed_cache_bytes": int(device_cache["bytes"]),
+            "gpu_fixed_cache_bytes": int(device_cache["bytes"]) if device_cache["storage"] == "cuda" else 0,
+            "group_cache_bytes": int(device_cache["group_bytes"]),
+            "gpu_group_cache_bytes": int(device_cache["group_bytes"]) if device_cache["group_storage"] == "cuda" else 0,
+            "peak_workspace_bytes": peak_workspace,
+            "gpu_cache_reserve_bytes": int(device_cache["reserve"]),
+            "device_cache_copy_seconds": float(device_cache["copy_seconds"]),
+            "group_cache_copy_seconds": float(device_cache["group_copy_seconds"]),
+        }
 
     def masked_forward(self, inputs, masks):
         dists = self._get_dists(inputs, masks)
