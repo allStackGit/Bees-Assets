@@ -25,8 +25,8 @@ SPEC.loader.exec_module(compat)
 class InactiveContinuousActionMaskTests(unittest.TestCase):
     def test_action_layout_matches_current_five_weapon_policy(self):
         self.assertEqual(compat.BEES_WEAPON_SLOTS, 5)
-        self.assertEqual(compat.BEES_CONTINUOUS_ACTIONS, 16)
-        self.assertEqual(compat.BEES_DISCRETE_BRANCHES, (2,) * 5 + (5,))
+        self.assertEqual(compat.BEES_CONTINUOUS_ACTIONS, 11)
+        self.assertEqual(compat.BEES_DISCRETE_BRANCHES, (2,) * 10 + (5,))
 
     def tearDown(self):
         compat.restore_inactive_continuous_action_masking()
@@ -39,7 +39,7 @@ class InactiveContinuousActionMaskTests(unittest.TestCase):
             discrete_size=len(compat.BEES_DISCRETE_BRANCHES),
         )
 
-    def test_existing_weapon_fire_masks_select_matching_aim_pairs(self):
+    def test_existing_weapon_change_masks_select_matching_angles(self):
         from mlagents.torch_utils import torch
 
         action_spec = self._bees_action_spec()
@@ -48,8 +48,10 @@ class InactiveContinuousActionMaskTests(unittest.TestCase):
         # Sample 0 has one turret. Sample 1 has four turrets.
         for slot in range(1, compat.BEES_WEAPON_SLOTS):
             masks[0, slot * 2 + 1] = 0.0
+            masks[0, (compat.BEES_AIM_CHANGE_BRANCH_START + slot) * 2 + 1] = 0.0
         for slot in range(4, compat.BEES_WEAPON_SLOTS):
             masks[1, slot * 2 + 1] = 0.0
+            masks[1, (compat.BEES_AIM_CHANGE_BRANCH_START + slot) * 2 + 1] = 0.0
 
         reference = torch.ones((2, compat.BEES_CONTINUOUS_ACTIONS))
         activity = compat._build_bees_continuous_activity_mask(
@@ -59,14 +61,14 @@ class InactiveContinuousActionMaskTests(unittest.TestCase):
         )
 
         self.assertIsNotNone(activity)
-        self.assertEqual(float(activity[0].sum().item()), 8.0)
-        self.assertEqual(float(activity[1].sum().item()), 14.0)
+        self.assertEqual(float(activity[0].sum().item()), 7.0)
+        self.assertEqual(float(activity[1].sum().item()), 10.0)
         self.assertTrue(torch.all(activity[:, :2] == 1.0))
-        self.assertTrue(torch.all(activity[0, 2:4] == 1.0))
-        self.assertTrue(torch.all(activity[0, 4:12] == 0.0))
-        self.assertTrue(torch.all(activity[1, 2:10] == 1.0))
-        self.assertTrue(torch.all(activity[1, 10:12] == 0.0))
-        self.assertTrue(torch.all(activity[:, 12:16] == 1.0))
+        self.assertTrue(torch.all(activity[0, 2:3] == 1.0))
+        self.assertTrue(torch.all(activity[0, 3:7] == 0.0))
+        self.assertTrue(torch.all(activity[1, 2:6] == 1.0))
+        self.assertTrue(torch.all(activity[1, 6:7] == 0.0))
+        self.assertTrue(torch.all(activity[:, 7:11] == 1.0))
 
     def test_policy_dimension_mask_excludes_missing_aim_and_fire_actions(self):
         from mlagents.torch_utils import torch
@@ -77,8 +79,10 @@ class InactiveContinuousActionMaskTests(unittest.TestCase):
         # Sample 0 has one turret; sample 1 has four.
         for slot in range(1, compat.BEES_WEAPON_SLOTS):
             masks[0, slot * 2 + 1] = 0.0
+            masks[0, (compat.BEES_AIM_CHANGE_BRANCH_START + slot) * 2 + 1] = 0.0
         for slot in range(4, compat.BEES_WEAPON_SLOTS):
             masks[1, slot * 2 + 1] = 0.0
+            masks[1, (compat.BEES_AIM_CHANGE_BRANCH_START + slot) * 2 + 1] = 0.0
 
         dimension_mask = compat._build_bees_policy_dimension_mask(
             action_spec,
@@ -92,14 +96,24 @@ class InactiveContinuousActionMaskTests(unittest.TestCase):
         discrete = dimension_mask[:, compat.BEES_CONTINUOUS_ACTIONS :]
         self.assertTrue(torch.equal(
             discrete[0],
-            torch.tensor([1.0, 0.0, 0.0, 0.0, 0.0, 1.0]),
+            torch.tensor([1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.]),
         ))
         self.assertTrue(torch.equal(
             discrete[1],
-            torch.tensor([1.0, 1.0, 1.0, 1.0, 0.0, 1.0]),
+            torch.tensor([1., 1., 1., 1., 0., 1., 1., 1., 1., 0., 1.]),
         ))
         self.assertEqual(float(dimension_mask[0].sum().item()), 10.0)
         self.assertEqual(float(dimension_mask[1].sum().item()), 19.0)
+
+    def test_retaining_aim_masks_only_the_angle_not_the_change_gate(self):
+        from mlagents.torch_utils import torch
+        action_spec = self._bees_action_spec()
+        masks = torch.ones((1, sum(compat.BEES_DISCRETE_BRANCHES)))
+        actions = torch.zeros((1, len(compat.BEES_DISCRETE_BRANCHES)))
+        actions[:, compat.BEES_AIM_CHANGE_BRANCH_START + 1] = 1
+        dims = compat._build_bees_policy_dimension_mask(action_spec, masks, discrete_actions=actions)
+        self.assertTrue(torch.equal(dims[0, 2:7], torch.tensor([0., 1., 0., 0., 0.])))
+        self.assertTrue(torch.all(dims[0, compat.BEES_CONTINUOUS_ACTIONS+compat.BEES_AIM_CHANGE_BRANCH_START:compat.BEES_CONTINUOUS_ACTIONS+compat.BEES_SPECIAL_BRANCH] == 1))
 
     def test_policy_dimension_mask_excludes_movement_for_immobile_ship(self):
         from mlagents.torch_utils import torch
@@ -169,7 +183,7 @@ class InactiveContinuousActionMaskTests(unittest.TestCase):
         )
 
         self.assertEqual(
-            float(dimension_mask[0, compat.BEES_CONTINUOUS_ACTIONS + compat.BEES_WEAPON_SLOTS].item()),
+            float(dimension_mask[0, compat.BEES_CONTINUOUS_ACTIONS + compat.BEES_SPECIAL_BRANCH].item()),
             0.0,
         )
 
@@ -181,7 +195,7 @@ class InactiveContinuousActionMaskTests(unittest.TestCase):
         discrete_actions = torch.zeros(
             (1, len(compat.BEES_DISCRETE_BRANCHES))
         )
-        discrete_actions[0, compat.BEES_WEAPON_SLOTS] = (
+        discrete_actions[0, compat.BEES_SPECIAL_BRANCH] = (
             compat.BEES_HEALING_SPECIAL_ACTION
         )
 
@@ -200,7 +214,7 @@ class InactiveContinuousActionMaskTests(unittest.TestCase):
         self.assertEqual(
             float(dimension_mask[
                 0,
-                compat.BEES_CONTINUOUS_ACTIONS + compat.BEES_WEAPON_SLOTS,
+                compat.BEES_CONTINUOUS_ACTIONS + compat.BEES_SPECIAL_BRANCH,
             ].item()),
             1.0,
         )
@@ -352,7 +366,8 @@ class BehavioralCloningWeaponMaskTests(unittest.TestCase):
         active_changed = SimpleNamespace(
             continuous_tensor=baseline_actions.continuous_tensor.clone()
         )
-        active_changed.continuous_tensor[0, 4] = 10.0
+        expert.discrete_tensor[:, compat.BEES_AIM_CHANGE_BRANCH_START:compat.BEES_SPECIAL_BRANCH] = 1
+        active_changed.continuous_tensor[0, 3] = 1.5
 
         baseline = compat._bees_masked_behavioral_cloning_loss(
             policy, baseline_actions, log_probs, expert, activity
@@ -436,7 +451,7 @@ class BehavioralCloningWeaponMaskTests(unittest.TestCase):
             (1, len(compat.BEES_DISCRETE_BRANCHES)),
             dtype=torch.long,
         )
-        expert_discrete[0, compat.BEES_WEAPON_SLOTS] = (
+        expert_discrete[0, compat.BEES_SPECIAL_BRANCH] = (
             compat.BEES_HEALING_SPECIAL_ACTION
         )
         expert = SimpleNamespace(
@@ -571,7 +586,7 @@ class BehavioralCloningWeaponMaskTests(unittest.TestCase):
             (1, len(compat.BEES_DISCRETE_BRANCHES)),
             dtype=torch.long,
         )
-        expert_discrete[0, compat.BEES_WEAPON_SLOTS] = 1
+        expert_discrete[0, compat.BEES_SPECIAL_BRANCH] = 1
         expert = SimpleNamespace(
             continuous_tensor=torch.zeros((1, compat.BEES_CONTINUOUS_ACTIONS)),
             discrete_tensor=expert_discrete,

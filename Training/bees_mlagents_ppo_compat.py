@@ -619,6 +619,18 @@ def _masked_action_log_probs_and_entropy(action_model, actions, dists, masks,
             entropy_activity = torch.cat((entropy_activity[:, :start],
                                           entropy_activity[:, start:end] * p_change,
                                           entropy_activity[:, end:]), dim=1)
+            # Sample conditional precision from the existing bounded fixed-weight
+            # policy-lag probe, not from variation across unrelated decisions.
+            if getattr(_POCA_UPDATE_CACHE_STATE, 'policy_lag_probe', False):
+                with torch.no_grad():
+                    slots = (masks[:, 2*BEES_AIM_CHANGE_BRANCH_START+1:2*BEES_SPECIAL_BRANCH:2] > 0.5)
+                    variance = dist.aim.circular_variance()
+                    count = int(slots.sum().cpu())
+                    _POCA_UPDATE_CACHE_STATE.aim_probe = ({
+                        'aim_circular_variance': float(variance[slots].mean().cpu()),
+                        'aim_change_probability': float(p_change[slots].mean().cpu()),
+                        'aim_probe_slots': count,
+                    } if count else {})
         policy_dimension_mask = getattr(
             _POLICY_DIMENSION_MASK_STATE,
             "mask",
@@ -11253,7 +11265,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         if gradient_noise_probe is not None:
             # autograd.grad leaves .grad and optimizer state untouched.
             if getattr(_POCA_UPDATE_CACHE_STATE, 'policy_lag_probe', False):
-                sample = {}
+                sample = getattr(_POCA_UPDATE_CACHE_STATE, 'aim_probe', {})
+                _POCA_UPDATE_CACHE_STATE.aim_probe = {}
                 with torch.no_grad():
                     delta = log_probs.detach() - old_log_probs
                     mask = getattr(_POLICY_DIMENSION_MASK_STATE, 'mask', None)

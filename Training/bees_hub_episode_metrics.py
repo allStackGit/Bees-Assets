@@ -135,6 +135,9 @@ class EpisodeMetrics:
                 pair(aim, "intercept_error_sum_deg", "intercept_angle_samples", "intercept_error", "scalar")
                 pair(aim, "intercept_within_5deg", "intercept_angle_samples", "intercept_within_5")
                 pair(aim, "no_reachable_center_intercept", "intercept_range_samples", "no_reachable_intercept")
+                decisions = aim.get("policy_decisions")
+                if isinstance(decisions, dict):
+                    pair(decisions, "fresh_aim_samples", "requested_samples", "known_enemy_aim_change")
                 for field in ("first_fire_distance", "first_hit_distance"):
                     value = number(aim.get(field))
                     if value is not None:

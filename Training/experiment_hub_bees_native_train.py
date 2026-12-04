@@ -677,7 +677,7 @@ class EventProgress:
             for key,value in sample.items():
                 if not key.startswith("policy_lag_") or type(value) not in (int,float):
                     continue
-                unit=("ratio" if key.endswith("clip_fraction") else
+                unit=("ratio" if key.endswith(("clip_fraction","aim_circular_variance","aim_change_probability")) else
                       "scalar" if key.endswith(("sampled_kl","gradient_cosine")) else "count")
                 measurement=measured_metric(float(value),unit)
                 if measurement is not None:

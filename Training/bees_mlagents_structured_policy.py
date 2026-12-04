@@ -10,7 +10,7 @@ BeesRL1v1 model. Inside that model, Bees replaces ML-Agents' flat vector MLP wit
   explicit faction observation channel; and
 * the existing MA-POCA critic, without changing its configuration.
 
-The patch is deliberately limited to the exact Bees v26 observation/action shapes.
+The patch is deliberately limited to the exact Bees v27 observation/action shapes.
 All other ML-Agents behaviors retain the upstream implementation.
 """
 
@@ -2402,11 +2402,11 @@ class BeesStructuredNetworkBody(nn.Module):
             )
         if network_settings.memory is not None:
             raise UnityTrainerException(
-                "Bees structured actor is feed-forward; recurrent memory is not part of policy ABI v26."
+                "Bees structured actor is feed-forward; recurrent memory is not part of policy ABI v27."
             )
         if int(network_settings.hidden_units) != FACTION_TRUNK_SIZE:
             raise UnityTrainerException(
-                "Bees policy ABI v26 requires hidden_units=128."
+                "Bees policy ABI v27 requires hidden_units=128."
             )
 
         self._fallback = None
@@ -2539,6 +2539,9 @@ class BeesStructuredActionModel(_OriginalActionModel):
         deterministic: bool = False,
     ) -> None:
         if not _is_bees_action_spec(action_spec):
+            if (int(action_spec.continuous_size) == 16 and
+                    tuple(int(n) for n in action_spec.discrete_branches) == (2,) * 5 + (5,)):
+                raise UnityTrainerException("Bees v26 Cartesian action layout is incompatible with v27 circular aiming. Rebuild the Unity player and start a new checkpoint lineage.")
             super().__init__(
                 hidden_size,
                 action_spec,
