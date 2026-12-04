@@ -229,9 +229,40 @@ def run_group(args: Any) -> int:
         threads = sum(p[1] for p in baseline)
         lanes = sum(p[2] for p in baseline)
         gather = min(p[3] for p in baseline)
-        return [[envs[i], min(cpu_budget(i,count), max(1, threads//count+(i<threads%count))),
+        return [[envs[i],
+                 1 if args.torch_device.lower() == "cuda" else min(cpu_budget(i,count),
+                     args.torch_threads if args.torch_threads is not None else max(1, threads//count+(i<threads%count))),
                  min(args.upload_workers, cpu_budget(i,count), max(1, lanes//count+(i<lanes%count))),
                  gather] for i in range(count)]
+
+    def current_measurement(values):
+        if not values:
+            return None
+        sample = values[0].get("process_measurement")
+        if (not isinstance(sample, dict) or
+                not isinstance(sample.get("observed"), (float,int)) or
+                not 0 <= time.monotonic()-sample["observed"] <= 25 or
+                sample.get("allocation_revision") != values[0].get("allocation_revision")):
+            return None
+        expected = live_profiles(values)
+        if expected is None:
+            return None
+        observed = {key: [envs, profile[0], profile[1], profile[2]]
+                    for key, envs, _, profile in sample.get("members", [])}
+        # The learner must have acknowledged every child's actual execution
+        # profile; an asynchronous local metrics file alone is not sufficient.
+        for value, (envs, threads, lanes, gather) in zip(values, expected):
+            if observed.get(str(value.get("actor_id"))) != [
+                    envs, threads, lanes, worker.READY_GATHER_MICROSECONDS[gather]]:
+                return None
+        return sample
+
+    def probe_has_lock(value):
+        sample = value.get("process_measurement")
+        return (value.get("process_probe_granted") is True and isinstance(sample, dict)
+                and sample.get("exclusive") is True
+                and isinstance(sample.get("observed"), (int,float))
+                and 0 <= time.monotonic()-sample["observed"] <= 25)
 
     def probe_window(p, sample, count):
         """Measure nonoverlapping completed optimizer work on the broker clock."""
@@ -250,10 +281,17 @@ def run_group(args: Any) -> int:
         if (old is None or old["signature"] != signature
                 or sample["clock"] < old["last_clock"]
                 or sample["clock"]-old["last_clock"] > 35*10**9):
-            p["window"] = {"signature": signature, "sample": sample, "last_clock": sample["clock"]}
+            p["window"] = {"signature": signature, "settled_clock": sample["clock"],
+                           "sample": None, "last_clock": sample["clock"]}
             return None
         old["last_clock"] = sample["clock"]
         first = old["sample"]
+        if first is None:
+            # Discard optimizer completions that predate the stable layout,
+            # including an update already in flight when the profile settled.
+            if sample["completed"] > old["settled_clock"]:
+                old["sample"] = sample
+            return None
         elapsed = (sample["completed"]-first["completed"])/1e9
         if elapsed < 120 or sample["updates"]-first["updates"] < 2:
             return None
@@ -276,7 +314,8 @@ def run_group(args: Any) -> int:
 
     def finish_probe(count):
         nonlocal probe, probe_after
-        attempted.add(probe["candidate"])
+        if probe.get("baseline") is not None:
+            attempted.add(probe["candidate"])
         if len(attempted | {count}) >= maximum_actors:
             attempted.clear()
             delay = 1800
@@ -474,7 +513,7 @@ def run_group(args: Any) -> int:
                 now = time.monotonic()
                 ready = all(is_running(h) for h in health) and all(
                         allocation_applied(c, v) for c, v in zip(children, values))
-                sample = values[0].get("process_measurement") if values else None
+                sample = current_measurement(values)
                 if transition is None and probe is None and ready and now >= probe_after and maximum_actors > 1:
                     baseline = live_profiles(values)
                     if (baseline is not None and isinstance(sample, dict) and sample.get("idle")
@@ -494,7 +533,8 @@ def run_group(args: Any) -> int:
                 if transition is None and probe is not None:
                     phase = probe["phase"]
                     if phase == "baseline" and ready:
-                        rate = probe_window(probe, sample, count)
+                        rate = (probe_window(probe, sample, count)
+                                if live_profiles(values)==probe["baseline_profiles"] else None)
                         if isinstance(rate, dict):
                             probe.update(phase="candidate", baseline=rate, deadline=now+1500, profile_applied=False)
                             atomic_write_text(process_target, f"{probe['candidate']}\n", encoding="ascii")
@@ -503,7 +543,8 @@ def run_group(args: Any) -> int:
                     elif phase == "baseline" and now >= probe["deadline"]:
                         finish_probe(count)
                     elif phase == "candidate":
-                        if now >= probe["deadline"] or (count == probe["candidate"] and ready and not values[0].get("process_probe_granted")):
+                        if now >= probe["deadline"] or (count == probe["candidate"] and ready
+                                and probe.get("profile_applied") and not probe_has_lock(values[0])):
                             begin_restore("measurement or exclusive trial unavailable")
                         elif count == probe["candidate"] and ready:
                             if not probe["profile_applied"]:
@@ -540,11 +581,22 @@ def run_group(args: Any) -> int:
                         requested = int(process_target.read_text(encoding="ascii").strip())
                     except (OSError, ValueError):
                         requested = count
-                    authorized = probe is None or probe["phase"] == "restore" or (values and values[0].get("process_probe_granted"))
+                    authorized = probe is None or probe["phase"] == "restore" or (values and probe_has_lock(values[0]))
                     if authorized and count < requested <= maximum_actors:
                         # First reduce incumbent logical budgets. Their ports,
                         # live policy and remaining Unity environments stay owned.
-                        publish_layout(count+1, True)
+                        profiles = None
+                        if probe is not None:
+                            # Free simulation capacity before allocating a new
+                            # interpreter/player. Retained actors only shrink in
+                            # this phase; balanced growth happens after admission.
+                            live = live_profiles(values)
+                            balanced = candidate_profiles(probe["baseline_profiles"], count+1)
+                            if live is not None:
+                                profiles = [[min(old[0], new[0]), new[1], new[2], new[3]]
+                                            for old, new in zip(live, balanced)]
+                                profiles.append(balanced[-1])
+                        publish_layout(count+1, True, profiles)
                         transition = {"phase": "shrinking-budgets", "original": count,
                                       "deadline": now+180}
                     elif authorized and 1 <= requested < count:
@@ -556,9 +608,13 @@ def run_group(args: Any) -> int:
                     phase = transition["phase"]
                     original = transition["original"]
                     if phase == "shrinking-budgets":
-                        if probe is not None and probe["phase"] != "restore" and not values[0].get("process_probe_granted"):
+                        authorized = probe is None or probe["phase"] == "restore" or probe_has_lock(values[0])
+                        if not authorized:
                             transition["deadline"] = now
-                        settled = all(allocation_applied(c, v) for c, v in zip(children, values))
+                        settled = authorized and all(allocation_applied(c, v) for c, v in zip(children, values))
+                        if settled and probe is not None:
+                            settled = all(c["allocation"]["profile"] is None or p==c["allocation"]["profile"]
+                                          for c,p in zip(children,live_profiles(values) or [])) and live_profiles(values) is not None
                         if settled:
                             memory = [v.get("adaptive_memory_bytes") for v in values]
                             limit = int(os.environ["BEES_REMOTE_ADAPT_RAM_MB"])*1048576
@@ -598,10 +654,12 @@ def run_group(args: Any) -> int:
                         candidate = children[-1]
                         # A broker claim, Unity startup and one actual simulation
                         # step must complete before treating the new actor as live.
-                        if len(health)==len(children) and is_running(health[-1]) and allocation_applied(candidate, values[-1]):
+                        if (len(health)==len(children) and is_running(health[-1]) and allocation_applied(candidate, values[-1])
+                                and (probe is None or probe["phase"] == "restore" or probe_has_lock(values[0]))):
                             publish_layout(len(children), probe is not None)
                             transition = None
-                        elif candidate["process"].poll() is not None or now >= transition["deadline"]:
+                        elif candidate["process"].poll() is not None or now >= transition["deadline"] or (
+                                probe is not None and probe["phase"] != "restore" and not probe_has_lock(values[0])):
                             request_retirement(candidate)
                             transition["phase"] = "rollback"
                     elif phase in ("retiring", "rollback") and retirement_complete(children[-1]):
@@ -686,6 +744,10 @@ def run_group(args: Any) -> int:
                         aggregated["learner_consumed_steps_total"] = latest["group_consumption_sample"]["steps"]
                         if "group_consumed_steps_per_sec" in latest:
                             aggregated["learner_consumed_steps_per_sec"] = latest["group_consumed_steps_per_sec"]
+                    if probe is not None:
+                        aggregated["actor_count_trial_active"] = 1
+                    else:
+                        aggregated["actor_count_trial_active"] = 0
                     if transition is not None or probe is not None or not all(allocation_applied(c,v) for c,v in zip(retained,values)):
                         aggregated.pop("measured_supply_profile", None)
                 if parent_metrics is not None:

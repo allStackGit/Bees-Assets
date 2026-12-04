@@ -186,14 +186,15 @@ class ElasticActorSession(worker.ActorSession):
             # Discard incompatible coordinate evidence; pausing a stable layout
             # alone does not require repeating its full local discovery.
             self._remote_capacity = self._new_remote_capacity(previous["limit"])
+            layout_changed = changed_budget or previous.get("layout_changed", False)
             if not changed_budget and not previous["local_discovery"]:
                 self._remote_capacity.update(local_discovery=False, retry_at=time.monotonic()+60)
-            if changed_budget:
-                self._remote_capacity["layout_changed"] = True
-            elif previous.get("layout_changed"):
-                self._remote_capacity["layout_changed"] = True
-                if not value["paused"]:
-                    self._remote_capacity["local_discovery"] = True
+            if value["paused"]:
+                self._remote_capacity["layout_changed"] = layout_changed
+            elif layout_changed:
+                self._remote_capacity["local_discovery"] = True
+                self._remote_capacity["retry_at"] = time.monotonic()+60
+        self._process_measurement = None
         self._write_throughput_metrics(force=True)
 
     def start(self) -> None:
@@ -897,17 +898,13 @@ class ElasticActorSession(worker.ActorSession):
             clock = state.get("sampled_monotonic_ns")
             if type(group_steps) is int and group_steps >= 0 and type(clock) is int and clock > 0:
                 sample = self._group_sample
-                if sample is None or clock > sample["clock"]:
-                    if sample is not None:
-                        elapsed = (clock-sample["clock"])/1e9
-                        if elapsed >= 0.5:
-                            self._group_rate = ((group_steps-sample["steps"])/elapsed
-                                                if group_steps >= sample["steps"] else None)
-                        else:
-                            # Keep the rate sample baseline until the interval is measurable.
-                            sample = None
-                    if sample is not None or self._group_sample is None or clock-self._group_sample["clock"] >= 5*10**8:
-                        self._group_sample = {"session": self.session_id, "clock": clock, "steps": group_steps}
+                if sample is None:
+                    self._group_sample = {"session": self.session_id, "clock": clock, "steps": group_steps}
+                elif clock-sample["clock"] >= 5*10**8:
+                    elapsed = (clock-sample["clock"])/1e9
+                    self._group_rate = ((group_steps-sample["steps"])/elapsed
+                                        if group_steps >= sample["steps"] else None)
+                    self._group_sample = {"session": self.session_id, "clock": clock, "steps": group_steps}
 
         consumed = state.get("consumed_steps_by_actor")
         if not isinstance(consumed, Mapping):
@@ -1555,6 +1552,7 @@ class ElasticActorSession(worker.ActorSession):
             if all(k in revisions and k in profiles and profiles[k] and k in counts for k in groups):
                 self._process_measurement = {
                     "session": self.session_id, "clock": state.get("sampled_monotonic_ns"),
+                    "observed": now, "allocation_revision": self._allocation["revision"],
                     "control": state.get("control_epoch"), "topology": state.get("topology_epoch"),
                     "other": [[k, counts[k], revisions[k], profiles[k]] for k in sorted(groups)
                               if groups[k] != self._supply_group],
