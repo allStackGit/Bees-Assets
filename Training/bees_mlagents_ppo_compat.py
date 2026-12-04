@@ -10259,6 +10259,16 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             from bees_hub_live_metrics import publish_gradient_noise
             publish_gradient_noise(gradient_noise)
         return completed_minibatches, {
+            # Count real row visits, including repeated PPO epochs. This is
+            # deliberately separate from newly supplied buffer experiences.
+            "optimizer_rows": completed_minibatches * batch_size,
+            "first_epoch_rows": (buffer_length // batch_size) * batch_size,
+            "graph_full_captures": int(getattr(_POCA_TIMING_STATE, "graph_full_captures", 0)),
+            "graph_full_replays": int(getattr(_POCA_TIMING_STATE, "graph_full_replays", 0)),
+            "graph_adam_captures": int(getattr(_POCA_TIMING_STATE, "graph_adam_captures", 0)),
+            "graph_adam_replays": int(getattr(_POCA_TIMING_STATE, "graph_adam_replays", 0)),
+            "graph_layout_skips": int(getattr(_POCA_TIMING_STATE, "graph_layout_skips", 0)),
+            "graph_memory_skips": int(getattr(_POCA_TIMING_STATE, "graph_memory_skips", 0)),
             "secondary_optimizer_state_transfer_bytes": exchange_end[0]-exchange_start[0],
             "secondary_optimizer_state_skipped_bytes": exchange_end[1]-exchange_start[1],
             "secondary_optimizer_gradient_transfer_bytes": exchange_end[2]-exchange_start[2],
