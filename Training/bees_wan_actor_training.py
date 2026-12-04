@@ -661,6 +661,8 @@ class WanActorBroker:
                     and self.headers.get("X-Bees-Upload-Diagnostics") == "1"
                     else None
                 )
+                body_reservation = 0
+                decoder_reserved = False
                 try:
                     if parsed.path == "/trajectories":
                         rejection = broker.upload_admission_failure()
@@ -673,27 +675,25 @@ class WanActorBroker:
                             broker.observe_upload_rejection("body_budget")
                             self._error(429, "backpressure", "Broker upload body memory is full.", close=True)
                             return
-                        try:
-                            compressed = self._read_body(body_length, timings)
-                            decoded_slot = broker._upload_decode_slots.acquire(blocking=False)
-                            if not decoded_slot:
-                                broker.observe_upload_decoder_wait()
-                                broker._upload_decode_slots.acquire()
-                                decoded_slot = True
-                            try:
-                                encoding = self.headers.get("X-Bees-Trajectory-Encoding", "zlib")
-                                if encoding not in ("zlib", "raw"):
-                                    raise ValueError("Unknown trajectory upload encoding")
-                                payload, serialized_payload = self._decode_body(
-                                    compressed, timings, return_serialized=True,
-                                    raw_trajectory=encoding == "raw",
-                                )
-                            finally:
-                                if decoded_slot:
-                                    broker._upload_decode_slots.release()
-                                del compressed
-                        finally:
-                            broker.release_upload_body(body_length)
+                        body_reservation = body_length
+                        compressed = self._read_body(body_length, timings)
+                        decoder_reserved = broker._upload_decode_slots.acquire(blocking=False)
+                        if not decoder_reserved:
+                            broker.observe_upload_decoder_wait()
+                            broker._upload_decode_slots.acquire()
+                            decoder_reserved = True
+                        encoding = self.headers.get("X-Bees-Trajectory-Encoding", "zlib")
+                        if encoding not in ("zlib", "raw"):
+                            raise ValueError("Unknown trajectory upload encoding")
+                        # Keep both reservations until validation/admission finishes.
+                        # Releasing a decoder immediately after unpickling permits
+                        # arbitrarily many expanded Python graphs to wait for the
+                        # broker lock while new HTTP bodies consume more memory.
+                        payload, serialized_payload = self._decode_body(
+                            compressed, timings, return_serialized=True,
+                            raw_trajectory=encoding == "raw",
+                        )
+                        del compressed
                     else:
                         payload = self._read_payload(timings)
                     if not isinstance(payload, Mapping):
@@ -753,6 +753,11 @@ class WanActorBroker:
                     self._error(429, "backpressure", "Central learner trajectory queue is full.")
                 except (ValueError, RuntimeError) as exc:
                     self._error(400, "invalid-request", str(exc))
+                finally:
+                    if decoder_reserved:
+                        broker._upload_decode_slots.release()
+                    if body_reservation:
+                        broker.release_upload_body(body_reservation)
         class Server(http.server.ThreadingHTTPServer):
             daemon_threads = True
             allow_reuse_address = True
