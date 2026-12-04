@@ -3597,6 +3597,63 @@ def _poca_resident_observation_shard(cache, indices, device, budget):
 
     focal = source["current_obs"]
     from bees_poca_compact_observations import CompactObservationPool, BLOCK
+    # Keep one compact backing on this device too. Focal rows remain the
+    # prefix, while groupmate references point either into that prefix or
+    # into the appended unique rows.
+    if (len(focal) == 1 and isinstance(focal[0], CompactObservationPool)
+            and group.focal_ids is not None and len(pools) <= 1
+            and all(p["values"] is focal[0] for p in pools.values())):
+        backing = focal[0]
+        group_ids = np.unique(np.concatenate([
+            ids for p in pools.values() for ids in p["ids"]
+        ])) if pools else np.empty(0, dtype=np.int64)
+        extra = group_ids[~np.isin(group_ids, indices)]
+        ordered = np.concatenate((indices, extra))
+        counts = backing.offsets[ordered+1] - backing.offsets[ordered]
+        nbytes = int(counts.sum()) * BLOCK * 4
+        if nbytes > budget:
+            return None
+        # Sorted inverse lookup avoids a dense Python dict per observation.
+        sort = np.argsort(ordered)
+        sorted_ids = ordered[sort]
+        try:
+            local_pool = backing.subset(ordered, device)
+        except torch.cuda.OutOfMemoryError:
+            return None
+        presence = next(iter(pools.values()))["presence"] if pools else None
+        local_presence = None if presence is None else {
+            name: mask[ordered] for name, mask in presence.items()
+        }
+        resident_fields = []
+        for field in fields:
+            positions = []
+            for position in field:
+                if position is None:
+                    positions.append(None)
+                    continue
+                _, ids = position
+                valid = ids >= 0
+                mapped = np.full(len(indices), -1, dtype=np.int32)
+                mapped[valid] = sort[np.searchsorted(sorted_ids, ids[valid])]
+                positions.append(_PocaPackedGroupPosition(mapped, local_pool, local_presence))
+            resident_fields.append(tuple(positions))
+        lookup = np.full(len(cache["groupmate_counts"]), -1, dtype=np.int32)
+        lookup[indices] = np.arange(len(indices), dtype=np.int32)
+        focal_presence = source.get("_dual_focal_presence")
+        return {
+            "lookup": lookup, "bytes": nbytes, "rows": len(indices),
+            "source": {
+                "current_obs": [local_pool],
+                "groupmate_obs": _PocaPackedGroupObs(
+                    resident_fields, 0, focal_ids=np.arange(len(indices), dtype=np.int32)),
+                "groupmate_counts": cache["groupmate_counts"][indices],
+                "_dual_focal_presence": None if focal_presence is None else {
+                    name: mask[indices] for name, mask in focal_presence.items()
+                },
+                "faction_values": cache["faction_values"][indices],
+            },
+        }
+
     def selected_bytes(tensor, ids):
         if isinstance(tensor, CompactObservationPool):
             counts = tensor.offsets[ids+1] - tensor.offsets[ids]
@@ -3683,7 +3740,9 @@ def _poca_try_resident_observation_shards(optimizer, cache, share, input_bytes):
     # Use a separate deterministic permutation; never alter the PPO epoch's
     # random minibatch membership. Balance the resident pool by group work.
     order = np.random.default_rng(0).permutation(len(counts))
-    work = np.cumsum(1 + counts[order].astype(np.int64))
+    estimated = cache.get("row_work")
+    work = np.cumsum(1 + counts[order] if estimated is None else estimated[order],
+                     dtype=np.float64)
     cut = max(1, min(len(order)-1, int(np.searchsorted(work, work[-1]*share/100))+1))
     secondary = torch.device("cuda", 1)
     room = min(budget - torch.cuda.memory_allocated(1),
@@ -3807,6 +3866,48 @@ def _poca_prepare_dual_presence(cache):
                 if seen[identity] is not None:
                     limit -= needed
             pos.presence = seen[identity]
+
+
+def _poca_estimate_row_work(cache):
+    """Relative encoding/attention work for placement, not a FLOP benchmark."""
+    import numpy as np
+    if cache is None:
+        return
+    counts = cache["groupmate_counts"].astype(np.float64, copy=False)
+    presence = cache.get("_dual_focal_presence")
+    if presence is None:
+        return
+
+    def encode_work(masks):
+        # One fixed-feature/trunk contribution; entity encoders are larger
+        # than set encoders. The coefficients are coarse initial estimates.
+        value = np.ones(len(next(iter(masks.values()))), dtype=np.float64)
+        for name, mask in masks.items():
+            value += mask.sum(axis=1) * (0.25 if name in ("parent", "allies", "enemies") else 0.125)
+        return value
+
+    focal = encode_work(presence)
+    # Actor and centralized critic have separate learned encoders.
+    work = 2.0 * focal
+    group = cache.get("groupmate_obs")
+    if isinstance(group, _PocaPackedGroupObs) and len(group.fields) == 1:
+        costs = {}
+        for pos in group.fields[0]:
+            if pos is None:
+                continue
+            valid = pos.lookup >= 0
+            if pos.presence is None:
+                work[valid] += float(focal.mean())
+                continue
+            key = id(pos.values)
+            if key not in costs:
+                costs[key] = encode_work(pos.presence)
+            work[valid] += costs[key][pos.lookup[valid]]
+    else:
+        work += counts * float(focal.mean())
+    # Centralized attention has a quadratic group-width component.
+    work += (counts + 1.0) ** 2 / 32.0
+    cache["row_work"] = work
 
 
 def _poca_compact_frozen_observations(cache):
@@ -4367,6 +4468,7 @@ def _select_poca_update_tensor_cache(
         ),
         "discrete_actions": discrete_actions,
         "groupmate_counts": selected_groupmate_counts,
+        "row_work": None if cache.get("row_work") is None else cache["row_work"][indices],
         "faction_rows": faction_rows,
         "slot_limits": cache["slot_limits"],
     }
@@ -5621,7 +5723,9 @@ def _poca_dual_device_forward(
                         output = shard_loss(output, targets)
                 if sample_timing:
                     event_end.record()
-                    work = int((cached["groupmate_counts"][start:end]+1).sum())
+                    estimated = cached.get("row_work")
+                    work = float((cached["groupmate_counts"][start:end]+1).sum()
+                                 if estimated is None else estimated[start:end].sum())
                     timings[secondary_shard] = (work,event_start,event_end)
                 return output
             finally:
@@ -8488,6 +8592,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         from mlagents.torch_utils import default_device
         if default_device().type == "cuda" and _poca_dual_options_compatible():
             _poca_prepare_dual_presence(tensor_cache)
+            _poca_estimate_row_work(tensor_cache)
             _poca_compact_frozen_observations(tensor_cache)
         cpu_preparation_seconds = time.perf_counter() - update_started
         wait_started = time.perf_counter()
@@ -10264,8 +10369,11 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         )
         if eligible:
             _POCA_UPDATE_CACHE_STATE.dual_attempts += 1
+            estimated = cache.get("row_work")
+            balanced = _poca_balanced_share(self, share)
             rows = secondary_row_count(
-                cache["groupmate_counts"][indices],_poca_balanced_share(self,share))
+                cache["groupmate_counts"][indices], balanced,
+                work=None if estimated is None else estimated[indices])
             with secondary_learner_slot() as admitted:
                 if not admitted:
                     _POCA_UPDATE_CACHE_STATE.dual_busy += 1
@@ -10310,8 +10418,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                                 _POCA_UPDATE_CACHE_STATE.dual_prefetched_plans = plan_prefetcher.consume(cache, indices, rows)
                                 following = _POCA_UPDATE_CACHE_STATE.dual_next_indices
                                 if following is not None:
-                                    predicted = secondary_row_count(cache["groupmate_counts"][following],
-                                                                    _poca_balanced_share(self,share))
+                                    predicted = secondary_row_count(
+                                        cache["groupmate_counts"][following], _poca_balanced_share(self,share),
+                                        work=None if estimated is None else estimated[following])
                                     plan_prefetcher.submit(cache, following, predicted)
                             result = _masked_poca_update_impl(self,batch,num_sequences)
                             if _POCA_UPDATE_CACHE_STATE.admitted_dual_share:
