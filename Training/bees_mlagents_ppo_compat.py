@@ -4201,6 +4201,19 @@ def _poca_dual_forward_inputs(cache, indices, device, plan=None):
     if (plan is None or plan["source_id"] != id(source)
             or not np.array_equal(plan["local"], local)):
         plan = _poca_dual_input_plan(_poca_dual_plan_source(cache, indices, device))
+    ready = plan.pop("primary_ready", None)
+    if ready is not None:
+        stream = torch.cuda.current_stream(device)
+        def record(tensor):
+            if tensor.device.type == "cuda":
+                tensor.record_stream(stream)
+            return tensor
+        return _poca_transform_selected_minibatch(ready, record)
+    return _poca_materialize_forward_plan(source, local, device, plan)
+
+
+def _poca_materialize_forward_plan(source, local, device, plan):
+    from mlagents.torch_utils import torch
     counts = source["groupmate_counts"][local]
     staged = plan.get("staged_cpu", {})
     def select(tensor, ids, key):
@@ -4238,40 +4251,72 @@ def _poca_dual_forward_inputs(cache, indices, device, plan=None):
 
 
 class _PocaDualPlanPrefetcher:
-    """One-batch CPU lookahead; actual memory admission always owns placement."""
+    """One-minibatch lookahead; only the update-owned primary may stage GPU work."""
 
-    def __init__(self):
+    def __init__(self, optimizer=None):
         from concurrent.futures import ThreadPoolExecutor
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bees-poca-plan")
+        self.optimizer = optimizer
+        self.stream = None
         self.pending = None
         self.hits = self.misses = 0
         self.wait_seconds = 0.0
         self.staged_bytes = 0
+        self.primary_ready = 0
 
     def submit(self, cache, indices, rows):
         from mlagents.torch_utils import torch
         if self.pending is not None:
-            raise RuntimeError("Unconsumed dual minibatch plan.")
-        ordered, rows = _poca_resident_minibatch_order(cache, indices, rows)
-        if not 0 < rows < len(ordered):
+            raise RuntimeError("Unconsumed PPO minibatch plan.")
+        if rows:
+            indices, rows = _poca_resident_minibatch_order(cache, indices, rows)
+        if not 0 <= rows < len(indices):
             return
-        left = _poca_dual_plan_source(cache, ordered[:-rows], torch.device("cuda",0))
-        right = _poca_dual_plan_source(cache, ordered[-rows:], torch.device("cuda",1))
+        selections = (indices[:-rows], indices[-rows:]) if rows else (indices,)
+        devices = tuple(torch.device("cuda", i) for i in range(len(selections)))
+        snapshots = tuple(_poca_dual_plan_source(cache, ids, device)
+                          for ids, device in zip(selections, devices))
         _, available = _poca_cpu_resources()
-        # One lookahead across both shards, including possible staging for
-        # CPU-resident observations. Unknown host headroom means metadata only.
         budget = 0 if available is None else min(512*1024**2, max(
             0, available-POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES))
-        self.pending = self.executor.submit(self._build, left, right, budget)
+        gpu_source = None
+        # No concurrent CUDA submissions during capture setup. Primary
+        # staging also needs a comparable measured full eager workspace.
+        if self.optimizer is not None and not _POCA_OPTIMIZATIONS.cuda_graphs:
+            source, local = _poca_resolve_forward_source(cache, selections[0], devices[0])
+            counts = source["groupmate_counts"][local]
+            shape = _poca_workspace_shape(cache, len(indices))
+            previous = getattr(self.optimizer, "_bees_single_device_workspace", None)
+            free, total = torch.cuda.mem_get_info(0)
+            reserve, comparable = _poca_workspace_reserve(previous, shape, total)
+            maximum = int(counts.max()) if len(counts) else 0
+            required = len(local) * (1 + maximum) * (BEES_OBSERVATION_SIZE * 8 + 4096)
+            if comparable and required <= min(512*1024**2, max(0, free-reserve)):
+                if self.stream is None:
+                    self.stream = torch.cuda.Stream(device=devices[0])
+                self.stream.wait_stream(torch.cuda.current_stream(devices[0]))
+                gpu_source = (source, local, devices[0], self.stream)
+        self.pending = self.executor.submit(self._build, snapshots, budget, gpu_source)
 
     @staticmethod
-    def _build(left, right, budget):
-        plans = (_poca_dual_input_plan(left), _poca_dual_input_plan(right))
+    def _build(snapshots, budget, gpu_source):
+        from mlagents.torch_utils import torch
+        plans = tuple(_poca_dual_input_plan(snapshot) for snapshot in snapshots)
         used = 0
-        for plan,snapshot in zip(plans,(left,right)):
+        for plan, snapshot in zip(plans, snapshots):
             if budget > used:
-                used += _poca_stage_dual_plan_cpu(plan,snapshot,budget-used)
-        return plans,used
+                used += _poca_stage_dual_plan_cpu(plan, snapshot, budget-used)
+        if gpu_source is not None:
+            source, local, device, stream = gpu_source
+            # Source ownership extends through the producer stream barrier.
+            try:
+                with torch.no_grad(), torch.cuda.device(device), torch.cuda.stream(stream):
+                    ready = _poca_materialize_forward_plan(source, local, device, plans[0])
+                stream.synchronize()
+                plans[0]["primary_ready"] = ready
+            except torch.cuda.OutOfMemoryError:
+                stream.synchronize()
+        return plans, used
 
     def consume(self, cache, indices, rows):
         import numpy as np
@@ -4282,19 +4327,21 @@ class _PocaDualPlanPrefetcher:
         started = time.perf_counter()
         plans, staged_bytes = future.result()
         self.wait_seconds += time.perf_counter()-started
-        for plan, selection, device in zip(plans, (indices[:-rows],indices[-rows:]),
-                                           (torch.device("cuda",0),torch.device("cuda",1))):
-            source, local = _poca_resolve_forward_source(cache, selection, device)
+        selections = (indices[:-rows], indices[-rows:]) if rows else (indices,)
+        if len(plans) != len(selections):
+            self.misses += 1
+            return None
+        for i, (plan, selection) in enumerate(zip(plans, selections)):
+            source, local = _poca_resolve_forward_source(cache, selection, torch.device("cuda", i))
             if plan["source_id"] != id(source) or not np.array_equal(plan["local"], local):
                 self.misses += 1
                 return None
         self.hits += 1
         self.staged_bytes += staged_bytes
+        self.primary_ready += int("primary_ready" in plans[0])
         return plans
 
     def discard(self):
-        # Only immutable CPU rows/metadata and bounded pinned storage can
-        # survive in this task. Consume it before scheduling another one.
         future, self.pending = self.pending, None
         if future is not None:
             if not future.cancel():
@@ -4331,6 +4378,7 @@ def _select_poca_update_tensor_cache(
     non_blocking: bool = False,
     groupmate_obs_override=None,
     defer_observations=False,
+    forward_plan=None,
 ):
     """Gather one shuffled PPO minibatch from the materialized cache."""
 
@@ -4402,7 +4450,7 @@ def _select_poca_update_tensor_cache(
         and not cache.get("factorized_group_obs", False)
     ):
         current_obs, groupmate_obs, actor_plan, dedup_plan = _poca_dual_forward_inputs(
-            cache, indices, device
+            cache, indices, device, forward_plan
         )
     else:
         current_obs = [] if defer_observations else [
@@ -8908,9 +8956,16 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         # retired factorized-critic logic.
         total_minibatches = num_epoch * (buffer_length // batch_size)
         dual_enabled = bool(requested_secondary_share and _poca_dual_options_compatible())
+        packed_lookahead = bool(
+            tensor_cache is not None
+            and tensor_cache.get("_dual_focal_presence") is not None
+            and default_device().type == "cuda"
+            and torch.cuda.current_device() == 0
+            and _poca_dual_options_compatible()
+        )
         cpu_preparer = (
             _PocaCpuMinibatchPreparer(tensor_cache)
-            if tensor_cache is not None and not dual_enabled
+            if tensor_cache is not None and not dual_enabled and not packed_lookahead
             else None
         )
         prefetcher = (
@@ -9052,8 +9107,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             if _POCA_UPDATE_CACHE_STATE.dual_share:
                 from concurrent.futures import ThreadPoolExecutor
                 _POCA_UPDATE_CACHE_STATE.dual_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bees-poca-secondary")
-                if tensor_cache is not None and dual_enabled:
-                    _POCA_UPDATE_CACHE_STATE.dual_plan_prefetcher = _PocaDualPlanPrefetcher()
+            if packed_lookahead or (tensor_cache is not None and dual_enabled):
+                _POCA_UPDATE_CACHE_STATE.dual_plan_prefetcher = _PocaDualPlanPrefetcher(self.optimizer)
             gradient_noise = _sample_poca_gradient_noise(
                 self, update_buffer, tensor_cache, batch_size,
             )
@@ -9609,6 +9664,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             "secondary_plan_prefetch_misses": dual_prefetcher.misses if dual_prefetcher is not None else 0,
             "secondary_plan_prefetch_wait_seconds": dual_prefetcher.wait_seconds if dual_prefetcher is not None else 0.0,
             "secondary_plan_prefetch_staged_bytes": dual_prefetcher.staged_bytes if dual_prefetcher is not None else 0,
+            "primary_plan_prefetch_ready": dual_prefetcher.primary_ready if dual_prefetcher is not None else 0,
             "secondary_resident_rows": int(_POCA_UPDATE_CACHE_STATE.secondary_resident_rows),
             "secondary_resident_bytes": int(_POCA_UPDATE_CACHE_STATE.secondary_resident_bytes),
             "secondary_minibatches": int(getattr(_POCA_UPDATE_CACHE_STATE, "dual_minibatches", 0)),
@@ -10259,6 +10315,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 if cache is not None:
                     cache.pop("_dual_observation_shards", None)
                 _POCA_UPDATE_CACHE_STATE.dual_prefetched_plans = None
+                lookahead = getattr(_POCA_UPDATE_CACHE_STATE, "dual_plan_prefetcher", None)
+                if lookahead is not None:
+                    lookahead.discard()
                 torch.cuda.synchronize(1)
                 torch.cuda.synchronize(0)
                 torch.cuda.empty_cache()
@@ -10566,6 +10625,17 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         _POCA_UPDATE_CACHE_STATE.indices = original_indices
                         _POCA_UPDATE_CACHE_STATE.dual_memory_rejections += 1
         plan_prefetcher = getattr(_POCA_UPDATE_CACHE_STATE, "dual_plan_prefetcher", None)
+        if plan_prefetcher is not None and cache is not None and indices is not None:
+            _POCA_UPDATE_CACHE_STATE.indices = indices
+            plans = plan_prefetcher.consume(cache, indices, 0)
+            _POCA_UPDATE_CACHE_STATE.primary_prefetched_plan = None if plans is None else plans[0]
+            following = getattr(_POCA_UPDATE_CACHE_STATE, "dual_next_indices", None)
+            if following is not None:
+                plan_prefetcher.submit(cache, following, 0)
+            try:
+                return _masked_poca_update_impl(self, batch, num_sequences)
+            finally:
+                _POCA_UPDATE_CACHE_STATE.primary_prefetched_plan = None
         if plan_prefetcher is not None:
             plan_prefetcher.discard()
         return _masked_poca_update_impl(self, batch, num_sequences)
@@ -10581,6 +10651,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             cached = _select_poca_update_tensor_cache(
                 tensor_cache, indices,
                 defer_observations=bool(getattr(_POCA_UPDATE_CACHE_STATE, "admitted_dual_share", 0)),
+                forward_plan=getattr(_POCA_UPDATE_CACHE_STATE, "primary_prefetched_plan", None),
             )
             _POCA_UPDATE_CACHE_STATE.minibatch = cached
             _poca_record_timing(
