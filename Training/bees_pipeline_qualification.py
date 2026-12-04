@@ -236,8 +236,8 @@ def transport(options, behavior, spec, policy, records, clients, repeats):
         broker.close()
 
 
-def ppo(root, options, behavior, spec, policy, records):
-    """Run one full frozen-config update on private, disposable weights."""
+def ppo(root, options, behavior, spec, policy, records, *, updates=1, snapshot=None):
+    """Run full frozen-config updates on private, disposable weights."""
     from mlagents.trainers.poca.trainer import POCATrainer
     from mlagents.trainers.behavior_id_utils import BehaviorIdentifiers
     from mlagents.torch_utils import torch
@@ -261,48 +261,82 @@ def ppo(root, options, behavior, spec, policy, records):
     # Prevent all publication/checkpoint/summary operations during qualification.
     trainer._maybe_save_model = lambda *_: None
     trainer._maybe_write_summary = lambda *_: None
+    def parameter_state():
+        return {
+            role: {name: value.detach().cpu().clone()
+                   for name, value in module.named_parameters() if value.requires_grad}
+            for role, module in (("actor", trainer.optimizer.policy.actor),
+                                 ("critic", trainer.optimizer.critic))
+        }
+
+    if snapshot is not None:
+        snapshot["initial"] = parameter_state()
     target = settings.hyperparameters.buffer_size
     distinct = sum(len(record.steps) for record in records)
-    started = time.perf_counter()
-    index = 0
-    while trainer.update_buffer.num_experiences < target:
-        cohort = []
-        experiences = 0
-        remaining = target-trainer.update_buffer.num_experiences
-        limit = min(remaining, POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES)
-        while experiences < limit:
-            record = records[index % len(records)]
-            if cohort and experiences+len(record.steps)>limit:
-                break
-            cohort.append(record)
-            experiences += len(record.steps)
-            index += 1
-        _process_poca_trajectory_batch(trainer, cohort)
-    torch.cuda.synchronize()
-    preparation = time.perf_counter()-started
-    actual = trainer.update_buffer.num_experiences
-    before = torch.cuda.memory_allocated()
-    torch.cuda.reset_peak_memory_stats()
-    started = time.perf_counter()
-    if not trainer._update_policy():
-        raise RuntimeError("MA-POCA qualification update did not complete.")
-    torch.cuda.synchronize()
-    elapsed = time.perf_counter()-started
-    if not all(torch.isfinite(value).all().item() for value in policy.get_weights().values()
-               if torch.is_tensor(value)):
+    if not distinct:
+        raise RuntimeError("Empty disposable PPO fixture.")
+    measured = []
+    for update in range(updates):
+        started = time.perf_counter()
+        index = 0
+        while trainer.update_buffer.num_experiences < target:
+            cohort = []
+            experiences = 0
+            remaining = target-trainer.update_buffer.num_experiences
+            limit = min(remaining, POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES)
+            while experiences < limit:
+                record = records[index % len(records)]
+                if cohort and experiences+len(record.steps)>limit:
+                    break
+                cohort.append(record)
+                experiences += len(record.steps)
+                index += 1
+            _process_poca_trajectory_batch(trainer, cohort)
+        torch.cuda.synchronize()
+        preparation = time.perf_counter()-started
+        actual = trainer.update_buffer.num_experiences
+        before = torch.cuda.memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
+        started = time.perf_counter()
+        if not trainer._update_policy():
+            raise RuntimeError("MA-POCA qualification update did not complete.")
+        torch.cuda.synchronize()
+        elapsed = time.perf_counter()-started
+        from bees_mlagents_ppo_compat import _POCA_TIMING_STATE
+        measured.append({
+            "experiences":actual, "trajectory_preparation_seconds":preparation,
+            "update_seconds":elapsed, "update_experiences_per_second":actual/elapsed,
+            "allocated_before_bytes":before,
+            "peak_allocator_bytes":torch.cuda.max_memory_allocated(),
+            **{key:int(getattr(_POCA_TIMING_STATE,key,0)) for key in (
+                "graph_full_captures","graph_full_replays","graph_adam_captures",
+                "graph_adam_replays","dual_graph_captures","dual_graph_replays",
+                "graph_layout_skips","graph_memory_skips")},
+        })
+        if trainer.update_buffer.num_experiences:
+            raise RuntimeError("Disposable PPO update did not consume its buffer.")
+    final = parameter_state()
+    if not all(torch.isfinite(value).all().item() for role in final.values()
+               for value in role.values()):
         raise RuntimeError("MA-POCA qualification generated nonfinite parameters.")
-    return {"component": "disposable_poca_update", "experiences": actual,
-            "learner_kernel_requests": learner_kernel_requests(),
-            "distinct_fixture_experiences": distinct,
-            "replayed_fixture": actual>distinct,
-            "minibatch_size": settings.hyperparameters.batch_size,
-            "epochs": settings.hyperparameters.num_epoch,
-            "trajectory_preparation_seconds": preparation, "update_seconds": elapsed,
-            "update_experiences_per_second": actual/elapsed,
-            "allocated_before_bytes": before,
-            "peak_allocator_bytes": torch.cuda.max_memory_allocated(),
-            "weights_saved": False}
-
+    if snapshot is not None:
+        snapshot["final"] = final
+        snapshot["adam"] = {
+            key: {name:(value.detach().cpu().clone() if torch.is_tensor(value) else value)
+                  for name,value in state.items()}
+            for key,state in trainer.optimizer.optimizer.state_dict()["state"].items()
+        }
+        for state in snapshot["adam"].values():
+            if not all(torch.isfinite(value).all().item() for value in state.values()
+                       if torch.is_tensor(value)):
+                raise RuntimeError("MA-POCA qualification generated nonfinite optimizer state.")
+    return {"component":"disposable_poca_update",
+            **measured[-1], "learner_kernel_requests":learner_kernel_requests(),
+            "distinct_fixture_experiences":distinct,
+            "replayed_fixture":updates>1 or any(row["experiences"]>distinct for row in measured),
+            "minibatch_size":settings.hyperparameters.batch_size,
+            "epochs":settings.hyperparameters.num_epoch,
+            "update_measurements":measured, "weights_saved":False}
 
 
 def gpu_selectors(job):
