@@ -900,6 +900,14 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                     for behavior_name, info in all_action_info.items()
                 }
                 try:
+                    parameters = getattr(self, "_bees_policy_telemetry_parameters", None)
+                    if (parameters is not None and
+                            getattr(worker, "_bees_policy_telemetry_parameters", None) is not parameters):
+                        # The worker queues these side-channel values before
+                        # the same STEP's actions. Unity processes them before
+                        # applying the actions, not at the end of the battle.
+                        worker.send(EnvironmentCommand.ENVIRONMENT_PARAMETERS, parameters)
+                        worker._bees_policy_telemetry_parameters = parameters
                     worker.send(EnvironmentCommand.STEP, ipc_action_info)
                     worker.waiting = True
                 except UnityCommunicationException as exc:

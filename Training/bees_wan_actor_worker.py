@@ -3070,6 +3070,25 @@ class ActorSession:
         if missing:
             raise RuntimeError(f"Central WAN policy set unexpectedly removed behaviors: {missing}")
         self.policy_versions = remote_versions
+        if policy_changed or not hasattr(self.manager, "_bees_policy_telemetry_parameters"):
+            from mlagents.trainers.settings import ConstantSettings
+            parameters = {}
+            for behavior, version in remote_versions.items():
+                # The stock environment-parameter channel carries float32.
+                # Two exact 24-bit words preserve the broker version without
+                # rounding. Unknown/unrepresentable versions remain unknown.
+                _, _, team = behavior.rpartition("?team=")
+                if team not in ("0", "1", "2", "3"):
+                    continue
+                prefix = "bees_policy_version_" + team + "_"
+                if 0 < version < (1 << 48):
+                    low, high = version & ((1 << 24) - 1), version >> 24
+                else:
+                    low = high = -1
+                parameters[prefix + "low"] = ConstantSettings(value=float(low))
+                parameters[prefix + "high"] = ConstantSettings(value=float(high))
+            # Publish only after the complete action policy cohort is installed.
+            self.manager._bees_policy_telemetry_parameters = parameters
         self.policy_epoch = int(state.get("policy_epoch", self.policy_epoch))
         self._state_changed.clear()
         self._stale.clear()

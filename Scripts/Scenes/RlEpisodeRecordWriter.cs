@@ -57,6 +57,7 @@ internal static class RlEpisodeRecordWriter
     private static readonly string[] PolicyFields =
     {
         "team_id", "policy_role", "policy_version", "policy_version_source",
+        "policy_version_decision_counts", "unknown_policy_version_decisions",
         "frame_quarter_turns", "movement_disabled",
         "policy_decisions", "with_known_enemy"
     };

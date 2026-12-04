@@ -4,6 +4,7 @@ using Assets.Scripts.Entities.Ships;
 using Assets.Scripts.Entities.Ships.Weapons;
 using Assets.Scripts.Levels;
 using System.Collections.Generic;
+using Unity.MLAgents;
 using UnityEngine;
 
 /// <summary>
@@ -41,6 +42,11 @@ internal static class RlOneVsOneCombatTelemetry
 
         // Collected for both training roles, even when the ship is moving or not firing.
         internal readonly int[] TeamIds = { -1, -1 };
+        internal readonly Dictionary<long, long>[] PolicyVersionDecisions =
+        {
+            new Dictionary<long, long>(), new Dictionary<long, long>()
+        };
+        internal readonly long[] UnknownPolicyVersionDecisions = new long[2];
         internal readonly int[] FrameQuarterTurns = { -1, -1 };
         internal readonly long[] FreshAimSamples = new long[2];
         internal readonly long[] HeldAimSamples = new long[2];
@@ -152,6 +158,17 @@ internal static class RlOneVsOneCombatTelemetry
         }
 
         state.PolicyDecisions[sideIndex]++;
+        long version = ReadPolicyVersion(teamId);
+        if (version > 0)
+        {
+            var versions = state.PolicyVersionDecisions[sideIndex];
+            versions.TryGetValue(version, out long decisions);
+            versions[version] = decisions + 1;
+        }
+        else
+        {
+            state.UnknownPolicyVersionDecisions[sideIndex]++;
+        }
         if (ship.ShipType == ConfigData.ShipTypes.Flagship)
         {
             state.FlagshipSeen[sideIndex] = true;
@@ -431,6 +448,25 @@ internal static class RlOneVsOneCombatTelemetry
         return rows;
     }
 
+    private static long ReadPolicyVersion(int teamId)
+    {
+        if (teamId < 0 || teamId > 3)
+        {
+            return 0;
+        }
+        var parameters = Academy.Instance.EnvironmentParameters;
+        string prefix = "bees_policy_version_" + teamId + "_";
+        float low = parameters.GetWithDefault(prefix + "low", -1f);
+        float high = parameters.GetWithDefault(prefix + "high", -1f);
+        // Float32 represents each 24-bit unsigned word exactly.
+        if (!(low >= 0f && low < 16777216f && high >= 0f && high < 16777216f) ||
+            low != Mathf.Floor(low) || high != Mathf.Floor(high))
+        {
+            return 0;
+        }
+        return ((long)high << 24) | (long)low;
+    }
+
     internal static Dictionary<string, object> BuildAimData(Level level, int sideIndex)
     {
         if (!TryGetState(level, out ArenaState state))
@@ -456,18 +492,40 @@ internal static class RlOneVsOneCombatTelemetry
             ["first_hit_distance"] = state.FirstHitDistance[sideIndex] < 0f
                 ? (object)null : state.FirstHitDistance[sideIndex]
         };
-        // The authoritative learning team changes during self-play and is not
-        // transmitted to Unity. Do not mislabel team 0 as the learner or
-        // mistake either team's ID for its actual policy version.
+        // Hybrid role IDs are fixed for the entire battle. Legacy self-play
+        // can swap the learning team independently; do not infer that role.
         int teamId = state.TeamIds[sideIndex];
+        if (teamId < 0)
+        {
+            teamId = RlOneVsOneEpisodeCoordinator.GetAssignedOrNextTeamIdForSide(
+                level, sideIndex == 0 ? state.BeeSide : state.HumanSide);
+        }
+        string role = "unknown";
+        if (RlOneVsOneTrainingBootstrap.CurrentHybridSelfPlayLatestRatio.HasValue &&
+            teamId >= 0 && teamId <= 3)
+        {
+            role = teamId < 2 ? "current" : "historical";
+        }
+        var versionCounts = state.PolicyVersionDecisions[sideIndex];
+        object singleVersion = null;
+        if (versionCounts.Count == 1 && state.UnknownPolicyVersionDecisions[sideIndex] == 0)
+        {
+            foreach (long version in versionCounts.Keys)
+            {
+                singleVersion = version;
+            }
+        }
         bool movementDisabled = RlOneVsOneTrainingBootstrap.CurrentMovementDisabledForSide(
             level, sideIndex == 0 ? ConfigData.Configuration.BeeSide : ConfigData.Configuration.HumanSide);
         var decisions = new Dictionary<string, object>
         {
             ["team_id"] = teamId,
-            ["policy_role"] = "unknown",
-            ["policy_version"] = null,
-            ["policy_version_source"] = "not_exposed_to_unity",
+            ["policy_role"] = role,
+            ["policy_version"] = singleVersion,
+            ["policy_version_source"] = versionCounts.Count > 0
+                ? "collector_action_cohort" : "not_exposed_to_unity",
+            ["policy_version_decision_counts"] = versionCounts,
+            ["unknown_policy_version_decisions"] = state.UnknownPolicyVersionDecisions[sideIndex],
             ["frame_quarter_turns"] = state.FrameQuarterTurns[sideIndex],
             ["movement_disabled"] = movementDisabled,
             ["policy_decisions"] = state.PolicyDecisions[sideIndex],

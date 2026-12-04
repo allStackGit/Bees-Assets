@@ -2220,6 +2220,9 @@ class ElasticWanBroker(base.WanActorBroker):
             from bees_hub_live_metrics import policy_lag_buckets, battle_duration_buckets, collector_discard_keys, publish_policy_lag
             lag_counts = {f'policy_lag_{bucket}_{kind}_total': self._policy_lag_steps[(kind, bucket)]
                           for bucket in policy_lag_buckets() for kind in ('accepted', 'delivered', 'discarded')}
+            lag_counts["policy_lag_unlimited"] = int(self.max_policy_lag == MAX_THREADED_POLICY_LAG)
+            lag_counts["policy_lag_limit_updates"] = (
+                0 if self.max_policy_lag == MAX_THREADED_POLICY_LAG else self.max_policy_lag)
             lag_counts.update({f'policy_lag_duration_{bucket}_{kind}_total': self._battle_duration_steps[(kind, bucket)]
                                for bucket in battle_duration_buckets() for kind in ('accepted', 'delivered', 'discarded')})
             lag_counts.update({f'policy_lag_collector_{key}_total': self._collector_discard_steps[key]

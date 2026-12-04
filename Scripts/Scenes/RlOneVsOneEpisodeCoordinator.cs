@@ -1733,6 +1733,16 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
             ["arena"] = GetArenaIndex(),
             ["duration_s"] = result.DurationSeconds,
             ["map_size"] = mapSize,
+            ["curriculum"] = RlOneVsOneTrainingBootstrap.HasCurriculum
+                ? new Dictionary<string, object>
+                {
+                    ["scheduled_stage"] = RlOneVsOneTrainingBootstrap.CurriculumScheduledStage,
+                    ["scenario_stage"] = RlOneVsOneTrainingBootstrap.CurriculumScenario,
+                    ["replay"] = RlOneVsOneTrainingBootstrap.CurriculumScenario !=
+                                 RlOneVsOneTrainingBootstrap.CurriculumScheduledStage,
+                    ["replay_probability"] = RlOneVsOneTrainingBootstrap.CurriculumBattleProbability
+                }
+                : null,
             ["outcome"] = result.TimedOut ? "timeout"
                 : result.WinningSide == 0 ? "draw"
                 : result.WinningSide == beeSide ? "bee" : "human",

@@ -216,6 +216,7 @@ const METRICS=Object.freeze(['training_steps','training_steps_this_job','elapsed
     'curriculum_stage','curriculum_current_steps','curriculum_replay_steps','curriculum_previous_stage_steps',
     'curriculum_replay_target_fraction','curriculum_replay_probability','curriculum_actual_replay_fraction',
     'policy_lag_counts_update','policy_lag_probe_update',
+    'policy_lag_unlimited','policy_lag_limit_updates',
     ...['pending_expired','unfinished_reset','queue_flushed','upload_rejected','completed_expired','enqueue_aborted',
         ...['0_5','5_15','15_30','30_60','60_120','120_240','240_plus','unknown'].map(b=>'duration_'+b)]
         .map(key=>'policy_lag_collector_'+key+'_total'),

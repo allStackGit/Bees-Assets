@@ -79,6 +79,7 @@ internal static class RlOneVsOneTrainingBootstrap
 
     internal static bool HasCurriculum => _curriculum != null;
     internal static int CurriculumScenario => _curriculumScenario;
+    internal static int CurriculumScheduledStage => _curriculumScheduledStage;
     // Stage and selected scenario belong to the battle, not the latest learner message.
     internal static int CurriculumBattleIdentity => _curriculumScheduledStage * 128 + _curriculumScenario;
     internal static float CurriculumBattleProbability => _curriculumBattleProbability;
