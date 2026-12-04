@@ -474,6 +474,48 @@ if _PACKED_ATTENTION_TRITON:
         a = tl.load(Activation+i,valid,0.0)
         tl.store(Out+i,tl.where(a>0.0,g,g*SLOPE).to(tl.bfloat16),valid)
 
+    @triton.jit(do_not_specialize=["ROWS"])
+    def _small_mlp_backward_activations(G,Hidden,Out,W2,D1,D2,ROWS,
+                                        G0: tl.constexpr,G1: tl.constexpr,G2: tl.constexpr,
+                                        H: tl.constexpr,BH: tl.constexpr,M: tl.constexpr,
+                                        S1: tl.constexpr,S2: tl.constexpr,GROUPED: tl.constexpr):
+        if GROUPED:
+            group = tl.program_id(1)
+            G = G+group*G0
+            Hidden = Hidden+group*ROWS*H
+            Out = Out+group*ROWS*H
+            W2 = W2+group*H*H
+            D1 = D1+group*ROWS*H
+            D2 = D2+group*ROWS*H
+        row = tl.program_id(0)*M+tl.arange(0,M)
+        h = tl.arange(0,BH)
+        valid = (row[:,None]<ROWS)&(h[None,:]<H)
+        ix = row[:,None]*H+h[None,:]
+        g = tl.load(G+row[:,None]*G1+h[None,:]*G2,valid,0.0).to(tl.float32)
+        o = tl.load(Out+ix,valid,0.0)
+        d2 = tl.where(o>0.0,g,g*S2).to(tl.bfloat16)
+        tl.store(D2+ix,d2,valid)
+        w = tl.load(W2+h[:,None]*H+h[None,:],
+                    (h[:,None]<H)&(h[None,:]<H),0.0).to(tl.bfloat16)
+        dh = tl.dot(d2,w).to(tl.bfloat16).to(tl.float32)
+        hidden = tl.load(Hidden+ix,valid,0.0)
+        d1 = tl.where(hidden>0.0,dh,dh*S1).to(tl.bfloat16)
+        tl.store(D1+ix,d1,valid)
+
+    def _small_mlp_backward_pair(grad,hidden,out,w2,s1,s2):
+        grouped = out.ndim==3
+        rows,width = out.shape[-2:]
+        groups = out.shape[0] if grouped else 1
+        d1 = hidden.new_empty(hidden.shape)
+        d2 = hidden.new_empty(hidden.shape)
+        strides = grad.stride() if grouped else (0,*grad.stride())
+        with torch.cuda.device(out.device):
+            _small_mlp_backward_activations[(triton.cdiv(rows,32),groups)](
+                grad,hidden,out,w2,d1,d2,rows,*strides,width,
+                triton.next_power_of_2(width),32,s1,s2,grouped,num_warps=4,
+                enable_fp_fusion=False)
+        return d1,d2
+
     def _small_mlp_activation_gradient(grad, activation, slope):
         rows,width = activation.shape
         result = activation.new_empty(activation.shape,dtype=torch.bfloat16)
@@ -508,13 +550,14 @@ if _PACKED_ATTENTION_TRITON:
             # per-tile weight-gradient buffer or atomic accumulation.
             # Round the activation/linear gradients at the same boundaries
             # as a BF16 autocast MLP, returning FP32 master-weight gradients.
-            d2 = _small_mlp_activation_gradient(grad,out,s2)
+            if any(needs[:3]):
+                d1,d2 = _small_mlp_backward_pair(grad,hidden,out,w2,s1,s2)
+            else:
+                d2 = _small_mlp_activation_gradient(grad,out,s2)
             dw2 = (d2.T @ hidden).float() if needs[3] else None
             db2 = d2.sum(dim=0).float() if needs[4] else None
             dx = dw1 = db1 = None
             if any(needs[:3]):
-                dh = d2 @ w2.to(torch.bfloat16)
-                d1 = _small_mlp_activation_gradient(dh,hidden,s1)
                 if needs[0]:
                     dx = (d1 @ w1.to(torch.bfloat16)).float()
                 if needs[1]:
@@ -548,13 +591,14 @@ if _PACKED_ATTENTION_TRITON:
                 return _small_mlp_activation_gradient(
                     g.reshape(groups*rows,width),a.reshape(groups*rows,width),0.01
                 ).reshape(groups,rows,width)
-            d2 = activation_gradient(grad,out)
+            if any(needs[:3]):
+                d1,d2 = _small_mlp_backward_pair(grad,hidden,out,w2,0.01,0.01)
+            else:
+                d2 = activation_gradient(grad,out)
             dw2 = torch.bmm(d2.transpose(1,2),hidden).float() if needs[3] else None
             db2 = d2.sum(dim=1).float() if needs[4] else None
             dx = dw1 = db1 = None
             if any(needs[:3]):
-                dh = torch.bmm(d2,w2.to(torch.bfloat16))
-                d1 = activation_gradient(dh,hidden)
                 if needs[0]:
                     dx = torch.bmm(d1,w1.to(torch.bfloat16)).float()
                 if needs[1]:
