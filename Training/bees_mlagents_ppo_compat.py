@@ -3373,6 +3373,27 @@ def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
     return cache, result
 
 
+def _poca_select_forward_observations(cache, indices, device):
+    """Gather only a device's assigned observation rows; pad groups on that device."""
+    from mlagents.torch_utils import torch
+
+    source = cache
+    if device.type == "cuda" and device.index == 1:
+        # Prefer immutable CPU rows when they remain resident. If the pool
+        # has already been promoted, gather compact real rows before peer
+        # transfer; never expand the other GPU's padded group batch.
+        source = cache.get("_cpu_group_source", cache)
+    counts = source["groupmate_counts"][indices]
+    focal = [tensor.index_select(
+        0, torch.as_tensor(indices, dtype=torch.long, device=tensor.device)
+    ).to(device=device, non_blocking=True) for tensor in source["current_obs"]]
+    groups = _select_poca_ragged_group_obs(
+        source["groupmate_obs"], indices, counts, device,
+        non_blocking=True, factorized=bool(source.get("factorized_group_obs", False)),
+    )
+    return focal, groups
+
+
 def _select_poca_update_tensor_cache(
     cache,
     indices,
@@ -3380,6 +3401,7 @@ def _select_poca_update_tensor_cache(
     device_override=None,
     non_blocking: bool = False,
     groupmate_obs_override=None,
+    defer_observations=False,
 ):
     """Gather one shuffled PPO minibatch from the materialized cache."""
 
@@ -3442,9 +3464,9 @@ def _select_poca_update_tensor_cache(
         ).astype(np.int64, copy=False),
     }
 
-    current_obs = [take(tensor) for tensor in cache["current_obs"]]
+    current_obs = [] if defer_observations else [take(tensor) for tensor in cache["current_obs"]]
     groupmate_obs = (
-        groupmate_obs_override
+        [] if defer_observations else groupmate_obs_override
         if groupmate_obs_override is not None
         else _select_poca_ragged_group_obs(
             cache["groupmate_obs"],
@@ -3501,6 +3523,7 @@ def _select_poca_update_tensor_cache(
     return {
         "current_obs": current_obs,
         "groupmate_obs": groupmate_obs,
+        "observations_deferred": bool(defer_observations),
         "actions": actions,
         "groupmate_actions": group_actions,
         "action_masks": take(cache["action_masks"]),
@@ -4402,6 +4425,7 @@ def _poca_prepare_parallel_max_agents(optimizer, groupmate_counts) -> None:
 
 def _poca_dual_device_forward(
     optimizer, current_obs, actions, act_masks, groupmate_obs, groupmate_actions, cached, share,
+    *, forward_source=None,
 ):
     """Differentiable second-device shard, with one full-minibatch loss on GPU 0.
 
@@ -4417,9 +4441,9 @@ def _poca_dual_device_forward(
         set_training_packed_entity_plan, reset_training_packed_entity_plan,
     )
 
-    primary = current_obs[0].device
+    primary = current_obs[0].device if forward_source is None else act_masks.device
     secondary = torch.device("cuda", 1)
-    size = int(current_obs[0].shape[0])
+    size = int(current_obs[0].shape[0]) if forward_source is None else len(cached["groupmate_counts"])
     split = size - max(1, min(size - 1, size * share // 100))
     if primary != torch.device("cuda", 0) or split <= 0:
         raise RuntimeError("Invalid two-device PPO minibatch placement.")
@@ -4449,9 +4473,21 @@ def _poca_dual_device_forward(
     # shared normalization maximum using the complete logical minibatch,
     # exactly once before either shard evaluates it.
     body = optimizer.critic.network_body
+    prepared = {}
     with torch.no_grad():
-        mask = body._get_masks_from_nans([current_obs] + groupmate_obs)
-        maximum = torch.sum(1 - mask, dim=1).max().to(body._current_max_agents)
+        if forward_source is None:
+            mask = body._get_masks_from_nans([current_obs] + groupmate_obs)
+            maximum = torch.sum(1 - mask, dim=1).max().to(body._current_max_agents)
+        else:
+            source, indices = forward_source
+            maxima = []
+            for start, end, device in ((split,size,secondary),(0,split,primary)):
+                with torch.cuda.device(device), torch.device(device):
+                    focal, groups = _poca_select_forward_observations(source, indices[start:end], device)
+                    prepared[start] = (focal, groups)
+                    mask = body._get_masks_from_nans([focal] + groups)
+                    maxima.append(torch.sum(1 - mask, dim=1).max().to(body._current_max_agents))
+            maximum = torch.maximum(maxima[0], maxima[1])
         body._current_max_agents.copy_(torch.maximum(body._current_max_agents, maximum))
 
     valid_rows = _POCA_GROUP_BATCH_STATE.valid_rows
@@ -4474,6 +4510,8 @@ def _poca_dual_device_forward(
         # implicit tensors. All per-minibatch metadata must refer to this shard.
         with torch.cuda.device(device), torch.device(device):
             _POCA_GROUP_BATCH_STATE.valid_rows = (
+                _poca_groupmate_valid_row_indices(cached["groupmate_counts"][start:end])
+                if forward_source is not None else
                 [_poca_remap_rows(rows, start, end) for rows in valid_rows]
                 if valid_rows is not None else None)
             _POCA_GROUP_BATCH_STATE.encoded_cache = {}
@@ -4483,11 +4521,15 @@ def _poca_dual_device_forward(
             faction = set_training_faction_rows(_poca_shard_faction_rows(faction_rows, start, end))
             packed = set_training_packed_entity_plan(None)
             try:
-                args = ([move(t) for t in current_obs],
-                        None if actions is None else move_action(actions),
-                        None if act_masks is None else move(act_masks),
-                        [[move(t) for t in member] for member in groupmate_obs],
-                        None if groupmate_actions is None else [move_action(a) for a in groupmate_actions])
+                if forward_source is None:
+                    focal = [move(t) for t in current_obs]
+                    groups = [[move(t) for t in member] for member in groupmate_obs]
+                else:
+                    focal, groups = prepared.pop(start)
+                args = (focal, None if actions is None else move_action(actions),
+                        None if act_masks is None else move(act_masks), groups,
+                        None if groupmate_actions is None else
+                        [move_action(a) for a in groupmate_actions[:len(groups)]])
                 if secondary_shard:
                     # Copy differentiably, not through state_dict/load_weights.
                     # functional_call restores authoritative parameters even
@@ -8480,6 +8522,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
 
         if (
             actor_update
+            and not getattr(_POCA_UPDATE_CACHE_STATE, "admitted_dual_share", 0)
             and not getattr(self, "_bees_factorized_poca", False)
             and cached is not None
             and not memories
@@ -8515,6 +8558,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 parallel_forward = _poca_dual_device_forward(
                     self, current_obs, actions, act_masks, groupmate_obs,
                     groupmate_actions, cached, share,
+                    forward_source=(
+                        (_POCA_UPDATE_CACHE_STATE.cache, _POCA_UPDATE_CACHE_STATE.indices)
+                        if cached.get("observations_deferred") else None
+                    ),
                 )
             except torch.cuda.OutOfMemoryError:
                 # No backward or optimizer step has happened. The helper
@@ -8527,6 +8574,13 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             if parallel_forward is None:
                 torch.cuda.synchronize(1)
                 torch.cuda.empty_cache()
+                if cached.get("observations_deferred"):
+                    current_obs, groupmate_obs = _poca_select_forward_observations(
+                        _POCA_UPDATE_CACHE_STATE.cache, _POCA_UPDATE_CACHE_STATE.indices,
+                        act_masks.device)
+                    cached["current_obs"] = current_obs
+                    cached["groupmate_obs"] = groupmate_obs
+                    cached["observations_deferred"] = False
         elif actor_update:
             parallel_forward = _poca_parallel_forward(
                 self,
@@ -8705,6 +8759,55 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         return update_stats
 
     def masked_poca_update(self, batch, num_sequences):
+        """Acquire the optional GPU before gathering wide forward inputs."""
+        from bees_hub_live_metrics import try_gpu_slot
+        from mlagents.torch_utils import default_device, torch
+
+        share = getattr(_POCA_UPDATE_CACHE_STATE, "dual_share", 0)
+        cache = getattr(_POCA_UPDATE_CACHE_STATE, "cache", None)
+        indices = getattr(_POCA_UPDATE_CACHE_STATE, "indices", None)
+        eligible = (
+            share and cache is not None and indices is not None and len(indices)>=2
+            and getattr(_POCA_UPDATE_CACHE_STATE, "minibatch", None) is None
+            and self.policy.sequence_length == 1
+            and getattr(_POCA_UPDATE_CACHE_STATE, "actor_update", True)
+            and not getattr(self, "_bees_factorized_poca", False)
+            and not _POCA_OPTIMIZATIONS.effective_sync_cleanup
+            and not _POCA_OPTIMIZATIONS.minibatch_prefetch
+            and default_device().type == "cuda"
+            and torch.cuda.is_available() and torch.cuda.device_count() == 2
+            and torch.cuda.current_device() == 0
+            and isinstance(self.policy.actor, torch.nn.Module)
+            and isinstance(self.critic, torch.nn.Module)
+            and hasattr(getattr(self.critic, "network_body", None), "_current_max_agents")
+        )
+        if eligible:
+            _POCA_UPDATE_CACHE_STATE.dual_attempts += 1
+            rows = max(1, min(len(indices)-1, len(indices)*share//100))
+            counts = cache["groupmate_counts"][indices[-rows:]]
+            shape = _poca_workspace_shape(cache, rows)
+            shape["max_groupmates"] = int(counts.max()) if counts.size else 0
+            # Dense padded observations are the dominant temporary. Count
+            # both compact and padded storage plus action fields conservatively.
+            input_bytes = rows * (1 + shape["max_groupmates"]) * (BEES_OBSERVATION_SIZE*8 + 4096)
+            with try_gpu_slot(os.environ.get("BEES_SECONDARY_LEARNER_GPU_LOCK"), 1) as admitted:
+                if not admitted:
+                    _POCA_UPDATE_CACHE_STATE.dual_busy += 1
+                elif _poca_secondary_memory_admitted(self, shape, input_bytes):
+                    _POCA_UPDATE_CACHE_STATE.admitted_dual_share = share
+                    try:
+                        result = _masked_poca_update_impl(self, batch, num_sequences)
+                        if _POCA_UPDATE_CACHE_STATE.admitted_dual_share:
+                            _POCA_UPDATE_CACHE_STATE.dual_minibatches += 1
+                            _POCA_UPDATE_CACHE_STATE.dual_rows += rows
+                        return result
+                    finally:
+                        _POCA_UPDATE_CACHE_STATE.admitted_dual_share = 0
+                else:
+                    _POCA_UPDATE_CACHE_STATE.dual_memory_rejections += 1
+        return _masked_poca_update_impl(self, batch, num_sequences)
+
+    def _masked_poca_update_impl(self, batch, num_sequences):
         prepare_started = time.perf_counter()
         tensor_cache = getattr(_POCA_UPDATE_CACHE_STATE, "cache", None)
         indices = getattr(_POCA_UPDATE_CACHE_STATE, "indices", None)
@@ -8713,8 +8816,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         if cached is None and tensor_cache is not None and indices is not None:
             transfer_started = time.perf_counter()
             cached = _select_poca_update_tensor_cache(
-                tensor_cache,
-                indices,
+                tensor_cache, indices,
+                defer_observations=bool(getattr(_POCA_UPDATE_CACHE_STATE, "admitted_dual_share", 0)),
             )
             _POCA_UPDATE_CACHE_STATE.minibatch = cached
             _poca_record_timing(
@@ -8820,43 +8923,6 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         cuda_timing = _poca_cuda_timing_begin("optimizer_total")
 
         try:
-            from bees_hub_live_metrics import try_gpu_slot
-            from mlagents.torch_utils import torch
-            share = getattr(_POCA_UPDATE_CACHE_STATE, "dual_share", 0)
-            eligible = (
-                share and cached is not None and self.policy.sequence_length == 1
-                and cached["current_obs"][0].device == torch.device("cuda", 0)
-                and cached["current_obs"][0].shape[0] >= 2
-                and not getattr(self, "_bees_factorized_poca", False)
-                and not _POCA_OPTIMIZATIONS.effective_sync_cleanup
-                and not _POCA_OPTIMIZATIONS.minibatch_prefetch
-                and cached.get("observation_dedup") is None
-                and torch.cuda.device_count() == 2
-                and isinstance(self.policy.actor, torch.nn.Module)
-                and isinstance(self.critic, torch.nn.Module)
-                and hasattr(getattr(self.critic, "network_body", None), "_current_max_agents")
-            )
-            if eligible:
-                _POCA_UPDATE_CACHE_STATE.dual_attempts += 1
-                with try_gpu_slot(os.environ.get("BEES_SECONDARY_LEARNER_GPU_LOCK"), 1) as admitted:
-                    if not admitted:
-                        _POCA_UPDATE_CACHE_STATE.dual_busy += 1
-                    else:
-                        cache = getattr(_POCA_UPDATE_CACHE_STATE, "cache", None)
-                        shape = _poca_workspace_shape(cache, cached["current_obs"][0].shape[0])
-                        if _poca_secondary_memory_admitted(
-                                self, shape, _poca_tensor_cache_nbytes(cached)):
-                            _POCA_UPDATE_CACHE_STATE.admitted_dual_share = share
-                            try:
-                                result = profiled_poca_update(self, batch, num_sequences)
-                                if _POCA_UPDATE_CACHE_STATE.admitted_dual_share:
-                                    _POCA_UPDATE_CACHE_STATE.dual_minibatches += 1
-                                    size = cached["current_obs"][0].shape[0]
-                                    _POCA_UPDATE_CACHE_STATE.dual_rows += max(1, min(size-1, size*share//100))
-                                return result
-                            finally:
-                                _POCA_UPDATE_CACHE_STATE.admitted_dual_share = 0
-                        _POCA_UPDATE_CACHE_STATE.dual_memory_rejections += 1
             return profiled_poca_update(self, batch, num_sequences)
         finally:
             _poca_cuda_timing_end(cuda_timing)
