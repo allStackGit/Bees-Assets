@@ -6173,7 +6173,7 @@ def _poca_cuda_graph_bucket(value: int, quantum: int, maximum: int) -> int:
     )
 
 
-def _poca_build_group_cuda_graph_plan(groupmate_counts, group_count, reference):
+def _poca_build_group_cuda_graph_plan(groupmate_counts, group_count, reference, dedup=None):
     import numpy as np
     from mlagents.torch_utils import torch
 
@@ -6184,6 +6184,9 @@ def _poca_build_group_cuda_graph_plan(groupmate_counts, group_count, reference):
     if int(group_count) <= 0:
         return {"group_count": 0, "positions": ()}, ()
 
+    mappings = None if dedup is None else dedup.get("group_inverse")
+    if dedup is not None and (mappings is None or len(mappings) != int(group_count)):
+        return None, None
     positions = []
     signature = []
     for position in range(int(group_count)):
@@ -6205,17 +6208,21 @@ def _poca_build_group_cuda_graph_plan(groupmate_counts, group_count, reference):
         padded[:count] = rows
         mask = np.zeros((bucket, 1), dtype=np.float32)
         mask[:count, 0] = 1.0
-        positions.append(
-            {
-                "indices": torch.as_tensor(
-                    padded,
-                    dtype=torch.long,
-                    device=reference.device,
-                ),
-                "mask": reference.new_tensor(mask),
-                "bucket": bucket,
-            }
-        )
+        entry = {
+            "indices": torch.as_tensor(padded, dtype=torch.long, device=reference.device),
+            "mask": reference.new_tensor(mask),
+            "bucket": bucket,
+        }
+        if mappings is not None:
+            mapping = mappings[position]
+            if not isinstance(mapping, torch.Tensor) or mapping.ndim != 1 or mapping.numel() != count:
+                return None, None
+            mapping = mapping.to(device=reference.device, dtype=torch.long)
+            entry["dedup_indices"] = (
+                mapping if bucket == count else
+                torch.cat((mapping, mapping[:1].expand(bucket - count)))
+            )
+        positions.append(entry)
         signature.append(bucket)
     return {
         "group_count": int(group_count),
@@ -6223,104 +6230,44 @@ def _poca_build_group_cuda_graph_plan(groupmate_counts, group_count, reference):
     }, tuple(signature)
 
 
-def _poca_copy_group_cuda_graph_plan(target, source) -> None:
-    if target is None or source is None:
-        return
-    for target_entry, source_entry in zip(
-        target["positions"],
-        source["positions"],
-    ):
-        target_entry["indices"].copy_(source_entry["indices"])
-        target_entry["mask"].copy_(source_entry["mask"])
+def _poca_graph_inputs_layout(value, tensors):
+    """Describe all graph inputs and enumerate tensor leaves in the same order.
+
+    Capture may reuse data but never a different Python branch/layout.
+    Include scalar plan metadata (slot counts, singleton decisions, kernel
+    tiles) and all tensor shapes/dtypes; actual indices are copied on replay.
+    """
+    from mlagents.torch_utils import torch
+    from mlagents.trainers.torch_entities.agent_action import AgentAction
+
+    if isinstance(value, torch.Tensor):
+        tensors.append(value)
+        return ("tensor", tuple(value.shape), value.dtype, value.device)
+    if isinstance(value, AgentAction):
+        return ("action", _poca_graph_inputs_layout(value.continuous_tensor, tensors),
+                _poca_graph_inputs_layout(value.discrete_list, tensors))
+    if isinstance(value, dict):
+        return ("dict", tuple((key, _poca_graph_inputs_layout(value[key], tensors))
+                              for key in sorted(value)))
+    if isinstance(value, (list, tuple)):
+        return (type(value), tuple(_poca_graph_inputs_layout(item, tensors) for item in value))
+    return ("scalar", value)
 
 
-def _poca_copy_agent_action(target, source) -> None:
-    if target.continuous_tensor is not None:
-        target.continuous_tensor.copy_(source.continuous_tensor)
-    for target_branch, source_branch in zip(
-        target.discrete_list,
-        source.discrete_list,
-    ):
-        target_branch.copy_(source_branch)
-
-
-def _poca_full_cuda_graph_signature(
-    cached,
-    current_obs,
-    groupmate_obs,
-    actions,
-    group_signature,
-    decay_lr,
-    decay_eps,
-    decay_bet,
-    optimizer,
-):
-    slot_limits = cached.get("slot_limits", {}) if cached is not None else {}
-    return (
-        tuple(
-            (tuple(tensor.shape), str(tensor.dtype))
-            for tensor in current_obs
-        ),
-        int(len(groupmate_obs)),
-        tuple(
-            tuple(tensor.shape)
-            for member in groupmate_obs
-            for tensor in member
-        ),
-        tuple(actions.continuous_tensor.shape),
-        tuple(
-            tuple(branch.shape)
-            for branch in actions.discrete_list
-        ),
-        tuple(group_signature),
-        tuple(
-            (str(name), int(value))
-            for name, value in sorted(slot_limits.items())
-        ),
-        tuple(float(group["lr"]) for group in optimizer.param_groups),
-        float(decay_lr),
-        float(decay_eps),
-        float(decay_bet),
-    )
-
-
-def _poca_copy_full_cuda_graph_inputs(static, live) -> None:
+def _poca_copy_full_cuda_graph_inputs(static_tensors, live_tensors) -> None:
+    from collections import defaultdict
     from mlagents.torch_utils import torch
 
+    # The complete structural signature was matched before this call.
+    # Coalesce small index/action/target copies by dtype and device.
+    buckets = defaultdict(lambda: ([], []))
     with torch.no_grad():
-        for target, source in zip(
-            static["current_obs"],
-            live["current_obs"],
-        ):
-            target.copy_(source)
-        for target_member, source_member in zip(
-            static["groupmate_obs"],
-            live["groupmate_obs"],
-        ):
-            for target, source in zip(target_member, source_member):
-                target.copy_(source)
-        _poca_copy_agent_action(static["actions"], live["actions"])
-        for target, source in zip(
-            static["groupmate_actions"],
-            live["groupmate_actions"],
-        ):
-            _poca_copy_agent_action(target, source)
-        static["act_masks"].copy_(live["act_masks"])
-        static["old_log_probs"].copy_(live["old_log_probs"])
-        static["loss_masks"].copy_(live["loss_masks"])
-        static["advantages"].copy_(live["advantages"])
-        for name in static["returns"]:
-            static["returns"][name].copy_(live["returns"][name])
-            static["old_values"][name].copy_(live["old_values"][name])
-            static["old_baselines"][name].copy_(
-                live["old_baselines"][name]
-            )
-        static["dimension_mask"].copy_(live["dimension_mask"])
-        static["sample_weights"].copy_(live["sample_weights"])
-        _poca_copy_group_cuda_graph_plan(
-            static["group_plan"],
-            live["group_plan"],
-        )
+        for target, source in zip(static_tensors, live_tensors):
+            destinations, sources = buckets[(target.device, target.dtype)]
+            destinations.append(target)
+            sources.append(source)
+        for destinations, sources in buckets.values():
+            torch._foreach_copy_(destinations, sources)
 
 
 def _poca_release_full_cuda_graph(optimizer) -> None:
@@ -6367,12 +6314,6 @@ def _poca_full_cuda_graph_update(
     from mlagents.trainers.torch_entities.utils import ModelUtils
     if (
         cached is None
-        # Packed indices and deduplicated placeholders change each minibatch.
-        # Until a capture owns stable versions of those plans, keep their
-        # forward/backward eager rather than replaying stale indices or
-        # replacing an absent gradient with a zero gradient.
-        or cached.get("packed_entity_plan") is not None
-        or cached.get("observation_dedup") is not None
         or cached.get("observations_deferred")
         or getattr(_POCA_UPDATE_CACHE_STATE, "dual_share", 0)
         or not torch.cuda.is_available()
@@ -6418,12 +6359,23 @@ def _poca_full_cuda_graph_update(
         ) + 1
         return None
 
-    group_plan, group_signature = (
-        _poca_build_group_cuda_graph_plan(
-            cached.get("groupmate_counts"),
-            len(groupmate_obs),
-            current_obs[0],
-        )
+    dedup = cached.get("observation_dedup")
+    packed = cached.get("packed_entity_plan")
+    # Graph execution cannot read pageable CPU indices during capture.
+    # Move only metadata that is not already on this device.
+    device = current_obs[0].device
+    def place(tensor):
+        return tensor.to(device=device, non_blocking=True)
+
+    packed = _poca_transform_selected_minibatch(packed, place)
+    if dedup is not None:
+        dedup = _poca_transform_selected_minibatch(dedup, place)
+        if (len(dedup.get("unique_obs", ())) != 1
+                or dedup["current_inverse"].numel() != current_obs[0].shape[0]):
+            _poca_release_full_cuda_graph(optimizer)
+            return None
+    group_plan, group_signature = _poca_build_group_cuda_graph_plan(
+        cached.get("groupmate_counts"), len(groupmate_obs), current_obs[0], dedup
     )
     if (
         group_plan is None
@@ -6439,16 +6391,34 @@ def _poca_full_cuda_graph_update(
         ) + 1
         return None
 
-    signature = _poca_full_cuda_graph_signature(
-        cached,
-        current_obs,
-        groupmate_obs,
-        actions,
-        group_signature,
-        decay_lr,
-        decay_eps,
-        decay_bet,
-        optimizer,
+    live = {
+        "current_obs": current_obs,
+        "groupmate_obs": groupmate_obs,
+        "actions": actions,
+        "groupmate_actions": groupmate_actions,
+        "act_masks": act_masks,
+        "returns": returns,
+        "old_values": old_values,
+        "old_baselines": old_baseline_values,
+        "old_log_probs": old_log_probs,
+        "loss_masks": loss_masks,
+        "advantages": advantages,
+        "dimension_mask": dimension_mask,
+        "sample_weights": sample_weights,
+        "group_plan": group_plan,
+        "packed_plan": packed,
+        "dedup_plan": None if dedup is None else {
+            "unique_obs": dedup["unique_obs"],
+            "current_inverse": dedup["current_inverse"],
+            "packed_entity_plan": dedup.get("packed_entity_plan"),
+        },
+    }
+    live_tensors = []
+    signature = (
+        _poca_graph_inputs_layout(live, live_tensors),
+        tuple(sorted((cached.get("slot_limits") or {}).items())),
+        tuple(float(group["lr"]) for group in optimizer.param_groups),
+        float(decay_lr), float(decay_eps), float(decay_bet),
     )
     state = getattr(
         optimizer,
@@ -6490,23 +6460,6 @@ def _poca_full_cuda_graph_update(
         ) + 1
         return None
 
-    live = {
-        "current_obs": current_obs,
-        "groupmate_obs": groupmate_obs,
-        "actions": actions,
-        "groupmate_actions": groupmate_actions,
-        "act_masks": act_masks,
-        "returns": returns,
-        "old_values": old_values,
-        "old_baselines": old_baseline_values,
-        "old_log_probs": old_log_probs,
-        "loss_masks": loss_masks,
-        "advantages": advantages,
-        "dimension_mask": dimension_mask,
-        "sample_weights": sample_weights,
-        "group_plan": group_plan,
-    }
-
     if state["graph"] is not None:
         if state["signature"] != signature:
             # An obsolete graph pins VRAM even when nothing can replay it.
@@ -6522,7 +6475,7 @@ def _poca_full_cuda_graph_update(
             return None
         optimizer._bees_full_cuda_graph_managed = True
         copy_started = time.perf_counter()
-        _poca_copy_full_cuda_graph_inputs(state["static"], live)
+        _poca_copy_full_cuda_graph_inputs(state["static_tensors"], live_tensors)
         _poca_record_timing(
             "cuda_graph_input_copy",
             time.perf_counter() - copy_started,
@@ -6597,7 +6550,11 @@ def _poca_full_cuda_graph_update(
     # would change Adam's momentum, step counters, and checkpoint lineage.
     _poca_prepare_cuda_capturable_adam(optimizer)
 
-    static = live
+    # Own the capture's buffers rather than overwriting a minibatch view
+    # that might alias the frozen update cache. Warmup needs no private copy.
+    static = live if not state["capture_warmed"] else _poca_transform_selected_minibatch(
+        live, lambda tensor: tensor.detach().clone()
+    )
     previous_group_plan = getattr(
         _POCA_GROUP_BATCH_STATE,
         "graph_plan",
@@ -6675,11 +6632,17 @@ def _poca_full_cuda_graph_update(
             optimizer.step()
         return policy_loss, value_loss, baseline_loss
 
+    from bees_mlagents_structured_policy import (
+        set_training_packed_entity_plan, reset_training_packed_entity_plan,
+    )
+    packed_token = set_training_packed_entity_plan(
+        static["packed_plan"], static["current_obs"][0]
+    )
     capture_started = time.perf_counter()
     try:
         _POCA_GROUP_BATCH_STATE.graph_plan = static["group_plan"]
         _POCA_GROUP_BATCH_STATE.encoded_cache = {}
-        _POCA_GROUP_BATCH_STATE.dedup_plan = None
+        _POCA_GROUP_BATCH_STATE.dedup_plan = static["dedup_plan"]
         _POLICY_DIMENSION_MASK_STATE.mask = static["dimension_mask"]
         _POLICY_DIMENSION_MASK_STATE.sample_weights = static[
             "sample_weights"
@@ -6724,6 +6687,7 @@ def _poca_full_cuda_graph_update(
                 optimizer_step=True
             )
     finally:
+        reset_training_packed_entity_plan(packed_token)
         _POCA_GROUP_BATCH_STATE.graph_plan = previous_group_plan
         _POCA_GROUP_BATCH_STATE.encoded_cache = previous_cache
         _POCA_GROUP_BATCH_STATE.dedup_plan = previous_dedup
@@ -6736,6 +6700,8 @@ def _poca_full_cuda_graph_update(
     state["graph"] = graph
     state["signature"] = signature
     state["static"] = static
+    state["static_tensors"] = []
+    _poca_graph_inputs_layout(static, state["static_tensors"])
     state["outputs"] = (
         policy_loss,
         value_loss,
@@ -7122,7 +7088,12 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     cache_key = id(source)
                     encoded = cache.get(cache_key)
                     if encoded is None:
-                        encoded = self.observation_encoder([source])
+                        if dedup_plan is None:
+                            encoded = self.observation_encoder([source])
+                        else:
+                            encoded = dedup_unique_encoding().index_select(
+                                0, dedup_plan["current_inverse"]
+                            )
                         cache[cache_key] = encoded
                     outputs.append(encoded)
 
@@ -7136,18 +7107,20 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         outputs.extend(cached_group)
                         return outputs
 
-                    selected = []
-                    for member, entry in zip(group_members, entries):
-                        source = member[0]
-                        selected.append(
-                            source.index_select(0, entry["indices"])
+                    if dedup_plan is not None:
+                        # Placeholder observations contain only validity.
+                        # Gather from the one exact unique encoding instead.
+                        unique_encoded = dedup_unique_encoding()
+                        merged_encoded = unique_encoded.index_select(
+                            0, torch.cat([entry["dedup_indices"] for entry in entries])
                         )
-                    merged = (
-                        selected[0]
-                        if len(selected) == 1
-                        else torch.cat(selected, dim=0)
-                    )
-                    merged_encoded = self.observation_encoder([merged])
+                    else:
+                        selected = [
+                            member[0].index_select(0, entry["indices"])
+                            for member, entry in zip(group_members, entries)
+                        ]
+                        merged = selected[0] if len(selected) == 1 else torch.cat(selected, dim=0)
+                        merged_encoded = self.observation_encoder([merged])
 
                     offset = 0
                     encoded_group = []
@@ -7279,8 +7252,6 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         self_attn_masks = []
         self_attn_inputs = []
 
-        if graph_plan is not None:
-            dedup_plan = None
         group_dedup_mappings = (
             dedup_plan.get("group_inverse", ())
             if dedup_plan is not None
