@@ -38,7 +38,7 @@ ACTION_GROUP_ENTROPY = True
 HISTORICAL_CHECKPOINT_POOL = True
 ENTROPY_GROUPS = ("movement", "aiming", "firing", "special_abilities", "communication")
 MAX_EVENT_FILES = 64
-MAX_METRIC_BYTES = 32768
+MAX_METRIC_BYTES = 48 * 1024
 MAX_EVENT_ROWS_PER_POLL = 4096
 TAGS = {
     "Environment/Cumulative Reward": ("mean_reward", "scalar"),
@@ -670,7 +670,7 @@ class EventProgress:
                     continue
                 unit=("ratio" if key.endswith("clip_fraction") else
                       "scalar" if key.endswith(("sampled_kl","gradient_cosine")) else "count")
-                measurement=measured_metric(value,unit)
+                measurement=measured_metric(float(value),unit)
                 if measurement is not None:
                     metrics[key]=measurement
         ppo=self._live_sample("ppo-live")

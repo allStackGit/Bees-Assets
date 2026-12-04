@@ -1819,6 +1819,7 @@ def _full_team_agent_manager_type():
     from bees_wan_transport import ObservedTeamTrajectory
 
     end_prefix = "Bees/FullTeamReturns/End/"
+    duration_prefix = "Bees/FullTeamReturns/Duration/"
 
     class FullTeamAgentManager(AgentManager):
         def __init__(self, *args, versions, retain_training=True, **kwargs):
@@ -1887,7 +1888,16 @@ def _full_team_agent_manager_type():
         def record_environment_stats(self, env_stats, worker_id):
             finished = set()
             ordinary = {}
+            durations = {}
             for key, values in env_stats.items():
+                if key.startswith(duration_prefix):
+                    group = int(key[len(duration_prefix):])
+                    if len(values) != 1 or not math.isfinite(float(values[0][0])) or float(values[0][0]) < 0:
+                        raise RuntimeError('Invalid Unity battle duration record.')
+                    durations[(worker_id, group)] = float(values[0][0])
+            for key, values in env_stats.items():
+                if key.startswith(duration_prefix):
+                    continue
                 if not key.startswith(end_prefix):
                     ordinary[key] = values
                     continue
@@ -1899,7 +1909,7 @@ def _full_team_agent_manager_type():
                 finished.add(identity)
                 for trajectory, endpoint, versions in self._pending_team_segments.pop(identity, ()):
                     self.trajectory_queue.put(ObservedTeamTrajectory(
-                        trajectory, final_total - endpoint, versions,
+                        trajectory, final_total - endpoint, versions, durations.get(identity),
                     ))
             expected = {identity for identity in self._expected_team_ends if identity[0] == worker_id}
             if not expected.issubset(finished):

@@ -145,6 +145,7 @@ class ObservedTeamTrajectory:
     trajectory: Any
     observed_team_tail: float
     collection_policy_versions: dict
+    battle_duration_seconds: float | None = None
 
     def __getattr__(self, name):
         return getattr(object.__getattribute__(self, "trajectory"), name)
@@ -168,6 +169,7 @@ class PreparedPocaTrajectory:
     all_group_dones_reached: bool
     buffer: Any
     observed_team_tail: float | None = None
+    battle_duration_seconds: float | None = None
 
     @classmethod
     def from_trajectory(cls, trajectory):
@@ -180,6 +182,7 @@ class PreparedPocaTrajectory:
             trajectory.next_obs, trajectory.next_group_obs,
             trajectory.all_group_dones_reached, trajectory.to_agentbuffer(),
             getattr(trajectory, "observed_team_tail", None),
+            getattr(trajectory, "battle_duration_seconds", None),
         )
 
     @property
@@ -218,6 +221,9 @@ class PreparedPocaTrajectory:
         if tail is not None and (not isinstance(tail, (int, float))
                                  or isinstance(tail, bool) or not math.isfinite(tail)):
             raise ValueError("Prepared POCA trajectory has a nonfinite observed team return.")
+        duration = getattr(self, 'battle_duration_seconds', None)
+        if duration is not None and (type(duration) not in (int, float) or not math.isfinite(duration) or duration < 0):
+            raise ValueError('Prepared POCA trajectory has invalid battle duration.')
         terminal = self.steps.terminal
         required = (BufferKey.ENVIRONMENT_REWARDS, BufferKey.GROUP_REWARD,
                     BufferKey.DONE, BufferKey.GROUP_DONES)

@@ -513,6 +513,7 @@ class ElasticWanBroker(base.WanActorBroker):
         self._learner_updates_by_version = {}
         self._published_learner_update = 0
         self._policy_lag_steps = collections.Counter()
+        self._battle_duration_steps = collections.Counter()
         self._accepted_stale_batches = 0
         self._accepted_stale_steps = 0
         self._consumed_stale_trajectories = 0
@@ -1144,6 +1145,14 @@ class ElasticWanBroker(base.WanActorBroker):
         lag = None if collected is None else self._published_learner_update - collected
         self._policy_lag_steps[(kind, policy_lag_bucket(lag))] += steps
 
+    def _record_duration_steps_locked(self, kind, counts):
+        for bucket, steps in counts.items():
+            self._battle_duration_steps[(kind, bucket)] += steps
+
+    def _record_duration_batch_locked(self, kind, batch):
+        self._record_duration_steps_locked(kind, batch.get('battle_duration_steps') or
+                                          {'unknown': int(batch.get('step_count', 0) or 0)})
+
     def _policy_lag_locked(self, supplied: Any) -> int:
         expected = self._policy_versions_locked()
         if not expected:
@@ -1214,6 +1223,7 @@ class ElasticWanBroker(base.WanActorBroker):
                 discarded_steps = int(batch.get("step_count", 0) or 0)
                 self._discarded_stale_steps += discarded_steps
                 self._record_policy_lag_locked('discarded', batch.get('policy_versions'), discarded_steps)
+                self._record_duration_batch_locked('discarded', batch)
                 self._release_pending_experiences_locked(discarded_steps)
             else:
                 retained.append(batch)
@@ -1370,6 +1380,8 @@ class ElasticWanBroker(base.WanActorBroker):
         step_count = 0
         estimated_bytes = 1024
         team_steps: Dict[str, int] = collections.defaultdict(int)
+        from bees_hub_live_metrics import battle_duration_bucket
+        duration_steps = collections.Counter()
         from bees_wan_transport import (
             PreparedPocaTrajectory, supports_prepared_poca, supports_full_team_returns,
         )
@@ -1411,6 +1423,7 @@ class ElasticWanBroker(base.WanActorBroker):
             elif not isinstance(steps, list) or not steps:
                 raise ValueError("trajectory must contain at least one experience step")
             step_count += len(steps)
+            duration_steps[battle_duration_bucket(getattr(trajectory, 'battle_duration_seconds', None))] += len(steps)
             # Approximate transfer volume without serializing the trajectory
             # a second time on admission. The NumPy observation buffers dominate.
             if serialized_payload is None:
@@ -1430,6 +1443,7 @@ class ElasticWanBroker(base.WanActorBroker):
             "step_count": step_count,
             "estimated_bytes": estimated_bytes,
             "policy_lag_at_submit": int(policy_lag),
+            "battle_duration_steps": dict(duration_steps),
             "ghost_steps": ghost_steps,
             "learning_team_epoch": supplied_team_epoch,
         }
@@ -1493,6 +1507,7 @@ class ElasticWanBroker(base.WanActorBroker):
                 self._accepted_ghost_steps_total += ghost_steps
                 self._accepted_steps_by_actor[actor_id] += step_count
                 self._record_policy_lag_locked('accepted', item['policy_versions'], step_count)
+                self._record_duration_batch_locked('accepted', item)
                 if policy_lag > 0:
                     self._accepted_stale_batches += 1
                     self._accepted_stale_steps += step_count
@@ -1562,12 +1577,12 @@ class ElasticWanBroker(base.WanActorBroker):
     def consume_versioned_trajectory(
         self, policy_versions, control_epoch, learning_team_epoch,
         actor_id, step_count, consumed, released, delivered, ghost, actor_instance_id=None,
-        supply_group=None,
+        supply_group=None, battle_duration_seconds=None,
     ) -> Optional[int]:
         """Validate and account one dequeue using the cohort implementation."""
         return self.consume_versioned_trajectories([(
             policy_versions, control_epoch, learning_team_epoch,
-            actor_id, step_count, consumed, released, delivered, ghost, actor_instance_id, supply_group,
+            actor_id, step_count, consumed, released, delivered, ghost, actor_instance_id, supply_group, battle_duration_seconds,
         )])[0]
 
     def consume_versioned_trajectories(self, requests):
@@ -1591,10 +1606,11 @@ class ElasticWanBroker(base.WanActorBroker):
             for request in requests:
                 (versions, control, team, actor_id, steps,
                  consumed, released, delivered, ghost, *owner) = request
-                if len(owner) > 2:
+                if len(owner) > 3:
                     raise ValueError("Invalid trajectory owner identity.")
                 instance = owner[0] if owner else None
                 group = owner[1] if len(owner) > 1 else None
+                duration = owner[2] if len(owner) > 2 else None
                 if group is not None and not isinstance(group, str):
                     raise ValueError("Invalid trajectory supply group.")
                 if type(steps) is not int or steps < 0:
@@ -1621,7 +1637,7 @@ class ElasticWanBroker(base.WanActorBroker):
                 if lag is None:
                     discarded_count += 1
                     discarded_steps += steps
-                    lag_observations.append(('discarded', versions, steps))
+                    lag_observations.append(('discarded', versions, steps, duration))
                     if not released:
                         release_steps += steps
                     continue
@@ -1637,13 +1653,15 @@ class ElasticWanBroker(base.WanActorBroker):
                     release_steps += steps
                     if delivered:
                         delivered_steps += steps
-                        lag_observations.append(('delivered', versions, steps))
+                        lag_observations.append(('delivered', versions, steps, duration))
 
             # The only operation that may reject accounting happens before
             # any counters are updated. A bad cohort cannot partially commit.
             self._release_pending_experiences_locked(release_steps)
-            for kind, versions, steps in lag_observations:
+            from bees_hub_live_metrics import battle_duration_bucket
+            for kind, versions, steps, duration in lag_observations:
                 self._record_policy_lag_locked(kind, versions, steps)
+                self._record_duration_steps_locked(kind, {battle_duration_bucket(duration): steps})
             for actor_id, steps in actor_steps.items():
                 self._consumed_steps_by_actor[actor_id] += steps
             for group, steps in group_steps.items():
@@ -1692,7 +1710,7 @@ class ElasticWanBroker(base.WanActorBroker):
             self._pipeline_snapshot = {key: int(value) for key, value in snapshot.items()}
 
     def record_versioned_trajectory_discarded(
-        self, step_count: int, *, already_released: bool = False
+        self, step_count: int, *, already_released: bool = False, policy_versions=None, battle_duration_seconds=None
     ) -> None:
         if step_count < 0:
             raise ValueError("versioned trajectory step count may not be negative")
@@ -1701,6 +1719,9 @@ class ElasticWanBroker(base.WanActorBroker):
                 self._release_pending_experiences_locked(step_count)
             self._discarded_stale_trajectories += 1
             self._discarded_stale_trajectory_steps += int(step_count)
+            from bees_hub_live_metrics import battle_duration_bucket
+            self._record_policy_lag_locked('discarded', policy_versions, int(step_count))
+            self._record_duration_steps_locked('discarded', {battle_duration_bucket(battle_duration_seconds): int(step_count)})
 
     def drain_current_batches(self, limit: int) -> Tuple[Mapping[str, Any], ...]:
         """Drain current-policy batches fairly across actors without sacrificing capacity.
@@ -1736,6 +1757,7 @@ class ElasticWanBroker(base.WanActorBroker):
                     discarded = int(batch.get("step_count", 0) or 0)
                     self._discarded_stale_steps += discarded
                     self._record_policy_lag_locked('discarded', batch.get('policy_versions'), discarded)
+                    self._record_duration_batch_locked('discarded', batch)
                     self._release_pending_experiences_locked(discarded)
 
             if not candidates:
@@ -1812,6 +1834,7 @@ class ElasticWanBroker(base.WanActorBroker):
                     discarded = int(batch.get("step_count", 0) or 0)
                     self._discarded_stale_steps += discarded
                     self._record_policy_lag_locked('discarded', batch.get('policy_versions'), discarded)
+                    self._record_duration_batch_locked('discarded', batch)
                     self._release_pending_experiences_locked(discarded)
             return tuple(retained)
 
@@ -1826,7 +1849,7 @@ class ElasticWanBroker(base.WanActorBroker):
             accepted = []
             dropped_batches = dropped_steps = 0
             generations = {}
-            for versions, control, team, steps in records:
+            for versions, control, team, steps, *duration_hist in records:
                 if type(steps) is not int or steps < 0:
                     raise ValueError("Invalid asynchronous WAN batch size.")
                 identity = (control, team, frozenset(versions.items()))
@@ -1840,6 +1863,7 @@ class ElasticWanBroker(base.WanActorBroker):
                     dropped_batches += 1
                     dropped_steps += steps
                     self._record_policy_lag_locked('discarded', versions, steps)
+                    self._record_duration_steps_locked('discarded', duration_hist[0] if duration_hist else {'unknown': steps})
             self._release_pending_experiences_locked(dropped_steps)
             self._discarded_stale_batches += dropped_batches
             self._discarded_stale_steps += dropped_steps
@@ -1863,6 +1887,7 @@ class ElasticWanBroker(base.WanActorBroker):
                 self._discarded_stale_batches += 1
                 self._discarded_stale_steps += int(batch.get("step_count", 0) or 0)
                 self._record_policy_lag_locked("discarded", batch.get("policy_versions"), int(batch.get("step_count", 0) or 0))
+                self._record_duration_batch_locked("discarded", batch)
                 self.release_queued_batch(batch)
             if time.monotonic() >= deadline:
                 raise queue.Empty
@@ -2063,9 +2088,11 @@ class ElasticWanBroker(base.WanActorBroker):
                 duplicate_uploads_total=self._duplicate_uploads_total,
                 **self.upload_admission_snapshot(),
             )
-            from bees_hub_live_metrics import policy_lag_buckets, publish_policy_lag
+            from bees_hub_live_metrics import policy_lag_buckets, battle_duration_buckets, publish_policy_lag
             lag_counts = {f'policy_lag_{bucket}_{kind}_total': self._policy_lag_steps[(kind, bucket)]
                           for bucket in policy_lag_buckets() for kind in ('accepted', 'delivered', 'discarded')}
+            lag_counts.update({f'policy_lag_duration_{bucket}_{kind}_total': self._battle_duration_steps[(kind, bucket)]
+                               for bucket in battle_duration_buckets() for kind in ('accepted', 'delivered', 'discarded')})
         publish_policy_lag('policy-lag-broker-live', lag_counts)
         raw = json.dumps(value, separators=(",", ":"), allow_nan=False)
         if len(raw) > 8192:

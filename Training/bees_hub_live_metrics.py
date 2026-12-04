@@ -91,6 +91,19 @@ def policy_lag_bucket(lag):
     return '32_plus'
 
 
+def battle_duration_buckets():
+    return ('0_5','5_15','15_30','30_60','60_120','120_240','240_plus','unknown')
+
+
+def battle_duration_bucket(duration):
+    if type(duration) not in (int, float) or not math.isfinite(duration) or duration < 0:
+        return 'unknown'
+    for limit, bucket in zip((5,15,30,60,120,240), battle_duration_buckets()):
+        if duration < limit:
+            return bucket
+    return '240_plus'
+
+
 def publish_policy_lag(name, values):
     if configured():
         _publish(name, values, time.monotonic())

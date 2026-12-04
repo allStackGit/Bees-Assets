@@ -1071,6 +1071,7 @@ internal sealed class RlOneVsOneAgent : Agent
         // This separate end record is authoritative even if the last controllable
         // ship died earlier. The ELO marker remains transport-only.
         Academy.Instance.StatsRecorder.Add(FullTeamReturnEndPrefix + group.GetId(), total);
+        Academy.Instance.StatsRecorder.Add("Bees/FullTeamReturns/Duration/" + group.GetId(), result.DurationSeconds);
         FullTeamRewardTotals[group] = total + GetExplicitOutcomeMarker(side, result);
         group.SetGroupReward(FullTeamRewardTotals[group]);
         group.EndGroupEpisode();

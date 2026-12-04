@@ -198,6 +198,8 @@ const METRICS=Object.freeze(['training_steps','training_steps_this_job','elapsed
     'wan_consumed_stale_steps_total','wan_discarded_stale_steps_total',
     'wan_ppo_delivered_steps_total',
     'policy_lag_counts_update','policy_lag_probe_update',
+    ...['0_5','5_15','15_30','30_60','60_120','120_240','240_plus','unknown'].flatMap(bucket=>
+        ['accepted_total','delivered_total','discarded_total'].map(suffix=>'policy_lag_duration_'+bucket+'_'+suffix)),
     ...[...Array.from({length:9},(_,i)=>String(i)),'9_15','16_31','32_plus','unknown'].flatMap(bucket=>[
         'accepted_total','delivered_total','discarded_total','ppo_experiences',
         ...(bucket==='unknown'?[]:['probe_rows','probe_components','sampled_kl','clip_fraction','effective_clip_fraction','gradient_cosine'])
@@ -849,7 +851,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                     throw Error('Native Bees progress path is redirected.');
                 fd=fs.openSync(progress,'r');
                 const stat=fs.fstatSync(fd);
-                if(!stat.isFile()||stat.size<1||stat.size>32768)
+                if(!stat.isFile()||stat.size<1||stat.size>48*1024)
                     throw Error('Invalid Bees progress report size.');
                 const bytes=Buffer.alloc(stat.size);
                 if(fs.readSync(fd,bytes,0,bytes.length,0)!==bytes.length)

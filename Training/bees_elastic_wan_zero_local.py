@@ -108,6 +108,7 @@ class _VersionedTrajectory:
             self.policy_versions, self.control_epoch, self.learning_team_epoch,
             self.actor_id, self.step_count, self._consumed_accounted,
             self._pending_released, delivered, ghost, self.actor_instance_id, self.supply_group,
+            getattr(self.trajectory, 'battle_duration_seconds', None),
         )
 
     def consume(self, *, delivered: bool, ghost: bool) -> bool:
@@ -159,7 +160,9 @@ class _VersionedTrajectory:
         if self._discarded_accounted:
             return
         self.broker.record_versioned_trajectory_discarded(
-            self.step_count, already_released=self._pending_released
+            self.step_count, already_released=self._pending_released,
+            policy_versions=self.policy_versions,
+            battle_duration_seconds=getattr(self.trajectory, 'battle_duration_seconds', None),
         )
         self._discarded_accounted = True
         self._pending_released = True
@@ -577,7 +580,7 @@ class ZeroLocalElasticWanEnvManagerMixin(elastic.ElasticWanEnvManagerMixin):
         # AgentBuffer graph stays in the learner process.
         keep = self._bees_wan_broker.validate_handoff_batches([
             (batch["policy_versions"], batch["control_epoch"],
-             batch.get("learning_team_epoch"), batch["step_count"])
+             batch.get("learning_team_epoch"), batch["step_count"], batch.get("battle_duration_steps") or {"unknown": batch["step_count"]})
             for batch in batches
         ])
         if len(keep) != len(batches):

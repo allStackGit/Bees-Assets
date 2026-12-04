@@ -1608,13 +1608,13 @@ class BottleneckEvidence {
             name==='pipeline_timing_sample_count'?6:7;
         const additions=Object.entries(derived).sort(
             ([a],[b])=>priority(a)-priority(b));
-        // A heavily instrumented job can approach the 32-KiB report limit.
+        // A heavily instrumented job can approach the report byte limit.
         // Retain confirmed bottlenecks first and then as many of the
         // remaining measurements as fit, without widening the envelope.
         while(additions.length) {
             const enriched={...progress,metrics:{
                 ...metrics,...Object.fromEntries(additions)}};
-            if(JSON.stringify(enriched).length<=32768)return enriched;
+            if(JSON.stringify(enriched).length<=48*1024)return enriched;
             additions.pop();
         }
         return progress;
