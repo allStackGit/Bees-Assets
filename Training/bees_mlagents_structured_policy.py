@@ -186,6 +186,75 @@ if _PACKED_ATTENTION_TRITON:
     import triton
     import triton.language as tl
 
+    @triton.jit(do_not_specialize=["ROWS"])
+    def _small_mlp_forward(X, W1, B1, W2, B2, HIDDEN, OUT, ROWS,
+                           X_STRIDE: tl.constexpr, K: tl.constexpr, H: tl.constexpr,
+                           BK: tl.constexpr, BH: tl.constexpr, M: tl.constexpr,
+                           SLOPE1: tl.constexpr, SLOPE2: tl.constexpr):
+        # One row tile executes both matrix operations. The first activation
+        # feeds the second matrix operation in registers, rather than a
+        # separate global-memory round trip and another GEMM launch.
+        r = tl.program_id(0)*M + tl.arange(0, M)
+        k = tl.arange(0, BK)
+        h = tl.arange(0, BH)
+        x = tl.load(X+r[:,None]*X_STRIDE+k[None,:],
+                    (r[:,None]<ROWS)&(k[None,:]<K), 0.0).to(tl.bfloat16)
+        w1 = tl.load(W1+h[None,:]*K+k[:,None],
+                     (k[:,None]<K)&(h[None,:]<H), 0.0).to(tl.bfloat16)
+        b1 = tl.load(B1+h, h<H, 0.0).to(tl.bfloat16).to(tl.float32)
+        pre = (tl.dot(x,w1)+b1[None,:]).to(tl.bfloat16).to(tl.float32)
+        hidden = tl.where(pre>0.0,pre,pre*SLOPE1).to(tl.bfloat16)
+        # Needed by weight-gradient GEMM, but never reloaded by forward.
+        tl.store(HIDDEN+r[:,None]*H+h[None,:], hidden,
+                 (r[:,None]<ROWS)&(h[None,:]<H))
+        w2 = tl.load(W2+h[None,:]*H+h[:,None],
+                     (h[:,None]<H)&(h[None,:]<H), 0.0).to(tl.bfloat16)
+        b2 = tl.load(B2+h, h<H, 0.0).to(tl.bfloat16).to(tl.float32)
+        pre2 = (tl.dot(hidden,w2)+b2[None,:]).to(tl.bfloat16).to(tl.float32)
+        out = tl.where(pre2>0.0,pre2,pre2*SLOPE2)
+        tl.store(OUT+r[:,None]*H+h[None,:], out,
+                 (r[:,None]<ROWS)&(h[None,:]<H))
+
+    class _SmallMLP(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, values, w1, b1, w2, b2, slope1, slope2):
+            rows, width = values.shape
+            hidden_width = w1.shape[0]
+            hidden = values.new_empty((rows,hidden_width), dtype=torch.bfloat16)
+            out = values.new_empty((rows,hidden_width))
+            with torch.cuda.device(values.device):
+                _small_mlp_forward[(triton.cdiv(rows,32),)](
+                    values,w1,b1,w2,b2,hidden,out,rows,values.stride(0),width,hidden_width,
+                    max(16,triton.next_power_of_2(width)),
+                    triton.next_power_of_2(hidden_width),32,slope1,slope2,num_warps=4)
+            ctx.save_for_backward(values,w1,w2,hidden,out)
+            ctx.slopes = slope1,slope2
+            return out
+
+        @staticmethod
+        def backward(ctx, grad):
+            values,w1,w2,hidden,out = ctx.saved_tensors
+            s1,s2 = ctx.slopes
+            needs = ctx.needs_input_grad
+            # Use native BF16 GEMMs for the large batch reductions. No
+            # per-tile weight-gradient buffer or atomic accumulation.
+            # Round the activation/linear gradients at the same boundaries
+            # as a BF16 autocast MLP, returning FP32 master-weight gradients.
+            d2 = torch.where(out>0,grad,grad*s2).to(torch.bfloat16)
+            dw2 = (d2.T @ hidden).float() if needs[3] else None
+            db2 = d2.sum(dim=0).float() if needs[4] else None
+            dx = dw1 = db1 = None
+            if any(needs[:3]):
+                dh = d2 @ w2.to(torch.bfloat16)
+                d1 = torch.where(hidden>0,dh.float(),dh.float()*s1).to(torch.bfloat16)
+                if needs[0]:
+                    dx = (d1 @ w1.to(torch.bfloat16)).float()
+                if needs[1]:
+                    dw1 = (d1.T @ values.to(torch.bfloat16)).float()
+                if needs[2]:
+                    db1 = d1.sum(dim=0).float()
+            return dx,dw1,db1,dw2,db2,None,None
+
     @triton.jit
     def _packed_attention_forward(
         X, Q, K, Presence, Offsets, Out, Weights, Unclamped,
@@ -636,14 +705,17 @@ def _learner_bf16_eligible(values, weight):
             # inert columns. Keep small unaligned projections in FP32.
             and (weight.shape[1] % 8 == 0 or weight.shape[1] >= 128)
             and values.numel() // weight.shape[1] >= 256):
-        device = values.device
-        supported = _LEARNER_BF16_DEVICES.get(device)
-        if supported is None:
-            with torch.cuda.device(device):
-                supported = bool(torch.cuda.is_bf16_supported(including_emulation=False))
-            _LEARNER_BF16_DEVICES[device] = supported
-        return supported
+        return _learner_bf16_supported(values.device)
     return False
+
+
+def _learner_bf16_supported(device):
+    supported = _LEARNER_BF16_DEVICES.get(device)
+    if supported is None:
+        with torch.cuda.device(device):
+            supported = bool(torch.cuda.is_bf16_supported(including_emulation=False))
+        _LEARNER_BF16_DEVICES[device] = supported
+    return supported
 
 
 def learner_linear(values, weight, bias=None):
@@ -691,6 +763,30 @@ def learner_linear_encoder(module, values):
 
 class _LearnerMLP(nn.Sequential):
     def forward(self, values):
+        if (_PACKED_ATTENTION_TRITON and _LEARNER_BF16
+                and values.device.type == "cuda" and values.dtype == torch.float32
+                and torch.is_grad_enabled() and not torch.onnx.is_in_onnx_export()
+                and values.ndim in (2,3) and values.stride(-1)==1
+                and len(self)==4 and type(self[0]) is nn.Linear
+                and type(self[1]) is nn.LeakyReLU and type(self[2]) is nn.Linear
+                and type(self[3]) is nn.LeakyReLU
+                and all(layer.bias is not None and layer.weight.is_contiguous()
+                        and layer.bias.is_contiguous()
+                        and layer.weight.dtype==layer.bias.dtype==torch.float32
+                        for layer in (self[0],self[2]))
+                and self[0].in_features==values.shape[-1]
+                and 0<self[0].in_features<=32
+                and self[0].out_features==self[2].in_features==self[2].out_features
+                and self[0].out_features in (32,48,64)
+                and values.numel()//values.shape[-1]>=256
+                and self[1].negative_slope>0 and self[3].negative_slope>0
+                and _learner_bf16_supported(values.device)):
+            flat = values if values.ndim==2 else values.reshape(-1,values.shape[-1])
+            first,second = self[0],self[2]
+            output = _SmallMLP.apply(flat,first.weight,first.bias,second.weight,second.bias,
+                                     self[1].negative_slope,self[3].negative_slope)
+            record_kernel_dispatch("bf16_fused_small_mlp",values.device)
+            return output.reshape(*values.shape[:-1],second.out_features)
         if (_LEARNER_BF16 and values.device.type == "cuda"
                 and torch.is_grad_enabled() and not torch.onnx.is_in_onnx_export()):
             if (len(self) == 4 and type(self[0]) is nn.Linear
