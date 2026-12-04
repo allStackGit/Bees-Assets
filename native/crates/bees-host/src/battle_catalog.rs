@@ -4308,7 +4308,14 @@ fn commit_campaign_edit<T: Serialize>(
     root: &Path, prefix: &str, filename: &str, value: &T,
 ) -> io::Result<()> {
     fs::create_dir_all(root)?;
+    // Replay orders receipts numerically. Append beyond every occupied slot,
+    // including an interrupted write, so earlier gaps cannot reorder an edit.
     let mut number = 0_u64;
+    for entry in fs::read_dir(root)? {
+        if let Some(taken) = numbered_entry(&entry?.file_name(), prefix) {
+            number = number.max(taken);
+        }
+    }
     let directory = loop {
         number = number.checked_add(1)
             .ok_or_else(|| invalid("campaign edit receipt sequence exhausted"))?;
@@ -4321,13 +4328,27 @@ fn commit_campaign_edit<T: Serialize>(
     };
     let pending = directory.join(format!("{filename}.tmp"));
     let final_path = directory.join(filename);
-    let file = fs::OpenOptions::new().create_new(true).write(true)
-        .open(&pending)?;
-    serde_json::to_writer(&file, value)
-        .map_err(|error| invalid(format!("cannot serialize campaign edit: {error}")))?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(pending, &final_path)?;
+    let file = match fs::OpenOptions::new().create_new(true).write(true).open(&pending) {
+        Ok(file) => file,
+        Err(error) => {
+            let _ = fs::remove_dir(&directory);
+            return Err(error);
+        }
+    };
+    let publish = || {
+        serde_json::to_writer(&file, value)
+            .map_err(|error| invalid(format!("cannot serialize campaign edit: {error}")))?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&pending, &final_path)
+    };
+    if let Err(error) = publish() {
+        // This directory was created by this writer. Only remove the
+        // unpublished receipt and the directory if it is now empty.
+        let _ = fs::remove_file(&pending);
+        let _ = fs::remove_dir(&directory);
+        return Err(error);
+    }
     // The ledger can see the edit once the rename succeeds. A sync failure
     // after publication must not present the edit as safe to submit again.
     #[cfg(unix)]
@@ -4340,6 +4361,12 @@ fn commit_campaign_edit<T: Serialize>(
     Ok(())
 }
 
+fn numbered_entry(name: &std::ffi::OsStr, prefix: &str) -> Option<u64> {
+    let suffix = name.to_str()?.strip_prefix(prefix)?;
+    if !suffix.bytes().all(|byte| byte.is_ascii_digit()) { return None; }
+    suffix.parse().ok()
+}
+
 fn numbered_directories(root: &Path, prefix: &str) -> io::Result<Vec<PathBuf>> {
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
@@ -4349,10 +4376,7 @@ fn numbered_directories(root: &Path, prefix: &str) -> io::Result<Vec<PathBuf>> {
     let mut numbered = Vec::new();
     for entry in entries {
         let entry = entry?;
-        let name = entry.file_name();
-        let Some(number) = name.to_str().and_then(|name| name.strip_prefix(prefix))
-            .filter(|suffix| suffix.bytes().all(|byte| byte.is_ascii_digit()))
-            .and_then(|suffix| suffix.parse::<u64>().ok()) else { continue };
+        let Some(number) = numbered_entry(&entry.file_name(), prefix) else { continue };
         if entry.file_type()?.is_dir() {
             numbered.push((number, entry.path()));
         }
