@@ -2582,7 +2582,7 @@ class _PocaPackedGroupPosition:
 class _PocaPackedGroupObs:
     """Compact CPU cache for ragged group observations reused across PPO epochs."""
 
-    __slots__ = ("fields", "nbytes", "input_rows", "unique_rows")
+    __slots__ = ("fields", "nbytes", "input_rows", "unique_rows", "focal_ids")
 
     def __init__(
         self,
@@ -2591,8 +2591,12 @@ class _PocaPackedGroupObs:
         *,
         input_rows: int = 0,
         unique_rows: int = 0,
+        focal_ids=None,
     ) -> None:
         self.fields = tuple(tuple(field) for field in fields)
+        # For a shared group pool, map focal rows to their bit-identical
+        # entries. -1 denotes a focal observation not referenced by any group.
+        self.focal_ids = focal_ids
         self.nbytes = int(nbytes)
         self.input_rows = int(input_rows)
         self.unique_rows = int(unique_rows)
@@ -2836,11 +2840,15 @@ def _build_poca_group_obs_cache(
                 )
                 for lookup in position_lookups
             ]
+            focal_ids = np.full(size, -1, dtype=np.int32)
+            for focal_index, unique_index in focal_to_unique.items():
+                focal_ids[focal_index] = unique_index
             return _PocaPackedGroupObs(
                 (tuple(positions),),
-                int(values_bytes + lookup_bytes),
+                int(values_bytes + lookup_bytes + focal_ids.nbytes),
                 input_rows=input_rows,
                 unique_rows=unique_rows,
+                focal_ids=focal_ids,
             )
 
         # The exact unique pool itself would violate the same RAM reserve used by
@@ -2970,6 +2978,7 @@ def _move_poca_packed_group_obs(value, device):
         value.nbytes,
         input_rows=value.input_rows,
         unique_rows=value.unique_rows,
+        focal_ids=value.focal_ids,
     )
 
 
@@ -3820,13 +3829,15 @@ def _poca_dual_plan_source(cache, indices, device):
                        for pos in group.fields[0]) if field is not None else ())
     return (id(source), local.copy(), source["groupmate_counts"],
             source.get("_dual_focal_presence"), source.get("faction_values"), field,
-            focal_cpu, group_cpu)
+            focal_cpu, group_cpu,
+            group.focal_ids if isinstance(group, _PocaPackedGroupObs) else None)
 
 
 def _poca_dual_input_plan(snapshot):
     """Construct exact packing/dedup indices without using either GPU."""
     import numpy as np
-    source_id, local, counts, presence, factions, field, _, _ = snapshot
+    source_id, local, counts, presence, factions, field, _, _, *shared = snapshot
+    focal_ids = shared[0] if shared else None
     counts = counts[local]
     actor_plan = _poca_plan_from_presence(presence, local, factions)
     plan = {"source_id":source_id, "local":local, "actor":actor_plan, "dedup":None}
@@ -3847,10 +3858,28 @@ def _poca_dual_input_plan(snapshot):
         pool["parts"].append(ids)
         selected.append((rows,key,ids))
     offset = len(local)
+    # Exact group IDs already interned against focal rows need not be
+    # encoded again. Retain actor row order and map the critic references
+    # directly to the first matching focal row in this minibatch.
+    focal_map = {}
+    if focal_ids is not None and len(pools) == 1:
+        for row, identity in enumerate(focal_ids[local]):
+            if identity >= 0:
+                focal_map.setdefault(int(identity), row)
     for pool in pools.values():
         ids = np.unique(np.concatenate(pool.pop("parts"))).astype(np.int64, copy=False)
-        pool.update(ids=ids, offset=offset)
-        offset += len(ids)
+        if focal_map:
+            shared_ids = np.fromiter(focal_map, dtype=np.int64)
+            extra = ids[~np.isin(ids, shared_ids)]
+            lookup = np.empty(len(ids), dtype=np.int64)
+            in_focal = np.isin(ids, shared_ids)
+            lookup[in_focal] = [focal_map[int(i)] for i in ids[in_focal]]
+            lookup[~in_focal] = offset + np.arange(len(extra), dtype=np.int64)
+        else:
+            extra = ids
+            lookup = offset + np.arange(len(ids), dtype=np.int64)
+        pool.update(ids=extra, all_ids=ids, inverse=lookup)
+        offset += len(extra)
     input_rows = len(local) + int(counts.sum())
     if input_rows-offset < POCA_DEDUP_MIN_SAVED_ROWS:
         return plan
@@ -3869,8 +3898,8 @@ def _poca_dual_input_plan(snapshot):
             {name:np.concatenate(parts, axis=0) for name,parts in masks.items()},
             np.arange(offset, dtype=np.int64))
     plan["dedup"] = {
-        "pools":tuple((p["position"],p["ids"]) for p in pools.values()),
-        "groups":tuple((rows,np.searchsorted(pools[key]["ids"], ids)+pools[key]["offset"])
+        "pools":tuple((p["position"],p["ids"]) for p in pools.values() if len(p["ids"])),
+        "groups":tuple((rows,pools[key]["inverse"][np.searchsorted(pools[key]["all_ids"], ids)])
                        for rows,key,ids in selected),
         "packed_entity_plan":packed_plan, "input_rows":input_rows, "unique_rows":offset,
     }
@@ -3884,7 +3913,7 @@ def _poca_stage_dual_plan_cpu(plan, snapshot, budget):
     pinning is unavailable, materialize the unchanged plan on demand.
     """
     from mlagents.torch_utils import torch
-    _, local, _, _, _, _, focal_cpu, group_cpu = snapshot
+    _, local, _, _, _, _, focal_cpu, group_cpu, *_ = snapshot
     staged = {}
     bytes_used = 0
 
@@ -4121,21 +4150,27 @@ def _select_poca_update_tensor_cache(
         ).astype(np.int64, copy=False),
     }
 
-    current_obs = [] if defer_observations else [take(tensor) for tensor in cache["current_obs"]]
-    groupmate_obs = (
-        [] if defer_observations else groupmate_obs_override
-        if groupmate_obs_override is not None
-        else _select_poca_ragged_group_obs(
-            cache["groupmate_obs"],
-            indices,
-            selected_groupmate_counts,
-            device,
-            non_blocking=non_blocking,
-            factorized=bool(
-                cache.get("factorized_group_obs", False)
-            ),
+    actor_plan = dedup_plan = None
+    if (
+        not defer_observations and groupmate_obs_override is None
+        and device.type == "cuda"
+        and cache.get("_dual_focal_presence") is not None
+        and _poca_dual_options_compatible()
+        and not cache.get("factorized_group_obs", False)
+    ):
+        current_obs, groupmate_obs, actor_plan, dedup_plan = _poca_dual_forward_inputs(
+            cache, indices, device
         )
-    )
+    else:
+        current_obs = [] if defer_observations else [take(tensor) for tensor in cache["current_obs"]]
+        groupmate_obs = (
+            [] if defer_observations else groupmate_obs_override
+            if groupmate_obs_override is not None
+            else _select_poca_ragged_group_obs(
+                cache["groupmate_obs"], indices, selected_groupmate_counts, device,
+                non_blocking=non_blocking, factorized=bool(cache.get("factorized_group_obs", False)),
+            )
+        )
     continuous_actions = take(cache["continuous_actions"])
     discrete_actions = take(cache["discrete_actions"])
     actions = AgentAction(
@@ -4181,6 +4216,8 @@ def _select_poca_update_tensor_cache(
         "current_obs": current_obs,
         "groupmate_obs": groupmate_obs,
         "observations_deferred": bool(defer_observations),
+        "packed_entity_plan": actor_plan,
+        "observation_dedup": dedup_plan,
         "actions": actions,
         "groupmate_actions": group_actions,
         "action_masks": take(cache["action_masks"]),
@@ -8329,7 +8366,8 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         # Snapshot one placement per logical update and prepare compact slot
         # metadata before taking either GPU away from inference.
         requested_secondary_share = secondary_learner_share()
-        if requested_secondary_share:
+        from mlagents.torch_utils import default_device
+        if default_device().type == "cuda" and _poca_dual_options_compatible():
             _poca_prepare_dual_presence(tensor_cache)
         cpu_preparation_seconds = time.perf_counter() - update_started
         wait_started = time.perf_counter()
