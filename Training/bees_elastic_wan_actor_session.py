@@ -30,6 +30,7 @@ class ElasticActorSession(worker.ActorSession):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.topology_epoch = -1
+        self._pending_topology_state = None
         self._learning_team_id = None
         self._learning_team_epoch = -1
         self.policy_cycle = -1
@@ -597,6 +598,15 @@ class ElasticActorSession(worker.ActorSession):
                 and not self._capacity_registration_pending)
 
     def _reconcile_env_count(self) -> bool:
+        # A topology-only notification changes segmentation, not the live
+        # policy/control/learning-team identity. Apply on the rollout thread
+        # without entering a synchronous policy/control RPC round trip.
+        topology=self._pending_topology_state
+        if (topology is not None and topology["topology_epoch"]>self.topology_epoch
+                and topology["policy_epoch"]==self.policy_epoch
+                and topology["control_epoch"]==self.control_epoch
+                and topology["learning_team_epoch"]==self._learning_team_epoch):
+            self._apply_live_rollout_horizons(topology)
         if self.manager is None or self._env_target_path is None:
             return False
         desired = self._desired_env_count()
@@ -897,25 +907,23 @@ class ElasticActorSession(worker.ActorSession):
             used = int((cgroup / "memory.current").read_text())
             maximum=(cgroup/"memory.max").read_text().strip()
             limit=min(capacity["limit"],int(maximum)) if maximum!="max" else capacity["limit"]
-        available = int(psutil.virtual_memory().available)
+        from bees_runtime_capacity import cpu_and_memory
+        _,available=cpu_and_memory()
+        if available is None:
+            raise ValueError("Remote memory headroom unavailable.")
         vram = 0.0
         if self.torch_device != "cpu":
-            pci = os.environ["BEES_REMOTE_ADAPT_GPU_PCI"]
-            if os.name == "nt":
-                selected = os.environ["BEES_REMOTE_ADAPT_GPU_UUID"]
-                result = subprocess.check_output([
-                    "nvidia-smi", "--id=" + selected,
-                    "--query-gpu=memory.used,memory.total",
-                    "--format=csv,noheader,nounits",
-                ], text=True, timeout=5)
-                gpu_used, gpu_total = map(int, result.strip().split(","))
-            else:
-                device = Path("/sys/bus/pci/devices") / pci
-                gpu_used = int((device / "mem_info_vram_used").read_text())
-                gpu_total = int((device / "mem_info_vram_total").read_text())
-            if not 0 <= gpu_used <= gpu_total or gpu_total <= 0:
+            # Query the exact device used by the actor, through PyTorch's
+            # CUDA/ROCm interface. No assumption about GPU manufacturer or
+            # external command availability on a particular OS.
+            from mlagents.torch_utils import torch
+            device=torch.device(self.torch_device)
+            if device.type!="cuda":
+                raise ValueError("Unsupported accelerator for adaptive VRAM admission.")
+            free,total=torch.cuda.mem_get_info(device.index if device.index is not None else 0)
+            if not 0<=free<=total or total<=0:
                 raise ValueError("Remote GPU capacity telemetry unavailable.")
-            vram = gpu_used / gpu_total
+            vram=(total-free)/total
         if limit <= 0 or used < 0 or available < 0:
             raise ValueError("Invalid remote RAM capacity sample.")
         return used, limit, available, vram
@@ -1228,9 +1236,10 @@ class ElasticActorSession(worker.ActorSession):
                 changed = (
                     int(state.get("policy_epoch", -1)) != self.policy_epoch
                     or remote_control_epoch != self.control_epoch
-                    or int(state.get("topology_epoch", -1)) != self.topology_epoch
                     or int(state.get("learning_team_epoch", -1)) != self._learning_team_epoch
                 )
+                if not changed and int(state.get("topology_epoch",-1))>self.topology_epoch:
+                    self._pending_topology_state=state
                 # Repeated authenticated acknowledgements are also the liveness heartbeat. Do not
                 # acknowledge an epoch the main actor loop has not applied yet.
                 if remote_control_epoch == self.control_epoch:
