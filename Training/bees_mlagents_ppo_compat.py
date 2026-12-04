@@ -7720,11 +7720,21 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         if self.optimizer.bc_module and default_device().type == "cuda":
             torch.cuda.synchronize()
         update_buffer.reset_agent()
+        gpu_group_bytes = 0
+        if device_cache["group_storage"] == "cuda":
+            # Packed cache accounting includes CPU lookup tables. Count only
+            # the unique resident device tensors for the GPU measurement.
+            seen = set()
+            for field in tensor_cache["groupmate_obs"].fields:
+                for position in field:
+                    if position is not None and id(position.values) not in seen:
+                        seen.add(id(position.values))
+                        gpu_group_bytes += position.values.numel() * position.values.element_size()
         return completed_minibatches, {
             "fixed_cache_bytes": int(device_cache["bytes"]),
             "gpu_fixed_cache_bytes": int(device_cache["bytes"]) if device_cache["storage"] == "cuda" else 0,
             "group_cache_bytes": int(device_cache["group_bytes"]),
-            "gpu_group_cache_bytes": int(device_cache["group_bytes"]) if device_cache["group_storage"] == "cuda" else 0,
+            "gpu_group_cache_bytes": int(gpu_group_bytes),
             "peak_workspace_bytes": peak_workspace,
             "gpu_cache_reserve_bytes": int(device_cache["reserve"]),
             "device_cache_copy_seconds": float(device_cache["copy_seconds"]),
