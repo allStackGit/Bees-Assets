@@ -2018,6 +2018,37 @@ def _evaluate_poca_trajectory_batch(
         trainer.policy, next_buffer, next_buffer.num_experiences,
     )
     next_valid_rows = _poca_groupmate_valid_row_indices(next_counts)
+
+    def prepare_group_inputs(buffer, counts):
+        # Pack each real group position exactly once, outside GPU admission.
+        # The same immutable CPU source serves either device placement and
+        # the fallback if secondary memory admission fails.
+        ragged = _PocaRaggedGroupObs(tuple(
+            buffer[GroupObsUtil.get_name_at(i)] for i in range(n_obs)
+        ))
+        prepared = _poca_prepare_compact_group_obs(
+            ragged, np.arange(buffer.num_experiences, dtype=np.int64), counts,
+            factorized=factorized_poca,
+        )
+        positions = []
+        nbytes = 0
+        for field in prepared.fields:
+            packed = []
+            for position in field:
+                if position is None:
+                    packed.append(None)
+                    continue
+                lookup = np.full(buffer.num_experiences, -1, dtype=np.int32)
+                lookup[position.valid_rows] = np.arange(len(position.valid_rows), dtype=np.int32)
+                packed.append(_PocaPackedGroupPosition(lookup, position.values))
+                nbytes += lookup.nbytes + position.values.numel() * position.values.element_size()
+            positions.append(tuple(packed))
+        return prepared, _PocaPackedGroupObs(positions, nbytes)
+
+    import numpy as np
+    with learner_stage("trajectory.group_cpu_preparation"):
+        current_prepared, current_packed = prepare_group_inputs(merged, current_counts)
+        next_prepared, next_packed = prepare_group_inputs(next_buffer, next_counts)
     slot_token = set_training_slot_limits(slot_limits)
     try:
         with learner_gpu_priority(), torch.no_grad():
@@ -2028,7 +2059,7 @@ def _evaluate_poca_trajectory_batch(
             with learner_stage("trajectory.dual_device_values"):
                 shared_values = _poca_try_dual_values(
                     trainer.optimizer, merged, [current_observations_cpu], groupmate_actions,
-                    current_counts, slot_limits)
+                    current_counts, slot_limits, packed_groups=current_packed)
             if shared_values is not None:
                 value_estimates, baseline_estimates = shared_values
             else:
@@ -2040,9 +2071,11 @@ def _evaluate_poca_trajectory_batch(
                     if current is None:
                         current = current_observations_cpu.to(device=device)
                     current_obs = [current]
-                    groupmate_obs = _poca_group_obs_tensors_from_buffer(
-                        trainer.policy, merged, current_counts, current_obs[0].device,
-                        factorized=factorized_poca)
+                    groupmate_obs = (
+                        _poca_transfer_prepared_group_obs_compact(current_prepared, device)
+                        if factorized_poca else
+                        _poca_expand_prepared_group_obs(current_prepared, device)
+                    )
                 all_obs = [current_obs] + groupmate_obs
                 with learner_stage("trajectory.critic_current"):
                     value_estimates, _ = trainer.optimizer.critic.critic_pass(
@@ -2062,14 +2095,17 @@ def _evaluate_poca_trajectory_batch(
             _POCA_GROUP_BATCH_STATE.encoded_cache = {}
             with learner_stage("trajectory.critic_bootstrap"):
                 shared_bootstrap = _poca_try_dual_values(
-                    trainer.optimizer, next_buffer, next_cpu, None, next_counts, slot_limits)
+                    trainer.optimizer, next_buffer, next_cpu, None, next_counts, slot_limits,
+                    packed_groups=next_packed)
                 if shared_bootstrap is not None:
                     next_value_estimates = shared_bootstrap[0]
                 else:
                     next_obs = [tensor.to(device=default_device()) for tensor in next_cpu]
-                    next_groupmate_obs = _poca_group_obs_tensors_from_buffer(
-                        trainer.policy,next_buffer,next_counts,next_obs[0].device,
-                        factorized=factorized_poca)
+                    next_groupmate_obs = (
+                        _poca_transfer_prepared_group_obs_compact(next_prepared, next_obs[0].device)
+                        if factorized_poca else
+                        _poca_expand_prepared_group_obs(next_prepared, next_obs[0].device)
+                    )
                     next_value_estimates, _ = trainer.optimizer.critic.critic_pass(
                         [next_obs] + next_groupmate_obs,
                         memories=None,
@@ -4670,7 +4706,8 @@ def _poca_secondary_memory_admitted(optimizer, shape, input_bytes):
     optimizer._bees_secondary_inference_reserve = inference_reserve
     return True
 
-def _poca_try_dual_values(optimizer, buffer, observations_cpu, group_actions, counts, slot_limits):
+def _poca_try_dual_values(optimizer, buffer, observations_cpu, group_actions, counts, slot_limits,
+                          *, packed_groups=None):
     """Gather and evaluate no-grad value/bootstrap shards on their own devices."""
     import numpy as np
     from mlagents.torch_utils import default_device, torch
@@ -4704,7 +4741,7 @@ def _poca_try_dual_values(optimizer, buffer, observations_cpu, group_actions, co
             return None
         source = {
             "current_obs": observations_cpu,
-            "groupmate_obs": _PocaRaggedGroupObs(
+            "groupmate_obs": packed_groups if packed_groups is not None else _PocaRaggedGroupObs(
                 tuple(buffer[GroupObsUtil.get_name_at(i)] for i in range(len(observations_cpu)))),
             "groupmate_counts": counts,
         }
