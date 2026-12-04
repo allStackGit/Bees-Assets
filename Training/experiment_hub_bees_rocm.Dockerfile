@@ -2,7 +2,8 @@
 FROM ubuntu:22.04
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3.10 python3.10-venv ca-certificates libatomic1 libnuma1 libgomp1 \
+    python3.10 python3.10-venv python3.10-dev gcc libc6-dev \
+    ca-certificates libatomic1 libnuma1 libgomp1 \
     libglib2.0-0 libgl1 libvulkan1 libx11-6 libxext6 libxrandr2 libxcursor1 \
     libxi6 libxinerama1 libxrender1 libasound2 libnss3 libfontconfig1 libdbus-1-3 \
     libudev1 && rm -rf /var/lib/apt/lists/*
