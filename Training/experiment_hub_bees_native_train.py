@@ -36,6 +36,7 @@ WAN_EXTERNAL_EVALUATION = True
 GAME_IDENTITY_VERSION = 2
 ACTION_GROUP_ENTROPY = True
 HISTORICAL_CHECKPOINT_POOL = True
+CURRICULUM_SAMPLING = True
 ENTROPY_GROUPS = ("movement", "aiming", "firing", "special_abilities", "communication")
 MAX_EVENT_FILES = 64
 MAX_METRIC_BYTES = 48 * 1024
@@ -149,7 +150,7 @@ def inspect_job(filename: Path, *, evaluation_only=False) -> dict:
     }
     wan_keys = {"wan_actors", "wan_broker_port", "wan_key_file",
                 "wan_key_fingerprint", "wan_release_sha256"}
-    optional_keys = {"checkpoint_interval", "evaluation_schedule", "evaluation_seed", "evaluation_definition", "evaluation_outcomes_only", "historical_opponents",
+    optional_keys = {"checkpoint_interval", "evaluation_schedule", "evaluation_seed", "evaluation_definition", "evaluation_outcomes_only", "historical_opponents", "curriculum",
                      "game_payload_sha256", "game_identity_version", "local_collectors",
                      "inference_device", "max_policy_lag", "cpu_quota", "auto_envs", "wan_actor_slots", "wan_actor_capacity"}
     actual_keys = set(job) - optional_keys if isinstance(job, dict) else set()
@@ -268,6 +269,12 @@ def inspect_job(filename: Path, *, evaluation_only=False) -> dict:
         or any(char in arg for char in "\r\n\x00") for arg in args
     ):
         raise ValueError("Invalid frozen Unity environment arguments.")
+    if "curriculum" in job:
+        from bees_wan_transport import validate_curriculum, encode_curriculum_argument
+        if not job.get("local_collectors"):
+            raise ValueError("Bees curriculum requires isolated collectors.")
+        validate_curriculum(job["curriculum"], job["max_steps"])
+        encode_curriculum_argument(job["curriculum"], job["seed"], 0)
     for source, digest, executable in (
         ("game_binary","game_sha256",True),
         ("training_script","training_sha256",False),
@@ -396,6 +403,8 @@ def stage_parent_checkpoint(root: Path, job: dict) -> bool:
         previous.get("wan_key_fingerprint") != job.get("wan_key_fingerprint")
     ):
         raise ValueError("Bees WAN checkpoint continuation requires the same complete Unity player and trusted broker.")
+    if previous.get("curriculum") != job.get("curriculum"):
+        raise ValueError("Bees checkpoint continuation must preserve the frozen curriculum.")
     if previous.get("hyperparameters", {}) != job["hyperparameters"]:
         raise ValueError("Parent Bees PPO hyperparameters changed across exact checkpoint continuation.")
     source = parent / "results" / lineage
@@ -1267,6 +1276,9 @@ def main():
     if broker_enabled and not training_script.is_file():
         raise ValueError("Frozen Bees runtime lacks the elastic WAN learner.")
     environment_args = list(job["environment_args"])
+    if "curriculum" in job:
+        from bees_wan_transport import encode_curriculum_argument
+        environment_args.append(encode_curriculum_argument(job["curriculum"], job["seed"], initial_step))
     if actor_pipeline:
         from bees_wan_transport import HYBRID_SELF_PLAY_FLAG
         with trainer.open(encoding="utf-8") as handle:

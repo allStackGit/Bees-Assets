@@ -8,7 +8,7 @@ const path=require('node:path');
 const crypto=require('node:crypto');
 const {spawnSync}=require('node:child_process');
 const {validateProgress}=require('./experiment_hub_progress');
-const {fields:environmentFields,validateEnvironmentArgs}=require('./experiment_hub_bees_environment');
+const {fields:environmentFields,validateEnvironmentArgs,resolveCurriculum}=require('./experiment_hub_bees_environment');
 const trainerSettings=require('./experiment_hub_bees_hyperparameters');
 const {SUITES:BEES_FINAL_SUITES,validateDefinition,validateHistoricalOpponents,
     canonicalConditions,casesFor,hasPendingExternalEvaluation}=require('./experiment_hub_bees_evaluation');
@@ -60,7 +60,7 @@ function jobPath(artifacts,context) {
 }
 function normalize(parameters,context,approved) {
     const allowed=new Set([
-        'max_steps','envs','device','seed','hyperparameters','environment_args',
+        'max_steps','envs','device','seed','hyperparameters','environment_args','curriculum',
         'worker_sha256','trainer_sha256','runtime_version','evaluation_profile','evaluation_matches','evaluation_seed','evaluation_definition','historical_opponents','batch_inference','checkpoint_interval',
         'wan_actors','wan_key_fingerprint','worker_payload_sha256',
         'wan_release_sha256','local_collectors','inference_device','max_policy_lag','auto_envs','wan_actor_slots','wan_actor_capacity',
@@ -103,6 +103,9 @@ function normalize(parameters,context,approved) {
         parameters.runtime_version!==approved.runtime_version)
         throw Error('Bees native job source hashes differ from the locally approved Unity worker and MA-POCA configuration.');
     const envArgs=validateEnvironmentArgs(parameters.environment_args??[]);
+    const curriculum=parameters.curriculum===undefined?null:resolveCurriculum(envArgs,parameters.curriculum);
+    if(curriculum&&(!approved.curriculum_sampling||!localCollectors||curriculum.total_steps!==maxSteps))
+        throw Error('Activate a curriculum-capable Unity build and isolated Bees collectors with the frozen curriculum step total.');
     const overrides=trainerSettings.validate(parameters.hyperparameters??{},
         approved.protocol,approved.trainer_defaults);
     const batching=parameters.batch_inference??true;
@@ -142,7 +145,7 @@ function normalize(parameters,context,approved) {
     if(evaluationDefinition&&!approved.design_evaluation)throw Error('Rebuild the Unity worker to enable saved Design evaluations.');
     return {maxSteps,envs,seed,device,profile,matches,evaluationSeed,evaluationDefinition,batching,wanActors,wanActorSlots,wanActorCapacity,interval,
         localCollectors,inferenceDevice,maxPolicyLag,autoEnvs,historicalOpponents,
-        environmentArgs:envArgs.slice(),hyperparameters:{...overrides}};
+        environmentArgs:envArgs.slice(),curriculum,hyperparameters:{...overrides}};
 }
 
 const DESIGN_FIELDS=Object.freeze([
@@ -294,7 +297,9 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             .every(name=>fs.existsSync(path.join(pinned.root,name)));
     const historicalCheckpointPool=localCollectorPipeline&&
         fs.readFileSync(runner,'utf8').includes('HISTORICAL_CHECKPOINT_POOL = True');
+    const curriculumSampling=localCollectorPipeline&&fs.readFileSync(runner,'utf8').includes('CURRICULUM_SAMPLING = True');
     const approved={protocol,trainer_defaults:Object.freeze(defaults),design_evaluation:designEvaluation,
+        curriculum_sampling:curriculumSampling,
         local_collector_pipeline:localCollectorPipeline,historical_checkpoint_pool:historicalCheckpointPool,
         ...(key?{wan_key_fingerprint:key.fingerprint}:{}),
         worker_payload_sha256:payload,
@@ -367,6 +372,8 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                 parent.wan_release_sha256!==approved.wan_release_sha256||
                 parent.wan_key_fingerprint!==approved.wan_key_fingerprint))
             throw Error('Bees parent Unity binary, learner runtime or seed differs from the approved continuation.');
+        if(JSON.stringify(parent.curriculum??null)!==JSON.stringify(frozen.curriculum??null))
+            throw Error('Bees checkpoint continuation must preserve the frozen curriculum.');
         const previous=parent.hyperparameters||{};
         if([...new Set([...Object.keys(previous),...Object.keys(frozen.hyperparameters)])]
             .some(key=>previous[key]!==frozen.hyperparameters[key]))
@@ -477,6 +484,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             trainer_sha256:approved.trainer_sha256,
             worker_payload_sha256:approved.worker_payload_sha256,
             ...(historicalCheckpointPool?{historical_checkpoint_pool:true}:{}),
+            ...(curriculumSampling?{curriculum_sampling:true}:{}),
             ...(key?{wan_key_fingerprint:key.fingerprint,
                 wan_release_sha256:approved.wan_release_sha256}:{}),
             fields:[...DESIGN_FIELDS,...hyperFields,...(localCollectorPipeline?[
@@ -813,6 +821,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                 hyperparameters:frozen.hyperparameters,
                 ...(frozen.historicalOpponents.length?{historical_opponents:frozen.historicalOpponents}:{}),
                 environment_args:frozen.environmentArgs,
+                ...(frozen.curriculum?{curriculum:frozen.curriculum}:{}),
                 expected_gpu_pci:context.gpu_pci_addresses??context.gpu_pci_address??null,
                 ...(wan?{wan_actors:frozen.wanActors,wan_actor_slots:frozen.wanActorSlots,
                     wan_actor_capacity:frozen.wanActorCapacity,

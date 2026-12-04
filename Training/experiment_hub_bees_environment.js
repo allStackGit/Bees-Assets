@@ -140,7 +140,11 @@ function resolveCurriculum(base,plan) {
             environment_args:args.slice(),replay_stages:earlier.slice(),
             replay_fraction:earlier.length?fraction:0});
     }
-    return {total_steps:total,stages:resolved};
+    const result={total_steps:total,stages:resolved};
+    // Resolved stage lists travel to Windows and Linux Unity actors in one argument.
+    if(JSON.stringify(result).replace(/[^\x00-\x7f]/g,'\\u0000').length>19500)
+        throw Error('Resolved Bees curriculum exceeds the portable Unity command-line budget. Reduce stage count or repeated options.');
+    return result;
 }
 
 module.exports={fields,validateEnvironmentArgs,mergeEnvironmentArgs,resolveCurriculum};

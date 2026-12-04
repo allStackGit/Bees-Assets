@@ -43,7 +43,7 @@ internal static class RlOneVsOneTrainingBootstrap
     private static RlOneVsOneTrainingOptions _runtimeOptions;
 
     internal const string CurriculumStageParameter = "bees_curriculum_stage";
-    private const string CurriculumArgument = "--bees-curriculum-json=";
+    private const string CurriculumArgument = "--rl-curriculum-json=";
 
     [Serializable]
     private sealed class CurriculumStage

@@ -316,6 +316,10 @@ internal sealed class RlOneVsOneTrainingOptions
             {
                 // Validation-only is an operator/preflight control flag, not an environment value.
             }
+            else if (argument.StartsWith("--rl-curriculum-json=", StringComparison.Ordinal))
+            {
+                // The dedicated training bootstrap validates and resolves this frozen plan.
+            }
             else if (argument.StartsWith("--rl-", StringComparison.OrdinalIgnoreCase))
             {
                 throw new ArgumentException($"Unknown RL training option '{argument}'.");
