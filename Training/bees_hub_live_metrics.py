@@ -23,7 +23,8 @@ _update_seconds = 0.0
 _minibatches = 0
 _secondary_work = {"secondary_minibatches": 0, "secondary_attempts": 0,
                    "secondary_rows": 0, "secondary_busy": 0,
-                   "secondary_memory_rejections": 0, "secondary_forward_oom": 0}
+                   "secondary_memory_rejections": 0, "secondary_forward_oom": 0,
+                   "secondary_shrunk_minibatches": 0}
 _secondary_values = (0, 0)
 _update_phases = {"cpu_preparation_seconds": 0.0,
                   "gpu_wait_seconds": 0.0,
@@ -120,7 +121,8 @@ def publish_ppo_update(seconds: float, materialize_seconds: float,
                     "gpu_group_cache_bytes", "peak_workspace_bytes", "gpu_cache_reserve_bytes",
                     "device_cache_copy_seconds", "group_cache_copy_seconds",
                     "secondary_share", "secondary_minibatches", "secondary_attempts", "secondary_rows",
-                    "secondary_busy", "secondary_memory_rejections", "secondary_forward_oom"):
+                    "secondary_busy", "secondary_memory_rejections", "secondary_forward_oom",
+                    "secondary_shrunk_minibatches"):
             value = cache_metrics.get(key)
             if type(value) in (int, float) and math.isfinite(value) and value >= 0:
                 cache[key] = value
