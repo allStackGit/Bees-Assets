@@ -628,7 +628,8 @@ class EventProgress:
                 if type(value) in (int,float) and math.isfinite(value) and 0<=value<=1e12:
                     metrics["ppo_"+source]={"value":value,"unit":"seconds"}
             for source in ("fixed_cache_bytes","gpu_fixed_cache_bytes","group_cache_bytes",
-                           "gpu_group_cache_bytes","peak_workspace_bytes","gpu_cache_reserve_bytes"):
+                           "gpu_group_cache_bytes","peak_workspace_bytes","gpu_cache_reserve_bytes",
+                           "secondary_admission_budget_bytes","secondary_inference_growth_reserve_bytes"):
                 value=ppo.get(source)
                 if type(value) is int and 0<=value<=2**50:
                     metrics["ppo_"+source]={"value":value,"unit":"count"}
