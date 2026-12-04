@@ -310,6 +310,9 @@ class PreparedObservationChunks:
         self.focal = []
         self.rows = 0
         self.nbytes = 0
+        self.weapon_keys = {}
+        self.weapon_active = []
+        self.weapon_metadata_bytes = 0
 
     @staticmethod
     def fingerprints(pool):
@@ -357,7 +360,39 @@ class PreparedObservationChunks:
         self.rows += chunk["rows"]
         self.nbytes += (pool.nbytes + chunk["groups"].nbytes + ids.nbytes
                         + sum(mask.nbytes for mask in chunk["presence"].values())
-                        + chunk["movement"].nbytes + chunk["faction"].nbytes)
+                        + chunk["movement"].nbytes + chunk["faction"].nbytes
+                        + len(pool)*256)
+        weapons = chunk.pop("weapons")
+        if self.weapon_keys is not None and weapons is not None:
+            # Intern exact occupied weapon-set bit keys during ingestion,
+            # so repeated sets across trajectories still share one ID.
+            # Bound the extra CPU metadata independently of packed rows.
+            mapping = np.empty(len(weapons.active),dtype=np.int32)
+            for i,key in enumerate(weapons.keys):
+                key = bytes(key)
+                identity = self.weapon_keys.get(key)
+                if identity is None:
+                    identity = len(self.weapon_active)
+                    self.weapon_keys[key] = identity
+                    self.weapon_active.append(weapons.active[i].copy())
+                    self.weapon_metadata_bytes += len(key)+160
+                mapping[i] = identity
+            for ids in weapons.ids.values():
+                valid = ids>=0
+                ids[valid] = mapping[ids[valid]]
+            self.weapon_metadata_bytes += sum(ids.nbytes for ids in weapons.ids.values())
+            chunk["weapon_ids"] = weapons.ids
+            if self.weapon_metadata_bytes > 256*1024**2:
+                self._drop_weapons()
+        elif self.weapon_keys is not None:
+            self._drop_weapons()
+
+    def _drop_weapons(self):
+        self.weapon_keys = None
+        self.weapon_active.clear()
+        self.weapon_metadata_bytes = 0
+        for chunk in self.chunks:
+            chunk.pop("weapon_ids",None)
 
     def finish(self):
         """Copy compact blocks once; never allocate a full-width observation matrix."""
@@ -412,24 +447,19 @@ class PreparedObservationChunks:
                 presence[name] = np.ascontiguousarray(presence[name][:,:limits[name]])
         pool.prepare_feature_counts(presence)
 
-        # Preserve per-chunk exact weapon reuse metadata without comparing
-        # wide observations again. IDs are disjoint across chunks; this may
-        # forgo cross-chunk reuse, but can never alias different weapon sets.
-        indices = [part.get("weapons") for part in self.chunks]
-        if all(index is not None for index in indices):
-            bases = np.cumsum([0]+[len(index.active) for index in indices[:-1]],dtype=np.int64)
+        if self.weapon_keys is not None:
+            from bees_mlagents_structured_policy import ENTITY_WEAPON_COUNT
             weapon_ids = {}
-            for name in indices[0].ids:
+            for name in self.chunks[0]["weapon_ids"]:
                 parts = []
                 for i,rows in selections:
-                    ids = indices[i].ids[name][rows].copy()
-                    valid = ids>=0
-                    ids[valid] += bases[i]
+                    ids = self.chunks[i]["weapon_ids"][name][rows]
                     if name in limits:
                         ids = ids[:,:limits[name]]
                     parts.append(ids)
                 weapon_ids[name] = np.concatenate(parts,axis=0)
-            pool.weapon_index = WeaponSetIndex(weapon_ids,np.concatenate([index.active for index in indices]))
+            active = np.asarray(self.weapon_active,dtype=np.bool_).reshape(-1,ENTITY_WEAPON_COUNT)
+            pool.weapon_index = WeaponSetIndex(weapon_ids,active)
 
         maximum = max(part["groups"].shape[1] for part in self.chunks)
         groups = np.full((self.rows,maximum),-1,dtype=np.int32)
@@ -453,10 +483,10 @@ class WeaponSetIndex:
         self.active = active
 
     @classmethod
-    def build(cls, sources, presence, *, max_bytes):
+    def build(cls, sources, presence, *, max_bytes, retain_keys=False):
         from bees_mlagents_structured_policy import (
             PARENT_START, PARENT_SIZE, ALLY_START, ALLY_SIZE, ENEMY_START,
-            ENEMY_SIZE, ENTITY_BASE_SIZE, OBSERVED_WEAPON_SIZE,
+            ENEMY_SIZE, ENTITY_BASE_SIZE, OBSERVED_WEAPON_SIZE, ENTITY_WEAPON_COUNT,
         )
 
         if presence is None:
@@ -474,11 +504,17 @@ class WeaponSetIndex:
         # Account for full keys, sort/inverse workspace and persistent IDs.
         # Avoid a large sort for late-curriculum fleets unless RAM permits.
         ids_bytes = sum(mask.size * 4 for mask in masks.values())
-        if not total or ids_bytes + total * (width * 4 * 3 + 32) > max_bytes:
+        if ids_bytes + total * (width * 4 * (4 if retain_keys else 3) + 32) > max_bytes:
+            return None
+        if not total and not retain_keys:
             return None
 
         ids = {name: np.full(mask.shape, -1, dtype=np.int32)
                for name, mask in masks.items()}
+        if not total:
+            result = cls(ids,np.empty((0,ENTITY_WEAPON_COUNT),dtype=np.bool_))
+            result.keys = np.empty(0,dtype=np.dtype((np.void,width*4)))
+            return result
         sets = np.empty((total, width), dtype=np.float32)
         cursor = 0
         row_offset = 0
@@ -511,7 +547,10 @@ class WeaponSetIndex:
             valid = values >= 0
             values[valid] = inverse[values[valid]].astype(np.int32, copy=False)
         active = sets[first].reshape(len(first), -1, OBSERVED_WEAPON_SIZE)[:, :, 0] > 0.0
-        return cls(ids, active)
+        result = cls(ids, active)
+        if retain_keys:
+            result.keys = keys[first].copy()
+        return result
 
     def subset(self, rows):
         return type(self)({name: ids[rows] for name, ids in self.ids.items()}, self.active)
