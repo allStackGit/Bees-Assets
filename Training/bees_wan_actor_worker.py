@@ -1047,6 +1047,13 @@ class BrokerClient:
         # long polls use their independent urllib connections.
         self._upload_connections = threading.local()
         self._raw_trajectory_upload = False
+        self._adaptive_trajectory_upload = False
+        self._encoding_session = None
+        self._encoding_lock = threading.Lock()
+        self._encoding_totals = {"raw_upload_requests_total":0,
+                                 "compressed_upload_requests_total":0,
+                                 "upload_serialized_bytes_total":0,
+                                 "upload_wire_bytes_total":0}
         self.token = token
         self.timeout = timeout
         self._traffic_enabled = os.environ.get("BEES_DIAGNOSTICS_NETWORK", "1") != "0"
@@ -1307,6 +1314,13 @@ class BrokerClient:
             and os.environ.get("BEES_LOCAL_TRAJECTORY_UPLOAD") == "1"
             and value.get("raw_trajectory_upload") is True
         )
+        if self._encoding_session != value.get("session_id"):
+            self._encoding_session = value.get("session_id")
+        self._adaptive_trajectory_upload = (
+            not self._raw_trajectory_upload
+            and value.get("adaptive_trajectory_upload") is True
+            and value.get("raw_trajectory_upload") is True
+        )
         return value
 
     def state(
@@ -1378,33 +1392,59 @@ class BrokerClient:
     def _trajectory_payload(self, payload: Mapping[str, Any]) -> Mapping[str, Any]:
         return payload
 
+    def encoding_snapshot(self):
+        with self._encoding_lock:
+            return dict(self._encoding_totals)
+
     def trajectories(self, payload: Mapping[str, Any]) -> None:
-        # The uploader retries the same immutable cohort object. Retain only
-        # one encoded request per uploader, not one per queued trajectory.
-        # Backpressure or a transient connection error need not repeat pickle
-        # traversal and compression of tens of MiB of observations.
-        cached = getattr(self._upload_connections, "encoded_cohort", None)
+        # Each uploader retains its immutable wire request across retries.
+        from bees_wan_transport import UploadEncoding
+
+        local = self._upload_connections
+        if getattr(local,"encoding_session",None)!=self._encoding_session:
+            local.encoding_session = self._encoding_session
+            local.encoding = UploadEncoding()
+            local.encoded_cohort = None
+        if not hasattr(local,"encoding"):
+            local.encoding = UploadEncoding()
+        cached = getattr(local,"encoded_cohort",None)
         if cached is not None and cached[0] is payload:
-            body, raw = cached[1:]
+            body,raw,size,encode_seconds = cached[1:]
         else:
-            self._upload_connections.encoded_cohort = None
+            local.encoded_cohort = None
             started = time.perf_counter()
-            body, raw = wan.encode_trajectory_upload(
-                self._trajectory_payload(payload), allow_raw=self._raw_trajectory_upload
-            )
-            profiler = getattr(self, "_rollout_profiler", None)
+            serialized = pickle.dumps(self._trajectory_payload(payload),protocol=pickle.HIGHEST_PROTOCOL)
+            size = len(serialized)
+            raw = size<=wan.MAX_COMPRESSED_PAYLOAD_BYTES and (
+                self._raw_trajectory_upload or (self._adaptive_trajectory_upload and
+                    local.encoding.choose_raw(size,wan.MAX_COMPRESSED_PAYLOAD_BYTES,self.timeout)))
+            body = serialized if raw else wan._compress_payload(serialized)
+            del serialized
+            encode_seconds = time.perf_counter()-started
+            profiler = getattr(self,"_rollout_profiler",None)
             if profiler is not None:
-                profiler.observe("upload_encode", time.perf_counter() - started)
-            self._upload_connections.encoded_cohort = (payload, body, raw)
+                profiler.observe("upload_encode",encode_seconds)
+            local.encoded_cohort = (payload,body,raw,size,encode_seconds)
+        started = time.perf_counter()
         try:
-            self._request("POST", "/trajectories", encoded_upload=body, raw_upload=raw)
-        except (BrokerBackpressure, BrokerUnavailable):
+            self._request("POST","/trajectories",encoded_upload=body,raw_upload=raw)
+        except BrokerBackpressure:
+            raise
+        except BrokerUnavailable:
+            if raw:
+                local.encoding.raw_failed()
             raise
         except BaseException:
-            self._upload_connections.encoded_cohort = None
+            local.encoded_cohort = None
             raise
         else:
-            self._upload_connections.encoded_cohort = None
+            local.encoding.observe(raw,size,len(body),encode_seconds,time.perf_counter()-started)
+            with self._encoding_lock:
+                key = "raw_upload_requests_total" if raw else "compressed_upload_requests_total"
+                self._encoding_totals[key] += 1
+                self._encoding_totals["upload_serialized_bytes_total"] += size
+                self._encoding_totals["upload_wire_bytes_total"] += len(body)
+            local.encoded_cohort = None
 
     def reset_ack(self, payload: Mapping[str, Any]) -> None:
         self._request("POST", "/reset-ack", payload=payload)
@@ -1910,6 +1950,7 @@ class ActorSession:
             if callable(failure_snapshot):
                 payload.update(failure_snapshot())
             payload.update(self.client.traffic_snapshot())
+            payload.update(self.client.encoding_snapshot())
             payload.update(self._throughput_extra_metrics())
             profile = self._rollout_profiler.snapshot()
             if profile:
