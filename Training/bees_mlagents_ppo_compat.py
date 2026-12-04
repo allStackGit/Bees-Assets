@@ -6161,12 +6161,14 @@ def _poca_dual_device_forward(
         graph_setup_possible = (
             shard_loss is not None and _POCA_OPTIMIZATIONS.cuda_graphs
             and any(not graph_states.get(index, {}).get("disabled")
+                    and graph_states.get(index, {}).get("graph") is None
                     for index in (0, 1))
         )
         if executor is None or graph_setup_possible:
-            # Graph setup cannot overlap other CUDA submissions in this
-            # process. Replay still queues independent work on both devices.
-            # Once both layouts are disabled, resume parallel eager submission.
+            # Only discovery/warmup/capture require serialized submissions.
+            # A captured graph either replays or retires on a mismatch; it
+            # cannot recapture in this invocation. Once both shards are
+            # captured or disabled, submit their work independently.
             right = run(split, size, secondary, True, replica, state)
             left = run(0, split, primary, False)
         else:
@@ -6178,9 +6180,16 @@ def _poca_dual_device_forward(
             def submit_secondary():
                 # Autograd/inference modes, streams and structured metadata
                 # are thread-local. Adopt the owning update's exact context.
+                # Replay counters also live on this persistent thread; return
+                # only this invocation's increment to the owning PPO update.
+                names = ("graph_replays", "dual_graph_replays")
+                before = tuple(int(getattr(_POCA_TIMING_STATE, name, 0)) for name in names)
                 with torch.inference_mode(inference_mode), torch.set_grad_enabled(grad_enabled):
                     with torch.cuda.stream(primary_stream), torch.cuda.stream(secondary_stream):
-                        return run(split, size, secondary, True, replica, state)
+                        output = run(split, size, secondary, True, replica, state)
+                increments = tuple(int(getattr(_POCA_TIMING_STATE, name, 0)) - count
+                                   for name, count in zip(names, before))
+                return output, increments
 
             future = executor.submit(submit_secondary)
             try:
@@ -6193,7 +6202,10 @@ def _poca_dual_device_forward(
                 except BaseException:
                     pass
                 raise
-            right = future.result()
+            right, replay_counts = future.result()
+            for name, count in zip(("graph_replays", "dual_graph_replays"), replay_counts):
+                setattr(_POCA_TIMING_STATE, name,
+                        int(getattr(_POCA_TIMING_STATE, name, 0)) + count)
         if sample_timing:
             optimizer._bees_dual_timing = (timings[False],timings[True])
 
