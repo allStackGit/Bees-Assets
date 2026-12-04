@@ -62,7 +62,7 @@ class ElasticActorSession(worker.ActorSession):
                 "best_count": int(self.env_count), "direction": 1,
                 "start_count": int(self.env_count), "deadline": 0.0,
                 "memory": {}, "memory_bytes": None, "peak_memory": 0,
-                "other_topology": None, "completion_seen": None,
+                "other_topology": None, "completion_seen": None,"rates":{},
             }
 
     def start(self) -> None:
@@ -919,7 +919,7 @@ class ElasticActorSession(worker.ActorSession):
                 target(count, reason)
             capacity.update(retry_at=now+1800, sample=None, peak_memory=0,
                             best_count=count,best_rate=None,direction=1,other_topology=None,
-                            completion_seen=None)
+                            completion_seen=None,rates={})
             # Retain the grant through rollback, until registration matches.
             capacity["releasing"] = True
 
@@ -952,7 +952,7 @@ class ElasticActorSession(worker.ActorSession):
             count = max(1, desired*3//4)
             target(count, "RAM headroom")
             capacity.update(best_count=count,best_rate=None,sample=None,
-                            retry_at=now+1800,releasing=True)
+                            retry_at=now+1800,releasing=True,rates={})
             return
         if now < capacity["retry_at"]:
             return
@@ -1022,30 +1022,24 @@ class ElasticActorSession(worker.ActorSession):
         room = int(max(0, min(0.75*limit-peak, available-512*1048576))/max(1,marginal))
         print(f"[Bees remote capacity] measured envs={desired} completed_minibatches_per_second={rate:.2f} "
               f"ram={peak/limit:.1%} vram={vram:.1%}", flush=True)
-        best = capacity["best_rate"]
-        if best is not None and (rate < best*1.05 or vram >= 0.95):
-            if (capacity["direction"] == 1 and
-                    capacity["best_count"] == capacity["start_count"] and
-                    capacity["best_count"] > 1):
-                capacity["direction"] = -1
-                target(capacity["best_count"]-max(1,capacity["best_count"]//4),
-                       "probe smaller population")
-            else:
-                settle(capacity["best_count"], "marginal throughput did not improve")
+        from bees_capacity_search import best_population, next_population_probe
+        rates = capacity["rates"]
+        if vram>=0.95 and rates:
+            settle(capacity["best_count"], "GPU memory headroom")
             return
-        if best is None:
-            capacity["start_count"] = desired
-        capacity.update(best_rate=rate,best_count=desired,trial_started=now)
-        if capacity["direction"] < 0:
-            next_count = max(1,desired-max(1,desired//4))
+        rates[desired]=rate
+        best_count=best_population(rates)
+        capacity.update(best_rate=rates[best_count],best_count=best_count,trial_started=now)
+        upper=min(MAX_DYNAMIC_ENVS,desired+room)
+        if vram>=0.90:
+            upper=desired
+        next_count,direction=next_population_probe(
+            rates,desired,1,upper,capacity["direction"])
+        capacity["direction"]=direction
+        if next_count is None:
+            settle(best_count, "measured neighboring populations exhausted")
         else:
-            next_count = desired+min(max(1,desired//4),room,MAX_DYNAMIC_ENVS-desired)
-            if vram>=0.90:
-                next_count=desired
-        if next_count == desired:
-            settle(desired, "measured resource/throughput limit")
-        else:
-            target(next_count, "measure marginal completed optimizer throughput")
+            target(next_count, "measure coarse-to-fine optimizer throughput")
 
     def _watch_loop(self) -> None:
         while not self._upload_stop.is_set() and not self.stop.is_set():
