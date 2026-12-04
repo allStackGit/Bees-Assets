@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextvars
 import math
+import os
 from typing import Mapping, Optional
 
 from mlagents.torch_utils import torch, nn
@@ -165,6 +166,97 @@ def reset_training_packed_entity_scope(token) -> None:
     _TRAINING_PACKED_ENTITY_SCOPE.reset(token)
 
 
+# Experimental until the ROCm forward/backward path is qualified. Keep the
+# standard Torch path available without importing a kernel compiler.
+_PACKED_ATTENTION_TRITON = os.environ.get("BEES_PACKED_ATTENTION_TRITON") == "1"
+if _PACKED_ATTENTION_TRITON:
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _packed_attention_forward(
+        X, Scores, Mask, Offsets, Out, Weights, Unclamped,
+        WIDTH: tl.constexpr, S: tl.constexpr, F: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        start = tl.load(Offsets + row)
+        end = tl.load(Offsets + row + 1)
+        i = start + tl.arange(0, S)
+        f = tl.arange(0, F)
+        valid = i < end
+        logits = tl.load(Scores + i, valid, other=-float("inf"))
+        maximum = tl.max(logits, 0)
+        maximum = tl.where(end > start, maximum, 0.0)
+        presence = tl.load(Mask + i, valid, other=0.0)
+        e = tl.where(valid, tl.exp(logits - maximum) * presence, 0.0)
+        denominator = tl.sum(e, 0)
+        d = tl.maximum(denominator, 1.0e-6)
+        w = e / d
+        x = tl.load(X + i[:, None] * WIDTH + f[None, :],
+                    valid[:, None] & (f[None, :] < WIDTH), other=0.0)
+        result = tl.sum(x * w[:, None], 0)
+        tl.store(Out + row * WIDTH + f, result, f < WIDTH)
+        tl.store(Weights + i, w, valid)
+        tl.store(Unclamped + row, (denominator >= 1.0e-6).to(tl.float32))
+
+    @triton.jit
+    def _packed_attention_backward(
+        X, Offsets, Out, Weights, Unclamped, Grad, DX, DS,
+        WIDTH: tl.constexpr, S: tl.constexpr, F: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        start = tl.load(Offsets + row)
+        end = tl.load(Offsets + row + 1)
+        i = start + tl.arange(0, S)
+        f = tl.arange(0, F)
+        valid = i < end
+        feature = f < WIDTH
+        x = tl.load(X + i[:, None] * WIDTH + f[None, :],
+                    valid[:, None] & feature[None, :], other=0.0)
+        g = tl.load(Grad + row * WIDTH + f, feature, other=0.0)
+        out = tl.load(Out + row * WIDTH + f, feature, other=0.0)
+        unclamped = tl.load(Unclamped + row)
+        w = tl.load(Weights + i, valid, other=0.0)
+        # The stabilizing maximum is detached, exactly as in the Torch path.
+        correction = tl.sum(g * out, 0) * unclamped
+        ds = w * (tl.sum(x * g[None, :], 1) - correction)
+        tl.store(DS + i, ds, valid)
+        tl.store(DX + i[:, None] * WIDTH + f[None, :],
+                 w[:, None] * g[None, :], valid[:, None] & feature[None, :])
+
+    class _FusedPackedAttention(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, entities, scores, mask, offsets, max_count):
+            batch_size = offsets.numel() - 1
+            width = entities.shape[1]
+            out = entities.new_empty((batch_size, width))
+            weights = scores.new_empty(scores.shape)
+            unclamped = scores.new_empty((batch_size,))
+            s, f = triton.next_power_of_2(max_count), triton.next_power_of_2(width)
+            with torch.cuda.device(entities.device):
+                _packed_attention_forward[(batch_size,)](
+                    entities, scores, mask, offsets, out, weights, unclamped,
+                    width, s, f, num_warps=4,
+                )
+            ctx.save_for_backward(entities, offsets, out, weights, unclamped)
+            ctx.tile = (s, f)
+            return out
+
+        @staticmethod
+        def backward(ctx, grad):
+            entities, offsets, out, weights, unclamped = ctx.saved_tensors
+            dx = torch.empty_like(entities)
+            ds = torch.empty_like(weights)
+            s, f = ctx.tile
+            with torch.cuda.device(entities.device):
+                _packed_attention_backward[(out.shape[0],)](
+                    entities, offsets, out, weights, unclamped,
+                    grad.contiguous(), dx, ds, entities.shape[1], s, f,
+                    num_warps=4,
+                )
+            return dx, ds, None, None, None
+
+
 def _packed_training_slots(
     name: str,
     batch_size: int,
@@ -172,26 +264,32 @@ def _packed_training_slots(
     device,
 ):
     if torch.onnx.is_in_onnx_export():
-        return None, False
+        return None, False, None
     plan = _TRAINING_PACKED_ENTITY_PLAN.get()
     if not isinstance(plan, Mapping):
-        return None, False
+        return None, False, None
     scoped = plan.get(_TRAINING_PACKED_ENTITY_SCOPE.get())
     if isinstance(scoped, Mapping):
         plan = scoped
     entry = plan.get(name)
     if not isinstance(entry, Mapping):
-        return None, False
+        return None, False, None
     if int(entry.get("batch_size", -1)) != int(batch_size):
-        return None, False
+        return None, False, None
     if int(entry.get("slot_count", -1)) != int(slot_count):
-        return None, False
+        return None, False, None
     active = entry.get("active")
     if not isinstance(active, torch.Tensor):
-        return None, False
+        return None, False, None
     if active.device != device:
         active = active.to(device=device, non_blocking=True)
-    return active.to(dtype=torch.long), bool(entry.get("single_occupied", False))
+    segments = None
+    if _PACKED_ATTENTION_TRITON and device.type == "cuda":
+        metadata = entry.get("attention_segments")
+        if metadata is not None:
+            offsets, max_count = metadata
+            segments = (offsets.to(device=device, non_blocking=True), max_count)
+    return active.to(dtype=torch.long), bool(entry.get("single_occupied", False)), segments
 
 
 def _slot_limit(name: str, full_count: int) -> int:
@@ -429,6 +527,7 @@ class _MaskedAttentionPool(nn.Module):
         presence: torch.Tensor,
         *,
         single_occupied: bool = False,
+        segments=None,
     ) -> torch.Tensor:
         """Exact masked attention over only occupied rows."""
 
@@ -467,6 +566,21 @@ class _MaskedAttentionPool(nn.Module):
             return entities.new_zeros(
                 (batch_size, entities.shape[1])
             ).index_copy_(0, rows, weighted)
+
+        if (
+            _PACKED_ATTENTION_TRITON
+            and segments is not None
+            and entities.device.type == "cuda"
+            and entities.dtype == masked_scores.dtype == mask.dtype == torch.float32
+            and not mask.requires_grad
+            and entities.is_contiguous()
+            and masked_scores.is_contiguous()
+            and mask.is_contiguous()
+        ):
+            offsets, max_count = segments
+            return _FusedPackedAttention.apply(
+                entities, masked_scores, mask, offsets, max_count
+            )
 
         maxima = masked_scores.new_full(
             (batch_size,),
@@ -1305,7 +1419,7 @@ class BeesStructuredObservationEncoder(nn.Module):
             ALLY_START : ALLY_START + ALLY_COUNT * ALLY_SIZE,
         ].reshape(-1, ALLY_COUNT, ALLY_SIZE)[:, :ally_count, :]
         ally_norm = ally_raw
-        ally_active, ally_single = _packed_training_slots(
+        ally_active, ally_single, ally_segments = _packed_training_slots(
             "allies",
             raw.shape[0],
             ally_count,
@@ -1318,7 +1432,7 @@ class BeesStructuredObservationEncoder(nn.Module):
             ENEMY_START : ENEMY_START + ENEMY_COUNT * ENEMY_SIZE,
         ].reshape(-1, ENEMY_COUNT, ENEMY_SIZE)[:, :enemy_count, :]
         enemy_norm = enemy_raw
-        enemy_active, enemy_single = _packed_training_slots(
+        enemy_active, enemy_single, enemy_segments = _packed_training_slots(
             "enemies",
             raw.shape[0],
             enemy_count,
@@ -1336,7 +1450,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                 0.0,
                 1.0,
             )
-            parent_active, _ = _packed_training_slots(
+            parent_active, _, _ = _packed_training_slots(
                 "parent", batch_size, 1, raw.device
             )
             if parent_active is None:
@@ -1419,6 +1533,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                 ally_count,
                 ally_presence,
                 single_occupied=ally_single,
+                segments=ally_segments,
             )
             offset += ally_size
 
@@ -1435,6 +1550,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                 enemy_count,
                 enemy_presence,
                 single_occupied=enemy_single,
+                segments=enemy_segments,
             )
         else:
             parent = self._encode_entities(
@@ -1457,6 +1573,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                     ally_count,
                     ally_presence,
                     single_occupied=ally_single,
+                    segments=ally_segments,
                 )
             else:
                 ally_embedding, ally_presence = self._encode_allies(
@@ -1484,6 +1601,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                     enemy_count,
                     enemy_presence,
                     single_occupied=enemy_single,
+                    segments=enemy_segments,
                 )
             else:
                 enemy_embedding = self._encode_entities(
@@ -1524,7 +1642,7 @@ class BeesStructuredObservationEncoder(nn.Module):
             MINING_START : MINING_START + MINING_COUNT * MINING_SIZE,
         ].reshape(-1, MINING_COUNT, MINING_SIZE)[:, :mining_count, :]
         mining_norm = mining_raw
-        mining_active, mining_single = _packed_training_slots(
+        mining_active, mining_single, mining_segments = _packed_training_slots(
             "mining",
             raw.shape[0],
             mining_count,
@@ -1547,6 +1665,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                 mining_count,
                 mining_presence,
                 single_occupied=mining_single,
+                segments=mining_segments,
             )
         else:
             mining_entities, mining_presence = self._encode_set(
@@ -1568,7 +1687,7 @@ class BeesStructuredObservationEncoder(nn.Module):
             MAP_OBJECT_START + MAP_OBJECT_COUNT * MAP_OBJECT_SIZE,
         ].reshape(-1, MAP_OBJECT_COUNT, MAP_OBJECT_SIZE)[:, :map_count, :]
         map_norm = map_raw
-        map_active, map_single = _packed_training_slots(
+        map_active, map_single, map_segments = _packed_training_slots(
             "map_objects",
             raw.shape[0],
             map_count,
@@ -1591,6 +1710,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                 map_count,
                 map_presence,
                 single_occupied=map_single,
+                segments=map_segments,
             )
         else:
             map_entities, map_presence = self._encode_set(
@@ -1615,7 +1735,7 @@ class BeesStructuredObservationEncoder(nn.Module):
             COLLISION_START + COLLISION_COUNT * COLLISION_SIZE,
         ].reshape(-1, COLLISION_COUNT, COLLISION_SIZE)[:, :collision_count, :]
         collision_norm = collision_raw
-        collision_active, collision_single = _packed_training_slots(
+        collision_active, collision_single, collision_segments = _packed_training_slots(
             "collisions",
             raw.shape[0],
             collision_count,
@@ -1638,6 +1758,7 @@ class BeesStructuredObservationEncoder(nn.Module):
                 collision_count,
                 collision_presence,
                 single_occupied=collision_single,
+                segments=collision_segments,
             )
         else:
             collision_entities, collision_presence = self._encode_set(
