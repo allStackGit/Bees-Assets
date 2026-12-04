@@ -1602,6 +1602,7 @@ class ElasticWanBroker(base.WanActorBroker):
                 policy_epoch=self._policy_epoch,
                 policy_cycle=self._policy_cycle,
                 topology_epoch=self._topology_epoch,
+                registered_env_counts={str(actor):count for actor,count in active.items()},
                 accepted_learning_and_other_steps_total=sum(self._accepted_steps_by_team.values()),
                 accepted_stale_steps_total=self._accepted_stale_steps,
                 consumed_stale_steps_total=self._consumed_stale_steps,
