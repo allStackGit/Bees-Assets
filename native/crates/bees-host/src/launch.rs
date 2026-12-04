@@ -5602,20 +5602,14 @@ fn choose_campaign_deployment(
     Ok(selection.map_or(CampaignDeploymentChoice::Cancelled, CampaignDeploymentChoice::Selected))
 }
 
-/// Reconcile only the player's actual free Carrier dependents with the
-/// source mission's existing deployment gates. A purchased or transferred
-/// Carrier arrives with the SavedSquad that currently owns it; a removed
-/// one cannot leave behind a phantom child wave. Training and enemy plans
-/// remain immutable. Run this exact projection during shop preflight
-/// and when building the playable mission, before allocating Stage IDs.
-fn reconcile_campaign_carrier_deployment(
-    level: &mut LevelConfig, authored: &NativePhysicalScene,
-    restored: &NativePhysicalScene, player_side: i32,
-) -> io::Result<()> {
+fn authored_campaign_carrier_waves(
+    reinforcements: &[ReinforcementConfig], authored: &NativePhysicalScene,
+    carrier_links: &[(i64, i64)],
+) -> io::Result<HashMap<i64, usize>> {
     let original_ids = authored.source_squads.iter().map(|squad| squad.item_id)
         .collect::<HashSet<_>>();
     let mut original_waves = HashMap::new();
-    for (index, wave) in level.reinforcements.iter().enumerate() {
+    for (index, wave) in reinforcements.iter().enumerate() {
         if wave.squad_item_ids.is_empty() {
             return Err(invalid("authored reinforcement wave has no source squads"));
         }
@@ -5625,14 +5619,26 @@ fn reconcile_campaign_carrier_deployment(
             }
         }
     }
-    let original_links = authored.campaign_carrier_squad_links(player_side);
     // Refuse malformed original sources rather than silently repairing
     // an unrelated or independently deferred child in a campaign.
-    for &(child, parent) in &original_links {
+    for &(child, parent) in carrier_links {
         if original_waves.get(&child) != original_waves.get(&parent) {
             return Err(invalid("authored Carrier and free child must deploy together"));
         }
     }
+    Ok(original_waves)
+}
+
+/// Reconcile only the player's actual free Carrier dependents with the
+/// source mission's existing deployment gates. A purchased or transferred
+/// Carrier arrives with the SavedSquad that currently owns it; a removed
+/// one cannot leave behind a phantom child wave.
+fn reconcile_campaign_carrier_deployment(
+    level: &mut LevelConfig, authored: &NativePhysicalScene,
+    restored: &NativePhysicalScene, player_side: i32,
+) -> io::Result<()> {
+    let original_links = authored.campaign_carrier_squad_links(player_side);
+    let original_waves = authored_campaign_carrier_waves(&level.reinforcements, authored, &original_links)?;
     let restored_links = restored.campaign_carrier_squad_links(player_side);
     let child_ids = original_links.iter().chain(&restored_links)
         .map(|&(child, _)| child).collect::<HashSet<_>>();
@@ -5669,6 +5675,55 @@ fn reconcile_campaign_carrier_deployment(
     Ok(())
 }
 
+struct CampaignFleetRouteSource {
+    scene: NativePhysicalScene,
+    assets: NativeSceneAssets,
+    fleet_ids: HashSet<i64>,
+    highest_fleet_id: i64,
+}
+
+impl CampaignFleetRouteSource {
+    fn load(path: &Path, side: i32) -> Result<Self, Box<dyn Error>> {
+        let (scene, level, assets) = load_native_fleet_edit_source(path)?;
+        // Preflight only needs the fallible source checks. The live builder
+        // applies the already validated Carrier wave and queue mutations.
+        authored_campaign_carrier_waves(
+            &level.reinforcements, &scene, &scene.campaign_carrier_squad_links(side),
+        )?;
+        let fleet_ids = scene.entities.iter().filter_map(|entity| match entity {
+            NativeAuthoredEntity::Ship(ship) => ship.fleet_ship_id,
+            _ => None,
+        }).collect::<HashSet<_>>();
+        let highest_fleet_id = fleet_ids.iter().copied().max().unwrap_or(0);
+        Ok(Self { scene, assets, fleet_ids, highest_fleet_id })
+    }
+}
+
+/// Only transactions with provisional refills retain multiple route
+/// snapshots. The cache is dropped before releasing the career writer.
+#[derive(Default)]
+struct CampaignFleetPreflightCache {
+    routes: HashMap<PathBuf, CampaignFleetRouteSource>,
+    reuses: u64,
+}
+
+impl CampaignFleetPreflightCache {
+    fn route(&mut self, path: PathBuf, side: i32) -> Result<&CampaignFleetRouteSource, Box<dyn Error>> {
+        use std::collections::hash_map::Entry;
+        let source = match self.routes.entry(path) {
+            Entry::Occupied(entry) => {
+                self.reuses += 1;
+                entry.into_mut()
+            }
+            Entry::Vacant(entry) => {
+                let source = CampaignFleetRouteSource::load(entry.key(), side)?;
+                entry.insert(source)
+            }
+        };
+        Ok(source)
+    }
+}
+
 fn preflight_native_fleet_edit(
     catalog: &battle_catalog::BattleCatalog, root: &Path,
     progress: &battle_catalog::CampaignProgress<'_>, side: i32,
@@ -5690,7 +5745,7 @@ fn preflight_native_fleet_edit_with_squads(
 ) -> Result<i64, Box<dyn Error>> {
     preflight_native_fleet_edit_with_squads_and_tactics(
         catalog, root, progress, side, projected, authored_roster,
-        target_saved_squad_id, new_squads, &[], &[],
+        target_saved_squad_id, new_squads, &[], &[], None,
     )
 }
 
@@ -5701,6 +5756,7 @@ fn preflight_native_fleet_edit_with_squads_and_tactics(
     authored_roster: &[(i64, i64, i64)], target_saved_squad_id: i64,
     new_squads: &[NativeCreatedSquad], new_tactics: &[NativeSavedSquadTactics],
     new_refills: &[battle_catalog::CampaignCasualtyRefill],
+    mut cache: Option<&mut CampaignFleetPreflightCache>,
 ) -> Result<i64, Box<dyn Error>> {
     let max_size = catalog.max_squad_ships.ok_or_else(||
         invalid("native shop needs the source's maximum squad size"))? as usize;
@@ -5728,6 +5784,8 @@ fn preflight_native_fleet_edit_with_squads_and_tactics(
         .collect::<Vec<_>>();
     let mut highest_fleet_id = 0_i64;
     let mut checked = 0_u64;
+    let mut projected_squads = progress.created_squads_for_side(side);
+    projected_squads.extend_from_slice(new_squads);
     let refill_destinations = new_refills.iter().map(|refill| refill.destination_saved_squad_id)
         .collect::<HashSet<_>>();
     let reference = if new_refills.is_empty() { None } else {
@@ -5755,7 +5813,15 @@ fn preflight_native_fleet_edit_with_squads_and_tactics(
         } else { &no_casualties };
         for config in entry.configurations() {
             let run_path = resolve(root, config).canonicalize()?;
-            let (source_archetypes, mut level, assets) = load_native_fleet_edit_source(&run_path)?;
+            let uncached;
+            let route = if let Some(cache) = cache.as_deref_mut() {
+                cache.route(run_path, side)?
+            } else {
+                uncached = CampaignFleetRouteSource::load(&run_path, side)?;
+                &uncached
+            };
+            let source_archetypes = &route.scene;
+            let assets = &route.assets;
             // Source Neptune I awards Factory hulls directly to CurrentShips
             // without a SavedSquad. Check their true complete original
             // archetype and TSV in every playable mission configuration,
@@ -5763,9 +5829,7 @@ fn preflight_native_fleet_edit_with_squads_and_tactics(
             for reserve in projected.iter().filter(|ship| ship.saved_squad_id == 0) {
                 if source_archetypes.campaign_reserve_class_tsv(side, reserve.ship_type)
                     != Some(reserve.price_tsv) ||
-                    source_archetypes.entities.iter().any(|entity|
-                        matches!(entity, NativeAuthoredEntity::Ship(ship)
-                            if ship.fleet_ship_id == Some(reserve.fleet_ship_id)))
+                    route.fleet_ids.contains(&reserve.fleet_ship_id)
                 {
                     return Err(invalid(
                         "unassigned campaign FleetShip has no matching source hull, TSV or unique identity",
@@ -5775,20 +5839,18 @@ fn preflight_native_fleet_edit_with_squads_and_tactics(
             let mut source = source_archetypes.clone();
             // Purchase and victory-grant FleetShip IDs remain unique across
             // replayable completed missions and alternate victory routes.
-            highest_fleet_id = highest_fleet_id.max(highest_authored_fleet_id(&source));
+            highest_fleet_id = highest_fleet_id.max(route.highest_fleet_id);
             // The authoritative scene installer checks both SavedSquad
             // identity collisions and actual source template availability.
-            let mut projected_squads = progress.created_squads_for_side(side);
-            projected_squads.extend_from_slice(new_squads);
             source.install_created_squads(
                 side, &projected_squads,
             ).map_err(|error| contextual("shop created SavedSquads", error))?;
             source.apply_saved_squad_tactics(side, &projected_tactics)
                 .map_err(|error| contextual("shop saved squad tactics", error))?;
             apply_casualty_refill_slots(&mut source, progress.casualty_refills.iter().chain(new_refills));
-            source.apply_authored_fleet_roster(&source_archetypes, side, roster, casualties)
+            source.apply_authored_fleet_roster(source_archetypes, side, roster, casualties)
                 .map_err(|error| contextual("shop original FleetShip reassignment", error))?;
-            source.install_purchased_ships(&source_archetypes, side, deployed, casualties)
+            source.install_purchased_ships(source_archetypes, side, deployed, casualties)
                 .map_err(|error| contextual("shop purchased FleetShip placement", error))?;
             if reference.is_some_and(|battle|
                 std::ptr::eq(battle, entry) && config == entry.config_for(progress))
@@ -5800,12 +5862,11 @@ fn preflight_native_fleet_edit_with_squads_and_tactics(
             source.validate_campaign_deployment(side)
                 .map_err(|error| contextual("shop final campaign deployment", error))?;
             source.finalize_campaign_squad_tactics(
-                side, &projected_tactics, &assets,
+                side, &projected_tactics, assets,
             ).map_err(|error| contextual("shop saved matching speed", error))?;
-            source.validate_campaign_casualty_refill_terrain(&assets, new_refills.iter().map(|refill|
+            source.validate_campaign_casualty_refill_terrain(assets, new_refills.iter().map(|refill|
                 (refill.fleet_ship_id, refill.destination_saved_squad_id, refill.casualty_fleet_ship_id)))
                 .map_err(|error| contextual("shop casualty replacement terrain", error))?;
-            reconcile_campaign_carrier_deployment(&mut level, &source_archetypes, &source, side)?;
             let persistent_count = |squad: &bees_host::unity_scene_snapshot::NativeSourceSquad|
                 squad.members.iter().filter(|id|
                     source.fleet.get(**id).is_some_and(|value| value.has_persistent_fleet_value)
@@ -6024,17 +6085,19 @@ fn purchase_campaign_fleet(
         ShipyardOrder::Single | ShipyardOrder::Batch => requisition[0].1,
         ShipyardOrder::Requisition => 0,
     };
+    let mut cache = (!refills.is_empty()).then(CampaignFleetPreflightCache::default);
     let validate = |refills: &[battle_catalog::CampaignCasualtyRefill]| {
         if refills.is_empty() {
-            return preflight_native_fleet_edit(
+            return preflight_native_fleet_edit_with_squads_and_tactics(
                 &catalog, root, &progress, side, &projected, &authored, target,
+                &[], &[], &[], cache.as_mut(),
             );
         }
         let mut purchases = projected.clone();
         let mut roster = authored.clone();
         project_campaign_refill_destinations(&mut purchases, &mut roster, refills);
         preflight_native_fleet_edit_with_squads_and_tactics(
-            &catalog, root, &progress, side, &purchases, &roster, target, &[], &[], refills,
+            &catalog, root, &progress, side, &purchases, &roster, target, &[], &[], refills, cache.as_mut(),
         )
     };
     let (highest_authored, skipped_refills) = preflight_campaign_refills(&mut refills, validate)?;
@@ -6073,6 +6136,7 @@ fn purchase_campaign_fleet(
             (ship.fleet_ship_id, ship.saved_squad_id)).collect::<Vec<_>>(),
         "casualty_refill_fallback": skipped_refills,
         "preflight_wall_seconds": preflight_wall_seconds,
+        "preflight_route_reuses": cache.as_ref().map_or(0, |cache| cache.reuses),
         "receipt_wall_seconds": receipt_wall_seconds,
     });
     if matches!(order, ShipyardOrder::Single | ShipyardOrder::Batch) {
@@ -6161,10 +6225,11 @@ fn transfer_campaign_ships(
         &catalog, root, &progress, side, None, &replacements, &casualties,
     )?;
     let authored = progress.authored_roster_for_side(side);
+    let mut cache = (!refills.is_empty()).then(CampaignFleetPreflightCache::default);
     let (_, fallback) = preflight_campaign_refills(&mut refills, |refills| {
         preflight_native_fleet_edit_with_squads_and_tactics(
             &catalog, root, &progress, side, &projected, &authored, destination_squad_id,
-            &[], &[], refills,
+            &[], &[], refills, cache.as_mut(),
         )
     })?;
     let preflight_wall_seconds = preflight_started.elapsed().as_secs_f64();
@@ -6179,6 +6244,7 @@ fn transfer_campaign_ships(
         "player_side": side,
         "to_saved_squad_id": destination_squad_id,
         "preflight_wall_seconds": preflight_wall_seconds,
+        "preflight_route_reuses": cache.as_ref().map_or(0, |cache| cache.reuses),
         "receipt_wall_seconds": receipt_wall_seconds,
         "casualty_slots_claimed": claimed,
         "casualty_refill_fallback": fallback,
@@ -6322,9 +6388,10 @@ fn reassign_campaign_originals(
         refill.reposition_existing = true;
     }
     let purchases = progress.purchases_for_side(side);
+    let mut cache = (!refills.is_empty()).then(CampaignFleetPreflightCache::default);
     let (_, fallback) = preflight_campaign_refills(&mut refills, |refills| {
         preflight_native_fleet_edit_with_squads_and_tactics(
-            &catalog, root, &progress, side, &purchases, &projected, to_squad, &[], &[], refills,
+            &catalog, root, &progress, side, &purchases, &projected, to_squad, &[], &[], refills, cache.as_mut(),
         )
     })?;
     let preflight_wall_seconds = preflight_started.elapsed().as_secs_f64();
@@ -6340,6 +6407,7 @@ fn reassign_campaign_originals(
         "from_saved_squad_id": from_squad,
         "to_saved_squad_id": to_squad,
         "preflight_wall_seconds": preflight_wall_seconds,
+        "preflight_route_reuses": cache.as_ref().map_or(0, |cache| cache.reuses),
         "receipt_wall_seconds": receipt_wall_seconds,
         "casualty_slots_claimed": claimed,
         "casualty_refill_fallback": fallback,
@@ -6621,7 +6689,7 @@ fn run_duplicate_saved_squad(
     };
     preflight_native_fleet_edit_with_squads_and_tactics(
         &catalog, root, &progress, side, &projected_purchases,
-        &projected_authored, new_id, &[created], std::slice::from_ref(&copied_tactics), &[],
+        &projected_authored, new_id, &[created], std::slice::from_ref(&copied_tactics), &[], None,
     )?;
     // Creation, matching reserve FleetShips and copied effective player
     // preferences publish together, after the complete native scene
@@ -6715,7 +6783,7 @@ fn run_create_saved_squad(
 /// Automatic refills are contingent on the full fleet working on every route.
 fn preflight_campaign_refills<T>(
     refills: &mut Vec<battle_catalog::CampaignCasualtyRefill>,
-    validate: impl Fn(&[battle_catalog::CampaignCasualtyRefill]) -> Result<T, Box<dyn Error>>,
+    mut validate: impl FnMut(&[battle_catalog::CampaignCasualtyRefill]) -> Result<T, Box<dyn Error>>,
 ) -> Result<(T, Option<String>), Box<dyn Error>> {
     let failure = match validate(refills) {
         Ok(value) => return Ok((value, None)),
@@ -6988,6 +7056,7 @@ fn plan_campaign_reserve_refills(
         refill.reposition_existing = progress.authored_current_squad(refill.fleet_ship_id) == Some(0);
     }
     let planned = refills.len();
+    let mut cache = (!refills.is_empty()).then(CampaignFleetPreflightCache::default);
     let (_, fallback) = preflight_campaign_refills(&mut refills, |refills| {
         // No reserve assignments means no edit. The fleet may be
         // undeployable until one valid replacement is found.
@@ -6996,13 +7065,14 @@ fn plan_campaign_reserve_refills(
         let mut authored = authored.clone();
         project_campaign_refill_destinations(&mut purchases, &mut authored, refills);
         preflight_native_fleet_edit_with_squads_and_tactics(
-            catalog, root, progress, side, &purchases, &authored, 0, &[], &[], refills,
+            catalog, root, progress, side, &purchases, &authored, 0, &[], &[], refills, cache.as_mut(),
         )
     })?;
     println!("{}", json!({
         "kind": "native_campaign_reserve_refill_plan",
         "campaign_id": catalog.campaign_id, "player_side": side,
         "casualty_slots_validated": refills.len(), "casualty_slots_skipped": planned - refills.len(),
+        "preflight_route_reuses": cache.as_ref().map_or(0, |cache| cache.reuses),
         "casualty_refill_fallback": fallback, "wall_seconds": started.elapsed().as_secs_f64(),
     }));
     Ok(refills)
@@ -7070,6 +7140,7 @@ fn run_retire_saved_squad(
         refill.reposition_existing = progress.authored_current_squad(refill.fleet_ship_id).is_some();
     }
     let reference = campaign_refill_reference(&catalog, &progress, side);
+    let mut cache = (!refills.is_empty()).then(CampaignFleetPreflightCache::default);
     let validate = |refills: &[battle_catalog::CampaignCasualtyRefill]| {
         let mut purchases = purchases.clone();
         let mut authored = authored.clone();
@@ -7092,7 +7163,15 @@ fn run_retire_saved_squad(
             ).collect::<Vec<_>>();
             for config in battle.configurations() {
                 let path = resolve(root, config).canonicalize()?;
-                let (original, mut level, assets) = load_native_fleet_edit_source(&path)?;
+                let uncached;
+                let route = if let Some(cache) = &mut cache {
+                    cache.route(path, side)?
+                } else {
+                    uncached = CampaignFleetRouteSource::load(&path, side)?;
+                    &uncached
+                };
+                let original = &route.scene;
+                let assets = &route.assets;
                 let mut scene = original.clone();
                 // Match campaign game construction exactly, including purchased
                 // Carrier dependents and durable original-squad reassignment.
@@ -7103,10 +7182,10 @@ fn run_retire_saved_squad(
                     .map_err(|error| contextual("remaining SavedSquad tactics", error))?;
                 apply_casualty_refill_slots(&mut scene, progress.casualty_refills.iter().chain(refills));
                 scene.apply_authored_fleet_roster(
-                    &original, side, &surviving_authored, casualties,
+                    original, side, &surviving_authored, casualties,
                 ).map_err(|error| contextual("retired squad original roster", error))?;
                 scene.install_purchased_ships(
-                    &original, side, &deployed, casualties,
+                    original, side, &deployed, casualties,
                 ).map_err(|error| contextual("retired squad purchased fleet", error))?;
                 if !refills.is_empty() && reference.is_some_and(|entry|
                     std::ptr::eq(entry, battle) && config == battle.config_for(&progress))
@@ -7141,12 +7220,11 @@ fn run_retire_saved_squad(
                         }
                     }
                 }
-                scene.finalize_campaign_squad_tactics(side, &tactics, &assets)
+                scene.finalize_campaign_squad_tactics(side, &tactics, assets)
                     .map_err(|error| contextual("retired squad matching speed", error))?;
-                scene.validate_campaign_casualty_refill_terrain(&assets, refills.iter().map(|refill|
+                scene.validate_campaign_casualty_refill_terrain(assets, refills.iter().map(|refill|
                     (refill.fleet_ship_id, refill.destination_saved_squad_id, refill.casualty_fleet_ship_id)))
                     .map_err(|error| contextual("retired squad casualty replacement terrain", error))?;
-                reconcile_campaign_carrier_deployment(&mut level, &original, &scene, side)?;
                 checked += 1;
             }
         }
@@ -7175,6 +7253,7 @@ fn run_retire_saved_squad(
         "saved_squad_id": saved_squad_id,
         "validated_configs": checked,
         "preflight_wall_seconds": preflight_wall_seconds,
+        "preflight_route_reuses": cache.as_ref().map_or(0, |cache| cache.reuses),
         "ships_moved_to_reserve": purchased_to_reserve.len() + authored_to_reserve.len() - refills.len(),
         "casualty_slots_refilled": refills.len(),
         "casualty_refill_fallback": skipped_refills,
