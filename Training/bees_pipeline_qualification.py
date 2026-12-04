@@ -28,6 +28,18 @@ import uuid
 from bees_inference_qualification import configure_torch, limit_threads
 
 
+# Only explicit execution-mode flags may cross the disposable supervisor
+# boundary. Never pass inherited Hub control paths or credentials through.
+LEARNER_KERNEL_FLAGS = (
+    "BEES_LEARNER_CUDA_GRAPHS", "BEES_PACKED_ATTENTION_TRITON",
+    "BEES_LEARNER_FUSED_LOSSES", "BEES_LEARNER_BF16", "BEES_LEARNER_SDPA",
+)
+
+
+def learner_kernel_requests():
+    return {key: "1" for key in LEARNER_KERNEL_FLAGS if os.environ.get(key) == "1"}
+
+
 def capture(root, job, options, count):
     from mlagents_envs.environment import UnityEnvironment
     from mlagents_envs.side_channel.engine_configuration_channel import EngineConfigurationChannel
@@ -230,8 +242,12 @@ def ppo(root, options, behavior, spec, policy, records):
     from mlagents.trainers.behavior_id_utils import BehaviorIdentifiers
     from mlagents.torch_utils import torch
     from bees_mlagents_ppo_compat import (install_value_estimate_key_fix,
+        configure_poca_learner_optimizations,
         _process_poca_trajectory_batch, POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES)
 
+    configure_poca_learner_optimizations(
+        cuda_graphs=os.environ.get("BEES_LEARNER_CUDA_GRAPHS") == "1",
+    )
     install_value_estimate_key_fix()
     parsed = BehaviorIdentifiers.from_name_behavior_id(behavior)
     settings = copy.deepcopy(options.behaviors[parsed.brain_name])
@@ -276,6 +292,7 @@ def ppo(root, options, behavior, spec, policy, records):
                if torch.is_tensor(value)):
         raise RuntimeError("MA-POCA qualification generated nonfinite parameters.")
     return {"component": "disposable_poca_update", "experiences": actual,
+            "learner_kernel_requests": learner_kernel_requests(),
             "distinct_fixture_experiences": distinct,
             "replayed_fixture": actual>distinct,
             "minibatch_size": settings.hyperparameters.batch_size,
@@ -800,6 +817,8 @@ def adaptive_lifecycle(job, seconds):
         "bees_elastic_wan_actor_session.py", "bees_elastic_wan_actor_worker.py",
         "bees_elastic_wan_zero_local.py", "bees_wan_broker_process.py",
         "bees_mlagents_ppo_compat.py", "bees_hub_live_metrics.py",
+        "bees_mlagents_learn.py", "bees_mlagents_structured_policy.py",
+        "bees_poca_fused_losses.py",
         "bees_capacity_search.py", "bees_poca_device_exchange.py",
         "bees_runtime_capacity.py", "bees_wan_transport.py",
     ):
@@ -829,6 +848,7 @@ def adaptive_lifecycle(job, seconds):
         # or importing its stop marker, runtime override or credentials.
         env = {key:value for key,value in os.environ.items()
                if not key.startswith("BEES_")}
+        env.update(learner_kernel_requests())
         command = [sys.executable, "-B", str(runtime/"experiment_hub_bees_native_train.py"),
                    "--job", str(definition)]
         print(json.dumps({"component":"adaptive_lifecycle_start",
@@ -836,6 +856,7 @@ def adaptive_lifecycle(job, seconds):
             "initial_environments":scratch["num_envs"], "collectors":scratch["local_collectors"],
             "cpu_quota":scratch["cpu_quota"], "expected_gpu_pci":scratch["expected_gpu_pci"],
             "scope":"local disposable production supervisor",
+            "learner_kernel_requests": learner_kernel_requests(),
             "remote_actors":0, "evaluation_enabled":False}), flush=True)
         process = subprocess.Popen(command, env=env, start_new_session=True)
         owner = psutil.Process(process.pid)
