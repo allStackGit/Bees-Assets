@@ -63,6 +63,7 @@ _BROKER_METHODS = (
     "is_ghost_trajectory",
     "observe_learning_team",
     "publish_policy_wire",
+    "publish_policy_cohort_wire",
     "policy_publication_epoch",
     "complete_policy_cycle",
     "observe_trainer_step",
@@ -380,6 +381,19 @@ class IsolatedElasticWanBroker:
             base.encode_payload(wire),
             base._policy_identity_digest(wire),
         )
+
+    def publish_policy_cohort(self, policies):
+        # Encode the shared current policy only once, even though two Unity
+        # behaviors refer to it. No live CUDA-bearing policy crosses IPC.
+        by_object = {}
+        cohort = {}
+        for name, policy in policies.items():
+            key = id(policy)
+            if key not in by_object:
+                wire = dict(base._policy_wire_payload(policy))
+                by_object[key] = (base.encode_payload(wire), base._policy_identity_digest(wire))
+            cohort[name] = by_object[key]
+        return self._broker.publish_policy_cohort_wire(cohort)
 
     def _transfer(self, method: str, *args) -> Any:
         started = time.perf_counter()

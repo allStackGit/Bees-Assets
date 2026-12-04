@@ -1684,6 +1684,71 @@ def rollout_horizon(trainer_settings: Any, total_envs: int) -> int:
     return max(1, min(time_horizon, target))
 
 
+def _expand_hybrid_behavior_specs(specs, ratio):
+    """All role slots share one action/observation ABI, including absent roles."""
+    from bees_wan_transport import hybrid_self_play_behaviors, is_current_self_play_behavior
+
+    expected = hybrid_self_play_behaviors(ratio)
+    if (not specs or not set(specs).issubset(expected)
+            or not any(is_current_self_play_behavior(name) for name in specs)):
+        raise RuntimeError(f"Unexpected initial hybrid Unity behaviors: {sorted(specs)}")
+    spec = next(iter(specs.values()))
+    signature = wan._behavior_spec_signature(spec)
+    if any(wan._behavior_spec_signature(value) != signature for value in specs.values()):
+        raise RuntimeError("Hybrid Unity controller roles have incompatible policy specifications.")
+    return {name: specs.get(name, spec) for name in sorted(expected)}
+
+
+def _hybrid_environment_factory(factory, ratio):
+    """Verify each player build on reset, and any newly discovered real role."""
+    def create(worker_id, side_channels):
+        from mlagents_envs.side_channel.stats_side_channel import StatsSideChannel
+        from bees_wan_transport import hybrid_self_play_behaviors
+
+        stats = next(channel for channel in side_channels if isinstance(channel, StatsSideChannel))
+        env = factory(worker_id, side_channels)
+        original_reset, original_step = env.reset, env.step
+        expected = hybrid_self_play_behaviors(ratio)
+        verified = False
+        known = set()
+        signature = None
+
+        def validate_specs():
+            nonlocal known, signature
+            specs = env.behavior_specs
+            names = set(specs)
+            if not names or not names.issubset(expected):
+                raise RuntimeError(f"Unexpected hybrid Unity behaviors: {sorted(names)}")
+            for name in names - known:
+                current = wan._behavior_spec_signature(specs[name])
+                if signature is None:
+                    signature = current
+                elif current != signature:
+                    raise RuntimeError("A newly discovered Unity role changed the policy ABI.")
+            known.update(names)
+
+        def reset():
+            nonlocal verified
+            original_reset()
+            if not verified:
+                marker = stats.stats.pop("Bees/HybridSelfPlay/RoleABI", ())
+                if (len(marker) != 1
+                        or not math.isclose(float(marker[0][0]), ratio, rel_tol=0, abs_tol=1e-6)):
+                    raise RuntimeError("Unity player did not confirm hybrid role ABI; rebuild the training player.")
+                verified = True
+            validate_specs()
+
+        def step():
+            original_step()
+            validate_specs()
+
+        env.reset = reset
+        env.step = step
+        return env
+
+    return create
+
+
 def _remap_step(step: Any, worker_offset: int):
     from mlagents.trainers.env_manager import EnvironmentStep
 
@@ -1756,9 +1821,11 @@ def _full_team_agent_manager_type():
     end_prefix = "Bees/FullTeamReturns/End/"
 
     class FullTeamAgentManager(AgentManager):
-        def __init__(self, *args, versions, **kwargs):
+        def __init__(self, *args, versions, retain_training=True, **kwargs):
             super().__init__(*args, **kwargs)
             self._versions = versions
+            self._retain_training = retain_training
+            self._historical_steps = 0
             self._team_totals = {}
             self._pending_team_segments = {}
             self._expected_team_ends = set()
@@ -1768,10 +1835,17 @@ def _full_team_agent_manager_type():
             self._trajectory_queues = [self]
 
         def _hold(self, trajectory, endpoint):
+            if not self._retain_training:
+                self._historical_steps += len(trajectory.steps)
+                return
             worker, group, total = endpoint
             self._pending_team_segments.setdefault((worker, group), []).append(
                 (trajectory, total, dict(self._versions()))
             )
+
+        def take_historical_steps(self):
+            steps, self._historical_steps = self._historical_steps, 0
+            return steps
 
         def put(self, trajectory):
             self._hold(trajectory, self._segment_ends[trajectory.agent_id])
@@ -2494,6 +2568,10 @@ class ActorSession:
             options.env_settings.env_args,
             run_logs_dir,
         )
+        from bees_wan_transport import hybrid_self_play_ratio
+        hybrid_ratio = hybrid_self_play_ratio(options)
+        if hybrid_ratio is not None:
+            factory = _hybrid_environment_factory(factory, hybrid_ratio)
         self.manager = SubprocessEnvManager(factory, options, self.env_count)
 
         self._report_startup_phase("waiting-initial-control")
@@ -2519,6 +2597,8 @@ class ActorSession:
         behavior_specs = self.manager.training_behaviors
         if not behavior_specs:
             raise RuntimeError("WAN actor Unity environments expose no trainable behaviors")
+        if hybrid_ratio is not None:
+            behavior_specs = _expand_hybrid_behavior_specs(behavior_specs, hybrid_ratio)
         self._behavior_specs = dict(behavior_specs)
 
         class _DiscardingActorStatsReporter(StatsReporter):
@@ -2537,7 +2617,7 @@ class ActorSession:
                 pass
 
         prepared_behaviors = set()
-        from bees_wan_transport import supports_prepared_poca
+        from bees_wan_transport import supports_prepared_poca, is_current_self_play_behavior
 
         full_team_returns = "--bees-full-team-returns" in (options.env_settings.env_args or [])
         manager_type = _full_team_agent_manager_type() if full_team_returns else AgentManager
@@ -2577,7 +2657,10 @@ class ActorSession:
                 _DiscardingActorStatsReporter(f"WANActor{self.actor_id}/{behavior_id}"),
                 horizon,
                 threaded=False,
-                **({"versions": lambda: self.policy_versions} if full_team_returns else {}),
+                **({
+                    "versions": lambda: self.policy_versions,
+                    "retain_training": hybrid_ratio is None or is_current_self_play_behavior(behavior_id),
+                } if full_team_returns else {}),
             )
             self._rollout_horizons[behavior_id] = horizon
             self.templates[behavior_id] = template
@@ -3174,8 +3257,19 @@ class ActorSession:
             ):
                 continue
             cohorts.setdefault(tuple(sorted(versions.items())), []).append(trajectory)
+        # Frozen controllers discard observations at segmentation time, but
+        # retain cheap opponent-decision accounting for the snapshot scheduler.
+        historical_steps = 0
+        for manager in self.manager.agent_managers.values():
+            take = getattr(manager, "take_historical_steps", None)
+            if take is not None:
+                historical_steps += take()
+        if historical_steps:
+            cohorts.setdefault(tuple(sorted(current_versions.items())), [])
         for versions, cohort in cohorts.items():
             trajectories, ghost_steps, learning_team_epoch = self._prepare_upload_trajectories(cohort)
+            if versions == tuple(sorted(current_versions.items())):
+                ghost_steps += historical_steps
             if not trajectories and not ghost_steps:
                 continue
             # One actor generally emits one compact cohort batch. The 256-trajectory ceiling can
@@ -3193,6 +3287,7 @@ class ActorSession:
                 }
                 if learning_team_epoch is not None:
                     payload["learning_team_epoch"] = learning_team_epoch
+                if ghost_steps:
                     payload["ghost_steps"] = ghost_steps if start == 0 else 0
                 if not self._enqueue_upload(payload):
                     break

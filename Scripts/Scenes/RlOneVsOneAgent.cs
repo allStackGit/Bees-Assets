@@ -173,7 +173,24 @@ internal sealed class RlOneVsOneAgent : Agent
                 CreateAgent(stage, level, ConfigData.Configuration.BeeSide, 1, $"Arena {levelIndex} Bee Team 1 Slot {slot}");
                 CreateAgent(stage, level, ConfigData.Configuration.HumanSide, 0, $"Arena {levelIndex} Human Team 0 Slot {slot}");
                 CreateAgent(stage, level, ConfigData.Configuration.HumanSide, 1, $"Arena {levelIndex} Human Team 1 Slot {slot}");
+                if (RlOneVsOneTrainingBootstrap.UsesHistoricalControllerSlots)
+                {
+                    for (int team = 2; team <= 3; team++)
+                    {
+                        CreateAgent(stage, level, ConfigData.Configuration.BeeSide, team, $"Arena {levelIndex} Bee Historical Team {team} Slot {slot}");
+                        CreateAgent(stage, level, ConfigData.Configuration.HumanSide, team, $"Arena {levelIndex} Human Historical Team {team} Slot {slot}");
+                    }
+                }
             }
+        }
+
+        // The stock communicator announces a behavior spec only when that
+        // role first requests a real decision. Prove the new role ABI at reset
+        // independently of which matchup happened to be sampled first.
+        double? hybridRatio = RlOneVsOneTrainingBootstrap.CurrentHybridSelfPlayLatestRatio;
+        if (hybridRatio.HasValue)
+        {
+            Academy.Instance.StatsRecorder.Add("Bees/HybridSelfPlay/RoleABI", (float)hybridRatio.Value);
         }
 
         Debug.Log($"RL policy ABI v{RlPolicySchema.Version} {RlPolicySchema.Signature} " +
@@ -394,6 +411,14 @@ internal sealed class RlOneVsOneAgent : Agent
             EnsureAgentCount(stage, level, beeSide, 1, beeRequired);
             EnsureAgentCount(stage, level, humanSide, 0, humanRequired);
             EnsureAgentCount(stage, level, humanSide, 1, humanRequired);
+            if (RlOneVsOneTrainingBootstrap.UsesHistoricalControllerSlots)
+            {
+                for (int team = 2; team <= 3; team++)
+                {
+                    EnsureAgentCount(stage, level, beeSide, team, beeRequired);
+                    EnsureAgentCount(stage, level, humanSide, team, humanRequired);
+                }
+            }
         }
     }
 
@@ -1515,6 +1540,10 @@ internal static class RlPolicyCoordinateFrame
 
     internal static int GetQuarterTurns(Level level, int teamId)
     {
+        if (teamId == 2 || teamId == 3)
+        {
+            teamId -= 2;
+        }
         if (level == null || (teamId != 0 && teamId != 1))
         {
             return 0;

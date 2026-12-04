@@ -185,6 +185,8 @@ class ZeroLocalElasticWanEnvManagerMixin(elastic.ElasticWanEnvManagerMixin):
         self._bees_wan_timeout = max(1.0, float(run_options.env_settings.timeout_wait))
         self._bees_wan_initial_reset = False
         self._bees_threaded_mode = bool(threaded_mode)
+        from bees_wan_transport import hybrid_self_play_ratio
+        self._bees_hybrid_ratio = hybrid_self_play_ratio(run_options)
         self._bees_last_progress_report = 0.0
         self._bees_ingress_thread = None
         self._bees_ingress_stop = threading.Event()
@@ -694,12 +696,14 @@ def install_elastic_wan_env_manager(
             except queue.Empty:
                 break
 
-    def advance_current_self_play(trainer):
-        # Both faction queues contain decisions from the same current learner.
-        # Never mark one as ghost traffic or announce a learning-team epoch.
-        # Keep GhostTrainer's single wrapped trainer and its snapshot storage.
+    def advance_current_self_play(trainer, hybrid_ratio):
+        # Only immutable current-role IDs may reach the single wrapped trainer.
+        # Historical slots are separate Unity behaviors, not alternating factions.
         from bees_mlagents_learn import _strip_explicit_outcome_marker
+        from mlagents.trainers.behavior_id_utils import create_name_behavior_id
+        import numpy as np
 
+        apply_ghost_steps(trainer, manager)
         ghost_context.queues = {id(q): None for q in trainer.trajectory_queues}
         ghost_context.cohorts = {}
         try:
@@ -714,7 +718,9 @@ def install_elastic_wan_env_manager(
                     continue
                 parsed = trainer._name_to_parsed_behavior_id[source.behavior_id]
                 if parsed.team_id not in (0, 1):
-                    raise RuntimeError("Current Bees self-play requires faction IDs 0 and 1.")
+                    # A historical queue must remain empty: the actor and broker
+                    # both exclude it. Do not silently admit misrouted experience.
+                    raise RuntimeError("Historical-role trajectory reached the learner.")
                 try:
                     trajectory = source.get_nowait()
                 except AgentManagerQueue.Empty:
@@ -729,6 +735,8 @@ def install_elastic_wan_env_manager(
 
         trainer._next_summary_step = trainer.trainer._next_summary_step
         trainer.trainer.advance()
+        published = False
+        cohort = {}
         for brain_name, source in trainer._internal_policy_queues.items():
             try:
                 policy = source.get_nowait()
@@ -736,32 +744,67 @@ def install_elastic_wan_env_manager(
                 continue
             weights = policy.get_weights()
             trainer.current_policy_snapshot[brain_name] = weights
+            published = True
+            current_policy = None
             for team_id, queues in trainer._team_to_name_to_policy_queue.items():
                 if brain_name not in queues:
                     continue
+                if team_id in (2, 3) and hybrid_ratio is not None and hybrid_ratio < 1:
+                    continue
                 if team_id not in (0, 1):
-                    raise RuntimeError("Current Bees self-play requires faction IDs 0 and 1.")
-                from mlagents.trainers.behavior_id_utils import create_name_behavior_id
-                target = trainer.get_policy(create_name_behavior_id(brain_name, team_id))
+                    raise RuntimeError("Unexpected Bees self-play policy role.")
+                behavior_id = create_name_behavior_id(brain_name, team_id)
+                target = trainer.get_policy(behavior_id)
                 target.load_weights(weights)
-                queues[brain_name].put(target)
+                if hybrid_ratio is None:
+                    queues[brain_name].put(target)
+                else:
+                    if current_policy is None:
+                        current_policy = target
+                    cohort[behavior_id] = current_policy
         if trainer.get_step - trainer.last_save > trainer.steps_between_save:
             trainer._save_snapshot()
             trainer.last_save = trainer.get_step
-        # Self-matches cannot update a meaningful rating relative to the same
-        # policy. No historical policy is selected or used in this mode.
+        # The historical pool is shared by the two opposing roles. Refresh on
+        # a learner publication boundary, not by dropping or changing eligibility
+        # for already collected current-role experiences. As with the original
+        # snapshot pool, the first historical model is the initialization checkpoint.
+        if (hybrid_ratio is not None and hybrid_ratio < 1 and published
+                and trainer.ghost_step - trainer.last_swap >= trainer.steps_between_swap):
+            for team_id in (2, 3):
+                queues = trainer._team_to_name_to_policy_queue.get(team_id, {})
+                if not queues:
+                    continue
+                snapshot = trainer.policy_snapshots[np.random.randint(len(trainer.policy_snapshots))]
+                for brain_name, target_queue in queues.items():
+                    behavior_id = create_name_behavior_id(brain_name, team_id)
+                    target = trainer.get_policy(behavior_id)
+                    target.load_weights(snapshot[brain_name])
+                    cohort[behavior_id] = target
+            trainer.last_swap = trainer.ghost_step
+        if cohort:
+            # No in-process Unity inference exists in this mode. Publish once
+            # from the trainer thread instead of racing independent role
+            # queues drained by the controller thread.
+            manager._bees_wan_broker.publish_policy_cohort(cohort)
+        # The global stock Elo is not attributable to one opponent in mixed
+        # matches. Preserve its stored value without misleading rating updates.
 
     def ghost_advance(trainer):
         nonlocal published_team
         if manager is None:
             return original_ghost_advance(trainer)
-        if (force_zero_local
-                and trainer.play_against_latest_model_ratio == 1.0
-                and not getattr(GhostTrainer, "_bees_historical_opponent_patch", None)):
-            # The explicit all-current configuration is safe without
-            # per-match opponent provenance. Mixed/historical configurations
-            # continue through stock self-play until that routing exists.
-            return advance_current_self_play(trainer)
+        hybrid_ratio = manager._bees_hybrid_ratio
+        external_history = getattr(GhostTrainer, "_bees_historical_opponent_patch", None)
+        if hybrid_ratio is not None:
+            if external_history or not force_zero_local:
+                raise RuntimeError("Hybrid self-play requires the native isolated collector league.")
+            if hybrid_ratio != float(trainer.play_against_latest_model_ratio):
+                raise RuntimeError("Unity role probability and trainer self-play probability differ.")
+            return advance_current_self_play(trainer, hybrid_ratio)
+        if (force_zero_local and trainer.play_against_latest_model_ratio == 1.0
+                and not external_history):
+            return advance_current_self_play(trainer, None)
         team = trainer._learning_team
         broker = manager._bees_wan_broker
         if team in (0, 1) and team != published_team:

@@ -95,7 +95,7 @@ const SCHEMA=[
   ],
   [
     "self_play_team_change",
-    "Self-play team change interval",
+    "Legacy self-play team change interval (ignored by isolated hybrid self-play)",
     500000,
     1,
     100000000000,
@@ -104,7 +104,7 @@ const SCHEMA=[
   ],
   [
     "self_play_swap_steps",
-    "Self-play opponent swap interval",
+    "Self-play historical opponent swap interval (opponent decisions)",
     500000,
     1,
     100000000000,
@@ -122,7 +122,7 @@ const SCHEMA=[
   ],
   [
     "self_play_latest_ratio",
-    "Probability of latest self-play opponent",
+    "Latest self-play opponent probability (current/current match probability in hybrid)",
     0.2,
     0,
     1,

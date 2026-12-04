@@ -1234,6 +1234,18 @@ def main():
     ) if broker_enabled else Path(job["training_script"]))
     if broker_enabled and not training_script.is_file():
         raise ValueError("Frozen Bees runtime lacks the elastic WAN learner.")
+    environment_args = list(job["environment_args"])
+    if actor_pipeline:
+        from bees_wan_transport import HYBRID_SELF_PLAY_FLAG
+        with trainer.open(encoding="utf-8") as handle:
+            self_play = yaml.safe_load(handle)["behaviors"]["BeesRL1v1"].get("self_play")
+        if self_play is not None:
+            if HYBRID_SELF_PLAY_FLAG in environment_args:
+                raise ValueError("Hybrid self-play role configuration is owned by the native learner.")
+            ratio = float(self_play["play_against_latest_model_ratio"])
+            if not math.isfinite(ratio) or not 0 <= ratio <= 1:
+                raise ValueError("Invalid self-play latest-opponent probability.")
+            environment_args.extend([HYBRID_SELF_PLAY_FLAG, str(ratio)])
     command=[
         sys.executable,"-B",str(training_script),str(trainer),
         "--env="+job["game_binary"],
@@ -1253,7 +1265,7 @@ def main():
             "--bees-max-policy-lag",str(job.get("max_policy_lag",1))] if actor_pipeline else []),
         *(["--bees-cpu-inference"] if not actor_pipeline and
             job.get("inference_device")=="cpu" else []),
-        *(["--env-args",*job["environment_args"]] if job["environment_args"] else []),
+        *(["--env-args",*environment_args] if environment_args else []),
     ]
     child_env = os.environ.copy()
     child_env.pop("BEES_ACTION_GROUP_ENTROPY", None)

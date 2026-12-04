@@ -505,6 +505,10 @@ class ElasticWanBroker(base.WanActorBroker):
         self.remote_worker_base = self.local_envs
         self.threaded_mode = bool(threaded_mode)
         self.max_policy_lag = int(max_policy_lag)
+        from bees_wan_transport import hybrid_self_play_ratio
+        self._hybrid_self_play_ratio = hybrid_self_play_ratio(run_options)
+        if self._hybrid_self_play_ratio is not None and (not self.threaded_mode or self.local_envs):
+            raise ValueError("Hybrid self-play requires the isolated threaded collector pipeline.")
         self._policy_cycle = 0
         self._accepted_stale_batches = 0
         self._accepted_stale_steps = 0
@@ -758,6 +762,11 @@ class ElasticWanBroker(base.WanActorBroker):
         behavior_specs = payload.get("behavior_specs")
         if not isinstance(behavior_specs, Mapping) or not behavior_specs:
             raise ValueError("actor registration requires non-empty behavior_specs")
+        if self._hybrid_self_play_ratio is not None:
+            from bees_wan_transport import hybrid_self_play_behaviors
+            expected = hybrid_self_play_behaviors(self._hybrid_self_play_ratio)
+            if set(behavior_specs) != expected:
+                raise ValueError(f"Hybrid self-play requires Unity roles {sorted(expected)}; rebuild the player and collectors.")
         signatures = {
             str(name): base._behavior_spec_signature(spec)
             for name, spec in behavior_specs.items()
@@ -1215,6 +1224,8 @@ class ElasticWanBroker(base.WanActorBroker):
             )
 
     def observe_learning_team(self, team_id: int) -> None:
+        if self._hybrid_self_play_ratio is not None:
+            raise RuntimeError("Hybrid self-play has no global learning-team assignment.")
         team = int(team_id)
         if team not in (0, 1):
             raise ValueError("self-play learning team must be 0 or 1")
@@ -1225,6 +1236,9 @@ class ElasticWanBroker(base.WanActorBroker):
                 self._condition.notify_all()
 
     def is_ghost_trajectory(self, behavior_id: str) -> bool:
+        if self._hybrid_self_play_ratio is not None:
+            from bees_wan_transport import is_current_self_play_behavior
+            return not is_current_self_play_behavior(behavior_id)
         team = str(behavior_id).partition("?team=")[2]
         with self._condition:
             return (
@@ -1310,13 +1324,17 @@ class ElasticWanBroker(base.WanActorBroker):
         if not isinstance(ghost_steps, int) or isinstance(ghost_steps, bool) or ghost_steps < 0:
             raise ValueError("ghost_steps must be a non-negative integer")
         supplied_team_epoch = payload.get("learning_team_epoch")
+        if self._hybrid_self_play_ratio is not None and supplied_team_epoch is not None:
+            raise ValueError("Hybrid self-play uploads must not specify a legacy learning-team epoch.")
+        if self._hybrid_self_play_ratio == 1 and ghost_steps:
+            raise ValueError("All-current self-play cannot produce historical-policy steps.")
         with self._condition:
             if supplied_team_epoch is not None and (
                 self._learning_team_id is None
                 or supplied_team_epoch != self._learning_team_epoch
             ):
                 raise base.StaleActorStateError("learning team assignment has changed")
-            if ghost_steps and supplied_team_epoch is None:
+            if ghost_steps and supplied_team_epoch is None and self._hybrid_self_play_ratio is None:
                 raise ValueError("ghost-step summaries require a learning-team epoch")
         trajectories = payload.get("trajectories")
         if not isinstance(trajectories, list) or (not trajectories and not ghost_steps):
@@ -1341,6 +1359,8 @@ class ElasticWanBroker(base.WanActorBroker):
 
         for trajectory in trajectories:
             behavior_id = getattr(trajectory, "behavior_id", None)
+            if self._hybrid_self_play_ratio is not None and self.is_ghost_trajectory(behavior_id):
+                raise ValueError("Historical-role experience is never eligible for PPO.")
             if supplied_team_epoch is not None:
                 team = str(behavior_id).partition("?team=")[2]
                 if team in ("0", "1") and int(team) != self._learning_team_id:
@@ -1851,6 +1871,48 @@ class ElasticWanBroker(base.WanActorBroker):
             self._prune_policy_queue_locked()
             self._condition.notify_all()
             return version
+
+    def publish_policy_cohort_wire(self, cohort):
+        """Publish both current roles and optional frozen roles as one generation."""
+        from bees_wan_transport import hybrid_self_play_behaviors
+
+        if self._hybrid_self_play_ratio is None:
+            raise RuntimeError("Atomic hybrid policy publication requires a hybrid session.")
+        expected = hybrid_self_play_behaviors(self._hybrid_self_play_ratio)
+        current = hybrid_self_play_behaviors(1)
+        names = set(cohort)
+        if not current.issubset(names) or names not in (current, expected):
+            raise ValueError("Incomplete hybrid policy publication.")
+        current_wires = [cohort[name] for name in sorted(current)]
+        if current_wires[0] != current_wires[1]:
+            raise ValueError("Current self-play roles must use identical policy weights.")
+        self.ensure_server_alive()
+        prepared = {
+            name: (encoded, identity, base.hashlib.sha256(encoded).hexdigest())
+            for name, (encoded, identity) in cohort.items()
+        }
+        with self._condition:
+            if set(self._policy_snapshots) != expected:
+                raise RuntimeError("Hybrid policy roles have not completed initial registration.")
+            changed = False
+            for name, (encoded, identity, transport_digest) in prepared.items():
+                previous = self._policy_snapshots[name]
+                if self._policy_identities.get(name) == identity:
+                    continue
+                self._policy_snapshots[name] = base._PolicySnapshot(
+                    previous.version + 1, transport_digest, encoded,
+                )
+                self._policy_identities[name] = identity
+                changed = True
+            if changed:
+                self._policy_epoch += 1
+                self._policy_cycle += 1
+                if self.max_policy_lag > 0:
+                    self._prune_policy_queue_locked()
+                else:
+                    self._discard_queued_batches_locked()
+                self._condition.notify_all()
+            return self._policy_versions_locked()
 
     def policy_publication_epoch(self) -> int:
         with self._condition:

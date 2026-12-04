@@ -12,6 +12,33 @@ from dataclasses import dataclass
 from typing import Any, NamedTuple
 
 
+HYBRID_SELF_PLAY_FLAG = "--bees-hybrid-self-play-latest-ratio"
+
+
+def hybrid_self_play_ratio(run_options):
+    """The native learner and its collectors must agree on the Unity role ABI."""
+    args = getattr(getattr(run_options, "env_settings", None), "env_args", None) or []
+    if HYBRID_SELF_PLAY_FLAG not in args:
+        return None
+    if args.count(HYBRID_SELF_PLAY_FLAG) != 1:
+        raise ValueError("Duplicate hybrid self-play configuration.")
+    index = args.index(HYBRID_SELF_PLAY_FLAG)
+    if index + 1 >= len(args):
+        raise ValueError("Missing hybrid self-play latest ratio.")
+    ratio = float(args[index + 1])
+    if not math.isfinite(ratio) or not 0 <= ratio <= 1:
+        raise ValueError("Hybrid self-play latest ratio must be in [0, 1].")
+    return ratio
+
+
+def hybrid_self_play_behaviors(ratio):
+    return {f"BeesRL1v1?team={team}" for team in range(4 if ratio < 1 else 2)}
+
+
+def is_current_self_play_behavior(behavior_id):
+    return behavior_id in ("BeesRL1v1?team=0", "BeesRL1v1?team=1")
+
+
 # Protocol 5 separates large contiguous observation buffers from pickle's
 # object graph. The broker can validate arrays directly over the received
 # frame. The learner takes independently owned writable buffers; it does not

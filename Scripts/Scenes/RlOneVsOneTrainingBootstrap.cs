@@ -123,6 +123,9 @@ internal static class RlOneVsOneTrainingBootstrap
         return available;
     }
     internal static int CurrentDecisionPeriod => RuntimeOptions.DecisionPeriod;
+    internal static double? CurrentHybridSelfPlayLatestRatio => RuntimeOptions.HybridSelfPlayLatestRatio;
+    internal static bool UsesHistoricalControllerSlots =>
+        CurrentHybridSelfPlayLatestRatio.HasValue && CurrentHybridSelfPlayLatestRatio.Value < 1d;
     internal static bool CurrentMovementDisabled => RuntimeOptions.MovementDisabled;
     internal static bool CurrentMovementDisabledForTeam(int teamId) =>
         RuntimeOptions.MovementDisabledForTeam(teamId);

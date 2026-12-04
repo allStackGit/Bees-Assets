@@ -387,7 +387,29 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
             return -1;
         }
 
-        return GetTeamIdForSide(side, (coordinator != null ? coordinator._episodeNumber : 0) + 1);
+        return GetPolicyTeamIdForSide(level, side, (coordinator != null ? coordinator._episodeNumber : 0) + 1);
+    }
+
+    // A role is fixed for the entire battle, including spawned replacements.
+    // IDs 0/1 always collect current-policy experience; 2/3 never do.
+    // Draw from a private arena/episode stream so spawn-time and start-time
+    // queries agree without advancing the gameplay RNG.
+    private static int GetPolicyTeamIdForSide(Level level, int side, int episodeNumber)
+    {
+        int teamId = GetTeamIdForSide(side, episodeNumber);
+        double? latestRatio = RlOneVsOneTrainingBootstrap.CurrentHybridSelfPlayLatestRatio;
+        if (teamId < 0 || level == null || !latestRatio.HasValue || latestRatio.Value >= 1d)
+        {
+            return teamId;
+        }
+        int arenaSeed = RlOneVsOneScenarioSeed.Create(level, 0x485950);
+        int episodeSeed = RlOneVsOneScenarioSeed.Derive(arenaSeed, episodeNumber, 0x53454C46);
+        var random = new System.Random(episodeSeed);
+        if (random.NextDouble() >= latestRatio.Value && random.Next(2) == teamId)
+        {
+            return teamId + 2;
+        }
+        return teamId;
     }
 
     internal static int GetTeamIdForSide(int side, int episodeNumber)
@@ -1153,8 +1175,8 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
         }
 
         _episodeNumber++;
-        _beeTeamId = GetTeamIdForSide(beeSide, _episodeNumber);
-        _humanTeamId = GetTeamIdForSide(humanSide, _episodeNumber);
+        _beeTeamId = GetPolicyTeamIdForSide(level, beeSide, _episodeNumber);
+        _humanTeamId = GetPolicyTeamIdForSide(level, humanSide, _episodeNumber);
         _episodeStartedAt = Time.time;
         _beeStartingTsv = beeStartingTsv;
         _humanStartingTsv = humanStartingTsv;

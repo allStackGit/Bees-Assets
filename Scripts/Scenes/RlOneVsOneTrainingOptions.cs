@@ -58,6 +58,7 @@ internal sealed class RlOneVsOneTrainingOptions
     internal const string RewardsLoggingFlag = "--rl-log-rewards";
     internal const string PolicyLoggingFlag = "--rl-log-policy";
     internal const string ValidationOnlyFlag = "--rl-validate-options-only";
+    internal const string HybridSelfPlayLatestRatioFlag = "--bees-hybrid-self-play-latest-ratio";
 
     internal const float DefaultHealthRatio = 0.25f;
     internal const float DefaultMapSize = 30f;
@@ -123,12 +124,18 @@ internal sealed class RlOneVsOneTrainingOptions
     internal bool MovementDisabled { get; private set; }
     internal bool AgentMovementDisabled { get; private set; }
     internal bool OpponentMovementDisabled { get; private set; }
+    // Null preserves the legacy two-team training/evaluation protocol.
+    internal double? HybridSelfPlayLatestRatio { get; private set; }
 
-    // ML-Agents team 0 is the learning agent, team 1 its self-play opponent.
-    // Factions alternate these team IDs each episode, so movement restrictions
-    // must be attached to teams, not Bee/Human sides.
+    // The two physical team slots alternate factions each battle. Preserve
+    // their curriculum restrictions independently of current/historical roles.
     internal bool MovementDisabledForTeam(int teamId)
     {
+        // Historical controller IDs 2 and 3 retain the physical team slots 0 and 1.
+        if (teamId == 2 || teamId == 3)
+        {
+            teamId -= 2;
+        }
         return MovementDisabled ||
             (teamId == 0 && AgentMovementDisabled) ||
             (teamId == 1 && OpponentMovementDisabled);
@@ -186,6 +193,15 @@ internal sealed class RlOneVsOneTrainingOptions
             if (TryReadOption(argument, HealthRatioFlag, args, ref i, out value))
             {
                 options.HealthRatio = ParseFloat(value, HealthRatioFlag);
+            }
+            else if (TryReadOption(argument, HybridSelfPlayLatestRatioFlag, args, ref i, out value))
+            {
+                if (!double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out double ratio) ||
+                    double.IsNaN(ratio) || double.IsInfinity(ratio) || ratio < 0d || ratio > 1d)
+                {
+                    throw new ArgumentException(HybridSelfPlayLatestRatioFlag + " must be in [0, 1].");
+                }
+                options.HybridSelfPlayLatestRatio = ratio;
             }
             else if (TryReadOption(argument, MapSizeFlag, args, ref i, out value))
             {

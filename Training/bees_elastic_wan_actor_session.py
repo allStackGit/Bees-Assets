@@ -366,6 +366,13 @@ class ElasticActorSession(worker.ActorSession):
         return True
 
     def _behavior_specs_match(self, candidate: Mapping[str, Any]) -> bool:
+        from bees_wan_transport import hybrid_self_play_ratio
+        ratio = hybrid_self_play_ratio(self.central_run_options)
+        if ratio is not None:
+            try:
+                candidate = worker._expand_hybrid_behavior_specs(candidate, ratio)
+            except RuntimeError:
+                return False
         if set(candidate) != set(self._behavior_specs):
             return False
         return all(
@@ -979,6 +986,12 @@ class ElasticActorSession(worker.ActorSession):
     def _prepare_upload_trajectories(
         self, trajectories: list[Any]
     ) -> tuple[list[Any], int, Optional[int]]:
+        from bees_wan_transport import hybrid_self_play_ratio, is_current_self_play_behavior
+        if hybrid_self_play_ratio(self.central_run_options) is not None:
+            retained = [t for t in trajectories if is_current_self_play_behavior(t.behavior_id)]
+            ghost_steps = sum(len(t.steps) for t in trajectories
+                              if not is_current_self_play_behavior(t.behavior_id))
+            return retained, ghost_steps, None
         learning_team = self._learning_team_id
         epoch = self._learning_team_epoch
         if learning_team not in (0, 1) or epoch < 0:
@@ -1022,7 +1035,11 @@ class ElasticActorSession(worker.ActorSession):
             or learning_team not in (None, 0, 1)
         ):
             raise RuntimeError("WAN central state has invalid learning team assignment")
-        if self._learning_team_epoch != learning_epoch:
+        from bees_wan_transport import hybrid_self_play_ratio
+        hybrid = hybrid_self_play_ratio(self.central_run_options) is not None
+        if hybrid and learning_team is not None:
+            raise RuntimeError("Hybrid self-play received a legacy learning-team assignment.")
+        if not hybrid and self._learning_team_epoch != learning_epoch:
             # Preserve no unfinished trajectories across the learning-team
             # boundary. Already uploaded batches have their own epoch and
             # are rejected if the trainer has switched sides.
