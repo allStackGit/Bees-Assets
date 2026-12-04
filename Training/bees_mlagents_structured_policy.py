@@ -270,6 +270,84 @@ if _PACKED_ATTENTION_TRITON:
             tl.store(DK + i[:, None] * ATTENTION + a[None, :], 0.0,
                      (i[:, None] < CAPACITY) & (a[None, :] < ATTENTION))
 
+    @triton.jit
+    def _fixed_pool_forward(X, Scores, Presence, Out, Prob, Weight, Unclamped,
+                            WIDTH: tl.constexpr, SLOTS: tl.constexpr,
+                            P0: tl.constexpr, P1: tl.constexpr,
+                            S: tl.constexpr, F: tl.constexpr):
+        row = tl.program_id(0)
+        i = tl.arange(0, S)
+        f = tl.arange(0, F)
+        valid = i < SLOTS
+        m = tl.load(Presence + row*P0 + i*P1, valid, 0.0)
+        m = tl.minimum(tl.maximum(m, 0.0), 1.0)
+        score = tl.load(Scores + row*SLOTS + i, valid, 0.0)
+        logit = tl.where(valid, score+(1.0-m)*-10000.0, -float("inf"))
+        e = tl.exp(logit-tl.max(logit, 0))
+        p = e/tl.sum(e, 0)
+        mass = tl.sum(p*m, 0)
+        weight = p*m/tl.maximum(mass, 1.0e-6)
+        x = tl.load(X + (row*SLOTS+i[:, None])*WIDTH + f[None, :],
+                    valid[:, None] & (f[None, :]<WIDTH), 0.0)
+        out = tl.sum(x*weight[:, None], 0)
+        tl.store(Out+row*WIDTH+f, out, f<WIDTH)
+        tl.store(Prob+row*SLOTS+i, p, valid)
+        tl.store(Weight+row*SLOTS+i, weight, valid)
+        tl.store(Unclamped+row, (mass>=1.0e-6).to(tl.float32))
+
+    @triton.jit
+    def _fixed_pool_backward(X, Out, Prob, Weight, Unclamped, Grad, DX, DS,
+                             WIDTH: tl.constexpr, SLOTS: tl.constexpr,
+                             S: tl.constexpr, F: tl.constexpr):
+        row = tl.program_id(0)
+        i = tl.arange(0, S)
+        f = tl.arange(0, F)
+        valid = i<SLOTS
+        feature = f<WIDTH
+        x = tl.load(X+(row*SLOTS+i[:, None])*WIDTH+f[None, :],
+                    valid[:, None] & feature[None, :], 0.0)
+        g = tl.load(Grad+row*WIDTH+f, feature, 0.0)
+        out = tl.load(Out+row*WIDTH+f, feature, 0.0)
+        p = tl.load(Prob+row*SLOTS+i, valid, 0.0)
+        w = tl.load(Weight+row*SLOTS+i, valid, 0.0)
+        c = tl.load(Unclamped+row)
+        correction = tl.sum(out*g, 0)
+        # Differentiate both the softmax and its post-mask normalization.
+        # When the denominator clamp is active, the softmax correction
+        # remains; simply using a normalized-weight derivative is wrong.
+        ds = w*(tl.sum(x*g[None, :], 1)-c*correction)-p*(1.0-c)*correction
+        tl.store(DX+(row*SLOTS+i[:, None])*WIDTH+f[None, :],
+                 w[:, None]*g[None, :], valid[:, None] & feature[None, :])
+        tl.store(DS+row*SLOTS+i, ds, valid)
+
+    class _FusedFixedPool(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, entities, scores, presence):
+            rows, slots, width = entities.shape
+            out = entities.new_empty((rows, width))
+            prob = scores.new_empty(scores.shape)
+            weight = scores.new_empty(scores.shape)
+            unclamped = scores.new_empty((rows,))
+            s, f = triton.next_power_of_2(slots), triton.next_power_of_2(width)
+            with torch.cuda.device(entities.device):
+                _fixed_pool_forward[(rows,)](
+                    entities, scores, presence, out, prob, weight, unclamped,
+                    width, slots, *presence.stride(), s, f, num_warps=4)
+            ctx.save_for_backward(entities, out, prob, weight, unclamped)
+            ctx.tile = s, f
+            return out
+
+        @staticmethod
+        def backward(ctx, grad):
+            entities, out, prob, weight, unclamped = ctx.saved_tensors
+            rows, slots, width = entities.shape
+            dx, ds = torch.empty_like(entities), torch.empty_like(prob)
+            with torch.cuda.device(entities.device):
+                _fixed_pool_backward[(rows,)](
+                    entities, out, prob, weight, unclamped, grad.contiguous(),
+                    dx, ds, width, slots, *ctx.tile, num_warps=4)
+            return dx, ds, None
+
     class _FusedPackedAttention(torch.autograd.Function):
         @staticmethod
         def forward(ctx, entities, q, k, presence, offsets, max_count, inv_scale, padding_bound):
@@ -635,6 +713,26 @@ def _gather_occupied_slots(values, indices, *, padded=False):
     return selected.masked_fill((indices < 0).unsqueeze(1), 0.0) if padded else selected
 
 
+def _fixed_masked_pool(entities, scores, presence):
+    # Small dense weapon sets have a fixed layout. Fuse softmax, mask,
+    # denominator normalization and the weighted reduction in one launch
+    # (and one backward launch), preserving the dense reference semantics.
+    if (_PACKED_ATTENTION_TRITON and entities.device.type == "cuda"
+            and torch.is_grad_enabled() and not torch.onnx.is_in_onnx_export()
+            and entities.dtype == scores.dtype == presence.dtype == torch.float32
+            and entities.is_contiguous() and scores.is_contiguous()
+            and not presence.requires_grad and entities.shape[0]>0
+            and 0<entities.shape[1]<=8):
+        result = _FusedFixedPool.apply(entities, scores, presence)
+        record_kernel_dispatch("fixed_masked_pool", entities.device)
+        return result
+    mask = torch.clamp(presence, 0.0, 1.0)
+    masked_scores = scores + (1.0-mask)*-10000.0
+    weights = torch.softmax(masked_scores, dim=1)*mask
+    weights = weights / torch.clamp(weights.sum(dim=1, keepdim=True), min=1.0e-6)
+    return _attention_weighted_sum(entities, weights)
+
+
 def _attention_weighted_sum(entities, weights):
     # Keep the established ONNX reduction graph. On GPU, batched matrix
     # multiplication combines the multiply and reduction without writing
@@ -681,14 +779,7 @@ class _MaskedAttentionPool(nn.Module):
             scores = torch.bmm(q, k.transpose(1, 2)).squeeze(1) / self.scale
         else:
             scores = torch.sum(q * k, dim=2) / self.scale
-        mask = torch.clamp(presence, 0.0, 1.0)
-        masked_scores = scores + (1.0 - mask) * -10000.0
-        weights = torch.softmax(masked_scores, dim=1) * mask
-        weights = weights / torch.clamp(
-            torch.sum(weights, dim=1, keepdim=True),
-            min=1.0e-6,
-        )
-        return _attention_weighted_sum(entities, weights)
+        return _fixed_masked_pool(entities, scores, presence)
 
     def forward_packed(
         self,
@@ -819,14 +910,7 @@ class _MaskedScalarPool(nn.Module):
             return singleton
 
         scores = self.score(entities).squeeze(2)
-        mask = torch.clamp(presence, 0.0, 1.0)
-        masked_scores = scores + (1.0 - mask) * -10000.0
-        weights = torch.softmax(masked_scores, dim=1) * mask
-        weights = weights / torch.clamp(
-            torch.sum(weights, dim=1, keepdim=True),
-            min=1.0e-6,
-        )
-        return _attention_weighted_sum(entities, weights)
+        return _fixed_masked_pool(entities, scores, presence)
 
 
 class BeesStructuredObservationEncoder(nn.Module):
