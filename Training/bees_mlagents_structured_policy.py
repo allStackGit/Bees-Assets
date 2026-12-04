@@ -363,6 +363,15 @@ def _pool_single_occupied_entity(
     return torch.sum(entities * mask.unsqueeze(2), dim=1)
 
 
+def _attention_weighted_sum(entities, weights):
+    # Keep the established ONNX reduction graph. On GPU, batched matrix
+    # multiplication combines the multiply and reduction without writing
+    # an entity-sized intermediate to device memory.
+    if entities.device.type == "cuda" and not torch.onnx.is_in_onnx_export():
+        return torch.bmm(weights.unsqueeze(1), entities).squeeze(1)
+    return torch.sum(entities * weights.unsqueeze(2), dim=1)
+
+
 class _MaskedAttentionPool(nn.Module):
     def __init__(self, query_size: int, entity_size: int, attention_size: int) -> None:
         super().__init__()
@@ -392,7 +401,11 @@ class _MaskedAttentionPool(nn.Module):
 
         q = self.query(query).unsqueeze(1)
         k = self.key(entities)
-        scores = torch.sum(q * k, dim=2) / self.scale
+        if q.device.type == "cuda" and not torch.onnx.is_in_onnx_export():
+            # No [batch, slots, attention_width] product temporary.
+            scores = torch.bmm(q, k.transpose(1, 2)).squeeze(1) / self.scale
+        else:
+            scores = torch.sum(q * k, dim=2) / self.scale
         mask = torch.clamp(presence, 0.0, 1.0)
         masked_scores = scores + (1.0 - mask) * -10000.0
         weights = torch.softmax(masked_scores, dim=1) * mask
@@ -400,7 +413,7 @@ class _MaskedAttentionPool(nn.Module):
             torch.sum(weights, dim=1, keepdim=True),
             min=1.0e-6,
         )
-        return torch.sum(entities * weights.unsqueeze(2), dim=1)
+        return _attention_weighted_sum(entities, weights)
 
     def forward_packed(
         self,
@@ -494,7 +507,7 @@ class _MaskedScalarPool(nn.Module):
             torch.sum(weights, dim=1, keepdim=True),
             min=1.0e-6,
         )
-        return torch.sum(entities * weights.unsqueeze(2), dim=1)
+        return _attention_weighted_sum(entities, weights)
 
 
 class BeesStructuredObservationEncoder(nn.Module):
