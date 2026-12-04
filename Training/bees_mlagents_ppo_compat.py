@@ -626,10 +626,43 @@ def _masked_action_log_probs_and_entropy(action_model, actions, dists, masks,
             "mask",
             None,
         )
-        for branch_index, (discrete_action, discrete_dist) in enumerate(zip(
-            actions.discrete_list,
-            dists.discrete,
-        )):
+        first_branch = 0
+        # The five weapon firing decisions share width two. For the Bees
+        # structured head they already share one batched softmax tensor.
+        # Keep the generic path for other behaviors and ordinary distributions.
+        if (_is_bees_action_spec(action_model.action_spec)
+                and len(dists.discrete) == len(BEES_DISCRETE_BRANCHES)
+                and len(actions.discrete_list) == len(BEES_DISCRETE_BRANCHES)):
+            fire_probs = getattr(dists.discrete[0], "batched_probs", None)
+            if (fire_probs is not None
+                    and fire_probs.ndim == 3
+                    and fire_probs.shape[1:] == (BEES_WEAPON_SLOTS, 2)
+                    and all(getattr(dist, "batched_probs", None) is fire_probs
+                            and getattr(dist, "slot", None) == slot
+                            for slot,dist in enumerate(dists.discrete[:BEES_WEAPON_SLOTS]))):
+                fire_actions = torch.stack(
+                    [action.reshape(-1) for action in actions.discrete_list[:BEES_WEAPON_SLOTS]], dim=1
+                ).long()
+                fire_log_probs = torch.log(fire_probs + ACTION_ENTROPY_EPSILON)
+                selected = fire_log_probs.gather(2, fire_actions.unsqueeze(2)).squeeze(2)
+                discrete_log_probs.extend(selected.unbind(dim=1))
+                all_discrete_log_probs.extend(fire_log_probs.unbind(dim=1))
+                fire_entropy = -(fire_probs * fire_log_probs).sum(dim=2)
+                if (policy_dimension_mask is not None
+                        and policy_dimension_mask.shape[0] == fire_entropy.shape[0]
+                        and policy_dimension_mask.shape[1]
+                        >= BEES_CONTINUOUS_ACTIONS + action_model.action_spec.discrete_size):
+                    fire_entropy = fire_entropy * policy_dimension_mask[
+                        :, BEES_CONTINUOUS_ACTIONS:BEES_CONTINUOUS_ACTIONS+BEES_WEAPON_SLOTS
+                    ].to(fire_entropy.dtype)
+                if entropy_coefficients is not None:
+                    fire_entropy = fire_entropy * entropy_coefficients["firing"]
+                # Keep each branch's contribution and ordering unchanged.
+                entropies.append(fire_entropy)
+                first_branch = BEES_WEAPON_SLOTS
+        for branch_index in range(first_branch, min(len(actions.discrete_list), len(dists.discrete))):
+            discrete_action = actions.discrete_list[branch_index]
+            discrete_dist = dists.discrete[branch_index]
             # ML-Agents 1.1.0 CategoricalDistInstance.log_prob() constructs a
             # batch-by-batch advanced-indexing temporary before taking its diagonal.
             # Gather directly from the already-normalized branch probabilities and

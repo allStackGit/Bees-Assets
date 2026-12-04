@@ -1954,44 +1954,24 @@ class BeesStructuredNetworkBody(nn.Module):
                 )
             return output[:batch_size], memories
 
-        rows = _TRAINING_FACTION_ROWS.get()
-        if (
-            torch.is_grad_enabled()
-            and not torch.onnx.is_in_onnx_export()
-            and rows is not None
-        ):
-            batch_size = int(inputs[0].shape[0])
-            all_rows = rows["bee"] + rows["human"] + rows["mixed"]
-            valid = (
-                len(all_rows) == batch_size
-                and len(set(all_rows)) == batch_size
-                and (
-                    batch_size == 0
-                    or (min(all_rows) >= 0 and max(all_rows) < batch_size)
-                )
-            )
-            if valid:
-                output = inputs[0].new_zeros(
-                    (batch_size, ACTION_ENCODING_SIZE)
-                )
-                for name in ("bee", "human", "mixed"):
-                    if not rows[name]:
-                        continue
-                    indices = torch.as_tensor(
-                        rows[name],
-                        device=inputs[0].device,
-                        dtype=torch.long,
-                    )
-                    subset = [x.index_select(0, indices) for x in inputs]
-                    output = output.index_copy(
-                        0,
-                        indices,
-                        encode(subset, name),
-                    )
-                return output, memories
-
-        # Mixed-faction inference and ONNX export use one encoder invocation.
+        # Both factions use the same encoder, trunk and action heads. Their
+        # faction bit is an ordinary input, not a selector of parameters.
+        # The full packed plan already describes every row in original order.
+        # Do not gather, encode and scatter separate faction sub-batches.
         return encode(inputs, "full"), memories
+
+
+class _BatchedFireDist(CategoricalDistInstance):
+    """One normal ML-Agents categorical branch backed by a shared softmax."""
+
+    def __init__(self, logits, probs, slot):
+        # CategoricalDistInstance computes softmax in its constructor. The
+        # five equal-width branches have already been normalized together.
+        nn.Module.__init__(self)
+        self.logits = logits[:, slot, :]
+        self.probs = probs[:, slot, :]
+        self.batched_probs = probs
+        self.slot = slot
 
 
 class BeesStructuredActionModel(_OriginalActionModel):
@@ -2125,10 +2105,18 @@ class BeesStructuredActionModel(_OriginalActionModel):
             BEES_DISCRETE_BRANCHES[0],
         )
         masked_fire_logits = self._masked_logits(fire_logits, fire_masks)
-        discrete = [
-            CategoricalDistInstance(masked_fire_logits[:, slot, :])
-            for slot in range(BEES_WEAPON_SLOTS)
-        ]
+        if torch.onnx.is_in_onnx_export():
+            # Keep the established exported branch structure for Sentis.
+            discrete = [
+                CategoricalDistInstance(masked_fire_logits[:, slot, :])
+                for slot in range(BEES_WEAPON_SLOTS)
+            ]
+        else:
+            fire_probs = torch.softmax(masked_fire_logits, dim=-1)
+            discrete = [
+                _BatchedFireDist(masked_fire_logits, fire_probs, slot)
+                for slot in range(BEES_WEAPON_SLOTS)
+            ]
         continuous = GaussianDistInstance(
             torch.cat(
                 [movement.mean, weapon_means, communication.mean],
