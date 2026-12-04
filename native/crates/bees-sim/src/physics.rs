@@ -656,8 +656,12 @@ impl ShipBody {
     /// Exact primary-hull contact at the current poses, independent of
     /// contact history and any healing, warp or selection triggers.
     pub fn primary_overlaps_ship(&self, other: &Self) -> bool {
+        self.primary_overlaps_ship_at(other, self.motion.position)
+    }
+
+    pub fn primary_overlaps_ship_at(&self, other: &Self, position: Vec2) -> bool {
         if !self.active || !other.active { return false; }
-        let left_pose = Pose { position: self.motion.position, rotation_degrees: self.motion.rotation_degrees };
+        let left_pose = Pose { position, rotation_degrees: self.motion.rotation_degrees };
         let right_pose = Pose { position: other.motion.position, rotation_degrees: other.motion.rotation_degrees };
         if other.collider.cached_pose == Some(right_pose) {
             self.collider.overlaps_at_pose(&other.collider, left_pose)
@@ -1008,8 +1012,12 @@ impl ObstacleBody {
     /// Test the rendered deployment pose against this terrain body's
     /// primary collider without adding a ship or contact to a World.
     pub fn primary_overlaps_ship(&self, ship: &ShipBody) -> bool {
+        self.primary_overlaps_ship_at(ship, ship.motion.position)
+    }
+
+    pub fn primary_overlaps_ship_at(&self, ship: &ShipBody, position: Vec2) -> bool {
         self.active && ship.active && ship.collider.overlaps_at_pose(&self.collider, Pose {
-            position: ship.motion.position,
+            position,
             rotation_degrees: ship.motion.rotation_degrees,
         })
     }

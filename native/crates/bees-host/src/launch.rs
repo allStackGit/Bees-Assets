@@ -6788,7 +6788,8 @@ fn create_populated_campaign_squad(
             None => NativeSquadColorSetting::Clear,
         }),
         formation: Some(NativeSavedSquadFormation {
-            translation, seek_clear_deployment: true, ..NativeSavedSquadFormation::authored()
+            translation, seek_clear_deployment: true, exact_hull_clearance: true,
+            ..NativeSavedSquadFormation::authored()
         }),
         placements,
     };

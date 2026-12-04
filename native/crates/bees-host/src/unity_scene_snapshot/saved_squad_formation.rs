@@ -245,6 +245,13 @@ fn overlaps_formation_hull(left: Vec2, left_size: Vec2, right: Vec2, right_size:
         (left.y - right.y).abs() < left_size.y + right_size.y
 }
 
+struct FormationHull {
+    body: bees_sim::physics::ShipBody,
+    bounds: Aabb,
+    original_position: Vec2,
+    family: Option<i64>,
+}
+
 impl NativePhysicalScene {
     fn clear_formation_shift(
         &self, squad: &HashMap<i64, Vec2>, placed: &HashMap<i64, Vec2>,
@@ -285,6 +292,70 @@ impl NativePhysicalScene {
         let spacing = moving.iter().map(|&(_, _, _, size)| size.x.max(size.y))
             .fold(4.0_f32, f32::max).min(24.0);
         find_clear_formation_position(Vec2::ZERO, spacing, 32, fits)
+    }
+
+    fn formation_hull_bounds_allowed(&self, original: Vec2, hull: Aabb) -> bool {
+        let authored_on_map = original.x >= self.bounds.min.x && original.x <= self.bounds.max.x &&
+            original.y >= self.bounds.min.y && original.y <= self.bounds.max.y;
+        !authored_on_map || (hull.min.x >= self.bounds.min.x && hull.max.x <= self.bounds.max.x &&
+            hull.min.y >= self.bounds.min.y && hull.max.y <= self.bounds.max.y)
+    }
+
+    fn exact_formation_hull(
+        ship: &NativeAuthoredShip, position: Vec2, assets: &NativeSceneAssets,
+        family: Option<i64>,
+    ) -> Result<FormationHull, NativeSnapshotError> {
+        let mut motion = ship.motion.clone();
+        motion.position = position;
+        let asset = assets.ship_catalog().by_type(ship.ship_type)
+            .ok_or(NativeSnapshotError::InvalidShip(ship.entity_id))?;
+        let body = asset.spawn_physics_body(ship.entity_id, motion)
+            .map_err(|_| NativeSnapshotError::InvalidShip(ship.entity_id))?;
+        let bounds = body.primary_bounds().ok_or(NativeSnapshotError::InvalidShip(ship.entity_id))?;
+        Ok(FormationHull { body, bounds, original_position: ship.motion.position, family })
+    }
+
+    fn clear_exact_formation_shift(
+        &self, squad: &HashMap<i64, Vec2>, placed: &HashMap<i64, Vec2>, family_owners: &HashMap<i64, i64>,
+        obstacles: &[ObstacleBody], assets: &NativeSceneAssets,
+    ) -> Result<Option<Vec2>, NativeSnapshotError> {
+        let mut moving = Vec::with_capacity(squad.len());
+        let mut occupied = Vec::new();
+        let mut spacing = 4.0_f32;
+        for entity in &self.entities {
+            let NativeAuthoredEntity::Ship(ship) = entity else { continue };
+            if ship.vitals.is_dead() { continue; }
+            if let Some(&target) = squad.get(&ship.entity_id) {
+                let family = family_owners.get(&ship.entity_id).copied();
+                let hull = Self::exact_formation_hull(ship, target, assets, family)?;
+                let extent = hull.bounds.max - hull.bounds.min;
+                spacing = spacing.max(extent.x.max(extent.y) * 0.5);
+                moving.push(hull);
+            } else {
+                let position = placed.get(&ship.entity_id).copied().unwrap_or(ship.motion.position);
+                occupied.push(Self::exact_formation_hull(ship, position, assets, None)?);
+            }
+        }
+        // Translating a squad cannot separate intersecting members.
+        if moving.iter().enumerate().any(|(index, hull)|
+            moving[..index].iter().any(|peer|
+                (hull.family.is_none() || hull.family != peer.family) &&
+                hull.body.primary_overlaps_ship(&peer.body)))
+        {
+            return Ok(None);
+        }
+        let obstacle_bounds = obstacles.iter().filter_map(|obstacle|
+            obstacle.primary_bounds().map(|bounds| (obstacle, bounds))).collect::<Vec<_>>();
+        let clear = |shift: Vec2| moving.iter().all(|hull| {
+            let bounds = Aabb { min: hull.bounds.min + shift, max: hull.bounds.max + shift };
+            let position = hull.body.motion.position + shift;
+            self.formation_hull_bounds_allowed(hull.original_position, bounds) &&
+                !occupied.iter().any(|peer| bounds.overlaps(peer.bounds) &&
+                    hull.body.primary_overlaps_ship_at(&peer.body, position)) &&
+                !obstacle_bounds.iter().any(|(obstacle, obstacle_bounds)|
+                    bounds.overlaps(*obstacle_bounds) && obstacle.primary_overlaps_ship_at(&hull.body, position))
+        });
+        Ok(find_clear_formation_position(Vec2::ZERO, spacing.min(24.0), 32, clear))
     }
 
     /// Reposition all selected SavedSquad hulls after purchases, original
@@ -439,8 +510,11 @@ impl NativePhysicalScene {
                 if !authored || custom.is_some() { offsets.insert(id, offset); }
             }
             if formation.seek_clear_deployment {
-                let shift = self.clear_formation_shift(&squad_targets, &targets, &family_owners, &obstacles)
-                    .ok_or(invalid("no clear deployment space for the copied formation"))?;
+                let shift = if formation.exact_hull_clearance {
+                    self.clear_exact_formation_shift(&squad_targets, &targets, &family_owners, &obstacles, assets)?
+                } else {
+                    self.clear_formation_shift(&squad_targets, &targets, &family_owners, &obstacles)
+                }.ok_or(invalid("no clear deployment space for the saved formation"))?;
                 for destination in squad_targets.values_mut() {
                     *destination += shift;
                 }
@@ -457,12 +531,8 @@ impl NativePhysicalScene {
             for entity in &self.entities {
                 let NativeAuthoredEntity::Ship(ship) = entity else { continue };
                 if ship.vitals.is_dead() { continue; }
-                let mut motion = ship.motion.clone();
-                if let Some(&position) = targets.get(&ship.entity_id) { motion.position = position; }
-                let asset = assets.ship_catalog().by_type(ship.ship_type)
-                    .ok_or(NativeSnapshotError::InvalidShip(ship.entity_id))?;
-                let hull = asset.spawn_physics_body(ship.entity_id, motion)
-                    .map_err(|_| NativeSnapshotError::InvalidShip(ship.entity_id))?;
+                let position = targets.get(&ship.entity_id).copied().unwrap_or(ship.motion.position);
+                let hull = Self::exact_formation_hull(ship, position, assets, None)?;
                 hulls.insert(ship.entity_id, hull);
             }
         }
@@ -474,12 +544,8 @@ impl NativePhysicalScene {
             let exact = exact_members.contains(&ship.entity_id);
             let original = ship.motion.position;
             let in_bounds = if exact && !ship.vitals.is_dead() {
-                hulls.get(&ship.entity_id).and_then(|hull| hull.primary_bounds()).is_some_and(|hull| {
-                    let authored_on_map = original.x >= self.bounds.min.x && original.x <= self.bounds.max.x &&
-                        original.y >= self.bounds.min.y && original.y <= self.bounds.max.y;
-                    !authored_on_map || (hull.min.x >= self.bounds.min.x && hull.max.x <= self.bounds.max.x &&
-                        hull.min.y >= self.bounds.min.y && hull.max.y <= self.bounds.max.y)
-                })
+                hulls.get(&ship.entity_id).is_some_and(|hull|
+                    self.formation_hull_bounds_allowed(original, hull.bounds))
             } else {
                 self.campaign_position_allowed(original, destination, half_width.max(half_height))
             };
@@ -492,7 +558,7 @@ impl NativePhysicalScene {
                     (family.is_none() || family != family_owners.get(&peer.entity_id)) => {
                     if exact || exact_members.contains(&peer.entity_id) {
                         return hulls.get(&ship.entity_id).zip(hulls.get(&peer.entity_id))
-                            .is_some_and(|(left, right)| left.primary_overlaps_ship(right));
+                            .is_some_and(|(left, right)| left.body.primary_overlaps_ship(&right.body));
                     }
                     let peer_pos = targets.get(&peer.entity_id).copied().unwrap_or(peer.motion.position);
                     overlaps_formation_hull(destination, Vec2::new(half_width, half_height),
