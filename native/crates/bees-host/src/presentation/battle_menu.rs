@@ -2034,6 +2034,8 @@ fn select_battle_inner(
             }
             let (cart_ships, cart_tsv) = shipyard_cart_total(&shop_cart);
             if show_shop {
+                text::draw_centered(&mut pixels, WIDTH, 55,
+                    "Matching reserve ships fill available squad vacancies after an order", 1, MUTED);
                 text::draw_centered(&mut pixels, WIDTH, 74,
                     &format!("Balance {banked_tsv} TSV   |   Quantity x{shop_quantity}   |   Cart {cart_ships} ships, {cart_tsv} TSV"),
                     1, TEXT);

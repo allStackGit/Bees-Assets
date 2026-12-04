@@ -1181,6 +1181,50 @@ impl CampaignProgress<'_> {
         )))
     }
 
+    fn validate_shipyard_refills(
+        &self, side: i32, ships: &[NativePurchasedShip], refills: &[CampaignCasualtyRefill],
+    ) -> io::Result<()> {
+        if refills.len() > 32768 {
+            return Err(invalid("too many Shipyard vacancy assignments"));
+        }
+        if refills.is_empty() { return Ok(()); }
+        let purchased = ships.iter().map(|ship| (ship.fleet_ship_id, ship))
+            .collect::<HashMap<_, _>>();
+        self.validate_refills(side, refills, refills.iter().map(|refill| {
+            let id = refill.fleet_ship_id;
+            if let Some(ship) = purchased.get(&id) {
+                (id, ship.saved_squad_id, Some(ship.ship_type))
+            } else {
+                (id, refill.destination_saved_squad_id, self.reserve_replacement_type(side, id))
+            }
+        }))
+    }
+
+    fn assign_reserved_refills(&mut self, refills: &[CampaignCasualtyRefill]) -> io::Result<()> {
+        if refills.is_empty() { return Ok(()); }
+        let destinations = refills.iter().map(|refill|
+            (refill.fleet_ship_id, refill.destination_saved_squad_id)).collect::<HashMap<_, _>>();
+        let mut purchased = 0u64;
+        let mut authored = 0u64;
+        for (_, ship) in &mut self.purchases {
+            if let Some(&destination) = destinations.get(&ship.fleet_ship_id) {
+                ship.saved_squad_id = destination;
+                purchased += 1;
+            }
+        }
+        for (id, ship) in &mut self.authored_roster {
+            if let Some(&destination) = destinations.get(id) {
+                ship.current_saved_squad_id = destination;
+                authored += 1;
+            }
+        }
+        self.transfer_count = self.transfer_count.checked_add(purchased)
+            .ok_or_else(|| invalid("reserve transfer count overflow"))?;
+        self.authored_transfer_count = self.authored_transfer_count.checked_add(authored)
+            .ok_or_else(|| invalid("original reserve transfer count overflow"))?;
+        Ok(())
+    }
+
     fn record_casualty_refills(&mut self, side: i32, refills: Vec<CampaignCasualtyRefill>) {
         inherit_refill_placements(side, &mut self.tactics, &refills);
         self.refilled_casualty_ids.extend(refills.iter().map(|refill| refill.casualty_fleet_ship_id));
@@ -1879,8 +1923,12 @@ impl BattleCatalog {
         if progress.unspent_minerals()? < cost {
             return Err(invalid("fleet requisition exceeds verified campaign minerals"));
         }
-        progress.validate_refills(side, &refills, ships.iter().map(|ship|
-            (ship.fleet_ship_id, ship.saved_squad_id, Some(ship.ship_type))))?;
+        if refills.iter().any(|refill| progress.fleet.get(&refill.fleet_ship_id)
+            .is_some_and(|ship| ship.is_dead))
+        {
+            return Err(invalid("Shipyard replacements must be living FleetShips"));
+        }
+        progress.validate_shipyard_refills(side, ships, &refills)?;
         commit_sequenced_edit(output, campaign, CampaignSequencedEdit::BatchPurchase {
             player_side: side, ships: ships.to_vec(), refills,
         })
@@ -2457,8 +2505,8 @@ impl BattleCatalog {
                         return Err(invalid("historical FleetShip conflicts with batch purchase"));
                     }
                 }
-                progress.validate_refills(player_side, &refills, ships.iter().map(|ship|
-                    (ship.fleet_ship_id, ship.saved_squad_id, Some(ship.ship_type))))?;
+                progress.validate_shipyard_refills(player_side, &ships, &refills)?;
+                progress.assign_reserved_refills(&refills)?;
                 progress.spent_minerals = progress.spent_minerals
                     .checked_add(cost)
                     .ok_or_else(|| invalid("batch purchase total overflow"))?;
@@ -2605,26 +2653,7 @@ impl BattleCatalog {
             }
             CampaignSequencedEdit::ReserveRefills { side, refills } => {
                 progress.validate_reserve_refills(side, &refills)?;
-                let destinations = refills.iter().map(|refill|
-                    (refill.fleet_ship_id, refill.destination_saved_squad_id)).collect::<HashMap<_, _>>();
-                let mut purchased = 0u64;
-                let mut authored = 0u64;
-                for (_, ship) in &mut progress.purchases {
-                    if let Some(&destination) = destinations.get(&ship.fleet_ship_id) {
-                        ship.saved_squad_id = destination;
-                        purchased += 1;
-                    }
-                }
-                for (id, ship) in &mut progress.authored_roster {
-                    if let Some(&destination) = destinations.get(id) {
-                        ship.current_saved_squad_id = destination;
-                        authored += 1;
-                    }
-                }
-                progress.transfer_count = progress.transfer_count.checked_add(purchased)
-                    .ok_or_else(|| invalid("reserve transfer count overflow"))?;
-                progress.authored_transfer_count = progress.authored_transfer_count.checked_add(authored)
-                    .ok_or_else(|| invalid("original reserve transfer count overflow"))?;
+                progress.assign_reserved_refills(&refills)?;
                 progress.record_casualty_refills(side, refills);
             }
             CampaignSequencedEdit::AuthoredAssignment(edit) => {

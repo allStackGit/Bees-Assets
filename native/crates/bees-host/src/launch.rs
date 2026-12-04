@@ -5717,6 +5717,8 @@ fn preflight_native_fleet_edit_with_squads_and_tactics(
         .collect::<Vec<_>>();
     let mut highest_fleet_id = 0_i64;
     let mut checked = 0_u64;
+    let refill_destinations = new_refills.iter().map(|refill| refill.destination_saved_squad_id)
+        .collect::<HashSet<_>>();
     let reference = if new_refills.is_empty() { None } else {
         Some(campaign_refill_reference(catalog, progress, side)
             .ok_or_else(|| invalid("no active campaign route can place the planned replacements"))?)
@@ -5807,12 +5809,14 @@ fn preflight_native_fleet_edit_with_squads_and_tactics(
                         "purchased hull exceeds the source's maximum saved-squad size",
                     ).into());
                 }
-            } else if source.source_squads.iter().any(|squad|
+            }
+            if source.source_squads.iter().any(|squad|
                 squad.side == side && squad.player_permissions.user_controlled &&
-                squad.saved_squad_id.is_some() && persistent_count(squad) > max_size
-            ) {
+                squad.saved_squad_id.is_some_and(|id| target_saved_squad_id == 0 ||
+                    refill_destinations.contains(&id)) && persistent_count(squad) > max_size)
+            {
                 return Err(invalid(
-                    "awarded fleet exceeds the source's maximum saved-squad size",
+                    "projected fleet exceeds the source's maximum saved-squad size",
                 ).into());
             }
             checked += 1;
@@ -5990,28 +5994,43 @@ fn purchase_campaign_fleet(
     let root = catalog_path.parent()
         .ok_or_else(|| invalid("missing native fleet catalog parent"))?;
     let preflight_started = Instant::now();
-    let replacements = projected[existing_count..].iter()
-        .filter(|ship| ship.saved_squad_id > 0)
+    let dead = progress.lost_player_fleet_ids(side)?;
+    let authored = progress.authored_roster_for_side(side);
+    let (owned, order_hulls) = projected.split_at(existing_count);
+    let mut replacements = order_hulls.iter().filter(|ship| ship.saved_squad_id > 0)
         .map(|ship| (ship.fleet_ship_id, ship.ship_type, Some(ship.saved_squad_id)))
         .collect::<Vec<_>>();
-    let dead = progress.lost_player_fleet_ids(side)?;
+    replacements.extend(campaign_reserve_candidates(&progress, owned, &authored, &dead));
+    replacements.extend(order_hulls.iter().filter(|ship| ship.saved_squad_id == 0)
+        .map(|ship| (ship.fleet_ship_id, ship.ship_type, None)));
     let mut refills = plan_campaign_casualty_refills(
         &catalog, root, &progress, side, None, &replacements, &dead,
     )?;
-    let authored = progress.authored_roster_for_side(side);
+    for refill in &mut refills {
+        refill.reposition_existing = progress.authored_current_squad(refill.fleet_ship_id) == Some(0);
+    }
     let target = match order {
         ShipyardOrder::Single | ShipyardOrder::Batch => requisition[0].1,
         ShipyardOrder::Requisition => 0,
     };
     let validate = |refills: &[battle_catalog::CampaignCasualtyRefill]| {
+        if refills.is_empty() {
+            return preflight_native_fleet_edit(
+                &catalog, root, &progress, side, &projected, &authored, target,
+            );
+        }
+        let mut purchases = projected.clone();
+        let mut roster = authored.clone();
+        project_campaign_refill_destinations(&mut purchases, &mut roster, refills);
         preflight_native_fleet_edit_with_squads_and_tactics(
-            &catalog, root, &progress, side, &projected, &authored, target, &[], &[], refills,
+            &catalog, root, &progress, side, &purchases, &roster, target, &[], &[], refills,
         )
     };
     let (highest_authored, skipped_refills) = preflight_campaign_refills(&mut refills, validate)?;
     let preflight_wall_seconds = preflight_started.elapsed().as_secs_f64();
     let mut highest = highest_authored.max(progress.highest_fleet_id());
     let mut ships = projected.split_off(existing_count);
+    project_campaign_refill_destinations(&mut ships, &mut [], &refills);
     let mut remapped_ids = HashMap::with_capacity(ships.len());
     for ship in &mut ships {
         highest = highest.checked_add(1)
@@ -6020,7 +6039,9 @@ fn purchase_campaign_fleet(
         ship.fleet_ship_id = highest;
     }
     for refill in &mut refills {
-        refill.fleet_ship_id = remapped_ids[&refill.fleet_ship_id];
+        if let Some(&new_id) = remapped_ids.get(&refill.fleet_ship_id) {
+            refill.fleet_ship_id = new_id;
+        }
     }
     let replacements = refills.len();
     let receipt_started = Instant::now();
@@ -6037,12 +6058,14 @@ fn purchase_campaign_fleet(
         "player_side": side,
         "remaining_mined_tsv": progress.unspent_minerals()? - total_price,
         "casualty_slots_claimed": replacements,
+        "fleet_assignments": ships.iter().map(|ship|
+            (ship.fleet_ship_id, ship.saved_squad_id)).collect::<Vec<_>>(),
         "casualty_refill_fallback": skipped_refills,
         "preflight_wall_seconds": preflight_wall_seconds,
         "receipt_wall_seconds": receipt_wall_seconds,
     });
     if matches!(order, ShipyardOrder::Single | ShipyardOrder::Batch) {
-        result["saved_squad_id"] = json!(ships[0].saved_squad_id);
+        result["saved_squad_id"] = json!(requisition[0].1);
         result["ship_type"] = json!(ships[0].ship_type);
     }
     if matches!(order, ShipyardOrder::Single) {
@@ -6883,6 +6906,38 @@ fn refill_reserve_after_battle(
     }
 }
 
+fn campaign_reserve_candidates(
+    progress: &battle_catalog::CampaignProgress<'_>, purchases: &[NativePurchasedShip],
+    authored: &[(i64, i64, i64)], dead: &HashSet<i64>,
+) -> Vec<(i64, u8, Option<i64>)> {
+    let mut candidates = purchases.iter().filter(|ship| ship.saved_squad_id == 0)
+        .map(|ship| (ship.fleet_ship_id, ship.ship_type, None))
+        .chain(authored.iter().filter(|&&(_, _, squad)| squad == 0).filter_map(|&(id, _, _)|
+            progress.known_fleet_ship_type(id).map(|kind| (id, kind, None))))
+        .filter(|(id, _, _)| !dead.contains(id)).collect::<Vec<_>>();
+    candidates.sort_unstable_by_key(|&(id, _, _)| id);
+    candidates
+}
+
+fn project_campaign_refill_destinations(
+    purchases: &mut [NativePurchasedShip], authored: &mut [(i64, i64, i64)],
+    refills: &[battle_catalog::CampaignCasualtyRefill],
+) {
+    if refills.is_empty() { return; }
+    let destinations = refills.iter().map(|refill|
+        (refill.fleet_ship_id, refill.destination_saved_squad_id)).collect::<HashMap<_, _>>();
+    for ship in purchases {
+        if let Some(&destination) = destinations.get(&ship.fleet_ship_id) {
+            ship.saved_squad_id = destination;
+        }
+    }
+    for (id, _, squad) in authored {
+        if let Some(&destination) = destinations.get(id) {
+            *squad = destination;
+        }
+    }
+}
+
 fn refill_campaign_from_reserve(
     catalog: &battle_catalog::BattleCatalog, root: &Path, output: &Path,
     progress: &battle_catalog::CampaignProgress<'_>, side: i32,
@@ -6896,12 +6951,7 @@ fn refill_campaign_from_reserve(
     }
     let started = Instant::now();
     let dead = progress.lost_player_fleet_ids(side)?;
-    let mut replacements = purchases.iter().filter(|ship| ship.saved_squad_id == 0)
-        .map(|ship| (ship.fleet_ship_id, ship.ship_type, None))
-        .chain(authored.iter().filter(|&&(_, _, squad)| squad == 0).filter_map(|&(id, _, _)|
-            progress.known_fleet_ship_type(id).map(|kind| (id, kind, None))))
-        .filter(|(id, _, _)| !dead.contains(id)).collect::<Vec<_>>();
-    replacements.sort_unstable_by_key(|&(id, _, _)| id);
+    let replacements = campaign_reserve_candidates(progress, &purchases, &authored, &dead);
     let mut refills = plan_campaign_casualty_refills(
         catalog, root, progress, side, None, &replacements, &dead,
     )?;
@@ -6914,20 +6964,9 @@ fn refill_campaign_from_reserve(
         // No reserve assignments means no edit. The fleet may be
         // undeployable until one valid replacement is found.
         if refills.is_empty() { return Ok(0); }
-        let destinations = refills.iter().map(|refill|
-            (refill.fleet_ship_id, refill.destination_saved_squad_id)).collect::<HashMap<_, _>>();
         let mut purchases = purchases.clone();
         let mut authored = authored.clone();
-        for ship in &mut purchases {
-            if let Some(&destination) = destinations.get(&ship.fleet_ship_id) {
-                ship.saved_squad_id = destination;
-            }
-        }
-        for (id, _, squad) in &mut authored {
-            if let Some(&destination) = destinations.get(id) {
-                *squad = destination;
-            }
-        }
+        project_campaign_refill_destinations(&mut purchases, &mut authored, refills);
         preflight_native_fleet_edit_with_squads_and_tactics(
             catalog, root, progress, side, &purchases, &authored, 0, &[], &[], refills,
         )
@@ -7012,18 +7051,7 @@ fn run_retire_saved_squad(
         let mut authored = authored.clone();
         let mut tactics = tactics.clone();
         battle_catalog::inherit_refill_placements(side, &mut tactics, refills);
-        let destinations = refills.iter().map(|refill|
-            (refill.fleet_ship_id, refill.destination_saved_squad_id)).collect::<HashMap<_, _>>();
-        for ship in &mut purchases {
-            if let Some(&destination) = destinations.get(&ship.fleet_ship_id) {
-                ship.saved_squad_id = destination;
-            }
-        }
-        for (id, _, current) in &mut authored {
-            if let Some(&destination) = destinations.get(id) {
-                *current = destination;
-            }
-        }
+        project_campaign_refill_destinations(&mut purchases, &mut authored, refills);
         let mut checked = 0_usize;
         for battle in &catalog.battles {
             let Some(mission) = battle.mission.as_ref().filter(|mission|
