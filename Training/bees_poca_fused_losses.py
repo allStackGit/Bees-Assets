@@ -232,50 +232,51 @@ if triton is not None:
             tl.store(LOGP+out_index, logp*mask, valid)
             tl.store(ENT+out_index, entropy*emask, valid)
 
-    @triton.jit(do_not_specialize=["ROWS"])
-    def _categorical_forward(FIRE, SPECIAL, LOGS, ENTROPY, ROWS,
-                             EPS: tl.constexpr, R: tl.constexpr, BINARY: tl.constexpr):
-        row = tl.program_id(0)*R + tl.arange(0, R)
-        branch = tl.program_id(1)
-        col = tl.arange(0, 8)
-        if branch < BINARY:
-            index = branch*2+col
-            valid = (row[:, None] < ROWS) & (col[None, :] < 2)
-            p = tl.load(FIRE+row[:, None]*(2*BINARY)+index[None, :], valid, 0.0)
+    @triton.jit
+    def _categorical_stats_tile(P,LOGS,ENTROPY,DLOGS,DENTROPY,DP,ROWS,
+                                EPS:tl.constexpr,BINARY:tl.constexpr,
+                                SPECIAL:tl.constexpr,BACKWARD:tl.constexpr,
+                                R:tl.constexpr,C:tl.constexpr,BLOCK):
+        index = BLOCK*R+tl.arange(0,R)
+        col = tl.arange(0,C)
+        if SPECIAL:
+            row = index
+            branch = tl.full((R,),BINARY,tl.int32)
+            width = 5
+            offset = branch*2
         else:
-            index = 2*BINARY+col
-            valid = (row[:, None] < ROWS) & (col[None, :] < 5)
-            p = tl.load(SPECIAL+row[:, None]*5+col[None, :], valid, 0.0)
-        lp = tl.log(p+EPS)
-        entropy = -tl.sum(tl.where(valid, p*lp, 0.0), 1)
-        tl.store(LOGS+row[:, None]*(2*BINARY+5)+index[None, :], lp, valid)
-        tl.store(ENTROPY+row*(BINARY+1)+branch, entropy, row < ROWS)
+            row = index//BINARY
+            branch = index%BINARY
+            width = 2
+            offset = branch*2
+        valid = (row[:,None]<ROWS)&(col[None,:]<width)
+        ix = index[:,None]*width+col[None,:]
+        log_ix = row[:,None]*(2*BINARY+5)+offset[:,None]+col[None,:]
+        ent_ix = row*(BINARY+1)+branch
+        p = tl.load(P+ix,valid,0.0)
+        if BACKWARD:
+            lp = tl.load(LOGS+log_ix,valid,0.0)
+            dl = tl.load(DLOGS+log_ix,valid,0.0)
+            de = tl.load(DENTROPY+ent_ix,row<ROWS,0.0)
+            dp = (dl-de[:,None]*p)/(p+EPS)-de[:,None]*lp
+            tl.store(DP+ix,dp,valid)
+        else:
+            lp = tl.log(p+EPS)
+            entropy = -tl.sum(tl.where(valid,p*lp,0.0),1)
+            tl.store(LOGS+log_ix,lp,valid)
+            tl.store(ENTROPY+ent_ix,entropy,row<ROWS)
 
     @triton.jit(do_not_specialize=["ROWS"])
-    def _categorical_backward(FIRE, SPECIAL, LOGS, DLOGS, DENTROPY,
-                              DFIRE, DSPECIAL, ROWS,
-                              EPS: tl.constexpr, R: tl.constexpr, BINARY: tl.constexpr):
-        row = tl.program_id(0)*R + tl.arange(0, R)
-        branch = tl.program_id(1)
-        col = tl.arange(0, 8)
-        if branch < BINARY:
-            index = branch*2+col
-            valid = (row[:, None] < ROWS) & (col[None, :] < 2)
-            p = tl.load(FIRE+row[:, None]*(2*BINARY)+index[None, :], valid, 0.0)
+    def _categorical_stats(FIRE,SPECIAL,LOGS,ENTROPY,DLOGS,DENTROPY,DFIRE,DSPECIAL,
+                            ROWS,EPS:tl.constexpr,BINARY:tl.constexpr,BACKWARD:tl.constexpr):
+        block = tl.program_id(0)
+        binary_blocks = tl.cdiv(ROWS*BINARY,128)
+        if block<binary_blocks:
+            _categorical_stats_tile(FIRE,LOGS,ENTROPY,DLOGS,DENTROPY,DFIRE,ROWS,
+                EPS,BINARY,False,BACKWARD,128,2,block)
         else:
-            index = 2*BINARY+col
-            valid = (row[:, None] < ROWS) & (col[None, :] < 5)
-            p = tl.load(SPECIAL+row[:, None]*5+col[None, :], valid, 0.0)
-        lp = tl.load(LOGS+row[:, None]*(2*BINARY+5)+index[None, :], valid, 0.0)
-        dl = tl.load(DLOGS+row[:, None]*(2*BINARY+5)+index[None, :], valid, 0.0)
-        de = tl.load(DENTROPY+row*(BINARY+1)+branch, row < ROWS, 0.0)
-        # Both the selected-action gather and the full-log-probability
-        # consumers contribute to DLOGS. Entropy is -sum(p*log(p+eps)).
-        dp = (dl-de[:, None]*p)/(p+EPS)-de[:, None]*lp
-        if branch < BINARY:
-            tl.store(DFIRE+row[:, None]*(2*BINARY)+index[None, :], dp, valid)
-        else:
-            tl.store(DSPECIAL+row[:, None]*5+col[None, :], dp, valid)
+            _categorical_stats_tile(SPECIAL,LOGS,ENTROPY,DLOGS,DENTROPY,DSPECIAL,ROWS,
+                EPS,BINARY,True,BACKWARD,32,8,block-binary_blocks)
 
 
 class _MixedContinuousStats(torch.autograd.Function):
@@ -324,9 +325,9 @@ class _CategoricalStats(torch.autograd.Function):
         logs = fire.new_empty((rows, 2*binary+5))
         entropy = fire.new_empty((rows, binary+1))
         with torch.cuda.device(fire.device):
-            _categorical_forward[(triton.cdiv(rows, 32), binary+1)](
-                fire, special, logs, entropy, rows, epsilon, 32, binary,
-                enable_fp_fusion=False,
+            _categorical_stats[(triton.cdiv(rows*binary,128)+triton.cdiv(rows,32),)](
+                fire,special,logs,entropy,logs,entropy,fire,special,rows,epsilon,binary,False,
+                num_warps=4,enable_fp_fusion=False,
             )
         ctx.save_for_backward(fire, special, logs)
         ctx.epsilon = epsilon
@@ -340,9 +341,9 @@ class _CategoricalStats(torch.autograd.Function):
         rows = fire.shape[0]
         binary = fire.shape[1]
         with torch.cuda.device(fire.device):
-            _categorical_backward[(triton.cdiv(rows, 32), binary+1)](
-                fire, special, logs, dlogs.contiguous(), dentropy.contiguous(),
-                dfire, dspecial, rows, ctx.epsilon, 32, binary, enable_fp_fusion=False,
+            _categorical_stats[(triton.cdiv(rows*binary,128)+triton.cdiv(rows,32),)](
+                fire,special,logs,dentropy,dlogs.contiguous(),dentropy.contiguous(),
+                dfire,dspecial,rows,ctx.epsilon,binary,True,num_warps=4,enable_fp_fusion=False,
             )
         return dfire, dspecial, None
 
