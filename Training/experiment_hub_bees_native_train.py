@@ -1596,7 +1596,9 @@ def main():
                     "transition_started":None,"transition_seconds":0.0,
                     "measured_route":initial_gpu_route,"trial_started":None,
                     "rates":{},"reason":None,"external_topology":None,
-                    "telemetry_lost_at":None,"telemetry_retry_at":0.0}
+                    "telemetry_lost_at":None,"telemetry_retry_at":0.0,
+                    "bootstrap_done":False,"bootstrap_sample":None,
+                    "bootstrap_rates":{},"bootstrap_finished":False}
     stopped=False
     target_stop_sha=None
     ignore_stop_marker=False
@@ -1836,7 +1838,8 @@ def main():
                 duration=max(0.0,now-started) if started is not None else 0.0
                 state.update(planned_targets=None,transition_started=None,
                     transition_seconds=state["transition_seconds"]+duration,
-                    deadline=now+30,baseline=None,peak_ratio=0.0,peak_vram=0.0)
+                    deadline=now+30,baseline=None,peak_ratio=0.0,peak_vram=0.0,
+                    bootstrap_sample=None)
                 print(f"[Bees adaptive collectors] topology ready: {sum(planned)} environments; "
                       f"transition_seconds={duration:.2f}",flush=True)
                 return
@@ -1862,7 +1865,8 @@ def main():
             if planned==targets and stable:
                 return
             state.update(planned_targets=planned,transition_started=now,
-                         baseline=None,peak_ratio=0.0,peak_vram=0.0,trial_started=None)
+                         baseline=None,peak_ratio=0.0,peak_vram=0.0,trial_started=None,
+                         bootstrap_sample=None)
             print(f"[Bees adaptive collectors] {count}->{total} environments: {reason}",flush=True)
             advance_transition(emergency=emergency)
         # Do not wait for a measurement window while nearing the hard RAM
@@ -1928,6 +1932,72 @@ def main():
             return
         state["peak_ratio"]=max(state["peak_ratio"],memory_ratio)
         state["peak_vram"]=max(state["peak_vram"],vram_ratio)
+        # A large first PPO buffer can take many minutes to fill at the
+        # starting population. Waiting for three completed updates before
+        # probing even one larger population traps an undersupplied learner.
+        # Bootstrap from actual broker-delivered training experiences, never
+        # raw Unity steps (which include discarded/ghost work). These samples
+        # are separate from the completed-optimizer objective below and
+        # cannot establish a qualified optimum or settle GPU placement.
+        if not state["bootstrap_done"]:
+            if ppo is not None and ppo["updates"]>0:
+                state.update(bootstrap_done=True,bootstrap_sample=None,
+                             baseline=None,trial_started=None,deadline=now+30,
+                             peak_ratio=0.0,peak_vram=0.0)
+                print("[Bees adaptive collectors] first PPO update complete; switch to optimizer throughput objective.",flush=True)
+                return
+            delivered=[sample.get("broker_ppo_delivered_steps_total") for sample in samples]
+            pending=[sample.get("broker_pending_remote_experiences") for sample in samples]
+            limits=[sample.get("broker_pending_remote_experience_limit") for sample in samples]
+            inflight=[sample.get("broker_ppo_updates_in_flight") for sample in samples]
+            if (state["bootstrap_finished"] or
+                    any(type(x) is not int or x<0 for x in delivered+pending+inflight) or
+                    any(type(x) is not int or x<=0 for x in limits) or
+                    any(inflight) or any(n>=limit/4 for n,limit in zip(pending,limits))):
+                state["bootstrap_sample"]=None
+                return
+            current=(now,max(delivered))
+            previous=state["bootstrap_sample"]
+            if previous is None or current[1]<previous[1]:
+                state["bootstrap_sample"]=current
+                return
+            elapsed=now-previous[0]
+            if elapsed<30:
+                return
+            rate=(current[1]-previous[1])/elapsed
+            state["bootstrap_sample"]=current
+            if rate<=0:
+                return
+            rates=state["bootstrap_rates"]
+            rates[count]=rate
+            best=best_population(rates)
+            peak=state["peak_ratio"]
+            peak_vram=state["peak_vram"]
+            memory_samples=state["memory_samples"]
+            memory_samples[count]=max(memory_samples.get(count,0.0),peak*memory_limit)
+            slopes=[(memory_samples[count]-value)/(count-other)
+                    for other,value in memory_samples.items()
+                    if other<count and memory_samples[count]>value]
+            marginal=max(slopes,default=memory_samples[count]/count)
+            room=int(max(0,0.75*memory_limit-memory_samples[count])/max(marginal,1))
+            upper=min(64*collectors,count+room)
+            print(f"[Bees adaptive bootstrap] envs={count} delivered_training_rows_per_second={rate:.2f} "
+                  f"peak_ram={peak:.1%} peak_vram={peak_vram:.1%}",flush=True)
+            # Only a provisional upward supply search. Probe a materially
+            # larger population while CPU/RAM/GPU headroom is available.
+            # Stop on a plateau or regression, then let the authoritative
+            # optimizer search remeasure the retained point.
+            lower=max((n for n in rates if n<count),default=None)
+            improving=lower is None or rate>rates[lower]*1.05
+            target=min(upper,count+max(collectors,count//2))
+            if (improving and target>count and target not in rates and
+                    peak<0.75 and peak_vram<0.90):
+                set_count(target,"bootstrap delivered experience supply")
+            else:
+                state.update(bootstrap_finished=True,bootstrap_sample=None)
+                if best!=count:
+                    set_count(best,"retain provisional best experience supply")
+            return
         if state["trial_started"] is None:
             state["trial_started"]=now
         if now-state["trial_started"]>900:
@@ -2179,7 +2249,8 @@ def main():
             adaptive_state.update(external_topology=topology,settled=False,
                 best_rate=None,best_count=None,rates={},baseline=None,
                 direction=1,trial_started=None,deadline=now+30,
-                measured_route=gpu_trial["count"],reason=None)
+                measured_route=gpu_trial["count"],reason=None,
+                bootstrap_sample=None,bootstrap_rates={},bootstrap_finished=False)
             gpu_trial.update(settled=True,best_count=gpu_trial["count"],
                 best_rate=None,best_cost=None,rates={},sample=None,
                 retry_at=0.0,population=None,reason=None)
@@ -2247,6 +2318,8 @@ def main():
                 "transitioning":adaptive_state["planned_targets"] is not None,
                 "target":sum(targets),"best":adaptive_state["best_count"],
                 "rates":adaptive_state["rates"],"reason":adaptive_state["reason"],
+                "bootstrap_supply_rates":adaptive_state["bootstrap_rates"],
+                "bootstrap_complete":adaptive_state["bootstrap_done"],
                 "measured_route":adaptive_state["measured_route"],
                 "transition_seconds":adaptive_state["transition_seconds"]}
             share,overflow_count=decode_gpu_route(gpu_trial["count"])
