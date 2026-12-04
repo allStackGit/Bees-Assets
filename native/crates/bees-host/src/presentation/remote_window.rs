@@ -126,6 +126,9 @@ struct WireCounts {
     speed_requests_sent: u64,
     speed_receipts: u64,
     orders_accepted: u64,
+    latest_selection_receipts_accepted: u64,
+    latest_selection_receipts_rejected: u64,
+    selection_retries_sent: u64,
     orders_rejected: u64,
     inspection_requests_sent: u64,
     inspection_receipts: u64,
@@ -960,6 +963,22 @@ struct ShipInspectionResult {
     in_combat: Option<bool>,
 }
 
+#[derive(PartialEq, Eq, serde::Serialize)]
+struct RemoteSelection {
+    world_id: u64,
+    episode_revision: u64,
+    squads: Vec<SquadLifetime>,
+}
+
+#[derive(Default)]
+enum SelectionDelivery {
+    #[default]
+    Idle,
+    Pending { request: u64, selection: RemoteSelection, retry: bool },
+    Confirmed(RemoteSelection),
+    Rejected { selection: RemoteSelection, after_snapshot: u64, retried: bool },
+}
+
 struct PeerClient {
     socket: RemoteSocket,
     incoming: Vec<u8>,
@@ -976,6 +995,7 @@ struct PeerClient {
     /// Only pending INPUT order IDs are timed. A FIFO permits amortized
     /// constant-time reconciliation with host's ordered response sequence.
     pending_order_times: VecDeque<(u64, Instant)>,
+    selection_delivery: SelectionDelivery,
     /// Confirmed by the same authenticated input-result request stream.
     /// Never restored when the TCP connection or host identity changes.
     briefing_pending: Option<(u64,u64,u32,u64)>,
@@ -1099,6 +1119,7 @@ impl PeerClient {
             next_heartbeat_nonce: 0, heartbeat_pending: None,
             last_heartbeat_rtt: None,
             pending_order_times: VecDeque::new(),
+            selection_delivery: SelectionDelivery::Idle,
             briefing_pending: None, briefing_approved: None, fleet_practice_pending: None,
             briefing_rejected: None,
             lobby_ready_pending: None, lobby_ready_approved: None,
@@ -1779,6 +1800,7 @@ impl PeerClient {
                         }
                     }
                     self.metrics.acknowledgments+=1;
+                    self.finish_selection(request, processed);
                     if !processed && self.fleet_practice_pending.is_some_and(|(id, _)| id == request) {
                         self.fleet_practice_pending = None;
                     }
@@ -2062,6 +2084,62 @@ impl PeerClient {
             }
         }
         owners.into_iter().flatten().collect()
+    }
+
+    fn finish_selection(&mut self, request: u64, processed: bool) {
+        self.selection_delivery = match std::mem::take(&mut self.selection_delivery) {
+            SelectionDelivery::Pending { request: sent, selection, retry } if sent == request => {
+                if processed {
+                    self.metrics.latest_selection_receipts_accepted += 1;
+                    SelectionDelivery::Confirmed(selection)
+                } else {
+                    self.metrics.latest_selection_receipts_rejected += 1;
+                    SelectionDelivery::Rejected {
+                        selection, after_snapshot: self.metrics.snapshots, retried: retry,
+                    }
+                }
+            }
+            current => current,
+        };
+    }
+
+    fn publish_selection(&mut self, selected: &[i64]) -> Result<(), Box<dyn Error>> {
+        if self.input_suppressed || !self.connected || !self.authenticated {
+            return Ok(());
+        }
+        let Some(state) = self.state.as_ref() else { return Ok(()); };
+        let selection = RemoteSelection {
+            world_id: state["world_id"].as_u64().ok_or_else(|| invalid("selection has no World"))?,
+            episode_revision: state["episode_revision"].as_u64()
+                .ok_or_else(|| invalid("selection has no episode revision"))?,
+            squads: Self::selected_owners(state, selected),
+        };
+        let retry = match &self.selection_delivery {
+            SelectionDelivery::Idle if selection.squads.is_empty() => {
+                self.selection_delivery = SelectionDelivery::Confirmed(selection);
+                return Ok(());
+            }
+            SelectionDelivery::Pending { selection: prior, .. } |
+            SelectionDelivery::Confirmed(prior) if *prior == selection => return Ok(()),
+            SelectionDelivery::Rejected { selection: prior, after_snapshot, retried }
+                if *prior == selection =>
+            {
+                // A stale authority snapshot can reject a valid gesture.
+                // Recheck the live lifetimes against a later projection
+                // once before leaving a persistent denial with the player.
+                if *retried || self.metrics.snapshots <= *after_snapshot { return Ok(()); }
+                true
+            }
+            _ => false,
+        };
+        // A new selection can be meaningful to the Level even if the
+        // previous receipt has yet to arrive. Only its own receipt can
+        // confirm or reject this newer selection.
+        let request = self.next_request;
+        self.send_action(json!({"kind": "select", "input": &selection}), "Squad selection submitted".into())?;
+        self.selection_delivery = SelectionDelivery::Pending { request, selection, retry };
+        if retry { self.metrics.selection_retries_sent += 1; }
+        Ok(())
     }
 
     fn order(&mut self, selected: &[i64], kind: &str, fields: Value) -> Result<(), Box<dyn Error>> {
@@ -4256,10 +4334,6 @@ pub fn connect_remote_with_trust(
     // authenticated World/episode and never sent to the game or host.
     let mut spectator_follow:Option<(u64,u64,i64)>=None;
     let mut spectator_press: Option<(f32, f32)> = None;
-    // One actual selection receipt per source lifetime change, not per
-    // network snapshot or pointer hover. Follows the same authenticated
-    // input stream as native tactical commands.
-    let mut submitted_selection:Option<(u64,u64,Vec<SquadLifetime>)>=None;
     let mut mode:Option<TargetMode>=None;
     let mut patrol_start:Option<Vec2>=None;
     let mut last_left=false;
@@ -4806,7 +4880,7 @@ pub fn connect_remote_with_trust(
             peer.visual=RemoteVisual::default();
             selected.clear();
             spectator_follow=None;
-            submitted_selection=None;
+            peer.selection_delivery = SelectionDelivery::Idle;
             mode=None;patrol_start=None;drag_start=None;
             last_left=false;last_right=false;
             last_selection_press=None;double_left_press=false;
@@ -4987,7 +5061,7 @@ pub fn connect_remote_with_trust(
                     hover_sampled=now;
                     squad_list_offset=0;
                     selected.clear();
-                    submitted_selection=None;
+                    peer.selection_delivery = SelectionDelivery::Idle;
                     mode=None;
                     patrol_start=None;
                     drag_start=None;
@@ -5918,37 +5992,10 @@ pub fn connect_remote_with_trust(
             last_left=window.get_mouse_down(MouseButton::Left);
             last_right=window.get_mouse_down(MouseButton::Right);
         }
-        // Unlike tactical hover/box preview, a real user selection is a
-        // checkpointed game input because original Pluto II requires the
-        // actual first Scout selection to unlock the combat tutorial.
-        // Publish only authenticated live source lifetimes (never numeric
-        // squad IDs alone), and only after the host briefing releases.
-        if peer.connected && peer.authenticated && !peer.input_suppressed {
-            if let Some(state)=peer.state.as_ref() {
-                let request=(
-                    state["world_id"].as_u64().unwrap_or(0),
-                    state["episode_revision"].as_u64().unwrap_or(0),
-                    PeerClient::selected_owners(state,&selected),
-                );
-                if submitted_selection.as_ref()!=Some(&request) {
-                    if request.2.is_empty() && submitted_selection.is_none() {
-                        submitted_selection=Some(request);
-                    } else {
-                        let action=json!({
-                            "kind":"select",
-                            "input":{
-                                "world_id":request.0,
-                                "episode_revision":request.1,
-                                "squads":&request.2,
-                            }
-                        });
-                        match peer.send_action(action,"Squad selection updated".into()) {
-                            Ok(())=>submitted_selection=Some(request),
-                            Err(error)=>peer.notice=error.to_string(),
-                        }
-                    }
-                }
-            }
+        // A real selection is checkpointed because Pluto II gates its
+        // tutorial on selecting the original Scout. Hover is UI-only.
+        if let Err(error) = peer.publish_selection(&selected) {
+            peer.notice = error.to_string();
         }
         let range_overlay_active = window.is_active() && !peer.input_suppressed &&
             controls.weapon_ranges_down(&window);
@@ -6739,6 +6786,9 @@ pub fn connect_remote_with_trust(
         "forfeit_claim_receipts":peer.metrics.forfeit_claim_receipts,
         "forfeit_claim_rejections":peer.metrics.forfeit_claim_rejections,
         "orders_accepted":peer.metrics.orders_accepted,
+        "latest_selection_receipts_accepted":peer.metrics.latest_selection_receipts_accepted,
+        "latest_selection_receipts_rejected":peer.metrics.latest_selection_receipts_rejected,
+        "selection_retries_sent":peer.metrics.selection_retries_sent,
         "orders_rejected":peer.metrics.orders_rejected,
         "order_ack_latency_samples":peer.metrics.order_ack_latency_samples,
         "order_ack_latency_mean_milliseconds":if peer.metrics.order_ack_latency_samples>0 {
