@@ -7433,6 +7433,13 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 flush=True,
             )
 
+        exchange = getattr(self.optimizer,"_bees_secondary_exchange",None)
+        exchange_start = (0,0,0) if exchange is None else (
+            exchange.transferred_bytes,exchange.skipped_bytes,exchange.gradient_transfer_bytes)
+        if exchange is not None:
+            # Normalization, checkpoint restoration and optional BC occur
+            # outside this frozen update's tracked Adam steps.
+            exchange.invalidate()
         workspace_shape = _poca_workspace_shape(tensor_cache, batch_size)
         with learner_stage("ppo.device_cache_promotion"):
             tensor_cache, device_cache = _promote_poca_update_tensor_cache(
@@ -8104,7 +8111,15 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         gpu_group_bytes += position.values.numel() * position.values.element_size()
         dual_share = getattr(_POCA_UPDATE_CACHE_STATE, "dual_share", 0)
         _POCA_UPDATE_CACHE_STATE.dual_share = 0
+        exchange = getattr(self.optimizer,"_bees_secondary_exchange",None)
+        exchange_end = exchange_start if exchange is None else (
+            exchange.transferred_bytes,exchange.skipped_bytes,exchange.gradient_transfer_bytes)
+        if exchange is not None and self.optimizer.bc_module:
+            exchange.invalidate()
         return completed_minibatches, {
+            "secondary_optimizer_state_transfer_bytes": exchange_end[0]-exchange_start[0],
+            "secondary_optimizer_state_skipped_bytes": exchange_end[1]-exchange_start[1],
+            "secondary_optimizer_gradient_transfer_bytes": exchange_end[2]-exchange_start[2],
             "secondary_share": dual_share,
             "secondary_minibatches": int(getattr(_POCA_UPDATE_CACHE_STATE, "dual_minibatches", 0)),
             "secondary_rows": int(getattr(_POCA_UPDATE_CACHE_STATE, "dual_rows", 0)),
@@ -8828,6 +8843,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 self.optimizer,
                 graph_eligible=graph_eligible,
             )
+            exchange = getattr(self,"_bees_secondary_exchange",None)
+            if exchange is not None:
+                exchange.mark_updated(self.optimizer.param_groups)
         finally:
             _poca_nsight_end(nvtx)
         _poca_cuda_timing_end(cuda_timing)
