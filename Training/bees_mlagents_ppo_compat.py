@@ -8506,6 +8506,61 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 0, indices, result.squeeze(1)
             ).reshape(batch_size, width, result.shape[-1])
 
+        def project_unique_observations(mappings, member_rows):
+            """Reuse the row-wise observation projection, not only its input encoding.
+
+            Each exact observation has the same observation-only embedding
+            in every value/baseline occurrence. Gather after this MLP rather
+            than replicating its much wider input and projecting every copy.
+            The cache lives only for this critic forward/backward.
+            """
+            if mappings is None or not member_rows or len(mappings) != len(member_rows):
+                return None
+            from mlagents.trainers.torch_entities.attention import EntityEmbedding
+            from mlagents.trainers.torch_entities.layers import LinearEncoder
+            encoder = self.obs_encoder
+            if (type(encoder) is not EntityEmbedding or encoder.self_size != 0
+                    or encoder.entity_num_max_elements >= 0
+                    or type(encoder.self_ent_encoder) is not LinearEncoder
+                    or reference_members[0][0].device.type != "cuda"
+                    or torch.onnx.is_in_onnx_export()):
+                return None
+            key = ("dedup-observation-projection", id(self))
+            projected = cache.get(key)
+            if projected is None:
+                if len(member_rows) == 1:
+                    return None
+                unique = dedup_unique_encoding()
+                if unique is None:
+                    return None
+                # In graph mode use static bucket sizes; no live scalar
+                # reads or changing Python decisions during replay.
+                count = (batch_size + sum(int(entry["bucket"]) for entry in
+                         graph_plan["positions"][:len(member_rows)-1])
+                         if graph_plan is not None else
+                         sum(batch_size if rows is None else len(rows) for rows in member_rows))
+                if unique.shape[0]*4 > count*3:
+                    return None
+                projected = project_members(encoder, unique.unsqueeze(1), None, 1).squeeze(1)
+                cache[key] = projected
+            if graph_plan is not None:
+                if mappings[0].numel() != batch_size:
+                    return None
+                outputs = [projected.index_select(0, mappings[0])]
+                for entry in graph_plan["positions"][:len(member_rows)-1]:
+                    part = projected.index_select(0, entry["dedup_indices"]) * entry["mask"]
+                    outputs.append(part.new_zeros((batch_size, part.shape[1])).index_add(
+                        0, entry["indices"], part))
+                return torch.stack(outputs, dim=1)
+            if any(mapping is None or mapping.numel() != (
+                    batch_size if rows is None else len(rows))
+                    for mapping, rows in zip(mappings, member_rows)):
+                return None
+            return torch.stack([
+                _poca_expand_dedup_encoding(projected, mapping, rows, batch_size)
+                for mapping, rows in zip(mappings, member_rows)
+            ], dim=1)
+
         group_dedup_mappings = (
             dedup_plan.get("group_inverse", ())
             if dedup_plan is not None
@@ -8589,18 +8644,18 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     current_dedup_mapping,
                     *group_dedup_mappings[: max(0, len(obs_only) - 1)],
                 ]
-            encoded_obs_only = encode_members(
-                obs_only,
-                obs_only_valid_rows,
-                obs_only_dedup_mappings,
-            )
-            g_inp = torch.stack(encoded_obs_only, dim=1)
-            member_indices = projection_indices(obs_only_valid_rows, g_inp)
+            projected_obs_only = project_unique_observations(
+                obs_only_dedup_mappings, obs_only_valid_rows)
+            if projected_obs_only is None:
+                encoded_obs_only = encode_members(
+                    obs_only, obs_only_valid_rows, obs_only_dedup_mappings)
+                g_inp = torch.stack(encoded_obs_only, dim=1)
+                member_indices = projection_indices(obs_only_valid_rows, g_inp)
+                projected_obs_only = project_members(
+                    self.obs_encoder, select_members(g_inp, member_indices),
+                    member_indices, len(obs_only))
             self_attn_masks.append(obs_only_attn_mask)
-            self_attn_inputs.append(project_members(
-                self.obs_encoder, select_members(g_inp, member_indices),
-                member_indices, len(obs_only)
-            ))
+            self_attn_inputs.append(projected_obs_only)
 
         if not self_attn_inputs:
             return original_multi_agent_forward(
