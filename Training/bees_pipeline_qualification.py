@@ -1034,6 +1034,8 @@ def adaptive_lifecycle(job, seconds):
                             "secondary_rows","secondary_busy","secondary_memory_rejections",
                             "secondary_forward_oom","secondary_shrunk_minibatches",
                             "secondary_admission_budget_bytes","secondary_inference_growth_reserve_bytes",
+                            "secondary_optimizer_state_transfer_bytes","secondary_optimizer_state_skipped_bytes",
+                            "secondary_optimizer_gradient_transfer_bytes",
                         ) if key in last_ppo},
                         "stable_populations":sorted(stable_populations),
                         "gpu_routes_seen":sorted(routes),
@@ -1074,7 +1076,9 @@ def adaptive_lifecycle(job, seconds):
                         for key in ("secondary_minibatches","secondary_attempts","secondary_rows",
                                     "secondary_busy","secondary_memory_rejections","secondary_forward_oom",
                                     "secondary_value_batches","secondary_value_rows",
-                                    "secondary_shrunk_minibatches")}
+                                    "secondary_shrunk_minibatches",
+                                    "secondary_optimizer_state_transfer_bytes","secondary_optimizer_state_skipped_bytes",
+                                    "secondary_optimizer_gradient_transfer_bytes")}
         broker_deltas = {}
         if first_broker is not None and last_broker is not None:
             broker_deltas = {key:last_broker[key]-first_broker[key] for key in (
