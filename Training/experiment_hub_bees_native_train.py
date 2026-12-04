@@ -1738,7 +1738,8 @@ def main():
             if state["count"]:
                 route(0,"learner VRAM headroom unavailable")
             state.update(best_count=0,best_rate=None,best_cost=None,
-                         settled=True,retry_at=now+1800,rates={},reason="learner VRAM headroom")
+                         settled=True,retry_at=now+1800,rates={},reason="learner VRAM headroom",
+                         population=adaptive_state["best_count"])
             return
         if not adaptive_state["settled"] or adaptive_state["planned_targets"] is not None:
             state["sample"]=None
@@ -1838,7 +1839,8 @@ def main():
             # Do not compare rates from unknown remote topology. Safety
             # pressure is handled independently of optimization evidence.
             adapt_environments(safety_only=True)
-            adaptive_state.update(baseline=None)
+            adaptive_state.update(baseline=None,external_topology=None,settled=False,
+                                  reason="remote topology telemetry unavailable")
             gpu_trial.update(sample=None)
             release_capacity_trial()
             return
@@ -1852,6 +1854,14 @@ def main():
             gpu_trial.update(settled=True,best_count=gpu_trial["count"],
                 best_rate=None,best_cost=None,rates={},sample=None,
                 retry_at=0.0,population=None,reason=None)
+        # Safety remains independent of which optimization phase currently
+        # owns the trial. A RAM contraction invalidates a GPU comparison.
+        if adaptive_state["settled"] and adaptive_state["planned_targets"] is None:
+            adapt_environments(safety_only=True)
+            if adaptive_state["planned_targets"] is not None:
+                gpu_trial.update(settled=True,best_count=gpu_trial["count"],
+                    best_rate=None,best_cost=None,rates={},sample=None,
+                    retry_at=0.0,population=None,reason="population safety contraction")
         # Check learner VRAM even during the environment phase.
         if overflow_route is not None and gpu_trial["count"]:
             ratio=leased_vram_ratio([leased_pcis[0]])
@@ -1868,15 +1878,6 @@ def main():
              gpu_trial["population"]!=adaptive_state["best_count"]))
         if (not due_env and not due_gpu
                 and adaptive_state["measured_route"]==gpu_trial["best_count"]):
-            # Settled is not permission to ignore pressure for 30 minutes.
-            # Safety contractions are allowed even when another actor owns a trial.
-            adapt_environments(safety_only=True)
-            if overflow_route is not None and gpu_trial["count"]:
-                ratio=leased_vram_ratio([leased_pcis[0]])
-                if ratio is None or ratio>=0.85:
-                    adapt_gpu_placement()
-            if adaptive_state["planned_targets"] is not None:
-                return
             if now>=max(adaptive_state["deadline"],gpu_trial["deadline"]):
                 release_capacity_trial()
             return
@@ -1925,8 +1926,11 @@ def main():
                 (not gpu["enabled"] or (gpu["settled"] and gpu["route"]==gpu["best"] and
                     gpu["route"]==environment["measured_route"] and
                     gpu["population"]==environment["best"] and now>=gpu_trial["deadline"])))
+            complete=bool(settled and environment["reason"]=="measured neighboring populations exhausted"
+                and (not gpu["enabled"] or gpu["reason"]=="measured feasible GPU routes exhausted"))
             record={"schema_version":1,"job_id":job["job_id"],"sampled_monotonic":now,
-                    "settled":settled,"environment":environment,"gpu":gpu,
+                    "settled":settled,"search_complete":complete,
+                    "environment":environment,"gpu":gpu,
                     "external_topology":adaptive_state["external_topology"]}
             temporary=root/"capacity-live.tmp"
             temporary.write_text(json.dumps(record,separators=(",",":"),allow_nan=False)+"\n")
