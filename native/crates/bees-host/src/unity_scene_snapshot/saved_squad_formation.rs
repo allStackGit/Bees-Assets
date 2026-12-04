@@ -36,7 +36,7 @@ pub struct NativeSavedSquadFormation {
     /// Applied to the complete physical Carrier family at scene setup only.
     #[serde(default)]
     pub translation: [i16; 2],
-    /// A copied squad keeps its relative slots and deploys as a unit in
+    /// A generated or copied squad keeps its relative slots and deploys as a unit in
     /// clear space near its intended starting point.
     #[serde(default, skip_serializing_if = "is_false")]
     pub seek_clear_deployment: bool,
@@ -317,7 +317,9 @@ impl NativePhysicalScene {
             // without choosing an automatic slot rearrangement.
             let authored = formation.kind == NativeSquadFormationKind::Authored;
             let manually_placed = entry.placements.as_deref().unwrap_or(&[]);
-            if authored && formation.translation == [0, 0] && manually_placed.is_empty() {
+            let keep_original = formation.translation == [0, 0] && manually_placed.is_empty() &&
+                !formation.seek_clear_deployment;
+            if authored && keep_original {
                 continue;
             }
             let squad = self.source_squads.iter().find(|squad|
@@ -326,8 +328,7 @@ impl NativePhysicalScene {
                 !squad.hivemind.as_ref()
                     .is_some_and(|source| source.hivemind_controlled)
             ).ok_or(invalid("formation requires one authorized saved player squad"))?;
-            if squad.members.is_empty() || (squad.members.len() == 1 &&
-                formation.translation == [0, 0] && manually_placed.is_empty()) {
+            if squad.members.is_empty() || (squad.members.len() == 1 && keep_original) {
                 continue;
             }
             let mut originals = Vec::with_capacity(squad.members.len());

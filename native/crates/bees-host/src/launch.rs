@@ -2252,6 +2252,7 @@ const USAGE: &str = "Usage: bees [play|run|serve] <run.json> [--output-dir <new-
        bees move-squad-ships <catalog.json> --output-dir <battle-runs> --side <1|2> --from <saved-id|0> --squad <saved-id|0> --ships <id,id,...>
        bees squad-create <catalog.json> --output-dir <battle-runs> --side <n> --template <saved-id>
        bees squad-duplicate <catalog.json> --output-dir <battle-runs> --side <n> --template <saved-id>
+       bees squad-form <catalog.json> --output-dir <battle-runs> --side <n> --template <saved-id> --ships <id,id,...>
        bees squad-delete <catalog.json> --output-dir <battle-runs> --side <n> --squad <saved-id>
        bees squad-name <catalog.json> --output-dir <battle-runs> --side <n> --squad <saved-id> --name <printable-name>
        bees tactics <catalog.json> --output-dir <battle-runs> --side <n> --squad <saved-id> --shooting <1-40> --chase <true|false|inherit> --cease-fire <true|false> [--match-speed <true|false>] [--color <inherit|clear|RRGGBB>] [--formation <kind[:width[:rotation[:mirror[:dx:dy]]]]>] [--place-ship <fleet-id:x:y>]... [--clear-placements]
@@ -3232,7 +3233,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         if args.next().is_some() { return Err(invalid(USAGE).into()); }
         return run_create_saved_squad(&catalog, &output, side, template);
     }
-    if first == "squad-duplicate" {
+    if first == "squad-duplicate" || first == "squad-form" {
         let catalog = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
         if args.next().is_none_or(|flag| flag != "--output-dir") {
             return Err(invalid(USAGE).into());
@@ -3250,8 +3251,17 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         }
         let template: i64 = args.next().ok_or_else(|| invalid(USAGE))?
             .to_string_lossy().parse()?;
+        let requested = if first == "squad-form" {
+            if args.next().is_none_or(|flag| flag != "--ships") {
+                return Err(invalid(USAGE).into());
+            }
+            let ships = args.next().ok_or_else(|| invalid(USAGE))?;
+            let ships = ships.to_string_lossy();
+            if ships.is_empty() || ships.len() > 1024 * 20 { return Err(invalid(USAGE).into()); }
+            Some(ships.split(',').map(str::parse::<i64>).collect::<Result<Vec<_>, _>>()?)
+        } else { None };
         if args.next().is_some() { return Err(invalid(USAGE).into()); }
-        return run_duplicate_saved_squad(&catalog, &output, side, template);
+        return create_populated_campaign_squad(&catalog, &output, side, template, requested.as_deref());
     }
     if first == "squad-delete" {
         let catalog = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
@@ -6558,12 +6568,11 @@ fn run_name_saved_squad(
     Ok(())
 }
 
-/// Copy an actual SavedSquad and fill it from the owner's reserve, matching
-/// Unity SquadMaker.DuplicateCurrentSquad without creating extra FleetShips.
-/// The same campaign source builder and multi-route deployment validator
-/// preflight the *entire* projected edit before any durable receipt is written.
-fn run_duplicate_saved_squad(
+/// Create a SavedSquad from selected reserve hulls, or duplicate the
+/// template's roster and layout by finding matching reserve hulls.
+fn create_populated_campaign_squad(
     catalog_path: &Path, output_root: &Path, side: i32, template_id: i64,
+    requested: Option<&[i64]>,
 ) -> Result<(), Box<dyn Error>> {
     let catalog_path = catalog_path.canonicalize()?;
     let catalog: battle_catalog::BattleCatalog =
@@ -6574,8 +6583,14 @@ fn run_duplicate_saved_squad(
     let progress = catalog.load_progress(output_root)?;
     if !matches!(side, 1 | 2) || template_id <= 0 ||
         progress.is_retired_saved_squad(template_id) {
-        return Err(invalid("duplicate requires a live player SavedSquad").into());
+        return Err(invalid("squad creation requires a live player SavedSquad template").into());
     }
+    if requested.is_some_and(|ids| ids.is_empty() ||
+        catalog.max_squad_ships.is_none_or(|cap| ids.len() > cap as usize))
+    {
+        return Err(invalid("select at least one ship and stay within the campaign squad capacity").into());
+    }
+    let started = Instant::now();
     let root = catalog_path.parent().ok_or_else(|| invalid("campaign root missing"))?;
     let mut highest = progress.highest_saved_squad_id()
         .max(catalog.reserved_saved_squad_id_ceiling());
@@ -6646,19 +6661,6 @@ fn run_duplicate_saved_squad(
         squad.saved_squad_id == Some(template_id) && squad.side == side &&
         squad.player_permissions.user_controlled
     ).ok_or_else(|| invalid("template is unavailable to the campaign player"))?;
-    let mut template_slots = Vec::new();
-    for &member_id in &squad.members {
-        if !scene.fleet.get(member_id)
-            .is_some_and(|v| v.has_persistent_fleet_value) { continue; }
-        let kind = scene.entities.iter().find_map(|entity| match entity {
-            NativeAuthoredEntity::Ship(ship) if ship.entity_id == member_id =>
-                Some(ship.ship_type),
-            _ => None,
-        }).ok_or_else(|| invalid("template has a missing physical FleetShip"))?;
-        let offset = scene.authored_formation_offset(member_id)
-            .ok_or_else(|| invalid("template FleetShip has no finalized formation slot"))?;
-        template_slots.push((kind, offset));
-    }
     // One unassigned FleetShip can be claimed only once; stable original
     // FleetShip IDs select the same first-available candidate on every host.
     let mut reserve: Vec<(i64, u8, bool)> = purchases.iter()
@@ -6679,19 +6681,41 @@ fn run_duplicate_saved_squad(
         }
     }
     reserve.sort_unstable_by_key(|&(id, _, _)| id);
-    let mut selected = Vec::with_capacity(template_slots.len());
-    let mut placements = Vec::with_capacity(template_slots.len());
-    for (kind, offset) in template_slots {
-        let index = reserve.iter().position(|&(_, candidate, _)| candidate == kind)
-            .ok_or_else(|| invalid(
-                "insufficient matching, live reserve FleetShips to duplicate squad",
-            ))?;
-        let hull = reserve.remove(index);
-        placements.push(NativeSavedShipPlacement {
-            fleet_ship_id: hull.0, offset: [offset.x, offset.y], absolute_slot: true,
-        });
-        selected.push(hull);
-    }
+    let (selected, placements) = if let Some(ids) = requested {
+        let mut available = reserve.into_iter().map(|hull| (hull.0, hull)).collect::<HashMap<_, _>>();
+        let selected = ids.iter().map(|id| available.remove(id)
+            .ok_or_else(|| invalid("squad includes a duplicate, lost or unavailable reserve FleetShip")))
+            .collect::<io::Result<Vec<_>>>()?;
+        (selected, None)
+    } else {
+        let mut template_slots = Vec::new();
+        for &member_id in &squad.members {
+            if !scene.fleet.get(member_id)
+                .is_some_and(|v| v.has_persistent_fleet_value) { continue; }
+            let kind = scene.entities.iter().find_map(|entity| match entity {
+                NativeAuthoredEntity::Ship(ship) if ship.entity_id == member_id =>
+                    Some(ship.ship_type),
+                _ => None,
+            }).ok_or_else(|| invalid("template has a missing physical FleetShip"))?;
+            let offset = scene.authored_formation_offset(member_id)
+                .ok_or_else(|| invalid("template FleetShip has no finalized formation slot"))?;
+            template_slots.push((kind, offset));
+        }
+        let mut selected = Vec::with_capacity(template_slots.len());
+        let mut placements = Vec::with_capacity(template_slots.len());
+        for (kind, offset) in template_slots {
+            let index = reserve.iter().position(|&(_, candidate, _)| candidate == kind)
+                .ok_or_else(|| invalid(
+                    "insufficient matching, live reserve FleetShips to duplicate squad",
+                ))?;
+            let hull = reserve.remove(index);
+            placements.push(NativeSavedShipPlacement {
+                fleet_ship_id: hull.0, offset: [offset.x, offset.y], absolute_slot: true,
+            });
+            selected.push(hull);
+        }
+        (selected, Some(placements))
+    };
     let mut projected_purchases = purchases;
     let mut projected_authored = original;
     for &(id, _, bought) in &selected {
@@ -6724,7 +6748,7 @@ fn run_duplicate_saved_squad(
         formation: Some(NativeSavedSquadFormation {
             translation, seek_clear_deployment: true, ..NativeSavedSquadFormation::authored()
         }),
-        placements: Some(placements),
+        placements,
     };
     preflight_native_fleet_edit_with_squads_and_tactics(
         &catalog, root, &progress, side, &projected_purchases,
@@ -6739,14 +6763,18 @@ fn run_duplicate_saved_squad(
     let authored = selected.iter().filter_map(|&(id, kind, bought)|
         (!bought).then_some((id, kind))).collect::<Vec<_>>();
     let copied_slots = copied_tactics.placements.as_ref().map_or(0, Vec::len);
-    catalog.duplicate_saved_squad(
+    let preflight_wall_seconds = started.elapsed().as_secs_f64();
+    catalog.create_populated_saved_squad(
         &progress, output_root, created, &purchased_ids, &authored, copied_tactics,
     )?;
     println!("{}", json!({
-        "kind": "native_campaign_saved_squad_duplicated",
+        "kind": if requested.is_some() { "native_campaign_saved_squad_formed" }
+            else { "native_campaign_saved_squad_duplicated" },
         "campaign_id": catalog.campaign_id, "side": side,
         "template_saved_squad_id": template_id, "saved_squad_id": new_id,
         "assigned_reserve_ships": selected.len(), "copied_formation_slots": copied_slots,
+        "fleet_ship_ids": selected.iter().map(|hull| hull.0).collect::<Vec<_>>(),
+        "preflight_wall_seconds": preflight_wall_seconds,
         "cost_tsv": 0,
     }));
     Ok(())
@@ -12862,8 +12890,8 @@ fn run_campaign_game_menu(
                 continue;
             }
             NativeBattleMenuAction::DuplicateSquad { side, template_saved_squad_id } => {
-                let result = run_duplicate_saved_squad(
-                    &catalog_path, output_root, side, template_saved_squad_id,
+                let result = create_populated_campaign_squad(
+                    &catalog_path, output_root, side, template_saved_squad_id, None,
                 );
                 progress = catalog.load_progress(output_root)?;
                 launch_failed = result.is_err();

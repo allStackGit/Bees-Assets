@@ -2139,11 +2139,11 @@ impl BattleCatalog {
         Ok(squad)
     }
 
-    /// Copy a source-authored squad and its actual reserved FleetShips in
-    /// one durable publication, including the effective player tactics.
+    /// Save a new squad, its assigned reserve ships and the associated
+    /// player tactics together, for both formation and duplication.
     /// Future edits use the same ordered career stream, so subsequent
     /// transfers and renames cannot replay before this new squad exists.
-    pub fn duplicate_saved_squad(
+    pub fn create_populated_saved_squad(
         &self, progress: &CampaignProgress<'_>, output: &Path,
         squad: NativeCreatedSquad, purchased_ids: &[i64],
         authored: &[(i64, u8)], tactics: NativeSavedSquadTactics,
