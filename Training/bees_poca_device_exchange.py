@@ -79,3 +79,21 @@ class DeviceExchange:
                         original.grad = part
                     else:
                         original.grad.add_(part)
+
+
+def secondary_row_count(groupmate_counts, share):
+    """Choose a contiguous suffix by estimated encoding work, not row count.
+
+    Each focal row and each actual group observation needs encoding. Keep
+    shuffled order and retain at least one row on each device. The controller
+    measures the resulting policy's complete optimizer throughput.
+    """
+    import numpy as np
+
+    counts = np.asarray(groupmate_counts, dtype=np.int64)
+    if counts.ndim != 1 or counts.size < 2 or not 0 < share < 100:
+        return 0
+    work = 1 + np.maximum(counts, 0)
+    cumulative = np.cumsum(work[::-1], dtype=np.int64)[:-1]
+    target = float(work.sum()) * share / 100.0
+    return int(np.argmin(np.abs(cumulative-target))) + 1
