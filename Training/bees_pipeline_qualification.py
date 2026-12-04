@@ -801,6 +801,7 @@ def adaptive_lifecycle(job, seconds):
         "bees_elastic_wan_zero_local.py", "bees_wan_broker_process.py",
         "bees_mlagents_ppo_compat.py", "bees_hub_live_metrics.py",
         "bees_capacity_search.py", "bees_poca_device_exchange.py",
+        "bees_runtime_capacity.py", "bees_wan_transport.py",
     ):
         if sha256_file(source/name) != sha256_file(runtime/name):
             raise RuntimeError("Qualification runtime differs from current source: " + name)
