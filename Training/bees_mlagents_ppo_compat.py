@@ -6153,8 +6153,17 @@ def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, 
         with torch.cuda.stream(stream):
             outputs = execute(live)
         # This is the real minibatch backward, not an extra optimizer
-        # step. Synchronize once so no side-stream allocation escapes.
-        stream.synchronize()
+        # step. Order the consumer and transfer allocator ownership just
+        # as in the single-device graph warmup. A producer synchronization
+        # alone does not protect its gradients from reuse while Adam or
+        # secondary gradient packing is still reading them.
+        consumer = torch.cuda.current_stream(device)
+        consumer.wait_stream(stream)
+        for parameter in parameters:
+            if parameter.grad is not None:
+                parameter.grad.record_stream(consumer)
+        for output in outputs:
+            output.record_stream(consumer)
         state["stream"] = stream
         state["warm_active"] = tuple(id(p) for p in parameters if p.grad is not None)
         _POCA_TIMING_STATE.graph_warmups = int(
