@@ -631,7 +631,7 @@ class EventProgress:
                            "gpu_group_cache_bytes","peak_workspace_bytes","gpu_cache_reserve_bytes"):
                 value=ppo.get(source)
                 if type(value) is int and 0<=value<=2**50:
-                    metrics["ppo_"+source]={"value":value,"unit":"bytes"}
+                    metrics["ppo_"+source]={"value":value,"unit":"count"}
             if ppo["update_seconds"]>0:
                 metrics["ppo_minibatches_per_second"]={
                     "value":ppo["minibatches"]/ppo["update_seconds"],"unit":"rate"}
