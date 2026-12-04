@@ -225,11 +225,13 @@ if _PACKED_ATTENTION_TRITON:
             from bees_circular_aim import MAX_CONCENTRATION
             rows,slots = concentration.shape
             loc,rho = concentration.new_empty((rows,slots)),concentration.new_empty((rows,slots))
+            block = 32 if rows*slots<4096 else 64 if rows*slots<16384 else 128
+            warps = max(1,block//32)
             with torch.cuda.device(direction.device):
-                _circular_parameters[(triton.cdiv(rows*slots,256),)](
+                _circular_parameters[(triton.cdiv(rows*slots,block),)](
                     direction,concentration,loc,rho,loc,rho,direction,concentration,
                     rows,*direction.stride(),*concentration.stride(),slots,1.0/math.pi,
-                    MAX_CONCENTRATION,False,256,num_warps=4,enable_fp_fusion=False)
+                    MAX_CONCENTRATION,False,block,num_warps=warps,enable_fp_fusion=False)
             ctx.save_for_backward(direction,concentration)
             return loc,rho
 
@@ -239,11 +241,13 @@ if _PACKED_ATTENTION_TRITON:
             direction,concentration = ctx.saved_tensors
             rows,slots = concentration.shape
             dd,dc = direction.new_empty(direction.shape),concentration.new_empty(concentration.shape)
+            block = 32 if rows*slots<4096 else 64 if rows*slots<16384 else 128
+            warps = max(1,block//32)
             with torch.cuda.device(direction.device):
-                _circular_parameters[(triton.cdiv(rows*slots,256),)](
+                _circular_parameters[(triton.cdiv(rows*slots,block),)](
                     direction,concentration,dloc,drho,dloc.contiguous(),drho.contiguous(),dd,dc,
                     rows,*direction.stride(),*concentration.stride(),slots,1.0/math.pi,
-                    MAX_CONCENTRATION,True,256,num_warps=4,enable_fp_fusion=False)
+                    MAX_CONCENTRATION,True,block,num_warps=warps,enable_fp_fusion=False)
             return dd,dc
 
     @triton.jit(do_not_specialize=["ROWS"])
@@ -329,24 +333,24 @@ if _PACKED_ATTENTION_TRITON:
                                  WIDTH: tl.constexpr, X0: tl.constexpr, X1: tl.constexpr,
                                  FIRST_END: tl.constexpr, SECOND_END: tl.constexpr,
                                  SECOND_SKIP: tl.constexpr, THIRD_SKIP: tl.constexpr,
-                                 COMPACT: tl.constexpr, BLOCK: tl.constexpr):
-        i = tl.program_id(0)*BLOCK + tl.arange(0,BLOCK)
-        row, col = i//WIDTH, i%WIDTH
-        valid = row<ROWS
+                                 COMPACT: tl.constexpr, R: tl.constexpr,F: tl.constexpr):
+        row = tl.program_id(0)*R + tl.arange(0,R)
+        col = tl.program_id(1)*F + tl.arange(0,F)
+        valid = (row[:,None]<ROWS)&(col[None,:]<WIDTH)
         # The fixed ranges are three contiguous spans: self/capability,
         # objective through episode progress, and the reserved tail.
         feature = tl.where(col<FIRST_END,col,
                            tl.where(col<SECOND_END,col+SECOND_SKIP,col+THIRD_SKIP))
         xcol = col if COMPACT else feature
-        x = tl.load(X+row*X0+xcol*X1,valid,0.0)
-        mean = tl.load(Mean+feature)
-        variance = tl.load(Variance+feature)
+        x = tl.load(X+row[:,None]*X0+xcol[None,:]*X1,valid,0.0)
+        mean = tl.load(Mean+feature,col<WIDTH,0.0)
+        variance = tl.load(Variance+feature,col<WIDTH,1.0)
         steps = tl.load(Steps).to(tl.float32)
         divisor = tl.sqrt(variance/steps)
-        value = (x-mean)/divisor
+        value = (x-mean[None,:])/divisor[None,:]
         # Comparisons preserve a NaN rather than replacing it with a bound.
         clamped = tl.where(value<-5.0,-5.0,tl.where(value>5.0,5.0,value))
-        tl.store(Out+i,clamped,valid)
+        tl.store(Out+row[:,None]*WIDTH+col[None,:],clamped,valid)
 
     @triton.jit(do_not_specialize=["ROWS"])
     def _layernorm_silu_forward(X, W, B, Y, Mean, Rstd, ROWS,
@@ -608,14 +612,10 @@ if _PACKED_ATTENTION_TRITON:
             return dx,dw1,db1,dw2,db2
 
     @triton.jit
-    def _packed_attention_forward(
-        X, Q, K, Presence, Offsets, Out, Weights, Unclamped,
-        WIDTH: tl.constexpr, ATTENTION: tl.constexpr, Q_STRIDE: tl.constexpr,
-        INV_SCALE: tl.constexpr, S: tl.constexpr, F: tl.constexpr, A: tl.constexpr,
-    ):
-        row = tl.program_id(0)
-        start = tl.load(Offsets + row)
-        end = tl.load(Offsets + row + 1)
+    def _packed_attention_forward_tile(
+        X,Q,K,Presence,Out,Weights,Unclamped,row,start,end,
+        WIDTH:tl.constexpr,ATTENTION:tl.constexpr,Q_STRIDE:tl.constexpr,
+        INV_SCALE:tl.constexpr,S:tl.constexpr,F:tl.constexpr,A:tl.constexpr):
         i = start + tl.arange(0, S)
         a = tl.arange(0, A)
         f = tl.arange(0, F)
@@ -641,6 +641,66 @@ if _PACKED_ATTENTION_TRITON:
         tl.store(Weights + i, e / d, valid)
         tl.store(Unclamped + row, (denominator >= 1.0e-6).to(tl.float32))
 
+    @triton.jit
+    def _packed_attention_forward(
+        X, Q, K, Presence, Offsets, Out, Weights, Unclamped,
+        WIDTH: tl.constexpr, ATTENTION: tl.constexpr, Q_STRIDE: tl.constexpr,
+        INV_SCALE: tl.constexpr, S: tl.constexpr, F: tl.constexpr, A: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        start = tl.load(Offsets + row)
+        end = tl.load(Offsets + row + 1)
+        if end == start:
+            f = tl.arange(0,F)
+            tl.store(Out+row*WIDTH+f,0.0,f<WIDTH)
+            tl.store(Unclamped+row,0.0)
+        else:
+            if S > 1 and end-start <= 1:
+                _packed_attention_forward_tile(X,Q,K,Presence,Out,Weights,Unclamped,row,start,end,WIDTH,ATTENTION,Q_STRIDE,INV_SCALE,1,F,A)
+            elif S > 2 and end-start <= 2:
+                _packed_attention_forward_tile(X,Q,K,Presence,Out,Weights,Unclamped,row,start,end,WIDTH,ATTENTION,Q_STRIDE,INV_SCALE,2,F,A)
+            elif S > 4 and end-start <= 4:
+                _packed_attention_forward_tile(X,Q,K,Presence,Out,Weights,Unclamped,row,start,end,WIDTH,ATTENTION,Q_STRIDE,INV_SCALE,4,F,A)
+            elif S > 8 and end-start <= 8:
+                _packed_attention_forward_tile(X,Q,K,Presence,Out,Weights,Unclamped,row,start,end,WIDTH,ATTENTION,Q_STRIDE,INV_SCALE,8,F,A)
+            elif S > 16 and end-start <= 16:
+                _packed_attention_forward_tile(X,Q,K,Presence,Out,Weights,Unclamped,row,start,end,WIDTH,ATTENTION,Q_STRIDE,INV_SCALE,16,F,A)
+            elif S > 32 and end-start <= 32:
+                _packed_attention_forward_tile(X,Q,K,Presence,Out,Weights,Unclamped,row,start,end,WIDTH,ATTENTION,Q_STRIDE,INV_SCALE,32,F,A)
+            else:
+                _packed_attention_forward_tile(X,Q,K,Presence,Out,Weights,Unclamped,row,start,end,WIDTH,ATTENTION,Q_STRIDE,INV_SCALE,S,F,A)
+
+    @triton.jit
+    def _packed_attention_backward_tile(
+        X,Q,K,Out,Weights,Unclamped,Grad,DX,DQ,DK,row,start,end,
+        WIDTH:tl.constexpr,ATTENTION:tl.constexpr,Q_STRIDE:tl.constexpr,
+        INV_SCALE:tl.constexpr,S:tl.constexpr,F:tl.constexpr,A:tl.constexpr):
+        i = start + tl.arange(0, S)
+        f = tl.arange(0, F)
+        a = tl.arange(0, A)
+        valid = i < end
+        feature = f < WIDTH
+        x = tl.load(X + i[:, None] * WIDTH + f[None, :],
+                    valid[:, None] & feature[None, :], other=0.0)
+        g = tl.load(Grad + row * WIDTH + f, feature, other=0.0)
+        out = tl.load(Out + row * WIDTH + f, feature, other=0.0)
+        unclamped = tl.load(Unclamped + row)
+        w = tl.load(Weights + i, valid, other=0.0)
+        # The maximum is detached; the denominator contributes a gradient
+        # only when its clamp is inactive.
+        correction = tl.sum(g * out, 0) * unclamped
+        ds = w * (tl.sum(x * g[None, :], 1) - correction) * INV_SCALE
+        ds = tl.where(valid, ds, 0.0)
+        tl.store(DX + i[:, None] * WIDTH + f[None, :],
+                 w[:, None] * g[None, :], valid[:, None] & feature[None, :])
+        q = tl.load(Q + row * Q_STRIDE + a, a < ATTENTION, other=0.0)
+        k = tl.load(K + i[:, None] * ATTENTION + a[None, :],
+                    valid[:, None] & (a[None, :] < ATTENTION), other=0.0)
+        tl.store(DQ + row * ATTENTION + a,
+                 tl.sum(k * ds[:, None], 0), a < ATTENTION)
+        tl.store(DK + i[:, None] * ATTENTION + a[None, :],
+                 q[None, :] * ds[:, None], valid[:, None] & (a[None, :] < ATTENTION))
+
     @triton.jit(do_not_specialize=["CAPACITY","ROWS"])
     def _packed_attention_backward(
         X, Q, K, Offsets, Out, Weights, Unclamped, Grad, DX, DQ, DK,
@@ -653,31 +713,24 @@ if _PACKED_ATTENTION_TRITON:
         if PAD_GROUPS == 0 or row < rows:
             start = tl.load(Offsets + row)
             end = tl.load(Offsets + row + 1)
-            i = start + tl.arange(0, S)
-            f = tl.arange(0, F)
-            a = tl.arange(0, A)
-            valid = i < end
-            feature = f < WIDTH
-            x = tl.load(X + i[:, None] * WIDTH + f[None, :],
-                        valid[:, None] & feature[None, :], other=0.0)
-            g = tl.load(Grad + row * WIDTH + f, feature, other=0.0)
-            out = tl.load(Out + row * WIDTH + f, feature, other=0.0)
-            unclamped = tl.load(Unclamped + row)
-            w = tl.load(Weights + i, valid, other=0.0)
-            # The maximum is detached; the denominator contributes a gradient
-            # only when its clamp is inactive.
-            correction = tl.sum(g * out, 0) * unclamped
-            ds = w * (tl.sum(x * g[None, :], 1) - correction) * INV_SCALE
-            ds = tl.where(valid, ds, 0.0)
-            tl.store(DX + i[:, None] * WIDTH + f[None, :],
-                     w[:, None] * g[None, :], valid[:, None] & feature[None, :])
-            q = tl.load(Q + row * Q_STRIDE + a, a < ATTENTION, other=0.0)
-            k = tl.load(K + i[:, None] * ATTENTION + a[None, :],
-                        valid[:, None] & (a[None, :] < ATTENTION), other=0.0)
-            tl.store(DQ + row * ATTENTION + a,
-                     tl.sum(k * ds[:, None], 0), a < ATTENTION)
-            tl.store(DK + i[:, None] * ATTENTION + a[None, :],
-                     q[None, :] * ds[:, None], valid[:, None] & (a[None, :] < ATTENTION))
+            if end == start:
+                a = tl.arange(0,A)
+                tl.store(DQ+row*ATTENTION+a,0.0,a<ATTENTION)
+            else:
+                if S > 1 and end-start <= 1:
+                    _packed_attention_backward_tile(X,Q,K,Out,Weights,Unclamped,Grad,DX,DQ,DK,row,start,end,WIDTH,ATTENTION,Q_STRIDE,INV_SCALE,1,F,A)
+                elif S > 2 and end-start <= 2:
+                    _packed_attention_backward_tile(X,Q,K,Out,Weights,Unclamped,Grad,DX,DQ,DK,row,start,end,WIDTH,ATTENTION,Q_STRIDE,INV_SCALE,2,F,A)
+                elif S > 4 and end-start <= 4:
+                    _packed_attention_backward_tile(X,Q,K,Out,Weights,Unclamped,Grad,DX,DQ,DK,row,start,end,WIDTH,ATTENTION,Q_STRIDE,INV_SCALE,4,F,A)
+                elif S > 8 and end-start <= 8:
+                    _packed_attention_backward_tile(X,Q,K,Out,Weights,Unclamped,Grad,DX,DQ,DK,row,start,end,WIDTH,ATTENTION,Q_STRIDE,INV_SCALE,8,F,A)
+                elif S > 16 and end-start <= 16:
+                    _packed_attention_backward_tile(X,Q,K,Out,Weights,Unclamped,Grad,DX,DQ,DK,row,start,end,WIDTH,ATTENTION,Q_STRIDE,INV_SCALE,16,F,A)
+                elif S > 32 and end-start <= 32:
+                    _packed_attention_backward_tile(X,Q,K,Out,Weights,Unclamped,Grad,DX,DQ,DK,row,start,end,WIDTH,ATTENTION,Q_STRIDE,INV_SCALE,32,F,A)
+                else:
+                    _packed_attention_backward_tile(X,Q,K,Out,Weights,Unclamped,Grad,DX,DQ,DK,row,start,end,WIDTH,ATTENTION,Q_STRIDE,INV_SCALE,S,F,A)
         else:
             # CSR offsets exclude the finite graph sentinels. Their key and
             # entity gradients must be zero, not uninitialized. A handful
@@ -1816,12 +1869,12 @@ class BeesStructuredObservationEncoder(nn.Module):
             second_end = first_end + OBJECTIVE_SIZE + NAVIGATION_SIZE + EXPLORATION_SIZE + 1
             normalized = values.new_empty((values.shape[0],width))
             with torch.cuda.device(values.device):
-                _fixed_normalize_forward[(triton.cdiv(normalized.numel(),256),)](
+                _fixed_normalize_forward[(triton.cdiv(values.shape[0],8),triton.cdiv(width,128))](
                     values,normalizer.running_mean,normalizer.running_variance,
                     normalizer.normalization_steps,normalized,values.shape[0],
                     width,*values.stride(),first_end,second_end,
                     OBJECTIVE_START-first_end,RESERVED_START-second_end,
-                    compact is not None,256,num_warps=4,enable_fp_fusion=False)
+                    compact is not None,8,128,num_warps=4,enable_fp_fusion=False)
             record_kernel_dispatch("fused_fixed_normalize",values.device)
             return torch.split(normalized,sizes,dim=1)
 
