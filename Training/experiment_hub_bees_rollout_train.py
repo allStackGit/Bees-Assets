@@ -319,7 +319,11 @@ def main(argv=None) -> int:
         target = root / "actor-env-target"
         with target.open("x", encoding="ascii") as stream:
             stream.write(str(job["envs"]) + "\n")
+        process_target = root / "actor-process-target"
+        with process_target.open("x", encoding="ascii") as stream:
+            stream.write(str(job.get("actor_processes", 1)) + "\n")
         os.environ.update({
+            "BEES_REMOTE_PROCESS_TARGET_FILE": str(process_target),
             "BEES_TRAINING_WORKER_ENVS_FILE": str(target),
             "BEES_REMOTE_ADAPT_RAM_MB": str(job["ram_quota_mb"]),
             "BEES_ACTOR_CPU_BUDGET": str(job["cpu_quota"]),
@@ -357,7 +361,9 @@ def main(argv=None) -> int:
                     report = json.loads(throughput_file.read_text(encoding="utf-8"))
                     sample = report.get("measured_supply_profile")
                     if (isinstance(sample, dict)
-                            and sample.get("processes") == job.get("actor_processes", 1)
+                            and (type(sample.get("processes")) is int and
+                                 1 <= sample["processes"] <= min(8, job["cpu_quota"])
+                                 if adaptive else sample.get("processes") == job.get("actor_processes", 1))
                             and (measured_supply is None or
                                  sample.get("consumed_steps_per_second", 0) >
                                  measured_supply["consumed_steps_per_second"])):

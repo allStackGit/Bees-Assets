@@ -7676,7 +7676,9 @@ class ExperimentHub {
                         seconds=read('seconds'),rate=read('consumed_steps_per_second'),
                         memory=read('peak_memory_bytes');
                     if(!Number.isSafeInteger(processes)||processes<1||processes>8||
-                        processes!==(job.frozen_parameters.actor_processes??1)||
+                        (job.frozen_parameters.auto_envs===true?
+                            processes>Math.min(8,job.resources.cpus):
+                            processes!==(job.frozen_parameters.actor_processes??1))||
                         !Number.isSafeInteger(envs)||envs<processes||envs>MAX_NATIVE_REMOTE_ENVS||
                         !Number.isFinite(seconds)||seconds<120||
                         !Number.isFinite(rate)||rate<=0||

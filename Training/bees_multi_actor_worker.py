@@ -149,6 +149,9 @@ def run_group(args: Any) -> int:
     total_target_value = os.environ.get(session_module.WORKER_ENVS_TARGET_ENV, "").strip()
     parent_metrics_value = os.environ.get(worker.THROUGHPUT_METRICS_ENV, "").strip()
     parent_metrics = Path(parent_metrics_value).expanduser().resolve() if parent_metrics_value else None
+    process_target_value = os.environ.get("BEES_REMOTE_PROCESS_TARGET_FILE", "").strip()
+    process_target = Path(process_target_value) if process_target_value else None
+    dynamic = process_target is not None
 
     children: list[dict[str, Any]] = []
     inference_owner = None
@@ -163,7 +166,78 @@ def run_group(args: Any) -> int:
     inherited=os.environ.get("BEES_ACTOR_CPU_BUDGET")
     if inherited is not None:
         available_cpus=min(available_cpus,max(1,int(inherited)))
-    torch_threads_per_actor = max(1, available_cpus // args.actors)
+    maximum_actors = max(args.actors, min(8, available_cpus, args.env_capacity))
+    revision = 0
+    transition = None
+    port_reservations = {}
+    port_by_index = {0: args.local_base_port}
+    counter_totals = {}
+    counter_fields = (
+        "accepted_steps_total", "accepted_trajectories_total", "staged_steps_total",
+        "learner_consumed_steps_total", "accepted_upload_requests_total",
+        "coalesced_upload_batches_total", "network_sent_bytes_total", "network_received_bytes_total",
+        "prefetched_policy_activations_total", "raw_upload_requests_total",
+        "compressed_upload_requests_total", "upload_serialized_bytes_total", "upload_wire_bytes_total",
+    )
+
+    def observe_counters(child, value):
+        previous = child["counters"]
+        for field in counter_fields:
+            number = value.get(field)
+            if type(number) is int and number >= 0:
+                before = previous.get(field, 0)
+                counter_totals[field] = counter_totals.get(field, 0) + (number-before if number>=before else number)
+                previous[field] = number
+
+    def cpu_budget(index, count):
+        return max(1, available_cpus//count + (index<available_cpus%count))
+
+    def allocation(index, count, paused):
+        return {"revision": revision, "group_size": count, "paused": paused,
+                "env_limit": partition_environments(args.env_capacity, count, args.env_capacity)[index],
+                "cpus": cpu_budget(index, count)}
+
+    def publish_layout(count, paused):
+        nonlocal revision
+        revision += 1
+        for child in children:
+            value = allocation(child["index"], count, paused)
+            atomic_write_text(child["allocation_file"], json.dumps(value)+"\n", encoding="ascii")
+            child["allocation"] = value
+
+    def is_running(h):
+        return (isinstance(h, dict) and h.get("state") == "ready"
+                and h.get("details", {}).get("phase") == "running"
+                and isinstance(h.get("details", {}).get("progress_unix_seconds"), (int, float)))
+
+    def allocation_applied(child, value):
+        a = child["allocation"]
+        return (value.get("allocation_revision") == a["revision"]
+                and value.get("resize_in_progress") is False
+                and type(value.get("env_count")) is int and 1 <= value["env_count"] <= a["env_limit"]
+                and type(value.get("local_env_count")) is int and 1 <= value["local_env_count"] <= a["env_limit"]
+                and type(value.get("inference_threads")) is int and value["inference_threads"] <= a["cpus"]
+                and type(value.get("active_upload_workers")) is int and value["active_upload_workers"] <= a["cpus"]
+                and type(value.get("upload_inflight_requests")) is int
+                and value["upload_inflight_requests"] <= value["active_upload_workers"])
+
+    def request_retirement(child):
+        atomic_write_text(child["stop_file"], "stop\n", encoding="ascii")
+        child["retire_deadline"] = time.monotonic()+35
+
+    def retirement_complete(child):
+        process = child["process"]
+        if process.poll() is not None:
+            observe_counters(child, _read_json(child["metrics_file"]))
+            return True
+        if time.monotonic() >= child["retire_deadline"]:
+            if child.get("terminate_sent"):
+                process.kill()
+            else:
+                process.terminate()
+                child["terminate_sent"] = True
+            child["retire_deadline"] = time.monotonic()+5
+        return False
     try:
         state_directory = tempfile.TemporaryDirectory(prefix="bees-wan-actors-")
         state_root = Path(state_directory.name)
@@ -199,21 +273,31 @@ def run_group(args: Any) -> int:
                 if stop.wait(0.1) or (managed_stop and Path(managed_stop).is_file()):
                     return 0
 
-        target_paths: list[Path] = []
-        base_port = args.local_base_port
-        for index, envs in enumerate(allocations):
+        def launch(index, count, envs, paused=False):
+            if dynamic:
+                if index not in port_by_index:
+                    from bees_unity_port_reservation import reserve_base_port
+                    port, reservation = reserve_base_port(process_target.parent, f"{args.actor_key}:{index}", args.env_capacity)
+                    port_by_index[index] = port
+                    port_reservations[index] = reservation
+                base_port = port_by_index[index]
+                physical_capacity = args.env_capacity
+            else:
+                base_port = args.local_base_port + sum(capacities[:index])
+                physical_capacity = capacities[index]
+            child_root = Path(tempfile.mkdtemp(prefix=f"actor-{index}-", dir=state_root))
             actor_key = (args.actor_key if index == 0 else hashlib.sha256(
                 f"{args.actor_key}:actor:{index}".encode("utf-8")
             ).hexdigest()[:32])
             child_env = os.environ.copy()
-            child_cpus = max(1, available_cpus//args.actors + (index<available_cpus%args.actors))
+            child_cpus = cpu_budget(index, count)
             child_env["BEES_ACTOR_CPU_BUDGET"] = str(child_cpus)
             if child_env.get("BEES_REMOTE_ADAPT_RAM_MB"):
                 # Siblings share the same lease and cannot independently
                 # perform local supply searches against changing contention.
                 child_env["BEES_REMOTE_GROUP_ADAPT"] = "1"
                 child_env["BEES_REMOTE_SUPPLY_GROUP"] = str(args.actor_key)
-                child_env["BEES_REMOTE_GROUP_SIZE"] = str(args.actors)
+                child_env["BEES_REMOTE_GROUP_SIZE"] = str(count)
             if shared_gpu:
                 child_env.update({
                     worker.LOCAL_INFERENCE_ENV: str(inference_directory),
@@ -227,26 +311,30 @@ def run_group(args: Any) -> int:
                     child_env["OMP_NUM_THREADS"] = str(args.torch_threads)
                     child_env["MKL_NUM_THREADS"] = str(args.torch_threads)
                 else:
-                    child_env.setdefault("OMP_NUM_THREADS", str(torch_threads_per_actor))
-                    child_env.setdefault("MKL_NUM_THREADS", str(torch_threads_per_actor))
-            health_file = state_root / f"health-{index}.json"
+                    child_env.setdefault("OMP_NUM_THREADS", str(child_cpus))
+                    child_env.setdefault("MKL_NUM_THREADS", str(child_cpus))
+            health_file = child_root / "health.json"
             health_token = configure_child_health(child_env, health_file)
-            metrics_file = state_root / f"throughput-{index}.json"
+            metrics_file = child_root / "throughput.json"
             child_env[worker.THROUGHPUT_METRICS_ENV] = str(metrics_file)
-            target_file = state_root / f"env-target-{index}.txt"
+            target_file = child_root / "env-target.txt"
             atomic_write_text(target_file, f"{envs}\n", encoding="ascii")
-            target_paths.append(target_file)
+            allocation_file = child_root / "allocation.json"
+            value = allocation(index, count, paused) if dynamic else None
+            if dynamic:
+                atomic_write_text(allocation_file, json.dumps(value)+"\n", encoding="ascii")
+                child_env[session_module.MANAGED_ALLOCATION_ENV] = str(allocation_file)
             child_env[session_module.WORKER_ENVS_TARGET_ENV] = str(target_file)
             # Private per-child stop files permit independent graceful
             # retirement on Windows as well as POSIX. The supervisor owns
             # parent stop propagation and escalation.
-            stop_file = state_root / f"stop-{index}.txt"
+            stop_file = child_root / "stop.txt"
             child_env["BEES_TRAINING_STOP_FILE"] = str(stop_file)
             command = [
                 sys.executable, "-u", str(Path(__file__).resolve().with_name(
                     "bees_elastic_wan_actor_worker.py")),
                 "--actor-key", actor_key, "--actors", "1",
-                "--envs", str(envs), "--env-capacity", str(capacities[index]),
+                "--envs", str(envs), "--env-capacity", str(physical_capacity),
                 "--local-base-port", str(base_port),
                 "--broker-host", args.broker_host,
                 "--broker-port", str(args.broker_port),
@@ -254,7 +342,7 @@ def run_group(args: Any) -> int:
                 "--auth-token-file", str(args.auth_token_file),
                 "--torch-device", "cpu" if shared_gpu else args.torch_device,
                 "--upload-queue", str(args.upload_queue),
-                "--upload-workers", str(min(args.upload_workers, child_cpus)),
+                "--upload-workers", str(min(args.upload_workers, available_cpus if dynamic else child_cpus)),
                 "--reconnect-seconds", str(args.reconnect_seconds),
             ]
             if shared_gpu:
@@ -269,59 +357,134 @@ def run_group(args: Any) -> int:
             children.append({
                 "process": process, "health_file": health_file,
                 "health_token": health_token, "metrics_file": metrics_file,
-                "stop_file": stop_file,
+                "stop_file": stop_file, "target_file": target_file,
+                "allocation_file": allocation_file, "allocation": value,
+                "index": index, "initial_envs": envs, "counters": {},
             })
             print(
-                f"[Bees WAN multi] actor={index + 1}/{args.actors} "
+                f"[Bees WAN multi] actor={index + 1}/{count} "
                 f"envs={envs} base_port={base_port} "
                 f"key={actor_key[:8]} "
                 f"cpu_threads={child_env.get('OMP_NUM_THREADS', 'default')}", flush=True,
             )
-            base_port += capacities[index]
+
+        for index, envs in enumerate(allocations):
+            launch(index, args.actors, envs)
 
         while not stop.wait(1.0):
             if managed_stop and Path(managed_stop).is_file():
                 break
             if inference_owner is not None and inference_owner.poll() is not None:
                 raise RuntimeError("Shared remote GPU inference owner exited.")
+            health = [read_managed_health(child["health_file"], child["health_token"]) for child in children]
+            values = [_read_json(child["metrics_file"]) for child in children]
+            for child, value in zip(children, values):
+                observe_counters(child, value)
             for index, child in enumerate(children):
                 exit_code = child["process"].poll()
-                if exit_code is not None:
-                    raise RuntimeError(
-                        f"independent actor {index + 1} exited with code {exit_code}"
-                    )
+                expected_exit = (transition is not None and index == len(children)-1
+                                 and transition["phase"] in ("starting", "retiring", "rollback"))
+                if exit_code is not None and not expected_exit:
+                    raise RuntimeError(f"independent actor {index+1} exited with code {exit_code}")
 
-            if total_target_value:
+            if dynamic:
+                count = len(children)
+                now = time.monotonic()
+                if transition is None and all(is_running(h) for h in health) and all(
+                        allocation_applied(c, v) for c, v in zip(children, values)):
+                    try:
+                        requested = int(process_target.read_text(encoding="ascii").strip())
+                    except (OSError, ValueError):
+                        requested = count
+                    if count < requested <= maximum_actors:
+                        # First reduce incumbent logical budgets. Their ports,
+                        # live policy and remaining Unity environments stay owned.
+                        publish_layout(count+1, True)
+                        transition = {"phase": "shrinking-budgets", "original": count,
+                                      "deadline": now+180}
+                    elif 1 <= requested < count:
+                        publish_layout(count, True)
+                        request_retirement(children[-1])
+                        transition = {"phase": "retiring", "original": count}
+
+                if transition is not None:
+                    phase = transition["phase"]
+                    original = transition["original"]
+                    if phase == "shrinking-budgets":
+                        settled = all(allocation_applied(c, v) for c, v in zip(children, values))
+                        if settled:
+                            memory = [v.get("adaptive_memory_bytes") for v in values]
+                            limit = int(os.environ["BEES_REMOTE_ADAPT_RAM_MB"])*1048576
+                            # Admit a one-environment process only with measured
+                            # whole-lease headroom for its interpreter and player.
+                            if all(type(m) is int and m > 0 for m in memory):
+                                used = max(memory)
+                                envs = sum(v["env_count"] for v in values)
+                                reserve = max(512*1048576, 2*used//max(1,envs))
+                                if used+reserve <= 0.75*limit:
+                                    try:
+                                        launch(original, original+1, 1, paused=True)
+                                    except OSError as exc:
+                                        print(f"[Bees WAN multi] expansion unavailable: {exc}", flush=True)
+                                    else:
+                                        transition.update(phase="starting", deadline=now+240)
+                            if transition["phase"] == "shrinking-budgets" and now >= transition["deadline"]:
+                                publish_layout(original, False)
+                                atomic_write_text(process_target, f"{original}\n", encoding="ascii")
+                                transition = None
+                        elif now >= transition["deadline"]:
+                            publish_layout(original, False)
+                            atomic_write_text(process_target, f"{original}\n", encoding="ascii")
+                            transition = None
+                    elif phase == "starting":
+                        candidate = children[-1]
+                        # A broker claim, Unity startup and one actual simulation
+                        # step must complete before treating the new actor as live.
+                        if len(health)==len(children) and is_running(health[-1]) and allocation_applied(candidate, values[-1]):
+                            publish_layout(len(children), False)
+                            transition = None
+                        elif candidate["process"].poll() is not None or now >= transition["deadline"]:
+                            request_retirement(candidate)
+                            transition["phase"] = "rollback"
+                    elif phase in ("retiring", "rollback") and retirement_complete(children[-1]):
+                        children.pop()
+                        publish_layout(len(children), False)
+                        if phase == "rollback":
+                            atomic_write_text(process_target, f"{len(children)}\n", encoding="ascii")
+                        transition = None
+                # Re-read after membership changes; never include a starting
+                # or retiring process in the retained collectors' health.
+                retained = children[:-1] if transition and transition["phase"] in (
+                    "starting", "retiring", "rollback") else children
+                health = [read_managed_health(c["health_file"], c["health_token"]) for c in retained]
+                values = [_read_json(c["metrics_file"]) for c in retained]
+            else:
+                retained = children
+
+            if total_target_value and transition is None:
                 try:
                     raw = Path(total_target_value).read_text(encoding="ascii").strip()
                     desired = int(raw)
                 except (OSError, ValueError):
                     desired = current_target
                 if desired != current_target:
-                    if not args.actors <= desired <= args.env_capacity:
+                    if not len(children) <= desired <= args.env_capacity:
                         print(
                             f"[Bees WAN multi] invalid total env target {desired}; "
-                            f"must be between {args.actors} and {args.env_capacity}; preserving {current_target}.",
+                            f"must be between {len(children)} and {args.env_capacity}; preserving {current_target}.",
                             file=sys.stderr, flush=True,
                         )
                     else:
-                        next_allocations = partition_environments(desired, args.actors, args.env_capacity)
-                        for target_file, envs in zip(target_paths, next_allocations):
-                            atomic_write_text(target_file, f"{envs}\n", encoding="ascii")
+                        next_allocations = partition_environments(desired, len(children), args.env_capacity)
+                        for child, envs in zip(children, next_allocations):
+                            atomic_write_text(child["target_file"], f"{envs}\n", encoding="ascii")
                         print(
                             f"[Bees WAN multi] live env target {current_target}->{desired} "
                             f"per_actor={next_allocations}", flush=True,
                         )
                         current_target = desired
 
-            health = [read_managed_health(child["health_file"], child["health_token"])
-                      for child in children]
-            all_running = all(
-                isinstance(h, dict) and h.get("state") == "ready"
-                and h.get("details", {}).get("phase") == "running"
-                and isinstance(h.get("details", {}).get("progress_unix_seconds"), (int, float))
-                for h in health
-            )
+            all_running = all(is_running(h) for h in health)
             all_ready = all(isinstance(h, dict) and h.get("state") == "ready"
                             for h in health)
             state = "ready" if all_ready else "starting"
@@ -333,10 +496,10 @@ def run_group(args: Any) -> int:
             details: dict[str, Any] = {
                 "component": "elastic-wan-actor", "phase": phase,
                 "phase_started_unix_seconds": phase_started,
-                "env_count": sum(int(h.get("details", {}).get("env_count", allocations[i]))
-                                 if isinstance(h, dict) else allocations[i]
-                                 for i, h in enumerate(health)),
-                "actor_count": args.actors,
+                "env_count": sum(int(h.get("details", {}).get("env_count", c["initial_envs"]))
+                                 if isinstance(h, dict) else c["initial_envs"]
+                                 for h, c in zip(health, retained)),
+                "actor_count": len(retained),
             }
             if all_running:
                 details["progress_unix_seconds"] = min(
@@ -344,10 +507,13 @@ def run_group(args: Any) -> int:
                 )
             write_managed_health(state, details=details)
 
-            values = [_read_json(child["metrics_file"]) for child in children]
-            if all(type(v.get("env_count")) is int and
-                   1 <= v["env_count"] <= limit for v, limit in zip(values, capacities)):
-                aggregated = _sum_metrics(values, args.actors)
+            if values and all(type(v.get("env_count")) is int and
+                   1 <= v["env_count"] <= args.env_capacity for v in values):
+                aggregated = _sum_metrics(values, len(retained))
+                if dynamic:
+                    aggregated.update(counter_totals)
+                    if transition is not None or not all(allocation_applied(c,v) for c,v in zip(retained,values)):
+                        aggregated.pop("measured_supply_profile", None)
                 if parent_metrics is not None:
                     try:
                         atomic_write_text(
@@ -362,7 +528,7 @@ def run_group(args: Any) -> int:
                     rates = [round(float(v.get("accepted_steps_per_sec", 0)), 1)
                              for v in values]
                     print(
-                        f"[Bees WAN multi] actors={args.actors} "
+                        f"[Bees WAN multi] actors={len(retained)} "
                         f"registered_envs={aggregated['env_count']} "
                         f"accepted_steps_per_sec={sum(rates):.1f} "
                         f"per_actor={rates} "
@@ -405,6 +571,8 @@ def run_group(args: Any) -> int:
                     inference_owner.kill()
                     inference_owner.wait(timeout=10)
         finally:
+            for reservation in port_reservations.values():
+                reservation.close()
             if state_directory is not None:
                 state_directory.cleanup()
             signal.signal(signal.SIGINT, previous_int)

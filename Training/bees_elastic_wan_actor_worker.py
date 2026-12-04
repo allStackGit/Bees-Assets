@@ -670,7 +670,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not env_path.is_file():
         print(f"error: Unity training executable does not exist: {env_path}", file=sys.stderr)
         return 2
-    if args.actors > 1:
+    if args.actors > 1 or (os.environ.get("BEES_REMOTE_PROCESS_TARGET_FILE")
+            and not os.environ.get("BEES_REMOTE_GROUP_ADAPT")):
         from bees_multi_actor_worker import run_group
         return run_group(args)
 
@@ -748,6 +749,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     raise RuntimeError("Elastic WAN session is missing session_id")
                 _validate_session_release_identity(raw_session, release_identity)
                 startup_health.set_phase("claiming-session")
+                allocation_path = os.environ.get(elastic_session.MANAGED_ALLOCATION_ENV)
+                if allocation_path:
+                    allocation = elastic_session.read_managed_allocation(Path(allocation_path), args.env_capacity)
+                    if allocation is None:
+                        raise RuntimeError("Managed actor allocation unavailable during reconnect.")
+                    session_env_count = min(session_env_count, allocation["env_limit"])
+                    client.env_count = session_env_count
                 actor_id = client.claim(session_id)
                 if raw_session.get("explicit_actor_retirement") is True:
                     retirement_session = session_id

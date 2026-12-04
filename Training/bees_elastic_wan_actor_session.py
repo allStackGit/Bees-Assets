@@ -20,6 +20,22 @@ MAX_DYNAMIC_ENVS = 64
 WORKER_CLOSE_SECONDS = 10.0
 
 
+def read_managed_allocation(path, max_envs):
+    try:
+        value = json.loads(path.read_text(encoding="ascii"))
+    except OSError:
+        return None
+    if (not isinstance(value, dict)
+            or set(value) != {"revision", "env_limit", "cpus", "group_size", "paused"}
+            or type(value["revision"]) is not int or value["revision"] < 0
+            or type(value["env_limit"]) is not int or not 1 <= value["env_limit"] <= max_envs
+            or type(value["cpus"]) is not int or value["cpus"] < 1
+            or type(value["group_size"]) is not int or not 1 <= value["group_size"] <= 8
+            or type(value["paused"]) is not bool):
+        raise ValueError("Invalid managed actor allocation.")
+    return value
+
+
 class ElasticActorSession(worker.ActorSession):
     """Legacy WAN actor session plus topology-aware rollout-horizon adjustment.
 
@@ -103,22 +119,12 @@ class ElasticActorSession(worker.ActorSession):
 
     @property
     def _allocation_upload_limit(self):
+        if self._allocation is None:
+            return self.upload_workers
         return min(self.upload_workers, self._effective_actor_cpus or self.upload_workers)
 
     def _read_managed_allocation(self):
-        try:
-            value = json.loads(self._allocation_path.read_text(encoding="ascii"))
-        except OSError:
-            return None
-        if (not isinstance(value, dict)
-                or set(value) != {"revision", "env_limit", "cpus", "group_size", "paused"}
-                or type(value["revision"]) is not int or value["revision"] < 0
-                or type(value["env_limit"]) is not int or not 1 <= value["env_limit"] <= self.max_envs
-                or type(value["cpus"]) is not int or value["cpus"] < 1
-                or type(value["group_size"]) is not int or not 1 <= value["group_size"] <= 8
-                or type(value["paused"]) is not bool):
-            raise ValueError("Invalid managed actor allocation.")
-        return value
+        return read_managed_allocation(self._allocation_path, self.max_envs)
 
     def _refresh_managed_allocation(self):
         """Watcher owns allocation changes and resets incompatible trial evidence.
@@ -156,6 +162,8 @@ class ElasticActorSession(worker.ActorSession):
         self._write_throughput_metrics(force=True)
 
     def start(self) -> None:
+        if self._allocation is not None:
+            os.environ["BEES_ACTOR_CPU_BUDGET"] = str(self._allocation["cpus"])
         super().start()
         self.manager._bees_before_worker_restart = self._before_worker_restart
 
