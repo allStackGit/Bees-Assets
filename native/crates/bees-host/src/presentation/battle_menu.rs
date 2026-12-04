@@ -1,6 +1,7 @@
 //! Scenario selection using the same window and bitmap font as play.
 
 use minifb::{Key, KeyRepeat, MouseButton, ScaleMode, Window, WindowOptions};
+use std::collections::HashMap;
 use std::time::Instant;
 use std::path::Path;
 use std::sync::Arc;
@@ -84,6 +85,8 @@ const HEIGHT: usize = 496;
 const LIST_TOP: usize = 118;
 const ROW_HEIGHT: usize = 42;
 const PAGE_SIZE: usize = 7;
+const TACTICS_PREVIEW_X: std::ops::Range<usize> = 545..765;
+const TACTICS_PREVIEW_Y: std::ops::Range<usize> = 49..109;
 const FLEET_RANK_CATEGORIES: [&str; 6] = [
     "Shots fired", "Enemy damage", "Damage received",
     "Kills", "Battle record", "Minerals mined",
@@ -391,7 +394,6 @@ pub struct NativeTacticsMenuRow {
     pub formation: NativeSavedSquadFormation,
     pub fleet_ships: Vec<i64>,
     pub placements: Vec<NativeSavedShipPlacement>,
-    pub formation_preview: Option<NativeTacticsFormationPreview>,
 }
 
 pub struct NativeTacticsFormationPreview {
@@ -435,14 +437,18 @@ impl NativeTacticsFormationPreview {
     }
 }
 
+fn over_tactics_preview((x, y): (f32, f32)) -> bool {
+    TACTICS_PREVIEW_X.contains(&(x as usize)) && TACTICS_PREVIEW_Y.contains(&(y as usize))
+}
+
 fn edit_campaign_formation(
-    window: &mut Window, pixels: &mut [u32], row: &NativeTacticsMenuRow,
-    formation: NativeSavedSquadFormation, placements: &mut Vec<NativeSavedShipPlacement>,
+    window: &mut Window, pixels: &mut [u32], title: &str,
+    preview: &NativeTacticsFormationPreview, formation: NativeSavedSquadFormation,
+    placements: &mut Vec<NativeSavedShipPlacement>,
 ) -> Result<bool, minifb::Error> {
-    let Some(preview) = &row.formation_preview else { return Ok(false) };
     let Some(mut slots) = preview.slots(formation, placements) else { return Ok(false) };
     let originals = slots.iter().map(|slot| slot.offset).collect::<Vec<_>>();
-    if show_formation(window, pixels, &row.title, &mut slots, true, false)? {
+    if show_formation(window, pixels, title, &mut slots, true, false)? {
         for ((ship, slot), before) in preview.ships.iter().zip(slots).zip(originals) {
             let id = ship.fleet_ship_id;
             let delta = [slot.offset[0] - before[0], slot.offset[1] - before[1]];
@@ -802,12 +808,13 @@ pub fn select_battle(
     career_stats: NativeCampaignMenuStats,
     rejected_tactics: Option<(&NativeSavedSquadTactics, &str)>,
     rejected_purchase: Option<&NativeShipyardDraft>,
+    mut load_formations: impl FnMut(i32) -> HashMap<i64, NativeTacticsFormationPreview>,
 ) -> Result<Option<NativeBattleMenuAction>, minifb::Error> {
     select_battle_inner(rows, selected, launch_failed, fleet_rows, squad_rows,
         ranking_rows, squad_ranking_rows, shop_rows, banked_tsv,
         transfer_rows, create_rows, tactics_rows,
         delete_rows, name_rows, codex_types, practice_missions, Some(career_stats), None,
-        rejected_tactics, rejected_purchase)
+        rejected_tactics, rejected_purchase, &mut load_formations)
 }
 
 /// The packaged-game launcher uses the same list renderer without exposing
@@ -822,7 +829,8 @@ pub fn select_library_list(
     title: &str, rows: &[BattleMenuRow<'_>], selected: &mut usize, launch_failed: bool,
 ) -> Result<Option<usize>, minifb::Error> {
     match select_battle_inner(rows, selected, launch_failed,
-        &[], &[], None, None, &[], 0, &[], &[], &[], &[], &[], None, &[], None, Some(title), None, None)? {
+        &[], &[], None, None, &[], 0, &[], &[], &[], &[], &[], None, &[], None, Some(title),
+        None, None, &mut |_| HashMap::new())? {
         Some(NativeBattleMenuAction::Play(index)) => Ok(Some(index)),
         _ => Ok(None),
     }
@@ -1416,6 +1424,7 @@ fn select_battle_inner(
     library_title: Option<&str>,
     rejected_tactics: Option<(&NativeSavedSquadTactics, &str)>,
     rejected_purchase: Option<&NativeShipyardDraft>,
+    load_formations: &mut dyn FnMut(i32) -> HashMap<i64, NativeTacticsFormationPreview>,
 ) -> Result<Option<NativeBattleMenuAction>, minifb::Error> {
     let library_mode = library_title.is_some();
     if rows.is_empty() { return Ok(None); }
@@ -1464,6 +1473,7 @@ fn select_battle_inner(
     // committed Tactics action reaches the saved-squad ledger.
     let mut hex_color_input: Option<String> = None;
     let mut tactic_formation = NativeSavedSquadFormation::authored();
+    let mut formation_previews = HashMap::new();
     let mut preview_state = None::<(usize, NativeSavedSquadFormation, Vec<NativeSavedShipPlacement>)>;
     let mut preview_slots = Vec::<FreeplayFormationSlot>::new();
     let mut tactic_placements = Vec::<NativeSavedShipPlacement>::new();
@@ -2131,12 +2141,18 @@ fn select_battle_inner(
                         tactic_ship_index = 0;
                         placing_ship = false;
                     }
-                    if window.is_key_pressed(Key::G, KeyRepeat::No) &&
-                        edit_campaign_formation(&mut window, &mut pixels, row, tactic_formation, &mut tactic_placements)?
-                    {
-                        mouse_down = window.get_mouse_down(MouseButton::Left);
-                        window.update();
-                        continue;
+                    let previews = formation_previews.entry(row.side)
+                        .or_insert_with(|| load_formations(row.side));
+                    let edit_formation = window.is_key_pressed(Key::G, KeyRepeat::No) ||
+                        click.is_some_and(over_tactics_preview);
+                    if let Some(preview) = previews.get(&row.saved_squad_id).filter(|_| edit_formation) {
+                        if edit_campaign_formation(&mut window, &mut pixels, &row.title,
+                            preview, tactic_formation, &mut tactic_placements)?
+                        {
+                            mouse_down = window.get_mouse_down(MouseButton::Left);
+                            window.update();
+                            continue;
+                        }
                     }
                     if window.is_key_pressed(Key::J, KeyRepeat::No) &&
                         !row.fleet_ships.is_empty() {
@@ -2352,21 +2368,31 @@ fn select_battle_inner(
                 } else { "Formation and saved ship tactics".to_owned() };
                 text::draw_at(&mut pixels, WIDTH, 72, 72,
                     &position_label, 1, MUTED);
-                if preview_state.as_ref().is_none_or(|(index, formation, placements)|
+                if tactic_edit_index != Some(shop_selected) {
+                    preview_slots.clear();
+                    preview_state = None;
+                } else if preview_state.as_ref().is_none_or(|(index, formation, placements)|
                     *index != shop_selected || *formation != tactic_formation ||
                         placements != &tactic_placements)
                 {
                     preview_slots = tactics_rows.get(shop_selected).and_then(|row|
-                        row.formation_preview.as_ref()?.slots(tactic_formation, &tactic_placements))
+                        formation_previews.get(&row.side)?.get(&row.saved_squad_id)?
+                            .slots(tactic_formation, &tactic_placements))
                         .unwrap_or_default();
                     preview_state = Some((shop_selected, tactic_formation, tactic_placements.clone()));
                 }
-                for y in 49..109 {
-                    pixels[y * WIDTH + 545..y * WIDTH + 765].fill(0x142235);
+                let available = !preview_slots.is_empty();
+                let panel_color = if available && pointer.is_some_and(over_tactics_preview) {
+                    0x38698c
+                } else { 0x142235 };
+                for y in TACTICS_PREVIEW_Y {
+                    let start = y * WIDTH;
+                    pixels[start + TACTICS_PREVIEW_X.start..start + TACTICS_PREVIEW_X.end]
+                        .fill(panel_color);
                 }
                 text::draw_at(&mut pixels, WIDTH, 556, 53,
-                    if preview_slots.is_empty() { "Formation preview unavailable" }
-                    else { "G: Edit actual formation" }, 1, MUTED);
+                    if available { "Edit formation (G)" }
+                    else { "Preview unavailable" }, 1, if available { TEXT } else { MUTED });
                 if !preview_slots.is_empty() {
                     let extent = preview_slots.iter().fold([1.0_f32; 2], |[x, y], slot|
                         [x.max(slot.offset[0].abs()), y.max(slot.offset[1].abs())]);

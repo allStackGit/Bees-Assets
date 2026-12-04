@@ -13011,40 +13011,31 @@ fn run_campaign_game_menu(
                     .unwrap_or("").to_owned(),
             });
         }
-        let mut formation_previews = HashMap::new();
+        // Index the current persistent FleetShips once per faction.
+        // The editor uses the same loss evidence for every squad.
+        let mut tactics_fleet = HashMap::<(i32, i64), Vec<i64>>::new();
         for side in [1, 2] {
             if !editable_tactics.iter().any(|&(owner, _)| owner == side) { continue; }
-            match campaign_tactics_formation_previews(&catalog, root, &progress, side, &ship_classes) {
-                Ok(rows) => formation_previews.extend(rows.into_iter().map(|(id, preview)| ((side, id), preview))),
-                Err(error) => eprintln!("Could not prepare campaign formation previews for side {side}: {error}"),
+            let Ok(lost) = progress.lost_player_fleet_ids(side) else { continue; };
+            let authored = source_owned.iter().filter(|&&(owner, ..)| owner == side)
+                .map(|&(_, id, original_squad, _)|
+                    (id, progress.authored_current_squad(id).unwrap_or(original_squad)));
+            let purchased = progress.purchases_for_side(side).into_iter()
+                .map(|ship| (ship.fleet_ship_id, ship.saved_squad_id));
+            for (id, squad) in authored.chain(purchased) {
+                if squad > 0 && !lost.contains(&id) {
+                    tactics_fleet.entry((side, squad)).or_default().push(id);
+                }
             }
         }
         let tactics_rows = tactic_defaults.into_iter()
-            .filter_map(|(key, original)|
-                editable_tactics.binary_search(&key).is_ok().then_some(original))
-            .map(|original| {
+            .filter(|(key, _)| editable_tactics.binary_search(key).is_ok())
+            .map(|(key, original)| {
             let tactics = progress.tactics_for_squad(original.side, original.saved_squad_id)
                 .unwrap_or_else(|| original.clone());
-            // Discover owned FleetShips from the current career and the
-            // original source roster. Never expose a transient Stage ID.
-            let mut fleet_ships = Vec::new();
-            if let Ok(lost) = progress.lost_player_fleet_ids(tactics.side) {
-                for &(owner, id, original_squad, _) in &source_owned {
-                    if owner == tactics.side && !lost.contains(&id) &&
-                        progress.authored_current_squad(id).unwrap_or(original_squad)
-                            == tactics.saved_squad_id {
-                        fleet_ships.push(id);
-                    }
-                }
-                for ship in progress.purchases_for_side(tactics.side) {
-                    if ship.saved_squad_id == tactics.saved_squad_id &&
-                        !lost.contains(&ship.fleet_ship_id) {
-                        fleet_ships.push(ship.fleet_ship_id);
-                    }
-                }
-                fleet_ships.sort_unstable();
-                fleet_ships.dedup();
-            }
+            let mut fleet_ships = tactics_fleet.remove(&key).unwrap_or_default();
+            fleet_ships.sort_unstable();
+            fleet_ships.dedup();
             NativeTacticsMenuRow {
                 title: format!("Side {} {}", tactics.side,
                     progress.squad_label(tactics.saved_squad_id)),
@@ -13061,7 +13052,6 @@ fn run_campaign_game_menu(
                     .unwrap_or(NativeSavedSquadFormation::authored()),
                 fleet_ships,
                 placements: tactics.placements.unwrap_or_default(),
-                formation_preview: formation_previews.remove(&(tactics.side, tactics.saved_squad_id)),
             }
         }).collect::<Vec<_>>();
         let mut codex_known = catalog.codex_known_types(&progress);
@@ -13102,7 +13092,15 @@ fn run_campaign_game_menu(
                     match_history_complete,
                 }
             }, rejected_tactics.as_ref().map(|(edit, error)| (edit, error.as_str())),
-            rejected_purchase.as_ref());
+            rejected_purchase.as_ref(), |side| {
+                match campaign_tactics_formation_previews(&catalog, root, &progress, side, &ship_classes) {
+                    Ok(rows) => rows,
+                    Err(error) => {
+                        eprintln!("Could not prepare campaign formation previews for side {side}: {error}");
+                        HashMap::new()
+                    }
+                }
+            });
         rejected_tactics = None;
         rejected_purchase = None;
         menu_audio.set_paused(true);
