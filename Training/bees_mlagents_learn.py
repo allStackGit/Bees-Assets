@@ -1492,6 +1492,7 @@ def main() -> None:
         f"prefetch={'on' if configured_optimizations.minibatch_prefetch else 'off'} "
         f"critic_baseline_overlap={'on' if configured_optimizations.critic_baseline_overlap else 'off'} "
         f"cuda_graphs={'on' if configured_optimizations.cuda_graphs else 'off'} "
+        f"learner_bf16={'requested' if os.environ.get('BEES_LEARNER_BF16') == '1' else 'off'} "
         f"profile_once={'on' if configured_optimizations.profile_once else 'off'} "
         f"detailed_diagnostics={'on' if configured_optimizations.diagnostics_enabled else 'off'}"
     )
