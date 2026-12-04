@@ -4274,9 +4274,13 @@ def _poca_materialize_forward_plan(source, local, device, plan):
         selected = staged.get("union")
         if selected is None and len(ids) == len(local):
             selected = staged.get(("focal", 0))
-        if not isinstance(selected, CompactObservationPool):
+        if isinstance(selected, CompactObservationPool):
+            features = selected.encoder_features(packed_plan, device)
+        elif pool.device == device:
+            features = pool.encoder_features(packed_plan, device, ids=ids)
+        else:
             selected = pool.subset(ids, pin=device.type == "cuda")
-        features = selected.encoder_features(packed_plan, device)
+            features = selected.encoder_features(packed_plan, device)
         def bind(base, values):
             return {"full": {**base["full"], "features": values}}
         n = len(local)
