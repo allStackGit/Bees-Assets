@@ -36,7 +36,7 @@ use super::tactical_hud::{hud_button_clicked, retreat_button_rect, draw_retreat_
 use bees_hivemind::protocol::SHOOTING_STRATEGIES;
 use crate::game_audio::NativeGameAudio;
 use crate::remote_tls::{client_tls_from_environment, client_tls_from_file, RemoteSocket};
-use crate::unity_scene_snapshot::{NativeMusicLocation, NativeMapBackdrop};
+use crate::unity_scene_snapshot::{NativeCameraMotion, NativeMusicLocation, NativeMapBackdrop};
 
 fn source_ship_catalog() -> &'static bees_sim::ship_assets::ShipAssetCatalog {
     static SHIPS: OnceLock<bees_sim::ship_assets::ShipAssetCatalog> = OnceLock::new();
@@ -226,6 +226,8 @@ struct WireCounts {
     /// Frames in which the actual window edge moved the presentation camera.
     camera_edge_pan_frames: u64,
     keyboard_camera_pan_frames: u64,
+    camera_wheel_pans: u64,
+    camera_wheel_zoom_clamps: u64,
     spectator_follow_frames: u64,
     campaign_camera_follow_frames: u64,
     pluto_finale_camera_frames: u64,
@@ -2166,6 +2168,14 @@ fn camera_zoom_limits(state: &Value) -> Option<(f32, f32)> {
     let max = pair[1].as_f64()? as f32;
     (min.is_finite() && max.is_finite() && min > 0.0 && max >= min)
         .then_some((min, max))
+}
+
+fn camera_motion(state: &Value) -> Option<NativeCameraMotion> {
+    let motion = state.get("camera_motion")?;
+    Some(NativeCameraMotion {
+        scroll_step: i32::try_from(motion["scroll_step"].as_i64()?).ok()?,
+        zoom_step: i32::try_from(motion["zoom_step"].as_i64()?).ok()?,
+    })
 }
 
 fn bounds(state: &Value) -> Option<Aabb> {
@@ -5179,6 +5189,7 @@ pub fn connect_remote_with_trust(
         if !show_controls_help && surrender_confirmation.is_none() {
         if let Some(mut cam)=camera {
             let authored_zoom=peer.state.as_ref().and_then(camera_zoom_limits);
+            let camera_motion = peer.state.as_ref().and_then(camera_motion);
             let keys = if shooting_menu {
                 if !window.is_key_pressed(Key::Enter, KeyRepeat::No) &&
                     controls.pressed(&window, "Shooting Priority", KeyRepeat::No)
@@ -5358,14 +5369,12 @@ pub fn connect_remote_with_trust(
                     }
                 }
             }
-            // Same source-native camera speed in physical pixels/second,
-            // independent of the remote window's rendered frame rate.
-            let pan=500.0*elapsed/cam.pixels_per_unit;
             if !shooting_menu {
-                let direction = controls.camera_direction(&window);
-                if direction != Vec2::ZERO {
+                let motion = controls.camera_direction(&window) *
+                    cam.pan_distance(elapsed, camera_motion, false);
+                if motion != Vec2::ZERO {
                     spectator_follow = None;
-                    cam.center += direction * pan;
+                    cam.center += motion;
                     peer.metrics.keyboard_camera_pan_frames += 1;
                 }
             }
@@ -5404,12 +5413,13 @@ pub fn connect_remote_with_trust(
                     x>=0.0&&x<FIELD as f32&&y>=0.0&&y<HEIGHT as f32&&
                     !minimap.is_some_and(|layout|layout.world_at(x,y).is_some())) {
                     const EDGE:f32=18.0;
+                    let distance = cam.pan_distance(elapsed, camera_motion, true);
                     let mut horizontal=0.0;
                     let mut vertical=0.0;
-                    if x<=EDGE {horizontal-=pan;}
-                    else if x>=FIELD as f32-EDGE {horizontal+=pan;}
-                    if y<=EDGE {vertical+=pan;}
-                    else if y>=HEIGHT as f32-EDGE {vertical-=pan;}
+                    if x<=EDGE {horizontal-=distance;}
+                    else if x>=FIELD as f32-EDGE {horizontal+=distance;}
+                    if y<=EDGE {vertical+=distance;}
+                    else if y>=HEIGHT as f32-EDGE {vertical-=distance;}
                     if horizontal!=0.0||vertical!=0.0 {
                         spectator_follow=None;
                         cam.center+=Vec2::new(horizontal,vertical);
@@ -5417,9 +5427,8 @@ pub fn connect_remote_with_trust(
                     }
                 }
             }
-            // Shift+wheel pans horizontally and Ctrl+wheel vertically,
-            // matching the local native camera. Unmodified wheel zooms
-            // at the pointer or centers on the real host-derived minimap.
+            // The same camera gestures and authored rates apply to the
+            // native desktop and authenticated LAN view.
             if let Some((horizontal,vertical))=window.get_scroll_wheel().filter(|_| !pointer_over_battle_button) {
                 // Wheel over the roster scrolls actual squad rows instead
                 // of zooming the unrelated battlefield camera.
@@ -5436,31 +5445,29 @@ pub fn connect_remote_with_trust(
                     squad_tab_press=None;
                 } else {
                 spectator_follow=None;
-                let wheel_pixels=120.0/cam.pixels_per_unit;
-                let mut wheel_pan=Vec2::new(
-                    horizontal.clamp(-10.0,10.0)*wheel_pixels,0.0);
-                if shift {
-                    wheel_pan.x-=vertical.clamp(-10.0,10.0)*wheel_pixels;
-                } else if control {
-                    wheel_pan.y+=vertical.clamp(-10.0,10.0)*wheel_pixels;
-                } else if vertical!=0.0 {
-                    if let Some((x,y))=mouse {
-                        let factor=1.15_f32.powf(vertical.clamp(-10.0,10.0));
-                        if let Some(point)=minimap.and_then(|map|map.world_at(x,y)) {
-                            cam.center=point;
-                            cam.zoom_at(factor,FIELD as f32/2.0,
-                                HEIGHT as f32/2.0,FIELD,HEIGHT,authored_zoom);
-                        } else if x>=0.0&&x<FIELD as f32&&y>=0.0&&y<HEIGHT as f32 {
-                            cam.zoom_at(factor,x,y,FIELD,HEIGHT,authored_zoom);
+                let wheel_pan = cam.wheel_pan((horizontal, vertical), shift, control, camera_motion);
+                if !shift && !control && vertical != 0.0 {
+                    if let Some((x, y)) = mouse.filter(|&(x, y)|
+                        x >= 0.0 && x < FIELD as f32 && y >= 0.0 && y < HEIGHT as f32)
+                    {
+                        let anchor = if let Some(point) = minimap.and_then(|map| map.world_at(x, y)) {
+                            cam.center = point;
+                            (FIELD as f32 * 0.5, HEIGHT as f32 * 0.5)
+                        } else { (x, y) };
+                        if cam.wheel_zoom(vertical, anchor, (FIELD, HEIGHT), authored_zoom, camera_motion) {
+                            peer.metrics.camera_wheel_zoom_clamps += 1;
                         }
                     }
                 }
-                cam.center+=wheel_pan;
+                if wheel_pan != Vec2::ZERO {
+                    cam.center += wheel_pan;
+                    peer.metrics.camera_wheel_pans += 1;
+                }
                 }
             }
-            if window.is_key_down(Key::Equal){cam.zoom_at(1.035,FIELD as f32/2.0,
+            if !source_shortcut && window.is_key_down(Key::Equal){cam.zoom_at(1.035,FIELD as f32/2.0,
                 HEIGHT as f32/2.0,FIELD,HEIGHT,authored_zoom);}
-            if window.is_key_down(Key::Minus){cam.zoom_at(1.0/1.035,
+            if !source_shortcut && window.is_key_down(Key::Minus){cam.zoom_at(1.0/1.035,
                 FIELD as f32/2.0,HEIGHT as f32/2.0,FIELD,HEIGHT,authored_zoom);}
             if let Some(state) = peer.state.as_ref() {
                 if let Some(id) = state["campaign_dialogue"]["camera_ship"].as_i64() {
@@ -6632,6 +6639,8 @@ pub fn connect_remote_with_trust(
         "held_fire_release_requests":peer.metrics.held_fire_release_requests,
         "camera_edge_pan_frames":peer.metrics.camera_edge_pan_frames,
         "keyboard_camera_pan_frames":peer.metrics.keyboard_camera_pan_frames,
+        "camera_wheel_pans":peer.metrics.camera_wheel_pans,
+        "camera_wheel_zoom_clamps":peer.metrics.camera_wheel_zoom_clamps,
         "spectator_follow_frames":peer.metrics.spectator_follow_frames,
         "campaign_camera_follow_frames":peer.metrics.campaign_camera_follow_frames,
         "pluto_finale_camera_frames":peer.metrics.pluto_finale_camera_frames,

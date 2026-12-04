@@ -12,7 +12,7 @@ use bees_gameplay::player_inputs::NativePlayerAuthority;
 use bees_sim::geometry::Vec2;
 use bees_sim::physics::ShipShape;
 use bees_sim::simulation::{RandomStream, WorldId};
-use crate::unity_scene_snapshot::NativeMapBackdrop;
+use crate::unity_scene_snapshot::{NativeCameraMotion, NativeMapBackdrop};
 use super::{NativeRenderWorldView, NativeSquadSelection,
     battle_outcome_label, battle_outcome_reason, text};
 use super::minimap::MiniMapLayout;
@@ -106,6 +106,51 @@ impl NativeCamera {
         let constrained = self.constrain_source_zoom(authored, height);
         self.center += before - self.screen_to_world(x, y, width, height);
         constrained
+    }
+
+    pub(crate) fn pan_distance(
+        self, elapsed: f32, motion: Option<NativeCameraMotion>, mouse_edge: bool,
+    ) -> f32 {
+        let world_units_per_second = motion.map_or_else(|| 500.0 / self.pixels_per_unit, |source| {
+            // Unity repeats the keyboard action every .02 seconds and
+            // adds ScrollSpeed * 20 per second for mouse-edge scrolling.
+            let rate = if mouse_edge { 20.0 } else { 50.0 };
+            source.scroll_step as f32 * rate
+        });
+        elapsed * world_units_per_second
+    }
+
+    pub(crate) fn wheel_pan(
+        self, wheel: (f32, f32), shift: bool, control: bool, motion: Option<NativeCameraMotion>,
+    ) -> Vec2 {
+        let step = motion.map_or_else(|| 120.0 / self.pixels_per_unit, |source| source.scroll_step as f32);
+        let horizontal = wheel.0.clamp(-10.0, 10.0);
+        let vertical = wheel.1.clamp(-10.0, 10.0);
+        if shift {
+            Vec2::new(horizontal - vertical, 0.0) * step
+        } else {
+            Vec2::new(horizontal, if control { vertical } else { 0.0 }) * step
+        }
+    }
+
+    pub(crate) fn wheel_zoom(
+        &mut self, vertical: f32, (x, y): (f32, f32), (width, height): (usize, usize),
+        limits: Option<(f32, f32)>, motion: Option<NativeCameraMotion>,
+    ) -> bool {
+        let ticks = vertical.clamp(-10.0, 10.0);
+        if let Some(source) = motion {
+            if height == 0 || source.zoom_step == 0 { return false; }
+            // Orthographic zoom changes the world half-height by the
+            // authored amount and preserves the view center.
+            let half_pixels = height as f32 * 0.5;
+            let desired = half_pixels / self.pixels_per_unit - ticks * source.zoom_step as f32;
+            let (min, max) = limits.unwrap_or((half_pixels / 1000.0, half_pixels / 0.001));
+            let next = desired.clamp(min, max);
+            self.pixels_per_unit = half_pixels / next;
+            desired != next
+        } else {
+            self.zoom_at(1.15_f32.powf(ticks), x, y, width, height, limits)
+        }
     }
 
     /// Source LevelInputManager.MaintainScrollBoundary uses the map extent

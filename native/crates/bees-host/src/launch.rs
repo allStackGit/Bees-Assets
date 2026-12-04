@@ -14944,6 +14944,9 @@ fn run_battle(
     let remote_music_location = source_levels[0].music_location;
     let remote_map_background = source_levels[0].map_background;
     let remote_camera_zoom = source_levels[0].camera_zoom;
+    let remote_camera_motion = source_levels[0].camera_motion;
+    let authored_camera_motion_levels = source_levels.iter()
+        .filter(|scene| scene.camera_motion.is_some()).count();
     let remote_edge_scrolling = source_levels[0].camera_edge_scrolling;
     let fleet_careers = mission.and_then(|owner| {
         let history = owner.fleet_inspection?.clone();
@@ -15070,6 +15073,7 @@ fn run_battle(
             allows_freeplay_faction_switch(&config.levels[0], &source_levels[0]);
         client.set_choose_new_squads_allowed(fleet_builder || saved_editor, fleet_builder || saved_switch);
         client.set_source_zoom_limits(client_zoom_limits);
+        client.set_source_camera_motion(source_levels.iter().map(|scene| scene.camera_motion).collect());
         client.set_music_locations(
             source_levels.iter().map(|source| source.music_location).collect(),
         );
@@ -15608,6 +15612,7 @@ fn run_battle(
         server.set_music_location(remote_music_location);
         server.set_map_background(remote_map_background);
         server.set_camera_zoom_limits(remote_camera_zoom);
+        server.set_camera_motion(remote_camera_motion);
         server.set_camera_edge_scrolling(remote_edge_scrolling);
     }
     let mut remote_deadline = Instant::now();
@@ -15633,6 +15638,7 @@ fn run_battle(
         "timing_sample_period": config.timing_sample_period,
         "interactive_view": view,
         "remote_play_enabled": remote.is_some(),
+        "authored_camera_motion_levels": authored_camera_motion_levels,
         "source_hivemind_commands": config.hivemind.as_ref()
             .is_some_and(|settings| settings.issue_source_commands),
         "fixed_dt_by_world": config.levels.iter()

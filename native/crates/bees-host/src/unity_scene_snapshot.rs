@@ -563,6 +563,7 @@ struct UnitySnapshot {
     activate_fog_of_war: Option<bool>,
     camera_min_zoom: Option<i32>,
     camera_max_zoom: Option<i32>,
+    camera_motion: Option<NativeCameraMotion>,
     camera_edge_scrolling: Option<bool>,
     activate_hivemind: Option<bool>,
     hivemind_initial_command_delay_seconds: Option<i32>,
@@ -1353,6 +1354,14 @@ pub enum NativeMusicLocation {
     Pluto, Neptune, Uranus, Titania,
 }
 
+/// Authored Stage input distances in world units.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeCameraMotion {
+    pub scroll_step: i32,
+    pub zoom_step: i32,
+}
+
 /// Authored Unity Map.SpriteRenderer identity, independent of soundtrack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -1447,6 +1456,7 @@ pub struct NativePhysicalScene {
     /// This is a graphical camera setting only and does not change the
     /// authoritative simulation broadphase or training observations.
     pub camera_zoom: Option<(f32, f32)>,
+    pub camera_motion: Option<NativeCameraMotion>,
     /// Source Stage.UseMouseScrolling || UserProgressData.UseMouseScrolling.
     /// None is a legacy snapshot lacking the source user preference.
     pub camera_edge_scrolling: Option<bool>,
@@ -6792,6 +6802,7 @@ impl NativePhysicalScene {
             activate_mining: raw.activate_mining,
             activate_fog_of_war: raw.activate_fog_of_war,
             camera_zoom,
+            camera_motion: raw.camera_motion,
             camera_edge_scrolling: raw.camera_edge_scrolling,
             activate_hivemind: raw.activate_hivemind,
             hivemind_initial_command_delay_seconds: raw.hivemind_initial_command_delay_seconds,

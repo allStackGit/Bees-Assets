@@ -14,7 +14,7 @@ use crate::presentation::{squad_name_key, HudAction, NativeCamera, NativeControl
     NativeRenderWorldView, NativeSoftwareRenderer,
     NativeSupportMode};
 use crate::game_audio::{NativeGameAudio, NativeAudioMeasurements};
-use crate::unity_scene_snapshot::{NativeMusicLocation, NativeMapBackdrop};
+use crate::unity_scene_snapshot::{NativeCameraMotion, NativeMusicLocation, NativeMapBackdrop};
 use bees_gameplay::player_inputs::{NativeHeldFireAction, NativePlayerHeldFire, NativePlayerSquadMoves,
     NativePlayerSquadFire, NativePlayerSquadCeaseFire,
     NativePlayerSquadSpecial, NativePlayerShipSpecialKind,
@@ -289,6 +289,7 @@ pub struct NativeClient {
     save_level_capacity: Option<(u64, u64)>,
     /// Source per-Level Map.MinZoom/MaxZoom. No gameplay-state copy.
     source_zoom_by_world: Vec<Option<(f32, f32)>>,
+    source_camera_motion: Vec<Option<NativeCameraMotion>>,
     next_step: Instant,
     /// Fixed ticks approved for the current client frame, not yet executed.
     pending_steps: u32,
@@ -494,7 +495,7 @@ impl NativeClient {
             save_level_form: None,
             save_level_name: String::new(),
             save_level_capacity: None,
-            source_zoom_by_world: Vec::new(),
+            source_zoom_by_world: Vec::new(), source_camera_motion: Vec::new(),
             next_step: now, pending_steps: 0, previous_frame: now, left_was_down: false,
             right_was_down: false, middle_drag_last: None, right_press: None, last_left_press: None, double_left_press: false,
             input_feedback: "",
@@ -596,6 +597,10 @@ impl NativeClient {
             self.camera_zoom_clamps += 1;
         }
         self.renderer.camera.constrain_to_map(self.bounds, width, height);
+    }
+
+    pub fn set_source_camera_motion(&mut self, motion_by_world: Vec<Option<NativeCameraMotion>>) {
+        self.source_camera_motion = motion_by_world;
     }
 
     fn active_source_zoom(&self) -> Option<(f32, f32)> {
@@ -1828,7 +1833,8 @@ impl NativeClient {
         if self.window.is_active() && !source_shortcut && self.window.is_key_pressed(Key::F6, KeyRepeat::No) {
             self.input_feedback = self.controls.toggle_edge_scrolling(self.source_edge_scrolling);
         }
-        let speed = 500.0 * elapsed / self.renderer.camera.pixels_per_unit;
+        let camera_motion = self.source_camera_motion.get(self.selected_world).copied().flatten();
+        let speed = self.renderer.camera.pan_distance(elapsed, camera_motion, false);
         let keyboard_pan = if self.show_controls_help || self.renderer.show_shooting_menu {
             Vec2::ZERO
         } else {
@@ -1884,10 +1890,11 @@ impl NativeClient {
                 // framebuffer coordinates. Fixed physical pixels produce
                 // consistent input across 4K and small windows.
                 const EDGE: f32 = 18.0;
-                if x <= EDGE { pan_x -= speed; }
-                else if x >= width as f32 - EDGE { pan_x += speed; }
-                if y <= EDGE { pan_y += speed; }
-                else if y >= height as f32 - EDGE { pan_y -= speed; }
+                let distance = self.renderer.camera.pan_distance(elapsed, camera_motion, true);
+                if x <= EDGE { pan_x -= distance; }
+                else if x >= width as f32 - EDGE { pan_x += distance; }
+                if y <= EDGE { pan_y += distance; }
+                else if y >= height as f32 - EDGE { pan_y -= distance; }
             }
         }
         if pan_x != 0.0 || pan_y != 0.0 {
@@ -1914,27 +1921,20 @@ impl NativeClient {
                 self.window.is_key_down(Key::RightShift);
             let control = self.window.is_key_down(Key::LeftCtrl) ||
                 self.window.is_key_down(Key::RightCtrl);
-            let wheel_pixels = 120.0 / self.renderer.camera.pixels_per_unit;
-            let mut pan = Vec2::new(horizontal.clamp(-10.0, 10.0) * wheel_pixels, 0.0);
-            if shift {
-                pan.x -= vertical.clamp(-10.0, 10.0) * wheel_pixels;
-            } else if control {
-                pan.y += vertical.clamp(-10.0, 10.0) * wheel_pixels;
-            } else if vertical != 0.0 {
+            let pan = self.renderer.camera.wheel_pan(
+                (horizontal, vertical), shift, control, camera_motion,
+            );
+            if !shift && !control && vertical != 0.0 {
                 if let Some((x, y)) = mouse {
-                    let factor = 1.15_f32.powf(vertical.clamp(-10.0, 10.0));
-                    if let Some(map_point) = self.renderer.minimap_world_at(bounds, x, y) {
+                    let anchor = if let Some(map_point) = self.renderer.minimap_world_at(bounds, x, y) {
                         self.renderer.camera.center = map_point;
                         self.minimap_camera_moves += 1;
-                        if self.renderer.camera.zoom_at(factor, width as f32 * 0.5,
-                            height as f32 * 0.5, width, height, authored_zoom) {
-                            self.camera_zoom_clamps += 1;
-                        }
-                    } else {
-                        if self.renderer.camera.zoom_at(factor, x, y, width, height,
-                            authored_zoom) {
-                            self.camera_zoom_clamps += 1;
-                        }
+                        (width as f32 * 0.5, height as f32 * 0.5)
+                    } else { (x, y) };
+                    if self.renderer.camera.wheel_zoom(
+                        vertical, anchor, (width, height), authored_zoom, camera_motion,
+                    ) {
+                        self.camera_zoom_clamps += 1;
                     }
                 }
             }

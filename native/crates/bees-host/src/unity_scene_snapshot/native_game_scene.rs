@@ -99,6 +99,8 @@ struct GameScene {
     #[serde(default)]
     camera_zoom: Option<[f32; 2]>,
     #[serde(default)]
+    camera_motion: Option<NativeCameraMotion>,
+    #[serde(default)]
     camera_edge_scrolling: bool,
 }
 
@@ -1637,6 +1639,7 @@ impl NativePhysicalScene {
             activate_mining: Some(raw.activate_mining),
             activate_fog_of_war: Some(raw.activate_fog_of_war),
             camera_zoom,
+            camera_motion: raw.camera_motion,
             camera_edge_scrolling: Some(raw.camera_edge_scrolling),
             activate_hivemind: Some(raw.activate_hivemind),
             hivemind_initial_command_delay_seconds:

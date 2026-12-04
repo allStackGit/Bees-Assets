@@ -38,7 +38,7 @@ use crate::player_trace::NativePlayerInput;
 use crate::remote_tls::{server_tls_from_environment, RemoteSocket};
 use crate::presentation::fog_visibility::{player_fog_source_radius, FogSight, FogVisibility};
 use crate::presentation::{next_battle_speed, NativeRenderWorldView, BATTLE_SPEEDS};
-use crate::unity_scene_snapshot::{NativeMusicLocation, NativeMapBackdrop};
+use crate::unity_scene_snapshot::{NativeCameraMotion, NativeMusicLocation, NativeMapBackdrop};
 
 // Four normal commanders retain their original capacity even when
 // view-only observers join. Spectators have a separate bounded allocation.
@@ -749,6 +749,7 @@ pub struct NativeRemotePlay {
     map_background: Option<NativeMapBackdrop>,
     /// Authored Map.MinZoom/MaxZoom; presentation metadata, not player authority.
     camera_zoom: Option<(f32, f32)>,
+    camera_motion: Option<NativeCameraMotion>,
     /// Source Stage.UseMouseScrolling default, never a remote command.
     camera_edge_scrolling: Option<bool>,
     held_fire: HashMap<u64, HeldFireLease>,
@@ -899,7 +900,7 @@ impl NativeRemotePlay {
             pending_audio: HashMap::new(), last_audio_tick: None,
             fog_by_side: HashMap::new(),
             music_location: None, map_background: None, camera_zoom: None,
-            camera_edge_scrolling: None,
+            camera_motion: None, camera_edge_scrolling: None,
             held_fire: HashMap::new(), pending_releases: Vec::new(),
             briefing_ready: HashMap::new(),
             lobby_episode: None, lobby_ready_peers: HashSet::new(),
@@ -1148,6 +1149,10 @@ impl NativeRemotePlay {
     pub fn set_camera_zoom_limits(&mut self, limits: Option<(f32, f32)>) {
         self.camera_zoom = limits.filter(|(min, max)|
             min.is_finite() && max.is_finite() && *min > 0.0 && *max >= *min);
+    }
+
+    pub fn set_camera_motion(&mut self, motion: Option<NativeCameraMotion>) {
+        self.camera_motion = motion;
     }
 
     pub fn set_camera_edge_scrolling(&mut self, enabled: Option<bool>) {
@@ -2469,6 +2474,7 @@ impl NativeRemotePlay {
         let music_location = self.music_location;
         let map_background = self.map_background;
         let camera_zoom = self.camera_zoom;
+        let camera_motion = self.camera_motion;
         let camera_edge_scrolling = self.camera_edge_scrolling;
         let commander_paused = !self.pause_peers.is_empty();
         let game_speed = self.actual_game_speed();
@@ -2630,7 +2636,7 @@ impl NativeRemotePlay {
                 let started = Instant::now();
                 let mut state = current_state(
                     view, bounds, side, music_location, map_background, camera_zoom,
-                    camera_edge_scrolling, current_cues.as_ref(),
+                    camera_motion, camera_edge_scrolling, current_cues.as_ref(),
                     vision.get(&side).expect("authenticated side has sight"),
                     briefing_paused,
                     !spectator && requires_briefing_ack &&
@@ -3389,6 +3395,7 @@ fn current_state(
     music_location: Option<NativeMusicLocation>,
     map_background: Option<NativeMapBackdrop>,
     camera_zoom: Option<(f32, f32)>,
+    camera_motion: Option<NativeCameraMotion>,
     camera_edge_scrolling: Option<bool>, audio_events: &[Value], sources: &RemoteFogSources, briefing_paused: bool,
     requires_briefing_ack: bool, overlay_squads: Option<&HashSet<SquadLifetime>>,
     spectator: bool, measurements: &mut RemotePlayMeasurements,
@@ -3841,7 +3848,7 @@ fn current_state(
         "episode_revision": view.episode_revision,
         "tick": view.tick, "fixed_step_seconds": view.fixed_step_seconds,
         "music_location": music_location, "map_background": map_background,
-        "camera_zoom": camera_zoom,
+        "camera_zoom": camera_zoom, "camera_motion": camera_motion,
         "camera_edge_scrolling": camera_edge_scrolling, "audio_events": audio_events,
         "audible_beam_ids": audible_beam_ids,
         "has_bomb_attachments": has_bomb_attachments,

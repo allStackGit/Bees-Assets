@@ -307,6 +307,12 @@ internal static class NativePhysicalSceneExporter
     }
 
     [Serializable]
+    private sealed class CameraMotion
+    {
+        public int scroll_step, zoom_step;
+    }
+
+    [Serializable]
     private sealed class PhysicalScene
     {
         public int schema_version = 35;
@@ -343,6 +349,7 @@ internal static class NativePhysicalSceneExporter
         // Authored Map orthographic half-height zoom limits. Zero means
         // the source map did not configure this optional presentation field.
         public int camera_min_zoom, camera_max_zoom;
+        public CameraMotion camera_motion;
         // Source Stage or persisted user setting; graphical input only.
         public bool camera_edge_scrolling;
         public bool activate_hivemind;
@@ -474,6 +481,11 @@ internal static class NativePhysicalSceneExporter
                 level.Map.MaxZoom >= level.Map.MinZoom ? level.Map.MinZoom : 0,
             camera_max_zoom = level.Map.MinZoom > 0 &&
                 level.Map.MaxZoom >= level.Map.MinZoom ? level.Map.MaxZoom : 0,
+            camera_motion = new CameraMotion
+            {
+                scroll_step = level.Stage.ScrollSpeed,
+                zoom_step = level.Stage.ZoomSpeed
+            },
             camera_edge_scrolling = level.Stage.UseMouseScrolling ||
                 (ConfigData.UserProgressData != null &&
                  ConfigData.UserProgressData.UseMouseScrolling),
