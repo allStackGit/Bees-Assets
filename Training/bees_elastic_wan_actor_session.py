@@ -883,7 +883,8 @@ class ElasticActorSession(worker.ActorSession):
             )
             cgroup = Path("/sys/fs/cgroup") / relative.lstrip("/")
             used = int((cgroup / "memory.current").read_text())
-            limit = min(capacity["limit"], int((cgroup / "memory.max").read_text()))
+            maximum=(cgroup/"memory.max").read_text().strip()
+            limit=min(capacity["limit"],int(maximum)) if maximum!="max" else capacity["limit"]
         available = int(psutil.virtual_memory().available)
         vram = 0.0
         if self.torch_device != "cpu":
@@ -921,7 +922,9 @@ class ElasticActorSession(worker.ActorSession):
         rates = capacity["local_rates"]
 
         def finish(reason, *, rollback=True):
-            best = best_population(rates) if rates else desired
+            best = best_population(rates) if rates else self.env_count
+            if not rollback:
+                best = self.env_count
             capacity["local_selected_rate"] = rates.get(best)
             capacity["local_selected_count"] = best
             capacity.update(local_discovery=False,local_reason=reason,
@@ -971,6 +974,7 @@ class ElasticActorSession(worker.ActorSession):
             # Keep the existing population if no clean point was measured.
             finish("central supply pressure; switch to coupled throughput tuning")
             return
+        capacity["peak_memory"]=max(capacity["peak_memory"],used)
         with self._throughput_lock:
             accepted=self._accepted_steps_total
             staged=self._staged_steps_total
@@ -1186,8 +1190,11 @@ class ElasticActorSession(worker.ActorSession):
                 # Repeated authenticated acknowledgements are also the liveness heartbeat. Do not
                 # acknowledge an epoch the main actor loop has not applied yet.
                 if remote_control_epoch == self.control_epoch:
-                    self._heartbeat()
-                    if not changed:
+                    acknowledged=self._heartbeat()
+                    if acknowledged:
+                        # Policy updates and other workers joining are normal
+                        # during supply discovery. Do not require a quiet
+                        # global epoch to sample the current registered worker.
                         try:
                             self._adapt_remote_capacity(state)
                         except (worker.BrokerUnavailable, worker.BrokerStaleActor):
