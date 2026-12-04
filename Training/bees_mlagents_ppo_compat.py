@@ -3172,8 +3172,43 @@ def _poca_move_cache_tensors(value, device):
     return value
 
 
-def _promote_poca_update_tensor_cache(cache):
-    """Keep the complete PPO tensor cache on GPU when VRAM can safely hold it."""
+def _poca_workspace_shape(cache, batch_size):
+    if cache is None:
+        return None
+    counts = cache["groupmate_counts"]
+    return {
+        "batch_size": int(batch_size),
+        "max_groupmates": int(counts.max()) if counts.size else 0,
+        "slot_limits": dict(cache.get("slot_limits") or {}),
+    }
+
+
+def _poca_workspace_reserve(previous, current, total_bytes):
+    reserve = max(
+        POCA_GPU_CACHE_MIN_RESERVE_BYTES,
+        int(total_bytes * POCA_GPU_CACHE_RESERVE_FRACTION),
+    )
+    if previous is None or current is None:
+        return reserve, False
+    peak = int(previous["peak_extra_bytes"])
+    # A previously observed workspace is not a universal bound. Only use
+    # it to admit a group cache when the new batch has no larger structural
+    # envelope; retain at least 50% measured workspace margin and 2 GiB.
+    comparable = (
+        current["batch_size"] <= previous["batch_size"]
+        and current["max_groupmates"] <= previous["max_groupmates"]
+        and bool(current["slot_limits"])
+        and all(value <= previous["slot_limits"].get(key, -1)
+                for key, value in current["slot_limits"].items())
+    )
+    reserve = max(reserve, int(1.5 * peak) + POCA_GPU_CACHE_MIN_RESERVE_BYTES)
+    return reserve, comparable and peak > 0
+
+
+def _promote_poca_update_tensor_cache(cache, *, batch_size=0,
+                                      previous_workspace=None,
+                                      allow_group_promotion=False):
+    """Keep exact tensors resident when measured workspace leaves physical VRAM."""
 
     from mlagents.torch_utils import default_device, torch
 
@@ -3221,22 +3256,34 @@ def _promote_poca_update_tensor_cache(cache):
     device_index = int(device_index)
     device = torch.device("cuda", device_index)
 
-    # Release only unused PyTorch allocator blocks before asking the CUDA
-    # driver how much physical VRAM is actually available. On Windows/WDDM,
-    # allocator-reserved virtual memory can grow beyond physical VRAM; it must
-    # never be counted as additional cache capacity.
-    cleanup_started = time.perf_counter()
-    torch.cuda.empty_cache()
-    result["empty_cache_seconds"] = time.perf_counter() - cleanup_started
-
     free_bytes, total_bytes = torch.cuda.mem_get_info(device_index)
     allocated_bytes = int(torch.cuda.memory_allocated(device_index))
     reserved_bytes = int(torch.cuda.memory_reserved(device_index))
     allocator_reusable_bytes = max(0, reserved_bytes - allocated_bytes)
-    reserve_bytes = max(
-        POCA_GPU_CACHE_MIN_RESERVE_BYTES,
-        int(total_bytes * POCA_GPU_CACHE_RESERVE_FRACTION),
+    reserve_bytes, comparable = _poca_workspace_reserve(
+        previous_workspace, _poca_workspace_shape(cache, batch_size), total_bytes
     )
+    group_candidate = (
+        allow_group_promotion and sys.platform.startswith("linux")
+        and comparable and isinstance(group_cache, _PocaPackedGroupObs)
+        and group_cache_bytes > 0
+    )
+    requested = cache_bytes + (group_cache_bytes if group_candidate else 0)
+    # Do not destroy a useful allocator cache on every update. If releasing
+    # unused blocks could admit an otherwise excluded cache, query physical
+    # free memory again after doing so. Never count virtual reserved bytes
+    # as physical VRAM, especially on Windows/WDDM.
+    if (not isinstance(group_cache, _PocaRaggedGroupObs)
+            and requested + reserve_bytes > free_bytes
+            and allocator_reusable_bytes > 0
+            and (cache_bytes + reserve_bytes <= free_bytes + allocator_reusable_bytes)):
+        cleanup_started = time.perf_counter()
+        torch.cuda.empty_cache()
+        result["empty_cache_seconds"] = time.perf_counter() - cleanup_started
+        free_bytes, _ = torch.cuda.mem_get_info(device_index)
+        allocated_bytes = int(torch.cuda.memory_allocated(device_index))
+        reserved_bytes = int(torch.cuda.memory_reserved(device_index))
+        allocator_reusable_bytes = max(0, reserved_bytes - allocated_bytes)
     result["driver_free_before"] = int(free_bytes)
     result["allocator_reusable_before"] = int(allocator_reusable_bytes)
     result["free_before"] = int(free_bytes)
@@ -3269,7 +3316,31 @@ def _promote_poca_update_tensor_cache(cache):
         return cache, result
 
     promoted["storage"] = "cuda"
-    if all(
+    result["storage"] = "cuda"
+    result["copy_seconds"] = time.perf_counter() - started
+
+    # The original GTX 1660/WDDM behavior remains the fallback. On a
+    # Linux GPU with measured workspace headroom, keep the deduplicated
+    # group pool on the device across all epochs instead of gathering and
+    # transferring the same wide observations for every minibatch.
+    if group_candidate:
+        group_free, _ = torch.cuda.mem_get_info(device_index)
+        result["group_driver_free_before"] = int(group_free)
+        if group_cache_bytes + reserve_bytes <= group_free:
+            group_started = time.perf_counter()
+            try:
+                promoted["groupmate_obs"] = _move_poca_packed_group_obs(group_cache, device)
+            except RuntimeError as exc:
+                if "out of memory" not in str(exc).lower():
+                    raise
+                result["group_promotion_reason"] = "allocation-refused"
+            else:
+                result["group_storage"] = "cuda"
+                result["group_copy_seconds"] = time.perf_counter() - group_started
+                result["group_promotion_reason"] = "measured-workspace-headroom"
+        else:
+            result["group_promotion_reason"] = "physical-vram-headroom"
+    if result["group_storage"] != "cuda" and all(
         key in cache
         for key in ("current_obs", "groupmate_obs", "groupmate_counts")
     ):
@@ -3281,20 +3352,13 @@ def _promote_poca_update_tensor_cache(cache):
                 cache.get("factorized_group_obs", False)
             ),
         }
-    result["storage"] = "cuda"
-    result["copy_seconds"] = time.perf_counter() - started
-
-    # Packed group observations remain CPU-resident. Even when a multi-GiB
-    # packed cache technically fits beside the model, keeping it resident on
-    # the GTX 1660 leaves too little headroom for critic/baseline/backprop
-    # temporaries and produced severe WDDM paging stalls in live training.
-    # Per-minibatch group tensors are transferred on demand instead.
-    result["group_storage"] = (
-        "cpu" if isinstance(promoted.get("groupmate_obs"), _PocaPackedGroupObs)
-        else "off"
-    )
-    result["group_promotion_reason"] = "cpu-resident"
-    return promoted, result
+    result.setdefault("group_promotion_reason", "cpu-resident")
+    # The outer CPU preparation phase still references this dictionary.
+    # Replace its contents so unneeded fixed CPU tensors are not retained
+    # until the end of all epochs.
+    cache.clear()
+    cache.update(promoted)
+    return cache, result
 
 
 def _select_poca_update_tensor_cache(
@@ -7029,10 +7093,22 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 flush=True,
             )
 
+        workspace_shape = _poca_workspace_shape(tensor_cache, batch_size)
         with learner_stage("ppo.device_cache_promotion"):
             tensor_cache, device_cache = _promote_poca_update_tensor_cache(
-                tensor_cache
+                tensor_cache, batch_size=batch_size,
+                previous_workspace=getattr(self.optimizer, "_bees_workspace", None),
+                allow_group_promotion=(
+                    self.hyperparameters.num_epoch > 1
+                    and not _POCA_OPTIMIZATIONS.effective_sync_cleanup
+                    and not _POCA_OPTIMIZATIONS.minibatch_prefetch
+                ),
             )
+        from mlagents.torch_utils import default_device, torch
+        workspace_baseline = None
+        if workspace_shape is not None and default_device().type == "cuda":
+            workspace_baseline = int(torch.cuda.memory_allocated())
+            torch.cuda.reset_peak_memory_stats()
         if diagnostics_enabled:
             workload_profile.update(
                 {
@@ -7629,6 +7705,13 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     flush=True,
                 )
 
+        if workspace_baseline is not None:
+            # Cache tensors remain live until return, so peak minus the
+            # post-promotion baseline measures extra optimizer workspace.
+            self.optimizer._bees_workspace = {
+                **workspace_shape,
+                "peak_extra_bytes": max(0, int(torch.cuda.max_memory_allocated()) - workspace_baseline),
+            }
         update_buffer.reset_agent()
         return completed_minibatches
 
