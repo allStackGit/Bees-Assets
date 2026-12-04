@@ -25,7 +25,7 @@ import threading
 import time
 import uuid
 
-from bees_inference_qualification import configure_torch, limit_threads
+from bees_inference_qualification import configure_torch, limit_threads, initial_qualification_job
 
 
 # Only explicit execution-mode flags may cross the disposable supervisor
@@ -1500,10 +1500,16 @@ def main():
                            "BEES_LEARNER_GPU_", "BEES_INFERENCE_GPU_", "BEES_CAPACITY_TRIAL_",
                            "BEES_SECONDARY_LEARNER_", "BEES_PRIMARY_INFERENCE_GPU_")):
             os.environ.pop(key)
+    os.environ.pop("BEES_ACTION_GROUP_ENTROPY", None)
     job = json.loads(args.job.read_text(encoding="utf-8"))
     if args.adaptive_seconds:
         adaptive_lifecycle(job,args.adaptive_seconds,args.target_sps)
         return 0
+    job = initial_qualification_job(job)
+    if "curriculum" in job:
+        print(json.dumps({"component": "qualification_scenario",
+                          "stage": 1, "environment_args": job["environment_args"],
+                          "scope": "fixed initial curriculum scenario; not a transition test"}), flush=True)
     selectors = gpu_selectors(job) if args.live_populations and job["device"]=="cuda" else []
     if (args.disposable_ppo or args.compare_learner_kernels) and job["device"]!="cuda":
         parser.error("Disposable PPO qualification requires a GPU job.")
@@ -1511,14 +1517,22 @@ def main():
         os.environ.pop("CUDA_VISIBLE_DEVICES",None)
         os.environ.update(selectors[0])
     import yaml
-    from mlagents.trainers.settings import RunOptions
-    from mlagents.plugins.trainer_type import register_trainer_plugins
-    from experiment_hub_bees_native_train import freeze_trainer
-    register_trainer_plugins()
+    from experiment_hub_bees_native_train import freeze_trainer, action_group_entropy_json
     with tempfile.TemporaryDirectory(prefix="bees-pipeline-qualification-") as directory:
         root = Path(directory).resolve()
         trainer_file = freeze_trainer(job, root)
-        options = RunOptions.from_dict(yaml.safe_load(trainer_file.read_text(encoding="utf-8")))
+        config = yaml.safe_load(trainer_file.read_text(encoding="utf-8"))
+        fallback_beta = config["behaviors"]["BeesRL1v1"]["hyperparameters"]["beta"]
+        group_entropy = action_group_entropy_json(job, fallback_beta)
+        if group_entropy is not None:
+            os.environ["BEES_ACTION_GROUP_ENTROPY"] = group_entropy
+        print(json.dumps({"component": "qualification_entropy",
+                          "coefficients": json.loads(group_entropy) if group_entropy else fallback_beta}), flush=True)
+        # Install the learner only after the frozen entropy environment exists.
+        from mlagents.trainers.settings import RunOptions
+        from mlagents.plugins.trainer_type import register_trainer_plugins
+        register_trainer_plugins()
+        options = RunOptions.from_dict(config)
         configure_torch(options, "cuda" if args.disposable_ppo else "cpu")
         os.environ["BEES_TRAINING_LOG_DIR"] = str(root)
         behavior, specs, policies, records = capture(root, job, options, args.capture_experiences)

@@ -530,6 +530,15 @@ def freeze_trainer(job: dict, root: Path) -> Path:
         yaml.safe_dump(content,handle,sort_keys=False)
     return target
 
+def action_group_entropy_json(job, fallback_beta):
+    """Resolve the same absolute action-group coefficients in every learner."""
+    overrides = job["hyperparameters"]
+    if not any("beta_" + group in overrides for group in ENTROPY_GROUPS):
+        return None
+    return json.dumps({group: overrides.get("beta_" + group, fallback_beta)
+                       for group in ENTROPY_GROUPS}, sort_keys=True)
+
+
 def measured_metric(value, unit):
     if not math.isfinite(value) or abs(value)>1e12:
         return None
@@ -1360,15 +1369,13 @@ def main():
             [str(root / "historical-opponents" / (o["model_sha256"] + ".onnx")), o["model_sha256"]]
             for o in job["historical_opponents"]
         ])
-    group_overrides = job["hyperparameters"]
-    if any("beta_" + group in group_overrides for group in ENTROPY_GROUPS):
-        with trainer.open(encoding="utf-8") as handle:
-            fallback_beta = yaml.safe_load(handle)["behaviors"]["BeesRL1v1"]["hyperparameters"]["beta"]
-        group_betas = {group: group_overrides.get("beta_" + group, fallback_beta)
-                       for group in ENTROPY_GROUPS}
-        child_env["BEES_ACTION_GROUP_ENTROPY"] = json.dumps(group_betas, sort_keys=True)
+    with trainer.open(encoding="utf-8") as handle:
+        fallback_beta = yaml.safe_load(handle)["behaviors"]["BeesRL1v1"]["hyperparameters"]["beta"]
+    group_entropy = action_group_entropy_json(job, fallback_beta)
+    if group_entropy is not None:
+        child_env["BEES_ACTION_GROUP_ENTROPY"] = group_entropy
         print("[Bees native Hub] Action-group entropy coefficients: " +
-              child_env["BEES_ACTION_GROUP_ENTROPY"], flush=True)
+              group_entropy, flush=True)
     if actor_pipeline:
         # Leave the bulk of the leased CPU population available for Unity
         # and trajectory processing, rather than a host-sized BLAS pool.

@@ -26,6 +26,20 @@ def limit_threads():
                        "OPENBLAS_NUM_THREADS": "1", "BEES_HUB_EVAL_THREADS": "1"})
 
 
+def initial_qualification_job(job):
+    """Use a resolved initial scenario for fixed-policy disposable qualification.
+
+    This deliberately does not emulate a curriculum transition or the hybrid
+    learner. Adaptive qualification uses the unmodified frozen curriculum.
+    """
+    if "curriculum" not in job:
+        return job
+    from bees_wan_transport import validate_curriculum
+    plan = validate_curriculum(job["curriculum"], job["max_steps"])
+    stage = plan["stages"][0]
+    return {**job, "environment_args": list(stage["environment_args"])}
+
+
 def configure_torch(options, device):
     from mlagents.torch_utils import torch, set_torch_config
     torch.set_num_threads(1)
@@ -393,7 +407,11 @@ def main():
     from bees_wan_actor_worker import _build_template_policy
 
     register_trainer_plugins()
-    job = json.loads(args.job.read_text(encoding="utf-8"))
+    job = initial_qualification_job(json.loads(args.job.read_text(encoding="utf-8")))
+    if "curriculum" in job:
+        print(json.dumps({"component": "qualification_scenario",
+                          "stage": 1, "environment_args": job["environment_args"],
+                          "scope": "fixed initial curriculum scenario"}), flush=True)
     from experiment_hub_bees_native_train import freeze_trainer
     with tempfile.TemporaryDirectory(prefix="bees-qualification-") as temporary:
         root = Path(temporary).resolve() / "job"
