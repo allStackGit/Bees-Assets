@@ -4550,7 +4550,9 @@ def _poca_secondary_memory_admitted(optimizer, shape, input_bytes):
         torch.cuda.set_per_process_memory_fraction(0.50, 1)
         optimizer._bees_secondary_allocator_capped = True
     free, total = torch.cuda.mem_get_info(1)
-    workspace = getattr(optimizer, "_bees_workspace", None)
+    # A split update measures only the primary's reduced workspace; it
+    # cannot replace the full-device reference used to admit later shards.
+    workspace = getattr(optimizer, "_bees_single_device_workspace", None)
     reserve, comparable = _poca_workspace_reserve(workspace, shape, total)
     if not comparable:
         return False
@@ -4578,7 +4580,7 @@ def _poca_try_dual_values(optimizer, current_obs, group_obs, group_actions, coun
 
     share = secondary_learner_share()
     size = int(current_obs[0].shape[0])
-    if (not share or size < 2 or current_obs[0].device != torch.device("cuda", 0)
+    if (not share or counts is None or size < 2 or current_obs[0].device != torch.device("cuda", 0)
             or torch.cuda.device_count() != 2
             or optimizer.policy.use_recurrent
             or getattr(optimizer, "_bees_factorized_poca", False)
@@ -7462,8 +7464,19 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         _POCA_UPDATE_CACHE_STATE.dual_busy = 0
         _POCA_UPDATE_CACHE_STATE.dual_memory_rejections = 0
         _POCA_UPDATE_CACHE_STATE.dual_forward_oom = 0
-        from bees_hub_live_metrics import secondary_learner_share
+        from bees_hub_live_metrics import secondary_learner_share, try_gpu_slot
         _POCA_UPDATE_CACHE_STATE.dual_share = secondary_learner_share()
+        # If the controller retired second-device work, return its unused
+        # allocator memory. Do this at a completed-update boundary, not
+        # every minibatch (which would also disrupt the primary allocator).
+        previous_share = getattr(self.optimizer, "_bees_previous_secondary_share", 0)
+        if previous_share and not _POCA_UPDATE_CACHE_STATE.dual_share:
+            with try_gpu_slot(os.environ.get("BEES_SECONDARY_LEARNER_GPU_LOCK"), 1) as admitted:
+                if admitted and torch.cuda.memory_allocated(1) == 0:
+                    torch.cuda.empty_cache()
+                    self.optimizer._bees_previous_secondary_share = 0
+        elif _POCA_UPDATE_CACHE_STATE.dual_share:
+            self.optimizer._bees_previous_secondary_share = _POCA_UPDATE_CACHE_STATE.dual_share
         # Only the complete trainer update owns these detached statistics;
         # direct optimizer.update callers retain their existing float API.
         _POCA_UPDATE_CACHE_STATE.defer_stats = True
@@ -7944,6 +7957,12 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 **workspace_shape,
                 "peak_extra_bytes": peak_workspace,
             }
+            if getattr(_POCA_UPDATE_CACHE_STATE, "dual_minibatches", 0)==0:
+                previous = getattr(self.optimizer, "_bees_single_device_workspace", None)
+                previous_peak = int(previous["peak_extra_bytes"]) if previous else 0
+                self.optimizer._bees_single_device_workspace = {
+                    **workspace_shape, "peak_extra_bytes": max(previous_peak, peak_workspace),
+                }
         # Optional BC runs after the normal optimizer barrier. Even in a
         # single-GPU job, completion must include its device work.
         if self.optimizer.bc_module and default_device().type == "cuda":
