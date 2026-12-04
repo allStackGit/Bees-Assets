@@ -1884,7 +1884,7 @@ document.addEventListener('DOMContentLoaded', () => {
         row.className='hub-pipeline-stage';
         row.innerHTML='<label>Remote machine <select class="hub-bees-wan-machine"></select></label>'+
             '<label>Unity environments <input class="hub-bees-wan-envs" type="number" min="1" max="512" value="4"></label>'+
-            '<label>CPUs <input class="hub-bees-wan-cpus" type="number" min="1" max="256" value="4"></label>'+
+            '<label>CPUs <input class="hub-bees-wan-cpus" type="number" min="1" value="4"></label>'+
             '<label>RAM (MiB) <input class="hub-bees-wan-ram" type="number" min="128" value="8192"></label>'+
             '<label>GPU <select class="hub-bees-wan-gpus"><option value="0">CPU</option>'+
             '<option value="1">1 exclusive GPU</option></select></label>'+

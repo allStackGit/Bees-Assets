@@ -7644,6 +7644,15 @@ class ExperimentHub {
                     job.frozen_parameters?.worker_payload_sha256===pin.worker_payload_sha256&&
                     Number.isSafeInteger(job.frozen_parameters?.envs)&&job.frozen_parameters.envs>0&&
                     job.final_progress?.steps_completed>0);
+                // Adaptive jobs are not measured at their frozen startup population.
+                // A terminal report with an unsettled resize is not capacity evidence.
+                const measuredPopulation=job=>{
+                    if(job.frozen_parameters.auto_envs!==true)return job.frozen_parameters.envs;
+                    const m=job.final_progress?.metrics||{};
+                    const active=m.actor_active_environments?.value;
+                    const target=m.actor_target_environments?.value;
+                    return Number.isSafeInteger(active)&&active>0&&active===target?active:null;
+                };
                 const allowed=['cpu'];
                 if(value.allow_actor_gpus===true&&machine.gpu_projects?.includes('bees_rollout')&&
                     (machine.agent_platform==='win32'?
@@ -7654,10 +7663,18 @@ class ExperimentHub {
                 for(const device of allowed) {
                     const comparable=prior.filter(job=>job.frozen_parameters.device===device);
                     const observed=comparable.map(job=>{
+                        const population=measuredPopulation(job);
+                        if(!population)return null;
+                        if(job.frozen_parameters.auto_envs===true) {
+                            const sampled=job.final_progress?.metrics?.actor_adaptive_memory_bytes?.value;
+                            // A whole-job peak can belong to a different environment
+                            // count. Use the matching live sample for adaptive jobs.
+                            return Number.isFinite(sampled)&&sampled>0?sampled/1048576/population:null;
+                        }
                         const usage=job.final_resource_usage||{};
                         const peak=Math.max(usage.peak_observed_memory_mb||0,
                             (usage.peak_job_memory_bytes||0)/1048576);
-                        return peak>0?peak/job.frozen_parameters.envs:null;
+                        return peak>0?peak/population:null;
                     }).filter(n=>Number.isFinite(n)&&n>0);
                     const perEnv=observed.length?Math.max(256,Math.ceil(Math.max(...observed)*1.25)):2048;
                     // Reserve the actual available CPU capacity. The actor's
@@ -7666,16 +7683,18 @@ class ExperimentHub {
                     const cpus=capacity.cpus;
                     const envs=Math.min(MAX_NATIVE_REMOTE_ENVS,cpus,Math.floor((ram-2048)/perEnv));
                     if(envs<1)continue;
-                    // Reserve real growth headroom, rather than equating a
-                    // Unity environment with a permanently occupied CPU.
-                    const resources={cpus,ram_mb:Math.min(ram,2048+perEnv*Math.min(MAX_NATIVE_REMOTE_ENVS,2*cpus)),
-                        gpu_count:device==='cuda'?1:0};
+                    // Auto actors own the remaining CPU lease. Give their live
+                    // population search the actual remaining memory budget too,
+                    // rather than stopping growth at an estimated two envs/core.
+                    // The worker still enforces its measured RAM safety headroom.
+                    const resources={cpus,ram_mb:ram,gpu_count:device==='cuda'?1:0};
                     const placement=resourcePlacements([machine],snapshot.reservations,resources)[0];
                     if(!placement?.capacity_fits||placement.observed_headroom_block)continue;
                     const usefulPerEnv=medianPositive(comparable.map(job=>{
                         const m=job.final_progress?.metrics||{};
                         const rate=m.actor_consumed_steps_per_second?.value;
-                        return Number.isFinite(rate)&&rate>0?rate/job.frozen_parameters.envs:null;
+                        const population=measuredPopulation(job);
+                        return population&&Number.isFinite(rate)&&rate>0?rate/population:null;
                     }));
                     const busy=placement.observed_host_cpu_busy_pct??0;
                     options.push({score:envs*(1-busy/100),usefulPerEnv,
