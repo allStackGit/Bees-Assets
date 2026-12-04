@@ -70,6 +70,17 @@ class MaskedContinuousEntropyTests(unittest.TestCase):
         )
         self.assertAlmostEqual(float(entropy.item()), 8.0 * per_dimension, places=6)
 
+        coefficients = dict.fromkeys(compat.ENTROPY_GROUPS, 0.005)
+        _, weighted = compat._masked_action_log_probs_and_entropy(
+            action_model, actions, dists, masks, entropy_coefficients=coefficients)
+        self.assertAlmostEqual(float(weighted.item()), 0.005 * float(entropy.item()), places=6)
+
+        coefficients.update(movement=0.01, aiming=0.02, communication=0.03)
+        _, weighted = compat._masked_action_log_probs_and_entropy(
+            action_model, actions, dists, masks, entropy_coefficients=coefficients)
+        self.assertAlmostEqual(float(weighted.item()),
+                               (2 * 0.01 + 2 * 0.02 + 4 * 0.03) * per_dimension, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()

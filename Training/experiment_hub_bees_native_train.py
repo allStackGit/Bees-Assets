@@ -34,6 +34,8 @@ EXTERNAL_CHECKPOINT_EVALUATION = True
 LOCAL_COLLECTOR_PIPELINE = True
 WAN_EXTERNAL_EVALUATION = True
 GAME_IDENTITY_VERSION = 2
+ACTION_GROUP_ENTROPY = True
+ENTROPY_GROUPS = ("movement", "aiming", "firing", "special_abilities", "communication")
 MAX_EVENT_FILES = 64
 MAX_METRIC_BYTES = 32768
 MAX_EVENT_ROWS_PER_POLL = 4096
@@ -472,11 +474,16 @@ def freeze_trainer(job: dict, root: Path) -> Path:
         "summary_freq": ("summary_freq",),
         "keep_checkpoints": ("keep_checkpoints",),
     }
-    if not isinstance(frozen,dict) or any(key not in paths for key in frozen):
+    group_keys = {"beta_" + group for group in ENTROPY_GROUPS}
+    if not isinstance(frozen,dict) or any(key not in paths and key not in group_keys for key in frozen):
         raise ValueError("Unrecognized Bees trainer override.")
     for key,value in frozen.items():
         if isinstance(value,bool) or not isinstance(value,(float,int)) or not math.isfinite(value):
             raise ValueError("Invalid Bees trainer setting.")
+        if key in group_keys:
+            if not 0 <= value <= 0.5:
+                raise ValueError("Invalid Bees action-group entropy coefficient: " + key)
+            continue
         target = behavior
         segments = paths[key]
         for segment in segments[:-1]:
@@ -1246,6 +1253,16 @@ def main():
         *(["--env-args",*job["environment_args"]] if job["environment_args"] else []),
     ]
     child_env = os.environ.copy()
+    child_env.pop("BEES_ACTION_GROUP_ENTROPY", None)
+    group_overrides = job["hyperparameters"]
+    if any("beta_" + group in group_overrides for group in ENTROPY_GROUPS):
+        with trainer.open(encoding="utf-8") as handle:
+            fallback_beta = yaml.safe_load(handle)["behaviors"]["BeesRL1v1"]["hyperparameters"]["beta"]
+        group_betas = {group: group_overrides.get("beta_" + group, fallback_beta)
+                       for group in ENTROPY_GROUPS}
+        child_env["BEES_ACTION_GROUP_ENTROPY"] = json.dumps(group_betas, sort_keys=True)
+        print("[Bees native Hub] Action-group entropy coefficients: " +
+              child_env["BEES_ACTION_GROUP_ENTROPY"], flush=True)
     if actor_pipeline:
         # Leave the bulk of the leased CPU population available for Unity
         # and trajectory processing, rather than a host-sized BLAS pool.

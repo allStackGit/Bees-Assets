@@ -32,7 +32,7 @@ const SCHEMA=[
   ],
   [
     "beta",
-    "Entropy coefficient",
+    "Legacy entropy coefficient (fallback)",
     0.01,
     0,
     0.5,
@@ -157,12 +157,20 @@ const SCHEMA=[
     "keep_checkpoints"
   ]
 ];
+const GROUP_SCHEMA=['movement','aiming','firing','special_abilities','communication'].map(group=>[
+    'beta_'+group,'Entropy coefficient — '+group.replace('_',' '),0.005,0,0.5,false,
+]);
+function supportedRows(protocol,defaults) {
+    const rows=SCHEMA.slice(0,protocol>=3?SCHEMA.length:7);
+    return protocol>=3 ? [...rows,...GROUP_SCHEMA.filter(row=>!defaults||
+        Object.hasOwn(defaults,row[0]))] : rows;
+}
 function inRange(value,row) {
     return typeof value==='number'&&Number.isFinite(value)&&
         value>=row[3]&&value<=row[4]&&(!row[5]||Number.isSafeInteger(value));
 }
 function fields(protocol=3,defaults=null) {
-    return SCHEMA.slice(0,protocol>=3?SCHEMA.length:7).map(row=>{
+    return supportedRows(protocol,defaults).map(row=>{
         const [key,label,baseline,min,max,integer]=row;
         const value=defaults?defaults[key]:baseline;
         if(!inRange(value,row))throw Error('Pinned Bees trainer has an unsupported '+key+' default.');
@@ -173,7 +181,7 @@ function fields(protocol=3,defaults=null) {
 function validate(overrides={},protocol=3,defaults=null) {
     if(!overrides||typeof overrides!=='object'||Array.isArray(overrides))
         throw Error('Bees trainer overrides must be an object.');
-    const rows=SCHEMA.slice(0,protocol>=3?SCHEMA.length:7);
+    const rows=supportedRows(protocol,defaults);
     const table=new Map(rows.map(row=>[row[0],row]));
     for(const [key,value] of Object.entries(overrides))
         if(!table.has(key)||!inRange(value,table.get(key)))
@@ -199,4 +207,4 @@ function supports(catalog,overrides={}) {
         return true;
     }catch{return false;}
 }
-module.exports={SCHEMA,fields,validate,supports};
+module.exports={SCHEMA,GROUP_SCHEMA,fields,validate,supports};

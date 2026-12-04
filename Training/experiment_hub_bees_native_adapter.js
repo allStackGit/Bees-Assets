@@ -265,6 +265,8 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
         throw Error('Bees native Python/trainer probe failed: '+
             String(probe.error?.message||probe.stderr||probe.stdout||probe.status).trim().slice(-1600));
     const defaults=JSON.parse(String(probe.stdout||'').trim().split(/\r?\n/).at(-1));
+    if(protocol>=3&&fs.readFileSync(runner,'utf8').includes('ACTION_GROUP_ENTROPY = True'))
+        for(const [key,,baseline] of trainerSettings.GROUP_SCHEMA)defaults[key]=baseline;
     const hyperFields=trainerSettings.fields(protocol,defaults);
     const key=wanKeyPath?privateKey(wanKeyPath):null;
     const port=brokerPort(wanBrokerPort);

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import faulthandler
+import json
 import math
 import os
 import shutil
@@ -35,6 +36,36 @@ BEES_CAPABILITY_SPECIAL_PHASE_INDEX = BEES_CAPABILITY_START + 4
 BEES_BARGE_SHIP_TYPE_SCALAR = -1.0 / 23.0
 BEES_HEALING_SPECIAL_ACTION = 3
 ACTION_ENTROPY_EPSILON = 1e-7
+ENTROPY_GROUPS = ("movement", "aiming", "firing", "special_abilities", "communication")
+
+
+def _load_action_group_entropy():
+    """Read immutable per-job absolute coefficients, not multipliers of beta."""
+    raw = os.environ.get("BEES_ACTION_GROUP_ENTROPY")
+    if raw is None:
+        return None
+    values = json.loads(raw)
+    if (not isinstance(values, dict) or set(values) != set(ENTROPY_GROUPS)
+            or any(type(value) not in (int, float) or not math.isfinite(value)
+                   or not 0 <= value <= 0.5 for value in values.values())):
+        raise ValueError("Invalid Bees action-group entropy coefficients.")
+    return values
+
+
+_ACTION_GROUP_ENTROPY = _load_action_group_entropy()
+
+
+def _entropy_loss_scale(beta):
+    return beta if _ACTION_GROUP_ENTROPY is None else 1.0
+
+
+def _entropy_coefficient_stats(beta):
+    if _ACTION_GROUP_ENTROPY is None:
+        return {"Policy/Beta": beta}
+    return {"Policy/Beta/" + group: value
+            for group, value in _ACTION_GROUP_ENTROPY.items()}
+
+
 POCA_ENCODER_CHUNK_ROWS = 2048
 POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES = 2048
 POCA_TRAJECTORY_TIMING_REPORT_SECONDS = 30.0
@@ -527,12 +558,15 @@ def _bees_masked_behavioral_cloning_loss(
     return loss
 
 
-def _masked_action_log_probs_and_entropy(action_model, actions, dists, masks):
+def _masked_action_log_probs_and_entropy(action_model, actions, dists, masks,
+                                         *, entropy_coefficients=None):
     """Mirror ML-Agents 1.1.0 action statistics while excluding nonexistent aim slots."""
 
     from mlagents.torch_utils import torch
     from mlagents.trainers.torch_entities.action_log_probs import ActionLogProbs
 
+    if entropy_coefficients is not None and not _is_bees_action_spec(action_model.action_spec):
+        raise ValueError("Action-group entropy requires the Bees v26 action schema.")
     entropies = []
     continuous_log_prob = None
     discrete_log_probs = None
@@ -560,6 +594,8 @@ def _masked_action_log_probs_and_entropy(action_model, actions, dists, masks):
                 :, :BEES_CONTINUOUS_ACTIONS
             ].to(activity.dtype)
         if activity is None:
+            if entropy_coefficients is not None:
+                raise ValueError("Action-group entropy requires valid Bees action masks.")
             entropies.append(dists.continuous.entropy())
         else:
             continuous_log_prob = continuous_log_prob * activity
@@ -567,9 +603,20 @@ def _masked_action_log_probs_and_entropy(action_model, actions, dists, masks):
                 2 * math.pi * math.e * dists.continuous.std**2
                 + ACTION_ENTROPY_EPSILON
             )
-            entropies.append(
-                (per_dimension_entropy * activity).sum(dim=1, keepdim=True)
-            )
+            active_entropy = per_dimension_entropy * activity
+            if entropy_coefficients is not None:
+                aim_start = BEES_MOVEMENT_CONTINUOUS_ACTIONS
+                comm_start = BEES_CONTINUOUS_ACTIONS - BEES_COMMUNICATION_CONTINUOUS_ACTIONS
+                entropies.extend((
+                    active_entropy[:, :aim_start].sum(dim=1, keepdim=True)
+                    * entropy_coefficients["movement"],
+                    active_entropy[:, aim_start:comm_start].sum(dim=1, keepdim=True)
+                    * entropy_coefficients["aiming"],
+                    active_entropy[:, comm_start:].sum(dim=1, keepdim=True)
+                    * entropy_coefficients["communication"],
+                ))
+            else:
+                entropies.append(active_entropy.sum(dim=1, keepdim=True))
 
     if dists.discrete is not None:
         discrete_log_probs = []
@@ -613,6 +660,9 @@ def _masked_action_log_probs_and_entropy(action_model, actions, dists, masks):
                     BEES_CONTINUOUS_ACTIONS + branch_index,
                 ].to(branch_entropy.dtype)
                 branch_entropy = branch_entropy * branch_activity.unsqueeze(1)
+            if entropy_coefficients is not None:
+                group = "firing" if branch_index < BEES_WEAPON_SLOTS else "special_abilities"
+                branch_entropy = branch_entropy * entropy_coefficients[group]
             entropies.append(branch_entropy)
 
     action_log_probs = ActionLogProbs(
@@ -5922,7 +5972,7 @@ def _poca_full_cuda_graph_update(
             "Losses/Baseline Loss": baseline_loss.detach().clone(),
             "Policy/Learning Rate": decay_lr,
             "Policy/Epsilon": decay_eps,
-            "Policy/Beta": decay_bet,
+            **_entropy_coefficient_stats(decay_bet),
         }
 
     # Avoid pinning a large graph allocation when the current workload already
@@ -6048,7 +6098,7 @@ def _poca_full_cuda_graph_update(
         loss = (
             policy_loss
             + 0.5 * (value_loss + 0.5 * baseline_loss)
-            - decay_bet
+            - _entropy_loss_scale(decay_bet)
             * ModelUtils.masked_mean(
                 entropy,
                 static["loss_masks"],
@@ -6132,7 +6182,7 @@ def _poca_full_cuda_graph_update(
         "Losses/Baseline Loss": baseline_loss.detach().clone(),
         "Policy/Learning Rate": decay_lr,
         "Policy/Epsilon": decay_eps,
-        "Policy/Beta": decay_bet,
+        **_entropy_coefficient_stats(decay_bet),
     }
 
 
@@ -8358,6 +8408,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             actions,
             dists,
             masks,
+            entropy_coefficients=_ACTION_GROUP_ENTROPY,
         )
 
     def weighted_masked_mean(tensor, masks):
@@ -8987,7 +9038,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             loss = (
                 policy_loss
                 + 0.5 * (value_loss + 0.5 * baseline_loss)
-                - decay_bet * ModelUtils.masked_mean(entropy, loss_masks)
+                - _entropy_loss_scale(decay_bet) * ModelUtils.masked_mean(entropy, loss_masks)
             )
         else:
             policy_loss = value_loss.detach().new_zeros(())
@@ -9073,7 +9124,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             "Losses/Baseline Loss": baseline_stat,
             "Policy/Learning Rate": decay_lr,
             "Policy/Epsilon": decay_eps,
-            "Policy/Beta": decay_bet,
+            **_entropy_coefficient_stats(decay_bet),
         }
         if actor_update:
             update_stats["Losses/Policy Loss"] = policy_stat
@@ -9467,8 +9518,8 @@ def install_value_estimate_key_fix() -> Optional[Callable[[str], object]]:
     guard so an unexpected vendor change cannot be patched silently.
 
     This installer also enables the continuous-sigma guard and inactive continuous
-    weapon-action masking. PPO beta is left entirely to ML-Agents' configured
-    constant beta schedule so exploration pressure can be adjusted manually.
+    weapon-action masking. PPO uses the configured scalar beta unless the
+    native job supplies absolute coefficients for the Bees action groups.
 
     Returns the original static method when the value-key patch was installed,
     or None when the installed package already exposes the correct key.
