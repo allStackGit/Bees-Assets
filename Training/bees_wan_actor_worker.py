@@ -2630,6 +2630,11 @@ class ActorSession:
             if torch.device(actor_device).type != "cpu":
                 raise RuntimeError("Shared local GPU collectors must not own CUDA contexts.")
             self._local_inference = LocalInferencePool(Path(inference_directory))
+            # Shared GPU collectors pay a network/serialization and forward
+            # launch cost per request. Begin with a small local ready window
+            # rather than sending every isolated Unity response immediately.
+            # The existing actor target may still adjust this at runtime.
+            self._requested_gather_index = READY_GATHER_MICROSECONDS.index(1000)
         self._ensure_unity_timer_directory()
         factory = learn.create_environment_factory(
             options.env_settings.env_path,
