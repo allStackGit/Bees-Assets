@@ -892,6 +892,25 @@ def _trust_region_policy_loss_with_dimension_mask(
     return (element_loss * weights).sum() / torch.clamp(denominator, min=1.0)
 
 
+def _poca_value_losses(values, baselines, old_values, old_baselines, returns,
+                       epsilon, masks):
+    """Return value and baseline losses, preserving the vendor fallback."""
+    from mlagents.trainers.torch_entities.utils import ModelUtils
+    from bees_poca_fused_losses import paired_value_losses
+
+    fused = paired_value_losses(
+        values, baselines, old_values, old_baselines, returns, masks,
+        getattr(_POLICY_DIMENSION_MASK_STATE, "sample_weights", None),
+        getattr(_POLICY_DIMENSION_MASK_STATE, "global_mean_mass", None),
+        epsilon,
+    )
+    if fused is not None:
+        return fused
+    baseline = ModelUtils.trust_region_value_loss(baselines, old_baselines, returns, epsilon, masks)
+    value = ModelUtils.trust_region_value_loss(values, old_values, returns, epsilon, masks)
+    return value, baseline
+
+
 def _structured_training_slot_limits(
     policy,
     batch,
@@ -3923,6 +3942,9 @@ def _poca_forward_input_bytes(cache, indices, device):
             + len(local) * (1 + maximum) * 4096)
 
 
+_LEARNER_SDPA = os.environ.get("BEES_LEARNER_SDPA") == "1"
+
+
 def _poca_residual_attention(module, inp, mask):
     """GPU equivalent of pinned ML-Agents ResidualSelfAttention.
 
@@ -3970,16 +3992,27 @@ def _poca_residual_attention(module, inp, mask):
         # Retain the pinned vendor's numerical key transform. Its in-place
         # export workaround cannot operate on an unbound projection view.
         k = (k - 1.0) + 1.0
-        # Explicit contiguous head layout avoids separate implicit copies
-        # when matmul flattens the batch and head dimensions.
-        q = q.reshape(batch * heads, width, head_size)
-        k = k.reshape(batch * heads, width, head_size)
-        v = v.reshape(batch * heads, width, head_size)
-        scores = torch.bmm(q, k.transpose(1, 2)).reshape(batch, heads, width, width)
-        blocked = mask[:, None, None, :]
-        scores = (1.0 - blocked) * scores / math.sqrt(embedding) + blocked * module.attention.NEG_INF
-        weights = torch.softmax(scores, dim=-1).reshape(batch * heads, width, width)
-        output = torch.bmm(weights, v).reshape(batch, heads, width, head_size)
+        if _LEARNER_SDPA:
+            # Let PyTorch select a supported fused backend; FP32 inputs,
+            # binary key masks and the original embedding-width scale are
+            # retained. Excluded keys have zero probability (the reference
+            # uses -1e6, effectively zero for ordinary finite scores).
+            # Backend selection may fall back to the math implementation.
+            output = F.scaled_dot_product_attention(
+                q, k, v, attn_mask=(mask[:, None, None, :] == 0),
+                dropout_p=0.0, is_causal=False, scale=1.0/math.sqrt(embedding),
+            )
+        else:
+            # Explicit contiguous head layout avoids separate implicit copies
+            # when matmul flattens the batch and head dimensions.
+            q = q.reshape(batch * heads, width, head_size)
+            k = k.reshape(batch * heads, width, head_size)
+            v = v.reshape(batch * heads, width, head_size)
+            scores = torch.bmm(q, k.transpose(1, 2)).reshape(batch, heads, width, width)
+            blocked = mask[:, None, None, :]
+            scores = (1.0 - blocked) * scores / math.sqrt(embedding) + blocked * module.attention.NEG_INF
+            weights = torch.softmax(scores, dim=-1).reshape(batch * heads, width, width)
+            output = torch.bmm(weights, v).reshape(batch, heads, width, head_size)
         output = output.transpose(1, 2).reshape(batch, width, embedding)
     output = F.layer_norm(
         learner_linear(output, module.fc_out.weight, module.fc_out.bias) + norm,
@@ -7575,19 +7608,9 @@ def _poca_full_cuda_graph_update(
             memories=[],
             sequence_length=poca_optimizer.policy.sequence_length,
         )
-        baseline_loss = ModelUtils.trust_region_value_loss(
-            baselines,
-            static["old_baselines"],
-            static["returns"],
-            decay_eps,
-            static["loss_masks"],
-        )
-        value_loss = ModelUtils.trust_region_value_loss(
-            values,
-            static["old_values"],
-            static["returns"],
-            decay_eps,
-            static["loss_masks"],
+        value_loss, baseline_loss = _poca_value_losses(
+            values, baselines, static["old_values"], static["old_baselines"],
+            static["returns"], decay_eps, static["loss_masks"],
         )
         policy_loss = ModelUtils.trust_region_policy_loss(
             static["advantages"],
@@ -10733,11 +10756,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         policy = ModelUtils.trust_region_policy_loss(
                             targets["advantages"], probs.flatten(), targets["old_log_probs"], masks, epsilon
                         )
-                        value = ModelUtils.trust_region_value_loss(
-                            values, targets["old_values"], targets["returns"], epsilon, masks
-                        )
-                        baseline = ModelUtils.trust_region_value_loss(
-                            baselines, targets["old_baselines"], targets["returns"], epsilon, masks
+                        value, baseline = _poca_value_losses(
+                            values, baselines, targets["old_values"], targets["old_baselines"],
+                            targets["returns"], epsilon, masks,
                         )
                         objective = policy + 0.5 * (value + 0.5 * baseline) - (
                             _entropy_loss_scale(targets["beta"]) * ModelUtils.masked_mean(entropy, masks)
@@ -10874,19 +10895,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 log_probs = log_probs.flatten()
 
             started = time.perf_counter()
-            baseline_loss = ModelUtils.trust_region_value_loss(
-                baselines,
-                old_baseline_values,
-                returns,
-                decay_eps,
-                loss_masks,
-            )
-            value_loss = ModelUtils.trust_region_value_loss(
-                values,
-                old_values,
-                returns,
-                decay_eps,
-                loss_masks,
+            value_loss, baseline_loss = _poca_value_losses(
+                values, baselines, old_values, old_baseline_values,
+                returns, decay_eps, loss_masks,
             )
             if actor_update:
                 policy_loss = ModelUtils.trust_region_policy_loss(
