@@ -489,8 +489,9 @@ def compare_learner_kernels(root, job, options, behavior, spec, policy, records,
             return any(count>0 and key.split(":")[0] in names
                        for key,count in dispatches.items())
         observed = {
-            "BEES_LEARNER_FUSED_LOSSES":all(used(name) for name in (
-                "fused_policy","fused_value","fused_gaussian","fused_categorical")),
+            "BEES_LEARNER_FUSED_LOSSES":(
+                all(used(name) for name in ("fused_policy","fused_value","fused_categorical"))
+                and used("fused_gaussian","fused_mixed_continuous")),
             "BEES_PACKED_ATTENTION_TRITON":used("packed_attention"),
             "BEES_LEARNER_BF16":used("bf16_linear","bf16_batched_linear"),
             "BEES_LEARNER_SDPA":used("sdpa_api"),
