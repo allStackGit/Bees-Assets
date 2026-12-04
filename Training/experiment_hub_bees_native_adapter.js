@@ -185,6 +185,12 @@ const METRICS=Object.freeze(['training_steps','training_steps_this_job','elapsed
     'learner_progress_age_seconds','mean_group_reward','extrinsic_value_estimate','extrinsic_baseline_estimate',
     'ppo_updates_this_job','ppo_total_seconds','ppo_total_minibatches','ppo_update_seconds',
     'ppo_materialize_seconds','ppo_minibatches','ppo_update_experiences','ppo_minibatches_per_second','ppo_busy_fraction',
+    ...['optimizer_rows','first_epoch_rows','total_optimizer_rows','total_first_epoch_rows',
+        'total_buffer_experiences','first_epoch_rows_per_update_second','optimizer_rows_per_update_second',
+        'first_epoch_rows_per_wall_second','optimizer_rows_per_wall_second','buffer_experiences_per_wall_second',
+        ...['graph_full_captures','graph_full_replays','graph_adam_captures','graph_adam_replays',
+            'graph_layout_skips','graph_memory_skips','dual_graph_captures','dual_graph_replays']
+            .flatMap(key=>[key,'total_'+key])].map(key=>'ppo_'+key),
     'environment_steps_per_second','mean_reward','mean_episode_steps',
     'policy_loss','value_loss','policy_entropy','self_play_elo',
     'gradient_noise_sample_update','gradient_noise_probe_rows',
