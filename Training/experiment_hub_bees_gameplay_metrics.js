@@ -17,6 +17,7 @@ for(const side of ['bee','human']) {
     counts[side+'_missed_shots']=side+'_miss_sum';
     counts[side+'_near_misses']=side+'_near_miss_sum';
     counts[side+'_aim_samples']=side+'_aim_error_samples';
+    counts[side+'_requested_aim_samples']=side+'_requested_aim_error_samples';
     for(const [name,[n,d,unit]] of Object.entries({
         shots_per_episode:['shots','shot_episodes','scalar'],
         hit_rate:['hits','hit_shots','ratio'],
@@ -32,6 +33,12 @@ for(const side of ['bee','human']) {
         intercept_within_5_rate:['intercept_within_5_sum','intercept_within_5_samples','ratio'],
         no_reachable_center_intercept_rate:['no_reachable_intercept_sum','no_reachable_intercept_samples','ratio'],
         known_enemy_aim_change_rate:['known_enemy_aim_change_sum','known_enemy_aim_change_samples','ratio'],
+        held_aim_rate:['held_aim_sum','held_aim_samples','ratio'],
+        known_enemy_rate:['known_enemy_sum','known_enemy_samples','ratio'],
+        mean_requested_aim_error_deg:['requested_aim_error_sum','requested_aim_error_samples','scalar'],
+        requested_aim_within_5_rate:['requested_aim_within_5_sum','requested_aim_within_5_samples','ratio'],
+        requested_aim_within_15_rate:['requested_aim_within_15_sum','requested_aim_within_15_samples','ratio'],
+        requested_aim_within_30_rate:['requested_aim_within_30_sum','requested_aim_within_30_samples','ratio'],
         nearest_known_enemy_within_nominal_range_rate:['nearest_known_enemy_within_range_sum','nearest_known_enemy_within_range_samples','ratio'],
     }))ratios[side+'_'+name]=[side+'_'+n,side+'_'+d,unit];
 }

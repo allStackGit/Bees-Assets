@@ -138,6 +138,12 @@ class EpisodeMetrics:
                 decisions = aim.get("policy_decisions")
                 if isinstance(decisions, dict):
                     pair(decisions, "fresh_aim_samples", "requested_samples", "known_enemy_aim_change")
+                    pair(decisions, "held_aim_samples", "requested_samples", "held_aim")
+                    pair(decisions, "with_known_enemy", "policy_decisions", "known_enemy")
+                    pair(decisions, "requested_error_sum_deg", "requested_samples", "requested_aim_error", "scalar")
+                    for threshold in (5, 15, 30):
+                        pair(decisions, f"requested_within_{threshold}deg", "requested_samples",
+                             f"requested_aim_within_{threshold}")
                     pair(decisions, "nearest_known_enemy_within_range",
                          "nearest_known_enemy_range_samples", "nearest_known_enemy_within_range")
                 for field in ("first_fire_distance", "first_hit_distance"):
