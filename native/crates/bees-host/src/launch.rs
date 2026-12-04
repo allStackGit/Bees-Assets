@@ -15080,10 +15080,9 @@ fn run_battle(
         client.set_map_backgrounds(
             source_levels.iter().map(|source| source.map_background).collect(),
         );
-        // Stage/user settings are common to these simultaneously captured
-        // Levels, while an operator can override edge panning with F6.
+        // Each Level can author its own default. F6 is still a user override.
         client.set_source_edge_scrolling(
-            source_levels[0].camera_edge_scrolling,
+            source_levels.iter().map(|source| source.camera_edge_scrolling).collect(),
         );
         // Unity StageTitania2HumanFleetAtCenter assigns this precise
         // Stage.DefaultCameraPosition before the Beenoculars briefing.

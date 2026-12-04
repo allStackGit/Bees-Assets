@@ -310,7 +310,7 @@ internal static class NativePhysicalSceneExporter
     private sealed class CameraMotion
     {
         public int scroll_step, zoom_step, initial_half_height;
-        public float[] initial_center;
+        public float[] initial_center, mouse_edge_distance;
         public bool unlocked;
     }
 
@@ -496,6 +496,11 @@ internal static class NativePhysicalSceneExporter
                 zoom_step = level.Stage.ZoomSpeed,
                 initial_half_height = level.Stage.DefaultZoom,
                 initial_center = ExportInitialCameraCenter(level),
+                mouse_edge_distance = new[]
+                {
+                    level.Stage.MouseScrollDistanceFromEdge.x,
+                    level.Stage.MouseScrollDistanceFromEdge.y
+                },
                 unlocked = level.Stage.UnlockCamera
             },
             camera_edge_scrolling = level.Stage.UseMouseScrolling ||

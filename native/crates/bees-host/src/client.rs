@@ -276,7 +276,7 @@ pub struct NativeClient {
     last_title_update: Option<Instant>,
     performance: NativeLivePerformance,
     /// Authored camera default when the player has no saved override.
-    source_edge_scrolling: bool,
+    source_edge_scrolling: Vec<Option<bool>>,
     /// The original FreePlay/FishTank menu may disable display fog;
     /// campaign and Challenge visibility cannot be overridden.
     allow_freeplay_fog: bool,
@@ -489,7 +489,7 @@ impl NativeClient {
             fleet_career_inspection_samples: 0,
             last_title_update: None,
             performance: NativeLivePerformance::new(now),
-            source_edge_scrolling: false,
+            source_edge_scrolling: Vec::new(),
             allow_freeplay_fog: false,
             allow_freeplay_restart: false, allow_freeplay_save: false,
             allow_new_squads: false,
@@ -583,10 +583,12 @@ impl NativeClient {
     }
 
     /// Imported once from the source scene, not inferred from a UI map.
-    pub fn set_source_edge_scrolling(&mut self, enabled: Option<bool>) {
-        if let Some(enabled) = enabled {
-            self.source_edge_scrolling = enabled;
-        }
+    pub fn set_source_edge_scrolling(&mut self, enabled_by_world: Vec<Option<bool>>) {
+        self.source_edge_scrolling = enabled_by_world;
+    }
+
+    fn active_source_edge_scrolling(&self) -> bool {
+        self.source_edge_scrolling.get(self.selected_world).copied().flatten().unwrap_or(false)
     }
 
     pub fn set_source_zoom_limits(&mut self, limits: Vec<Option<(f32, f32)>>) {
@@ -1861,8 +1863,9 @@ impl NativeClient {
             self.spectator_follow = None;
             self.renderer.camera = NativeCamera::fit(self.bounds, width, height);
         }
+        let edge_scrolling = self.active_source_edge_scrolling();
         if self.window.is_active() && !source_shortcut && self.window.is_key_pressed(Key::F6, KeyRepeat::No) {
-            self.input_feedback = self.controls.toggle_edge_scrolling(self.source_edge_scrolling);
+            self.input_feedback = self.controls.toggle_edge_scrolling(edge_scrolling);
         }
         let camera_motion = self.active_source_camera();
         let speed = self.renderer.camera.pan_distance(elapsed, camera_motion, false);
@@ -1913,19 +1916,13 @@ impl NativeClient {
         } else {
             self.middle_drag_last = None;
         }
-        if self.controls.edge_scrolling(self.source_edge_scrolling) && self.window.is_active() &&
+        if self.controls.edge_scrolling(edge_scrolling) && self.window.is_active() &&
             !camera_grab && !self.renderer.show_shooting_menu && !pointer_over_battle_button {
             if let Some((x, y)) = mouse.filter(|&(x, y)|
                 self.renderer.minimap_world_at(bounds, x, y).is_none()) {
-                // Unity's left/right and top/bottom edge pan, adapted to
-                // framebuffer coordinates. Fixed physical pixels produce
-                // consistent input across 4K and small windows.
-                const EDGE: f32 = 18.0;
-                let distance = self.renderer.camera.pan_distance(elapsed, camera_motion, true);
-                if x <= EDGE { pan_x -= distance; }
-                else if x >= width as f32 - EDGE { pan_x += distance; }
-                if y <= EDGE { pan_y += distance; }
-                else if y >= height as f32 - EDGE { pan_y -= distance; }
+                let pan = self.renderer.camera.edge_pan((x, y), (width, height), elapsed, camera_motion);
+                pan_x += pan.x;
+                pan_y += pan.y;
             }
         }
         if pan_x != 0.0 || pan_y != 0.0 {

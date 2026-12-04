@@ -2174,15 +2174,17 @@ fn camera_zoom_limits(state: &Value) -> Option<(f32, f32)> {
 
 fn camera_motion(state: &Value) -> Option<NativeCameraMotion> {
     let motion = state.get("camera_motion")?;
+    let point = |field: &str| {
+        let [x, y] = motion[field].as_array()?.as_slice() else { return None; };
+        Some([x.as_f64()? as f32, y.as_f64()? as f32])
+    };
     Some(NativeCameraMotion {
         scroll_step: i32::try_from(motion["scroll_step"].as_i64()?).ok()?,
         zoom_step: i32::try_from(motion["zoom_step"].as_i64()?).ok()?,
         initial_half_height: motion["initial_half_height"].as_i64()
             .and_then(|height| i32::try_from(height).ok()),
-        initial_center: motion["initial_center"].as_array().and_then(|values| {
-            let [x, y] = values.as_slice() else { return None; };
-            Some([x.as_f64()? as f32, y.as_f64()? as f32])
-        }),
+        initial_center: point("initial_center"),
+        mouse_edge_distance: point("mouse_edge_distance"),
         unlocked: motion["unlocked"].as_bool().unwrap_or(false),
     })
 }
@@ -5420,18 +5422,11 @@ pub fn connect_remote_with_trust(
                 if let Some((x,y))=mouse.filter(|&(x,y)|
                     x>=0.0&&x<FIELD as f32&&y>=0.0&&y<HEIGHT as f32&&
                     !minimap.is_some_and(|layout|layout.world_at(x,y).is_some())) {
-                    const EDGE:f32=18.0;
-                    let distance = cam.pan_distance(elapsed, camera_motion, true);
-                    let mut horizontal=0.0;
-                    let mut vertical=0.0;
-                    if x<=EDGE {horizontal-=distance;}
-                    else if x>=FIELD as f32-EDGE {horizontal+=distance;}
-                    if y<=EDGE {vertical+=distance;}
-                    else if y>=HEIGHT as f32-EDGE {vertical-=distance;}
-                    if horizontal!=0.0||vertical!=0.0 {
-                        spectator_follow=None;
-                        cam.center+=Vec2::new(horizontal,vertical);
-                        peer.metrics.camera_edge_pan_frames+=1;
+                    let pan = cam.edge_pan((x, y), (FIELD, HEIGHT), elapsed, camera_motion);
+                    if pan != Vec2::ZERO {
+                        spectator_follow = None;
+                        cam.center += pan;
+                        peer.metrics.camera_edge_pan_frames += 1;
                     }
                 }
             }

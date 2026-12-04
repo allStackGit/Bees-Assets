@@ -1362,6 +1362,7 @@ pub struct NativeCameraMotion {
     pub zoom_step: i32,
     pub initial_half_height: Option<i32>,
     pub initial_center: Option<[f32; 2]>,
+    pub mouse_edge_distance: Option<[f32; 2]>,
     #[serde(default)]
     pub unlocked: bool,
 }

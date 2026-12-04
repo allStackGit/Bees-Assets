@@ -154,6 +154,28 @@ impl NativeCamera {
         elapsed * world_units_per_second
     }
 
+    pub(crate) fn edge_pan(
+        self, (x, y): (f32, f32), (width, height): (usize, usize), elapsed: f32,
+        motion: Option<NativeCameraMotion>,
+    ) -> Vec2 {
+        let [horizontal, vertical] = motion.and_then(|source| source.mouse_edge_distance)
+            .filter(|edges| edges.iter().all(|edge| edge.is_finite()))
+            .map_or([18.0, 18.0], |edges| edges.map(|edge| edge.abs() * self.pixels_per_unit));
+        let width = width as f32;
+        let height = height as f32;
+        let step = self.pan_distance(elapsed, motion, true);
+        let dx = if horizontal == 0.0 { 0.0 }
+            else if x < horizontal { -step }
+            else if x >= width - horizontal { step }
+            else { 0.0 };
+        // Unity's screen-space Y increases from the bottom edge.
+        let dy = if vertical == 0.0 { 0.0 }
+            else if y > height - vertical { -step }
+            else if y <= vertical { step }
+            else { 0.0 };
+        Vec2::new(dx, dy)
+    }
+
     pub(crate) fn wheel_pan(
         self, wheel: (f32, f32), shift: bool, control: bool, motion: Option<NativeCameraMotion>,
     ) -> Vec2 {
