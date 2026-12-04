@@ -1730,6 +1730,35 @@ class ElasticWanBroker(base.WanActorBroker):
                     self._release_pending_experiences_locked(discarded)
             return tuple(retained)
 
+    def validate_handoff_batches(self, records):
+        """Recheck metadata after the bounded learner-side asynchronous receive.
+
+        Draining has already selected these batches and accounted them once.
+        Only stale batches lose reservations here; surviving trajectories
+        continue to be checked at actual trainer dequeue.
+        """
+        with self._condition:
+            accepted = []
+            dropped_batches = dropped_steps = 0
+            generations = {}
+            for versions, control, team, steps in records:
+                if type(steps) is not int or steps < 0:
+                    raise ValueError("Invalid asynchronous WAN batch size.")
+                identity = (control, team, frozenset(versions.items()))
+                if identity not in generations:
+                    generations[identity] = self.validate_versioned_trajectory(
+                        versions, control, team
+                    ) is not None
+                current = generations[identity]
+                accepted.append(current)
+                if not current:
+                    dropped_batches += 1
+                    dropped_steps += steps
+            self._release_pending_experiences_locked(dropped_steps)
+            self._discarded_stale_batches += dropped_batches
+            self._discarded_stale_steps += dropped_steps
+            return accepted
+
     def next_consumable_batch(self, timeout_seconds: float) -> Mapping[str, Any]:
         """Apply current-policy and accounting checks before crossing the process boundary.
 

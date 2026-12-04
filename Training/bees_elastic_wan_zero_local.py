@@ -182,6 +182,11 @@ class ZeroLocalElasticWanEnvManagerMixin(elastic.ElasticWanEnvManagerMixin):
         self._bees_wan_initial_reset = False
         self._bees_threaded_mode = bool(threaded_mode)
         self._bees_last_progress_report = 0.0
+        self._bees_ingress_thread = None
+        self._bees_ingress_stop = threading.Event()
+        self._bees_ingress_ready = queue.Queue(maxsize=1)
+        self._bees_ingress_slot = threading.BoundedSemaphore(1)
+        self._bees_ingress_error = None
         self._bees_abandoned_reservations = queue.SimpleQueue()
         self._bees_ghost_steps = queue.SimpleQueue()
         self._bees_wan_broker = IsolatedElasticWanBroker(
@@ -471,19 +476,76 @@ class ZeroLocalElasticWanEnvManagerMixin(elastic.ElasticWanEnvManagerMixin):
                 continue
             return batch
 
+    def _prefetch_remote_batches(self):
+        """Only the receiver thread maps and decodes remote shared memory.
+
+        The slot covers the complete fetch/decode/ready lifecycle. It is
+        acquired before draining, so the broker never exports a second
+        prefetched cohort while the first remains queued on the learner.
+        """
+        maximum = self._bees_wan_options.max_queued_batches
+        while not self._bees_ingress_stop.is_set():
+            if not self._bees_ingress_slot.acquire(timeout=0.1):
+                continue
+            handed_off = False
+            try:
+                if self._bees_ingress_stop.is_set():
+                    return
+                started = time.perf_counter()
+                batches = self._bees_wan_broker.drain_current_batches(maximum, 0.1)
+                elapsed = time.perf_counter() - started
+                if batches and not self._bees_ingress_stop.is_set():
+                    self._bees_ingress_ready.put_nowait((batches, elapsed))
+                    handed_off = True
+            except BaseException as error:
+                if not self._bees_ingress_stop.is_set():
+                    self._bees_ingress_error = error
+                return
+            finally:
+                if not handed_off:
+                    self._bees_ingress_slot.release()
+
+    def _receive_prefetched_batches(self, wait_seconds):
+        # Start lazily, after ML-Agents has created every behavior's manager.
+        if self._bees_ingress_thread is None:
+            self._bees_ingress_thread = threading.Thread(
+                target=self._prefetch_remote_batches,
+                name="bees-wan-learner-receive", daemon=True,
+            )
+            self._bees_ingress_thread.start()
+        if self._bees_ingress_error is not None:
+            raise RuntimeError("WAN learner receive failed.") from self._bees_ingress_error
+        try:
+            batches, elapsed = self._bees_ingress_ready.get(timeout=wait_seconds)
+        except queue.Empty:
+            return (), 0.0
+        self._bees_ingress_slot.release()
+        # Only generation/count metadata returns to the broker. The expanded
+        # AgentBuffer graph stays in the learner process.
+        keep = self._bees_wan_broker.validate_handoff_batches([
+            (batch["policy_versions"], batch["control_epoch"],
+             batch.get("learning_team_epoch"), batch["step_count"])
+            for batch in batches
+        ])
+        if len(keep) != len(batches):
+            raise RuntimeError("WAN broker returned incomplete handoff validation.")
+        return tuple(batch for batch, current in zip(batches, keep) if current), elapsed
+
     def _inject_remote_batches(self, wait_seconds: float = 0.0) -> None:
         # Broker already bounds total experiences and serialized bytes.
         # No separate topology RPC is needed for each learner drain.
         maximum = self._bees_wan_options.max_queued_batches
-        if not self._bees_wan_options.worker_diagnostics:
-            self._inject_batches(
-                self._bees_wan_broker.drain_current_batches(maximum, wait_seconds)
-            )
-            return
         started = time.perf_counter()
-        batches = self._bees_wan_broker.drain_current_batches(maximum, wait_seconds)
+        # Strict on-policy modes keep their synchronous admission boundary.
+        if self._bees_threaded_mode and self._bees_wan_broker.max_policy_lag > 0:
+            batches, transfer_seconds = self._receive_prefetched_batches(wait_seconds)
+        else:
+            batches = self._bees_wan_broker.drain_current_batches(maximum, wait_seconds)
+            transfer_seconds = time.perf_counter() - started
         transferred = time.perf_counter()
         self._inject_batches(batches)
+        if not self._bees_wan_options.worker_diagnostics:
+            return
         injected = time.perf_counter()
 
         metrics = getattr(self, "_bees_ingest_metrics", None)
@@ -498,7 +560,7 @@ class ZeroLocalElasticWanEnvManagerMixin(elastic.ElasticWanEnvManagerMixin):
         metrics["batches"] += len(batches)
         metrics["trajectories"] += sum(len(batch["trajectories"]) for batch in batches)
         metrics["experiences"] += sum(int(batch.get("step_count", 0)) for batch in batches)
-        metrics["transfer_seconds"] += transferred - started
+        metrics["transfer_seconds"] += transfer_seconds
         metrics["inject_seconds"] += injected - transferred
         interval = injected - metrics["started"]
         if interval >= 30.0:
@@ -567,9 +629,18 @@ class ZeroLocalElasticWanEnvManagerMixin(elastic.ElasticWanEnvManagerMixin):
         return dict(self._bees_wan_broker.merged_behavior_specs())
 
     def close(self) -> None:
+        self._bees_ingress_stop.set()
+        receiver = self._bees_ingress_thread
+        if receiver is not None:
+            # Drain waits are bounded; a failed IPC is still subject to the
+            # existing broker deadline. Do not retain the controller forever
+            # on shutdown if the receiver is inside a failed native decode.
+            receiver.join(timeout=2.0)
         try:
             self._bees_wan_broker.close()
         finally:
+            if receiver is not None and receiver.is_alive():
+                receiver.join(timeout=1.0)
             if self._bees_local_manager is not None:
                 self._bees_local_manager.close()
 

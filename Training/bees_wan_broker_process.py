@@ -52,6 +52,7 @@ _BROKER_METHODS = (
     "has_pending_remote_experiences",
     "release_queued_batch",
     "record_consumed_batch",
+    "validate_handoff_batches",
     "validate_versioned_trajectory",
     "consume_versioned_trajectory",
     "consume_versioned_trajectories",
