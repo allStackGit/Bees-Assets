@@ -944,6 +944,7 @@ class ElasticActorSession(worker.ActorSession):
         choices=capacity["local_choices"]
         current=(desired if axis=="environments" else
                  self._requested_inference_threads if axis=="inference_threads" else
+                 self._requested_gather_index if axis=="gather_window" else
                  self._active_upload_workers)
 
         def set_axis(value):
@@ -952,6 +953,8 @@ class ElasticActorSession(worker.ActorSession):
                     target(value,"retain measured worker capacity")
             elif axis=="inference_threads":
                 self._requested_inference_threads=value
+            elif axis=="gather_window":
+                self._requested_gather_index=value
             else:
                 self._active_upload_workers=value
             capacity.update(local_sample=None,local_deadline=now+15,peak_memory=0)
@@ -971,6 +974,12 @@ class ElasticActorSession(worker.ActorSession):
                 axes.append("inference_threads")
             if self.upload_workers>1:
                 axes.append("upload_lanes")
+            if self.env_count>1:
+                axes.append("gather_window")
+            elif axis=="gather_window":
+                # A contraction may leave one environment during this axis.
+                # Finish the already active coordinate without changing order.
+                axes.append("gather_window")
             following=axes.index(axis)+1
             if next_axis and following<len(axes):
                 capacity.update(local_axis=axes[following],local_rates={},
@@ -998,6 +1007,7 @@ class ElasticActorSession(worker.ActorSession):
             return
         if (not stable or current is None
                 or self._requested_inference_threads!=self._actual_inference_threads
+                or self._requested_gather_index!=self._actual_gather_index
                 or self._upload_inflight>self._active_upload_workers):
             capacity.update(local_sample=None,local_deadline=now+15)
             return
@@ -1057,9 +1067,12 @@ class ElasticActorSession(worker.ActorSession):
                 upper=desired
         elif axis=="inference_threads":
             upper=self._effective_actor_cpus
+        elif axis=="gather_window":
+            upper=len(worker.READY_GATHER_MICROSECONDS)-1
         else:
             upper=self.upload_workers
-        candidate,direction=next_population_probe(rates,current,1,upper,capacity["local_direction"])
+        minimum=0 if axis=="gather_window" else 1
+        candidate,direction=next_population_probe(rates,current,minimum,upper,capacity["local_direction"])
         capacity["local_direction"]=direction
         print(f"[Bees remote capacity] axis={axis} value={current} "
               f"accepted_steps_per_sec={rate:.2f} staged_steps_per_sec="
