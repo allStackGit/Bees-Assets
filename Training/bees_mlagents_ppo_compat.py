@@ -6613,19 +6613,21 @@ def _poca_dual_device_forward(
                 # backward that is about to be submitted concurrently.
                 exchange_stream.wait_stream(primary_stream)
 
+            counter_names = ("graph_replays", "dual_graph_replays",
+                             "graph_layout_skips", "graph_memory_skips")
+
             def submit_secondary():
                 # Autograd/inference modes, streams and structured metadata
                 # are thread-local. Adopt the owning update's exact context.
-                # Replay counters also live on this persistent thread; return
+                # Graph counters also live on this persistent thread; return
                 # only this invocation's increment to the owning PPO update.
-                names = ("graph_replays", "dual_graph_replays",
-                         "graph_layout_skips", "graph_memory_skips")
-                before = tuple(int(getattr(_POCA_TIMING_STATE, name, 0)) for name in names)
+                before = tuple(int(getattr(_POCA_TIMING_STATE, name, 0))
+                               for name in counter_names)
                 with torch.inference_mode(inference_mode), torch.set_grad_enabled(grad_enabled):
                     with torch.cuda.stream(exchange_stream or primary_stream), torch.cuda.stream(secondary_stream):
                         output = run(split, size, secondary, True, replica, state)
                 increments = tuple(int(getattr(_POCA_TIMING_STATE, name, 0)) - count
-                                   for name, count in zip(names, before))
+                                   for name, count in zip(counter_names, before))
                 return output, increments
 
             future = executor.submit(submit_secondary)
@@ -6639,8 +6641,8 @@ def _poca_dual_device_forward(
                 except BaseException:
                     pass
                 raise
-            right, replay_counts = future.result()
-            for name, count in zip(("graph_replays", "dual_graph_replays"), replay_counts):
+            right, counter_increments = future.result()
+            for name, count in zip(counter_names, counter_increments):
                 setattr(_POCA_TIMING_STATE, name,
                         int(getattr(_POCA_TIMING_STATE, name, 0)) + count)
         if sample_timing:
