@@ -97,3 +97,31 @@ def secondary_row_count(groupmate_counts, share):
     cumulative = np.cumsum(work[::-1], dtype=np.int64)[:-1]
     target = float(work.sum()) * share / 100.0
     return int(np.argmin(np.abs(cumulative-target))) + 1
+
+
+class WorkBalance:
+    """Bounded empirical rate estimate for the current optimizer workload.
+
+    The outer controller measures complete training throughput and sets the
+    maximum eligible secondary share. Within that limit, choose enough work
+    to finish the two forward branches at approximately the same time.
+    """
+    def __init__(self):
+        self.primary_rate = None
+        self.secondary_rate = None
+
+    def observe(self, primary_work, secondary_work, primary_seconds, secondary_seconds):
+        import math
+
+        rates = (primary_work/primary_seconds if primary_seconds>0 else 0,
+                 secondary_work/secondary_seconds if secondary_seconds>0 else 0)
+        if not all(math.isfinite(value) and value>0 for value in rates):
+            return
+        for name, rate in zip(("primary_rate","secondary_rate"),rates):
+            previous = getattr(self,name)
+            setattr(self,name,rate if previous is None else 0.8*previous+0.2*rate)
+
+    def share(self, limit):
+        if self.primary_rate is None or self.secondary_rate is None:
+            return limit
+        return min(limit,100*self.secondary_rate/(self.primary_rate+self.secondary_rate))
