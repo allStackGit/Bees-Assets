@@ -980,6 +980,7 @@ class BrokerClient:
             connection.close()
 
     def close(self) -> None:
+        self._upload_connections.encoded_cohort = None
         self._close_upload_connection()
 
     def _persistent_upload_request(
@@ -1025,16 +1026,20 @@ class BrokerClient:
         *,
         query: Optional[Mapping[str, object]] = None,
         payload: Any = None,
+        encoded_upload: Optional[bytes] = None,
     ) -> Tuple[int, Mapping[str, str], bytes]:
+        if encoded_upload is not None and (path != "/trajectories" or payload is not None):
+            raise ValueError("Encoded body is only valid for trajectory uploads.")
         if query:
             encoded_query = urllib.parse.urlencode({key: str(value) for key, value in query.items()})
             path = path + ("&" if "?" in path else "?") + encoded_query
         profiler = getattr(self, "_rollout_profiler", None) if path == "/trajectories" else None
         encode_started = time.perf_counter() if profiler is not None else 0.0
         try:
-            body = wan.encode_payload(payload) if payload is not None else None
+            body = encoded_upload if encoded_upload is not None else (
+                wan.encode_payload(payload) if payload is not None else None)
         finally:
-            if profiler is not None:
+            if profiler is not None and encoded_upload is None:
                 profiler.observe("upload_encode", time.perf_counter() - encode_started)
         headers = {
             "Authorization": "Bearer " + self.token,
@@ -1202,8 +1207,34 @@ class BrokerClient:
     def register(self, payload: Mapping[str, Any]) -> None:
         self._request("POST", "/register", payload=payload)
 
+    def _trajectory_payload(self, payload: Mapping[str, Any]) -> Mapping[str, Any]:
+        return payload
+
     def trajectories(self, payload: Mapping[str, Any]) -> None:
-        self._request("POST", "/trajectories", payload=payload)
+        # The uploader retries the same immutable cohort object. Retain only
+        # one encoded request per uploader, not one per queued trajectory.
+        # Backpressure or a transient connection error need not repeat pickle
+        # traversal and compression of tens of MiB of observations.
+        cached = getattr(self._upload_connections, "encoded_cohort", None)
+        if cached is not None and cached[0] is payload:
+            body = cached[1]
+        else:
+            self._upload_connections.encoded_cohort = None
+            started = time.perf_counter()
+            body = wan.encode_payload(self._trajectory_payload(payload))
+            profiler = getattr(self, "_rollout_profiler", None)
+            if profiler is not None:
+                profiler.observe("upload_encode", time.perf_counter() - started)
+            self._upload_connections.encoded_cohort = (payload, body)
+        try:
+            self._request("POST", "/trajectories", encoded_upload=body)
+        except (BrokerBackpressure, BrokerUnavailable):
+            raise
+        except BaseException:
+            self._upload_connections.encoded_cohort = None
+            raise
+        else:
+            self._upload_connections.encoded_cohort = None
 
     def reset_ack(self, payload: Mapping[str, Any]) -> None:
         self._request("POST", "/reset-ack", payload=payload)
