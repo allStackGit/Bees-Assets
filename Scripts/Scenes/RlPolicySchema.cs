@@ -11,7 +11,7 @@ using System.Collections.Generic;
 /// </summary>
 internal static partial class RlPolicySchema
 {
-    internal const int Version = 26;
+    internal const int Version = 27;
     internal const string ExpectedBehaviorName = "BeesRL1v1";
     internal const int PerceptionObservationSize = 7722;
     internal const int EpisodeProgressObservationIndex = PerceptionObservationSize;
@@ -20,16 +20,16 @@ internal static partial class RlPolicySchema
     internal const int ReservedObservationCount = 19;
     internal const int ReservedObservationEndExclusive = ReservedObservationStartIndex + ReservedObservationCount;
     internal const int ExpectedObservationSize = ReservedObservationEndExclusive;
-    internal const int ExpectedContinuousActions = 16;
+    internal const int ExpectedContinuousActions = 11;
     internal const int ExpectedWeaponFireBranchCount = 5;
     internal const int ExpectedWeaponFireBranchSize = 2;
-    internal const int ExpectedDiscreteBranchCount = 6;
+    internal const int ExpectedDiscreteBranchCount = 11;
     internal const int ExpectedSpecialActionBranchSize = 5;
 
     internal const string Signature =
-        "bees-rl-v26|behavior=BeesRL1v1|trainer=ma-poca|network=structured-shared-faction-conditioned-layernorm-silu-128x3|normalize=true|obs=7743|tail=episode-progress+faction+19-reserved|cont=16|disc=2x5,5|" +
+        "bees-rl-v27|behavior=BeesRL1v1|trainer=ma-poca|network=structured-shared-faction-conditioned-layernorm-silu-128x3|normalize=true|obs=7743|tail=episode-progress+faction+19-reserved|cont=11|disc=2x10,5|" +
         "entity-encoder=shared-attention96|slot-normalization=raw-bounded-shared|weapon-encoder=shared-common32-slot64|weapon-head=shared-per-slot-faction-conditioned|team-gradient=inverse-active-group|" +
-        "coord-frame=team-episode-distinct-quarter-turn|weapon-aim=slotwise-xy|weapon-fire=slotwise-cease-or-fire|healing=weapon-exclusive|special-mask=executable-only|weapon-ready=rl-latched-until-fire|" +
+        "coord-frame=team-episode-distinct-quarter-turn|weapon-aim=slotwise-circular-conditional-wrapped-cauchy+retain-change|weapon-fire=slotwise-cease-or-fire|healing=weapon-exclusive|special-mask=executable-only|weapon-ready=rl-latched-until-fire|" +
         "shiptype=fixed-scrambled-scalar24|weapontype=fixed-scrambled-scalar10|mapbits=4|shipmap=v1-0..23|weaponmap=v1-0..9|" +
         "allies=64|enemies=64|weapons=5|entity-weapons=5|enemy-mounts=0|mining=8|map-objects=64|moving-asteroids=48|" +
         "self=25|ship-id=episode-permuted-scalar23|capability=12-with-self-and-team-mined-value|parent-carrier=41|entity-core=15-with-mined-value|entity=41|ally=45-with-private-comm4|communication=4-continuous-private-allied|self-weapon=15|observed-weapon=5|weapon-observation=split-self-vs-observed|mining-slot=7|" +
@@ -49,7 +49,7 @@ internal static partial class RlPolicySchema
         Check(errors, RlOneVsOneAgent.ObservationSize, ExpectedObservationSize, "total observation size");
         Check(errors, RlOneVsOneAgent.ContinuousActionCount, ExpectedContinuousActions, "continuous actions");
         Check(errors, RlOneVsOneAgent.CommunicationContinuousActionCount, 4, "communication continuous actions");
-        Check(errors, RlOneVsOneAgent.CommunicationContinuousActionStart, 12, "communication continuous action start");
+        Check(errors, RlOneVsOneAgent.CommunicationContinuousActionStart, 7, "communication continuous action start");
         Check(errors, RlOneVsOneAgent.WeaponFireBranchCount, ExpectedWeaponFireBranchCount, "weapon fire branch count");
         Check(errors, RlOneVsOneAgent.WeaponFireBranchSize, ExpectedWeaponFireBranchSize, "weapon fire branch size");
         Check(errors, RlOneVsOneAgent.DiscreteBranchCount, ExpectedDiscreteBranchCount, "discrete branch count");
@@ -145,6 +145,7 @@ internal static partial class RlPolicySchema
         for (int slot = 0; slot < ExpectedWeaponFireBranchCount; slot++)
         {
             Check(errors, branchSizes[slot], ExpectedWeaponFireBranchSize, $"weapon fire branch {slot}");
+            Check(errors, branchSizes[RlOneVsOneAgent.WeaponAimChangeBranchStart + slot], 2, $"weapon aim change branch {slot}");
         }
         Check(errors, branchSizes[RlOneVsOneAgent.SpecialActionBranch], ExpectedSpecialActionBranchSize, "special branch array entry");
     }

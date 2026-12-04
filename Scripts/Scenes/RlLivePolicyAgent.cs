@@ -19,7 +19,6 @@ using UnityEngine;
 internal sealed class RlLivePolicyAgent : Agent
 {
     private const float MovementDeadZone = 0.2f;
-    private const float AimDeadZone = 0.1f;
     private const float MiningActionIntervalSeconds = 5f;
     private const float HealingActionIntervalSeconds = 1f;
     private const int HealingPerSuccessfulAction = 50;
@@ -253,6 +252,8 @@ internal sealed class RlLivePolicyAgent : Agent
                 RlOneVsOneAgent.WeaponFireBranchStart + slot,
                 RlOneVsOneAgent.FireWeaponAction,
                 enabled);
+            actionMask.SetActionEnabled(RlOneVsOneAgent.WeaponAimChangeBranchStart + slot,
+                RlOneVsOneAgent.ChangeAimAction, enabled);
         }
 
         actionMask.SetActionEnabled(RlOneVsOneAgent.SpecialActionBranch, RlOneVsOneAgent.ShipSpecialAction,
@@ -287,10 +288,10 @@ internal sealed class RlLivePolicyAgent : Agent
         {
             int aimStart = RlOneVsOneAgent.WeaponAimContinuousActionStart +
                            slot * RlOneVsOneAgent.WeaponAimContinuousActionsPerSlot;
-            Vector2 aim = new Vector2(continuous[aimStart], continuous[aimStart + 1]);
-            if (aim.sqrMagnitude >= AimDeadZone * AimDeadZone)
+            if (discrete[RlOneVsOneAgent.WeaponAimChangeBranchStart + slot] ==
+                RlOneVsOneAgent.ChangeAimAction && HasTurretForSlot(slot))
             {
-                _weaponAimDirections[slot] = aim.normalized;
+                _weaponAimDirections[slot] = RlOneVsOneAgent.DecodeAimAngle(continuous[aimStart]);
             }
 
             RlOneVsOneAgent.ApplyWeaponCommand(

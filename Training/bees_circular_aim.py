@@ -103,19 +103,22 @@ class MixedAimContinuousDistribution:
         self.communication = communication
         self.aim_start = movement.mean.shape[-1]
         self.aim_end = self.aim_start + aim.location.shape[-1]
+        # ML-Agents clips raw continuous samples to [-3,3], then divides by 3
+        # on the environment/export path. Only our angle uses the full circle.
+        self.angle_scale = 3.0
 
     def sample(self):
-        return torch.cat((self.movement.sample(), self.aim.sample(),
+        return torch.cat((self.movement.sample(), self.angle_scale * self.aim.sample(),
                           self.communication.sample()), dim=-1)
 
     def deterministic_sample(self):
         return torch.cat((self.movement.deterministic_sample(),
-                          self.aim.deterministic_sample(),
+                          self.angle_scale * self.aim.deterministic_sample(),
                           self.communication.deterministic_sample()), dim=-1)
 
     def log_prob(self, value):
         return torch.cat((self.movement.log_prob(value[..., :self.aim_start]),
-                          self.aim.log_prob(value[..., self.aim_start:self.aim_end]),
+                          self.aim.log_prob(value[..., self.aim_start:self.aim_end] / self.angle_scale),
                           self.communication.log_prob(value[..., self.aim_end:])), dim=-1)
 
     def entropy_per_dimension(self):
@@ -130,7 +133,7 @@ class MixedAimContinuousDistribution:
 
     def exported_model_output(self):
         return torch.cat((self.movement.exported_model_output(),
-                          self.aim.exported_model_output(),
+                          self.angle_scale * self.aim.exported_model_output(),
                           self.communication.exported_model_output()), dim=-1)
 
 

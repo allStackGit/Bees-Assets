@@ -26,8 +26,8 @@ ENEMY_OFFSET = SELF_SIZE + CAPABILITY_SIZE + PARENT_SIZE + MAX_ALLIES * ALLY_SIZ
 WEAPON_OFFSET = ENEMY_OFFSET + MAX_ENEMIES * ENTITY_SIZE
 WEAPON_SIZE = 15
 MAX_WEAPONS = 5
-CONTINUOUS_ACTIONS = 2 + 2 * MAX_WEAPONS + 4
-DISCRETE_BRANCHES = (2, 2, 2, 2, 2, 5)
+CONTINUOUS_ACTIONS = 2 + MAX_WEAPONS + 4
+DISCRETE_BRANCHES = (2,) * (2 * MAX_WEAPONS) + (5,)
 DISTANCE_SCALE = 40.0
 
 # v26 entity layout: present, identity, relative_x/y, heading_x/y,
@@ -97,7 +97,7 @@ class ScriptedPolicy:
                 int(actions.continuous_size) != CONTINUOUS_ACTIONS or
                 tuple(int(n) for n in actions.discrete_branches) != DISCRETE_BRANCHES):
             raise ValueError(
-                f"Scripted opponent requires BeesRL1v1 v26 observations/actions; "
+                f"Scripted opponent requires BeesRL1v1 v27 observations/actions; "
                 f"observations={shapes}, continuous={actions.continuous_size}, "
                 f"branches={tuple(actions.discrete_branches)}."
             )
@@ -185,8 +185,10 @@ class ScriptedPolicy:
                 found_range = True
                 aim_x = target[0] - float(weapon[WEAPON_OFFSET_X]) * longest_side
                 aim_y = target[1] - float(weapon[WEAPON_OFFSET_Y]) * longest_side
-                aiming = _unit(aim_x, aim_y)
-                continuous[2 + slot * 2:4 + slot * 2] = aiming
+                if (math.hypot(aim_x, aim_y) > 1e-6 and
+                        self._allowed_fire(action_mask, MAX_WEAPONS + slot, row)):
+                    continuous[2 + slot] = math.atan2(aim_y, aim_x) / math.pi
+                    discrete[MAX_WEAPONS + slot] = 1
                 # The physical turret itself honors turning/alignment/reload.
                 # No shot is requested when no enemy is observed or out of range.
                 if (math.hypot(aim_x, aim_y) <= weapon_range and

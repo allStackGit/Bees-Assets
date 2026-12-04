@@ -20,14 +20,16 @@ VALUE_KEY_PROBE = "__bees_value_key_probe__"
 MAX_CONTINUOUS_SIGMA = 1.5
 BEES_MOVEMENT_CONTINUOUS_ACTIONS = 2
 BEES_WEAPON_SLOTS = 5
-BEES_WEAPON_AIM_ACTIONS_PER_SLOT = 2
+BEES_WEAPON_AIM_ACTIONS_PER_SLOT = 1
 BEES_COMMUNICATION_CONTINUOUS_ACTIONS = 4
 BEES_CONTINUOUS_ACTIONS = (
     BEES_MOVEMENT_CONTINUOUS_ACTIONS
     + BEES_WEAPON_SLOTS * BEES_WEAPON_AIM_ACTIONS_PER_SLOT
     + BEES_COMMUNICATION_CONTINUOUS_ACTIONS
 )
-BEES_DISCRETE_BRANCHES = (2,) * BEES_WEAPON_SLOTS + (5,)
+BEES_AIM_CHANGE_BRANCH_START = BEES_WEAPON_SLOTS
+BEES_SPECIAL_BRANCH = 2 * BEES_WEAPON_SLOTS
+BEES_DISCRETE_BRANCHES = (2,) * BEES_SPECIAL_BRANCH + (5,)
 BEES_OBSERVATION_SIZE = 7743
 BEES_SELF_SHIP_TYPE_INDEX = 1
 BEES_SELF_IS_MOBILE_INDEX = 16
@@ -348,7 +350,7 @@ def _build_bees_continuous_activity_mask(action_spec, masks, reference):
     activity = reference.new_ones(reference.shape)
     fire_mask_end = BEES_WEAPON_SLOTS * 2
     weapon_activity = (
-        masks[:, 1:fire_mask_end:2] > 0.5
+        masks[:, fire_mask_end + 1:2 * fire_mask_end:2] > 0.5
     ).to(activity.dtype)
     aim_start = BEES_MOVEMENT_CONTINUOUS_ACTIONS
     aim_end = (
@@ -479,7 +481,7 @@ def _bees_masked_behavioral_cloning_loss(
             continuous_mask[
                 :,
                 aim_start : aim_start + BEES_WEAPON_AIM_ACTIONS_PER_SLOT,
-            ] = activity[:, slot : slot + 1]
+            ] = activity[:, slot : slot + 1] * expert_actions.discrete_tensor[:, BEES_AIM_CHANGE_BRANCH_START+slot:BEES_AIM_CHANGE_BRANCH_START+slot+1]
 
         # Passive Human/HiveMind recorders have no communication control surface and
         # intentionally leave these RL-private channels at zero. Zero is not an expert
@@ -497,6 +499,13 @@ def _bees_masked_behavioral_cloning_loss(
         squared_error = (
             selected_actions.continuous_tensor - expert_actions.continuous_tensor
         ) ** 2
+        # Expert angles are normalized Unity actions; learner samples are raw
+        # ML-Agents actions. Compare modulo one turn instead of across its seam.
+        aim_begin = BEES_MOVEMENT_CONTINUOUS_ACTIONS
+        aim_end = aim_begin + BEES_WEAPON_SLOTS
+        aim_delta = selected_actions.continuous_tensor[:, aim_begin:aim_end] / 3.0 - expert_actions.continuous_tensor[:, aim_begin:aim_end]
+        aim_delta = aim_delta - 2.0 * torch.floor((aim_delta + 1.0) * 0.5)
+        squared_error = torch.cat((squared_error[:, :aim_begin], aim_delta.square(), squared_error[:, aim_end:]), dim=1)
         loss = loss + (squared_error * continuous_mask).sum() / torch.clamp(
             continuous_mask.sum(),
             min=1.0,
@@ -512,7 +521,7 @@ def _bees_masked_behavioral_cloning_loss(
             action_spec.discrete_branches,
         )
         branch_losses = []
-        expert_special = expert_actions.discrete_tensor[:, BEES_WEAPON_SLOTS]
+        expert_special = expert_actions.discrete_tensor[:, BEES_SPECIAL_BRANCH]
         fire_effective = (
             expert_special != BEES_HEALING_SPECIAL_ACTION
         ).to(reference.dtype)
@@ -535,6 +544,12 @@ def _bees_masked_behavioral_cloning_loss(
                     (per_sample * branch_activity).sum()
                     / torch.clamp(active_count, min=1.0)
                 )
+            elif branch_index < BEES_SPECIAL_BRANCH:
+                branch_activity = activity[:, branch_index - BEES_AIM_CHANGE_BRANCH_START]
+                active_count = branch_activity.sum()
+                if float(active_count.detach().cpu().item()) <= 0.0:
+                    continue
+                branch_losses.append((per_sample * branch_activity).sum() / torch.clamp(active_count, min=1.0))
             else:
                 # Ordinary passive demonstrations intentionally write NoSpecialAction.
                 # ML-Agents 1.1.0 demo buffers do not preserve action masks, so the
@@ -565,7 +580,7 @@ def _masked_action_log_probs_and_entropy(action_model, actions, dists, masks,
     from mlagents.trainers.torch_entities.action_log_probs import ActionLogProbs
 
     if entropy_coefficients is not None and not _is_bees_action_spec(action_model.action_spec):
-        raise ValueError("Action-group entropy requires the Bees v26 action schema.")
+        raise ValueError("Action-group entropy requires the Bees v27 action schema.")
     entropies = []
     continuous_log_prob = None
     discrete_log_probs = None
@@ -586,6 +601,21 @@ def _masked_action_log_probs_and_entropy(action_model, actions, dists, masks,
             masks,
             dist.mean if gaussian else continuous_log_prob,
         )
+        entropy_activity = activity
+        circular = hasattr(dist, "entropy_per_dimension") and _is_bees_action_spec(action_model.action_spec)
+        if circular and activity is not None:
+            # Marginalize angles when retain is selected; entropy uses expected
+            # gate activity rather than the observed categorical action.
+            start = BEES_MOVEMENT_CONTINUOUS_ACTIONS
+            end = start + BEES_WEAPON_SLOTS
+            changed = actions.discrete_tensor[:, BEES_AIM_CHANGE_BRANCH_START:BEES_SPECIAL_BRANCH]
+            activity = torch.cat((activity[:, :start], activity[:, start:end] * changed,
+                                  activity[:, end:]), dim=1)
+            p_change = torch.stack([d.probs[:, 1] for d in
+                                    dists.discrete[BEES_AIM_CHANGE_BRANCH_START:BEES_SPECIAL_BRANCH]], dim=1)
+            entropy_activity = torch.cat((entropy_activity[:, :start],
+                                          entropy_activity[:, start:end] * p_change,
+                                          entropy_activity[:, end:]), dim=1)
         policy_dimension_mask = getattr(
             _POLICY_DIMENSION_MASK_STATE,
             "mask",
@@ -597,9 +627,16 @@ def _masked_action_log_probs_and_entropy(action_model, actions, dists, masks,
             and policy_dimension_mask.shape[0] == activity.shape[0]
             and policy_dimension_mask.shape[1] >= BEES_CONTINUOUS_ACTIONS
         ):
-            activity = activity * policy_dimension_mask[
-                :, :BEES_CONTINUOUS_ACTIONS
-            ].to(activity.dtype)
+            dimension_activity = policy_dimension_mask[:, :BEES_CONTINUOUS_ACTIONS].to(activity.dtype)
+            activity = activity * dimension_activity
+            if circular:
+                # The PPO mask includes the realized retain/change selection.
+                # Do not apply that selection to the expected angular entropy.
+                entropy_activity = torch.cat((entropy_activity[:, :start] * dimension_activity[:, :start],
+                                              entropy_activity[:, start:end],
+                                              entropy_activity[:, end:] * dimension_activity[:, end:]), dim=1)
+            else:
+                entropy_activity = activity
         if activity is None:
             if entropy_coefficients is not None:
                 raise ValueError("Action-group entropy requires valid Bees action masks.")
@@ -614,6 +651,9 @@ def _masked_action_log_probs_and_entropy(action_model, actions, dists, masks,
                                        activity, EPSILON)
             if fused is not None:
                 continuous_log_prob, active_entropy = fused
+            elif circular:
+                continuous_log_prob = continuous_log_prob * activity
+                active_entropy = dist.entropy_per_dimension() * entropy_activity
             else:
                 variance = dist.std**2
                 if gaussian:
@@ -757,7 +797,8 @@ def _masked_action_log_probs_and_entropy(action_model, actions, dists, masks,
                 ].to(branch_entropy.dtype)
                 branch_entropy = branch_entropy * branch_activity.unsqueeze(1)
             if entropy_coefficients is not None:
-                group = "firing" if branch_index < BEES_WEAPON_SLOTS else "special_abilities"
+                group = ("firing" if branch_index < BEES_AIM_CHANGE_BRANCH_START else
+                         "aiming" if branch_index < BEES_SPECIAL_BRANCH else "special_abilities")
                 branch_entropy = branch_entropy * entropy_coefficients[group]
             entropies.append(branch_entropy)
 
@@ -838,7 +879,7 @@ def _build_bees_policy_dimension_mask(
         and discrete_actions.shape[1] >= len(BEES_DISCRETE_BRANCHES)
     ):
         fire_effective = (
-            discrete_actions[:, BEES_WEAPON_SLOTS]
+            discrete_actions[:, BEES_SPECIAL_BRANCH]
             != BEES_HEALING_SPECIAL_ACTION
         ).to(discrete_activity.dtype)
 
@@ -846,12 +887,18 @@ def _build_bees_policy_dimension_mask(
     slot_activity = (
         action_masks[:, 1:fire_mask_end:2] > 0.5
     ).to(discrete_activity.dtype)
+    aim_activity = (action_masks[:, fire_mask_end+1:2*fire_mask_end:2] > 0.5).to(discrete_activity.dtype)
+    discrete_activity[:, BEES_AIM_CHANGE_BRANCH_START:BEES_SPECIAL_BRANCH] = aim_activity
+    if discrete_actions is not None:
+        continuous_activity[:, BEES_MOVEMENT_CONTINUOUS_ACTIONS:BEES_MOVEMENT_CONTINUOUS_ACTIONS+BEES_WEAPON_SLOTS] *= (
+            discrete_actions[:, BEES_AIM_CHANGE_BRANCH_START:BEES_SPECIAL_BRANCH].to(continuous_activity.dtype)
+        )
     if fire_effective is not None:
         slot_activity = slot_activity * fire_effective.unsqueeze(1)
     discrete_activity[:, :BEES_WEAPON_SLOTS] = slot_activity
 
     special_start = sum(BEES_DISCRETE_BRANCHES[:-1])
-    discrete_activity[:, BEES_WEAPON_SLOTS] = (
+    discrete_activity[:, BEES_SPECIAL_BRANCH] = (
         torch.sum(
             action_masks[
                 :,

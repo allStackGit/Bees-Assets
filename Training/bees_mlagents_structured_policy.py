@@ -49,8 +49,8 @@ from mlagents.trainers.trajectory import ObsUtil
 
 
 BEES_OBSERVATION_SIZE = 7743
-BEES_CONTINUOUS_ACTIONS = 16
-BEES_DISCRETE_BRANCHES = (2, 2, 2, 2, 2, 5)
+BEES_CONTINUOUS_ACTIONS = 11
+BEES_DISCRETE_BRANCHES = (2,) * 10 + (5,)
 BEES_WEAPON_SLOTS = 5
 
 SELF_START = 0
@@ -2572,12 +2572,10 @@ class BeesStructuredActionModel(_OriginalActionModel):
             conditional_sigma=conditional_sigma,
             tanh_squash=tanh_squash,
         )
-        self.weapon_aim = GaussianDistribution(
-            weapon_input_size,
-            2,
-            conditional_sigma=conditional_sigma,
-            tanh_squash=tanh_squash,
-        )
+        from bees_circular_aim import CircularWeaponAimHead
+        if tanh_squash:
+            raise ValueError("Circular Bees aiming requires ML-Agents' clip-and-scale action contract.")
+        self.weapon_aim = CircularWeaponAimHead(weapon_input_size)
         self.weapon_fire = linear_layer(
             weapon_input_size,
             2,
@@ -2623,86 +2621,31 @@ class BeesStructuredActionModel(_OriginalActionModel):
                 device=inputs.device,
             )
 
-        projected_std = getattr(GaussianDistribution.forward, "_bees_projected_std", None)
-        distributions = (self.movement, self.weapon_aim, self.communication)
-        packed_heads = (
-            inputs.device.type == "cuda" and inputs.dtype == torch.float32
-            and not torch.onnx.is_in_onnx_export()
-            and projected_std is not None
-            and all(type(dist) is GaussianDistribution and not dist.conditional_sigma
-                    for dist in distributions)
-            and all(type(layer) is nn.Linear and layer.bias is not None
-                    for layer in (self.movement.mu, self.communication.mu,
-                                  self.weapon_aim.mu, self.weapon_fire, self.special))
+        from bees_circular_aim import MixedAimContinuousDistribution
+        movement = self.movement(shared_input)
+        communication = self.communication(shared_input)
+        special_logits = self.special(shared_input)
+        weapon_input = torch.cat(
+            (shared_input.unsqueeze(1).expand(-1, BEES_WEAPON_SLOTS, -1),
+             weapon_embeddings), dim=2
         )
-
-        if packed_heads:
-            # Every weapon receives the same global/faction input. Factor the
-            # affine head into its shared and slot-specific contributions,
-            # computing the global part once rather than five times. Keep
-            # the bias in the global part and the original parameter layout.
-            global_width = FACTION_TRUNK_SIZE + 1
-            global_layers = (self.movement.mu, self.communication.mu, self.special)
-            weapon_layers = (self.weapon_aim.mu, self.weapon_fire)
-            weapon_weight = torch.cat([layer.weight for layer in weapon_layers], dim=0)
-            global_weight = torch.cat(
-                [layer.weight for layer in global_layers] + [weapon_weight[:, :global_width]], dim=0
-            )
-            global_bias = torch.cat([layer.bias for layer in (*global_layers, *weapon_layers)])
-            movement_mean, communication_mean, special_logits, weapon_global = (
-                torch.nn.functional.linear(shared_input, global_weight, global_bias)
-                .split((2, 4, 5, 4), dim=1)
-            )
-        else:
-            movement = self.movement(shared_input)
-            communication = self.communication(shared_input)
-            special_logits = self.special(shared_input)
-
-        # The packed affine head never materializes repeated global features.
-        # Keep the original path for export and conditional distributions.
-        if packed_heads:
-            weapon_local = torch.nn.functional.linear(
-                weapon_embeddings, weapon_weight[:, global_width:]
-            )
-            aim_mean, fire = (weapon_local + weapon_global.unsqueeze(1)).split((2, 2), dim=2)
-            mean = torch.cat((movement_mean, aim_mean.reshape(inputs.shape[0], -1),
-                              communication_mean), dim=1)
-            continuous = GaussianDistInstance(mean, projected_std(distributions, mean))
-        else:
-            weapon_input = torch.cat(
-                (shared_input.unsqueeze(1).expand(-1, BEES_WEAPON_SLOTS, -1),
-                 weapon_embeddings), dim=2
-            ).reshape(-1, FACTION_TRUNK_SIZE + 1 + WEAPON_SLOT_EMBED)
-            aim = self.weapon_aim(weapon_input)
-            weapon_means = aim.mean.reshape(inputs.shape[0], -1)
-            weapon_stds = aim.std.reshape(inputs.shape[0], -1)
-            fire = self.weapon_fire(weapon_input)
-            continuous = GaussianDistInstance(
-                torch.cat([movement.mean, weapon_means, communication.mean], dim=1),
-                torch.cat([movement.std, weapon_stds, communication.std], dim=1),
-            )
-        fire_logits = fire.reshape(
-            inputs.shape[0], BEES_WEAPON_SLOTS, BEES_DISCRETE_BRANCHES[0]
+        aim, change = self.weapon_aim(weapon_input)
+        fire = self.weapon_fire(weapon_input)
+        continuous = MixedAimContinuousDistribution(movement, aim, communication)
+        # Branch order is five fire, five retain/change, then special.
+        weapon_logits = torch.cat((fire, change), dim=1)
+        fire_mask_width = 2 * 2 * BEES_WEAPON_SLOTS
+        weapon_masks = masks[:, :fire_mask_width].reshape(
+            inputs.shape[0], 2 * BEES_WEAPON_SLOTS, 2
         )
-        fire_mask_width = sum(BEES_DISCRETE_BRANCHES[:BEES_WEAPON_SLOTS])
-        fire_masks = masks[:, :fire_mask_width].reshape(
-            inputs.shape[0],
-            BEES_WEAPON_SLOTS,
-            BEES_DISCRETE_BRANCHES[0],
-        )
-        masked_fire_logits = self._masked_logits(fire_logits, fire_masks)
+        masked_logits = self._masked_logits(weapon_logits, weapon_masks)
         if torch.onnx.is_in_onnx_export():
-            # Keep the established exported branch structure for Sentis.
-            discrete = [
-                CategoricalDistInstance(masked_fire_logits[:, slot, :])
-                for slot in range(BEES_WEAPON_SLOTS)
-            ]
+            discrete = [CategoricalDistInstance(masked_logits[:, slot, :])
+                        for slot in range(2 * BEES_WEAPON_SLOTS)]
         else:
-            fire_probs = torch.softmax(masked_fire_logits, dim=-1)
-            discrete = [
-                _BatchedFireDist(masked_fire_logits, fire_probs, slot)
-                for slot in range(BEES_WEAPON_SLOTS)
-            ]
+            probs = torch.softmax(masked_logits, dim=-1)
+            discrete = [_BatchedFireDist(masked_logits, probs, slot)
+                        for slot in range(2 * BEES_WEAPON_SLOTS)]
         special_size = BEES_DISCRETE_BRANCHES[-1]
         special_allow = masks[
             :,

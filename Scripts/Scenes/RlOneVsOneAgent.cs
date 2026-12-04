@@ -52,7 +52,7 @@ internal sealed class RlOneVsOneAgent : Agent
     // own aim x/y pair and its own fire branch so all turrets can be aimed/fired independently in
     // the same policy decision. The capability branch remains primitive: it acts at CURRENT location.
     internal const int MovementContinuousActionCount = 2;
-    internal const int WeaponAimContinuousActionsPerSlot = 2;
+    internal const int WeaponAimContinuousActionsPerSlot = 1;
     internal const int WeaponAimContinuousActionStart = MovementContinuousActionCount;
     internal const int CommunicationContinuousActionCount = 4;
     internal const int CommunicationContinuousActionStart = MovementContinuousActionCount + MaxWeaponSlots * WeaponAimContinuousActionsPerSlot;
@@ -62,7 +62,10 @@ internal sealed class RlOneVsOneAgent : Agent
     internal const int WeaponFireBranchSize = 2;
     internal const int CeaseWeaponAction = 0;
     internal const int FireWeaponAction = 1;
-    internal const int SpecialActionBranch = WeaponFireBranchStart + WeaponFireBranchCount;
+    internal const int WeaponAimChangeBranchStart = WeaponFireBranchStart + WeaponFireBranchCount;
+    internal const int RetainAimAction = 0;
+    internal const int ChangeAimAction = 1;
+    internal const int SpecialActionBranch = WeaponAimChangeBranchStart + MaxWeaponSlots;
     internal const int DiscreteBranchCount = SpecialActionBranch + 1;
     internal const int NoSpecialAction = 0;
     internal const int ShipSpecialAction = 1;
@@ -361,6 +364,7 @@ internal sealed class RlOneVsOneAgent : Agent
         for (int slot = 0; slot < WeaponFireBranchCount; slot++)
         {
             branchSizes[WeaponFireBranchStart + slot] = WeaponFireBranchSize;
+            branchSizes[WeaponAimChangeBranchStart + slot] = 2;
         }
         branchSizes[SpecialActionBranch] = SpecialActionBranchSize;
         return branchSizes;
@@ -584,6 +588,7 @@ internal sealed class RlOneVsOneAgent : Agent
         {
             bool enabled = canControl && HasTurretForSlot(slot);
             actionMask.SetActionEnabled(WeaponFireBranchStart + slot, FireWeaponAction, enabled);
+            actionMask.SetActionEnabled(WeaponAimChangeBranchStart + slot, ChangeAimAction, enabled);
         }
 
         actionMask.SetActionEnabled(SpecialActionBranch, ShipSpecialAction,
@@ -628,12 +633,11 @@ internal sealed class RlOneVsOneAgent : Agent
         for (int slot = 0; slot < MaxWeaponSlots; slot++)
         {
             int aimStart = WeaponAimContinuousActionStart + slot * WeaponAimContinuousActionsPerSlot;
-            Vector2 policyAim = new Vector2(continuous[aimStart], continuous[aimStart + 1]);
-            if (policyAim.sqrMagnitude >= AimDeadZone * AimDeadZone)
+            if (discrete[WeaponAimChangeBranchStart + slot] == ChangeAimAction && HasTurretForSlot(slot))
             {
                 freshAimSlotMask |= 1 << slot;
                 _weaponAimDirections[slot] = RlPolicyCoordinateFrame.PolicyToWorld(
-                    policyAim.normalized,
+                    DecodeAimAngle(continuous[aimStart]),
                     frameQuarterTurns);
             }
 
@@ -643,7 +647,7 @@ internal sealed class RlOneVsOneAgent : Agent
         }
 
         // Record unfired aiming decisions from both the learning and opponent
-        // policies. Distinguish fresh policy outputs from held dead-zone aims.
+        // policies. Distinguish fresh policy outputs from retained aims.
         RlOneVsOneCombatTelemetry.RecordPolicyDecision(
             _ship, _teamId, frameQuarterTurns, _weaponAimDirections, freshAimSlotMask);
 
@@ -675,6 +679,7 @@ internal sealed class RlOneVsOneAgent : Agent
         for (int slot = 0; slot < WeaponFireBranchCount; slot++)
         {
             discrete[WeaponFireBranchStart + slot] = Random.Range(0, WeaponFireBranchSize);
+            discrete[WeaponAimChangeBranchStart + slot] = Random.Range(0, 2);
         }
         discrete[SpecialActionBranch] = Random.Range(0, SpecialActionBranchSize);
     }
@@ -702,6 +707,18 @@ internal sealed class RlOneVsOneAgent : Agent
             ship.RlMovementDirection = ((direction % 360) + 360) % 360;
         }
         ship.IsRlPolicyControlled = true;
+    }
+
+    // Angles are one full turn over [-1,1]. Opposite endpoints are identical.
+    internal static Vector2 DecodeAimAngle(float angle)
+    {
+        float radians = angle * Mathf.PI;
+        return new Vector2(Mathf.Cos(radians), Mathf.Sin(radians));
+    }
+
+    internal static float EncodeAimAngle(Vector2 direction)
+    {
+        return Mathf.Atan2(direction.y, direction.x) / Mathf.PI;
     }
 
     internal static void ApplyWeaponCommand(Ship ship, int slot, Vector2 aimDirection, bool fire)

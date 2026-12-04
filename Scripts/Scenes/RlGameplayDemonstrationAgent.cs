@@ -505,9 +505,8 @@ internal sealed class RlGameplayDemonstrationAgent : Agent
             Vector2 aim = turret.TargetPoint - turret.GetPosition();
             if (aim.sqrMagnitude > 0.0001f)
             {
-                aim.Normalize();
-                continuous[aimStart] = aim.x;
-                continuous[aimStart + 1] = aim.y;
+                continuous[aimStart] = RlOneVsOneAgent.EncodeAimAngle(aim);
+                discrete[RlOneVsOneAgent.WeaponAimChangeBranchStart + slot] = RlOneVsOneAgent.ChangeAimAction;
             }
 
             bool fireRequested = turret.IsFiringManually || turret.ShouldFire || turret.ShouldFireAtAsteroid;

@@ -22,7 +22,8 @@ internal static class RlPlayerDerivedActionReplay
 {
     internal const string CatalogFlag = "--bees-adversarial-replay-catalog";
     internal const int CatalogSchemaVersion = 1;
-    internal const int ContinuousActionCount = RlOneVsOneAgent.ContinuousActionCount;
+    // Replay artifacts have their own frozen XY wire layout, independent of policy ABI.
+    internal const int ContinuousActionCount = 16;
     internal const int WeaponFireBranchCount = RlOneVsOneAgent.WeaponFireBranchCount;
     internal const int MaximumReplayFrames = 2400;
     internal const int ExpectedFixedStepInterval = 5;
@@ -462,7 +463,7 @@ internal static class RlPlayerDerivedActionReplay
                     // BEESRPL1/2 encoded movement plus sixteen weapon aim pairs. ABI v18 uses only
                     // the first five weapon slots and reserves actions 12-15 for live communication,
                     // so never reinterpret legacy weapon aim values as communication.
-                    if (!legacyActionLayout || action < RlOneVsOneAgent.CommunicationContinuousActionStart)
+                    if (!legacyActionLayout || action < 12)
                     {
                         if (action < ContinuousActionCount)
                         {
@@ -760,8 +761,7 @@ internal sealed class RlPlayerDerivedActionReplayController : MonoBehaviour
         ushort fireMask = _replay.FireMasks[frameIndex];
         for (int slot = 0; slot < RlPlayerDerivedActionReplay.WeaponFireBranchCount; slot++)
         {
-            int aimOffset = offset + RlOneVsOneAgent.WeaponAimContinuousActionStart +
-                            slot * RlOneVsOneAgent.WeaponAimContinuousActionsPerSlot;
+            int aimOffset = offset + 2 + slot * 2;
             Vector2 aim = new Vector2(
                 _replay.ContinuousActions[aimOffset],
                 _replay.ContinuousActions[aimOffset + 1]);
