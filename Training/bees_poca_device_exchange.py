@@ -9,16 +9,33 @@ from collections import defaultdict
 class DeviceExchange:
     def __init__(self):
         self.storage = {}
+        self.layouts = {}
+        self.dirty = set()
+        self.transferred_bytes = 0
+        self.skipped_bytes = 0
+
+    def invalidate(self):
+        """A mutation outside tracked Adam steps invalidates all cached layouts."""
+        self.layouts.clear()
+        self.dirty.clear()
 
     def clear(self):
         self.storage.clear()
+        self.invalidate()
+
+    def mark_updated(self, parameter_groups):
+        # Adam updates exactly the participating leaves. A None gradient
+        # means neither its weight nor its optimizer state advances.
+        self.dirty.update(id(value) for group in parameter_groups
+                          for value in group["params"] if value.grad is not None)
 
     def state(self, module, device):
         """Return functional-call state and original/replica gradient pairs.
 
-        Copy every parameter from the authoritative model on every invocation.
-        Reuse destination storage, not old weights. Keep individual leaf tensors
-        so an unused parameter has no gradient instead of a zero gradient.
+        Copy changed trainable parameters from the authoritative model.
+        Refresh all buffers and nontrainable state, including normalization.
+        Keep individual leaf tensors so an unused parameter has no gradient
+        instead of a zero gradient. Invalidation handles non-Adam mutations.
         """
         import torch
 
@@ -36,13 +53,46 @@ class DeviceExchange:
             length = sum(value.numel() for _, value, _ in entries)
             key = (source, dtype, device)
             target = self.storage.get(key)
+            # Include identities and versions: the explicit Adam dirty set
+            # covers fused updates; versions additionally detect ordinary
+            # in-place changes. Retain no references to obsolete parameters.
+            layout = tuple((name,id(value),tuple(value.shape),parameter)
+                           for name,value,parameter in entries)
+            versions = tuple(value._version for _,value,_ in entries)
+            previous = self.layouts.get(key)
             with torch.no_grad():
                 if target is None or target.numel() < length:
-                    target = torch.empty(length, device=device, dtype=dtype)
+                    target = torch.empty(length,device=device,dtype=dtype)
                     self.storage[key] = target
-                packed = torch.cat([value.detach().reshape(-1)
-                                    for _, value, _ in entries])
-                target[:length].copy_(packed, non_blocking=True)
+                    previous = None
+                same_layout = previous is not None and previous[0]==layout
+                changed = []
+                offset = 0
+                for i,(name,value,parameter) in enumerate(entries):
+                    end = offset+value.numel()
+                    if (not same_layout or not parameter or not value.requires_grad
+                            or id(value) in self.dirty or previous[1][i]!=versions[i]):
+                        changed.append((offset,end,value))
+                    offset = end
+                copied = sum(end-start for start,end,_ in changed)
+                if changed:
+                    packed = torch.cat([value.detach().reshape(-1)
+                                        for _,_,value in changed])
+                    if copied==length:
+                        target[:length].copy_(packed,non_blocking=True)
+                    else:
+                        # One transfer per dirty dtype bucket; scatter locally
+                        # into the existing replica, not across PCIe per tensor.
+                        packed = packed.to(device,non_blocking=True)
+                        cursor = 0
+                        for start,end,_ in changed:
+                            target[start:end].copy_(packed[cursor:cursor+end-start])
+                            cursor += end-start
+                item_size = target.element_size()
+                self.transferred_bytes += copied*item_size
+                self.skipped_bytes += (length-copied)*item_size
+                self.layouts[key] = (layout,versions)
+                self.dirty.difference_update(id(value) for _,value,_ in entries)
             offset = 0
             for name, value, parameter in entries:
                 end = offset + value.numel()
