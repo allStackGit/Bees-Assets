@@ -5734,6 +5734,21 @@ impl CampaignFleetPreflightCache {
     }
 }
 
+#[derive(Default)]
+struct CampaignFleetPreflight<'a> {
+    target_saved_squad_id: i64,
+    new_squads: &'a [NativeCreatedSquad],
+    new_tactics: &'a [NativeSavedSquadTactics],
+    new_refills: &'a [battle_catalog::CampaignCasualtyRefill],
+    required_roster: Option<CampaignRequiredSquadRoster<'a>>,
+    cache: Option<&'a mut CampaignFleetPreflightCache>,
+}
+
+struct CampaignRequiredSquadRoster<'a> {
+    active_config: &'a Path,
+    fleet_ship_ids: &'a [i64],
+}
+
 fn preflight_native_fleet_edit(
     catalog: &battle_catalog::BattleCatalog, root: &Path,
     progress: &battle_catalog::CampaignProgress<'_>, side: i32,
@@ -5755,7 +5770,7 @@ fn preflight_native_fleet_edit_with_squads(
 ) -> Result<i64, Box<dyn Error>> {
     preflight_native_fleet_edit_with_squads_and_tactics(
         catalog, root, progress, side, projected, authored_roster,
-        target_saved_squad_id, new_squads, &[], &[], None,
+        CampaignFleetPreflight { target_saved_squad_id, new_squads, ..Default::default() },
     )
 }
 
@@ -5763,11 +5778,11 @@ fn preflight_native_fleet_edit_with_squads_and_tactics(
     catalog: &battle_catalog::BattleCatalog, root: &Path,
     progress: &battle_catalog::CampaignProgress<'_>, side: i32,
     projected: &[NativePurchasedShip],
-    authored_roster: &[(i64, i64, i64)], target_saved_squad_id: i64,
-    new_squads: &[NativeCreatedSquad], new_tactics: &[NativeSavedSquadTactics],
-    new_refills: &[battle_catalog::CampaignCasualtyRefill],
-    mut cache: Option<&mut CampaignFleetPreflightCache>,
+    authored_roster: &[(i64, i64, i64)], options: CampaignFleetPreflight<'_>,
 ) -> Result<i64, Box<dyn Error>> {
+    let CampaignFleetPreflight {
+        target_saved_squad_id, new_squads, new_tactics, new_refills, required_roster, mut cache,
+    } = options;
     let max_size = catalog.max_squad_ships.ok_or_else(||
         invalid("native shop needs the source's maximum squad size"))? as usize;
     let dead = progress.lost_player_fleet_ids(side)?;
@@ -5886,6 +5901,26 @@ fn preflight_native_fleet_edit_with_squads_and_tactics(
                     squad.saved_squad_id == Some(target_saved_squad_id) &&
                     squad.side == side && squad.player_permissions.user_controlled
                 ).ok_or_else(|| invalid("target saved squad is missing"))?;
+                if let Some(required) = required_roster.as_ref() {
+                    let members = squad.members.iter().copied().collect::<HashSet<_>>();
+                    let deployed_ids = source.entities.iter().filter_map(|entity| match entity {
+                        NativeAuthoredEntity::Ship(ship) if members.contains(&ship.entity_id) &&
+                            ship.side == side && !ship.vitals.is_dead() &&
+                            source.fleet.get(ship.entity_id).is_some_and(|hull| hull.has_persistent_fleet_value) =>
+                                ship.fleet_ship_id,
+                        _ => None,
+                    }).collect::<HashSet<_>>();
+                    if let Some(&missing) = required.fleet_ship_ids.iter().find(|&&id|
+                        !deployed_ids.contains(&id) && (config == required.active_config ||
+                            route.fleet_ids.contains(&id) ||
+                            deployed.iter().any(|ship| ship.fleet_ship_id == id)))
+                    {
+                        return Err(invalid(format!(
+                            "FleetShip {missing} cannot deploy in SavedSquad {target_saved_squad_id} on {}",
+                            config.display(),
+                        )).into());
+                    }
+                }
                 if persistent_count(squad) > max_size {
                     return Err(invalid(
                         "purchased hull exceeds the source's maximum saved-squad size",
@@ -6099,15 +6134,20 @@ fn purchase_campaign_fleet(
     let validate = |refills: &[battle_catalog::CampaignCasualtyRefill]| {
         if refills.is_empty() {
             return preflight_native_fleet_edit_with_squads_and_tactics(
-                &catalog, root, &progress, side, &projected, &authored, target,
-                &[], &[], &[], cache.as_mut(),
+                &catalog, root, &progress, side, &projected, &authored,
+                CampaignFleetPreflight {
+                    target_saved_squad_id: target, cache: cache.as_mut(), ..Default::default()
+                },
             );
         }
         let mut purchases = projected.clone();
         let mut roster = authored.clone();
         project_campaign_refill_destinations(&mut purchases, &mut roster, refills);
         preflight_native_fleet_edit_with_squads_and_tactics(
-            &catalog, root, &progress, side, &purchases, &roster, target, &[], &[], refills, cache.as_mut(),
+            &catalog, root, &progress, side, &purchases, &roster,
+            CampaignFleetPreflight {
+                target_saved_squad_id: target, new_refills: refills, cache: cache.as_mut(), ..Default::default()
+            },
         )
     };
     let (highest_authored, skipped_refills) = preflight_campaign_refills(&mut refills, validate)?;
@@ -6238,8 +6278,11 @@ fn transfer_campaign_ships(
     let mut cache = (!refills.is_empty()).then(CampaignFleetPreflightCache::default);
     let (_, fallback) = preflight_campaign_refills(&mut refills, |refills| {
         preflight_native_fleet_edit_with_squads_and_tactics(
-            &catalog, root, &progress, side, &projected, &authored, destination_squad_id,
-            &[], &[], refills, cache.as_mut(),
+            &catalog, root, &progress, side, &projected, &authored,
+            CampaignFleetPreflight {
+                target_saved_squad_id: destination_squad_id, new_refills: refills,
+                cache: cache.as_mut(), ..Default::default()
+            },
         )
     })?;
     let preflight_wall_seconds = preflight_started.elapsed().as_secs_f64();
@@ -6431,7 +6474,10 @@ fn move_campaign_squad_ships(
     let mut cache = (!refills.is_empty()).then(CampaignFleetPreflightCache::default);
     let (_, fallback) = preflight_campaign_refills(&mut refills, |refills| {
         preflight_native_fleet_edit_with_squads_and_tactics(
-            &catalog, root, &progress, side, &purchases, &projected, to_squad, &[], &[], refills, cache.as_mut(),
+            &catalog, root, &progress, side, &purchases, &projected,
+            CampaignFleetPreflight {
+                target_saved_squad_id: to_squad, new_refills: refills, cache: cache.as_mut(), ..Default::default()
+            },
         )
     })?;
     let preflight_wall_seconds = preflight_started.elapsed().as_secs_f64();
@@ -6750,9 +6796,18 @@ fn create_populated_campaign_squad(
         }),
         placements,
     };
+    let selected_ids = selected.iter().map(|hull| hull.0).collect::<Vec<_>>();
     preflight_native_fleet_edit_with_squads_and_tactics(
-        &catalog, root, &progress, side, &projected_purchases,
-        &projected_authored, new_id, &[created], std::slice::from_ref(&copied_tactics), &[], None,
+        &catalog, root, &progress, side, &projected_purchases, &projected_authored,
+        CampaignFleetPreflight {
+            target_saved_squad_id: new_id,
+            new_squads: std::slice::from_ref(&created),
+            new_tactics: std::slice::from_ref(&copied_tactics),
+            required_roster: Some(CampaignRequiredSquadRoster {
+                active_config: config, fleet_ship_ids: &selected_ids,
+            }),
+            ..Default::default()
+        },
     )?;
     // Creation, matching reserve FleetShips and copied effective player
     // preferences publish together, after the complete native scene
@@ -6773,7 +6828,7 @@ fn create_populated_campaign_squad(
         "campaign_id": catalog.campaign_id, "side": side,
         "template_saved_squad_id": template_id, "saved_squad_id": new_id,
         "assigned_reserve_ships": selected.len(), "copied_formation_slots": copied_slots,
-        "fleet_ship_ids": selected.iter().map(|hull| hull.0).collect::<Vec<_>>(),
+        "fleet_ship_ids": selected_ids,
         "preflight_wall_seconds": preflight_wall_seconds,
         "cost_tsv": 0,
     }));
@@ -7132,7 +7187,8 @@ fn plan_campaign_reserve_refills(
         let mut authored = authored.clone();
         project_campaign_refill_destinations(&mut purchases, &mut authored, refills);
         preflight_native_fleet_edit_with_squads_and_tactics(
-            catalog, root, progress, side, &purchases, &authored, 0, &[], &[], refills, cache.as_mut(),
+            catalog, root, progress, side, &purchases, &authored,
+            CampaignFleetPreflight { new_refills: refills, cache: cache.as_mut(), ..Default::default() },
         )
     })?;
     println!("{}", json!({
