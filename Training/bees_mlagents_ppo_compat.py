@@ -3752,14 +3752,20 @@ def _poca_dual_plan_source(cache, indices, device):
     if isinstance(group, _PocaPackedGroupObs) and len(group.fields)==1 and len(source["current_obs"])==1:
         field = tuple(None if pos is None else
                       (id(pos.values), pos.lookup, pos.presence) for pos in group.fields[0])
+    # CPU tensors are immutable for this frozen update. Device tensors
+    # must never be retained by a lookahead that can outlive GPU admission.
+    focal_cpu = tuple(t if t.device.type == "cpu" else None for t in source["current_obs"])
+    group_cpu = (tuple(None if pos is None or pos.values.device.type != "cpu" else pos.values
+                       for pos in group.fields[0]) if field is not None else ())
     return (id(source), local.copy(), source["groupmate_counts"],
-            source.get("_dual_focal_presence"), source.get("faction_values"), field)
+            source.get("_dual_focal_presence"), source.get("faction_values"), field,
+            focal_cpu, group_cpu)
 
 
 def _poca_dual_input_plan(snapshot):
     """Construct exact packing/dedup indices without using either GPU."""
     import numpy as np
-    source_id, local, counts, presence, factions, field = snapshot
+    source_id, local, counts, presence, factions, field, _, _ = snapshot
     counts = counts[local]
     actor_plan = _poca_plan_from_presence(presence, local, factions)
     plan = {"source_id":source_id, "local":local, "actor":actor_plan, "dedup":None}
@@ -3810,6 +3816,51 @@ def _poca_dual_input_plan(snapshot):
     return plan
 
 
+def _poca_stage_dual_plan_cpu(plan, snapshot, budget):
+    """Pin a bounded subset of next-minibatch CPU-backed wide rows.
+
+    Never perform GPU work in the lookahead. If host memory is tight or
+    pinning is unavailable, materialize the unchanged plan on demand.
+    """
+    from mlagents.torch_utils import torch
+    _, local, _, _, _, _, focal_cpu, group_cpu = snapshot
+    staged = {}
+    bytes_used = 0
+
+    def stage(tensor, ids):
+        nonlocal bytes_used
+        if tensor is None or len(ids) == 0:
+            return None
+        size = len(ids)*tensor[0].numel()*tensor.element_size()
+        if size > budget-bytes_used:
+            return None
+        try:
+            # Gather directly into pinned storage rather than copying a
+            # second full-width pageable temporary after index_select.
+            with torch.no_grad():
+                target = torch.empty((len(ids), *tensor.shape[1:]),
+                                     dtype=tensor.dtype, device="cpu", pin_memory=True)
+                torch.index_select(tensor, 0, torch.as_tensor(ids,dtype=torch.long,device="cpu"), out=target)
+        except (RuntimeError, MemoryError):
+            return None
+        bytes_used += size
+        return target
+
+    for index,tensor in enumerate(focal_cpu):
+        value = stage(tensor,local)
+        if value is not None:
+            staged[("focal",index)] = value
+    dedup = plan["dedup"]
+    if dedup is not None:
+        for position,ids in dedup["pools"]:
+            value = stage(group_cpu[position],ids)
+            if value is not None:
+                staged[("group",position)] = value
+    if staged:
+        plan["staged_cpu"] = staged
+    return bytes_used
+
+
 def _poca_dual_forward_inputs(cache, indices, device, plan=None):
     """Materialize one admitted shard using an exact, optionally prefetched plan."""
     import numpy as np
@@ -3820,16 +3871,20 @@ def _poca_dual_forward_inputs(cache, indices, device, plan=None):
             or not np.array_equal(plan["local"], local)):
         plan = _poca_dual_input_plan(_poca_dual_plan_source(cache, indices, device))
     counts = source["groupmate_counts"][local]
-    focal = [t.index_select(0, torch.as_tensor(local, dtype=torch.long, device=t.device))
-               .to(device=device, non_blocking=True) for t in source["current_obs"]]
+    staged = plan.get("staged_cpu", {})
+    def select(tensor, ids, key):
+        value = staged.get(key)
+        if value is None:
+            value = tensor.index_select(0, torch.as_tensor(ids,dtype=torch.long,device=tensor.device))
+        return value.to(device=device, non_blocking=True)
+    focal = [select(t,local,("focal",i)) for i,t in enumerate(source["current_obs"])]
     group = source.get("groupmate_obs")
     dedup = plan["dedup"]
     if dedup is not None:
         unique = [focal[0]]
         for position, ids in dedup["pools"]:
             values = group.fields[0][position].values
-            unique.append(values.index_select(0, torch.as_tensor(
-                ids, dtype=torch.long, device=values.device)).to(device=device, non_blocking=True))
+            unique.append(select(values,ids,("group",position)))
         unique_obs = torch.cat(unique, dim=0)
         groups, mappings = [], []
         for rows, ids in dedup["groups"]:
@@ -3857,6 +3912,7 @@ class _PocaDualPlanPrefetcher:
         self.pending = None
         self.hits = self.misses = 0
         self.wait_seconds = 0.0
+        self.staged_bytes = 0
 
     def submit(self, cache, indices, rows):
         from mlagents.torch_utils import torch
@@ -3867,11 +3923,21 @@ class _PocaDualPlanPrefetcher:
             return
         left = _poca_dual_plan_source(cache, ordered[:-rows], torch.device("cuda",0))
         right = _poca_dual_plan_source(cache, ordered[-rows:], torch.device("cuda",1))
-        self.pending = self.executor.submit(self._build, left, right)
+        _, available = _poca_cpu_resources()
+        # One lookahead across both shards, including possible staging for
+        # CPU-resident observations. Unknown host headroom means metadata only.
+        budget = 0 if available is None else min(512*1024**2, max(
+            0, available-POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES))
+        self.pending = self.executor.submit(self._build, left, right, budget)
 
     @staticmethod
-    def _build(left, right):
-        return (_poca_dual_input_plan(left), _poca_dual_input_plan(right))
+    def _build(left, right, budget):
+        plans = (_poca_dual_input_plan(left), _poca_dual_input_plan(right))
+        used = 0
+        for plan,snapshot in zip(plans,(left,right)):
+            if budget > used:
+                used += _poca_stage_dual_plan_cpu(plan,snapshot,budget-used)
+        return plans,used
 
     def consume(self, cache, indices, rows):
         import numpy as np
@@ -3880,7 +3946,7 @@ class _PocaDualPlanPrefetcher:
         if future is None:
             return None
         started = time.perf_counter()
-        plans = future.result()
+        plans, staged_bytes = future.result()
         self.wait_seconds += time.perf_counter()-started
         for plan, selection, device in zip(plans, (indices[:-rows],indices[-rows:]),
                                            (torch.device("cuda",0),torch.device("cuda",1))):
@@ -3889,6 +3955,7 @@ class _PocaDualPlanPrefetcher:
                 self.misses += 1
                 return None
         self.hits += 1
+        self.staged_bytes += staged_bytes
         return plans
 
     def discard(self):
@@ -8953,6 +9020,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             "secondary_plan_prefetch_hits": dual_prefetcher.hits if dual_prefetcher is not None else 0,
             "secondary_plan_prefetch_misses": dual_prefetcher.misses if dual_prefetcher is not None else 0,
             "secondary_plan_prefetch_wait_seconds": dual_prefetcher.wait_seconds if dual_prefetcher is not None else 0.0,
+            "secondary_plan_prefetch_staged_bytes": dual_prefetcher.staged_bytes if dual_prefetcher is not None else 0,
             "secondary_resident_rows": int(_POCA_UPDATE_CACHE_STATE.secondary_resident_rows),
             "secondary_resident_bytes": int(_POCA_UPDATE_CACHE_STATE.secondary_resident_bytes),
             "secondary_minibatches": int(getattr(_POCA_UPDATE_CACHE_STATE, "dual_minibatches", 0)),
@@ -9518,7 +9586,14 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 _POCA_UPDATE_CACHE_STATE.admitted_dual_share = 0
                 share = 0
             if parallel_forward is None:
+                # Failed forward has not stepped Adam. Release residency
+                # on both devices before attempting the full-size fallback.
+                cache = _POCA_UPDATE_CACHE_STATE.cache
+                if cache is not None:
+                    cache.pop("_dual_observation_shards", None)
+                _POCA_UPDATE_CACHE_STATE.dual_prefetched_plans = None
                 torch.cuda.synchronize(1)
+                torch.cuda.synchronize(0)
                 torch.cuda.empty_cache()
                 if cached.get("observations_deferred"):
                     current_obs, groupmate_obs = _poca_select_forward_observations(
@@ -9757,6 +9832,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     # Adapt the actual shard to this minibatch's workload and
                     # physical headroom. The configured share is a compute target,
                     # not a reservation of an arbitrary number of agent rows.
+                    # If residency itself prevents the requested shard from
+                    # fitting, drop it and retry once before shrinking or
+                    # reverting to one GPU. Prefer useful compute to caching.
                     while rows:
                         counts = cache["groupmate_counts"][indices[-rows:]]
                         shape = _poca_workspace_shape(cache, rows)
@@ -9764,6 +9842,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         input_bytes = rows*(1+shape["max_groupmates"])*(BEES_OBSERVATION_SIZE*8+4096)
                         if _poca_secondary_memory_admitted(self,shape,input_bytes):
                             break
+                        if cache.pop("_dual_observation_shards", None) is not None:
+                            indices, rows = original_indices, requested_rows
+                            continue
                         rows //= 2
                     if rows:
                         _poca_try_resident_observation_shards(self, cache, share, input_bytes)

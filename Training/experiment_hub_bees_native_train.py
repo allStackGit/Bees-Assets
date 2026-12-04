@@ -661,7 +661,8 @@ class EventProgress:
                 metrics[name]=measurement
             for source in ("cpu_preparation_seconds","gpu_wait_seconds","gpu_phase_seconds",
                            "total_cpu_preparation_seconds","total_gpu_wait_seconds","total_gpu_phase_seconds",
-                           "device_cache_copy_seconds","group_cache_copy_seconds"):
+                           "device_cache_copy_seconds","group_cache_copy_seconds",
+                           "secondary_plan_prefetch_wait_seconds"):
                 value=ppo.get(source)
                 if type(value) in (int,float) and math.isfinite(value) and 0<=value<=1e12:
                     metrics["ppo_"+source]={"value":value,"unit":"seconds"}
@@ -669,7 +670,7 @@ class EventProgress:
                            "gpu_group_cache_bytes","peak_workspace_bytes","gpu_cache_reserve_bytes",
                            "secondary_admission_budget_bytes","secondary_inference_growth_reserve_bytes",
                            "secondary_optimizer_state_transfer_bytes","secondary_optimizer_state_skipped_bytes",
-                           "secondary_optimizer_gradient_transfer_bytes",
+                           "secondary_optimizer_gradient_transfer_bytes","secondary_plan_prefetch_staged_bytes",
                            "total_secondary_optimizer_state_transfer_bytes","total_secondary_optimizer_state_skipped_bytes",
                            "total_secondary_optimizer_gradient_transfer_bytes"):
                 value=ppo.get(source)
@@ -677,6 +678,7 @@ class EventProgress:
                     metrics["ppo_"+source]={"value":value,"unit":"count"}
             for source in ("secondary_share","secondary_minibatches","secondary_attempts","secondary_rows",
                            "secondary_resident_rows","secondary_resident_bytes",
+                           "secondary_plan_prefetch_hits","secondary_plan_prefetch_misses",
                            "secondary_busy","secondary_memory_rejections","secondary_forward_oom",
                            "total_secondary_minibatches","total_secondary_attempts","total_secondary_rows",
                            "total_secondary_busy","total_secondary_memory_rejections","total_secondary_forward_oom",
