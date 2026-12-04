@@ -127,14 +127,8 @@ def publish_ppo_update(seconds: float, materialize_seconds: float,
 
 
 @contextmanager
-def learner_gpu_priority():
-    """Give the authoritative learner priority over optional local inference.
-
-    Only a dual-GPU Hub supervisor supplies this private Linux lock path.
-    Separate intent and device locks prevent new overflow batches from
-    repeatedly overtaking an optimizer that is waiting for the current batch.
-    """
-    path = os.environ.get("BEES_LEARNER_GPU_LOCK")
+def gpu_priority(path, device_index=None):
+    """Blocking priority owner of one physical GPU, identified by a job-local lock."""
     if not path:
         yield
         return
@@ -147,32 +141,61 @@ def learner_gpu_priority():
         try:
             yield
         finally:
-            # Do not hand the device back while learner work is still queued.
-            torch.cuda.synchronize()
+            torch.cuda.synchronize(device_index)
 
 
 @contextmanager
-def try_overflow_gpu():
-    """Never wait behind PPO. The collector can use its dedicated GPU instead."""
-    path = os.environ.get("BEES_INFERENCE_GPU_LOCK")
+def try_gpu_slot(path, device_index=None):
+    """Borrow one GPU without overtaking its priority owner."""
     if not path:
-        yield True
+        yield False
         return
     import fcntl
     from mlagents.torch_utils import torch
 
     with open(path + ".intent", "a+b") as intent, open(path, "a+b") as device:
+        admitted = False
         try:
             fcntl.flock(intent, fcntl.LOCK_SH | fcntl.LOCK_NB)
             fcntl.flock(device, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            admitted = True
         except BlockingIOError:
-            yield False
-            return
+            pass
         finally:
-            # Once the current batch holds the device, let the learner
-            # announce intent immediately, preventing any further admission.
             fcntl.flock(intent, fcntl.LOCK_UN)
         try:
-            yield True
+            yield admitted
         finally:
-            torch.cuda.synchronize()
+            if admitted:
+                torch.cuda.synchronize(device_index)
+
+
+@contextmanager
+def learner_gpu_priority():
+    with gpu_priority(os.environ.get("BEES_LEARNER_GPU_LOCK"), 0):
+        yield
+
+
+@contextmanager
+def try_overflow_gpu():
+    path = os.environ.get("BEES_INFERENCE_GPU_LOCK")
+    if path:
+        with try_gpu_slot(path, 0) as admitted:
+            yield admitted
+    else:
+        # The primary inference GPU has priority over optional learner
+        # shards. Its pending work cannot be overtaken by another shard.
+        with gpu_priority(os.environ.get("BEES_PRIMARY_INFERENCE_GPU_LOCK"), 0):
+            yield True
+
+
+def secondary_learner_share():
+    """Fraction of the logical minibatch eligible for a borrowed second GPU."""
+    path = os.environ.get("BEES_SECONDARY_LEARNER_SHARE")
+    if not path or not os.environ.get("BEES_SECONDARY_LEARNER_GPU_LOCK"):
+        return 0
+    try:
+        value = int(Path(path).read_text().strip())
+    except (OSError, ValueError):
+        return 0
+    return value if value in (0, 25, 50, 75) else 0
