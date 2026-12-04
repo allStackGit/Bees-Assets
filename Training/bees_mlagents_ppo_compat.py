@@ -4429,9 +4429,9 @@ def _poca_dual_device_forward(
 ):
     """Differentiable second-device shard, with one full-minibatch loss on GPU 0.
 
-    Functional parameter copies connect the second forward to the original
-    parameters through autograd. No second optimizer, stale model, local loss
-    reduction, or independently updated critic normalizer is introduced.
+    Fresh functional parameter replicas receive gradients from the shared
+    loss; these are reduced into authoritative leaves before Adam. No second
+    optimizer, stale model, local loss reduction or independent normalizer.
     """
     from mlagents.torch_utils import torch
     from mlagents.trainers.torch_entities.agent_action import AgentAction
@@ -4531,14 +4531,15 @@ def _poca_dual_device_forward(
                         None if groupmate_actions is None else
                         [move_action(a) for a in groupmate_actions[:len(groups)]])
                 if secondary_shard:
-                    # Copy differentiably, not through state_dict/load_weights.
-                    # functional_call restores authoritative parameters even
-                    # if a forward raises; registered buffers remain private.
-                    state = {name: p.to(device=device, non_blocking=True)
-                             for name, p in shard.named_parameters()}
-                    state.update({name: b.to(device=device, non_blocking=True)
-                                  for name, b in shard.named_buffers()})
-                    return torch.func.functional_call(shard, state, args)
+                    from bees_poca_device_exchange import DeviceExchange
+                    exchange = getattr(optimizer, "_bees_secondary_exchange", None)
+                    if exchange is None:
+                        exchange = optimizer._bees_secondary_exchange = DeviceExchange()
+                    state, pairs = exchange.state(shard, device)
+                    output = torch.func.functional_call(shard, state, args)
+                    if pairs:
+                        _POCA_UPDATE_CACHE_STATE.secondary_gradients = pairs
+                    return output
                 return shard(*args)
             finally:
                 reset_training_packed_entity_plan(packed)
@@ -7514,9 +7515,13 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         previous_share = getattr(self.optimizer, "_bees_previous_secondary_share", 0)
         if previous_share and not _POCA_UPDATE_CACHE_STATE.dual_share:
             with try_gpu_slot(os.environ.get("BEES_SECONDARY_LEARNER_GPU_LOCK"), 1) as admitted:
-                if admitted and torch.cuda.memory_allocated(1) == 0:
-                    torch.cuda.empty_cache()
-                    self.optimizer._bees_previous_secondary_share = 0
+                if admitted:
+                    exchange = getattr(self.optimizer, "_bees_secondary_exchange", None)
+                    if exchange is not None:
+                        exchange.clear()
+                    if torch.cuda.memory_allocated(1) == 0:
+                        torch.cuda.empty_cache()
+                        self.optimizer._bees_previous_secondary_share = 0
         elif _POCA_UPDATE_CACHE_STATE.dual_share:
             self.optimizer._bees_previous_secondary_share = _POCA_UPDATE_CACHE_STATE.dual_share
         # Only the complete trainer update owns these detached statistics;
@@ -8569,6 +8574,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 # The authoritative running max was advanced by exactly the
                 # full batch's mask, so the ordinary forward remains valid.
                 _POCA_UPDATE_CACHE_STATE.dual_forward_oom += 1
+                _POCA_UPDATE_CACHE_STATE.secondary_gradients = None
                 _POCA_UPDATE_CACHE_STATE.admitted_dual_share = 0
                 share = 0
             if parallel_forward is None:
@@ -8705,7 +8711,15 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         nvtx = _poca_nsight_begin("Bees:backward")
         try:
             loss.backward()
+            if share:
+                # Reduce only gradients that participated in the secondary
+                # graph. An unused faction head must retain grad=None.
+                pairs = _POCA_UPDATE_CACHE_STATE.secondary_gradients
+                if not pairs:
+                    raise RuntimeError("Secondary PPO shard lost its gradient ownership.")
+                self._bees_secondary_exchange.reduce(pairs)
         finally:
+            _POCA_UPDATE_CACHE_STATE.secondary_gradients = None
             _poca_nsight_end(nvtx)
         _poca_cuda_timing_end(cuda_timing)
         parallel_streams = getattr(_POCA_TIMING_STATE, "parallel_streams", ())
@@ -8795,6 +8809,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     _POCA_UPDATE_CACHE_STATE.dual_busy += 1
                 elif _poca_secondary_memory_admitted(self, shape, input_bytes):
                     _POCA_UPDATE_CACHE_STATE.admitted_dual_share = share
+                    _POCA_UPDATE_CACHE_STATE.secondary_gradients = None
                     try:
                         result = _masked_poca_update_impl(self, batch, num_sequences)
                         if _POCA_UPDATE_CACHE_STATE.admitted_dual_share:
@@ -8802,6 +8817,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                             _POCA_UPDATE_CACHE_STATE.dual_rows += rows
                         return result
                     finally:
+                        _POCA_UPDATE_CACHE_STATE.secondary_gradients = None
                         _POCA_UPDATE_CACHE_STATE.admitted_dual_share = 0
                 else:
                     _POCA_UPDATE_CACHE_STATE.dual_memory_rejections += 1
