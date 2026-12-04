@@ -11,6 +11,7 @@ import math
 import os
 
 from mlagents.torch_utils import torch
+from bees_hub_live_metrics import record_kernel_dispatch
 
 REQUESTED = os.environ.get("BEES_LEARNER_FUSED_LOSSES") == "1"
 if REQUESTED:
@@ -317,7 +318,9 @@ def policy_loss(current, old, advantages, mask, dimensions, sample, global_mass,
             or (sample is not None and sample.dtype != torch.float32)
             or (global_mass is not None and global_mass.dtype != torch.float32)):
         return None
-    return _PolicyLoss.apply(current, old, advantages, mask, dimensions, sample, global_mass, float(epsilon))
+    result = _PolicyLoss.apply(current, old, advantages, mask, dimensions, sample, global_mass, float(epsilon))
+    record_kernel_dispatch("fused_policy", current.device)
+    return result
 
 
 def gaussian_stats(mean, std, actions, activity, epsilon):
@@ -326,7 +329,9 @@ def gaussian_stats(mean, std, actions, activity, epsilon):
             or any(t.dtype != torch.float32 or t.shape != mean.shape for t in tensors)
             or actions.requires_grad or activity.requires_grad):
         return None
-    return _GaussianStats.apply(mean, std, actions, activity, float(epsilon))
+    result = _GaussianStats.apply(mean, std, actions, activity, float(epsilon))
+    record_kernel_dispatch("fused_gaussian", mean.device)
+    return result
 
 
 def paired_value_losses(values, baselines, old_values, old_baselines, returns,
@@ -363,7 +368,9 @@ def paired_value_losses(values, baselines, old_values, old_baselines, returns,
     predictions = torch.stack(current).reshape(2, heads, rows)
     old = torch.stack(targets[:2*heads]).reshape(2, heads, rows)
     target = torch.stack(targets[2*heads:])
-    return tuple(_ValueLosses.apply(predictions, old, target, weights, mass, float(epsilon)).unbind(0))
+    result = tuple(_ValueLosses.apply(predictions, old, target, weights, mass, float(epsilon)).unbind(0))
+    record_kernel_dispatch("fused_value", predictions.device)
+    return result
 
 
 def categorical_stats(fire, special, epsilon):
@@ -374,4 +381,6 @@ def categorical_stats(fire, special, epsilon):
             or special.dtype != torch.float32
             or not (fire.requires_grad or special.requires_grad)):
         return None
-    return _CategoricalStats.apply(fire, special, float(epsilon))
+    result = _CategoricalStats.apply(fire, special, float(epsilon))
+    record_kernel_dispatch("fused_categorical", fire.device)
+    return result
