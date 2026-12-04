@@ -3026,7 +3026,6 @@ class BeesStructuredObservationEncoder(nn.Module):
                     x0,q0,k0,p0,o0,x1,q1,k1,p1,o1,s0,s1,scale0,pad0,pad1)
                 del pending_pools[first],pending_pools[second]
                 record_kernel_dispatch("paired_packed_attention",x0.device)
-                record_kernel_dispatch("packed_attention",x0.device)
         for name,(x,q,k,p,(offsets,max_count,padding),scale) in pending_pools.items():
             pooled[name] = _FusedPackedAttention.apply(x,q,k,p,offsets,max_count,scale,padding)
             record_kernel_dispatch("packed_attention",x.device)
