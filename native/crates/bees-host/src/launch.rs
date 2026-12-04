@@ -6262,56 +6262,59 @@ fn transfer_campaign_ships(
     Ok(())
 }
 
-/// Prove an original FleetShip identity through the same selected,
-/// source-authored player scene used for physical roster reassignment.
-fn original_fleet_source_squad(
+/// Prove the original owner and class for several requested hulls using
+/// one pass over the same selected routes as the fleet editor.
+fn original_fleet_source_squads(
     catalog: &battle_catalog::BattleCatalog,
     progress: &battle_catalog::CampaignProgress<'_>,
-    root: &Path, side: i32, fleet_ship_id: i64,
+    root: &Path, side: i32, requested: &HashSet<i64>,
     require_reassignment: bool,
-) -> Result<Option<(i64, u8)>, Box<dyn Error>> {
-    let has_upcoming = catalog.battles.iter().filter_map(|battle|
-        battle.mission.as_ref()).any(|mission|
-        mission.player_side == side && !progress.completed(&mission.id));
-    let mut source_identity = None::<(i64, u8)>;
+) -> Result<HashMap<i64, (i64, u8)>, Box<dyn Error>> {
+    let mut source_identities = HashMap::<i64, (i64, u8)>::new();
+    if requested.is_empty() { return Ok(source_identities); }
+    let has_upcoming = catalog.battles.iter().filter_map(|battle| battle.mission.as_ref())
+        .any(|mission| mission.player_side == side && !progress.completed(&mission.id));
+    let mut routes = HashSet::new();
     for battle in &catalog.battles {
-        let Some(mission) = battle.mission.as_ref().filter(|mission|
-            mission.player_side == side &&
-            (!has_upcoming || !progress.completed(&mission.id))
-        ) else { continue };
-        let scene = load_native_fleet_edit_scene(
-            &resolve(root, battle.config_for(progress)))?;
-        let Some((parent, kind)) = scene.entities.iter().find_map(|entity| match entity {
-            NativeAuthoredEntity::Ship(ship) if ship.side == side &&
-                ship.fleet_ship_id == Some(fleet_ship_id) &&
-                !ship.vitals.is_dead() &&
-                scene.fleet.get(ship.entity_id)
-                    .is_some_and(|value| value.has_persistent_fleet_value) =>
-                        Some((ship.entity_id, ship.ship_type)),
-            _ => None,
-        }) else { continue };
-        if progress.known_fleet_ship_type(fleet_ship_id)
-            .is_some_and(|recorded| recorded != kind)
-        {
-            return Err(invalid("original FleetShip class conflicts with committed career history").into());
+        if !battle.mission.as_ref().is_some_and(|mission| mission.player_side == side &&
+            (!has_upcoming || !progress.completed(&mission.id))) { continue; }
+        let path = resolve(root, battle.config_for(progress)).canonicalize()?;
+        if !routes.insert(path.clone()) { continue; }
+        let scene = load_native_fleet_edit_scene(&path)?;
+        let mut owners = HashMap::new();
+        for squad in &scene.source_squads {
+            let Some(saved_squad) = squad.saved_squad_id.filter(|_|
+                squad.side == side && squad.player_permissions.user_controlled)
+            else { continue; };
+            for &member in &squad.members {
+                owners.entry(member).or_insert(saved_squad);
+            }
         }
-        if require_reassignment && !scene.can_reassign_authored_ship(side, parent) {
-            continue;
-        }
-        if let Some(squad) = scene.source_squads.iter().find(|squad|
-            squad.side == side && squad.saved_squad_id.is_some() &&
-            squad.player_permissions.user_controlled &&
-            squad.members.contains(&parent)
-        ) {
-            if source_identity.is_some_and(|(_, recorded)| recorded != kind) {
+        let mut seen = HashSet::new();
+        for entity in &scene.entities {
+            let NativeAuthoredEntity::Ship(ship) = entity else { continue };
+            let Some(id) = ship.fleet_ship_id.filter(|id| requested.contains(id)) else { continue };
+            if ship.side != side || ship.vitals.is_dead() ||
+                !scene.fleet.get(ship.entity_id).is_some_and(|value| value.has_persistent_fleet_value)
+            { continue; }
+            if !seen.insert(id) {
+                return Err(invalid("ambiguous original FleetShip identity in an active campaign scene").into());
+            }
+            let kind = ship.ship_type;
+            if progress.known_fleet_ship_type(id).is_some_and(|recorded| recorded != kind) {
+                return Err(invalid("original FleetShip class conflicts with committed career history").into());
+            }
+            let Some(&squad) = owners.get(&ship.entity_id) else { continue };
+            if require_reassignment && !scene.can_reassign_authored_ship(side, ship.entity_id) {
+                continue;
+            }
+            if source_identities.get(&id).is_some_and(|&(_, recorded)| recorded != kind) {
                 return Err(invalid("original FleetShip class differs across active campaign scenes").into());
             }
-            source_identity.get_or_insert((
-                squad.saved_squad_id.expect("source squad has identity"), kind,
-            ));
+            source_identities.entry(id).or_insert((squad, kind));
         }
     }
-    Ok(source_identity)
+    Ok(source_identities)
 }
 
 /// Reassign several original authored hulls through one verified campaign
@@ -6350,8 +6353,7 @@ fn reassign_campaign_originals(
         .ok_or_else(|| invalid("missing native campaign source root"))?;
     let lost = progress.lost_player_fleet_ids(side)?;
     let mut seen = HashSet::with_capacity(fleet_ship_ids.len());
-    let mut projected = progress.authored_roster_for_side(side);
-    let mut moves = Vec::with_capacity(fleet_ship_ids.len());
+    let mut first_claims = HashSet::new();
     for &id in fleet_ship_ids {
         if id <= 0 || !seen.insert(id) || lost.contains(&id) ||
             progress.purchased_ship(id).is_some() ||
@@ -6360,10 +6362,21 @@ fn reassign_campaign_originals(
         {
             return Err(invalid("original fleet batch contains lost or unowned hulls").into());
         }
+        if progress.authored_current_squad(id).is_none() {
+            first_claims.insert(id);
+        }
+    }
+    let proof_started = Instant::now();
+    let source_identities = original_fleet_source_squads(
+        &catalog, &progress, root, side, &first_claims, true,
+    )?;
+    let source_proof_wall_seconds = proof_started.elapsed().as_secs_f64();
+    let mut projected = progress.authored_roster_for_side(side);
+    let mut moves = Vec::with_capacity(fleet_ship_ids.len());
+    for &id in fleet_ship_ids {
         let source_type = if progress.authored_current_squad(id).is_none() {
-            let (source_squad, kind) = original_fleet_source_squad(
-                &catalog, &progress, root, side, id, true,
-            )?.ok_or_else(|| invalid("original hull missing from native source scene"))?;
+            let &(source_squad, kind) = source_identities.get(&id)
+                .ok_or_else(|| invalid("original hull missing from native source scene"))?;
             if source_squad != from_squad {
                 return Err(invalid("original hull belongs to another source squad").into());
             }
@@ -6406,6 +6419,7 @@ fn reassign_campaign_originals(
         "player_side": side,
         "from_saved_squad_id": from_squad,
         "to_saved_squad_id": to_squad,
+        "source_proof_wall_seconds": source_proof_wall_seconds,
         "preflight_wall_seconds": preflight_wall_seconds,
         "preflight_route_reuses": cache.as_ref().map_or(0, |cache| cache.reuses),
         "receipt_wall_seconds": receipt_wall_seconds,
@@ -6443,9 +6457,10 @@ fn run_name_fleet_ship(
     if !progress.nameable_fleet_ships().contains(&(side, fleet_ship_id)) {
         let root = catalog_path.parent()
             .ok_or_else(|| invalid("missing campaign catalog directory"))?;
-        let (source_squad, ship_type) = original_fleet_source_squad(
-            &catalog, &progress, root, side, fleet_ship_id, false,
-        )?.ok_or_else(|| invalid("FleetShip is not owned by an authored player squad"))?;
+        let (source_squad, ship_type) = original_fleet_source_squads(
+            &catalog, &progress, root, side, &HashSet::from([fleet_ship_id]), false,
+        )?.remove(&fleet_ship_id)
+            .ok_or_else(|| invalid("FleetShip is not owned by an authored player squad"))?;
         // Do not mint an independent identity for a ship outside the
         // original playable scene. The same career ledger owns assignments
         // and names across menu, CLI and campaign restarts.
@@ -6629,15 +6644,19 @@ fn run_duplicate_saved_squad(
     let mut reserve: Vec<(i64, u8, bool)> = purchases.iter()
         .filter(|ship| ship.saved_squad_id == 0 && !dead.contains(&ship.fleet_ship_id))
         .map(|ship| (ship.fleet_ship_id, ship.ship_type, true)).collect();
-    for &(id, _, current) in &original {
-        if current != 0 || dead.contains(&id) { continue; }
-        let kind = match progress.known_fleet_ship_type(id) {
-            Some(kind) => Some(kind),
-            None => original_fleet_source_squad(
-                &catalog, &progress, root, side, id, false,
-            )?.map(|(_, kind)| kind),
-        };
-        if let Some(kind) = kind { reserve.push((id, kind, false)); }
+    let original_reserve = original.iter().filter_map(|&(id, _, current)|
+        (current == 0 && !dead.contains(&id)).then_some(id)).collect::<Vec<_>>();
+    let untyped = original_reserve.iter().copied()
+        .filter(|&id| progress.known_fleet_ship_type(id).is_none()).collect::<HashSet<_>>();
+    let source_types = original_fleet_source_squads(
+        &catalog, &progress, root, side, &untyped, false,
+    )?;
+    for id in original_reserve {
+        if let Some(kind) = progress.known_fleet_ship_type(id)
+            .or_else(|| source_types.get(&id).map(|&(_, kind)| kind))
+        {
+            reserve.push((id, kind, false));
+        }
     }
     reserve.sort_unstable_by_key(|&(id, _, _)| id);
     let mut selected = Vec::with_capacity(template_slots.len());
