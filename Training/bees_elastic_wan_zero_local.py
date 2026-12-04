@@ -585,6 +585,7 @@ def install_elastic_wan_env_manager(
 
     def monitored_advance(controller: Any, env_manager: Any) -> int:
         from bees_mlagents_ppo_compat import poca_update_busy_seconds_total
+        from bees_hub_live_metrics import completed_ppo_work
 
         broker = getattr(env_manager, "_bees_wan_broker", None)
         if broker is not None and threaded_mode:
@@ -660,6 +661,7 @@ def install_elastic_wan_env_manager(
                 poca_update_busy_seconds_total()
             )
             broker.observe_pipeline({
+                **completed_ppo_work(),
                 "ghost_discarded_steps_total": ghost_discarded,
                 "ghost_input_queue_depth": ghost_queue,
                 "learning_queue_depth": learning_queue,
