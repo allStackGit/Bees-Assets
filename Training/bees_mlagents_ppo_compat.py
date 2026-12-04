@@ -6090,47 +6090,98 @@ def _poca_dual_device_forward(
     prepared = {}
     executor = getattr(_POCA_UPDATE_CACHE_STATE, "dual_executor", None)
     prefetched_plans = getattr(_POCA_UPDATE_CACHE_STATE, "dual_prefetched_plans", None)
-    with torch.no_grad():
-        if forward_source is None:
-            mask = body._get_masks_from_nans([current_obs] + groupmate_obs)
-            maximum = torch.sum(1 - mask, dim=1).max().to(body._current_max_agents)
-        else:
-            source, indices = forward_source
-            primary_stream = torch.cuda.current_stream(primary)
-            secondary_stream = torch.cuda.current_stream(secondary)
+    from bees_poca_device_exchange import DeviceExchange
+    # Functional-call replicas have separate Python structures but stable
+    # device-local tensor storage. Refresh their weights independently of
+    # wide observation packing whenever both shards will train.
+    for source_module, target_module in zip(shard.modules(), replica.modules()):
+        target_module.training = source_module.training
+    exchange = getattr(optimizer, "_bees_secondary_exchange", None)
+    if exchange is None:
+        exchange = optimizer._bees_secondary_exchange = DeviceExchange()
+    state = pairs = None
+    transfer_streams = None
+    if executor is not None and shard_loss is not None and forward_source is not None:
+        transfer_streams = getattr(optimizer, "_bees_replica_transfer_streams", None)
+        if transfer_streams is None:
+            transfer_streams = (torch.cuda.Stream(device=primary),
+                                torch.cuda.Stream(device=secondary))
+            optimizer._bees_replica_transfer_streams = transfer_streams
+        pcopy, scopy = transfer_streams
+        pcopy.wait_stream(torch.cuda.current_stream(primary))
+        scopy.wait_stream(torch.cuda.current_stream(secondary))
+        try:
+            with torch.cuda.stream(pcopy), torch.cuda.stream(scopy), torch.cuda.device(secondary):
+                state, pairs = exchange.state(shard, secondary)
+        except BaseException:
+            pcopy.synchronize()
+            scopy.synchronize()
+            raise
 
-            def prepare(start, end, device, stream):
-                with torch.no_grad(), torch.cuda.stream(stream), torch.cuda.device(device), torch.device(device):
-                    if actions is not None:
-                        plans = prefetched_plans
-                        result = _poca_dual_forward_inputs(source, indices[start:end], device,
-                                                          None if plans is None else plans[int(start != 0)])
-                    else:
-                        focal, groups = _poca_select_forward_observations(source, indices[start:end], device)
-                        result = (focal, groups, None, None)
-                    focal, groups = result[:2]
-                    mask = body._get_masks_from_nans([focal] + groups)
-                    maximum = torch.sum(1-mask, dim=1).max()
-                    return result, maximum
+    def finish_replica_transfer():
+        if transfer_streams is not None:
+            pcopy, scopy = transfer_streams
+            torch.cuda.current_stream(primary).wait_stream(pcopy)
+            torch.cuda.current_stream(secondary).wait_stream(scopy)
 
-            if executor is None:
-                prepared[split], right_max = prepare(split, size, secondary, secondary_stream)
-                prepared[0], left_max = prepare(0, split, primary, primary_stream)
+    def prepare_inputs():
+        with torch.no_grad():
+            if forward_source is None:
+                mask = body._get_masks_from_nans([current_obs] + groupmate_obs)
+                maximum = torch.sum(1 - mask, dim=1).max().to(body._current_max_agents)
             else:
-                # Select, pack and transfer the two device-local input shards
-                # concurrently. Keep the exact full-batch normalization gate.
-                future = executor.submit(prepare, split, size, secondary, secondary_stream)
-                try:
+                source, indices = forward_source
+                primary_stream = torch.cuda.current_stream(primary)
+                secondary_stream = torch.cuda.current_stream(secondary)
+
+                def prepare(start, end, device, stream):
+                    with torch.no_grad(), torch.cuda.stream(stream), torch.cuda.device(device), torch.device(device):
+                        if actions is not None:
+                            plans = prefetched_plans
+                            result = _poca_dual_forward_inputs(source, indices[start:end], device,
+                                                              None if plans is None else plans[int(start != 0)])
+                        else:
+                            focal, groups = _poca_select_forward_observations(source, indices[start:end], device)
+                            result = (focal, groups, None, None)
+                        focal, groups = result[:2]
+                        mask = body._get_masks_from_nans([focal] + groups)
+                        maximum = torch.sum(1-mask, dim=1).max()
+                        return result, maximum
+
+                if executor is None:
+                    prepared[split], right_max = prepare(split, size, secondary, secondary_stream)
                     prepared[0], left_max = prepare(0, split, primary, primary_stream)
-                except BaseException:
+                else:
+                    # Select, pack and transfer the two device-local input shards
+                    # concurrently. Keep the exact full-batch normalization gate.
+                    future = executor.submit(prepare, split, size, secondary, secondary_stream)
                     try:
-                        future.result()
+                        prepared[0], left_max = prepare(0, split, primary, primary_stream)
                     except BaseException:
-                        pass
-                    raise
-                prepared[split], right_max = future.result()
-            maximum = torch.maximum(left_max.to(body._current_max_agents), right_max.to(body._current_max_agents))
-        body._current_max_agents.copy_(torch.maximum(body._current_max_agents, maximum))
+                        try:
+                            future.result()
+                        except BaseException:
+                            pass
+                        raise
+                    prepared[split], right_max = future.result()
+                maximum = torch.maximum(left_max.to(body._current_max_agents), right_max.to(body._current_max_agents))
+            body._current_max_agents.copy_(torch.maximum(body._current_max_agents, maximum))
+
+    try:
+        prepare_inputs()
+        finish_replica_transfer()
+        if state is not None:
+            # The global critic maximum changes only after both shard
+            # masks have been inspected. Refresh this tiny scalar after
+            # the overlapped bulk model copy; all other state is unchanged.
+            with torch.no_grad():
+                state["critic.network_body._current_max_agents"].copy_(
+                    body._current_max_agents, non_blocking=True)
+    except BaseException:
+        if transfer_streams is not None:
+            for stream in transfer_streams:
+                stream.synchronize()
+        raise
 
     valid_rows = _POCA_GROUP_BATCH_STATE.valid_rows
     encoded_cache = _POCA_GROUP_BATCH_STATE.encoded_cache
@@ -6307,16 +6358,9 @@ def _poca_dual_device_forward(
         # Never perform that substitution on modules used by the primary shard.
         # Copy module structure once, sharing original tensor objects only as
         # inert placeholders; the actual secondary forward uses fresh replicas.
-        from bees_poca_device_exchange import DeviceExchange
-        # Keep per-module training/evaluation mode identical without mutating
-        # either model's tensor state.
-        for source_module, target_module in zip(shard.modules(), replica.modules()):
-            target_module.training = source_module.training
-        exchange = getattr(optimizer, "_bees_secondary_exchange", None)
-        if exchange is None:
-            exchange = optimizer._bees_secondary_exchange = DeviceExchange()
-        with torch.cuda.device(secondary):
-            state, pairs = exchange.state(shard, secondary)
+        if state is None:
+            with torch.cuda.device(secondary):
+                state, pairs = exchange.state(shard, secondary)
         if pairs:
             _POCA_UPDATE_CACHE_STATE.secondary_gradients = (pairs, None)
 
