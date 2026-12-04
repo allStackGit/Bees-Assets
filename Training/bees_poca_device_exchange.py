@@ -1,0 +1,81 @@
+"""Coalesced, fresh secondary-device state and gradient exchange for one PPO step.
+
+The caller serializes all uses of the replica and holds the destination GPU
+lease through backward and gradient reduction. No optimizer state is replicated.
+"""
+from collections import defaultdict
+
+
+class DeviceExchange:
+    def __init__(self):
+        self.storage = {}
+
+    def clear(self):
+        self.storage.clear()
+
+    def state(self, module, device):
+        """Return functional-call state and original/replica gradient pairs.
+
+        Copy every parameter from the authoritative model on every invocation.
+        Reuse destination storage, not old weights. Keep individual leaf tensors
+        so an unused parameter has no gradient instead of a zero gradient.
+        """
+        import torch
+
+        groups = defaultdict(list)
+        parameters = list(module.named_parameters())
+        buffers = list(module.named_buffers())
+        training = torch.is_grad_enabled()
+        for name, value in parameters:
+            groups[(value.device, value.dtype)].append((name, value, True))
+        for name, value in buffers:
+            groups[(value.device, value.dtype)].append((name, value, False))
+        state = {}
+        pairs = []
+        for (source, dtype), entries in groups.items():
+            length = sum(value.numel() for _, value, _ in entries)
+            key = (source, dtype, device)
+            target = self.storage.get(key)
+            with torch.no_grad():
+                if target is None or target.numel() < length:
+                    target = torch.empty(length, device=device, dtype=dtype)
+                    self.storage[key] = target
+                packed = torch.cat([value.detach().reshape(-1)
+                                    for _, value, _ in entries])
+                target[:length].copy_(packed, non_blocking=True)
+            offset = 0
+            for name, value, parameter in entries:
+                end = offset + value.numel()
+                replica = target[offset:end].view(value.shape).detach()
+                offset = end
+                if training and parameter and value.requires_grad:
+                    replica.requires_grad_(True)
+                    pairs.append((value, replica))
+                state[name] = replica
+        return state, pairs
+
+    @staticmethod
+    def reduce(pairs):
+        """Return only participating gradients to their authoritative leaves."""
+        import torch
+
+        groups = defaultdict(list)
+        for original, replica in pairs:
+            if replica.grad is not None:
+                groups[(original.device, original.dtype, replica.device)].append(
+                    (original, replica.grad))
+        with torch.no_grad():
+            for (destination, _, _), entries in groups.items():
+                packed = torch.cat([grad.detach().reshape(-1)
+                                    for _, grad in entries]).to(destination, non_blocking=True)
+                offset = 0
+                for original, grad in entries:
+                    end = offset + grad.numel()
+                    part = packed[offset:end].view(original.shape)
+                    offset = end
+                    if original.grad is None:
+                        if part.stride() != original.stride():
+                            part = torch.empty_like(original).copy_(part)
+                        original.grad = part
+                    else:
+                        original.grad.add_(part)
