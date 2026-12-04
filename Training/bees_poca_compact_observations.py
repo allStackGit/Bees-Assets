@@ -142,6 +142,69 @@ class CompactObservationPool:
         selected = self.subset(ids, pin=non_blocking and device.type == "cuda")
         return selected.materialize(device, non_blocking=non_blocking)
 
+    def encoder_features(self, plan, device):
+        """Gather consumed fixed and occupied-slot features without wide reconstruction."""
+        from bees_mlagents_structured_policy import (
+            _NORMALIZED_FIXED_RANGES, FACTION_INDEX,
+            SELF_WEAPON_START, SELF_WEAPON_SIZE, BEES_WEAPON_SLOTS,
+            PARENT_START, PARENT_SIZE, ALLY_START, ALLY_SIZE,
+            ENEMY_START, ENEMY_SIZE, MINING_START, MINING_SIZE,
+            MAP_OBJECT_START, MAP_OBJECT_SIZE, COLLISION_START, COLLISION_SIZE,
+        )
+
+        scope = plan["full"]
+        n = len(self)
+        table = np.full((n, self.blocks), len(self.positions), dtype=np.int32)
+        rows = np.repeat(np.arange(n, dtype=np.int64), np.diff(self.offsets))
+        table[rows, self.positions] = np.arange(len(rows), dtype=np.int32)
+        lookup = torch.from_numpy(table)
+        values = self.values
+        if device.type == "cuda":
+            if values.device.type == "cpu" and not values.is_pinned():
+                values = values.pin_memory()
+            lookup = lookup.pin_memory()
+        lookup = lookup.to(device=device, non_blocking=True)
+        values = values.to(device=device, non_blocking=True)
+        values = torch.cat((values, values.new_zeros((1, BLOCK))), dim=0).reshape(-1)
+
+        def gather(row, column):
+            blocks = lookup[row, torch.div(column, BLOCK, rounding_mode="floor")]
+            index = blocks.long() * BLOCK + column.remainder(BLOCK)
+            return values.index_select(0, index.reshape(-1)).reshape(index.shape)
+
+        all_rows = torch.arange(n, device=device).unsqueeze(1)
+        fixed_columns = [col for start, size in _NORMALIZED_FIXED_RANGES
+                         for col in range(start, start+size)]
+        tail_columns = list(range(SELF_WEAPON_START,
+                                  SELF_WEAPON_START + SELF_WEAPON_SIZE * BEES_WEAPON_SLOTS))
+        columns = torch.tensor(fixed_columns + tail_columns + [FACTION_INDEX],
+                               dtype=torch.long, device=device).unsqueeze(0)
+        fixed = gather(all_rows, columns)
+        fixed_width = len(fixed_columns)
+        result = {
+            "fixed": fixed[:, :fixed_width].contiguous(),
+            "self_weapons": fixed[:, fixed_width:-1].reshape(
+                n, BEES_WEAPON_SLOTS, SELF_WEAPON_SIZE).contiguous(),
+            "faction": fixed[:, -1:].contiguous(),
+        }
+        families = {
+            "parent": (PARENT_START, PARENT_SIZE),
+            "allies": (ALLY_START, ALLY_SIZE),
+            "enemies": (ENEMY_START, ENEMY_SIZE),
+            "mining": (MINING_START, MINING_SIZE),
+            "map_objects": (MAP_OBJECT_START, MAP_OBJECT_SIZE),
+            "collisions": (COLLISION_START, COLLISION_SIZE),
+        }
+        for name, (start, width) in families.items():
+            entry = scope[name]
+            active = entry["active"].to(device=device, dtype=torch.long, non_blocking=True)
+            slot_count = int(entry["slot_count"])
+            row = torch.div(active, slot_count, rounding_mode="floor").unsqueeze(1)
+            column = (start + active.remainder(slot_count).unsqueeze(1) * width
+                      + torch.arange(width, device=device).unsqueeze(0))
+            result[name] = gather(row, column)
+        return result
+
     def materialize(self, device, *, non_blocking=False):
         counts = np.diff(self.offsets)
         flat_positions = (np.repeat(np.arange(len(self), dtype=np.int64), counts)
