@@ -769,7 +769,7 @@ def _python_remote_dependencies_ok(python_path: Path) -> bool:
         [
             str(python_path),
             "-c",
-            "import pkg_resources, mlagents, torch, numpy",
+            "import pkg_resources, mlagents, torch, numpy, onnxruntime",
         ],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,

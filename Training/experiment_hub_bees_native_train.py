@@ -35,6 +35,7 @@ LOCAL_COLLECTOR_PIPELINE = True
 WAN_EXTERNAL_EVALUATION = True
 GAME_IDENTITY_VERSION = 2
 ACTION_GROUP_ENTROPY = True
+HISTORICAL_CHECKPOINT_POOL = True
 ENTROPY_GROUPS = ("movement", "aiming", "firing", "special_abilities", "communication")
 MAX_EVENT_FILES = 64
 MAX_METRIC_BYTES = 32768
@@ -148,7 +149,7 @@ def inspect_job(filename: Path, *, evaluation_only=False) -> dict:
     }
     wan_keys = {"wan_actors", "wan_broker_port", "wan_key_file",
                 "wan_key_fingerprint", "wan_release_sha256"}
-    optional_keys = {"checkpoint_interval", "evaluation_schedule", "evaluation_seed", "evaluation_definition", "evaluation_outcomes_only",
+    optional_keys = {"checkpoint_interval", "evaluation_schedule", "evaluation_seed", "evaluation_definition", "evaluation_outcomes_only", "historical_opponents",
                      "game_payload_sha256", "game_identity_version", "local_collectors",
                      "inference_device", "max_policy_lag", "cpu_quota", "auto_envs", "wan_actor_slots", "wan_actor_capacity"}
     actual_keys = set(job) - optional_keys if isinstance(job, dict) else set()
@@ -309,6 +310,25 @@ def inspect_job(filename: Path, *, evaluation_only=False) -> dict:
             require_file(Path(job["output_root"]) / "evaluation-opponents" / (sha + ".onnx"), sha)
     elif "evaluation_definition" in job:
         raise ValueError("Unexpected Bees evaluation definition.")
+    historical = job.get("historical_opponents", [])
+    if not isinstance(historical, list) or len(historical) > 64:
+        raise ValueError("Invalid frozen historical checkpoint pool.")
+    if historical and not job.get("local_collectors"):
+        raise ValueError("Frozen historical opponents require isolated collectors.")
+    seen = set()
+    machines = set()
+    for opponent in historical:
+        if not isinstance(opponent, dict) or set(opponent) != {"job_id", "machine_id", "model_sha256"}:
+            raise ValueError("Invalid frozen historical checkpoint reference.")
+        uuid.UUID(opponent["job_id"])
+        sha = opponent["model_sha256"]
+        if not isinstance(sha, str) or len(sha) != 64 or any(c not in "0123456789abcdef" for c in sha) or sha in seen:
+            raise ValueError("Invalid or duplicate frozen historical checkpoint digest.")
+        seen.add(sha)
+        machines.add(opponent["machine_id"])
+        require_file(Path(job["output_root"]) / "historical-opponents" / (sha + ".onnx"), sha)
+    if len(machines) > 1:
+        raise ValueError("Frozen historical checkpoints must belong to one learner machine.")
     interval = job.get("checkpoint_interval")
     if interval is not None and (
         type(interval) is not int or not 1000 <= interval <= 100000000000
@@ -1269,6 +1289,12 @@ def main():
     ]
     child_env = os.environ.copy()
     child_env.pop("BEES_ACTION_GROUP_ENTROPY", None)
+    child_env.pop("BEES_HUB_HISTORICAL_MODELS", None)
+    if job.get("historical_opponents"):
+        child_env["BEES_HUB_HISTORICAL_MODELS"] = json.dumps([
+            [str(root / "historical-opponents" / (o["model_sha256"] + ".onnx")), o["model_sha256"]]
+            for o in job["historical_opponents"]
+        ])
     group_overrides = job["hyperparameters"]
     if any("beta_" + group in group_overrides for group in ENTROPY_GROUPS):
         with trainer.open(encoding="utf-8") as handle:

@@ -311,7 +311,10 @@ function validateCatalog(raw,installed=[],approved={}) {
             throw Error('Invalid Bees native job protocol.');
         if(entry.docker_gpu_start!==undefined&&typeof entry.docker_gpu_start!=='boolean')
             throw Error('Invalid Bees Docker GPU Start capability.');
+        if(entry.historical_checkpoint_pool!==undefined&&typeof entry.historical_checkpoint_pool!=='boolean')
+            throw Error('Invalid Bees historical checkpoint pool capability.');
         result.bees_native={...validateFields(entry),...unityActivation(entry),
+            ...(entry.historical_checkpoint_pool===true?{historical_checkpoint_pool:true}:{}),
             ...(entry.docker_gpu_start===true?{docker_gpu_start:true}:{}),
             native_job_protocol:entry.native_job_protocol??0,
             worker_sha256:entry.worker_sha256,

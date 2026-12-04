@@ -17,7 +17,10 @@ from __future__ import annotations
 
 from bees_log_categories import log_category
 
+import hashlib
+import json
 import os
+from pathlib import Path
 import queue
 import threading
 import time
@@ -187,6 +190,10 @@ class ZeroLocalElasticWanEnvManagerMixin(elastic.ElasticWanEnvManagerMixin):
         self._bees_threaded_mode = bool(threaded_mode)
         from bees_wan_transport import hybrid_self_play_ratio
         self._bees_hybrid_ratio = hybrid_self_play_ratio(run_options)
+        self._bees_historical_models = self._load_historical_model_paths()
+        self._bees_historical_validated = False
+        if self._bees_historical_models and (self._bees_hybrid_ratio is None or n_env or not threaded_mode):
+            raise RuntimeError("Pinned historical opponents require the isolated hybrid learner.")
         self._bees_last_progress_report = 0.0
         self._bees_ingress_thread = None
         self._bees_ingress_stop = threading.Event()
@@ -253,9 +260,44 @@ class ZeroLocalElasticWanEnvManagerMixin(elastic.ElasticWanEnvManagerMixin):
         if self._bees_local_manager is not None:
             self._bees_local_manager.set_agent_manager(brain_name, manager)
 
+    @staticmethod
+    def _load_historical_model_paths():
+        raw = json.loads(os.environ.get("BEES_HUB_HISTORICAL_MODELS", "[]"))
+        models = []
+        seen = set()
+        for filename, digest in raw:
+            path = Path(filename)
+            if not path.is_absolute() or path.resolve() != path or not path.is_file():
+                raise RuntimeError("Pinned historical model is missing or redirected.")
+            with path.open("rb") as handle:
+                actual = hashlib.sha256(handle.read()).hexdigest()
+            if actual != digest or digest in seen:
+                raise RuntimeError("Pinned historical model digest changed or is duplicated.")
+            seen.add(digest)
+            models.append(path)
+        return tuple(models)
+
+    def _historical_policy(self, template, path):
+        from bees_continual_historical import _build_frozen_onnx_policy
+        return _build_frozen_onnx_policy(template, path, "CPUExecutionProvider")
+
     def set_policy(self, brain_name: str, policy: Any) -> None:
         from mlagents.trainers.env_manager import EnvManager
 
+        if (self._bees_historical_models and self._bees_hybrid_ratio < 1
+                and not self._bees_historical_validated):
+            # Check the full selected pool before collecting any training data,
+            # rather than discovering an incompatible graph at a later swap.
+            for model in self._bees_historical_models:
+                self._historical_policy(policy, model)
+            self._bees_historical_validated = True
+        # At initial registration the rolling pool contains the initial
+        # learner. Draw from that model and the permanent pins immediately.
+        if (self._bees_historical_models and brain_name in ("BeesRL1v1?team=2", "BeesRL1v1?team=3")):
+            import numpy as np
+            index = np.random.randint(len(self._bees_historical_models) + 1)
+            if index:
+                policy = self._historical_policy(policy, self._bees_historical_models[index - 1])
         EnvManager.set_policy(self, brain_name, policy)
         if self._bees_local_manager is not None:
             self._bees_local_manager.set_policy(brain_name, policy)
@@ -775,11 +817,16 @@ def install_elastic_wan_env_manager(
                 queues = trainer._team_to_name_to_policy_queue.get(team_id, {})
                 if not queues:
                     continue
-                snapshot = trainer.policy_snapshots[np.random.randint(len(trainer.policy_snapshots))]
+                rolling = trainer.policy_snapshots
+                permanent = manager._bees_historical_models
+                index = np.random.randint(len(rolling) + len(permanent))
                 for brain_name, target_queue in queues.items():
                     behavior_id = create_name_behavior_id(brain_name, team_id)
                     target = trainer.get_policy(behavior_id)
-                    target.load_weights(snapshot[brain_name])
+                    if index < len(rolling):
+                        target.load_weights(rolling[index][brain_name])
+                    else:
+                        target = manager._historical_policy(target, permanent[index - len(rolling)])
                     cohort[behavior_id] = target
             trainer.last_swap = trainer.ghost_step
         if cohort:

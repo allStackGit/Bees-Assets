@@ -19,7 +19,8 @@ const {ProgressHistory}=require('./experiment_hub_history');
 const {EvaluationHistory}=require('./experiment_hub_evaluation_history');
 const {validateCatalog,supportsDesign}=require('./experiment_hub_design_fields');
 const {validateEnvironmentArgs}=require('./experiment_hub_bees_environment');
-const {SUITES:BEES_EVALUATION_SUITES,validateDefinition:validateBeesEvaluation}=require('./experiment_hub_bees_evaluation');
+const {SUITES:BEES_EVALUATION_SUITES,validateDefinition:validateBeesEvaluation,
+    validateHistoricalOpponents}=require('./experiment_hub_bees_evaluation');
 const beesTrainerSettings=require('./experiment_hub_bees_hyperparameters');
 const {MAX_NATIVE_REMOTE_ENVS}=require('./experiment_hub_bees_wan_identity');
 const {gameplayMetrics,withoutRaw,withoutGameplay,pooledGameplayMetrics}=require('./experiment_hub_bees_gameplay_metrics');
@@ -66,6 +67,9 @@ function supportsJobRuntime(machine,job) {
             (job.frozen_parameters?.evaluation_profile!=='design-v1'||
                 pinned?.fields?.some(field=>field.key==='evaluation_profile'&&field.options?.includes('design-v1'))&&
                 job.frozen_parameters.evaluation_definition?.opponents.every(o=>typeof o==='string'||o.machine_id===machine.id))&&
+            (!(job.frozen_parameters?.historical_opponents||[]).length||
+                pinned?.historical_checkpoint_pool===true&&
+                job.frozen_parameters.historical_opponents.every(o=>o.machine_id===machine.id))&&
             SHA256.test(String(job.frozen_parameters?.worker_payload_sha256||''))&&
             pinned?.worker_payload_sha256===job.frozen_parameters.worker_payload_sha256&&
             ((job.frozen_parameters?.wan_actors||0)===0||
@@ -609,7 +613,7 @@ function measuredBeesInference(parameters,resources,history,machineId=null) {
     // Never infer inference speed from GPU utilization percentages.
     const fields=['worker_payload_sha256','runtime_version','trainer_sha256',
         'hyperparameters','environment_args','seed','max_steps','checkpoint_interval',
-        'evaluation_profile','evaluation_definition','evaluation_matches','evaluation_seed',
+        'evaluation_profile','evaluation_definition','evaluation_matches','evaluation_seed','historical_opponents',
         'local_collectors','envs','auto_envs','max_policy_lag','wan_actors','batch_inference'];
     const byHost=new Map();
     for(const job of history) {
@@ -671,7 +675,7 @@ function validateBeesNativeDefinition(projectId,parameters,resources=null) {
     if(projectId!=='bees_native')return;
     const keys=new Set(['max_steps','envs','seed','device','hyperparameters',
         'environment_args','worker_sha256','trainer_sha256','runtime_version',
-        'evaluation_profile','evaluation_matches','evaluation_seed','evaluation_definition','batch_inference','checkpoint_interval',
+        'evaluation_profile','evaluation_matches','evaluation_seed','evaluation_definition','historical_opponents','batch_inference','checkpoint_interval',
         'wan_actors','wan_key_fingerprint','worker_payload_sha256',
         'wan_release_sha256','local_collectors','inference_device','max_policy_lag','auto_envs','wan_actor_slots','wan_actor_capacity']);
     if(!object(parameters)||Object.keys(parameters).some(key=>!keys.has(key))||
@@ -730,6 +734,8 @@ function validateBeesNativeDefinition(projectId,parameters,resources=null) {
         throw Error('Native Bees scripted benchmark requires a supported profile, independent seed and 1–100 matches per scenario.');
     validateEnvironmentArgs(parameters.environment_args??[]);
     validateBeesEvaluation(parameters);
+    if(validateHistoricalOpponents(parameters).length&&!local)
+        throw Error('Frozen historical opponents require isolated local collectors.');
     beesTrainerSettings.validate(parameters.hyperparameters??{});
     if(resources!==null) {
         if(local<0||inference==='auto'||parameters.envs<1||
@@ -7302,8 +7308,11 @@ class ExperimentHub {
             ?tinyBrainsDesignParameters(value.parameters):config(value.parameters);
         if(project.id==='bees_native')params.evaluation_seed??=42;
         validateBeesNativeDefinition(project.id,params);
-        if(project.id==='bees_native'&&params.evaluation_definition) {
-            for(const opponent of params.evaluation_definition.opponents) {
+        if(project.id==='bees_native') {
+            for(const opponent of [
+                ...(params.evaluation_definition?.opponents||[]),
+                ...validateHistoricalOpponents(params),
+            ]) {
                 if(typeof opponent==='string')continue;
                 const job=this.state.jobs.find(j=>j.id===opponent.job_id&&j.project_id==='bees_native');
                 if(!job||job.assigned_machine_id!==opponent.machine_id||
@@ -7446,9 +7455,12 @@ class ExperimentHub {
         if(next.jobs.some(j=>!ids.has(j.id)&&(
             ids.has(j.continuation_of_job_id)||ids.has(j.after_job_id)||
             ids.has(j.frozen_parameters?.learner_job_id)||
+            j.frozen_parameters?.historical_opponents?.some(o=>ids.has(o.job_id))||
             ids.has(j.candidate_selection?.winner_job_id)||
             j.candidate_selection?.candidate_job_ids?.some(id=>ids.has(id)))))
             throw Error('Another job depends on this checkpoint or historical group. Remove dependent jobs first.');
+        if(next.configurations.some(c=>c.parameters?.historical_opponents?.some(o=>ids.has(o.job_id))))
+            throw Error('A saved Bees Design still selects a historical checkpoint from this job.');
         if((next.candidate_selections||[]).some(plan=>
             plan.candidate_job_ids?.some(id=>ids.has(id))||
             ids.has(plan.winner_job_id)))

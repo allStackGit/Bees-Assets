@@ -129,6 +129,7 @@ function createBeesRolloutAdapter({
     };
     const py=spawnSync(python,['-B','-c',
         'import sys,mlagents,torch,yaml,tensorboard;'+
+        (fs.readFileSync(source('experiment_hub_bees_native_train.py'),'utf8').includes('HISTORICAL_CHECKPOINT_POOL = True')?'import onnxruntime;':'')+
         'assert sys.version_info[:2]==(3,10);'+
         'assert __import__("importlib.metadata",fromlist=["version"]).version("mlagents")=="1.1.0"'],{
         cwd:project,encoding:'utf8',timeout:20000,maxBuffer:16384,

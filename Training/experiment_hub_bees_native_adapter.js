@@ -10,7 +10,8 @@ const {spawnSync}=require('node:child_process');
 const {validateProgress}=require('./experiment_hub_progress');
 const {fields:environmentFields,validateEnvironmentArgs}=require('./experiment_hub_bees_environment');
 const trainerSettings=require('./experiment_hub_bees_hyperparameters');
-const {SUITES:BEES_FINAL_SUITES,validateDefinition,canonicalConditions,casesFor,hasPendingExternalEvaluation}=require('./experiment_hub_bees_evaluation');
+const {SUITES:BEES_FINAL_SUITES,validateDefinition,validateHistoricalOpponents,
+    canonicalConditions,casesFor,hasPendingExternalEvaluation}=require('./experiment_hub_bees_evaluation');
 const {prepare: prepareImmutableRuntime}=require('./experiment_hub_bees_immutable_runtime');
 const {privateKey,brokerPort}=require('./experiment_hub_bees_wan_identity');
 const {unityWorkerTreeSha256,pinnedWorkerRelease}=
@@ -60,7 +61,7 @@ function jobPath(artifacts,context) {
 function normalize(parameters,context,approved) {
     const allowed=new Set([
         'max_steps','envs','device','seed','hyperparameters','environment_args',
-        'worker_sha256','trainer_sha256','runtime_version','evaluation_profile','evaluation_matches','evaluation_seed','evaluation_definition','batch_inference','checkpoint_interval',
+        'worker_sha256','trainer_sha256','runtime_version','evaluation_profile','evaluation_matches','evaluation_seed','evaluation_definition','historical_opponents','batch_inference','checkpoint_interval',
         'wan_actors','wan_key_fingerprint','worker_payload_sha256',
         'wan_release_sha256','local_collectors','inference_device','max_policy_lag','auto_envs','wan_actor_slots','wan_actor_capacity',
     ]);
@@ -135,9 +136,12 @@ function normalize(parameters,context,approved) {
         !Number.isSafeInteger(evaluationSeed)||evaluationSeed<0||evaluationSeed>2147483647)
         throw Error('Bees evaluation profile must be off, scripted-maps-v1 or scripted-coverage-v2, with 1–100 matches per scenario.');
     const evaluationDefinition=validateDefinition(parameters);
+    const historicalOpponents=validateHistoricalOpponents(parameters);
+    if(historicalOpponents.length&&(!approved.historical_checkpoint_pool||!localCollectors))
+        throw Error('Activate a current isolated Bees learner to use frozen historical checkpoints.');
     if(evaluationDefinition&&!approved.design_evaluation)throw Error('Rebuild the Unity worker to enable saved Design evaluations.');
     return {maxSteps,envs,seed,device,profile,matches,evaluationSeed,evaluationDefinition,batching,wanActors,wanActorSlots,wanActorCapacity,interval,
-        localCollectors,inferenceDevice,maxPolicyLag,autoEnvs,
+        localCollectors,inferenceDevice,maxPolicyLag,autoEnvs,historicalOpponents,
         environmentArgs:envArgs.slice(),hyperparameters:{...overrides}};
 }
 
@@ -278,8 +282,10 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
         fs.readFileSync(runner,'utf8').includes('LOCAL_COLLECTOR_PIPELINE = True')&&
         ['bees_elastic_wan_mlagents_learn.py','bees_elastic_wan_actor_worker.py']
             .every(name=>fs.existsSync(path.join(pinned.root,name)));
+    const historicalCheckpointPool=localCollectorPipeline&&
+        fs.readFileSync(runner,'utf8').includes('HISTORICAL_CHECKPOINT_POOL = True');
     const approved={protocol,trainer_defaults:Object.freeze(defaults),design_evaluation:designEvaluation,
-        local_collector_pipeline:localCollectorPipeline,
+        local_collector_pipeline:localCollectorPipeline,historical_checkpoint_pool:historicalCheckpointPool,
         ...(key?{wan_key_fingerprint:key.fingerprint}:{}),
         worker_payload_sha256:payload,
         wan_release_sha256:key?(release?.release_sha256??payload):null,
@@ -362,11 +368,11 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
         };
     }
 
-    function stageEvaluationOpponents(root,definition) {
-        if(!definition)return;
-        const destination=path.join(root,'evaluation-opponents');
+    function stageFrozenOpponents(root,opponents,directory) {
+        if(!opponents?.length)return;
+        const destination=path.join(root,directory);
         fs.mkdirSync(destination,{mode:0o700});
-        for(const opponent of definition.opponents) {
+        for(const opponent of opponents) {
             if(typeof opponent==='string')continue;
             const sourceRoot=path.join(artifacts,opponent.job_id);
             const sourceJob=path.join(sourceRoot,'job.json');
@@ -460,6 +466,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             runtime_version:approved.runtime_version,
             trainer_sha256:approved.trainer_sha256,
             worker_payload_sha256:approved.worker_payload_sha256,
+            ...(historicalCheckpointPool?{historical_checkpoint_pool:true}:{}),
             ...(key?{wan_key_fingerprint:key.fingerprint,
                 wan_release_sha256:approved.wan_release_sha256}:{}),
             fields:[...DESIGN_FIELDS,...hyperFields,...(localCollectorPipeline?[
@@ -777,7 +784,8 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                 wan&&privateKey(key.path).fingerprint!==key.fingerprint)
                 throw Error('Bees Unity player, release or private WAN key changed after enrollment.');
             fs.mkdirSync(root,{mode:0o700});
-            stageEvaluationOpponents(root,frozen.evaluationDefinition);
+            stageFrozenOpponents(root,frozen.evaluationDefinition?.opponents,'evaluation-opponents');
+            stageFrozenOpponents(root,frozen.historicalOpponents,'historical-opponents');
             const job={
                 schema_version:wan?3:2,job_id:context.job_id,
                 lineage_root_id:context.artifact_lineage_root_id,
@@ -793,6 +801,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                 output_root:root,num_envs:frozen.envs,max_steps:frozen.maxSteps,
                 seed:frozen.seed,device:frozen.device,
                 hyperparameters:frozen.hyperparameters,
+                ...(frozen.historicalOpponents.length?{historical_opponents:frozen.historicalOpponents}:{}),
                 environment_args:frozen.environmentArgs,
                 expected_gpu_pci:context.gpu_pci_addresses??context.gpu_pci_address??null,
                 ...(wan?{wan_actors:frozen.wanActors,wan_actor_slots:frozen.wanActorSlots,

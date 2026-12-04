@@ -4,6 +4,29 @@ const SHA=/^[a-f0-9]{64}$/;
 const UUID=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const SUITES=Object.freeze({'scripted-maps-v1':'bees_scripted_maps_v1',
     'scripted-coverage-v2':'bees_scripted_coverage_v2','design-v1':'bees_design_v1'});
+// The same immutable checkpoint references are used by independent evaluation
+// and by the native isolated learner's persistent historical pool.
+function validateHistoricalOpponents(parameters) {
+    const value=parameters.historical_opponents;
+    if(value===undefined)return [];
+    if(!Array.isArray(value)||value.length>64)
+        throw Error('Select at most 64 frozen historical checkpoint opponents.');
+    const seen=new Set();
+    const opponents=value.map(o=>{
+        if(!o||typeof o!=='object'||Array.isArray(o)||
+            Object.keys(o).sort().join(',')!=='job_id,machine_id,model_sha256'||
+            !UUID.test(String(o.job_id))||!SHA.test(String(o.model_sha256))||
+            !/^[a-z][a-z0-9_-]{0,47}$/.test(String(o.machine_id))||seen.has(o.model_sha256))
+            throw Error('Invalid or duplicate frozen historical checkpoint opponent.');
+        seen.add(o.model_sha256);
+        return {job_id:o.job_id,machine_id:o.machine_id,model_sha256:o.model_sha256};
+    });
+    if(new Set(opponents.map(o=>o.machine_id)).size>1)
+        throw Error('Frozen historical opponents must be stored on one learner machine.');
+    if(opponents.length&&parameters.local_collectors===0)
+        throw Error('Frozen historical opponents require isolated local collectors.');
+    return opponents;
+}
 function validateDefinition(parameters) {
     const value=parameters.evaluation_definition;
     if(parameters.evaluation_profile!=='design-v1') {
@@ -79,4 +102,4 @@ function hasPendingExternalEvaluation(root) {
     return SHA.test(String(identity.model_sha256||''))&&
         fs.existsSync(path.join(checkpoint,'completed',identity.model_sha256,'summary.json'));
 }
-module.exports={SUITES,validateDefinition,canonicalConditions,casesFor,hasPendingExternalEvaluation};
+module.exports={SUITES,validateDefinition,validateHistoricalOpponents,canonicalConditions,casesFor,hasPendingExternalEvaluation};
