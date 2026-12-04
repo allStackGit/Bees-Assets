@@ -35,6 +35,7 @@ internal sealed class RlOneVsOneTrainingOptions
     internal const string MapSizeFlag = "--rl-map-size";
     internal const string MapSizeMinimumFlag = "--rl-map-size-min";
     internal const string MapSizeMaximumFlag = "--rl-map-size-max";
+    internal const string InitialEngagementDistanceFlag = "--rl-initial-engagement-distance";
     internal const string EpisodeTimeoutFlag = "--rl-episode-timeout";
     internal const string ScenarioSeedFlag = "--rl-scenario-seed";
     internal const string ShipsPerSideFlag = "--rl-ships-per-side";
@@ -117,6 +118,8 @@ internal sealed class RlOneVsOneTrainingOptions
     internal float MapSizeMinimum => HasMapSizeRange ? _mapSizeMinimum : _mapSize;
     internal float MapSizeMaximum => HasMapSizeRange ? _mapSizeMaximum : _mapSize;
     internal bool HasMapSizeRange => _mapSizeMinimumSpecified && _mapSizeMaximumSpecified;
+    // Zero preserves unconstrained random placement. Positive values are exact duel center distances.
+    internal float InitialEngagementDistance { get; private set; }
     internal int EpisodeTimeoutSeconds { get; private set; }
     internal int ShipsPerSide { get; private set; }
     internal int DecisionPeriod { get; private set; }
@@ -217,6 +220,10 @@ internal sealed class RlOneVsOneTrainingOptions
             {
                 options._mapSizeMaximum = ParseFloat(value, MapSizeMaximumFlag);
                 options._mapSizeMaximumSpecified = true;
+            }
+            else if (TryReadOption(argument, InitialEngagementDistanceFlag, args, ref i, out value))
+            {
+                options.InitialEngagementDistance = ParseFloat(value, InitialEngagementDistanceFlag);
             }
             else if (TryReadOption(argument, EpisodeTimeoutFlag, args, ref i, out value))
             {
@@ -350,6 +357,7 @@ internal sealed class RlOneVsOneTrainingOptions
             ? $"{FormatFloat(CollisionAsteroidSpawnSeconds)}s"
             : "off";
         return $"health_ratio={FormatFloat(HealthRatio)} {mapDescription} " +
+               $"initial_engagement_distance={FormatFloat(InitialEngagementDistance)} " +
                $"episode_timeout={EpisodeTimeoutSeconds}s ships_per_side={ShipsPerSide} " +
                $"decision_period={DecisionPeriod} movement={(MovementDisabledForTeam(0) && MovementDisabledForTeam(1) ? "disabled" : MovementDisabledForTeam(0) || MovementDisabledForTeam(1) ? "mixed" : "enabled")} " +
                $"agent_movement={(MovementDisabledForTeam(0) ? "disabled" : "enabled")} " +
@@ -407,6 +415,28 @@ internal sealed class RlOneVsOneTrainingOptions
         }
 
         ValidateMapSizeOptions();
+        if (float.IsNaN(InitialEngagementDistance) || float.IsInfinity(InitialEngagementDistance) ||
+            InitialEngagementDistance < 0f)
+        {
+            throw new ArgumentException($"{InitialEngagementDistanceFlag} must be zero (random) or positive.");
+        }
+        if (InitialEngagementDistance > 0f)
+        {
+            if (ShipsPerSide != 1)
+            {
+                throw new ArgumentException($"{InitialEngagementDistanceFlag} is defined only for one ship per faction.");
+            }
+            float beeRadius = 0f, humanRadius = 0f;
+            foreach (var type in _beeShipTypes)
+                beeRadius = Mathf.Max(beeRadius, RlOneVsOneArenaMapSizeState.GetRotationSafeShipRadius(type));
+            foreach (var type in _humanShipTypes)
+                humanRadius = Mathf.Max(humanRadius, RlOneVsOneArenaMapSizeState.GetRotationSafeShipRadius(type));
+            if (InitialEngagementDistance <= beeRadius + humanRadius ||
+                InitialEngagementDistance >= MapSizeMinimum - 2f * Mathf.Max(beeRadius, humanRadius))
+            {
+                throw new ArgumentException($"{InitialEngagementDistanceFlag} must allow rotation-safe ship clearance on the smallest configured map.");
+            }
+        }
 
         if (EpisodeTimeoutSeconds <= 0)
         {

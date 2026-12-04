@@ -11,6 +11,7 @@ const fields=Object.freeze([
     field('health_ratio','Starting health ratio','number',0.25,0.00001,1),
     field('map_size_min','Minimum map size','number',30,10,4096),
     field('map_size_max','Maximum map size','number',30,10,4096),
+    field('initial_engagement_distance','Initial duel engagement distance (0 = random)','number',0,0,4096),
     field('ships_per_side','Ships per side','integer',1,1,64),
     field('episode_timeout','Episode timeout (seconds)','integer',120,1,86400),
     field('decision_period','Physics steps per decision','integer',5,1,1000),
@@ -73,6 +74,9 @@ function validateEnvironmentArgs(args=[]) {
         throw Error('Set both map range endpoints in ascending order, or one fixed map size.');
     const mode=values.get('--rl-matchup-mode')??'fixed';
     const ships=values.get('--rl-ships-per-side')??1;
+    const distance=values.get('--rl-initial-engagement-distance')??0;
+    if(distance>0&&(ships!==1||distance>=(lo??values.get('--rl-map-size')??30)))
+        throw Error('Initial engagement distance requires one ship per side and must be smaller than the minimum map size.');
     for(const key of Object.keys(rosterNames)) {
         const roster=values.get(key);
         if(roster&&(mode==='fixed'&&roster.length!==1&&roster.length!==ships||

@@ -133,6 +133,10 @@ namespace Assets.Scripts.Levels
                 _rlSpawnShips[otherIndex] = temporary;
             }
 
+            float engagementDistance = global::RlOneVsOneTrainingBootstrap.CurrentOptions.InitialEngagementDistance;
+            if (engagementDistance > 0f && _rlSpawnShips.Count != 2)
+                throw new System.InvalidOperationException("Configured RL engagement distance requires exactly two starting ships.");
+
             bool layoutFound = false;
             for (int layoutAttempt = 0; layoutAttempt < 128 && !layoutFound; layoutAttempt++)
             {
@@ -158,6 +162,12 @@ namespace Assets.Scripts.Levels
                         Vector2 candidate = new Vector2(
                             Random.Range(minX, maxX),
                             Random.Range(minY, maxY));
+                        if (engagementDistance > 0f && shipIndex == 1)
+                        {
+                            float angle = Random.Range(0f, Mathf.PI * 2f);
+                            candidate = _rlSpawnPositions[0] +
+                                new Vector2(Mathf.Cos(angle), Mathf.Sin(angle)) * engagementDistance;
+                        }
                         if (!IsRlShipPositionHazardClear(candidate, clearance))
                         {
                             continue;
