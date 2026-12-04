@@ -621,6 +621,17 @@ class EventProgress:
                 if measurement is None:
                     raise ValueError("Invalid Bees optimizer telemetry: "+source)
                 metrics[name]=measurement
+            for source in ("cpu_preparation_seconds","gpu_wait_seconds","gpu_phase_seconds",
+                           "total_cpu_preparation_seconds","total_gpu_wait_seconds","total_gpu_phase_seconds",
+                           "device_cache_copy_seconds","group_cache_copy_seconds"):
+                value=ppo.get(source)
+                if type(value) in (int,float) and math.isfinite(value) and 0<=value<=1e12:
+                    metrics["ppo_"+source]={"value":value,"unit":"seconds"}
+            for source in ("fixed_cache_bytes","gpu_fixed_cache_bytes","group_cache_bytes",
+                           "gpu_group_cache_bytes","peak_workspace_bytes","gpu_cache_reserve_bytes"):
+                value=ppo.get(source)
+                if type(value) is int and 0<=value<=2**50:
+                    metrics["ppo_"+source]={"value":value,"unit":"bytes"}
             if ppo["update_seconds"]>0:
                 metrics["ppo_minibatches_per_second"]={
                     "value":ppo["minibatches"]/ppo["update_seconds"],"unit":"rate"}
