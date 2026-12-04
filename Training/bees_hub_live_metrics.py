@@ -21,6 +21,13 @@ _last_step_sample = 0.0
 _update_count = 0
 _update_seconds = 0.0
 _minibatches = 0
+_buffer_experiences = 0
+_optimizer_work = {key: 0 for key in (
+    "optimizer_rows", "first_epoch_rows",
+    "graph_full_captures", "graph_full_replays", "graph_adam_captures",
+    "graph_adam_replays", "graph_layout_skips", "graph_memory_skips",
+    "dual_graph_captures", "dual_graph_replays",
+)}
 _secondary_work = {"secondary_minibatches": 0, "secondary_attempts": 0,
                    "secondary_rows": 0, "secondary_busy": 0,
                    "secondary_memory_rejections": 0, "secondary_forward_oom": 0,
@@ -151,7 +158,7 @@ def publish_ppo_update(seconds: float, materialize_seconds: float,
                        minibatches: int, experiences: int, *,
                        cpu_preparation_seconds=None, gpu_wait_seconds=None,
                        gpu_phase_seconds=None, cache_metrics=None) -> None:
-    global _update_count, _update_seconds, _minibatches, _completed_ppo
+    global _update_count, _update_seconds, _minibatches, _buffer_experiences, _completed_ppo
     if (not math.isfinite(seconds) or seconds <= 0 or
             not math.isfinite(materialize_seconds) or materialize_seconds < 0 or
             type(minibatches) is not int or minibatches < 1 or
@@ -175,7 +182,7 @@ def publish_ppo_update(seconds: float, materialize_seconds: float,
                     "secondary_plan_prefetch_wait_seconds", "secondary_plan_prefetch_staged_bytes",
                     "primary_plan_prefetch_ready", "compact_observation_dense_bytes",
                     "compact_observation_packed_bytes", "compact_observation_unique_rows",
-                    "dual_graph_captures", "dual_graph_replays",
+                    *_optimizer_work,
                     "secondary_busy", "secondary_memory_rejections", "secondary_forward_oom",
                     "secondary_shrunk_minibatches", "secondary_admission_budget_bytes",
                     "secondary_inference_growth_reserve_bytes",
@@ -188,6 +195,11 @@ def publish_ppo_update(seconds: float, materialize_seconds: float,
         value = cache.get(key)
         if type(value) is int and value >= 0:
             _secondary_work[key] += value
+    for key in _optimizer_work:
+        value = cache.get(key)
+        if type(value) is int and value >= 0:
+            _optimizer_work[key] += value
+    _buffer_experiences += experiences
     _update_count += 1
     _update_seconds += seconds
     _minibatches += minibatches
@@ -203,6 +215,8 @@ def publish_ppo_update(seconds: float, materialize_seconds: float,
         "total_minibatches": _minibatches, "update_seconds": seconds,
         "materialize_seconds": materialize_seconds,
         "minibatches": minibatches, "experiences": experiences,
+        "total_buffer_experiences": _buffer_experiences,
+        **{"total_" + key: value for key, value in _optimizer_work.items() if key in cache},
         **phases, **{"total_" + key: _update_phases[key] for key in phases}, **cache,
         **{"total_" + key: value for key, value in _secondary_work.items()},
     }, completed_ns / 1e9)
