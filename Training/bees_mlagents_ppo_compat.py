@@ -3387,7 +3387,8 @@ def _prepare_poca_observation_chunk(policy, buffer):
     from bees_mlagents_structured_policy import FACTION_INDEX
 
     count = buffer.num_experiences
-    if count <= 0 or len(policy.behavior_spec.observation_specs)!=1:
+    if (count<=0 or len(policy.behavior_spec.observation_specs)!=1
+            or tuple(policy.behavior_spec.observation_specs[0].shape)!=(BEES_OBSERVATION_SIZE,)):
         return None
     focal = ObsUtil.from_buffer(buffer,1)[0]
     groups = buffer[GroupObsUtil.get_name_at(0)]
@@ -3413,7 +3414,10 @@ def _prepare_poca_observation_chunk(policy, buffer):
             lookups[i,j] = index
     if len(rows)*BEES_OBSERVATION_SIZE*4 > bound:
         return None
-    dense = np.stack(rows).astype(np.float32,copy=False)
+    if any(not isinstance(row,np.ndarray) or row.dtype!=np.float32
+           or row.shape!=(BEES_OBSERVATION_SIZE,) for row in rows):
+        return None
+    dense = np.stack(rows)
     if dense.shape!=(len(rows),BEES_OBSERVATION_SIZE):
         return None
     tensor = torch.from_numpy(dense)
@@ -3425,7 +3429,8 @@ def _prepare_poca_observation_chunk(policy, buffer):
     presence = _poca_dual_presence(tensor,{})
     if limits is None or presence is None:
         return None
-    weapons = WeaponSetIndex.build([(tensor,None)],presence,max_bytes=min(bound,32*1024**2))
+    weapons = WeaponSetIndex.build([(tensor,None)],presence,
+                                   max_bytes=min(bound,32*1024**2),retain_keys=True)
     movement = _bees_movement_activity(policy,buffer,current_observations_cpu=tensor[:count])
     if movement is None:
         return None
@@ -3443,7 +3448,9 @@ def _take_prepared_poca_observations(buffer, size, groupmate_counts):
     if prepared is None or prepared.rows != size:
         return None
     _,available = _poca_cpu_resources()
-    if available is not None and prepared.nbytes > max(0,available-POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES):
+    if (available is not None
+            and prepared.nbytes+prepared.weapon_metadata_bytes >
+                max(0,available-POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES)):
         return None
     try:
         result = prepared.finish()
@@ -9336,7 +9343,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
     def compact_poca_append_update_buffer(self, trajectory_buffer):
         # Stock bookkeeping remains authoritative. Only attach a compact
         # sidecar when sequence-1 append preserves every original row.
-        from mlagents.trainers.trajectory import ObsUtil
+        from mlagents.trainers.trajectory import ObsUtil, GroupObsUtil
         from bees_poca_compact_observations import PreparedObservationChunks
 
         if getattr(self.optimizer, "_bees_factorized_poca", False):
@@ -9358,11 +9365,21 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         if valid:
             source = ObsUtil.from_buffer(trajectory_buffer,1)[0]
             appended = ObsUtil.from_buffer(target,1)[0]
-            valid = all(appended[before+i] is row for i,row in enumerate(source))
+            group_key = GroupObsUtil.get_name_at(0)
+            source_groups = trajectory_buffer[group_key]
+            appended_groups = target[group_key]
+            valid = (all(appended[before+i] is row for i,row in enumerate(source))
+                     and all(appended_groups[before+i] is group
+                             for i,group in enumerate(source_groups)))
         if valid:
             _,available = _poca_cpu_resources()
-            estimate = part["pool"].nbytes+part["groups"].nbytes+part["rows"]*512
-            valid = (chunks.nbytes+estimate <= POCA_PACKED_GROUP_CACHE_MAX_BYTES
+            weapons = part["weapons"]
+            estimate = (part["pool"].nbytes+part["groups"].nbytes+len(part["pool"])*512
+                        +sum(mask.nbytes for mask in part["presence"].values()))
+            if weapons is not None:
+                estimate += (weapons.keys.nbytes+len(weapons.keys)*160
+                             +sum(ids.nbytes for ids in weapons.ids.values()))
+            valid = (chunks.nbytes+chunks.weapon_metadata_bytes+estimate <= POCA_PACKED_GROUP_CACHE_MAX_BYTES
                      and (available is None or estimate <= max(0,(available-POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES)//2)))
         if valid:
             try:
