@@ -63,6 +63,10 @@ class ElasticActorSession(worker.ActorSession):
                 "start_count": int(self.env_count), "deadline": 0.0,
                 "memory": {}, "memory_bytes": None, "peak_memory": 0,
                 "other_topology": None, "completion_seen": None,"rates":{},
+                "local_discovery": True, "local_sample": None, "local_rates": {},
+                "local_direction": 1, "local_deadline": time.monotonic()+15,
+                "local_pressure": None, "local_reason": "initial worker calibration",
+                "local_selected_rate": None, "local_selected_count": None,
             }
 
     def start(self) -> None:
@@ -108,6 +112,11 @@ class ElasticActorSession(worker.ActorSession):
         capacity = self._remote_capacity
         if capacity is not None:
             payload["adaptive_target"] = self._desired_env_count()
+            payload["adaptive_local_discovery"] = capacity["local_discovery"]
+            payload["adaptive_local_reason"] = capacity["local_reason"]
+            if capacity["local_selected_rate"] is not None:
+                payload["adaptive_local_accepted_steps_per_sec"] = capacity["local_selected_rate"]
+                payload["adaptive_local_selected_envs"] = capacity["local_selected_count"]
             if capacity["memory_bytes"] is not None:
                 payload["adaptive_memory_bytes"] = capacity["memory_bytes"]
         if isinstance(failure, Mapping):
@@ -898,8 +907,115 @@ class ElasticActorSession(worker.ActorSession):
             raise ValueError("Invalid remote RAM capacity sample.")
         return used, limit, available, vram
 
+    def _discover_remote_population(self, state, capacity, desired, stable,
+                                    used, limit, available, vram, now, target):
+        """Calibrate independent workers concurrently while the learner has room.
+
+        Local accepted experience rate is a supply-side objective, not the
+        global training objective. Stop measuring it as soon as downstream
+        backpressure contaminates the experiment. The existing exclusive
+        marginal-throughput search handles the remaining coupled system.
+        """
+        from bees_capacity_search import best_population, next_population_probe
+
+        rates = capacity["local_rates"]
+
+        def finish(reason, *, rollback=True):
+            best = best_population(rates) if rates else desired
+            capacity["local_selected_rate"] = rates.get(best)
+            capacity["local_selected_count"] = best
+            capacity.update(local_discovery=False,local_reason=reason,
+                            local_sample=None,local_pressure=None,
+                            best_count=best,best_rate=None,rates={},
+                            direction=1,sample=None,completion_seen=None,
+                            other_topology=None,trial_started=None)
+            if rollback and best!=desired:
+                target(best,"retain independently measured worker capacity")
+            # Spread subsequent exclusive cluster trials across actors.
+            # No worker must finish a global trial before another can
+            # discover its own initial capacity.
+            capacity["retry_at"] = now+30+(self.actor_id%16)*10
+            print(f"[Bees remote capacity] local discovery finished: {reason}; "
+                  f"retained_envs={best} accepted_steps_per_sec={rates.get(best)}",flush=True)
+
+        if self._resize_failed_target == desired:
+            finish("Unity rejected local population")
+            return
+        if not stable:
+            capacity["local_sample"]=None
+            capacity["local_deadline"]=now+15
+            return
+        if now<capacity["local_deadline"]:
+            return
+
+        fields=("pending_remote_experiences","pending_remote_experience_limit",
+                "trajectory_queue_depth","trajectory_queue_capacity","broker_backpressure_total",
+                "upload_rejected_body_budget_total","upload_decoder_waits_total")
+        values=[state.get(key) for key in fields]
+        if any(type(value) is not int or value<0 for value in values):
+            finish("broker supply telemetry unavailable",rollback=False)
+            return
+        pending,pending_limit,queued,queue_limit,backpressure,body_rejects,decode_waits=values
+        if not pending_limit or not queue_limit:
+            finish("broker supply limits unavailable",rollback=False)
+            return
+        pressure=(backpressure,body_rejects,decode_waits)
+        previous_pressure=capacity["local_pressure"]
+        capacity["local_pressure"]=pressure
+        congested=(pending>=0.8*pending_limit or queued>=0.8*queue_limit or
+                   (previous_pressure is not None and
+                    any(current>previous for current,previous in
+                        zip(pressure[:2],previous_pressure[:2]))))
+        if congested:
+            # Do not infer CPU saturation from a globally blocked uploader.
+            # Keep the existing population if no clean point was measured.
+            finish("central supply pressure; switch to coupled throughput tuning")
+            return
+        with self._throughput_lock:
+            accepted=self._accepted_steps_total
+            staged=self._staged_steps_total
+        sample=(now,accepted,staged,desired,used)
+        previous=capacity["local_sample"]
+        if previous is None or previous[3]!=desired:
+            capacity["local_sample"]=sample
+            return
+        elapsed=now-previous[0]
+        if elapsed<30:
+            return
+        if accepted<=previous[1]:
+            if elapsed>=120:
+                finish("no completed uploads during local measurement")
+            return
+        rate=(accepted-previous[1])/elapsed
+        capacity["local_sample"]=None
+        capacity["peak_memory"]=max(capacity["peak_memory"],used,previous[4])
+        peak=capacity["peak_memory"]
+        capacity["memory"][desired]=max(capacity["memory"].get(desired,0),peak)
+        memory=capacity["memory"]
+        slopes=[(memory[desired]-value)/(desired-count)
+                for count,value in memory.items()
+                if count<desired and value<memory[desired]]
+        marginal=max(slopes,default=memory[desired]/desired)
+        room=int(max(0,min(0.75*limit-peak,available-512*1048576))/max(1,marginal))
+        rates[desired]=rate
+        upper=min(MAX_DYNAMIC_ENVS,desired+room)
+        if vram>=0.90:
+            upper=desired
+        candidate,direction=next_population_probe(rates,desired,1,upper,
+                                                  capacity["local_direction"])
+        capacity["local_direction"]=direction
+        print(f"[Bees remote capacity] independently measured envs={desired} "
+              f"accepted_steps_per_sec={rate:.2f} staged_steps_per_sec="
+              f"{(staged-previous[2])/elapsed:.2f} ram={peak/limit:.1%}",flush=True)
+        if candidate is None:
+            finish("independent neighboring populations exhausted")
+        else:
+            target(candidate,"measure independent worker supply throughput")
+            capacity["local_deadline"]=now+15
+            capacity["local_reason"]="measuring worker supply"
+
     def _adapt_remote_capacity(self, state: Mapping[str, Any]) -> None:
-        """One distributed marginal-throughput trial at a time, within the lease."""
+        """Independent supply discovery, then exclusive coupled throughput tuning."""
         capacity = self._remote_capacity
         if capacity is None:
             return
@@ -945,6 +1061,8 @@ class ElasticActorSession(worker.ActorSession):
                 RuntimeError, subprocess.SubprocessError):
             if capacity["granted"]:
                 settle(capacity["best_count"], "resource telemetry unavailable")
+            elif capacity["local_discovery"]:
+                capacity.update(local_sample=None,local_reason="waiting for resource telemetry")
             return
         capacity["memory_bytes"] = used
         # Lease pressure always wins over trial ownership. A safety shrink
@@ -953,7 +1071,13 @@ class ElasticActorSession(worker.ActorSession):
             count = max(1, desired*3//4)
             target(count, "RAM headroom")
             capacity.update(best_count=count,best_rate=None,sample=None,
-                            retry_at=now+1800,releasing=True,rates={})
+                            retry_at=now+1800,releasing=True,rates={},
+                            local_discovery=False,local_reason="RAM safety contraction",
+                            local_sample=None)
+            return
+        if capacity["local_discovery"]:
+            self._discover_remote_population(state,capacity,desired,stable,
+                                             used,limit,available,vram,now,target)
             return
         if now < capacity["retry_at"]:
             return
