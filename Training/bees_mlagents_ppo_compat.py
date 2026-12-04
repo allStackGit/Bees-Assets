@@ -4645,12 +4645,7 @@ def _poca_build_packed_entity_plan(current_obs, slot_limits):
             start : start + full_count * width,
         ].reshape(batch_size, full_count, width)
         for scope, rows in scope_rows.items():
-            scoped_family = family[
-                rows,
-                :slot_count,
-                :,
-            ]
-            presence = scoped_family[:, :, 0].reshape(-1)
+            presence = family[:, :slot_count, 0].reshape(-1)
             active = np.flatnonzero(
                 np.isfinite(presence)
                 & (presence > 0.0)
@@ -4663,7 +4658,7 @@ def _poca_build_packed_entity_plan(current_obs, slot_limits):
     # Weapon sets contain observer-independent raw semantic features. Intern their
     # exact float32 bits in the same parent/ally/enemy order used by the encoder.
     for scope, rows in scope_rows.items():
-        parent = values[rows, PARENT_START : PARENT_START + PARENT_SIZE]
+        parent = values[:, PARENT_START : PARENT_START + PARENT_SIZE]
         parent_active = np.flatnonzero(parent[:, 0] > 0.0)
         plan[scope]["parent"] = {
             "batch_size": int(rows.size),
@@ -4676,12 +4671,12 @@ def _poca_build_packed_entity_plan(current_obs, slot_limits):
         for name in ("allies", "enemies"):
             start, full_count, width = families[name]
             entry = plan[scope][name]
-            family = values[rows, start : start + full_count * width].reshape(
+            family = values[:, start : start + full_count * width].reshape(
                 int(rows.size), full_count, width
-            )[:, :entry["slot_count"], :].reshape(-1, width)
-            parts.append(
-                family[entry["active"].numpy(), ENTITY_BASE_SIZE:ENEMY_SIZE]
             )
+            active = entry["active"].numpy()
+            row_ids, slot_ids = np.divmod(active, entry["slot_count"])
+            parts.append(family[row_ids, slot_ids, ENTITY_BASE_SIZE:ENEMY_SIZE])
         weapon_sets = np.ascontiguousarray(np.concatenate(parts, axis=0))
         input_rows = int(weapon_sets.shape[0])
         if input_rows == 0:

@@ -351,6 +351,23 @@ def _pool_single_occupied_entity(
     return torch.sum(entities * mask.unsqueeze(2), dim=1)
 
 
+def _gather_occupied_slots(values, indices):
+    """Gather from a strided [batch, slots, features] observation view.
+
+    Flattening a family sliced out of a wide observation can materialize
+    every padded row before index_select. Index its original dimensions
+    instead, retaining the exact flattened-slot order.
+    """
+    slots = int(values.shape[1])
+    if slots == 1:
+        return values[:, 0, :].index_select(0, indices)
+    if values.stride(0) == slots * values.stride(1):
+        return values.reshape(-1, values.shape[2]).index_select(0, indices)
+    rows = torch.div(indices, slots, rounding_mode="floor")
+    columns = indices.remainder(slots)
+    return values[rows, columns]
+
+
 def _attention_weighted_sum(entities, weights):
     # Keep the established ONNX reduction graph. On GPU, batched matrix
     # multiplication combines the multiply and reduction without writing
@@ -419,11 +436,9 @@ class _MaskedAttentionPool(nn.Module):
                 (batch_size, entities.shape[1])
             )
 
-        rows = torch.div(
-            flat_indices,
-            int(slot_count),
-            rounding_mode="floor",
-        ).to(dtype=torch.long)
+        rows = (flat_indices if int(slot_count) == 1 else torch.div(
+            flat_indices, int(slot_count), rounding_mode="floor"
+        )).to(dtype=torch.long)
         mask = torch.clamp(
             presence.to(dtype=entities.dtype),
             0.0,
@@ -459,13 +474,12 @@ class _MaskedAttentionPool(nn.Module):
         ) * mask
         denominator = exponentials.new_zeros((batch_size,))
         denominator.index_add_(0, rows, exponentials)
-        weights = exponentials / torch.clamp(
-            denominator.index_select(0, rows),
-            min=1.0e-6,
-        )
+        # The denominator is shared by all occupied slots in a row.
+        # Reduce the unnormalized numerator first, then normalize once per
+        # observation. Avoid gathering and dividing a weight for every entity.
         pooled = entities.new_zeros((batch_size, entities.shape[1]))
-        pooled.index_add_(0, rows, entities * weights.unsqueeze(1))
-        return pooled
+        pooled.index_add_(0, rows, entities * exponentials.unsqueeze(1))
+        return pooled / denominator.clamp_min(1.0e-6).unsqueeze(1)
 
 
 class _MaskedScalarPool(nn.Module):
@@ -1123,21 +1137,10 @@ class BeesStructuredObservationEncoder(nn.Module):
                 ),
                 normalized.new_zeros((0,)),
             )
-        flat_normalized = normalized.reshape(
-            -1,
-            normalized.shape[2],
-        )
-        flat_raw = raw.reshape(-1, raw.shape[2])
-        return self._encode_entity_rows(
-            flat_normalized.index_select(
-                0,
-                active_indices,
-            ),
-            flat_raw.index_select(
-                0,
-                active_indices,
-            ),
-        )
+        active_normalized = _gather_occupied_slots(normalized, active_indices)
+        active_raw = (active_normalized if raw is normalized else
+                      _gather_occupied_slots(raw, active_indices))
+        return self._encode_entity_rows(active_normalized, active_raw)
 
     def _encode_allies_packed(
         self,
@@ -1145,19 +1148,6 @@ class BeesStructuredObservationEncoder(nn.Module):
         raw: torch.Tensor,
         active_indices: torch.Tensor,
     ):
-        flat_normalized = normalized.reshape(
-            -1,
-            normalized.shape[2],
-        )
-        flat_raw = raw.reshape(-1, raw.shape[2])
-        active_normalized = flat_normalized.index_select(
-            0,
-            active_indices,
-        )
-        active_raw = flat_raw.index_select(
-            0,
-            active_indices,
-        )
         if int(active_indices.numel()) == 0:
             return (
                 normalized.new_zeros(
@@ -1166,6 +1156,9 @@ class BeesStructuredObservationEncoder(nn.Module):
                 normalized.new_zeros((0,)),
             )
 
+        active_normalized = _gather_occupied_slots(normalized, active_indices)
+        active_raw = (active_normalized if raw is normalized else
+                      _gather_occupied_slots(raw, active_indices))
         entity, presence = self._encode_entity_rows(
             active_normalized[:, :ENEMY_SIZE],
             active_raw[:, :ENEMY_SIZE],
@@ -1186,15 +1179,6 @@ class BeesStructuredObservationEncoder(nn.Module):
         output_size: int,
         active_indices: torch.Tensor,
     ):
-        flat = normalized.reshape(
-            -1,
-            normalized.shape[2],
-        )
-        flat_presence = torch.clamp(
-            raw[:, :, 0].reshape(-1),
-            0.0,
-            1.0,
-        )
         if int(active_indices.numel()) == 0:
             return (
                 normalized.new_zeros(
@@ -1202,13 +1186,12 @@ class BeesStructuredObservationEncoder(nn.Module):
                 ),
                 normalized.new_zeros((0,)),
             )
-        presence = flat_presence.index_select(
-            0,
-            active_indices,
-        )
-        embedded = encoder(
-            flat.index_select(0, active_indices)
-        )
+        selected = _gather_occupied_slots(normalized, active_indices)
+        if raw is normalized:
+            presence = selected[:, 0].clamp(0.0, 1.0)
+        else:
+            presence = _gather_occupied_slots(raw[:, :, :1], active_indices)[:, 0].clamp(0.0, 1.0)
+        embedded = encoder(selected)
         return embedded * presence.unsqueeze(1), presence
 
     def _encode_set(
@@ -1352,11 +1335,11 @@ class BeesStructuredObservationEncoder(nn.Module):
             # Variable entity features are already normalized by Unity.
             # Gather each occupied row once; reuse the ally rows for its
             # communication encoder instead of selecting them a third time.
-            ally_rows = ally_raw.reshape(-1, ALLY_SIZE).index_select(0, ally_active)
+            ally_rows = _gather_occupied_slots(ally_raw, ally_active)
             parts = [
                 parent_raw[:, 0, :].index_select(0, parent_active),
                 ally_rows[:, :ENEMY_SIZE],
-                enemy_raw.reshape(-1, ENEMY_SIZE).index_select(0, enemy_active),
+                _gather_occupied_slots(enemy_raw, enemy_active),
             ]
             part_sizes = [int(part.shape[0]) for part in parts]
             occupied_parts = [part for part in parts if part.shape[0] > 0]
