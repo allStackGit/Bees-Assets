@@ -1048,6 +1048,8 @@ class BrokerClient:
         self._upload_connections = threading.local()
         self._raw_trajectory_upload = False
         self._adaptive_trajectory_upload = False
+        self._upload_receipts_enabled = False
+        self._upload_sequence = 0
         self._encoding_session = None
         self._encoding_lock = threading.Lock()
         self._encoding_totals = {"raw_upload_requests_total":0,
@@ -1316,6 +1318,7 @@ class BrokerClient:
         )
         if self._encoding_session != value.get("session_id"):
             self._encoding_session = value.get("session_id")
+        self._upload_receipts_enabled = value.get("idempotent_trajectory_upload") is True
         self._adaptive_trajectory_upload = (
             not self._raw_trajectory_upload
             and value.get("adaptive_trajectory_upload") is True
@@ -1413,7 +1416,16 @@ class BrokerClient:
         else:
             local.encoded_cohort = None
             started = time.perf_counter()
-            serialized = pickle.dumps(self._trajectory_payload(payload),protocol=pickle.HIGHEST_PROTOCOL)
+            wire=self._trajectory_payload(payload)
+            if self._upload_receipts_enabled:
+                # A lane is sequential: it never abandons an unacknowledged
+                # cohort to start a new one. The same encoded identity survives
+                # socket reconnects, timeouts and broker backpressure.
+                with self._encoding_lock:
+                    self._upload_sequence += 1
+                    sequence=self._upload_sequence
+                wire=dict(wire,upload_lane=int(getattr(local,"lane",0)),upload_sequence=sequence)
+            serialized = pickle.dumps(wire,protocol=pickle.HIGHEST_PROTOCOL)
             size = len(serialized)
             raw = size<=wan.MAX_COMPRESSED_PAYLOAD_BYTES and (
                 self._raw_trajectory_upload or (self._adaptive_trajectory_upload and
