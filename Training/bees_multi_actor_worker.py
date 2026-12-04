@@ -172,7 +172,6 @@ def run_group(args: Any) -> int:
     port_reservations = {}
     port_by_index = {0: args.local_base_port}
     counter_totals = {}
-    retired_any = False
     counter_fields = (
         "accepted_steps_total", "accepted_trajectories_total", "staged_steps_total",
         "accepted_upload_requests_total",
@@ -450,7 +449,6 @@ def run_group(args: Any) -> int:
                             transition["phase"] = "rollback"
                     elif phase in ("retiring", "rollback") and retirement_complete(children[-1]):
                         children.pop()
-                        retired_any = True
                         publish_layout(len(children), False)
                         if phase == "rollback":
                             atomic_write_text(process_target, f"{len(children)}\n", encoding="ascii")
@@ -516,11 +514,16 @@ def run_group(args: Any) -> int:
                 aggregated = _sum_metrics(values, len(retained))
                 if dynamic:
                     aggregated.update(counter_totals)
-                    # A retired actor can still own admitted trajectories that
-                    # are consumed later. The live slot counters cannot attribute
-                    # those exactly to the machine; do not publish a false total.
-                    if retired_any or (transition is not None and transition["phase"] in ("retiring", "rollback")):
-                        aggregated.pop("learner_consumed_steps_total", None)
+                    # The broker owns machine-wide consumption, including old
+                    # trajectories completing after their actor has retired.
+                    group_values = [v for v in values if isinstance(v.get("group_consumption_sample"), dict)]
+                    aggregated.pop("learner_consumed_steps_total", None)
+                    aggregated.pop("learner_consumed_steps_per_sec", None)
+                    if group_values:
+                        latest = max(group_values, key=lambda v: v["group_consumption_sample"]["clock"])
+                        aggregated["learner_consumed_steps_total"] = latest["group_consumption_sample"]["steps"]
+                        if "group_consumed_steps_per_sec" in latest:
+                            aggregated["learner_consumed_steps_per_sec"] = latest["group_consumed_steps_per_sec"]
                     if transition is not None or not all(allocation_applied(c,v) for c,v in zip(retained,values)):
                         aggregated.pop("measured_supply_profile", None)
                 if parent_metrics is not None:

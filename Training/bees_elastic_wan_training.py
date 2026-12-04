@@ -547,6 +547,9 @@ class ElasticWanBroker(base.WanActorBroker):
         self._reference_signatures: Optional[Dict[str, Any]] = None
         self._claims: Dict[str, Dict[str, Any]] = {}
         self._consumed_steps_by_actor: Dict[int, int] = collections.defaultdict(int)
+        # Group identity travels with the admitted trajectory, not the reusable slot.
+        self._consumed_steps_by_group: Dict[str, int] = collections.defaultdict(int)
+        self._accepted_steps_by_group: Dict[str, int] = collections.defaultdict(int)
         self._accepted_steps_by_team: Dict[str, int] = collections.defaultdict(int)
         self._accepted_ghost_steps_total = 0
         self._ppo_delivered_steps_total = 0
@@ -937,6 +940,8 @@ class ElasticWanBroker(base.WanActorBroker):
                 "accepted_steps_by_actor": {
                     str(actor): self._accepted_steps_by_actor[actor] for actor in active
                 },
+                "consumed_steps_by_group": dict(self._consumed_steps_by_group),
+                "accepted_steps_by_group": dict(self._accepted_steps_by_group),
                 "policy_cycle": self._policy_cycle,
                 "learning_team": self._learning_team_id,
                 "learning_team_epoch": self._learning_team_epoch,
@@ -1420,7 +1425,11 @@ class ElasticWanBroker(base.WanActorBroker):
                         self._pending_experiences + step_count > self._pending_experience_limit):
                         pending_experience_limited = True
                         raise queue.Full
+                group = self._registrations[actor_id].get("supply_group")
+                item["supply_group"] = group
                 self._trajectory_batches.put_nowait(item)
+                if group is not None:
+                    self._accepted_steps_by_group[group] += step_count
                 if receipt_key is not None:
                     self._upload_receipts[receipt_key]=(payload["actor_instance_id"],
                                                        payload["upload_sequence"],len(trajectories))
@@ -1471,9 +1480,12 @@ class ElasticWanBroker(base.WanActorBroker):
                     super()._validate_policy_versions(batch.get("policy_versions"))
             except base.StaleActorStateError:
                 return False
-            if self.max_policy_lag <= 0 and self._current_counter_owner(
-                    actor_id, batch.get("actor_instance_id")):
-                self._consumed_steps_by_actor[actor_id] += step_count
+            if self.max_policy_lag <= 0:
+                if self._current_counter_owner(actor_id, batch.get("actor_instance_id")):
+                    self._consumed_steps_by_actor[actor_id] += step_count
+                group = batch.get("supply_group")
+                if group is not None:
+                    self._consumed_steps_by_group[group] += step_count
             return True
 
     def validate_versioned_trajectory(
@@ -1496,11 +1508,12 @@ class ElasticWanBroker(base.WanActorBroker):
     def consume_versioned_trajectory(
         self, policy_versions, control_epoch, learning_team_epoch,
         actor_id, step_count, consumed, released, delivered, ghost, actor_instance_id=None,
+        supply_group=None,
     ) -> Optional[int]:
         """Validate and account one dequeue using the cohort implementation."""
         return self.consume_versioned_trajectories([(
             policy_versions, control_epoch, learning_team_epoch,
-            actor_id, step_count, consumed, released, delivered, ghost, actor_instance_id,
+            actor_id, step_count, consumed, released, delivered, ghost, actor_instance_id, supply_group,
         )])[0]
 
     def consume_versioned_trajectories(self, requests):
@@ -1516,15 +1529,19 @@ class ElasticWanBroker(base.WanActorBroker):
             generations = {}
             lags = []
             actor_steps = collections.defaultdict(int)
+            group_steps = collections.defaultdict(int)
             consumed_stale_count = consumed_stale_steps = 0
             discarded_count = discarded_steps = 0
             delivered_steps = release_steps = 0
             for request in requests:
                 (versions, control, team, actor_id, steps,
                  consumed, released, delivered, ghost, *owner) = request
-                if len(owner) > 1:
+                if len(owner) > 2:
                     raise ValueError("Invalid trajectory owner identity.")
                 instance = owner[0] if owner else None
+                group = owner[1] if len(owner) > 1 else None
+                if group is not None and not isinstance(group, str):
+                    raise ValueError("Invalid trajectory supply group.")
                 if type(steps) is not int or steps < 0:
                     raise ValueError("Invalid trajectory experience count.")
                 actor_id = self._validate_actor_id(actor_id)
@@ -1555,6 +1572,8 @@ class ElasticWanBroker(base.WanActorBroker):
                 if not consumed:
                     if self._current_counter_owner(actor_id, instance):
                         actor_steps[actor_id] += steps
+                    if group is not None:
+                        group_steps[group] += steps
                     if lag > 0:
                         consumed_stale_count += 1
                         consumed_stale_steps += steps
@@ -1568,6 +1587,8 @@ class ElasticWanBroker(base.WanActorBroker):
             self._release_pending_experiences_locked(release_steps)
             for actor_id, steps in actor_steps.items():
                 self._consumed_steps_by_actor[actor_id] += steps
+            for group, steps in group_steps.items():
+                self._consumed_steps_by_group[group] += steps
             self._consumed_stale_trajectories += consumed_stale_count
             self._consumed_stale_steps += consumed_stale_steps
             self._discarded_stale_trajectories += discarded_count
@@ -1581,6 +1602,7 @@ class ElasticWanBroker(base.WanActorBroker):
         step_count: int,
         lag: int,
         actor_instance_id=None,
+        supply_group=None,
     ) -> None:
         actor_id = self._validate_actor_id(actor_id)
         if step_count < 0:
@@ -1591,6 +1613,8 @@ class ElasticWanBroker(base.WanActorBroker):
             # remains until that inner queue actually consumes it.
             if self._current_counter_owner(actor_id, actor_instance_id):
                 self._consumed_steps_by_actor[actor_id] += int(step_count)
+            if supply_group is not None:
+                self._consumed_steps_by_group[supply_group] += int(step_count)
             if lag > 0:
                 self._consumed_stale_trajectories += 1
                 self._consumed_stale_steps += int(step_count)

@@ -60,6 +60,8 @@ class ElasticActorSession(worker.ActorSession):
         self._pipeline_counter_samples: dict[str, tuple[float, int]] = {}
         self._pipeline_rates: dict[str, float] = {}
         self._last_consumed_sample = None
+        self._group_sample = None
+        self._group_rate = None
         target_path = os.environ.get(WORKER_ENVS_TARGET_ENV, "").strip()
         self._env_target_path = (
             Path(target_path).expanduser().resolve() if target_path else None
@@ -187,6 +189,10 @@ class ElasticActorSession(worker.ActorSession):
             "resize_in_progress": bool(self._pending_scale_up is not None or
                 self._pending_retirement is not None or self._downscale_registration_pending),
         }
+        if self._group_sample is not None:
+            payload["group_consumption_sample"] = dict(self._group_sample)
+            if self._group_rate is not None:
+                payload["group_consumed_steps_per_sec"] = self._group_rate
         if self._allocation is not None:
             payload["allocation_revision"] = self._allocation["revision"]
             payload["allocation_env_limit"] = self._allocation["env_limit"]
@@ -842,6 +848,24 @@ class ElasticActorSession(worker.ActorSession):
             if rate_key in self._pipeline_rates:
                 broker_metrics[rate_key] = self._pipeline_rates[rate_key]
         self._broker_pipeline_metrics = broker_metrics
+
+        if self._supply_group is not None:
+            groups = state.get("consumed_steps_by_group", {})
+            group_steps = groups.get(self._supply_group, 0)
+            clock = state.get("sampled_monotonic_ns")
+            if type(group_steps) is int and group_steps >= 0 and type(clock) is int and clock > 0:
+                sample = self._group_sample
+                if sample is None or clock > sample["clock"]:
+                    if sample is not None:
+                        elapsed = (clock-sample["clock"])/1e9
+                        if elapsed >= 0.5:
+                            self._group_rate = ((group_steps-sample["steps"])/elapsed
+                                                if group_steps >= sample["steps"] else None)
+                        else:
+                            # Keep the rate sample baseline until the interval is measurable.
+                            sample = None
+                    if sample is not None or self._group_sample is None or clock-self._group_sample["clock"] >= 5*10**8:
+                        self._group_sample = {"session": self.session_id, "clock": clock, "steps": group_steps}
 
         consumed = state.get("consumed_steps_by_actor")
         if not isinstance(consumed, Mapping):

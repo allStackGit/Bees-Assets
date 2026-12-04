@@ -39,6 +39,7 @@ class _VersionedTrajectory:
         "broker",
         "actor_id",
         "actor_instance_id",
+        "supply_group",
         "policy_versions",
         "control_epoch",
         "learning_team_epoch",
@@ -61,11 +62,13 @@ class _VersionedTrajectory:
         abandoned_reservations: queue.SimpleQueue,
         learning_team_epoch: Optional[int] = None,
         actor_instance_id: Optional[str] = None,
+        supply_group: Optional[str] = None,
     ) -> None:
         self.trajectory = trajectory
         self.broker = broker
         self.actor_id = int(actor_id)
         self.actor_instance_id = actor_instance_id
+        self.supply_group = supply_group
         self.policy_versions = dict(policy_versions)
         self.control_epoch = int(control_epoch)
         self.learning_team_epoch = learning_team_epoch
@@ -98,7 +101,7 @@ class _VersionedTrajectory:
         return (
             self.policy_versions, self.control_epoch, self.learning_team_epoch,
             self.actor_id, self.step_count, self._consumed_accounted,
-            self._pending_released, delivered, ghost, self.actor_instance_id,
+            self._pending_released, delivered, ghost, self.actor_instance_id, self.supply_group,
         )
 
     def consume(self, *, delivered: bool, ghost: bool) -> bool:
@@ -127,6 +130,7 @@ class _VersionedTrajectory:
             self.step_count,
             lag,
             self.actor_instance_id,
+            self.supply_group,
         )
         self._consumed_accounted = True
 
@@ -422,6 +426,7 @@ class ZeroLocalElasticWanEnvManagerMixin(elastic.ElasticWanEnvManagerMixin):
                         self._bees_abandoned_reservations,
                         learning_team_epoch=batch.get("learning_team_epoch"),
                         actor_instance_id=instance,
+                        supply_group=batch.get("supply_group"),
                     )
                 grouped.setdefault(manager.trajectory_queue, []).append(queued_trajectory)
 
