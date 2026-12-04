@@ -643,6 +643,9 @@ class ElasticActorSession(worker.ActorSession):
                     "session_id": self.session_id,
                     "actor_id": self.actor_id,
                     "control_epoch": self.control_epoch,
+                    "execution_profile":[self._actual_inference_threads or 1,
+                                         self._active_upload_workers,
+                                         worker.READY_GATHER_MICROSECONDS[self._actual_gather_index]],
                 }
             )
             return True
@@ -1266,8 +1269,11 @@ class ElasticActorSession(worker.ActorSession):
             capacity.update(sample=None, completion_seen=None)
             return
 
-        others = tuple(sorted((str(key), value) for key, value in registered.items()
-                              if str(key) != str(self.actor_id)))
+        profiles=state.get("registered_execution_profiles",{})
+        if not isinstance(profiles,Mapping):
+            return
+        others=tuple(sorted((str(key),value,tuple(profiles.get(str(key)) or ()))
+                            for key,value in registered.items() if str(key)!=str(self.actor_id)))
         if capacity["other_topology"] is None:
             capacity["other_topology"] = others
         elif capacity["other_topology"] != others:
