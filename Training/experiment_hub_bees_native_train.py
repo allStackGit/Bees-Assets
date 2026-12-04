@@ -38,6 +38,20 @@ ACTION_GROUP_ENTROPY = True
 HISTORICAL_CHECKPOINT_POOL = True
 CURRICULUM_EXPERIENCE_SAMPLING = True
 ENTROPY_GROUPS = ("movement", "aiming", "firing", "special_abilities", "communication")
+# Native GPU jobs select the accelerated implementation at process launch.
+# Explicit environment overrides are retained for reference qualifications
+# and for isolating an unsupported kernel/backend on a particular machine.
+NATIVE_GPU_KERNEL_FLAGS = (
+    "BEES_LEARNER_BF16", "BEES_PACKED_ATTENTION_TRITON",
+    "BEES_LEARNER_FUSED_LOSSES", "BEES_LEARNER_SDPA",
+    "BEES_LEARNER_CUDA_GRAPHS",
+)
+
+def native_gpu_kernel_environment(device, inherited):
+    enabled = "1" if device == "cuda" else "0"
+    return {key: inherited.get(key,enabled) if device == "cuda" else "0"
+            for key in NATIVE_GPU_KERNEL_FLAGS}
+
 MAX_EVENT_FILES = 64
 MAX_METRIC_BYTES = 256 * 1024
 MAX_EVENT_ROWS_PER_POLL = 4096
@@ -1372,6 +1386,9 @@ def main():
         *(["--env-args",*environment_args] if environment_args else []),
     ]
     child_env = os.environ.copy()
+    kernel_environment = native_gpu_kernel_environment(job["device"],child_env)
+    child_env.update(kernel_environment)
+    print("[Bees native GPU execution] "+json.dumps(kernel_environment,sort_keys=True),flush=True)
     child_env.pop("BEES_ACTION_GROUP_ENTROPY", None)
     child_env.pop("BEES_HUB_HISTORICAL_MODELS", None)
     if job.get("historical_opponents"):
@@ -1713,6 +1730,9 @@ def main():
                 return
             actor_env=child_env.copy()
             if actor_device == "cpu":
+                # CPU-only collector templates do not execute learner
+                # kernels and must not import the GPU kernel compiler.
+                actor_env.update(native_gpu_kernel_environment("cpu",actor_env))
                 actor_env.update({"HIP_VISIBLE_DEVICES":"","CUDA_VISIBLE_DEVICES":"",
                                   "ROCR_VISIBLE_DEVICES":""})
             elif collector_gpu_env:
