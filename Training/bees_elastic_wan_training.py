@@ -1447,30 +1447,79 @@ class ElasticWanBroker(base.WanActorBroker):
         self, policy_versions, control_epoch, learning_team_epoch,
         actor_id, step_count, consumed, released, delivered, ghost,
     ) -> Optional[int]:
-        """Validate and account one dequeue atomically, under one broker RPC."""
-        with self._condition:
-            lag = self.validate_versioned_trajectory(
-                policy_versions, control_epoch, learning_team_epoch
-            )
-            if lag is None:
-                self.record_versioned_trajectory_discarded(
-                    step_count, already_released=released
-                )
-                return None
-            if not consumed:
-                self.record_versioned_trajectory_consumed(actor_id, step_count, lag)
-            if delivered and not released:
-                self.record_ppo_trajectory_delivered(step_count)
-            elif ghost and not released:
-                self.release_trajectory_reservation(step_count)
-            return lag
+        """Validate and account one dequeue using the cohort implementation."""
+        return self.consume_versioned_trajectories([(
+            policy_versions, control_epoch, learning_team_epoch,
+            actor_id, step_count, consumed, released, delivered, ghost,
+        )])[0]
 
     def consume_versioned_trajectories(self, requests):
-        """Atomically validate/account one bounded learner dequeue cohort."""
+        """Validate each generation once and commit all accounting atomically.
+
+        The whole cohort sees one policy/control/team snapshot. Aggregate
+        reservation release and counters before changing broker state, rather
+        than reacquiring the condition and normalizing versions per trajectory.
+        """
         if not isinstance(requests, (list, tuple)) or not 1 <= len(requests) <= 256:
             raise ValueError("Invalid bounded trajectory consumption cohort.")
         with self._condition:
-            return [self.consume_versioned_trajectory(*request) for request in requests]
+            generations = {}
+            lags = []
+            actor_steps = collections.defaultdict(int)
+            consumed_stale_count = consumed_stale_steps = 0
+            discarded_count = discarded_steps = 0
+            delivered_steps = release_steps = 0
+            for request in requests:
+                (versions, control, team, actor_id, steps,
+                 consumed, released, delivered, ghost) = request
+                if type(steps) is not int or steps < 0:
+                    raise ValueError("Invalid trajectory experience count.")
+                actor_id = self._validate_actor_id(actor_id)
+                # Queue wrappers carry broker-validated string/int maps.
+                # Still permit the legacy malformed-version rejection path
+                # without using an unhashable payload as a cache key.
+                identity = None
+                if isinstance(versions, Mapping) and all(
+                    isinstance(name, str) and type(version) is int
+                    for name, version in versions.items()
+                ):
+                    identity = (control, team, frozenset(versions.items()))
+                if identity is None:
+                    lag = self.validate_versioned_trajectory(versions, control, team)
+                else:
+                    if identity not in generations:
+                        generations[identity] = self.validate_versioned_trajectory(
+                            versions, control, team
+                        )
+                    lag = generations[identity]
+                lags.append(lag)
+                if lag is None:
+                    discarded_count += 1
+                    discarded_steps += steps
+                    if not released:
+                        release_steps += steps
+                    continue
+                if not consumed:
+                    actor_steps[actor_id] += steps
+                    if lag > 0:
+                        consumed_stale_count += 1
+                        consumed_stale_steps += steps
+                if not released and (delivered or ghost):
+                    release_steps += steps
+                    if delivered:
+                        delivered_steps += steps
+
+            # The only operation that may reject accounting happens before
+            # any counters are updated. A bad cohort cannot partially commit.
+            self._release_pending_experiences_locked(release_steps)
+            for actor_id, steps in actor_steps.items():
+                self._consumed_steps_by_actor[actor_id] += steps
+            self._consumed_stale_trajectories += consumed_stale_count
+            self._consumed_stale_steps += consumed_stale_steps
+            self._discarded_stale_trajectories += discarded_count
+            self._discarded_stale_trajectory_steps += discarded_steps
+            self._ppo_delivered_steps_total += delivered_steps
+            return lags
 
     def record_versioned_trajectory_consumed(
         self,
