@@ -192,7 +192,7 @@ const METRICS=Object.freeze(['training_steps','training_steps_this_job','elapsed
             'graph_layout_skips','graph_memory_skips','dual_graph_captures','dual_graph_replays']
             .flatMap(key=>[key,'total_'+key])].map(key=>'ppo_'+key),
     'environment_steps_per_second','mean_reward','mean_episode_steps',
-    'policy_loss','value_loss','policy_entropy','self_play_elo',
+    'policy_loss','value_loss','baseline_loss','policy_entropy','self_play_elo',
     'gradient_noise_sample_update','gradient_noise_probe_rows',
     'gradient_noise_probe_draws','gradient_noise_minibatch_rows','gradient_noise_sample_age_seconds',
     ...['actor','critic'].flatMap(role=>[

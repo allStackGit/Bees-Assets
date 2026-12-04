@@ -46,6 +46,7 @@ TAGS = {
     "Environment/Episode Length": ("mean_episode_steps", "scalar"),
     "Losses/Policy Loss": ("policy_loss", "scalar"),
     "Losses/Value Loss": ("value_loss", "scalar"),
+    "Losses/Baseline Loss": ("baseline_loss", "scalar"),
     "Policy/Entropy": ("policy_entropy", "scalar"),
     "Self-Play/ELO": ("self_play_elo", "scalar"),
     "Self-play/ELO": ("self_play_elo", "scalar"),
@@ -693,6 +694,14 @@ class EventProgress:
                     metrics[key]=measurement
         ppo=self._live_sample("ppo-live")
         if ppo is not None:
+            # Completed optimizer updates are authoritative even before the
+            # next ML-Agents summary flush (including on terminal failure).
+            for tag, value in ppo.get("learning_stats", {}).items():
+                mapped = TAGS.get(tag)
+                if mapped is not None and type(value) in (int, float):
+                    measurement = measured_metric(float(value), mapped[1])
+                    if measurement is not None:
+                        metrics[mapped[0]] = measurement
             for source,name,unit in (
                 ("updates","ppo_updates_this_job","count"),
                 ("total_seconds","ppo_total_seconds","seconds"),

@@ -233,6 +233,13 @@ def publish_ppo_update(seconds: float, materialize_seconds: float,
         "materialize_seconds": materialize_seconds,
         "minibatches": minibatches, "experiences": experiences,
         "total_buffer_experiences": _buffer_experiences,
+        "learning_stats": {
+            name: float(value)
+            for name, value in (cache_metrics or {}).get("learning_stats", {}).items()
+            if name in ("Losses/Policy Loss", "Losses/Value Loss",
+                        "Losses/Baseline Loss", "Policy/Entropy")
+            and type(value) in (int, float) and math.isfinite(value)
+        },
         "kernel_python_dispatches": kernel_dispatch_counts(),
         **{"total_" + key: value for key, value in _optimizer_work.items() if key in cache},
         **phases, **{"total_" + key: _update_phases[key] for key in phases}, **cache,

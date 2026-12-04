@@ -173,14 +173,14 @@ class JobExporter {
             value.job_ids.length>1000||
             value.job_ids.some(id=>!UUID.test(String(id)))||
             new Set(value.job_ids).size!==value.job_ids.length||
-            !Array.isArray(value.metrics)||value.metrics.length>256||
+            !Array.isArray(value.metrics)||Buffer.byteLength(JSON.stringify(value.metrics))>65536||
             value.metrics.some(m=>!METRIC.test(String(m)))||
             new Set(value.metrics).size!==value.metrics.length||
             (value.all_recorded_metrics!==undefined&&
                 typeof value.all_recorded_metrics!=='boolean')||
             (value.all_recorded_metrics===true&&value.metrics.length>0)||
             (value.include_replays!==undefined&&typeof value.include_replays!=='boolean'))
-            throw Error('Choose distinct managed jobs and up to 256 metric names.');
+            throw Error('Choose distinct managed jobs and valid metric names (up to 64 KiB).');
         if([...this.sessions.values()].some(item=>item.status==='preparing'))
             throw Error('Another complete job export is already in progress.');
         const project=value.project_id;

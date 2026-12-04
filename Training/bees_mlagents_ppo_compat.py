@@ -571,8 +571,26 @@ def _bees_masked_behavioral_cloning_loss(
     return loss
 
 
+def _poca_actor_stats(actor, *args, **kwargs):
+    """Collect unweighted entropy alongside the entropy used by the loss."""
+    previous = getattr(_POLICY_DIMENSION_MASK_STATE, "report_entropy", False)
+    _POLICY_DIMENSION_MASK_STATE.report_entropy = True
+    try:
+        result = actor.get_stats(*args, **kwargs)
+        # Unpatched actors (e.g. external test fixtures) already return raw entropy.
+        entropy = result["entropy"]
+        if entropy.ndim == 1:
+            if _ACTION_GROUP_ENTROPY is not None:
+                raise RuntimeError("POCA actor did not supply separate unweighted entropy.")
+            result["entropy"] = torch.stack((entropy, entropy.detach()), dim=1)
+        return result
+    finally:
+        _POLICY_DIMENSION_MASK_STATE.report_entropy = previous
+
+
 def _masked_action_log_probs_and_entropy(action_model, actions, dists, masks,
-                                         *, entropy_coefficients=None):
+                                         *, entropy_coefficients=None,
+                                         report_entropy=False):
     """Mirror ML-Agents 1.1.0 action statistics while excluding nonexistent aim slots."""
 
     from mlagents.torch_utils import torch
@@ -583,6 +601,7 @@ def _masked_action_log_probs_and_entropy(action_model, actions, dists, masks,
     if entropy_coefficients is not None and not _is_bees_action_spec(action_model.action_spec):
         raise ValueError("Action-group entropy requires the Bees v27 action schema.")
     entropies = []
+    raw_entropies = [] if report_entropy and entropy_coefficients is not None else None
     continuous_log_prob = None
     discrete_log_probs = None
     all_discrete_log_probs = None
@@ -691,6 +710,8 @@ def _masked_action_log_probs_and_entropy(action_model, actions, dists, masks,
                 active_entropy = (0.5 * torch.log(
                     2 * math.pi * math.e * variance + ACTION_ENTROPY_EPSILON
                 )) * activity
+            if raw_entropies is not None:
+                raw_entropies.append(active_entropy.detach().sum(dim=1, keepdim=True))
             if entropy_coefficients is not None:
                 aim_start = BEES_MOVEMENT_CONTINUOUS_ACTIONS
                 comm_start = BEES_CONTINUOUS_ACTIONS - BEES_COMMUNICATION_CONTINUOUS_ACTIONS
@@ -766,6 +787,8 @@ def _masked_action_log_probs_and_entropy(action_model, actions, dists, masks,
                     fire_entropy = fire_entropy * policy_dimension_mask[
                         :, BEES_CONTINUOUS_ACTIONS:BEES_CONTINUOUS_ACTIONS+BEES_SPECIAL_BRANCH
                     ].to(fire_entropy.dtype)
+                if raw_entropies is not None:
+                    raw_entropies.append(fire_entropy.detach())
                 if entropy_coefficients is not None:
                     fire_entropy = torch.cat((
                         fire_entropy[:, :BEES_AIM_CHANGE_BRANCH_START] * entropy_coefficients["firing"],
@@ -786,6 +809,8 @@ def _masked_action_log_probs_and_entropy(action_model, actions, dists, masks,
                             :, BEES_CONTINUOUS_ACTIONS+BEES_SPECIAL_BRANCH:
                                BEES_CONTINUOUS_ACTIONS+BEES_SPECIAL_BRANCH+1
                         ].to(special_entropy.dtype)
+                    if raw_entropies is not None:
+                        raw_entropies.append(special_entropy.detach())
                     if entropy_coefficients is not None:
                         special_entropy = special_entropy * entropy_coefficients["special_abilities"]
                     entropies.append(special_entropy)
@@ -823,6 +848,8 @@ def _masked_action_log_probs_and_entropy(action_model, actions, dists, masks,
                     BEES_CONTINUOUS_ACTIONS + branch_index,
                 ].to(branch_entropy.dtype)
                 branch_entropy = branch_entropy * branch_activity.unsqueeze(1)
+            if raw_entropies is not None:
+                raw_entropies.append(branch_entropy.detach())
             if entropy_coefficients is not None:
                 group = ("firing" if branch_index < BEES_AIM_CHANGE_BRANCH_START else
                          "aiming" if branch_index < BEES_SPECIAL_BRANCH else "special_abilities")
@@ -835,6 +862,10 @@ def _masked_action_log_probs_and_entropy(action_model, actions, dists, masks,
         all_discrete_log_probs,
     )
     entropy_sum = torch.sum(torch.cat(entropies, dim=1), dim=1)
+    if report_entropy:
+        raw = (entropy_sum.detach() if raw_entropies is None else
+               torch.cat(raw_entropies, dim=1).sum(dim=1))
+        entropy_sum = torch.stack((entropy_sum, raw), dim=1)
     return action_log_probs, entropy_sum
 
 
@@ -6059,7 +6090,7 @@ def _poca_dual_device_forward(
         def forward(self, observations, action, masks, group, group_actions, actor_plan=None):
             token = set_training_packed_entity_plan(actor_plan, observations[0])
             try:
-                actor = (self.actor.get_stats(observations, action, masks=masks,
+                actor = (_poca_actor_stats(self.actor, observations, action, masks=masks,
                                               memories=[], sequence_length=1)
                          if action is not None else None)
                 # The tensor-owned plan is also valid for the critic's focal
@@ -6772,7 +6803,7 @@ def _poca_parallel_forward(
                         actor_marker = _poca_cuda_timing_begin(
                             "actor_get_stats"
                         )
-                        actor_output = optimizer.policy.actor.get_stats(
+                        actor_output = _poca_actor_stats(optimizer.policy.actor,
                             obs,
                             shard_actions,
                             masks=shard_masks,
@@ -6838,7 +6869,7 @@ def _poca_parallel_forward(
                         actor_marker = _poca_cuda_timing_begin(
                             "actor_get_stats"
                         )
-                        actor_output = optimizer.policy.actor.get_stats(
+                        actor_output = _poca_actor_stats(optimizer.policy.actor,
                             obs,
                             shard_actions,
                             masks=shard_masks,
@@ -7897,11 +7928,12 @@ def _poca_full_cuda_graph_update(
             "cuda_graph_replay_submit",
             time.perf_counter() - replay_started,
         )
-        policy_loss, value_loss, baseline_loss = state["outputs"]
+        policy_loss, value_loss, baseline_loss, entropy_stat = state["outputs"]
         return {
             "Losses/Policy Loss": torch.abs(policy_loss).detach().clone(),
             "Losses/Value Loss": value_loss.detach().clone(),
             "Losses/Baseline Loss": baseline_loss.detach().clone(),
+            "Policy/Entropy": entropy_stat.detach().clone(),
             "Policy/Learning Rate": decay_lr,
             "Policy/Epsilon": decay_eps,
             **_entropy_coefficient_stats(decay_bet),
@@ -7974,7 +8006,7 @@ def _poca_full_cuda_graph_update(
     previous_sample_weights = sample_weights
 
     def graph_body():
-        run_out = poca_optimizer.policy.actor.get_stats(
+        run_out = _poca_actor_stats(poca_optimizer.policy.actor,
             static["current_obs"],
             static["actions"],
             masks=static["act_masks"],
@@ -8010,10 +8042,11 @@ def _poca_full_cuda_graph_update(
             policy_loss
             + 0.5 * (value_loss + 0.5 * baseline_loss)
             - static["coefficients"][3]
-            * ModelUtils.masked_mean(entropy, static["loss_masks"])
+            * ModelUtils.masked_mean(entropy[:, 0], static["loss_masks"])
         )
         loss.backward()
-        return policy_loss, value_loss, baseline_loss
+        entropy_stat = ModelUtils.masked_mean(entropy[:, 1].detach(), static["loss_masks"])
+        return policy_loss, value_loss, baseline_loss, entropy_stat
 
     from bees_mlagents_structured_policy import (
         set_training_packed_entity_plan, reset_training_packed_entity_plan,
@@ -8040,7 +8073,7 @@ def _poca_full_cuda_graph_update(
             torch.cuda.synchronize()
             optimizer.zero_grad(set_to_none=True)
             with torch.cuda.stream(capture_stream):
-                policy_loss, value_loss, baseline_loss = graph_body()
+                policy_loss, value_loss, baseline_loss, entropy_stat = graph_body()
             # Side-stream gradients are subsequently consumed by Adam on
             # the owning stream. Keep their allocation lifetime ordered.
             consumer = torch.cuda.current_stream(device)
@@ -8048,7 +8081,7 @@ def _poca_full_cuda_graph_update(
             for parameter in trainable:
                 if parameter.grad is not None:
                     parameter.grad.record_stream(consumer)
-            for output in (policy_loss, value_loss, baseline_loss):
+            for output in (policy_loss, value_loss, baseline_loss, entropy_stat):
                 output.record_stream(consumer)
             state["warm_active"] = tuple(id(parameter) for parameter in trainable
                                          if parameter.grad is not None)
@@ -8061,6 +8094,7 @@ def _poca_full_cuda_graph_update(
                 "Losses/Policy Loss": torch.abs(policy_loss).detach(),
                 "Losses/Value Loss": value_loss.detach(),
                 "Losses/Baseline Loss": baseline_loss.detach(),
+                "Policy/Entropy": entropy_stat.detach(),
                 "Policy/Learning Rate": decay_lr,
                 "Policy/Epsilon": decay_eps,
                 **_entropy_coefficient_stats(decay_bet),
@@ -8074,7 +8108,7 @@ def _poca_full_cuda_graph_update(
             stream=capture_stream,
             capture_error_mode="thread_local",
         ):
-            policy_loss, value_loss, baseline_loss = graph_body()
+            policy_loss, value_loss, baseline_loss, entropy_stat = graph_body()
     finally:
         reset_training_packed_entity_plan(packed_token)
         _POCA_GROUP_BATCH_STATE.graph_plan = previous_group_plan
@@ -8102,6 +8136,7 @@ def _poca_full_cuda_graph_update(
         policy_loss,
         value_loss,
         baseline_loss,
+        entropy_stat,
     )
     state["grads"] = tuple(
         (parameter, parameter.grad) for parameter in trainable
@@ -8120,6 +8155,7 @@ def _poca_full_cuda_graph_update(
         "Losses/Policy Loss": torch.abs(policy_loss).detach().clone(),
         "Losses/Value Loss": value_loss.detach().clone(),
         "Losses/Baseline Loss": baseline_loss.detach().clone(),
+            "Policy/Entropy": entropy_stat.detach().clone(),
         "Policy/Learning Rate": decay_lr,
         "Policy/Epsilon": decay_eps,
         **_entropy_coefficient_stats(decay_bet),
@@ -10531,15 +10567,19 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         # without enabling any experimental graph or critic execution mode.
         from mlagents.torch_utils import torch
         tensor_stats = {}
+        learning_stats = {}
         for stat, stat_list in batch_update_stats.items():
             if stat_list and torch.is_tensor(stat_list[0]):
                 mean = torch.stack([value.detach() for value in stat_list]).mean()
                 tensor_stats.setdefault((mean.device, mean.dtype), []).append((stat, mean))
             else:
-                self._stats_reporter.add_stat(stat, np.mean(stat_list))
+                mean = float(np.mean(stat_list))
+                learning_stats[stat] = mean
+                self._stats_reporter.add_stat(stat, mean)
         for group in tensor_stats.values():
             values = torch.stack([value for _, value in group]).cpu().tolist()
             for (stat, _), value in zip(group, values):
+                learning_stats[stat] = float(value)
                 self._stats_reporter.add_stat(stat, float(value))
 
         if self.optimizer.bc_module:
@@ -10618,6 +10658,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             from bees_hub_live_metrics import publish_gradient_noise
             publish_gradient_noise(gradient_noise)
         return completed_minibatches, {
+            "learning_stats": learning_stats,
             # Count real row visits, including repeated PPO epochs. This is
             # deliberately separate from newly supplied buffer experiences.
             "optimizer_rows": completed_minibatches * batch_size,
@@ -10686,6 +10727,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             dists,
             masks,
             entropy_coefficients=_ACTION_GROUP_ENTROPY,
+            report_entropy=getattr(_POLICY_DIMENSION_MASK_STATE, "report_entropy", False),
         )
 
     def weighted_masked_mean(tensor, masks):
@@ -11262,10 +11304,11 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         )
                         objective = policy + 0.5 * (value + 0.5 * baseline) - (
                             (epsilon[3] if torch.is_tensor(epsilon) else
-                             _entropy_loss_scale(targets["beta"])) * ModelUtils.masked_mean(entropy, masks)
+                             _entropy_loss_scale(targets["beta"])) * ModelUtils.masked_mean(entropy[:, 0], masks)
                         )
                         objective.backward()
-                        return policy.detach(), value.detach(), baseline.detach()
+                        return (policy.detach(), value.detach(), baseline.detach(),
+                                ModelUtils.masked_mean(entropy[:, 1].detach(), masks))
                     finally:
                         _POLICY_DIMENSION_MASK_STATE.sample_weights = previous_weights
                         _POLICY_DIMENSION_MASK_STATE.global_mean_mass = previous_mean
@@ -11336,7 +11379,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 cached,
             )
         if local_losses is not None:
-            policy_loss, value_loss, baseline_loss = local_losses
+            policy_loss, value_loss, baseline_loss, entropy_stat = local_losses
         elif parallel_forward is None:
             log_probs = None
             entropy = None
@@ -11345,7 +11388,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 cuda_timing = _poca_cuda_timing_begin("actor_get_stats")
                 nvtx = _poca_nsight_begin("Bees:actor_forward")
                 try:
-                    run_out = self.policy.actor.get_stats(
+                    run_out = _poca_actor_stats(self.policy.actor,
                         current_obs,
                         actions,
                         masks=act_masks,
@@ -11411,10 +11454,11 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     loss_masks,
                     decay_eps,
                 )
+                entropy_stat = ModelUtils.masked_mean(entropy[:, 1].detach(), loss_masks)
                 loss = (
                     policy_loss
                     + 0.5 * (value_loss + 0.5 * baseline_loss)
-                    - _entropy_loss_scale(decay_bet) * ModelUtils.masked_mean(entropy, loss_masks)
+                    - _entropy_loss_scale(decay_bet) * ModelUtils.masked_mean(entropy[:, 0], loss_masks)
                 )
             else:
                 policy_loss = value_loss.detach().new_zeros(())
@@ -11528,6 +11572,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         }
         if actor_update:
             update_stats["Losses/Policy Loss"] = policy_stat
+            update_stats["Policy/Entropy"] = entropy_stat.detach() if torch.is_tensor(policy_stat) else entropy_stat.item()
         _poca_record_timing("stats", time.perf_counter() - started)
         return update_stats
 

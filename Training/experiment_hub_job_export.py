@@ -37,7 +37,11 @@ BEES_RAW_FIELDS = ["epoch", "episodes", "duration_sum", "bee_wins", "human_wins"
         "near_miss_sum", "near_miss_samples", "aim_error_sum", "aim_error_samples",
         "aim_within_5_sum", "aim_within_5_samples", "alignment_sum", "alignment_samples",
         "shot_distance_sum", "shot_distance_samples", "first_fire_distance_sum",
-        "first_fire_distance_samples", "first_hit_distance_sum", "first_hit_distance_samples")
+        "first_fire_distance_samples", "first_hit_distance_sum", "first_hit_distance_samples",
+        "intercept_error_sum", "intercept_error_samples", "intercept_within_5_sum",
+        "intercept_within_5_samples", "no_reachable_intercept_sum", "no_reachable_intercept_samples",
+        "known_enemy_aim_change_sum", "known_enemy_aim_change_samples",
+        "nearest_known_enemy_within_range_sum", "nearest_known_enemy_within_range_samples")
 ]
 SUFFIXES = {".json", ".jsonl", ".ndjson", ".csv", ".tsv", ".txt", ".log"}
 DENIED_PARTS = {
@@ -324,7 +328,7 @@ def export(spec: dict, output: Path) -> dict:
     ):
         raise ValueError("Invalid selected job identifiers")
     metrics = spec.get("metrics", [])
-    if not isinstance(metrics, list) or len(metrics) > 256 or any(
+    if not isinstance(metrics, list) or sum(len(name) for name in metrics if isinstance(name, str)) > 65536 or any(
         not isinstance(name, str) or not METRIC.fullmatch(name)
         for name in metrics
     ) or len(set(metrics)) != len(metrics):
