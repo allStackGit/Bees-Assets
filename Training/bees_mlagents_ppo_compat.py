@@ -572,11 +572,19 @@ def _masked_action_log_probs_and_entropy(action_model, actions, dists, masks,
     all_discrete_log_probs = None
 
     if dists.continuous is not None:
-        continuous_log_prob = dists.continuous.log_prob(actions.continuous_tensor)
+        from mlagents.trainers.torch_entities.distributions import GaussianDistInstance, EPSILON
+
+        gaussian = type(dists.continuous) is GaussianDistInstance
+        dist = dists.continuous
+        # For the ordinary Gaussian, the activity mask only needs the
+        # shape/device/dtype of its mean. Delay log-probability evaluation
+        # until the shared variance or fused statistics path is selected.
+        if not gaussian:
+            continuous_log_prob = dist.log_prob(actions.continuous_tensor)
         activity = _build_bees_continuous_activity_mask(
             action_model.action_spec,
             masks,
-            continuous_log_prob,
+            dist.mean if gaussian else continuous_log_prob,
         )
         policy_dimension_mask = getattr(
             _POLICY_DIMENSION_MASK_STATE,
@@ -595,14 +603,30 @@ def _masked_action_log_probs_and_entropy(action_model, actions, dists, masks,
         if activity is None:
             if entropy_coefficients is not None:
                 raise ValueError("Action-group entropy requires valid Bees action masks.")
-            entropies.append(dists.continuous.entropy())
+            if gaussian:
+                continuous_log_prob = dist.log_prob(actions.continuous_tensor)
+            entropies.append(dist.entropy())
         else:
-            continuous_log_prob = continuous_log_prob * activity
-            per_dimension_entropy = 0.5 * torch.log(
-                2 * math.pi * math.e * dists.continuous.std**2
-                + ACTION_ENTROPY_EPSILON
-            )
-            active_entropy = per_dimension_entropy * activity
+            fused = None
+            if gaussian and EPSILON == ACTION_ENTROPY_EPSILON:
+                from bees_poca_fused_losses import gaussian_stats
+                fused = gaussian_stats(dist.mean, dist.std, actions.continuous_tensor,
+                                       activity, EPSILON)
+            if fused is not None:
+                continuous_log_prob, active_entropy = fused
+            else:
+                variance = dist.std**2
+                if gaussian:
+                    # Same epsilon, ordering and Gaussian formula as the
+                    # pinned vendor; reuse variance for both statistics.
+                    continuous_log_prob = (
+                        -((actions.continuous_tensor-dist.mean)**2)/(2*variance+EPSILON)
+                        - torch.log(dist.std+EPSILON) - math.log(math.sqrt(2*math.pi))
+                    )
+                continuous_log_prob = continuous_log_prob * activity
+                active_entropy = (0.5 * torch.log(
+                    2 * math.pi * math.e * variance + ACTION_ENTROPY_EPSILON
+                )) * activity
             if entropy_coefficients is not None:
                 aim_start = BEES_MOVEMENT_CONTINUOUS_ACTIONS
                 comm_start = BEES_CONTINUOUS_ACTIONS - BEES_COMMUNICATION_CONTINUOUS_ACTIONS
@@ -642,11 +666,28 @@ def _masked_action_log_probs_and_entropy(action_model, actions, dists, masks,
                 fire_actions = torch.stack(
                     [action.reshape(-1) for action in actions.discrete_list[:BEES_WEAPON_SLOTS]], dim=1
                 ).long()
-                fire_log_probs = torch.log(fire_probs + ACTION_ENTROPY_EPSILON)
+                special_probs = dists.discrete[-1].probs
+                # One pointwise log/product for all 15 categorical
+                # probabilities. Gather each branch separately so invalid
+                # action IDs retain their original bounds checks.
+                combined_stats = (fire_probs.device.type == "cuda"
+                                  and special_probs.shape == (fire_probs.shape[0], 5)
+                                  and special_probs.dtype == fire_probs.dtype
+                                  and special_probs.device == fire_probs.device)
+                if combined_stats:
+                    probs = torch.cat((fire_probs.flatten(1), special_probs), dim=1)
+                    logs = torch.log(probs + ACTION_ENTROPY_EPSILON)
+                    products = probs * logs
+                    fire_log_probs = logs[:, :10].reshape_as(fire_probs)
+                    special_logs = logs[:, 10:]
+                    fire_entropy = -products[:, :10].reshape_as(fire_probs).sum(dim=2)
+                    special_entropy = -products[:, 10:].sum(dim=1, keepdim=True)
+                else:
+                    fire_log_probs = torch.log(fire_probs + ACTION_ENTROPY_EPSILON)
+                    fire_entropy = -(fire_probs * fire_log_probs).sum(dim=2)
                 selected = fire_log_probs.gather(2, fire_actions.unsqueeze(2)).squeeze(2)
                 discrete_log_probs.extend(selected.unbind(dim=1))
                 all_discrete_log_probs.extend(fire_log_probs.unbind(dim=1))
-                fire_entropy = -(fire_probs * fire_log_probs).sum(dim=2)
                 if (policy_dimension_mask is not None
                         and policy_dimension_mask.shape[0] == fire_entropy.shape[0]
                         and policy_dimension_mask.shape[1]
@@ -659,6 +700,22 @@ def _masked_action_log_probs_and_entropy(action_model, actions, dists, masks,
                 # Keep each branch's contribution and ordering unchanged.
                 entropies.append(fire_entropy)
                 first_branch = BEES_WEAPON_SLOTS
+                if combined_stats:
+                    special_action = actions.discrete_list[-1].reshape(-1, 1).long()
+                    discrete_log_probs.append(special_logs.gather(1, special_action).squeeze(1))
+                    all_discrete_log_probs.append(special_logs)
+                    if (policy_dimension_mask is not None
+                            and policy_dimension_mask.shape[0] == special_entropy.shape[0]
+                            and policy_dimension_mask.shape[1]
+                            >= BEES_CONTINUOUS_ACTIONS + action_model.action_spec.discrete_size):
+                        special_entropy = special_entropy * policy_dimension_mask[
+                            :, BEES_CONTINUOUS_ACTIONS+BEES_WEAPON_SLOTS:
+                               BEES_CONTINUOUS_ACTIONS+BEES_WEAPON_SLOTS+1
+                        ].to(special_entropy.dtype)
+                    if entropy_coefficients is not None:
+                        special_entropy = special_entropy * entropy_coefficients["special_abilities"]
+                    entropies.append(special_entropy)
+                    first_branch = len(BEES_DISCRETE_BRANCHES)
         for branch_index in range(first_branch, min(len(actions.discrete_list), len(dists.discrete))):
             discrete_action = actions.discrete_list[branch_index]
             discrete_dist = dists.discrete[branch_index]
@@ -813,6 +870,13 @@ def _trust_region_policy_loss_with_dimension_mask(
 
     from mlagents.torch_utils import torch
 
+    from bees_poca_fused_losses import policy_loss
+    global_mass = getattr(_POLICY_DIMENSION_MASK_STATE, "global_policy_mass", None)
+    fused = policy_loss(log_probs, old_log_probs, advantages, loss_masks,
+                        dimension_mask, sample_weights, global_mass, epsilon)
+    if fused is not None:
+        return fused
+
     advantage = advantages.unsqueeze(-1)
     r_theta = torch.exp(log_probs - old_log_probs)
     p_opt_a = r_theta * advantage
@@ -824,7 +888,6 @@ def _trust_region_policy_loss_with_dimension_mask(
     weights = valid_steps * valid_dimensions
     if sample_weights is not None and sample_weights.shape[0] == weights.shape[0]:
         weights = weights * sample_weights.to(element_loss.dtype).unsqueeze(-1)
-    global_mass = getattr(_POLICY_DIMENSION_MASK_STATE, "global_policy_mass", None)
     denominator = weights.sum() if global_mass is None else global_mass
     return (element_loss * weights).sum() / torch.clamp(denominator, min=1.0)
 
