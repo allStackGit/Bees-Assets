@@ -10,7 +10,7 @@ const {validateProgress}=require('./experiment_hub_progress');
 const {GAMEPLAY_METRICS}=require('./experiment_hub_bees_gameplay_metrics');
 const {prepare: prepareImmutableRuntime,fileHash}=
     require('./experiment_hub_bees_immutable_runtime');
-const {privateKey,brokerPort,identity}=require('./experiment_hub_bees_wan_identity');
+const {privateKey,brokerPort,identity,MAX_NATIVE_REMOTE_ENVS}=require('./experiment_hub_bees_wan_identity');
 const {unityWorkerTreeSha256,pinnedWorkerRelease}=
     require('./experiment_hub_bees_worker_identity');
 
@@ -204,7 +204,7 @@ function createBeesRolloutAdapter({
                 !UUID.test(String(context.job_id||''))||
                 context.project_id!=='bees_rollout'||
                 !Number.isSafeInteger(parameters.envs)||parameters.envs<1||
-                parameters.envs>64||
+                parameters.envs>MAX_NATIVE_REMOTE_ENVS||
                 !Number.isSafeInteger(context.cpu_quota)||context.cpu_quota<1||
                 parameters.envs>context.cpu_quota||
                 !['cpu','cuda'].includes(parameters.device)||
@@ -219,7 +219,7 @@ function createBeesRolloutAdapter({
                     :context.gpu_pci_address!==undefined||
                         context.gpu_cuda_uuid!==undefined||
                         context.gpu_pci_addresses!==undefined))
-                throw Error('Bees WAN rollout requires one frozen learner, exact CPU or exclusive GPU lease, and 1–64 local environments.');
+                throw Error('Bees WAN rollout requires one frozen learner, exact CPU or exclusive GPU lease, and a valid local environment population.');
             for(const key of ['worker_sha256','worker_payload_sha256',
                 'wan_release_sha256','trainer_sha256','runtime_version',
                 'wan_key_fingerprint'])
@@ -270,7 +270,7 @@ function createBeesRolloutAdapter({
                 // GPU rollout uses a single inference owner; CPU rollout shares
                 // the lease with the Unity simulation population.
                 torch_threads:parameters.device==='cuda'?1:
-                    Math.max(1,Math.min(parameters.envs,Math.floor(context.cpu_quota/2))),
+                    Math.max(1,Math.min(64,parameters.envs,Math.floor(context.cpu_quota/2))),
                 device:parameters.device,
                 expected_gpu_pci:context.gpu_pci_address??null,
                 expected_gpu_cuda_uuid:context.gpu_cuda_uuid??null,

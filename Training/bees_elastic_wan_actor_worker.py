@@ -1,8 +1,8 @@
 """Run one elastic Bees WAN rollout actor.
 
-Each remote machine chooses its own --envs count from 1 through 64. Managed workers present a
+Each remote machine chooses its own --envs count within its reserved capacity. Managed workers present a
 persistent machine key and the central learner assigns an available actor slot automatically; manual
---actor-id remains available only for debugging/nonstandard launches. The learner reserves 64
+--actor-id remains available only for debugging/nonstandard launches. The learner reserves a negotiated range of
 global worker IDs per slot, so changing one machine's environment count never renumbers another
 actor. The actor talks to the WAN broker through the private tailnet forwarding owned by the managed
 remote supervisor; no SSH tunnel is created here.
@@ -150,9 +150,9 @@ class _StartupHealthHeartbeat:
 
     def set_env_count(self, env_count: int) -> None:
         value = int(env_count)
-        if not 1 <= value <= elastic.MAX_ENVS_PER_ACTOR:
+        if not 1 <= value <= elastic.MAX_NATIVE_REMOTE_ENVS:
             raise ValueError(
-                f"startup health env_count must be in 1-{elastic.MAX_ENVS_PER_ACTOR}"
+                f"startup health env_count must be in 1-{elastic.MAX_NATIVE_REMOTE_ENVS}"
             )
         with self._lock:
             self.env_count = value
@@ -518,7 +518,7 @@ def _parser() -> argparse.ArgumentParser:
         "--envs",
         type=int,
         default=32,
-        help="Local Unity environment count for this machine (1-64; default 32).",
+        help="Initial local Unity environment count (default 32).",
     )
     parser.add_argument(
         "--broker-host",
@@ -529,6 +529,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--env", required=True, help="Path to the matching Bees training build.")
     parser.add_argument("--auth-token-file", required=True)
     parser.add_argument("--local-base-port", type=int, default=5005)
+    parser.add_argument("--env-capacity", type=int, default=elastic.MAX_ENVS_PER_ACTOR,
+                        help="Reserved communicator and live resize capacity for one actor.")
     parser.add_argument("--torch-device", default="cpu")
     parser.add_argument("--torch-threads", type=int, default=None,
                         help="PyTorch intra-op CPU threads per actor (1-64).")
@@ -596,7 +598,8 @@ def _elastic_session(
     capacity_envs = session.get("capacity_envs")
     if not isinstance(max_actors, int) or not 1 <= max_actors <= elastic.MAX_BROKER_ACTORS:
         raise RuntimeError("Elastic WAN session has an invalid max_actors value")
-    if max_envs != elastic.MAX_ENVS_PER_ACTOR or stride != elastic.MAX_ENVS_PER_ACTOR:
+    if (type(max_envs) is not int or not elastic.MAX_ENVS_PER_ACTOR <= max_envs <= elastic.MAX_NATIVE_REMOTE_ENVS
+            or type(stride) is not int or stride != max_envs):
         raise RuntimeError("Elastic WAN worker-slot contract is incompatible with this actor helper")
     if not isinstance(worker_base, int) or worker_base < 0:
         raise RuntimeError("Elastic WAN session has an invalid remote_worker_base")
@@ -627,8 +630,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.torch_threads is not None and not 1 <= args.torch_threads <= 64:
         print("error: --torch-threads must be in 1-64", file=sys.stderr)
         return 2
-    if not args.actors <= args.envs <= elastic.MAX_ENVS_PER_ACTOR:
-        print(f"error: --envs must be in {args.actors}-{elastic.MAX_ENVS_PER_ACTOR} for {args.actors} actors", file=sys.stderr)
+    if (not 1 <= args.env_capacity <= elastic.MAX_NATIVE_REMOTE_ENVS
+            or not args.actors <= args.envs <= args.env_capacity
+            or (args.actors > 1 and args.env_capacity != elastic.MAX_ENVS_PER_ACTOR)):
+        print("error: initial environment count must fit the reserved actor capacity", file=sys.stderr)
         return 2
     if not 1 <= args.broker_port <= 65535:
         print("error: --broker-port must be in 1-65535", file=sys.stderr)
@@ -639,7 +644,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not 1 <= args.local_base_port <= 65535:
         print("error: --local-base-port must be in 1-65535", file=sys.stderr)
         return 2
-    if args.local_base_port + args.envs - 1 > 65535:
+    if args.local_base_port + (args.actors * args.env_capacity) - 1 > 65535:
         print("error: local ML-Agents worker ports would exceed 65535", file=sys.stderr)
         return 2
     if (args.reconnect_seconds <= 0 or args.upload_queue <= 0
@@ -734,6 +739,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     actor_id=actor_id,
                     env_count=session_env_count,
                 )
+                if args.env_capacity > raw_session["max_envs_per_actor"]:
+                    raise RuntimeError("Reserved actor capacity exceeds the negotiated learner worker slot.")
                 startup_health.set_ready("session-claimed", actor_id=actor_id)
                 startup_health.set_phase("starting-session")
                 actor_session = elastic_session.ElasticActorSession(
@@ -751,6 +758,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     startup_health=startup_health.set_phase,
                     runtime_progress=startup_health.mark_progress,
                     env_count_changed=startup_health.set_env_count,
+                    max_envs=args.env_capacity,
                 )
                 actor_session.worker_offset = worker_offset
                 actor_session.total_envs = (

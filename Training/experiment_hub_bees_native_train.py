@@ -25,6 +25,7 @@ import uuid
 import yaml
 from tensorboard.backend.event_processing.event_file_loader import EventFileLoader
 from bees_unity_port_reservation import reserve_base_port
+from bees_runtime_capacity import MAX_NATIVE_REMOTE_ENVS
 from bees_unity_worker_runtime import StagedUnityPlayer, clone_or_copy
 from bees_hub_episode_metrics import EpisodeMetrics
 
@@ -1206,6 +1207,7 @@ def main():
             "--bees-wan-min-actors",str(actor_slots),
             "--bees-wan-broker-port",str(broker_port),
             "--bees-wan-auth-token-file",key_file] if broker_enabled else []),
+        *(["--bees-wan-worker-stride",str(MAX_NATIVE_REMOTE_ENVS)] if native_wan else []),
         *(["--bees-zero-local","--bees-threaded",
             "--bees-max-policy-lag",str(job.get("max_policy_lag",1))] if actor_pipeline else []),
         *(["--bees-cpu-inference"] if not actor_pipeline and

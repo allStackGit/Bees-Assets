@@ -8,6 +8,7 @@ const path=require('node:path');
 const SHA=/^[0-9a-f]{64}$/;
 const PORT=/^[1-9][0-9]*$/;
 const PREFIX='bees-native-wan-v1:';
+const MAX_NATIVE_REMOTE_ENVS=512;
 
 function identity(workerSha,trainerSha,runtimeVersion,lineageRoot) {
     for(const [name,value] of Object.entries({
@@ -45,4 +46,4 @@ function brokerPort(value) {
         throw Error('Bees WAN broker/forward port must be 1024–65535.');
     return number;
 }
-module.exports={identity,privateKey,brokerPort,PREFIX};
+module.exports={identity,privateKey,brokerPort,PREFIX,MAX_NATIVE_REMOTE_ENVS};

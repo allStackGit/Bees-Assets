@@ -1715,6 +1715,7 @@ class ActorSession:
         startup_health: Optional[Callable[[str], None]] = None,
         runtime_progress: Optional[Callable[[], None]] = None,
         env_count_changed: Optional[Callable[[int], None]] = None,
+        max_envs: Optional[int] = None,
     ) -> None:
         self.client = client
         self.session = session
@@ -1726,6 +1727,9 @@ class ActorSession:
         self.graphics = graphics
         self.stop = stop
         self.session_id, self.env_count, self.central_run_options = _validate_session(session, actor_id)
+        self.max_envs = max(MAX_LOCAL_UNITY_ENVS, self.env_count) if max_envs is None else max_envs
+        if type(self.max_envs) is not int or not self.env_count <= self.max_envs <= 65536 - local_base_port:
+            raise ValueError("Actor environment capacity exceeds its communicator port range.")
         actor_count = int(session["actor_count"])
         self.total_envs = actor_count * self.env_count
         self.worker_offset = actor_id * self.env_count
@@ -2031,7 +2035,7 @@ class ActorSession:
                 _terminate_detached_actor_unity(
                     self.env_path,
                     self.local_base_port,
-                    reason="session shutdown",
+                    reason="session shutdown", port_count=self.max_envs,
                 )
         if self._watcher is not None:
             self._watcher.join(timeout=2.0)
@@ -2169,7 +2173,7 @@ class ActorSession:
         _terminate_detached_actor_unity(
             self.env_path,
             self.local_base_port,
-            reason="session startup",
+            reason="session startup", port_count=self.max_envs,
         )
         options = self._remote_run_options()
         run_logs_dir = self._run_logs_dir(options)

@@ -4,6 +4,10 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+# Native WAN worker slots and communicator blocks share this upper bound.
+# It is an address-space limit, not a target population or CPU reservation.
+MAX_NATIVE_REMOTE_ENVS = 512
+
 
 def cpu_and_memory():
     """Return usable logical CPU capacity and available memory in bytes.

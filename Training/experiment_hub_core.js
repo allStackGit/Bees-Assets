@@ -21,6 +21,7 @@ const {validateCatalog,supportsDesign}=require('./experiment_hub_design_fields')
 const {validateEnvironmentArgs}=require('./experiment_hub_bees_environment');
 const {SUITES:BEES_EVALUATION_SUITES,validateDefinition:validateBeesEvaluation}=require('./experiment_hub_bees_evaluation');
 const beesTrainerSettings=require('./experiment_hub_bees_hyperparameters');
+const {MAX_NATIVE_REMOTE_ENVS}=require('./experiment_hub_bees_wan_identity');
 const {gameplayMetrics,withoutRaw,withoutGameplay,pooledGameplayMetrics}=require('./experiment_hub_bees_gameplay_metrics');
 const {ObservationArchive}=require('./experiment_hub_observations');
 const {ThroughputHistory}=require('./experiment_hub_throughput');
@@ -7663,11 +7664,11 @@ class ExperimentHub {
                     // environment-slot limit is not a CPU-thread limit:
                     // Unity, inference and transport can all use that lease.
                     const cpus=capacity.cpus;
-                    const envs=Math.min(64,cpus,Math.floor((ram-2048)/perEnv));
+                    const envs=Math.min(MAX_NATIVE_REMOTE_ENVS,cpus,Math.floor((ram-2048)/perEnv));
                     if(envs<1)continue;
                     // Reserve real growth headroom, rather than equating a
                     // Unity environment with a permanently occupied CPU.
-                    const resources={cpus,ram_mb:Math.min(ram,2048+perEnv*Math.min(64,2*cpus)),
+                    const resources={cpus,ram_mb:Math.min(ram,2048+perEnv*Math.min(MAX_NATIVE_REMOTE_ENVS,2*cpus)),
                         gpu_count:device==='cuda'?1:0};
                     const placement=resourcePlacements([machine],snapshot.reservations,resources)[0];
                     if(!placement?.capacity_fits||placement.observed_headroom_block)continue;
@@ -7725,7 +7726,7 @@ class ExperimentHub {
                 !['machine_id','resources','envs','device','auto_envs'].includes(key))||
                 (item.auto_envs!==undefined&&typeof item.auto_envs!=='boolean')||
                 !ID.test(String(item.machine_id||''))||
-                !Number.isSafeInteger(item.envs)||item.envs<1||item.envs>64||
+                !Number.isSafeInteger(item.envs)||item.envs<1||item.envs>MAX_NATIVE_REMOTE_ENVS||
                 !['cpu','cuda'].includes(item.device))||
             new Set(value.actors.map(item=>item.machine_id)).size!==value.actors.length||
             value.actors.some(item=>item.machine_id===value.learner.machine_id))
@@ -9300,7 +9301,7 @@ class ExperimentHub {
                 !UUID.test(String(frozen.lineage_root_id||''))||
                 !Number.isSafeInteger(frozen.slot)||frozen.slot<0||frozen.slot>63||
                 !Number.isSafeInteger(frozen.envs)||frozen.envs<1||
-                frozen.envs>64||frozen.envs>resources.cpus||
+                frozen.envs>MAX_NATIVE_REMOTE_ENVS||frozen.envs>resources.cpus||
                 !['cpu','cuda'].includes(frozen.device)||
                 (frozen.device==='cuda'
                     ?resources.gpu_count!==1||resources.gpu_mode!=='exclusive'

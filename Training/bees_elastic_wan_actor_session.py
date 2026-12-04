@@ -27,6 +27,8 @@ class ElasticActorSession(worker.ActorSession):
     trajectory segmentation, so no environment reset or policy swap is needed.
     """
 
+    max_envs = MAX_DYNAMIC_ENVS
+
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.topology_epoch = -1
@@ -175,9 +177,9 @@ class ElasticActorSession(worker.ActorSession):
             value = int(raw)
         except ValueError as exc:
             raise RuntimeError(f"live worker env target is not an integer: {raw!r}") from exc
-        if not 1 <= value <= MAX_DYNAMIC_ENVS:
+        if not 1 <= value <= self.max_envs:
             raise RuntimeError(
-                f"live worker env target must be in 1-{MAX_DYNAMIC_ENVS}, got {value}"
+                f"live worker env target must be in 1-{self.max_envs}, got {value}"
             )
         return value
 
@@ -428,7 +430,7 @@ class ElasticActorSession(worker.ActorSession):
 
         manager = self.manager
         local_worker_id = len(manager.env_workers)
-        if local_worker_id >= MAX_DYNAMIC_ENVS:
+        if local_worker_id >= self.max_envs:
             return False
 
         previous_count = int(self.env_count)
@@ -969,7 +971,7 @@ class ElasticActorSession(worker.ActorSession):
             # in every single-coordinate direction of an unsuitable start.
             room=int(max(0,min(0.75*limit-used,available-512*1048576))/
                      max(1,used/max(1,desired)))
-            upper=min(MAX_DYNAMIC_ENVS,desired+room)
+            upper=min(self.max_envs,desired+room)
             populations={desired,max(1,upper//2),max(1,3*upper//4),upper}
             cpus=self._effective_actor_cpus
             thread_seeds={max(1,cpus//8),max(1,cpus//4)}
@@ -1101,7 +1103,7 @@ class ElasticActorSession(worker.ActorSession):
         if axis=="cpu_profile":
             upper=len(capacity["cpu_profiles"])-1
         elif axis=="environments":
-            upper=min(MAX_DYNAMIC_ENVS,desired+room)
+            upper=min(self.max_envs,desired+room)
             if vram>=0.90:
                 upper=desired
         elif axis=="inference_threads":
@@ -1112,7 +1114,7 @@ class ElasticActorSession(worker.ActorSession):
             upper=self.upload_workers
         minimum=0 if axis=="gather_window" else 1
         if axis=="cpu_profile":
-            safe_envs=min(MAX_DYNAMIC_ENVS,desired+room)
+            safe_envs=min(self.max_envs,desired+room)
             candidate=next((index for index,(envs,_) in enumerate(capacity["cpu_profiles"])
                             if index not in rates and envs<=safe_envs),None)
         elif capacity["local_pass"]==0:
@@ -1156,7 +1158,7 @@ class ElasticActorSession(worker.ActorSession):
                     self._active_upload_workers)
 
         def target(count, reason):
-            count = max(1, min(MAX_DYNAMIC_ENVS, int(count)))
+            count = max(1, min(self.max_envs, int(count)))
             worker.atomic_write_text(self._env_target_path, str(count) + "\n", encoding="ascii")
             capacity.update(sample=None, completion_seen=None, peak_memory=0, deadline=now+30)
             print(f"[Bees remote capacity] envs={desired}->{count}: {reason}", flush=True)
@@ -1346,7 +1348,7 @@ class ElasticActorSession(worker.ActorSession):
         capacity.update(best_rate=rates[best],global_best=best)
         if axis=="environments":
             capacity["best_count"]=best
-            upper=min(MAX_DYNAMIC_ENVS,desired+room)
+            upper=min(self.max_envs,desired+room)
             if vram>=0.90:
                 upper=desired
         elif axis=="inference_threads":

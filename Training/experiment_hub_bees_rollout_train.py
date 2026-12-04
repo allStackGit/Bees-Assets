@@ -25,6 +25,7 @@ import uuid
 
 from experiment_hub_bees_native_train import require_file, verify_pinned_runtime
 from bees_unity_port_reservation import reserve_base_port
+from bees_runtime_capacity import MAX_NATIVE_REMOTE_ENVS
 from bees_unity_worker_runtime import StagedUnityPlayer
 from bees_hub_episode_metrics import EpisodeMetrics
 
@@ -207,7 +208,7 @@ def inspect_job(filename: Path) -> dict:
     if job["job_id"] == job["learner_job_id"]:
         raise ValueError("A Bees remote actor cannot own the learner job.")
     if Path(job["output_root"]) != filename.parent or (
-        not 1 <= job["envs"] <= 64 or
+        type(job["envs"]) is not int or not 1 <= job["envs"] <= MAX_NATIVE_REMOTE_ENVS or
         not 1 <= job["torch_threads"] <= 64 or
         job["torch_threads"] > job["envs"] or
         type(job["slot"]) is not int or not 0 <= job["slot"] <= 63
@@ -307,7 +308,8 @@ def main(argv=None) -> int:
     # Lock one machine-local communicator port block for the actor lifetime.
     root = Path(job["output_root"])
     adaptive = job.get("auto_envs") is True
-    base_port, port_lock = reserve_base_port(root, job["job_id"], 64 if adaptive else job["envs"])
+    env_capacity = MAX_NATIVE_REMOTE_ENVS if adaptive else job["envs"]
+    base_port, port_lock = reserve_base_port(root, job["job_id"], env_capacity)
     if adaptive:
         target = root / "actor-env-target"
         with target.open("x", encoding="ascii") as stream:
@@ -397,6 +399,7 @@ def main(argv=None) -> int:
         actor_argv = [
             "--actor-key", "hub-" + job["learner_job_id"] + "-" + str(job["slot"]),
             "--envs", str(job["envs"]),
+            "--env-capacity", str(env_capacity),
             "--broker-host", "127.0.0.1",
             "--broker-port", str(job["broker_port"]),
             "--env", str(live_binary),

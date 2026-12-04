@@ -1,8 +1,8 @@
 """Elastic WAN actor/learner support for Bees ML-Agents 1.1.0.
 
 Exeter keeps its ordinary local Unity environments while accepting zero to twelve WAN actor
-machines. Each remote actor independently declares between one and sixty-four local environments.
-Remote worker IDs live in fixed 64-ID slots so actors may join, leave, or change local environment
+machines. Each remote actor independently declares its local environment count.
+Remote worker IDs live in fixed session-negotiated slots so actors may join, leave, or change local environment
 counts without renumbering another machine's trajectories.
 
 The central ML-Agents process remains the only optimizer/checkpoint owner. Remote actors still use
@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from typing import Any, Deque, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import bees_wan_actor_training as base
+from bees_runtime_capacity import MAX_NATIVE_REMOTE_ENVS
 from bees_process_safety import write_managed_health
 from bees_log_categories import log_category
 
@@ -49,6 +50,7 @@ WAN_AUTH_TOKEN_FILE_FLAG = base.WAN_AUTH_TOKEN_FILE_FLAG
 WAN_MAX_QUEUED_BATCHES_FLAG = base.WAN_MAX_QUEUED_BATCHES_FLAG
 WAN_LEASE_SECONDS_FLAG = "--bees-wan-actor-lease-seconds"
 WAN_DIAGNOSTICS_FLAG = "--bees-wan-worker-diagnostics"
+WAN_WORKER_STRIDE_FLAG = "--bees-wan-worker-stride"
 THREADED_FLAG = "--bees-threaded"
 POLICY_LAG_FLAG = "--bees-max-policy-lag"
 DEFAULT_THREADED_MAX_POLICY_LAG = 1
@@ -68,6 +70,11 @@ class ElasticWanOptions:
     max_queued_batches: int = base.DEFAULT_MAX_QUEUED_BATCHES
     actor_lease_seconds: float = DEFAULT_ACTOR_LEASE_SECONDS
     worker_diagnostics: bool = True
+    worker_stride: int = MAX_ENVS_PER_ACTOR
+
+    def __post_init__(self):
+        if type(self.worker_stride) is not int or not MAX_ENVS_PER_ACTOR <= self.worker_stride <= MAX_NATIVE_REMOTE_ENVS:
+            raise ValueError("Invalid elastic WAN worker slot width.")
 
     @property
     def enabled(self) -> bool:
@@ -80,11 +87,11 @@ class ElasticWanOptions:
 
     @property
     def envs_per_actor(self) -> int:
-        return MAX_ENVS_PER_ACTOR
+        return self.worker_stride
 
     @property
     def total_envs(self) -> int:
-        return self.max_actors * MAX_ENVS_PER_ACTOR
+        return self.max_actors * self.worker_stride
 
 
 def _read_value(argv: Sequence[str], index: int, flag: str) -> Tuple[Optional[str], int]:
@@ -241,6 +248,8 @@ def extract_elastic_wan_options(argv: Sequence[str]) -> Tuple[List[str], Elastic
         ),
         (WAN_LEASE_SECONDS_FLAG, "actor_lease_seconds", lambda value: _positive_float(value, WAN_LEASE_SECONDS_FLAG)),
         (WAN_DIAGNOSTICS_FLAG, "worker_diagnostics", lambda value: _boolean(value, WAN_DIAGNOSTICS_FLAG)),
+        (WAN_WORKER_STRIDE_FLAG, "worker_stride", lambda value: _whole_number(
+            value, WAN_WORKER_STRIDE_FLAG, minimum=MAX_ENVS_PER_ACTOR, maximum=MAX_NATIVE_REMOTE_ENVS)),
     )
 
     index = 0
@@ -264,7 +273,7 @@ def extract_elastic_wan_options(argv: Sequence[str]) -> Tuple[List[str], Elastic
         ):
             raise SystemExit(
                 f"{base.WAN_ENVS_PER_ACTOR_FLAG} is obsolete in elastic WAN mode; "
-                "set --envs=1..64 independently on each remote actor."
+                "set --envs independently on each remote actor."
             )
         cleaned.append(argv[index])
         index += 1
@@ -295,11 +304,11 @@ def actor_worker_ids(
         raise ValueError("elastic WAN actor topology is disabled")
     if not isinstance(actor_id, int) or isinstance(actor_id, bool) or not 0 <= actor_id < options.max_actors:
         raise ValueError(f"actor_id must be in [0,{options.max_actors - 1}]")
-    if not isinstance(env_count, int) or isinstance(env_count, bool) or not 1 <= env_count <= MAX_ENVS_PER_ACTOR:
-        raise ValueError(f"env_count must be in [1,{MAX_ENVS_PER_ACTOR}]")
+    if not isinstance(env_count, int) or isinstance(env_count, bool) or not 1 <= env_count <= options.worker_stride:
+        raise ValueError(f"env_count must be in [1,{options.worker_stride}]")
     if not isinstance(remote_worker_base, int) or isinstance(remote_worker_base, bool) or remote_worker_base < 0:
         raise ValueError("remote_worker_base must be a non-negative integer")
-    start = remote_worker_base + actor_id * MAX_ENVS_PER_ACTOR
+    start = remote_worker_base + actor_id * options.worker_stride
     return tuple(range(start, start + env_count))
 
 
@@ -578,13 +587,13 @@ class ElasticWanBroker(base.WanActorBroker):
             "mlagents_version": base.EXPECTED_MLAGENTS_VERSION,
             "session_id": self.session_id,
             "max_actors": self.options.max_actors,
-            "max_envs_per_actor": MAX_ENVS_PER_ACTOR,
+            "max_envs_per_actor": self.options.worker_stride,
             "remote_worker_base": self.remote_worker_base,
-            "worker_stride": MAX_ENVS_PER_ACTOR,
-            "capacity_envs": self.local_envs + self.options.max_actors * MAX_ENVS_PER_ACTOR,
+            "worker_stride": self.options.worker_stride,
+            "capacity_envs": self.local_envs + self.options.total_envs,
             # Legacy compatibility keys for shared actor-side helpers.
             "actor_count": self.options.max_actors,
-            "envs_per_actor": MAX_ENVS_PER_ACTOR,
+            "envs_per_actor": self.options.worker_stride,
             "min_actors": self.options.min_actors,
             "run_id": str(self.run_options.checkpoint_settings.run_id),
             "release_identity": dict(self.release_identity),
@@ -680,8 +689,8 @@ class ElasticWanBroker(base.WanActorBroker):
         if not isinstance(actor_key, str) or not actor_key or len(actor_key) > 128:
             raise ValueError("actor_key must be a non-empty string up to 128 characters")
         env_count = payload.get("env_count")
-        if not isinstance(env_count, int) or isinstance(env_count, bool) or not 1 <= env_count <= MAX_ENVS_PER_ACTOR:
-            raise ValueError(f"actor env_count must be in [1,{MAX_ENVS_PER_ACTOR}]")
+        if not isinstance(env_count, int) or isinstance(env_count, bool) or not 1 <= env_count <= self.options.worker_stride:
+            raise ValueError(f"actor env_count must be in [1,{self.options.worker_stride}]")
         actor_instance_id = payload.get("actor_instance_id")
         if not isinstance(actor_instance_id, str) or not actor_instance_id or len(actor_instance_id) > 128:
             raise ValueError("actor_instance_id must be a non-empty string up to 128 characters")
@@ -730,8 +739,8 @@ class ElasticWanBroker(base.WanActorBroker):
         self._validate_release_identity(payload)
         actor_id = self._validate_actor_id(payload.get("actor_id"))
         env_count = payload.get("env_count")
-        if not isinstance(env_count, int) or isinstance(env_count, bool) or not 1 <= env_count <= MAX_ENVS_PER_ACTOR:
-            raise ValueError(f"actor env_count must be in [1,{MAX_ENVS_PER_ACTOR}]")
+        if not isinstance(env_count, int) or isinstance(env_count, bool) or not 1 <= env_count <= self.options.worker_stride:
+            raise ValueError(f"actor env_count must be in [1,{self.options.worker_stride}]")
         if payload.get("control_epoch") != self.control_epoch:
             raise base.StaleActorStateError(
                 f"actor control epoch {payload.get('control_epoch')!r} != central epoch {self.control_epoch}"
