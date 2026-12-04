@@ -149,7 +149,19 @@ const CAMERA_ACTIONS: [&str; 4] = [
 #[derive(Clone, Default)]
 struct UnityHotkeys {
     codes: BTreeMap<String, Vec<u16>>,
-    chords: BTreeMap<String, Vec<Key>>,
+    chords: BTreeMap<String, UnityChord>,
+    claimed: bool,
+    event_key: Option<Key>,
+    window_was_inactive: bool,
+}
+
+#[derive(Clone, Default)]
+struct UnityChord {
+    keys: Vec<Key>,
+    latched: bool,
+    blocked_until_release: bool,
+    pressed: bool,
+    held_exactly: bool,
 }
 
 fn unity_key(code: u16) -> Option<Key> {
@@ -194,9 +206,9 @@ impl UnityHotkeys {
         for (action, values) in &codes {
             let keys = Self::decode(values).ok_or_else(|| io::Error::new(
                 io::ErrorKind::InvalidData, format!("unsupported Unity hotkey for {action}")))?;
-            chords.insert(action.clone(), keys);
+            chords.insert(action.clone(), UnityChord { keys, ..UnityChord::default() });
         }
-        Ok(Self { codes, chords })
+        Ok(Self { codes, chords, ..Self::default() })
     }
 
     fn decode(codes: &[u16]) -> Option<Vec<Key>> {
@@ -233,41 +245,64 @@ impl UnityHotkeys {
         result
     }
 
+    fn chord(&self, action: &str) -> Option<&UnityChord> {
+        self.chords.get(unity_action(action))
+    }
+
     fn binding(&self, action: &str) -> Option<&[Key]> {
-        self.chords.get(unity_action(action)).map(Vec::as_slice)
+        self.chord(action).map(|chord| chord.keys.as_slice())
     }
 
-    fn exact(keys: &[Key], down: &[Key]) -> bool {
-        !keys.is_empty() && keys.len() == down.len() && keys.iter().all(|key| down.contains(key))
-    }
-
-    fn held(keys: &[Key], window: &Window) -> bool {
-        !keys.is_empty() && keys.iter().all(|&key| window.is_key_down(key)) &&
-            keys.len() == window.get_keys().len()
-    }
-
-    // A chord emits one action when the last required key goes down.
-    // Fixed chord order breaks ties when a frame receives multiple presses.
-    fn event(&self, key: Key, action: &str, window: &Window) -> Option<bool> {
-        self.binding(action).map(|keys| {
-            keys.contains(&key) && Self::held(keys, window) && keys.iter().rev().copied()
-                .find(|key| window.is_key_pressed(*key, KeyRepeat::No)) == Some(key)
-        })
-    }
-
-    fn pressed(&self, action: &str, window: &Window, repeat: KeyRepeat) -> Option<bool> {
-        self.binding(action).map(|keys| keys.iter().any(|&key| window.is_key_pressed(key, repeat)) &&
-            Self::held(keys, window))
-    }
-
-    fn down(&self, action: &str, window: &Window) -> Option<bool> {
-        self.binding(action).map(|keys| Self::held(keys, window))
-    }
-
-    fn claimed(&self, window: &Window) -> bool {
-        if self.chords.is_empty() { return false; }
+    fn sample(&mut self, window: &Window, captured: bool) {
+        self.claimed = false;
+        self.event_key = None;
+        if self.chords.is_empty() { return; }
+        let active = window.is_active();
+        let block = captured || !active || self.window_was_inactive;
+        self.window_was_inactive = !active;
         let down = window.get_keys();
-        self.chords.values().any(|keys| Self::exact(keys, &down))
+        for chord in self.chords.values_mut() {
+            let held_count = chord.keys.iter().filter(|key| down.contains(key)).count();
+            let all_held = held_count != 0 && held_count == chord.keys.len();
+            let exact = all_held && held_count == down.len();
+
+            if held_count == 0 {
+                chord.blocked_until_release = false;
+            } else if block {
+                chord.blocked_until_release = true;
+            }
+            if !all_held || chord.blocked_until_release {
+                chord.latched = false;
+            }
+            self.claimed |= active && exact;
+            chord.held_exactly = exact && !block && !chord.blocked_until_release;
+            chord.pressed = chord.held_exactly && !chord.latched;
+            if chord.pressed {
+                chord.latched = true;
+                // All matching chords have the same key set. A stable
+                // representative lets both clients dispatch release-into-
+                // chord events through their existing keyboard handlers.
+                self.event_key = down.last().copied();
+            }
+        }
+    }
+
+    fn event(&self, key: Key, action: &str) -> Option<bool> {
+        self.pressed(action).map(|pressed| pressed && self.event_key == Some(key))
+    }
+
+    fn pressed(&self, action: &str) -> Option<bool> {
+        self.chord(action).map(|chord| chord.pressed)
+    }
+
+    fn down(&self, action: &str) -> Option<bool> {
+        self.chord(action).map(|chord| chord.held_exactly)
+    }
+
+    // The source releases a weapon gesture when a required key goes up.
+    // Holding an extra key must not release an already active gesture.
+    fn held_action(&self, action: &str) -> Option<bool> {
+        self.chord(action).map(|chord| chord.latched)
     }
 
     fn remove(&mut self, action: &str) {
@@ -685,17 +720,17 @@ impl NativeControls {
     /// Bare WASD pans. Conflicting native bindings retain their saved
     /// letters and have an Alt chord in this camera layout.
     pub(crate) fn base_binding_matches(&self, window: &Window, key: Key) -> bool {
-        !self.unity.claimed(window) && !Self::shift_held(window) && (!self.uses_camera_letter(key) ||
+        !self.unity.claimed && !Self::shift_held(window) && (!self.uses_camera_letter(key) ||
             (Self::alt_held(window) && !Self::control_held(window)))
     }
 
     pub(crate) fn camera_direction(&self, window: &Window) -> Vec2 {
         if !window.is_active() { return Vec2::ZERO; }
-        let use_letters = self.wasd_camera() && !Self::shift_held(window) &&
+        let use_letters = self.wasd_camera() && !self.unity.claimed && !Self::shift_held(window) &&
             !Self::alt_held(window) && !Self::control_held(window);
         let down = |arrow, letter, action| {
-            let native_arrow = window.is_key_down(arrow) && !self.unity.claimed(window);
-            native_arrow || (self.wasd_camera() && self.unity.down(action, window)
+            let native_arrow = window.is_key_down(arrow) && !self.unity.claimed;
+            native_arrow || (self.wasd_camera() && self.unity.down(action)
                 .unwrap_or_else(|| use_letters && window.is_key_down(letter)))
         };
         let axis = |positive, negative| f32::from(u8::from(positive)) - f32::from(u8::from(negative));
@@ -719,14 +754,14 @@ impl NativeControls {
     pub(crate) fn pressed(
         &self, window: &Window, action: &str, repeat: KeyRepeat,
     ) -> bool {
-        self.unity.pressed(action, window, repeat).unwrap_or_else(|| {
+        self.unity.pressed(action).unwrap_or_else(|| {
             let key = self.key(action);
             window.is_key_pressed(key, repeat) && self.base_binding_matches(window, key)
         })
     }
 
     pub(crate) fn down(&self, window: &Window, action: &str) -> bool {
-        self.unity.down(action, window).unwrap_or_else(|| {
+        self.unity.held_action(action).unwrap_or_else(|| {
             let key = self.key(action);
             window.is_key_down(key) && self.base_binding_matches(window, key)
         })
@@ -768,19 +803,19 @@ impl NativeControls {
     /// by the one native Level, not applied to any client-owned weapon.
     pub(crate) fn shooting_for_key(&self, window: &Window, key: Key) -> Option<u8> {
         SHIFTED.iter().enumerate().find_map(|(index, &(action, _))| {
-            let active = self.unity.event(key, action, window).unwrap_or_else(||
+            let active = self.unity.event(key, action).unwrap_or_else(||
                 Self::shift_held(window) && !Self::control_held(window) &&
-                self.keys[DEFAULTS.len() + index] == key && !self.unity.claimed(window));
+                self.keys[DEFAULTS.len() + index] == key && !self.unity.claimed);
             active.then_some((index + 1) as u8)
         })
     }
 
     pub(crate) fn shooting_pressed(&self, window: &Window) -> Option<u8> {
         SHIFTED.iter().enumerate().find_map(|(index, &(action, _))| {
-            let active = self.unity.pressed(action, window, KeyRepeat::No).unwrap_or_else(|| {
+            let active = self.unity.pressed(action).unwrap_or_else(|| {
                 let key = self.keys[DEFAULTS.len() + index];
                 Self::shift_held(window) && !Self::control_held(window) &&
-                    window.is_key_pressed(key, KeyRepeat::No) && !self.unity.claimed(window)
+                    window.is_key_pressed(key, KeyRepeat::No) && !self.unity.claimed
             });
             active.then_some((index + 1) as u8)
         })
@@ -788,19 +823,19 @@ impl NativeControls {
 
     fn native_shifted(&self, window: &Window, key: Key, action: &str) -> bool {
         let start = DEFAULTS.len() + SHIFTED.len();
-        Self::shift_held(window) && !Self::control_held(window) && !self.unity.claimed(window) &&
+        Self::shift_held(window) && !Self::control_held(window) && !self.unity.claimed &&
             TACTICAL_SHIFTED.iter().enumerate().any(|(i, &(label, _))|
                 label.strip_prefix("Tactic: ") == Some(action) && self.keys[start + i] == key)
     }
 
     pub(crate) fn command_for_key(&self, window: &Window, key: Key, action: &str) -> bool {
-        self.unity.event(key, action, window).unwrap_or_else(||
+        self.unity.event(key, action).unwrap_or_else(||
             self.native_shifted(window, key, action) ||
             (self.base_binding_matches(window, key) && self.key(action) == key))
     }
 
     pub(crate) fn command_pressed(&self, window: &Window, action: &str, repeat: KeyRepeat) -> bool {
-        self.unity.pressed(action, window, repeat).unwrap_or_else(|| {
+        self.unity.pressed(action).unwrap_or_else(|| {
             !Self::control_held(window) &&
                 (self.pressed(window, action, repeat) ||
                  window.get_keys_pressed(repeat).into_iter()
@@ -811,26 +846,35 @@ impl NativeControls {
     pub(crate) fn has_native_tactical_chord(&self, window: &Window, key: Key) -> bool {
         let start = DEFAULTS.len() + SHIFTED.len();
         Self::shift_held(window) && !Self::control_held(window) &&
-            self.keys[start..].contains(&key) && !self.unity.claimed(window)
+            self.keys[start..].contains(&key) && !self.unity.claimed
     }
 
-    pub(crate) fn has_source_chord(&self, window: &Window) -> bool {
-        self.unity.claimed(window)
+    pub(crate) fn sample_shortcuts(&mut self, window: &Window, captured: bool) -> bool {
+        self.unity.sample(window, captured);
+        self.unity.claimed
+    }
+
+    pub(crate) fn battle_keys_pressed(&self, window: &Window) -> Vec<Key> {
+        if self.unity.claimed {
+            self.unity.event_key.into_iter().collect()
+        } else {
+            window.get_keys_pressed(KeyRepeat::No)
+        }
     }
 
     pub(crate) fn menu_pressed(&self, window: &Window, allow_escape: bool) -> bool {
         (allow_escape && window.is_key_pressed(Key::Escape, KeyRepeat::No)) ||
-            self.unity.pressed("Open Menu", window, KeyRepeat::No) == Some(true)
+            self.unity.pressed("Open Menu") == Some(true)
     }
 
     pub(crate) fn editing_binding(&self) -> bool {
         self.mode != EditMode::Navigate
     }
 
-    pub(crate) fn squad_number_for_key(&self, window: &Window, key: Key) -> Option<u8> {
-        (0..10).find(|&number| self.unity.event(key, squad_action(number), window)
+    pub(crate) fn squad_number_for_key(&self, key: Key) -> Option<u8> {
+        (0..10).find(|&number| self.unity.event(key, squad_action(number))
             .unwrap_or_else(|| NUMBER_KEYS[usize::from(number)] == key &&
-                !self.unity.claimed(window)))
+                !self.unity.claimed))
     }
 
     fn is_shifted(index:usize)->bool {index>=DEFAULTS.len()}

@@ -940,6 +940,9 @@ impl NativeClient {
         }
         let (window_width, window_height) = self.window.get_size();
         let drawable = window_width > 0 && window_height > 0;
+        let capture_shortcuts = !drawable || self.controls_open || self.save_level_form.is_some() ||
+            self.surrender_confirmation.is_some() || self.fish_tank_offer;
+        let source_shortcut = self.controls.sample_shortcuts(&self.window, capture_shortcuts);
         let resized = drawable && self.renderer.resize(window_width, window_height)?;
         if resized || !drawable {
             // Screen-space gestures belong to the layout on mouse-down.
@@ -1096,7 +1099,6 @@ impl NativeClient {
             self.previous_frame = self.next_step;
             return Ok(NativeClientAction::Wait);
         }
-        let source_shortcut = self.controls.has_source_chord(&self.window);
         let escape_available = !source_shortcut || self.show_controls_help ||
             self.renderer.show_shooting_menu || self.result_controls.is_some() ||
             view.terminal_result.is_some();
@@ -1673,7 +1675,8 @@ impl NativeClient {
                 _ => "Game speed 1x",
             };
         }
-        if !self.show_controls_help && !source_shortcut &&
+        let playback_shortcuts = self.playback || !source_shortcut;
+        if !self.show_controls_help && playback_shortcuts &&
             self.window.is_key_pressed(Key::Space, KeyRepeat::No)
         {
             self.paused = !self.paused;
@@ -1780,11 +1783,11 @@ impl NativeClient {
             self.minimap_toggle_press = false;
             if !self.renderer.show_minimap { self.minimap_dragging = false; }
         }
-        let single_step = self.paused && !self.show_controls_help && !source_shortcut &&
+        let single_step = self.paused && !self.show_controls_help && playback_shortcuts &&
             !self.window.is_key_down(Key::LeftShift) &&
             !self.window.is_key_down(Key::RightShift) &&
             self.window.is_key_pressed(Key::N, KeyRepeat::No);
-        if !self.show_controls_help && !source_shortcut && self.window.is_key_pressed(Key::Tab, KeyRepeat::No) &&
+        if !self.show_controls_help && playback_shortcuts && self.window.is_key_pressed(Key::Tab, KeyRepeat::No) &&
             world_count > 1 && self.held_fire_target.is_none() {
             self.selected_world = (self.selected_world + 1) % world_count;
             self.renderer.set_map_background(
@@ -2149,8 +2152,8 @@ impl NativeClient {
         // original per-side count. Legacy exports retain PgUp/PgDn cycling
         // but do not guess 1-0 hotkey assignments from live roster order.
         if accepts_orders && pointer_active && self.held_fire_target.is_none() {
-            let selected = self.window.get_keys_pressed(KeyRepeat::No).into_iter()
-                .find_map(|key| self.controls.squad_number_for_key(&self.window, key))
+            let selected = self.controls.battle_keys_pressed(&self.window).into_iter()
+                .find_map(|key| self.controls.squad_number_for_key(key))
                 .and_then(|number|
                 self.renderer.selection.select_source_number(&view, number)
             );

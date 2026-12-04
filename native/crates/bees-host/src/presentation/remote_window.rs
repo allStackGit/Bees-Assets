@@ -4275,7 +4275,8 @@ pub fn connect_remote_with_trust(
         let elapsed=now.duration_since(previous_frame).as_secs_f32().min(0.1);
         previous_frame=now;
         let menu_action_consumed=show_battle_menu;
-        let source_shortcut = controls.has_source_chord(&window);
+        let source_shortcut =
+            controls.sample_shortcuts(&window, controls_open || surrender_confirmation.is_some());
         let mut menu_surrender_requested=false;
         // Shift+F5 opens portable settings without sending player input.
         // The existing help modal suspends commands but not network reads.
@@ -5178,7 +5179,19 @@ pub fn connect_remote_with_trust(
         if !show_controls_help && surrender_confirmation.is_none() {
         if let Some(mut cam)=camera {
             let authored_zoom=peer.state.as_ref().and_then(camera_zoom_limits);
-            let keys=window.get_keys_pressed(KeyRepeat::No);
+            let keys = if shooting_menu {
+                if !window.is_key_pressed(Key::Enter, KeyRepeat::No) &&
+                    controls.pressed(&window, "Shooting Priority", KeyRepeat::No)
+                {
+                    shooting_menu = false;
+                    shooting_press = None;
+                    Vec::new()
+                } else {
+                    window.get_keys_pressed(KeyRepeat::No)
+                }
+            } else {
+                controls.battle_keys_pressed(&window)
+            };
             let shift=window.is_key_down(Key::LeftShift)||
                 window.is_key_down(Key::RightShift);
             let control=window.is_key_down(Key::LeftCtrl)||
@@ -5207,8 +5220,7 @@ pub fn connect_remote_with_trust(
                             },
                             Err(error)=>peer.notice=error.to_string(),
                         }
-                    } else if key==Key::Backspace ||
-                        controls.command_for_key(&window, key, "Shooting Priority") {
+                    } else if key==Key::Backspace {
                         shooting_menu=false;shooting_press=None;
                     }
                     continue;
@@ -5232,7 +5244,7 @@ pub fn connect_remote_with_trust(
                 // The unmodified I key is a display toggle, not a squad
                 // command; Shift+I remains the Circle tactical shortcut.
                 if controls.command_for_key(&window, key, "Mini Map") { continue; }
-                let numbered = controls.squad_number_for_key(&window, key);
+                let numbered = controls.squad_number_for_key(key);
                 let cycle = !source_shortcut && (key == Key::Tab ||
                     (!shift && matches!(key, Key::PageUp | Key::PageDown)));
                 if numbered.is_some() || cycle {
