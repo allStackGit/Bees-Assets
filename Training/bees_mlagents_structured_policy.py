@@ -673,6 +673,10 @@ class _MaskedAttentionPool(nn.Module):
 
         q = self.query(query) if projected_query is None else projected_query
         k = self.key(entities)
+        if _PACKED_ATTENTION_TRITON and not padded and segments is not None:
+            # A slice of the combined query projection is strided; preserve
+            # eligibility for the existing fused packed attention kernel.
+            q = q.contiguous()
         if (
             _PACKED_ATTENTION_TRITON
             and not padded
