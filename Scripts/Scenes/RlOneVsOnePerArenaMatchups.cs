@@ -15,6 +15,8 @@ internal static class RlOneVsOnePerArenaMatchups
 {
     private static readonly Dictionary<Level, RlOneVsOneAdversarialMatchupSelector> Selectors =
         new Dictionary<Level, RlOneVsOneAdversarialMatchupSelector>();
+    private static readonly Dictionary<(Level, int), RlOneVsOneAdversarialMatchupSelector> CurriculumSelectors =
+        new Dictionary<(Level, int), RlOneVsOneAdversarialMatchupSelector>();
     private static readonly HashSet<Level> PlayerDerivedPressureLevels = new HashSet<Level>();
     private static readonly HashSet<Level> PreparedEpisodes = new HashSet<Level>();
 
@@ -27,6 +29,7 @@ internal static class RlOneVsOnePerArenaMatchups
     private static void ResetForSceneLoad()
     {
         Selectors.Clear();
+        CurriculumSelectors.Clear();
         PlayerDerivedPressureLevels.Clear();
         PreparedEpisodes.Clear();
     }
@@ -77,6 +80,25 @@ internal static class RlOneVsOnePerArenaMatchups
         if (level == null)
         {
             throw new ArgumentNullException(nameof(level));
+        }
+
+        if (RlOneVsOneTrainingBootstrap.HasCurriculum)
+        {
+            int scenario = RlOneVsOneTrainingBootstrap.CurriculumScenario;
+            var key = (level, scenario);
+            if (!CurriculumSelectors.TryGetValue(key, out RlOneVsOneAdversarialMatchupSelector curriculumSelector))
+            {
+                int seed = RlOneVsOneScenarioSeed.Derive(
+                    RlOneVsOneScenarioSeed.Create(level, RlOneVsOneScenarioSeed.MatchupStreamSalt),
+                    scenario, RlOneVsOneScenarioSeed.MatchupStreamSalt);
+                curriculumSelector = new RlOneVsOneAdversarialMatchupSelector(
+                    RlOneVsOneTrainingBootstrap.CurrentOptions,
+                    seed, Array.Empty<RlPlayerDerivedAdversarialScenario>());
+                CurriculumSelectors.Add(key, curriculumSelector);
+            }
+            // Keep the active selector available to existing episode-end accounting.
+            Selectors[level] = curriculumSelector;
+            return curriculumSelector;
         }
 
         if (!Selectors.TryGetValue(level, out RlOneVsOneAdversarialMatchupSelector selector))
@@ -130,6 +152,7 @@ internal static class RlOneVsOnePerArenaMatchups
     internal static void ResetForTests()
     {
         Selectors.Clear();
+        CurriculumSelectors.Clear();
         PlayerDerivedPressureLevels.Clear();
         PreparedEpisodes.Clear();
         RlPlayerDerivedPressureTelemetry.ResetForTests();

@@ -73,7 +73,8 @@ internal static class RlOneVsOneArenaMapSizeState
             }
             else
             {
-                RlOneVsOneTrainingOptions options = Options;
+                RlOneVsOneTrainingOptions options = RlOneVsOneTrainingBootstrap.HasCurriculum
+                    ? RlOneVsOneTrainingBootstrap.CurrentOptions : Options;
                 // A sampled pair may need more room than either ship alone. Rejecting
                 // that episode prevents Unity reset from completing and leaves the
                 // remote rollout actor stuck waiting for its first environment step.

@@ -76,13 +76,15 @@ namespace Assets.Scripts.Levels
         {
             StartTime = Time.realtimeSinceStartup;
             bool isDedicatedRlTraining = global::RlOneVsOneTrainingBootstrap.IsActiveFor(Stage);
+            bool curriculumChanged = isDedicatedRlTraining &&
+                global::RlOneVsOneTrainingBootstrap.PrepareCurriculumEpisode(Stage);
             // A headless obstacle-free RL arena keeps the same map prefab, parent and
             // authored borders across episodes. Reuse its active instance instead of
             // releasing/reacquiring it (which toggles every map child). Only do this
             // when there are no generated obstacles, asteroids or randomized maps.
             // Ship/projectile cleanup, matchup preparation, map geometry resizing and
             // physics synchronization must still run on every episode.
-            bool reuseTrainingMap = isDedicatedRlTraining &&
+            bool reuseTrainingMap = isDedicatedRlTraining && !curriculumChanged &&
                 !Stage.IsRendering &&
                 !Stage.HasRandomizedOptions &&
                 !global::RlOneVsOneTrainingBootstrap.CurrentStaticObstaclesEnabled &&

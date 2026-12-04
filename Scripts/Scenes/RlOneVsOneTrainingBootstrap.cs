@@ -6,6 +6,7 @@ using Assets.Scripts.UIComponents;
 using Assets.Scripts.UI_Components;
 using System;
 using System.Collections.Generic;
+using Unity.MLAgents;
 using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.SceneManagement;
@@ -40,6 +41,140 @@ internal static class RlOneVsOneTrainingBootstrap
     internal const ConfigData.ShipTypes HumanShipType = ConfigData.ShipTypes.Gunship;
 
     private static RlOneVsOneTrainingOptions _runtimeOptions;
+
+    internal const string CurriculumStageParameter = "bees_curriculum_stage";
+    private const string CurriculumArgument = "--bees-curriculum-json=";
+
+    [Serializable]
+    private sealed class CurriculumStage
+    {
+        public string[] environment_args;
+        public int[] replay_stages;
+        public float replay_fraction;
+    }
+
+    [Serializable]
+    private sealed class CurriculumDefinition
+    {
+        public int seed;
+        public int initial_stage;
+        public CurriculumStage[] stages;
+    }
+
+    private static CurriculumDefinition _curriculum;
+    private static RlOneVsOneTrainingOptions[] _curriculumOptions;
+    private static System.Random _curriculumRandom;
+    private static int _curriculumScenario;
+
+    internal static bool HasCurriculum => _curriculum != null;
+    internal static int CurriculumScenario => _curriculumScenario;
+    internal static RlOneVsOneTrainingOptions CurrentOptions => RuntimeOptions;
+
+    [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+    private static void ResetTrainingOptions()
+    {
+        _runtimeOptions = null;
+        _curriculum = null;
+        _curriculumOptions = null;
+        _curriculumRandom = null;
+        _curriculumScenario = 0;
+    }
+
+    private static void LoadCurriculum()
+    {
+        if (_curriculum != null)
+        {
+            return;
+        }
+        string[] args = Environment.GetCommandLineArgs();
+        string encoded = Array.Find(args, arg => arg.StartsWith(CurriculumArgument, StringComparison.Ordinal));
+        if (encoded == null)
+        {
+            return;
+        }
+        if (RlOneVsOneMultiArenaBootstrap.ReadRequestedArenaCount(args) != 1)
+        {
+            throw new ArgumentException("Curriculum sampling requires one arena per Unity process.");
+        }
+        CurriculumDefinition plan = JsonUtility.FromJson<CurriculumDefinition>(
+            encoded.Substring(CurriculumArgument.Length));
+        if (plan == null || plan.stages == null || plan.stages.Length < 1 ||
+            plan.stages.Length > 64 || plan.initial_stage < 1 || plan.initial_stage > plan.stages.Length ||
+            plan.seed < 0)
+        {
+            throw new ArgumentException("Invalid frozen Bees curriculum.");
+        }
+        // Native Hub environment options are complete --rl-* flag/value tokens.
+        // Preserve non-environment runtime flags, especially hybrid self-play.
+        var common = new List<string>();
+        foreach (string arg in args)
+        {
+            if (!arg.StartsWith("--rl-", StringComparison.OrdinalIgnoreCase) &&
+                !arg.StartsWith(CurriculumArgument, StringComparison.Ordinal))
+            {
+                common.Add(arg);
+            }
+        }
+        var options = new RlOneVsOneTrainingOptions[plan.stages.Length];
+        for (int i = 0; i < plan.stages.Length; i++)
+        {
+            CurriculumStage stage = plan.stages[i];
+            if (stage == null || stage.environment_args == null || stage.replay_stages == null ||
+                float.IsNaN(stage.replay_fraction) || stage.replay_fraction < 0f || stage.replay_fraction >= 1f ||
+                (stage.replay_fraction > 0f && stage.replay_stages.Length == 0))
+            {
+                throw new ArgumentException("Invalid frozen Bees curriculum stage " + (i + 1));
+            }
+            var earlier = new HashSet<int>();
+            foreach (int previous in stage.replay_stages)
+            {
+                if (previous < 1 || previous > i || !earlier.Add(previous))
+                {
+                    throw new ArgumentException("Invalid earlier Bees curriculum stage.");
+                }
+            }
+            var stageArgs = new List<string>(common);
+            stageArgs.AddRange(stage.environment_args);
+            options[i] = RlOneVsOneTrainingOptions.Parse(stageArgs.ToArray());
+        }
+        _curriculumOptions = options;
+        _curriculum = plan;
+        _curriculumScenario = plan.initial_stage;
+        _runtimeOptions = options[_curriculumScenario - 1];
+        _curriculumRandom = new System.Random(RlOneVsOneScenarioSeed.DeriveProcessRoot(plan.seed, args));
+    }
+
+    // SetupLevel is called after the previous battle has terminated and before
+    // a new map, fleet, timeout or any ship observations are initialized.
+    internal static bool PrepareCurriculumEpisode(Stage stage)
+    {
+        if (_curriculum == null)
+        {
+            return false;
+        }
+        float requested = Academy.Instance.EnvironmentParameters.GetWithDefault(
+            CurriculumStageParameter, _curriculum.initial_stage);
+        int current = Mathf.RoundToInt(requested);
+        if (requested != current || current < 1 || current > _curriculum.stages.Length)
+        {
+            throw new InvalidOperationException("Invalid learner-owned Bees curriculum stage.");
+        }
+        CurriculumStage definition = _curriculum.stages[current - 1];
+        int selected = current;
+        if (definition.replay_stages.Length > 0 &&
+            _curriculumRandom.NextDouble() < definition.replay_fraction)
+        {
+            selected = definition.replay_stages[_curriculumRandom.Next(definition.replay_stages.Length)];
+        }
+        bool changed = selected != _curriculumScenario;
+        _curriculumScenario = selected;
+        _runtimeOptions = _curriculumOptions[selected - 1];
+        stage.TimeoutTime = _runtimeOptions.EpisodeTimeoutSeconds;
+        stage.OverrideBeeShipTypes = new List<ConfigData.ShipTypes>(_runtimeOptions.BeeShipTypes);
+        stage.OverrideHumanShipTypes = new List<ConfigData.ShipTypes>(_runtimeOptions.HumanShipTypes);
+        return changed;
+    }
+
 
     private static bool ValidationOnlyRequested
     {
@@ -346,6 +481,7 @@ internal static class RlOneVsOneTrainingBootstrap
 
         try
         {
+            LoadCurriculum();
             if (ValidationOnlyRequested)
             {
                 RlOneVsOneTrainingOptions options = RuntimeOptions;
