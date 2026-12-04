@@ -322,6 +322,7 @@ def run_local_inference_owner(directory: Path) -> int:
     from multiprocessing.connection import Listener
     from mlagents.torch_utils import torch, set_torch_config
     from bees_hub_live_metrics import try_overflow_gpu
+    from bees_mlagents_structured_policy import packed_gpu_inference
 
     torch.set_num_threads(1)
     if torch.get_num_interop_threads() != 1:
@@ -692,7 +693,7 @@ def run_local_inference_owner(directory: Path) -> int:
                         combined = _merge_local_decisions(group, policy.behavior_spec.action_spec)
                         ids = [agent for _, local_ids, _ in group for agent in local_ids]
                         started = time.perf_counter()
-                        with torch.inference_mode():
+                        with torch.inference_mode(), packed_gpu_inference(policy, combined.obs):
                             if getattr(policy, "bees_batch_inference_safe", False):
                                 info = policy.get_action(combined, 0)
                                 output = {**info.outputs, "action": info.action, "env_action": info.env_action}
