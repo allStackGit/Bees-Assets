@@ -73,12 +73,16 @@ class LocalInferencePool:
         control = os.environ.get("BEES_LOCAL_INFERENCE_ROUTE")
         self.control = Path(control) if control else None
         self.index = int(os.environ.get("BEES_LOCAL_INFERENCE_COLLECTOR_INDEX", "0"))
+        self.collector_count = int(os.environ.get("BEES_LOCAL_INFERENCE_COLLECTOR_COUNT", "1"))
+        if self.secondary is not None and not 0<=self.index<self.collector_count:
+            raise RuntimeError("Invalid shared inference collector population.")
+        self.route_position = self.index
+        self.route_slots = 0
         self.routes = {}
         self.primary_only = set()
         self.secondary_keys = {}
         self.retry_secondary = {}
         self.next_read = 0.0
-        self.enabled = False
 
     def _eligible(self):
         if self.secondary is None or self.control is None:
@@ -87,14 +91,22 @@ class LocalInferencePool:
         if now >= self.next_read:
             self.next_read = now + 0.25
             try:
-                self.enabled = self.index < int(self.control.read_text().strip())
+                count = int(self.control.read_text().strip())
+                self.route_slots = count if 0<=count<=self.collector_count else 0
             except (OSError, ValueError):
-                self.enabled = False
-            if not self.enabled and self.secondary_keys:
+                self.route_slots = 0
+            if not self.route_slots and self.secondary_keys:
                 for behavior in list(self.secondary_keys):
                     self.secondary.request("unregister", behavior)
                 self.secondary_keys.clear()
-        return self.enabled
+        # Allocate a fraction of arriving requests, not a permanent subset
+        # of collectors. Faster simulations naturally receive more turns.
+        # The destination still admits only immediately available GPU work.
+        self.route_position += self.route_slots
+        if self.route_position >= self.collector_count:
+            self.route_position -= self.collector_count
+            return True
+        return False
 
     def request(self, *message):
         command = message[0]
