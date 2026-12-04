@@ -45,6 +45,7 @@ DEFAULT_LOCAL_UPLOAD_QUEUE = 8
 DEFAULT_UPLOAD_WORKERS = 1 if os.name == "nt" else 2
 MAX_COALESCED_UPLOAD_BATCHES = 8
 MAX_COALESCED_UPLOAD_STEPS = 2048
+READY_GATHER_MICROSECONDS = (0,100,250,500,1000,2000,4000)
 DEFAULT_STATE_WAIT_SECONDS = 20.0
 MAX_TRAJECTORIES_PER_UPLOAD = 256
 MAX_UNITY_SEED = (1 << 31) - 1
@@ -1748,6 +1749,8 @@ class ActorSession:
         self._actual_inference_threads = None
         self._requested_inference_threads = None
         self._effective_actor_cpus = None
+        self._requested_gather_index = 0
+        self._actual_gather_index = 0
         self._upload_queue: queue.Queue = queue.Queue(maxsize=upload_queue_size)
         self._upload_stop = threading.Event()
         # Count queued AND in-flight requests. An empty queue alone does not
@@ -1961,6 +1964,7 @@ class ActorSession:
                 "active_upload_workers": self._active_upload_workers,
                 "inference_threads": self._actual_inference_threads,
                 "effective_actor_cpus": self._effective_actor_cpus,
+                "inference_gather_microseconds": READY_GATHER_MICROSECONDS[self._actual_gather_index],
                 "worker_diagnostics_enabled": self._rollout_profiler.enabled,
                 "prefetched_policy_activations_total": self._prefetched_policy_count,
                 "accepted_upload_requests_total": getattr(self, "_accepted_upload_requests_total", 0),
@@ -2855,6 +2859,10 @@ class ActorSession:
             from mlagents.torch_utils import torch
             torch.set_num_threads(target)
             self._actual_inference_threads=torch.get_num_threads()
+        gather=self._requested_gather_index
+        if gather!=self._actual_gather_index:
+            self.manager._bees_ready_gather_seconds=READY_GATHER_MICROSECONDS[gather]/1e6
+            self._actual_gather_index=gather
 
     def _allow_early_dispatch(self):
         return True
