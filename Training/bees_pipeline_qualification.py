@@ -839,6 +839,10 @@ def adaptive_lifecycle(job, seconds):
         last_report = 0.0
         launched = time.monotonic()
         failure = None
+        window_complete = False
+        first_broker = last_broker = None
+        first_inference = {}
+        last_inference = {}
 
         def read(name):
             try:
@@ -926,6 +930,17 @@ def adaptive_lifecycle(job, seconds):
                     routes.add(route)
                 except (OSError, ValueError):
                     pass
+                if first_update_at is not None:
+                    broker = read("wan-status.json")
+                    if broker and broker.get("job_id")==identity and "policy_epoch" in broker:
+                        if first_broker is None:
+                            first_broker = broker
+                        last_broker = broker
+                    for name in ("inference-live.json","overflow-inference-live.json"):
+                        inference = read(name)
+                        if inference and inference.get("job_id")==identity:
+                            first_inference.setdefault(name,inference)
+                            last_inference[name] = inference
                 if first_update_at is not None and now-last_report>=30:
                     print(json.dumps({"component":"adaptive_lifecycle_sample",
                         "seconds_since_first_update":now-first_update_at,
@@ -938,6 +953,7 @@ def adaptive_lifecycle(job, seconds):
                 if first_update_at is None and now-launched>900:
                     raise RuntimeError("No completed PPO update within the qualification startup window.")
                 if first_update_at is not None and now-first_update_at>=seconds:
+                    window_complete = True
                     break
                 time.sleep(1)
         except BaseException as exc:
@@ -956,6 +972,26 @@ def adaptive_lifecycle(job, seconds):
         elapsed = last_ppo["sampled_monotonic"]-first_ppo["sampled_monotonic"]
         resources = summarize_resources(samples)
         observed_seconds = samples[-1]["monotonic"]-samples[0]["monotonic"]
+        broker_deltas = {}
+        if first_broker is not None and last_broker is not None:
+            broker_deltas = {key:last_broker[key]-first_broker[key] for key in (
+                "policy_epoch","policy_cycle","topology_epoch",
+                "accepted_learning_and_other_steps_total","accepted_stale_steps_total",
+                "consumed_stale_steps_total","discarded_stale_steps_total",
+                "ppo_delivered_steps_total","broker_backpressure_total",
+            )}
+        inference_deltas = {}
+        for name,first in first_inference.items():
+            last = last_inference[name]
+            delta = {key:last[key]-first[key] for key in (
+                "batches","agents","requests","forward_seconds","policy_loads","refusals",
+            )}
+            delta["agents_per_batch"] = delta["agents"]/delta["batches"] if delta["batches"] else None
+            delta["requests_per_batch"] = delta["requests"]/delta["batches"] if delta["batches"] else None
+            inference_deltas[name] = delta
+        expected = scratch["expected_gpu_pci"] if scratch["device"]=="cuda" else []
+        expected = expected if isinstance(expected,list) else [expected]
+        gpu_telemetry_complete = set(expected)==set(resources.get("gpus",{}))
         report = {"component":"adaptive_lifecycle_result",
             "runtime_version":scratch["runtime_version"],
             "observed_seconds":observed_seconds,
@@ -966,14 +1002,18 @@ def adaptive_lifecycle(job, seconds):
             "gpu_routes_seen":sorted(routes),
             "actor_restarts":actor_restarts, "resources":resources,
             "disposable_lineage":True, "policy_promoted":False,
-            "full_requested_window":observed_seconds>=seconds,
+            "full_requested_window":window_complete,
             "sufficient_completed_work":updates>=2 and minibatches>0 and elapsed>=120,
+            "policy_publication_observed":broker_deltas.get("policy_epoch",0)>0,
+            "broker_deltas":broker_deltas, "inference_deltas":inference_deltas,
+            "gpu_telemetry_complete":gpu_telemetry_complete,
             "population_change_observed":len(stable_populations)>1,
             "gpu_route_change_observed":len(routes)>1}
         print(json.dumps(report), flush=True)
         if (actor_restarts or not report["sufficient_completed_work"] or
-                not report["full_requested_window"]):
-            raise RuntimeError("Adaptive qualification did not establish sustained optimizer progress.")
+                not report["full_requested_window"] or not report["policy_publication_observed"]
+                or not gpu_telemetry_complete):
+            raise RuntimeError("Adaptive qualification lacks sustained optimizer, publication or resource evidence.")
         # A successful run is evidence, not proof of a global throughput maximum.
         return report
 
