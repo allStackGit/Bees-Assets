@@ -656,6 +656,14 @@ class EventProgress:
                     if measured is None or measured["value"]<0:
                         raise ValueError("Invalid WAN broker measurement: "+source)
                     metrics[name]=measured
+                for source in ("policy_epoch","policy_cycle","topology_epoch",
+                               "accepted_learning_and_other_steps_total","accepted_stale_steps_total",
+                               "consumed_stale_steps_total","discarded_stale_steps_total",
+                               "ppo_delivered_steps_total","pending_remote_experiences",
+                               "pending_remote_experience_limit","broker_backpressure_total"):
+                    value=snapshot.get(source)
+                    if type(value) is int and 0<=value<=1e12:
+                        metrics["wan_"+source]={"value":value,"unit":"count"}
         # Export original source measurements; each collector's window
         # remains distinct, so the Hub need not infer bottlenecks from GPU busy.
         for filename,prefix in (("inference-live","shared_inference"),
@@ -668,6 +676,9 @@ class EventProgress:
                     ("batches","count"),("requests","count"),("agents","count"),
                     ("forward_seconds","seconds"),("policy_loads","count"),
                     ("active_policy_versions","count"),("clients","count"),("refusals","count"),
+                    ("snapshot_fetches","count"),("snapshot_reuses","count"),
+                    ("model_reuses","count"),("snapshot_fetch_seconds","seconds"),
+                    ("spare_models","count"),
                 ):
                     value=inference.get(source)
                     if type(value) in (int,float) and 0<=value<=1e12 and (unit!="count" or type(value) is int):
@@ -1338,7 +1349,8 @@ def main():
                     "direction":1,"start_count":None,"planned_targets":None,
                     "transition_started":None,"transition_seconds":0.0,
                     "measured_route":0,"trial_started":None,
-                    "rates":{},"reason":None,"external_topology":None}
+                    "rates":{},"reason":None,"external_topology":None,
+                    "telemetry_lost_at":None,"telemetry_retry_at":0.0}
     stopped=False
     target_stop_sha=None
     ignore_stop_marker=False
@@ -1531,11 +1543,23 @@ def main():
             for index in range(collectors):
                 report=root/f"collector-{index}-throughput.json"
                 if time.time()-report.stat().st_mtime>30:
-                    return
+                    raise ValueError("stale collector telemetry")
                 samples.append(json.loads(report.read_text()))
             ppo=progress._live_sample("ppo-live")
         except (OSError,ValueError,KeyError,StopIteration,ZeroDivisionError,RuntimeError):
+            if state["telemetry_lost_at"] is None:
+                state["telemetry_lost_at"]=now
+            if now-state["telemetry_lost_at"]>=120:
+                # Missing evidence cannot hold a distributed trial indefinitely.
+                # Do not issue further resize commands until telemetry returns.
+                state.update(baseline=None,settled=False,
+                             telemetry_retry_at=now+60,reason="resource/collector telemetry unavailable")
+                release_capacity_trial()
             return
+        if state["telemetry_lost_at"] is not None:
+            state.update(telemetry_lost_at=None,telemetry_retry_at=0.0,
+                         baseline=None,settled=False,best_rate=None,best_count=None,
+                         rates={},direction=1,trial_started=None,deadline=now+30,reason=None)
         count=sum(targets)
         vram_ratio=leased_vram_ratio(leased_pcis)
         if vram_ratio is None:
@@ -1858,7 +1882,7 @@ def main():
         # owns the trial. A RAM contraction invalidates a GPU comparison.
         if adaptive_state["settled"] and adaptive_state["planned_targets"] is None:
             adapt_environments(safety_only=True)
-            if adaptive_state["planned_targets"] is not None:
+            if adaptive_state["planned_targets"] is not None or not adaptive_state["settled"]:
                 gpu_trial.update(settled=True,best_count=gpu_trial["count"],
                     best_rate=None,best_cost=None,rates={},sample=None,
                     retry_at=0.0,population=None,reason="population safety contraction")
@@ -1880,6 +1904,10 @@ def main():
                 and adaptive_state["measured_route"]==gpu_trial["best_count"]):
             if now>=max(adaptive_state["deadline"],gpu_trial["deadline"]):
                 release_capacity_trial()
+            return
+        if now<adaptive_state["telemetry_retry_at"]:
+            # Try to recover the sensors without claiming the shared lock.
+            adapt_environments(safety_only=True)
             return
         if not acquire_capacity_trial():
             return
