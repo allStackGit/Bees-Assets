@@ -109,6 +109,37 @@ def source_capture_path(base: Path, reference: dict) -> Path:
     return source
 
 
+def validate_original_campaign_sources(configuration: dict, base: Path) -> None:
+    """Reject wrong or reordered original missions before native authoring work."""
+    catalog_path = Path(__file__).resolve().parents[2] / "Scripts/Levels/CampaignMissionCatalog.cs"
+    definitions = [
+        (int(index), name, int(map_index))
+        for index, name, map_index in re.findall(
+            r'new MissionDefinition\(\s*(\d+)\s*,\s*"([^"]+)"\s*,\s*(\d+)',
+            catalog_path.read_text(encoding="utf-8"),
+        )
+    ]
+    if (len(definitions) != 12 or
+            [index for index, _, _ in definitions] != list(range(12)) or
+            len(configuration["missions"]) != len(definitions)):
+        raise ValueError("original CampaignMissionCatalog no longer matches the twelve-mission authoring contract")
+    for mission, (mission_id, name, map_index) in zip(configuration["missions"], definitions):
+        source = (base / mission["source"]).resolve(strict=True) if "source" in mission else \
+            source_capture_path(base, mission["source_capture"])
+        snapshot = json.loads(source.read_text(encoding="utf-8"))
+        context = snapshot.get("targeting_context") if isinstance(snapshot, dict) else None
+        if (not isinstance(snapshot, dict) or
+                snapshot.get("source_level_options_id") != mission_id or
+                snapshot.get("source_level_options_name") != name or
+                snapshot.get("source_level_map_index") != map_index or
+                not isinstance(context, dict) or context.get("user_side") != 2 or
+                context.get("has_player") is not True):
+            raise ValueError(
+                f"source campaign Level {mission_id} is not the original Human-side "
+                f"mission {name!r} on map {map_index}"
+            )
+
+
 def frozen_stock_freeplay(
     base: Path, stock: dict, collision_matrix: Path,
 ) -> tuple[dict, dict[Path, str]]:
@@ -189,6 +220,8 @@ def author_collection(source_manifest: Path, destination: Path,
             "atomic original campaign requires all twelve persisted source missions"
         )
     base = source_manifest.parent
+    if original_campaign_options is not None:
+        validate_original_campaign_sources(configuration, base)
     absolute = lambda name: (base / name).resolve(strict=True)
     collision_matrix = absolute(configuration["physics_matrix"])
     collision_matrix_sha = file_sha256(collision_matrix)
