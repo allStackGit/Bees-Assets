@@ -762,16 +762,22 @@ impl ActiveCommandCheckpoint {
         );
         let malformed_attack_members =
             self.circle.as_ref().is_some_and(|run|
+                !run.valid_recovery() ||
                 !checkpoint_members_match(&run.members, &self.member_ids, true)) ||
             self.swipe.as_ref().is_some_and(|run|
+                !run.valid_recovery(kind) ||
                 !checkpoint_members_match(&run.members, &self.member_ids, true)) ||
             self.in_and_out.as_ref().is_some_and(|run|
+                !run.valid_recovery() ||
                 !checkpoint_members_match(&run.members, &self.member_ids, true)) ||
             self.bombing.as_ref().is_some_and(|run|
+                !run.valid_recovery() ||
                 !checkpoint_members_match(&run.members, &self.member_ids, true)) ||
             self.charge.as_ref().is_some_and(|run|
+                !run.valid_recovery() ||
                 !checkpoint_members_match(&run.members, &self.member_ids, true)) ||
             self.aggressive.as_ref().is_some_and(|run|
+                !run.valid_recovery() ||
                 !checkpoint_members_match(&run.members, &self.member_ids, false)) ||
             self.mining.as_ref().is_some_and(|run|
                 !checkpoint_members_match(&run.members, &self.member_ids, false)) ||
