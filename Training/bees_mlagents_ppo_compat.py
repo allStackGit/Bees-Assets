@@ -2822,14 +2822,16 @@ def _poca_normalize_staged_focal(parts, vectors):
 
     if any(type(vector) is not VectorInput for vector in vectors):
         return False
-    normalizers = [vector.normalizer for vector in vectors if vector.normalizer is not None]
+    stages = ("trajectory.normalization.actor", "trajectory.normalization.critic")
+    normalizers = [(vector.normalizer, stage) for vector, stage in zip(vectors, stages)
+                   if vector.normalizer is not None]
     if not normalizers:
         return True
-    if (len({id(n) for n in normalizers}) != len(normalizers)
+    if (len({id(n) for n, _ in normalizers}) != len(normalizers)
             or any(type(n) is not Normalizer or n.running_mean.dtype != torch.float32
                    or n.running_variance.dtype != torch.float32
                    or n.running_mean.numel() != BEES_OBSERVATION_SIZE
-                   for n in normalizers)):
+                   for n, _ in normalizers)):
         return False
     size = sum(part["rows"] for part in parts)
     if not size:
@@ -2847,8 +2849,8 @@ def _poca_normalize_staged_focal(parts, vectors):
         rows_by_part.append((row_ids, pool.positions[:stop],
                              pool.values.detach().numpy()[:stop]))
         offset += count
-    states = [(n, n.normalization_steps + size, torch.empty_like(n.running_mean),
-               torch.empty_like(n.running_variance)) for n in normalizers]
+    states = [(n, stage, n.normalization_steps + size, torch.empty_like(n.running_mean),
+               torch.empty_like(n.running_variance)) for n, stage in normalizers]
     with torch.no_grad():
         total_blocks = (BEES_OBSERVATION_SIZE + BLOCK - 1) // BLOCK
         # At most 2,048 columns resident per device, independent of ABI width.
@@ -2864,23 +2866,25 @@ def _poca_normalize_staged_focal(parts, vectors):
             source = torch.from_numpy(np.concatenate(selected_values, axis=0))
             lo, hi = first*BLOCK, min(last*BLOCK, BEES_OBSERVATION_SIZE)
             device_tiles = {}
-            for n, steps, mean, variance in states:
+            for n, stage, steps, mean, variance in states:
                 device = n.running_mean.device
                 tile = device_tiles.get(device)
                 if tile is None:
-                    tile = torch.zeros((size*blocks, BLOCK), device=device, dtype=torch.float32)
-                    tile.index_copy_(0, index.to(device=device), source.to(device=device))
-                    tile = tile.reshape(size, blocks*BLOCK)[:, :hi-lo]
-                    device_tiles[device] = tile
-                old_mean = n.running_mean[lo:hi]
-                delta = tile-old_mean
-                new_mean = old_mean+(delta/steps).sum(0)
-                mean[lo:hi] = new_mean
-                variance[lo:hi] = n.running_variance[lo:hi]+((tile-new_mean)*delta).sum(0)
+                    with learner_stage("trajectory.observations.copy"):
+                        tile = torch.zeros((size*blocks, BLOCK), device=device, dtype=torch.float32)
+                        tile.index_copy_(0, index.to(device=device), source.to(device=device))
+                        tile = tile.reshape(size, blocks*BLOCK)[:, :hi-lo]
+                        device_tiles[device] = tile
+                with learner_stage(stage):
+                    old_mean = n.running_mean[lo:hi]
+                    delta = tile-old_mean
+                    new_mean = old_mean+(delta/steps).sum(0)
+                    mean[lo:hi] = new_mean
+                    variance[lo:hi] = n.running_variance[lo:hi]+((tile-new_mean)*delta).sum(0)
             del device_tiles, tile, delta, new_mean
         # Match the stock normalizer's buffer replacement semantics. No
         # partially updated running statistics are published during tiling.
-        for n, steps, mean, variance in states:
+        for n, _, steps, mean, variance in states:
             n.running_mean = mean
             n.running_variance = variance
             n.normalization_steps = steps
@@ -2929,8 +2933,7 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
                 )
                 normalized = False
                 if prepared_current_limits is not None:
-                    with learner_stage("trajectory.normalization.actor"):
-                        normalized = _poca_normalize_staged_focal(parts, (actor_vector, critic_vector))
+                    normalized = _poca_normalize_staged_focal(parts, (actor_vector, critic_vector))
                 if not normalized:
                     if current_observations_cpu is None:
                         with learner_stage("trajectory.observations.copy"):
