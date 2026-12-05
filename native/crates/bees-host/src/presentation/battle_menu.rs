@@ -802,7 +802,7 @@ pub fn select_battle(
     fleet_rows: &[String], squad_rows: &[String],
     ranking_rows: Option<&[Vec<String>; 6]>,
     squad_ranking_rows: Option<&[Vec<String>; 5]>,
-    shop_rows: &[NativeShopMenuRow], banked_tsv: u64,
+    shop_rows: &[NativeShopMenuRow], banked_tsv: u64, shipyard_available: bool,
     transfer_rows: &[NativeTransferMenuRow],
     create_rows: &[NativeCreateSquadMenuRow],
     tactics_rows: &[NativeTacticsMenuRow],
@@ -816,7 +816,7 @@ pub fn select_battle(
     mut load_formations: impl FnMut(i32) -> HashMap<i64, NativeTacticsFormationPreview>,
 ) -> Result<Option<NativeBattleMenuAction>, minifb::Error> {
     select_battle_inner(rows, selected, launch_failed, fleet_rows, squad_rows,
-        ranking_rows, squad_ranking_rows, shop_rows, banked_tsv,
+        ranking_rows, squad_ranking_rows, shop_rows, banked_tsv, shipyard_available,
         transfer_rows, create_rows, tactics_rows,
         delete_rows, name_rows, codex_types, practice_missions, Some(career_stats), None,
         rejected_tactics, rejected_purchase, &mut load_formations)
@@ -834,7 +834,7 @@ pub fn select_library_list(
     title: &str, rows: &[BattleMenuRow<'_>], selected: &mut usize, launch_failed: bool,
 ) -> Result<Option<usize>, minifb::Error> {
     match select_battle_inner(rows, selected, launch_failed,
-        &[], &[], None, None, &[], 0, &[], &[], &[], &[], &[], None, &[], None, Some(title),
+        &[], &[], None, None, &[], 0, false, &[], &[], &[], &[], &[], None, &[], None, Some(title),
         None, None, &mut |_| HashMap::new())? {
         Some(NativeBattleMenuAction::Play(index)) => Ok(Some(index)),
         _ => Ok(None),
@@ -1417,7 +1417,7 @@ fn select_battle_inner(
     fleet_rows: &[String], squad_rows: &[String],
     ranking_rows: Option<&[Vec<String>; 6]>,
     squad_ranking_rows: Option<&[Vec<String>; 5]>,
-    shop_rows: &[NativeShopMenuRow], banked_tsv: u64,
+    shop_rows: &[NativeShopMenuRow], banked_tsv: u64, shipyard_available: bool,
     transfer_rows: &[NativeTransferMenuRow],
     create_rows: &[NativeCreateSquadMenuRow],
     tactics_rows: &[NativeTacticsMenuRow],
@@ -1963,7 +1963,7 @@ fn select_battle_inner(
             show_tactics = false;
             show_delete = false;
         }
-        if !library_mode && window.is_key_pressed(Key::B, KeyRepeat::No) {
+        if !library_mode && shipyard_available && window.is_key_pressed(Key::B, KeyRepeat::No) {
             show_shop = !show_shop;
             show_transfer = false;
             show_create = false;
@@ -2636,7 +2636,7 @@ fn select_battle_inner(
         let pressed = window.get_mouse_down(MouseButton::Left);
         let pointer = super::virtual_window_mouse(&window, WIDTH, HEIGHT);
         if pressed && !mouse_down {
-            if !library_mode && OPEN_SHIPYARD.hit(pointer) {
+            if !library_mode && shipyard_available && OPEN_SHIPYARD.hit(pointer) {
                 show_shop = true;
                 mouse_down = pressed;
                 window.update();
@@ -2663,7 +2663,7 @@ fn select_battle_inner(
         pixels.fill(0x080e19);
         text::draw_centered(&mut pixels, WIDTH, 24,
             text::fit(library_title.unwrap_or("Battles"), (WIDTH - 60) / 2), 2, TEXT);
-        if !library_mode {
+        if !library_mode && shipyard_available {
             OPEN_SHIPYARD.draw(&mut pixels, pointer, true);
         }
         let subtitle = match library_title {

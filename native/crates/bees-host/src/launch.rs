@@ -13182,9 +13182,11 @@ fn run_campaign_game_menu(
         let practice_missions = catalog.battles.iter().zip(&row_states)
             .map(|(entry, (unlocked, _))| practice.is_some() && *unlocked && entry.mission.is_some())
             .collect::<Vec<_>>();
+        let shipyard_available = available > 0 && shop_rows.iter().any(|row|
+            row.unavailable_reason.is_none() && row.unit_price_tsv <= available);
         let action = select_battle(&rows, &mut selected, launch_failed,
             &fleet_rows, &squad_rows, Some(&fleet_rankings),
-            Some(&squad_rankings), &shop_rows, available, &transfer_rows,
+            Some(&squad_rankings), &shop_rows, available, shipyard_available, &transfer_rows,
             &create_rows, &tactics_rows, &delete_rows, &name_rows,
             codex_known.as_deref(), &practice_missions,
             {
