@@ -17,8 +17,9 @@ RUN python -m pip install --no-cache-dir --upgrade pip 'setuptools<81' wheel \
 # Keep Unity's release-22 Python code and wire protocol. Repackage only
 # dependency metadata for this experimental environment, retaining NumPy
 # 1.23.5 (which has Python 3.11 wheels) and the normal dependency resolver.
-# cattrs 22.2 introduced Python 3.11 support.
-RUN mkdir -p /tmp/mlagents-wheels/original /tmp/mlagents-wheels/unpacked /tmp/mlagents-wheels/compatible \
+# cattrs 22.2 introduced Python 3.11 support; grpcio 1.53.2 has
+# CPython 3.11 Linux wheels and matches Unity's later dependency ceiling.
+RUN set -e; mkdir -p /tmp/mlagents-wheels/original /tmp/mlagents-wheels/unpacked /tmp/mlagents-wheels/compatible \
     && python -m pip download --ignore-requires-python --no-deps --only-binary=:all: \
         --dest /tmp/mlagents-wheels/original 'mlagents==1.1.0' 'mlagents-envs==1.1.0' \
     && for whl in /tmp/mlagents-wheels/original/*.whl; do \
@@ -29,11 +30,12 @@ RUN mkdir -p /tmp/mlagents-wheels/original /tmp/mlagents-wheels/unpacked /tmp/ml
           -e 's/^Requires-Python:.*/Requires-Python: >=3.11,<3.12/' \
           -e 's/^Requires-Dist: torch([ (;].*)?$/Requires-Dist: torch>=2.1.1/' \
           -e 's/^Requires-Dist: cattrs([ (;].*)?$/Requires-Dist: cattrs>=22.2,<23/' \
+          -e 's/^Requires-Dist: grpcio([ (;].*)?$/Requires-Dist: grpcio>=1.11.0,<=1.53.2/' \
           "$package"/*.dist-info/METADATA; \
         python -m wheel pack "$package" -d /tmp/mlagents-wheels/compatible; \
     done \
-    && python -m pip install --no-cache-dir \
-        /tmp/mlagents-wheels/compatible/*.whl 'numpy==1.23.5' \
+    && python -m pip install --no-cache-dir --only-binary=grpcio \
+        /tmp/mlagents-wheels/compatible/*.whl 'numpy==1.23.5' 'grpcio==1.53.2' \
         'onnxruntime==1.19.2' tensorboard psutil 'setuptools<81' \
         "torch==$BEES_TORCH_VERSION" \
     && python -m pip check \
