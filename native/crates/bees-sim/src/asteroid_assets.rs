@@ -116,20 +116,19 @@ impl CollisionAsteroidCatalog {
             }
             let shape = entry.shape.into_shape()
                 .ok_or(AsteroidAssetError::InvalidGeometry(number))?;
-            // All active authored primary asteroid colliders are single
-            // polygons. Do not silently accept future multishape assets
-            // without making physics account for those extra paths.
-            if !matches!(&shape, ShipShape::Polygon(_)) {
+            if !matches!(&shape, ShipShape::Polygon(_) | ShipShape::CompoundPolygon(_)) {
                 return Err(AsteroidAssetError::InvalidGeometry(number));
             }
             let proximity_shape = entry.proximity_shape.into_shape()
                 .ok_or(AsteroidAssetError::InvalidGeometry(number))?;
-            if !matches!(&proximity_shape, ShipShape::Polygon(_)) {
+            if !matches!(&proximity_shape,
+                ShipShape::Polygon(_) | ShipShape::CompoundPolygon(_)) {
                 return Err(AsteroidAssetError::InvalidGeometry(number));
             }
             let clearance_shape = entry.clearance_shape.into_shape()
                 .ok_or(AsteroidAssetError::InvalidGeometry(number))?;
-            if !matches!(&clearance_shape, ShipShape::Polygon(_)) {
+            if !matches!(&clearance_shape,
+                ShipShape::Polygon(_) | ShipShape::CompoundPolygon(_)) {
                 return Err(AsteroidAssetError::InvalidGeometry(number));
             }
             slots[index] = Some(CollisionAsteroidAsset {

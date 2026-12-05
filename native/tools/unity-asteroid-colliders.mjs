@@ -6,8 +6,8 @@
 // Unity can retain serialized overrides for array elements that are OUTSIDE
 // the declared Array.size. Those must never become runtime collider vertices.
 //
-// This decoder rejects unsupported prefab inheritance, extra active polygon
-// paths and missing vertices rather than silently inventing collision shapes.
+// This decoder rejects unsupported prefab inheritance and missing vertices
+// rather than silently inventing collision shapes.
 
 function fail(name, message) {
     throw new Error(`${name}: ${message}`);
@@ -70,6 +70,45 @@ function polygonPaths(name, body) {
         fail(name, 'invalid source polygon vertices');
     }
     return paths;
+}
+
+function overriddenPolygonPaths(name, colliderId, sourcePaths, get, number) {
+    const count = number(colliderId, 'm_Points.m_Paths.Array.size', sourcePaths.length);
+    if (!Number.isInteger(count) || count < 1 || count > 64) {
+        fail(name, 'invalid active polygon path count');
+    }
+    const paths = [];
+    let totalVertices = 0;
+    for (let pathIndex = 0; pathIndex < count; pathIndex++) {
+        const sourcePath = sourcePaths[pathIndex] || [];
+        const key = `m_Points.m_Paths.Array.data[${pathIndex}].Array.`;
+        const vertexCount = number(colliderId, key + 'size', sourcePath.length);
+        if (!Number.isInteger(vertexCount) || vertexCount < 3 || vertexCount > 4096) {
+            fail(name, 'invalid active polygon vertex count');
+        }
+        totalVertices += vertexCount;
+        if (totalVertices > 8192) fail(name, 'polygon collider exceeds vertex limit');
+        const vertices = [];
+        for (let vertexIndex = 0; vertexIndex < vertexCount; vertexIndex++) {
+            const source = sourcePath[vertexIndex];
+            vertices.push([
+                finiteNumber(get(colliderId,
+                    key + `data[${vertexIndex}].x`, source?.[0]),
+                name + ' vertex x ' + pathIndex + ':' + vertexIndex),
+                finiteNumber(get(colliderId,
+                    key + `data[${vertexIndex}].y`, source?.[1]),
+                name + ' vertex y ' + pathIndex + ':' + vertexIndex),
+            ]);
+        }
+        paths.push(vertices);
+    }
+    return paths;
+}
+
+function polygonShape(paths) {
+    return paths.length === 1
+        ? {kind: 'polygon', vertices: paths[0]}
+        : {kind: 'polygon', paths};
 }
 
 function baseAsteroid(name, content) {
@@ -195,24 +234,8 @@ function asteroidFromVariant(name, content, base, baseGuid) {
         number(base.ids.collider, 'm_Offset.x', base.offset[0]),
         number(base.ids.collider, 'm_Offset.y', base.offset[1]),
     ];
-    const count = number(base.ids.collider, 'm_Points.m_Paths.Array.size',
-        base.paths.length);
-    if (!Number.isInteger(count) || count !== 1) {
-        fail(name, 'multiple active polygon paths require explicit compound physics');
-    }
-    const key = 'm_Points.m_Paths.Array.data[0].Array.';
-    const n = number(base.ids.collider, key + 'size', base.paths[0].length);
-    if (!Number.isInteger(n) || n < 3 || n > 4096) {
-        fail(name, 'invalid active polygon vertex count');
-    }
-    const vertices = [];
-    for (let i = 0; i < n; i++) {
-        const source = base.paths[0][i];
-        const x = get(base.ids.collider, key + `data[${i}].x`, source?.[0]);
-        const y = get(base.ids.collider, key + `data[${i}].y`, source?.[1]);
-        vertices.push([finiteNumber(x, name + ' vertex x ' + i),
-            finiteNumber(y, name + ' vertex y ' + i)]);
-    }
+    const paths = overriddenPolygonPaths(name, base.ids.collider,
+        base.paths, get, number);
     const trigger = number(base.ids.collider, 'm_IsTrigger', 1);
     if (trigger !== 1) fail(name, 'primary collider no longer a trigger');
 
@@ -236,28 +259,8 @@ function asteroidFromVariant(name, content, base, baseGuid) {
         number(proximityId, 'm_Offset.x', proximity.offset[0]),
         number(proximityId, 'm_Offset.y', proximity.offset[1]),
     ];
-    const proximityPathCount = number(proximityId, 'm_Points.m_Paths.Array.size',
-        proximity.paths.length);
-    if (proximityPathCount !== 1) {
-        fail(name, 'multiple active proximity paths require compound physics');
-    }
-    const proximityKey = 'm_Points.m_Paths.Array.data[0].Array.';
-    const proximityCount = number(proximityId, proximityKey + 'size',
-        proximity.paths[0].length);
-    if (!Number.isInteger(proximityCount) || proximityCount < 3 ||
-        proximityCount > 4096) {
-        fail(name, 'invalid proximity polygon vertex count');
-    }
-    const proximityVertices = [];
-    for (let i = 0; i < proximityCount; i++) {
-        const point = proximity.paths[0][i];
-        const x = get(proximityId, proximityKey + `data[${i}].x`, point?.[0]);
-        const y = get(proximityId, proximityKey + `data[${i}].y`, point?.[1]);
-        proximityVertices.push([
-            finiteNumber(x, name + ' proximity vertex x ' + i),
-            finiteNumber(y, name + ' proximity vertex y ' + i),
-        ]);
-    }
+    const proximityPaths = overriddenPolygonPaths(name, proximityId,
+        proximity.paths, get, number);
     if (number(proximityId, 'm_IsTrigger', 1) !== 1) {
         fail(name, 'proximity collider no longer a trigger');
     }
@@ -281,58 +284,39 @@ function asteroidFromVariant(name, content, base, baseGuid) {
         number(clearanceId, 'm_Offset.x', clearance.offset[0]),
         number(clearanceId, 'm_Offset.y', clearance.offset[1]),
     ];
-    const clearancePathCount = number(clearanceId, 'm_Points.m_Paths.Array.size',
-        clearance.paths.length);
-    if (clearancePathCount !== 1) {
-        fail(name, 'multiple active clearance paths require compound physics');
-    }
-    const clearanceKey = 'm_Points.m_Paths.Array.data[0].Array.';
-    const clearanceCount = number(clearanceId, clearanceKey + 'size',
-        clearance.paths[0].length);
-    if (!Number.isInteger(clearanceCount) || clearanceCount < 3 ||
-        clearanceCount > 4096) {
-        fail(name, 'invalid clearance polygon vertex count');
-    }
-    const clearanceVertices = [];
-    for (let i = 0; i < clearanceCount; i++) {
-        const point = clearance.paths[0][i];
-        const x = get(clearanceId, clearanceKey + `data[${i}].x`, point?.[0]);
-        const y = get(clearanceId, clearanceKey + `data[${i}].y`, point?.[1]);
-        clearanceVertices.push([
-            finiteNumber(x, name + ' clearance vertex x ' + i),
-            finiteNumber(y, name + ' clearance vertex y ' + i),
-        ]);
-    }
+    const clearancePaths = overriddenPolygonPaths(name, clearanceId,
+        clearance.paths, get, number);
     if (number(clearanceId, 'm_IsTrigger', 1) !== 1) {
         fail(name, 'clearance collider no longer a trigger');
     }
     return {
-        sizeClass, layer, scale, offset, vertices,
+        sizeClass, layer, scale, offset, paths,
         proximity: {
             layer: proximityLayer, scale: proximityScale,
             position: proximityPosition, offset: proximityOffset,
-            vertices: proximityVertices,
+            paths: proximityPaths,
         },
         clearance: {
             layer: clearanceLayer, scale: clearanceScale,
             position: clearancePosition, offset: clearanceOffset,
-            vertices: clearanceVertices,
+            paths: clearancePaths,
         },
     };
 }
 
 function toAsset(name, value) {
-    const {sizeClass, layer, scale, offset, vertices, proximity, clearance} = value;
+    const {sizeClass, layer, scale, offset, paths, proximity, clearance} = value;
     if (!Number.isInteger(sizeClass) || sizeClass < 1 || sizeClass > 255 ||
         !Number.isInteger(layer) || layer < 0 || layer >= 32 ||
         scale.some(x => x === 0)) {
         fail(name, 'invalid size class, layer or scale');
     }
     // The Unity transform scales both the collider offset and the vertices.
-    const local = vertices.map(([x,y]) => [
+    const local = paths.map(vertices => vertices.map(([x,y]) => [
         (x + offset[0]) * scale[0], (y + offset[1]) * scale[1]
-    ]);
-    if (local.some(v => v.some(c => !Number.isFinite(c)))) {
+    ]));
+    if (local.some(path => path.some(point =>
+        point.some(c => !Number.isFinite(c))))) {
         fail(name, 'nonfinite transformed polygon vertex');
     }
     if (!Number.isInteger(proximity.layer) || proximity.layer < 0 ||
@@ -340,13 +324,14 @@ function toAsset(name, value) {
         proximity.scale.some(n => !Number.isFinite(n) || n === 0)) {
         fail(name, 'invalid proximity layer or scale');
     }
-    const proximityVertices = proximity.vertices.map(([x,y]) => [
+    const proximityPaths = proximity.paths.map(vertices => vertices.map(([x,y]) => [
         ((x + proximity.offset[0]) * proximity.scale[0] +
             proximity.position[0]) * scale[0],
         ((y + proximity.offset[1]) * proximity.scale[1] +
             proximity.position[1]) * scale[1],
-    ]);
-    if (proximityVertices.some(v => v.some(c => !Number.isFinite(c)))) {
+    ]));
+    if (proximityPaths.some(path => path.some(point =>
+        point.some(c => !Number.isFinite(c))))) {
         fail(name, 'nonfinite proximity polygon vertex');
     }
     if (!Number.isInteger(clearance.layer) || clearance.layer < 0 ||
@@ -354,22 +339,23 @@ function toAsset(name, value) {
         clearance.scale.some(n => !Number.isFinite(n) || n === 0)) {
         fail(name, 'invalid clearance layer or scale');
     }
-    const clearanceVertices = clearance.vertices.map(([x,y]) => [
+    const clearancePaths = clearance.paths.map(vertices => vertices.map(([x,y]) => [
         ((x + clearance.offset[0]) * clearance.scale[0] +
             clearance.position[0]) * scale[0],
         ((y + clearance.offset[1]) * clearance.scale[1] +
             clearance.position[1]) * scale[1],
-    ]);
-    if (clearanceVertices.some(v => v.some(c => !Number.isFinite(c)))) {
+    ]));
+    if (clearancePaths.some(path => path.some(point =>
+        point.some(c => !Number.isFinite(c))))) {
         fail(name, 'nonfinite clearance polygon vertex');
     }
     return {
         name, size_class: sizeClass, layer,
-        shape: {kind:'polygon', vertices:local},
+        shape: polygonShape(local),
         proximity_layer: proximity.layer,
-        proximity_shape: {kind:'polygon', vertices:proximityVertices},
+        proximity_shape: polygonShape(proximityPaths),
         clearance_layer: clearance.layer,
-        clearance_shape: {kind:'polygon', vertices:clearanceVertices},
+        clearance_shape: polygonShape(clearancePaths),
     };
 }
 
@@ -384,16 +370,16 @@ export function createAsteroidBatch(baseContent, baseGuid, otherPrefabs) {
     }
     const outputs = [toAsset('Asteroid 1', {
         sizeClass: base.size_class, layer: base.layer,
-        scale: base.scale, offset: base.offset, vertices: base.paths[0],
+        scale: base.scale, offset: base.offset, paths: base.paths,
         proximity: {
             layer: base.proximity.layer, scale: base.proximity.scale,
             position: base.proximity.position, offset: base.proximity.offset,
-            vertices: base.proximity.paths[0],
+            paths: base.proximity.paths,
         },
         clearance: {
             layer: base.clearance.layer, scale: base.clearance.scale,
             position: base.clearance.position, offset: base.clearance.offset,
-            vertices: base.clearance.paths[0],
+            paths: base.clearance.paths,
         },
     })];
     const seen = new Set([1]);
@@ -409,28 +395,23 @@ export function createAsteroidBatch(baseContent, baseGuid, otherPrefabs) {
             ? asteroidFromVariant(name, text, base, baseGuid)
             : (() => {
                 const standalone = baseAsteroid(name, text);
-                if (standalone.paths.length !== 1 ||
-                    standalone.proximity.paths.length !== 1 ||
-                    standalone.clearance.paths.length !== 1) {
-                    fail(name, 'multiple active polygon paths need compound physics');
-                }
                 return {
                     sizeClass: standalone.size_class, layer: standalone.layer,
                     scale: standalone.scale, offset: standalone.offset,
-                    vertices: standalone.paths[0],
+                    paths: standalone.paths,
                     proximity: {
                         layer: standalone.proximity.layer,
                         scale: standalone.proximity.scale,
                         position: standalone.proximity.position,
                         offset: standalone.proximity.offset,
-                        vertices: standalone.proximity.paths[0],
+                        paths: standalone.proximity.paths,
                     },
                     clearance: {
                         layer: standalone.clearance.layer,
                         scale: standalone.clearance.scale,
                         position: standalone.clearance.position,
                         offset: standalone.clearance.offset,
-                        vertices: standalone.clearance.paths[0],
+                        paths: standalone.clearance.paths,
                     },
                 };
             })();
