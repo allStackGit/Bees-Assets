@@ -595,6 +595,8 @@ class ElasticWanBroker(base.WanActorBroker):
         self._pending_experience_limit = 2 * max(buffer_sizes, default=16384)
         self._curriculum_window_size = max(buffer_sizes, default=16384)
         self._pending_experiences = 0
+        self._decoding_experiences = 0
+        self._decode_admissions = {}
         self._learning_team_id: Optional[int] = None
         self._learning_team_epoch = 0
         self._pipeline_snapshot: Dict[str, int] = {}
@@ -1024,7 +1026,7 @@ class ElasticWanBroker(base.WanActorBroker):
                     if self.threaded_mode and self.max_policy_lag > 0 else None
                 ),
                 **self._pipeline_snapshot,
-                "pending_remote_experiences": self._pending_experiences,
+                "pending_remote_experiences": self._pending_experiences + self._decoding_experiences,
                 "pending_remote_experience_limit": self._pending_experience_limit,
                 "trajectory_queue_depth": self._trajectory_batches.qsize(),
                 "trajectory_queue_capacity": self.options.max_queued_batches,
@@ -1346,20 +1348,36 @@ class ElasticWanBroker(base.WanActorBroker):
             )
 
     def upload_admission_failure(self, incoming_steps=0) -> Optional[str]:
-        # Authoritative admission still occurs in submit_trajectory_batch.
         with self._condition:
             if self._closed:
                 return "broker_closed"
-            if self._trajectory_batches.full():
+            if self._trajectory_batches.qsize() + len(self._decode_admissions) >= self.options.max_queued_batches:
                 return "broker_queue"
-            if (
-                self.threaded_mode and self.max_policy_lag > 0
-                and self._pending_experiences > 0
-                and (self._pending_experiences >= self._pending_experience_limit
-                     or self._pending_experiences + incoming_steps > self._pending_experience_limit)
-            ):
+            pending = self._pending_experiences + self._decoding_experiences
+            if (self.threaded_mode and self.max_policy_lag > 0 and pending > 0
+                    and (pending >= self._pending_experience_limit
+                         or pending + incoming_steps > self._pending_experience_limit)):
                 return "pending_experiences"
             return None
+
+    def reserve_decode_admission(self, incoming_steps):
+        # Claim only after the body arrived and a decoder is available.
+        # Slow network senders never hold a learner experience reservation.
+        with self._condition:
+            reason = self.upload_admission_failure(incoming_steps)
+            if reason is not None:
+                return None, reason
+            if not self.threaded_mode or self.max_policy_lag <= 0 or incoming_steps <= 0:
+                return None, None
+            token = object()
+            self._decode_admissions[token] = incoming_steps
+            self._decoding_experiences += incoming_steps
+            return token, None
+
+    def release_decode_admission(self, token):
+        with self._condition:
+            self._decoding_experiences -= self._decode_admissions.pop(token, 0)
+            self._condition.notify_all()
 
     def _upload_receipt_locked(self, actor_id, payload):
         lane=payload.get("upload_lane")
@@ -1387,6 +1405,7 @@ class ElasticWanBroker(base.WanActorBroker):
         self, payload: Mapping[str, Any], *,
         timings: Optional[Dict[str, float]] = None,
         serialized_payload: Optional[bytes] = None,
+        decode_admission=None,
     ) -> int:
         actor_id = self._validate_actor_id(payload.get("actor_id"))
         with self._condition:
@@ -1547,11 +1566,17 @@ class ElasticWanBroker(base.WanActorBroker):
                 policy_lag = self._validate_policy_versions(item["policy_versions"])
                 item["policy_lag_at_submit"] = int(policy_lag)
                 item["collection_learner_update"] = self._collection_learner_update_locked(item["policy_versions"])
+                if decode_admission is not None:
+                    if self._decode_admissions.get(decode_admission) != step_count:
+                        raise ValueError("Upload experience count differs from decode admission.")
+                    # Transfer the claim atomically into the accepted queue.
+                    # The HTTP finally block safely releases unused claims.
+                    self.release_decode_admission(decode_admission)
+                if self._trajectory_batches.qsize() + len(self._decode_admissions) >= self.options.max_queued_batches:
+                    raise queue.Full
                 if self.threaded_mode and self.max_policy_lag > 0:
-                    # Permit one oversized cohort only when no experiences are
-                    # outstanding; otherwise never allow an unbounded backlog.
-                    if (self._pending_experiences > 0 and
-                        self._pending_experiences + step_count > self._pending_experience_limit):
+                    pending = self._pending_experiences + self._decoding_experiences
+                    if (pending > 0 and pending + step_count > self._pending_experience_limit):
                         pending_experience_limited = True
                         raise queue.Full
                 group = self._registrations[actor_id].get("supply_group")
