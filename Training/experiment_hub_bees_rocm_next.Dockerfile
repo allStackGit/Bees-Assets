@@ -1,0 +1,42 @@
+# Isolated qualification image; the verified production image is unchanged.
+# AMD publishes ROCm 10.2 / Torch 2.15 Linux wheels for Python >=3.11.
+FROM python:3.11-bookworm
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    gcc libc6-dev ca-certificates libatomic1 libnuma1 libgomp1 \
+    libglib2.0-0 libgl1 libvulkan1 libx11-6 libxrandr2 libxcursor1 \
+    libxi6 libxinerama1 libxrender1 libasound2 libfontconfig1 libdbus-1-3 \
+    libudev1 && rm -rf /var/lib/apt/lists/*
+RUN python -m venv /opt/bees-venv
+ENV PATH=/opt/bees-venv/bin:$PATH PYTHONDONTWRITEBYTECODE=1
+ARG BEES_TORCH_INDEX=https://stable.repo.amd.com/rocm/whl-next/
+ARG BEES_TORCH_VERSION=2.15.0+rocm10.2.0
+RUN python -m pip install --no-cache-dir --upgrade pip 'setuptools<81' wheel \
+    && python -m pip install --no-cache-dir --index-url "$BEES_TORCH_INDEX" \
+        "torch[device-gfx1201]==$BEES_TORCH_VERSION"
+# Keep Unity's release-22 Python code and wire protocol. Repackage only
+# dependency metadata for this experimental environment, retaining NumPy
+# 1.23.5 (which has Python 3.11 wheels) and the normal dependency resolver.
+# cattrs 22.2 introduced Python 3.11 support.
+RUN mkdir -p /tmp/mlagents-wheels/original /tmp/mlagents-wheels/unpacked /tmp/mlagents-wheels/compatible \
+    && python -m pip download --ignore-requires-python --no-deps --only-binary=:all: \
+        --dest /tmp/mlagents-wheels/original 'mlagents==1.1.0' 'mlagents-envs==1.1.0' \
+    && for whl in /tmp/mlagents-wheels/original/*.whl; do \
+        python -m wheel unpack "$whl" -d /tmp/mlagents-wheels/unpacked; \
+    done \
+    && for package in /tmp/mlagents-wheels/unpacked/*; do \
+        sed -i -E \
+          -e 's/^Requires-Python:.*/Requires-Python: >=3.11,<3.12/' \
+          -e 's/^Requires-Dist: torch([ (;].*)?$/Requires-Dist: torch>=2.1.1/' \
+          -e 's/^Requires-Dist: cattrs([ (;].*)?$/Requires-Dist: cattrs>=22.2,<23/' \
+          "$package"/*.dist-info/METADATA; \
+        python -m wheel pack "$package" -d /tmp/mlagents-wheels/compatible; \
+    done \
+    && python -m pip install --no-cache-dir \
+        /tmp/mlagents-wheels/compatible/*.whl 'numpy==1.23.5' \
+        'onnxruntime==1.19.2' tensorboard psutil 'setuptools<81' \
+        "torch==$BEES_TORCH_VERSION" \
+    && python -m pip check \
+    && python -c 'import sys, torch, triton, mlagents, mlagents_envs, yaml, tensorboard, onnxruntime; from mlagents.trainers.poca.trainer import POCATrainer; from mlagents.trainers.settings import RunOptions; assert sys.version_info[:2]==(3,11) and torch.version.hip; print(sys.version, torch.__version__, torch.version.hip, triton.__version__)' \
+    && rm -rf /tmp/mlagents-wheels
+ENTRYPOINT []
