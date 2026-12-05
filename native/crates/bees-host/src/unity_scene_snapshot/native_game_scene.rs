@@ -484,7 +484,7 @@ impl GameQueenSpawn {
         let perception = AuthoredShipPerception {
             max_weapon_range: minion.max_weapon_range,
             firepower: minion.firepower,
-            is_bomber: true, is_carrier_ship: false,
+            is_carrier_ship: false,
             minerals_mined_this_level: 0, observed_weapons,
             allied_communication: None,
         };
@@ -961,7 +961,7 @@ impl NativePhysicalScene {
                         perception: AuthoredShipPerception {
                             max_weapon_range: 0.0,
                             firepower: beacon.firepower,
-                            is_bomber: false, is_carrier_ship: false,
+                            is_carrier_ship: false,
                             minerals_mined_this_level: 0,
                             observed_weapons: [None; 5],
                             allied_communication: None,
@@ -1198,7 +1198,6 @@ impl NativePhysicalScene {
             let perception = AuthoredShipPerception {
                 max_weapon_range: ship.max_weapon_range,
                 firepower: ship.firepower,
-                is_bomber: ship.is_bomber,
                 is_carrier_ship: ship.is_carrier_ship,
                 minerals_mined_this_level: ship.mined_cargo,
                 observed_weapons,

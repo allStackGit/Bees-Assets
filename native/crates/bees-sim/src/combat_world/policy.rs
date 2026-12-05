@@ -636,7 +636,6 @@ mod tests {
             AuthoredShipPerception {
                 max_weapon_range: 0.0,
                 firepower: 0.0,
-                is_bomber: false,
                 is_carrier_ship: false,
                 minerals_mined_this_level: 0,
                 observed_weapons: [None; 5],

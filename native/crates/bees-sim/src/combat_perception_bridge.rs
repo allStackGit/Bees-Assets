@@ -63,7 +63,6 @@ impl From<ShipIdentityError> for CombatPerceptionError {
 pub struct AuthoredShipPerception {
     pub max_weapon_range: f32,
     pub firepower: f32,
-    pub is_bomber: bool,
     pub is_carrier_ship: bool,
     pub minerals_mined_this_level: i32,
     pub observed_weapons: [Option<ObservedWeapon>; 5],
@@ -201,7 +200,7 @@ pub fn observed_ship_from_world(
         max_range: metadata.max_weapon_range,
         firepower: metadata.firepower,
         is_mobile: body.motion.mobile,
-        is_bomber: metadata.is_bomber,
+        is_bomber: matches!(ship.ship_type, 10 | 19 | 22),
         is_alive: true,
         mined_tsv: metadata.minerals_mined_this_level,
         weapons: observed_weapons,
@@ -256,7 +255,7 @@ pub fn self_source_from_world(
         max_range: metadata.max_weapon_range,
         firepower: metadata.firepower,
         can_move: body.motion.mobile && !controller.movement_disabled_for_team,
-        is_bomber: metadata.is_bomber,
+        is_bomber: matches!(ship.ship_type, 10 | 19 | 22),
         is_carrier: metadata.is_carrier_ship,
         has_weapons: controller.has_weapons,
         has_turrets: controller.has_turrets,
@@ -1100,7 +1099,7 @@ mod tests {
         ).unwrap();
         let metadata = AuthoredShipPerception {
             max_weapon_range: 80.0,
-            firepower: 45.0, is_bomber: false,
+            firepower: 45.0,
             is_carrier_ship: false,
             minerals_mined_this_level: 75,
             observed_weapons: [None; 5],
