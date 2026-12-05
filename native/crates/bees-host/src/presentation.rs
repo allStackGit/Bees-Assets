@@ -111,6 +111,10 @@ pub(crate) fn beacon_alerts_for(
                 }
             }
         }
+        // Moving fleets leave old cell keys empty after the workspace clear.
+        // Keep storage only for cells occupied by this snapshot so a long
+        // battle cannot grow the persistent render index without bound.
+        workspace.grid.retain(|_, indices| !indices.is_empty());
     }
 
     let mut candidate_count = 0;
