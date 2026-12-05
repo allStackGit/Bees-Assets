@@ -1012,6 +1012,8 @@ impl NativePhysicalScene {
                     };
                     Some(NativeAuthoredShipSpecial::Scout {
                         enabled: *enabled,
+                        dropped: 0,
+                        remaining_cooldown_seconds: 0.0,
                         beacon: Arc::new(template),
                     })
                 },

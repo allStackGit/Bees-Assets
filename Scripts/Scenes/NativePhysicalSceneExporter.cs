@@ -98,6 +98,8 @@ internal static class NativePhysicalSceneExporter
         public Vector2 offset_from_center;
         public float refill_distance;
         public bool scout_enabled;
+        public int scout_beacons_dropped;
+        public float scout_remaining_cooldown_seconds;
         public SourceBeaconTemplate beacon = new SourceBeaconTemplate();
     }
 
@@ -334,7 +336,7 @@ internal static class NativePhysicalSceneExporter
     [Serializable]
     private sealed class PhysicalScene
     {
-        public int schema_version = 36;
+        public int schema_version = 37;
         public SourceTargetingContext targeting_context;
         public int source_frame_count = Time.frameCount;
         // Stage.Pool.ItemCount is the source's shared next-identity
@@ -1462,11 +1464,19 @@ internal static class NativePhysicalSceneExporter
         else if (ship is Scout scout)
         {
             float clock = ship.Stage.IsTraining ? Time.time : Time.realtimeSinceStartup;
-            if (scout.MinionType != ConfigData.ShipTypes.Beacon || scout.BeaconsDropped != 0 ||
-                clock - scout.TimeSinceLastBeaconDropped + 0.0001f < ConfigData.MinimumDelayPerBeacon)
-                throw new InvalidOperationException("Cannot export a partially consumed Scout lifecycle: " + ship.Id);
+            float remainingCooldown = Mathf.Clamp(
+                ConfigData.MinimumDelayPerBeacon -
+                    (clock - scout.TimeSinceLastBeaconDropped),
+                0f, ConfigData.MinimumDelayPerBeacon);
+            if (scout.MinionType != ConfigData.ShipTypes.Beacon ||
+                scout.BeaconsDropped < 0 || scout.BeaconsDropped > 5 ||
+                (scout.BeaconsDropped == 5 && scout.CanDropBeacons) ||
+                !IsFinite(remainingCooldown))
+                throw new InvalidOperationException("Cannot export an invalid Scout lifecycle: " + ship.Id);
             result.kind = "scout";
             result.scout_enabled = scout.CanDropBeacons;
+            result.scout_beacons_dropped = scout.BeaconsDropped;
+            result.scout_remaining_cooldown_seconds = remainingCooldown;
             result.beacon = ExportBeaconTemplate(ship);
             return result;
         }

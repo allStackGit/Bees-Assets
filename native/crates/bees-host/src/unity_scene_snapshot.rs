@@ -76,7 +76,7 @@ mod saved_squad_formation;
 mod native_squad_merge;
 pub use saved_squad_formation::{NativeSavedSquadFormation, NativeSquadFormationKind};
 
-const SNAPSHOT_VERSION: u32 = 36;
+const SNAPSHOT_VERSION: u32 = 37;
 
 /// Uranus II scripts six physical MiningAsteroids and then moves each
 /// source-owned collider to a particular location before play. Use the
@@ -764,6 +764,8 @@ struct UnityShipSpecial {
     offset_from_center: UnityVec2,
     refill_distance: f32,
     scout_enabled: bool,
+    scout_beacons_dropped: Option<u8>,
+    scout_remaining_cooldown_seconds: Option<f32>,
     beacon: Option<UnityBeaconTemplate>,
     queen_spawn: Option<native_game_scene::GameQueenSpawn>,
 }
@@ -830,6 +832,19 @@ impl UnityShipSpecial {
                 } },
             ("scout", 18) => {
                 let source = self.beacon.ok_or_else(invalid)?;
+                let dropped = match self.scout_beacons_dropped {
+                    Some(value) => value,
+                    None if schema < 37 => 0,
+                    _ => return Err(invalid()),
+                };
+                let remaining_cooldown_seconds = match self.scout_remaining_cooldown_seconds {
+                    Some(value) if value.is_finite() && (0.0..=10.0).contains(&value) => value,
+                    None if schema < 37 => 0.0,
+                    _ => return Err(invalid()),
+                };
+                if dropped > 5 || (dropped == 5 && self.scout_enabled) {
+                    return Err(invalid());
+                }
                 let targeting = match source.targeting {
                     Some(value) if value.front_offset.is_finite() && value.ship_type_letter < 24 &&
                         value.firepower.is_finite() && value.firepower >= 0.0 =>
@@ -848,7 +863,9 @@ impl UnityShipSpecial {
                     source.effective_vision_range < 0 || source.max_living_ships_per_side < 0 ||
                     (source.hivemind_vision_enabled && (!source.hivemind_registered || source.effective_vision_range == 0))
                 { return Err(invalid()); }
-                NativeAuthoredShipSpecial::Scout { enabled: self.scout_enabled, beacon: Arc::new(NativeBeaconTemplate {
+                NativeAuthoredShipSpecial::Scout {
+                    enabled: self.scout_enabled, dropped, remaining_cooldown_seconds,
+                    beacon: Arc::new(NativeBeaconTemplate {
                     physical: ScoutBeaconSpec {
                         combat_activity: source.combat_activity.map(UnityCombatActivity::convert).transpose()?,
                         beacon_asset: catalog.by_type(BEACON_TYPE).ok_or_else(invalid)?.clone(),

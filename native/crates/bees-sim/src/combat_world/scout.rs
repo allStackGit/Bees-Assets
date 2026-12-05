@@ -133,6 +133,37 @@ impl CombatWorld {
         Ok(())
     }
 
+    /// Restore the source Scout's consumed Beacon count and remaining
+    /// ship-owned cooldown when importing an authored live scene.
+    pub fn set_authored_scout_runtime(
+        &mut self,
+        scout_id: i64,
+        dropped: u8,
+        remaining_cooldown: f32,
+        enabled: bool,
+    ) -> Result<(), CombatWorldError> {
+        if dropped > MAX_BEACONS || !remaining_cooldown.is_finite() ||
+            !(0.0..=COOLDOWN_SECONDS).contains(&remaining_cooldown) ||
+            (dropped == MAX_BEACONS && enabled)
+        {
+            return Err(CombatWorldError::InvalidPolicyScout);
+        }
+        let runtime = if let Some(runtime) = self.game_scout_runtime.get_mut(&scout_id) {
+            runtime
+        } else {
+            match self.policy_ship_runtime.get_mut(&scout_id)
+                .and_then(|runtime| runtime.special.as_mut())
+            {
+                Some(PolicyShipSpecial::Scout(runtime)) => runtime,
+                _ => return Err(CombatWorldError::InvalidPolicyScout),
+            }
+        };
+        runtime.dropped = dropped;
+        runtime.remaining_cooldown = remaining_cooldown;
+        runtime.enabled = enabled;
+        Ok(())
+    }
+
     pub fn set_game_scout_enabled(
         &mut self, scout_id: i64, enabled: bool,
     ) -> Result<(), CombatWorldError> {

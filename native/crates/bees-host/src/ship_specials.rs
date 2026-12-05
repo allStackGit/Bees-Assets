@@ -29,7 +29,10 @@ pub enum NativeAuthoredShipSpecial {
     FireBarge { power: i32 },
     Striker { power: i32, carrier: GameStrikerCarrier },
     YellowJacket { power: i32 },
-    Scout { beacon: Arc<NativeBeaconTemplate>, enabled: bool },
+    Scout {
+        beacon: Arc<NativeBeaconTemplate>, enabled: bool,
+        dropped: u8, remaining_cooldown_seconds: f32,
+    },
     Queen { minions: Arc<NativeQueenTemplate> },
 }
 
@@ -56,14 +59,15 @@ impl NativeAuthoredShipSpecial {
             Self::Queen { minions } => {
                 world.configure_queen_spawning(id, Arc::new(minions.physical.clone()))?;
             }
-            Self::Scout { beacon, enabled } => {
+            Self::Scout { beacon, enabled, dropped, remaining_cooldown_seconds } => {
                 if policy {
                     world.configure_policy_scout(id, beacon.physical.clone())?;
-                    world.set_policy_scout_enabled(id, enabled)?;
                 } else {
                     world.configure_game_scout(id, beacon.physical.clone())?;
-                    world.set_game_scout_enabled(id, enabled)?;
                 }
+                world.set_authored_scout_runtime(
+                    id, dropped, remaining_cooldown_seconds, enabled,
+                )?;
             }
             // Non-policy YellowJacket attacks remain command-owned and
             // receive their live weapon power through the command context.
