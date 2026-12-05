@@ -1681,6 +1681,7 @@ def main():
                     "telemetry_lost_at":None,"telemetry_retry_at":0.0,
                     "bootstrap_done":False,"bootstrap_sample":None,
                     "bootstrap_rates":{},"bootstrap_finished":False,
+                    "bootstrap_rate_windows":{},
                     "bootstrap_route_rates":{},"bootstrap_route_finished":False}
     stopped=False
     target_stop_sha=None
@@ -1913,7 +1914,7 @@ def main():
             state.update(telemetry_lost_at=None,telemetry_retry_at=0.0,
                          baseline=None,settled=False,best_rate=None,best_count=None,
                          rates={},direction=1,trial_started=None,deadline=now+30,reason=None,
-                         bootstrap_sample=None,bootstrap_rates={},bootstrap_finished=False,
+                         bootstrap_sample=None,bootstrap_rates={},bootstrap_rate_windows={},bootstrap_finished=False,
                          bootstrap_route_rates={},bootstrap_route_finished=False)
         count=sum(targets)
         vram_ratio=leased_vram_ratio(leased_pcis)
@@ -1974,7 +1975,7 @@ def main():
             set_count(max(collectors,count*3//4),"memory headroom",emergency=True)
             state.update(best_rate=None,best_count=None,settled=False,
                          direction=1,start_count=None,rates={},reason="RAM headroom",
-                         bootstrap_sample=None,bootstrap_rates={},bootstrap_finished=False,
+                         bootstrap_sample=None,bootstrap_rates={},bootstrap_rate_windows={},bootstrap_finished=False,
                          bootstrap_done=False,bootstrap_route_rates={},bootstrap_route_finished=False)
             return
         # Roll back a GPU-memory-heavy trial before waiting for its full
@@ -2086,7 +2087,7 @@ def main():
                 state["bootstrap_sample"]=current
                 return
             elapsed=now-previous[0]
-            if elapsed < (60 if state["bootstrap_finished"] else 30):
+            if elapsed < (60 if state["bootstrap_finished"] else 45):
                 return
             rate=(current[1]-previous[1])/elapsed
             state["bootstrap_sample"]=current
@@ -2117,7 +2118,15 @@ def main():
                 state.update(bootstrap_sample=None,deadline=now+30)
                 return
             rates=state["bootstrap_rates"]
-            rates[count]=rate
+            # Two independent delivery windows per population reduce the
+            # effect of episodic trajectory bursts and policy publications.
+            windows=state["bootstrap_rate_windows"]
+            samples_at_count=windows.setdefault(count,[])
+            samples_at_count.append(rate)
+            if len(samples_at_count)<2:
+                return
+            rates[count]=sum(samples_at_count[-2:])/2
+            rate=rates[count]
             best=best_population(rates)
             peak=state["peak_ratio"]
             peak_vram=state["peak_vram"]
@@ -2131,14 +2140,16 @@ def main():
             upper=min(64*collectors,count+room)
             log(f"[Bees adaptive bootstrap] envs={count} delivered_training_rows_per_second={rate:.2f} "
                   f"peak_ram={peak:.1%} peak_vram={peak_vram:.1%}",flush=True)
-            # Only a provisional upward supply search. Probe a materially
-            # larger population while CPU/RAM/GPU headroom is available.
-            # Stop on a plateau or regression, then let the authoritative
-            # optimizer search remeasure the retained point.
-            lower=max((n for n in rates if n<count),default=None)
-            improving=lower is None or rate>rates[lower]*1.05
+            # A near-flat first probe is not an upper bound. Explore at
+            # least three distinct populations with resource headroom,
+            # then stop only on two successive material regressions from
+            # the best measured rate. The optimizer objective still owns
+            # the final population decision.
+            ordered=sorted(rates)
+            regressed=(len(ordered)>=3 and all(rates[n]<rates[best]*0.95
+                        for n in ordered[-2:]))
             target=min(upper,count+max(collectors,count//2))
-            if (improving and target>count and target not in rates and
+            if (not regressed and target>count and target not in rates and
                     peak<0.75 and peak_vram<0.90):
                 set_count(target,"bootstrap delivered experience supply")
             else:
@@ -2416,7 +2427,7 @@ def main():
                 best_rate=None,best_count=None,rates={},baseline=None,
                 direction=1,trial_started=None,deadline=now+30,
                 measured_route=gpu_trial["count"],reason=None,
-                bootstrap_sample=None,bootstrap_rates={},bootstrap_finished=False,
+                bootstrap_sample=None,bootstrap_rates={},bootstrap_rate_windows={},bootstrap_finished=False,
                 bootstrap_route_rates={},bootstrap_route_finished=False)
             gpu_trial.update(settled=True,best_count=gpu_trial["count"],
                 best_rate=None,best_cost=None,rates={},sample=None,
