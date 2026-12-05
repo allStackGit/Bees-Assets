@@ -1111,7 +1111,7 @@ def _gpu_inference_plan_active():
 
 
 @contextmanager
-def packed_gpu_inference(policy, observations):
+def packed_gpu_inference(policy, observations, *, compact=False):
     """Use CPU decision presence to avoid GPU nonzero synchronization.
 
     Bind only for one feed-forward structured Torch actor evaluation. The
@@ -1148,6 +1148,7 @@ def packed_gpu_inference(policy, observations):
     arrays = []
     segments = []
     weapons = []
+    features = {}
     for name, start, count, width in families:
         family = values[:, start:start+count*width].reshape(batch_size, count, width)
         presence = family[:, :, 0]
@@ -1165,8 +1166,11 @@ def packed_gpu_inference(policy, observations):
             offsets[0] = 0
             np.cumsum(counts,out=offsets[1:])
             segments.append((name,offsets,int(counts.max())))
+        if compact:
+            features[name] = family[rows,slots]
         if name in ("parent","allies","enemies"):
-            weapons.append(family[rows,slots,ENTITY_BASE_SIZE:ENEMY_SIZE:OBSERVED_WEAPON_SIZE])
+            selected = features[name] if compact else family[rows,slots]
+            weapons.append(selected[:,ENTITY_BASE_SIZE:ENEMY_SIZE:OBSERVED_WEAPON_SIZE])
     observed = np.concatenate(weapons, axis=0)
     if not np.isfinite(observed).all():
         yield
@@ -1188,11 +1192,32 @@ def packed_gpu_inference(policy, observations):
     for name,array,maximum in segments:
         scope[name]["attention_segments"] = (indices[offset:offset+len(array)],maximum)
         offset += len(array)
-    token = set_training_packed_entity_plan({"full":scope,"gpu_inference":True})
+    packed_input = None
+    if compact:
+        # The structured encoder already accepts compact feature views for
+        # learner minibatches. Gather the same features directly from the
+        # incoming CPU decisions, omitting padded slots before H2D.
+        features["fixed"] = np.concatenate(
+            [values[:,start:start+size] for start,size in _NORMALIZED_FIXED_RANGES],axis=1)
+        features["self_weapons"] = values[:,SELF_WEAPON_START:
+            SELF_WEAPON_START+BEES_WEAPON_SLOTS*SELF_WEAPON_SIZE].reshape(
+                batch_size,BEES_WEAPON_SLOTS,SELF_WEAPON_SIZE)
+        features["faction"] = values[:,FACTION_INDEX:FACTION_INDEX+1]
+        flat = torch.from_numpy(np.concatenate(
+            [value.reshape(-1) for value in features.values()])).to(
+                device=device,non_blocking=True)
+        offset = 0
+        scope["features"] = {}
+        for name,value in features.items():
+            scope["features"][name] = flat[offset:offset+value.size].view(value.shape)
+            offset += value.size
+        packed_input = scope["features"]["faction"]
+    token = set_training_packed_entity_plan(
+        {"full":scope,"gpu_inference":True},observation=packed_input)
     scope_token = set_training_packed_entity_scope("full")
     limits_token = set_training_slot_limits(None)
     try:
-        yield
+        yield packed_input
     finally:
         reset_training_slot_limits(limits_token)
         reset_training_packed_entity_scope(scope_token)
