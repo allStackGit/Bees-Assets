@@ -379,7 +379,7 @@ def run_local_inference_owner(directory: Path) -> int:
         if not 0 < fraction <= 0.15:
             raise RuntimeError("Invalid learner GPU overflow allocation limit.")
         torch.cuda.set_per_process_memory_fraction(fraction, 0)
-    pending = queue.Queue(maxsize=32)
+    pending = queue.Queue(maxsize=64)
     # Snapshot retrieval is CPU/network work. Keep it off the single GPU
     # execution owner so existing policy versions remain available during
     # remote policy downloads, verification and deserialization.
@@ -573,17 +573,19 @@ def run_local_inference_owner(directory: Path) -> int:
             # clients bound to the first request's exact policy are ready.
             # Control messages must not count as inference participants.
             first_key = first[1][1] if first[1][0] == "infer" else None
-            expected = (sum(first_key in mapping.values() for mapping in references.values())
-                        if first_key is not None else 0)
+            expected = ({owner for owner,mapping in references.items()
+                         if first_key in mapping.values()} if first_key is not None else set())
             gathered = {first[0]} if first_key is not None else set()
-            gather = min(0.005, max(0.001, recent_forward_seconds * 0.8)) if expected > 1 else 0.0
+            gather = min(0.005, max(0.001, recent_forward_seconds * 0.8)) if len(expected) > 1 else 0.0
             deadline = time.monotonic() + gather
-            while len(items) < 16:
+            while len(items) < 64:
                 try:
-                    remaining = deadline - time.monotonic() if len(gathered) < expected else 0
+                    remaining = deadline - time.monotonic() if not expected.issubset(gathered) else 0
                     item = pending.get(timeout=remaining) if remaining > 0 else pending.get_nowait()
                     items.append(item)
-                    if item[1][0] == "infer" and item[1][1] == first_key:
+                    if item[1][0] == "infer":
+                        # A ready wave may contain another exact-policy cohort
+                        # before the first key; that client is already present.
                         gathered.add(item[0])
                 except queue.Empty:
                     break
@@ -2688,11 +2690,11 @@ class ActorSession:
             if torch.device(actor_device).type != "cpu":
                 raise RuntimeError("Shared local GPU collectors must not own CUDA contexts.")
             self._local_inference = LocalInferencePool(Path(inference_directory))
-            # Shared GPU collectors pay a network/serialization and forward
-            # launch cost per request. Begin with a small local ready window
-            # rather than sending every isolated Unity response immediately.
+            # Shared GPU collectors pay IPC and forward-launch overhead per
+            # cohort. Allow more Unity responses to arrive within the bounded
+            # ready window; the manager stops early when every worker is ready.
             # The existing actor target may still adjust this at runtime.
-            self._requested_gather_index = READY_GATHER_MICROSECONDS.index(1000)
+            self._requested_gather_index = READY_GATHER_MICROSECONDS.index(4000)
         self._ensure_unity_timer_directory()
         factory = learn.create_environment_factory(
             options.env_settings.env_path,
