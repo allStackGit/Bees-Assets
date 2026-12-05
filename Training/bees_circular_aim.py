@@ -78,7 +78,10 @@ def cartesian_location(direction):
     No exploration or action gate depends on the length of this vector.
     Avoid atan2 at the origin (including its undefined backward derivative).
     """
-    x, y = direction.float().unbind(dim=-1)
+    direction = direction.float()
+    # Scalar Gather exports the component with an explicit rank reduction.
+    # The legacy ONNX Split/Squeeze lowering of unbind can infer a spurious axis.
+    x, y = direction.select(-1, 0), direction.select(-1, 1)
     valid = x.square() + y.square() >= 1.0e-8
     x = torch.where(valid, x, torch.ones_like(x))
     y = torch.where(valid, y, torch.zeros_like(y))
@@ -107,7 +110,7 @@ class CircularWeaponAimHead(torch.nn.Module):
 
     def forward(self, features):
         return (CircularAimDistribution(cartesian_location(self.location(features)),
-                                        self.concentration_logits(features).squeeze(-1)),
+                                        self.concentration_logits(features).select(-1, 0)),
                 self.change_logits(features))
 
 
