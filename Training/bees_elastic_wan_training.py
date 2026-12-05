@@ -999,6 +999,8 @@ class ElasticWanBroker(base.WanActorBroker):
                 "control_epoch": self._control_epoch,
                 "topology_epoch": self._topology_epoch,
                 "policy_versions": self._policy_versions_locked(),
+                "policy_digests": {name: snapshot.digest
+                                   for name, snapshot in self._policy_snapshots.items()},
                 "registered_actors": sorted(active),
                 "registered_env_counts": {str(actor): count for actor,count in active.items()},
                 "registered_execution_profiles": {str(actor):self._registrations[actor].get("execution_profile")
