@@ -9,7 +9,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use bees_sim::geometry::Vec2;
-use minifb::{Key, KeyRepeat, ScaleMode, Window, WindowOptions};
+use minifb::{Key, KeyRepeat, MouseButton, ScaleMode, Window, WindowOptions};
 use serde::{Deserialize, Serialize};
 use super::NativeSoftwareRenderer;
 
@@ -157,42 +157,79 @@ struct UnityHotkeys {
     window_was_inactive: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnityInput {
+    Key(Key),
+    Mouse(MouseButton),
+}
+
+impl UnityInput {
+    fn source_code(self) -> u16 {
+        match self {
+            Self::Key(_) => (0..=308).find(|&code| unity_key(code) == Some(self))
+                .expect("supported Unity key must have a source key code"),
+            Self::Mouse(MouseButton::Left) => 323,
+            Self::Mouse(MouseButton::Right) => 324,
+            Self::Mouse(MouseButton::Middle) => 325,
+            Self::Mouse(_) => unreachable!("unsupported mouse buttons are never decoded"),
+        }
+    }
+}
+
+fn unity_inputs_down(window: &Window) -> Vec<UnityInput> {
+    let mut down = window.get_keys().into_iter()
+        .map(UnityInput::Key).collect::<Vec<_>>();
+    down.extend([MouseButton::Left, MouseButton::Right, MouseButton::Middle]
+        .into_iter().filter(|&button| window.get_mouse_down(button))
+        .map(UnityInput::Mouse));
+    down
+}
+
 #[derive(Clone, Default)]
 struct UnityChord {
-    keys: Vec<Key>,
+    keys: Vec<UnityInput>,
     latched: bool,
     blocked_until_release: bool,
     pressed: bool,
     held_exactly: bool,
 }
 
-fn unity_key(code: u16) -> Option<Key> {
+fn unity_key(code: u16) -> Option<UnityInput> {
     const FUNCTION: [Key; 15] = [Key::F1, Key::F2, Key::F3, Key::F4, Key::F5, Key::F6,
         Key::F7, Key::F8, Key::F9, Key::F10, Key::F11, Key::F12, Key::F13, Key::F14,
         Key::F15];
     Some(match code {
-        97..=122 => LETTERS[usize::from(code - 97)],
-        48..=57 => NUMBER_KEYS[usize::from(code - 48)],
-        256..=265 => NUMPAD_KEYS[usize::from(code - 256)],
-        282..=296 => FUNCTION[usize::from(code - 282)],
-        8 => Key::Backspace, 9 => Key::Tab, 13 => Key::Enter, 27 => Key::Escape,
-        19 => Key::Pause,
-        32 => Key::Space, 39 => Key::Apostrophe, 44 => Key::Comma,
-        45 => Key::Minus, 46 => Key::Period, 47 => Key::Slash,
-        59 => Key::Semicolon, 61 => Key::Equal,
-        91 => Key::LeftBracket, 92 => Key::Backslash, 93 => Key::RightBracket,
-        96 => Key::GraveAccent,
-        127 => Key::Delete,
-        266 => Key::NumPadDecimal, 267 => Key::NumPadDivide,
-        268 => Key::NumPadMultiply, 269 => Key::NumPadSubtract,
-        270 => Key::NumPadAdd, 271 => Key::NumPadEnter, 272 => Key::NumPadEquals,
-        273 => Key::Up, 274 => Key::Down, 275 => Key::Right, 276 => Key::Left,
-        277 => Key::Insert, 278 => Key::Home, 279 => Key::End,
-        280 => Key::PageUp, 281 => Key::PageDown,
-        300 => Key::NumLock, 301 => Key::CapsLock, 302 => Key::ScrollLock,
-        303 => Key::RightShift, 304 => Key::LeftShift,
-        305 => Key::RightCtrl, 306 => Key::LeftCtrl,
-        307 => Key::RightAlt, 308 => Key::LeftAlt,
+        97..=122 => UnityInput::Key(LETTERS[usize::from(code - 97)]),
+        48..=57 => UnityInput::Key(NUMBER_KEYS[usize::from(code - 48)]),
+        256..=265 => UnityInput::Key(NUMPAD_KEYS[usize::from(code - 256)]),
+        282..=296 => UnityInput::Key(FUNCTION[usize::from(code - 282)]),
+        8 => UnityInput::Key(Key::Backspace), 9 => UnityInput::Key(Key::Tab),
+        13 => UnityInput::Key(Key::Enter), 27 => UnityInput::Key(Key::Escape),
+        19 => UnityInput::Key(Key::Pause),
+        32 => UnityInput::Key(Key::Space), 39 => UnityInput::Key(Key::Apostrophe),
+        44 => UnityInput::Key(Key::Comma), 45 => UnityInput::Key(Key::Minus),
+        46 => UnityInput::Key(Key::Period), 47 => UnityInput::Key(Key::Slash),
+        59 => UnityInput::Key(Key::Semicolon), 61 => UnityInput::Key(Key::Equal),
+        91 => UnityInput::Key(Key::LeftBracket), 92 => UnityInput::Key(Key::Backslash),
+        93 => UnityInput::Key(Key::RightBracket), 96 => UnityInput::Key(Key::GraveAccent),
+        127 => UnityInput::Key(Key::Delete),
+        266 => UnityInput::Key(Key::NumPadDecimal), 267 => UnityInput::Key(Key::NumPadDivide),
+        268 => UnityInput::Key(Key::NumPadMultiply), 269 => UnityInput::Key(Key::NumPadSubtract),
+        270 => UnityInput::Key(Key::NumPadAdd), 271 => UnityInput::Key(Key::NumPadEnter),
+        272 => UnityInput::Key(Key::NumPadEquals),
+        273 => UnityInput::Key(Key::Up), 274 => UnityInput::Key(Key::Down),
+        275 => UnityInput::Key(Key::Right), 276 => UnityInput::Key(Key::Left),
+        277 => UnityInput::Key(Key::Insert), 278 => UnityInput::Key(Key::Home),
+        279 => UnityInput::Key(Key::End), 280 => UnityInput::Key(Key::PageUp),
+        281 => UnityInput::Key(Key::PageDown),
+        300 => UnityInput::Key(Key::NumLock), 301 => UnityInput::Key(Key::CapsLock),
+        302 => UnityInput::Key(Key::ScrollLock),
+        303 => UnityInput::Key(Key::RightShift), 304 => UnityInput::Key(Key::LeftShift),
+        305 => UnityInput::Key(Key::RightCtrl), 306 => UnityInput::Key(Key::LeftCtrl),
+        307 => UnityInput::Key(Key::RightAlt), 308 => UnityInput::Key(Key::LeftAlt),
+        323 => UnityInput::Mouse(MouseButton::Left),
+        324 => UnityInput::Mouse(MouseButton::Right),
+        325 => UnityInput::Mouse(MouseButton::Middle),
         _ => return None,
     })
 }
@@ -224,7 +261,7 @@ impl UnityHotkeys {
         Ok(Self { codes, chords, ..Self::default() })
     }
 
-    fn decode(codes: &[u16]) -> Option<Vec<Key>> {
+    fn decode(codes: &[u16]) -> Option<Vec<UnityInput>> {
         if codes.len() > 8 { return None; }
         let mut keys = Vec::new();
         for &code in codes {
@@ -262,7 +299,7 @@ impl UnityHotkeys {
         self.chords.get(unity_action(action))
     }
 
-    fn binding(&self, action: &str) -> Option<&[Key]> {
+    fn binding(&self, action: &str) -> Option<&[UnityInput]> {
         self.chord(action).map(|chord| chord.keys.as_slice())
     }
 
@@ -273,9 +310,9 @@ impl UnityHotkeys {
         let active = window.is_active();
         let block = captured || !active || self.window_was_inactive;
         self.window_was_inactive = !active;
-        let down = window.get_keys();
+        let down = unity_inputs_down(window);
         for chord in self.chords.values_mut() {
-            let held_count = chord.keys.iter().filter(|key| down.contains(key)).count();
+            let held_count = chord.keys.iter().filter(|input| down.contains(input)).count();
             let all_held = held_count != 0 && held_count == chord.keys.len();
             let exact = all_held && held_count == down.len();
 
@@ -295,13 +332,19 @@ impl UnityHotkeys {
                 // All matching chords have the same key set. A stable
                 // representative lets both clients dispatch release-into-
                 // chord events through their existing keyboard handlers.
-                self.event_key = down.last().copied();
+                self.event_key = down.iter().rev().find_map(|input| match input {
+                    UnityInput::Key(key) => Some(*key),
+                    UnityInput::Mouse(_) => None,
+                });
             }
         }
     }
 
     fn event(&self, key: Key, action: &str) -> Option<bool> {
-        self.pressed(action).map(|pressed| pressed && self.event_key == Some(key))
+        self.chord(action).map(|chord| chord.pressed && (
+            self.event_key == Some(key) || self.event_key.is_none() &&
+                chord.keys.iter().any(|input| matches!(input, UnityInput::Mouse(_)))
+        ))
     }
 
     fn pressed(&self, action: &str) -> Option<bool> {
@@ -483,7 +526,7 @@ pub(crate) struct NativeControls {
     unity: UnityHotkeys,
     selected: usize,
     mode: EditMode,
-    chord_capture: Vec<Key>,
+    chord_capture: Vec<UnityInput>,
     settings_unreadable: bool,
     notice: String,
 }
@@ -719,7 +762,8 @@ impl NativeControls {
         if !self.wasd_camera() { return false; }
         [Key::D, Key::A, Key::W, Key::S].into_iter().zip(CAMERA_ACTIONS)
             .any(|(letter, action)| key == letter &&
-                self.unity.binding(action).is_none_or(|chord| chord == [letter]))
+                self.unity.binding(action).is_none_or(|chord|
+                    chord == [UnityInput::Key(letter)]))
     }
 
     fn control_held(window: &Window) -> bool {
@@ -879,7 +923,13 @@ impl NativeControls {
 
     pub(crate) fn battle_keys_pressed(&self, window: &Window) -> Vec<Key> {
         if self.unity.claimed {
-            self.unity.event_key.into_iter().collect()
+            self.unity.event_key.or_else(|| {
+                // Reuse the existing key-action dispatch path for mouse-only
+                // chords; event() recognizes this only for pressed mouse chords.
+                self.unity.chords.values().any(|chord| chord.pressed &&
+                    chord.keys.iter().any(|input| matches!(input, UnityInput::Mouse(_))))
+                    .then_some(Key::F15)
+            }).into_iter().collect()
         } else {
             window.get_keys_pressed(KeyRepeat::No)
         }
@@ -955,22 +1005,15 @@ impl NativeControls {
             self.notice = "Key change cancelled".into();
             return;
         }
-        let down = window.get_keys();
+        let down = unity_inputs_down(window);
         if !self.chord_capture.is_empty() &&
             self.chord_capture.iter().any(|key| !down.contains(key))
         {
             let action = Self::name(self.selected);
             let mut chord = std::mem::take(&mut self.chord_capture);
             let mut codes = self.unity.codes.clone();
-            let mut encoded = Vec::new();
-            for key in chord.drain(..) {
-                let Some(code) = (0..=308).find(|&code| unity_key(code) == Some(key)) else {
-                    self.notice = "That key cannot be used in a gameplay shortcut".into();
-                    self.mode = EditMode::Navigate;
-                    return;
-                };
-                encoded.push(code);
-            }
+            let mut encoded = chord.drain(..)
+                .map(UnityInput::source_code).collect::<Vec<_>>();
             encoded.sort_unstable_by_key(|&code| (code < 303, code));
             codes.insert(unity_action(action).to_owned(), encoded);
             match UnityHotkeys::parse(codes) {
@@ -978,7 +1021,8 @@ impl NativeControls {
                 Err(error) => self.notice = error.to_string(),
             }
             self.mode = EditMode::Navigate;
-        } else if !window.get_keys_pressed(KeyRepeat::No).is_empty() {
+        } else if !window.get_keys_pressed(KeyRepeat::No).is_empty() ||
+            down.iter().any(|input| matches!(input, UnityInput::Mouse(_))) {
             self.chord_capture = down;
         }
     }
@@ -1160,7 +1204,7 @@ impl NativeControls {
             if use_chord {
                 self.chord_capture.clear();
                 self.mode = EditMode::CaptureChord;
-                self.notice = format!("{action}: press the keys together, then release");
+                self.notice = format!("{action}: press keys or mouse buttons together, then release");
             } else {
                 self.mode = EditMode::Capture;
                 self.notice = format!("Choose a letter for {action}{}",
