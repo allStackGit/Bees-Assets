@@ -267,6 +267,16 @@ class LocalInferencePool:
             self.secondary_keys[behavior] = key
         return True
 
+    def prepare_decisions(self, entries, policy):
+        # The collector already owns the original dense rows for PPO.
+        # Build the wire directly from worker chunks, rather than first
+        # concatenating a wide intermediate DecisionSteps matrix.
+        if not _structured_graph_eligible(policy):
+            return None
+        from bees_mlagents_structured_policy import CompactLocalDecisions
+        return CompactLocalDecisions.merge([steps for _,steps in entries],
+            policy.behavior_spec.action_spec,require_savings=True)
+
     def submit_async(self, requests):
         """Queue another exact-policy wave without waiting for earlier replies."""
         if not 1<=len(requests)<=16 or self.pending_waves>=self.max_pending_waves:
@@ -510,6 +520,12 @@ def _merge_local_decisions(requests, action_spec):
     steps = [request[0] for request in requests]
     if len(steps) == 1:
         return steps[0]
+    from bees_mlagents_structured_policy import CompactLocalDecisions
+    if any(isinstance(row,CompactLocalDecisions) for row in steps):
+        compact=CompactLocalDecisions.merge(steps,action_spec)
+        if compact is not None:
+            return compact
+        steps=[row.dense() if isinstance(row,CompactLocalDecisions) else row for row in steps]
     masks = None
     if action_spec.discrete_size and any(item.action_mask is not None for item in steps):
         masks = [
@@ -740,10 +756,13 @@ def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, 
     from mlagents.torch_utils import torch
     from mlagents.trainers.torch_entities.action_log_probs import LogProbsTuple
     from mlagents_envs.base_env import ActionTuple
-    from bees_mlagents_structured_policy import packed_gpu_inference
+    from bees_mlagents_structured_policy import packed_gpu_inference, CompactLocalDecisions
 
     actor = getattr(policy,"actor",None)
+    compact_rows=isinstance(decisions,CompactLocalDecisions)
     if not _structured_graph_eligible(policy):
+        if compact_rows:
+            decisions=decisions.dense()
         with packed_gpu_inference(policy,decisions.obs):
             return policy.evaluate(decisions,ids)
 
@@ -755,17 +774,21 @@ def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, 
                if decisions.action_mask is None else
                np.asarray(1-np.concatenate(decisions.action_mask,axis=1),dtype=np.float32))
     use_graph = graph_cache is not None and graph_cache.enabled
-    observations = decisions.obs
-    if use_graph and len(observations)==1 and count<=128:
+    observations = None if compact_rows else decisions.obs
+    bucket=count
+    if use_graph and (compact_rows or len(observations)==1) and count<=128:
         bucket = 1 << (count-1).bit_length()
         if bucket>count:
-            observations = [np.pad(observations[0],((0,bucket-count),(0,0)))]
+            if not compact_rows:
+                observations = [np.pad(observations[0],((0,bucket-count),(0,0)))]
             allowed = np.pad(allowed,((0,bucket-count),(0,0)),constant_values=1)
     with packed_gpu_inference(policy,observations,compact=True,graph_buckets=use_graph,
                               graph_staging=graph_cache.stage if use_graph else None,
-                              action_mask=allowed if use_graph else None) as packed:
+                              action_mask=allowed if use_graph else None,
+                              compact_observations=decisions.observations if compact_rows else None,
+                              padded_batch_size=bucket if compact_rows else None) as packed:
         if packed is None:
-            return policy.evaluate(decisions,ids)
+            return policy.evaluate(decisions.dense() if compact_rows else decisions,ids)
         if use_graph:
             from bees_mlagents_structured_policy import _training_packed_entity_plan
             masks = _training_packed_entity_plan(packed)["full"]["features"]["action_mask"]
@@ -1387,13 +1410,20 @@ def run_local_inference_owner(directory: Path) -> int:
                         try:
                             policy = policies[key]
                             stage_cpu=time.thread_time()
+                            from bees_mlagents_structured_policy import CompactLocalDecisions, BEES_OBSERVATION_SIZE
+                            compact_requests=[steps for steps,_,_ in group if isinstance(steps,CompactLocalDecisions)]
+                            if compact_requests:
+                                add_stage(compact_requests=len(compact_requests),
+                                          compact_agents=sum(len(steps) for steps in compact_requests),
+                                          compact_observation_bytes=sum(steps.observations.nbytes for steps in compact_requests),
+                                          compact_observation_dense_bytes=sum(len(steps)*BEES_OBSERVATION_SIZE*4 for steps in compact_requests))
                             combined = _merge_local_decisions(group,policy.behavior_spec.action_spec)
                             ids = [agent for _,local_ids,_ in group for agent in local_ids]
                             add_stage(merge_cpu_seconds=time.thread_time()-stage_cpu)
                             stage_cpu=time.thread_time()
                             with torch.inference_mode():
                                 if getattr(policy,"bees_batch_inference_safe",False):
-                                    info = policy.get_action(combined,0)
+                                    info = policy.get_action(combined.dense() if isinstance(combined,CompactLocalDecisions) else combined,0)
                                     output = {**info.outputs,"action":info.action,"env_action":info.env_action}
                                 elif graph_cache is not None:
                                     graph_cache.stream.wait_stream(torch.cuda.current_stream())
