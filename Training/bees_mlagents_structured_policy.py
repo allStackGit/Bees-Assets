@@ -3518,8 +3518,8 @@ class BeesStructuredActionModel(_OriginalActionModel):
         )
 
     def _sample_action(self, dists):
-        # One independent categorical draw per binary branch, but only one
-        # batched sampling operation. Avoid ten small multinomial launches.
+        # One independent categorical draw per branch with batched tensor
+        # sampling. Avoid general multinomial launches during inference.
         # Keep the vendor path for export, recurrent/unrelated policies and
         # gradient-bearing callers.
         if (not self._bees or torch.is_grad_enabled()
@@ -3550,9 +3550,14 @@ class BeesStructuredActionModel(_OriginalActionModel):
             continuous = torch.cat((movement,mixed.angle_scale*mixed.aim.sample(),communication),dim=-1)
             binary = (torch.rand_like(probs[...,0]) >= probs[...,0]).long()
             special_probs = dists.discrete[-1].probs
-            uniform = torch.rand_like(special_probs[:,:1])
-            special = (uniform >= special_probs.cumsum(dim=-1)).sum(dim=-1,keepdim=True)
+            cumulative = special_probs.cumsum(dim=-1)
+            uniform = torch.rand_like(special_probs[:,:1])*cumulative[:,-1:]
+            special = (uniform >= cumulative).sum(dim=-1,keepdim=True)
             special = special.clamp_max(special_probs.shape[-1]-1)
+            # FP32 cumulative rounding at the upper endpoint must never
+            # select a zero-probability (masked) category.
+            special = torch.where(special_probs.gather(1,special)>0,special,
+                                  special_probs.argmax(dim=-1,keepdim=True))
         discrete = [part.unsqueeze(1) for part in binary.unbind(dim=1)]
         discrete.append(special)
         return AgentAction(continuous,discrete)
