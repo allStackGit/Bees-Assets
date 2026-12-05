@@ -901,7 +901,9 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
         def finish_shared(name, run_out):
             policy = self.policies[name]
             _,global_agent_ids,ranges = shared_batches[name]
-            policy.save_memories(global_agent_ids,run_out.get("memory_out"))
+            frozen = not isinstance(policy,TorchPolicy)
+            if not frozen:
+                policy.save_memories(global_agent_ids,run_out.get("memory_out"))
             policy.check_nan_action(run_out.get("action"))
             with hierarchical_timer("BeesBatch.split"):
                 for worker,decisions,start,end in ranges:
@@ -909,7 +911,8 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                     worker_actions[worker.worker_id][name] = ActionInfo(
                         action=local_outputs.get("action",ActionTuple()),
                         env_action=local_outputs.get("env_action",ActionTuple()),
-                        outputs=local_outputs,agent_ids=list(decisions.agent_id))
+                        outputs={"action":local_outputs["action"]} if frozen else local_outputs,
+                        agent_ids=list(decisions.agent_id))
                     remaining[worker.worker_id] -= 1
             send_ready()
 
@@ -924,7 +927,9 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
             for behavior_name,entries in behavior_entries.items():
                 policy = self.policies[behavior_name]
                 binding = getattr(policy,"_bees_shared_inference",None)
-                if not isinstance(policy,TorchPolicy) or policy.use_recurrent or binding is None:
+                if binding is None or policy.use_recurrent:
+                    continue
+                if not isinstance(policy,TorchPolicy) and not getattr(policy,"bees_batch_inference_safe",False):
                     continue
                 client,key = binding
                 if not callable(getattr(client,"request_many",None)):
@@ -948,8 +953,10 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                 profiler.observe("policy_inference_prepare",time.perf_counter()-prepare_started)
         streaming = bool(shared_clients)
         send_ready()
-        async_possible = (async_enabled and len(shared_clients)==1
-                          and len(shared_batches)==len(behavior_entries))
+        # Local frozen opponents can run while the GPU owner processes
+        # shared cohorts. Only the rollout thread dispatches actions; no
+        # completion is applied until the local portion has been computed.
+        async_possible = async_enabled and len(shared_clients)==1
         if async_possible:
             client,cohorts = next(iter(shared_clients.items()))
             async_possible = (callable(getattr(client,"submit_async",None))
@@ -974,13 +981,11 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                 profiler.observe("policy_inference_prepare",time.perf_counter()-started)
                 for _,_,steps,_ in cohorts:
                     profiler.observe_inference_batch(len(steps))
-            return
-        if behavior_entries:
-            # Unsupported/mixed policy configurations retain the original
-            # synchronous path. Never interleave a control/sync reply with
-            # an async action response on the same connection.
+        elif shared_clients:
+            # A genuinely unsupported shared cohort retains the synchronous
+            # path. Drain older replies before using the same connection.
             finish_inference(self,dispatch=True)
-        for client,cohorts in shared_clients.items():
+        for client,cohorts in (() if async_possible else shared_clients.items()):
             started = time.perf_counter()
             requests = [(key,steps,ids) for _,key,steps,ids in cohorts]
             iterator = (client.iter_results(requests) if callable(getattr(client,"iter_results",None))
@@ -1091,7 +1096,9 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                     remaining[worker.worker_id] -= 1
             send_ready()
 
-        send_ready(force=True)
+        # Shared replies will dispatch their workers on completion. For
+        # mixed waves, local actions are now also ready for that callback.
+        send_ready(force=not async_possible)
 
     batched_queue_steps._bees_batched_inference = True
     batched_queue_steps._bees_cpu_inference = bool(cpu_inference)
