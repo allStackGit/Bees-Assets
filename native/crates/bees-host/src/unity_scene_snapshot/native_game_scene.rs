@@ -1254,9 +1254,6 @@ impl NativePhysicalScene {
                     controller: ControlledShipPerception {
                         effective_vision_range: ship.sight.effective_range as f32,
                         movement_disabled_for_team: policy.movement_disabled,
-                        has_special_action: special.as_ref().is_some_and(|ability|
-                            !matches!(ability, NativeAuthoredShipSpecial::Queen { .. })),
-                        special_ready: false,
                     },
                     capability: CapabilitySource {
                         special_resource_fraction: 0.0,

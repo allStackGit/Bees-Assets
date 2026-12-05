@@ -115,8 +115,6 @@ fn maximum_weapon_range(weapons: &[Option<ObservedWeapon>; 5]) -> f32 {
 pub struct ControlledShipPerception {
     pub effective_vision_range: f32,
     pub movement_disabled_for_team: bool,
-    pub has_special_action: bool,
-    pub special_ready: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -275,12 +273,12 @@ pub fn self_source_from_world(
         is_carrier: metadata.is_carrier_ship,
         has_weapons,
         has_turrets: world.ship_has_turrets(entity_id),
-        has_special: native_special.map_or(
-            controller.has_special_action, |special| special.has_special,
-        ),
-        special_ready: native_special.map_or(
-            controller.special_ready, |special| special.ready,
-        ),
+        // Policy observations are built for bound agents. Their special
+        // capability and readiness belong to the same live registration
+        // that executes the action; a stale scene-export value must never
+        // advertise an action that the CombatWorld cannot perform.
+        has_special: native_special.is_some_and(|special| special.has_special),
+        special_ready: native_special.is_some_and(|special| special.ready),
         live_allies_including_self: counts.same_side,
         live_enemies: counts.opponents,
     })
@@ -1126,7 +1124,6 @@ mod tests {
             ControlledShipPerception {
                 effective_vision_range: 50.0,
                 movement_disabled_for_team: false,
-                has_special_action: false, special_ready: false,
             },
             &mut identities,
         ).unwrap();

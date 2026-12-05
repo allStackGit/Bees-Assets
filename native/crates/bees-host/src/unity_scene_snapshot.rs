@@ -6219,8 +6219,6 @@ impl NativePhysicalScene {
                 let controller = ControlledShipPerception {
                     effective_vision_range: ship.effective_vision_range as f32,
                     movement_disabled_for_team: ship.policy_movement_disabled,
-                    has_special_action: ship.has_special_action,
-                    special_ready: ship.special_ready,
                 };
                 let capability = CapabilitySource {
                     special_resource_fraction: ship.special_resource_fraction,
