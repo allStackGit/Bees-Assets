@@ -2059,16 +2059,22 @@ def main():
                 duration=max(0.0,now-started) if started is not None else 0.0
                 state.update(planned_targets=None,transition_started=None,
                     transition_seconds=state["transition_seconds"]+duration,
-                    deadline=now+30,baseline=None,peak_ratio=0.0,peak_vram=0.0,
+                    deadline=now+(15 if not state["bootstrap_done"] else 30),
+                    baseline=None,peak_ratio=0.0,peak_vram=0.0,
                     bootstrap_sample=None)
                 log(f"[Bees adaptive collectors] topology ready: {sum(planned)} environments; "
                       f"transition_seconds={duration:.2f}",flush=True)
                 return
             if not stable and not emergency:
                 return
-            # Keep the rest of the simulation population live throughout a
-            # normal resize. Apply one actor target at a time; a hard memory
-            # emergency may retire multiple actors' tail workers together.
+            # During provisional discovery, admit two actor targets in
+            # parallel if measured RAM/VRAM leave substantial headroom.
+            # Each actor still serializes its own worker starts; retain the
+            # ordinary single-actor transition near resource limits.
+            parallel = (2 if not state["bootstrap_done"] and
+                        memory_ratio<0.60 and vram_ratio is not None and vram_ratio<0.80
+                        else 1)
+            changed=0
             for index,path in enumerate(adaptive_targets):
                 if targets[index]==planned[index]:
                     continue
@@ -2076,7 +2082,8 @@ def main():
                 tmp.write_text(str(planned[index])+"\n",encoding="ascii")
                 os.replace(tmp,path)
                 state["last_resize"]=now
-                if not emergency:
+                changed+=1
+                if not emergency and changed>=parallel:
                     break
 
         def set_count(total,reason,emergency=False):
@@ -2209,7 +2216,7 @@ def main():
                 state["bootstrap_sample"]=current
                 return
             elapsed=now-previous[0]
-            if elapsed < (60 if state["bootstrap_finished"] else 45):
+            if elapsed < (45 if state["bootstrap_finished"] else 25):
                 return
             rate=(current[1]-previous[1])/elapsed
             state["bootstrap_sample"]=current
@@ -2270,7 +2277,10 @@ def main():
             ordered=sorted(rates)
             regressed=(len(ordered)>=3 and all(rates[n]<rates[best]*0.95
                         for n in ordered[-2:]))
-            target=min(upper,count+max(collectors,count//2))
+            # Explore more quickly when memory has ample room. The
+            # measured marginal RAM ceiling remains authoritative.
+            growth=count if peak<0.50 and peak_vram<0.75 else count//2
+            target=min(upper,count+max(collectors,growth))
             if (not regressed and target>count and target not in rates and
                     peak<0.75 and peak_vram<0.90):
                 set_count(target,"bootstrap delivered experience supply")
