@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 use bees_hivemind::protocol::{GetStrategyRequest, GetTargetingRequest,
-    GET_USER_DATA_TYPE, STORE_USER_DATA_TYPE};
+    GET_USER_DATA_TYPE, STORE_USER_DATA_TYPE, GET_SETTINGS_TYPE};
 use crate::{durable_connection::DurableHiveMindConnection,
     socket::{HiveMindSocketError, HiveMindSocketEvent, NativeHiveMindSocket,
         NativeSocketMeasurements, PreparedSocketRequest, SetupLevelIdentity}};
@@ -228,6 +228,29 @@ impl NativeSocketWorker {
         Ok(hash)
     }
 
+    /// Read the original versioned user-settings DataFile. It shares the
+    /// durable account-data Hash namespace but retains its distinct
+    /// get-settings wire type and version contract.
+    pub fn get_user_settings(
+        &mut self, connection: &mut DurableHiveMindConnection, user_id: u64,
+        data_file: &str, auth_ticket: Option<&str>, version: f32,
+    ) -> Result<i64, NativeSocketWorkerError> {
+        if self.pending_user_data.len() >= MAX_PENDING_USER_DATA_REQUESTS {
+            self.queue_backpressure += 1;
+            return Err(NativeSocketWorkerError::Backpressure);
+        }
+        let (hash, prepared) = PreparedSocketRequest::user_settings_get(
+            connection, user_id, data_file.to_owned(), auth_ticket, version,
+        )?;
+        self.enqueue(prepared)?;
+        self.pending_user_data.insert(hash, PendingUserDataRequest {
+            message_type: GET_SETTINGS_TYPE,
+            user_id: user_id.to_string(),
+            data_file: data_file.to_owned(),
+        });
+        Ok(hash)
+    }
+
     /// Drain eligible pending requests without allocating NEW request hashes.
     /// A full I/O channel stops this bounded pass; the original session
     /// retains unqueued requests for the next pump. This is not a game
@@ -349,7 +372,7 @@ impl NativeSocketWorker {
                         {
                             if matches!(
                                 message_type.as_str(),
-                                GET_USER_DATA_TYPE | STORE_USER_DATA_TYPE,
+                                GET_USER_DATA_TYPE | STORE_USER_DATA_TYPE | GET_SETTINGS_TYPE,
                             ) {
                                 let Some(expected) = self.pending_user_data.remove(request_hash) else {
                                     self.user_data_correlation_rejections += 1;

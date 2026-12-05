@@ -17,6 +17,7 @@ pub const TARGETING_REQUEST_TYPE: &str = "get-matchup-strategy";
 pub const STORE_COMMANDS_TYPE: &str = "store-commands";
 pub const GET_USER_DATA_TYPE: &str = "get-user-data";
 pub const STORE_USER_DATA_TYPE: &str = "store-user-data";
+pub const GET_SETTINGS_TYPE: &str = "get-settings";
 /// Unity Utilities.Unique53Hash deliberately stays exactly representable
 /// in JavaScript Number, unlike generic 64-bit hash generators.
 pub const MAX_SAFE_REQUEST_HASH: i64 = (1_i64 << 53) - 1;
@@ -447,6 +448,38 @@ impl GetUserDataRequest {
         }
         Ok(Self { message_type: GET_USER_DATA_TYPE.to_owned(), hash,
             user_id: user_id.to_string(), data_file, auth_ticket })
+    }
+}
+
+/// Original versioned user-settings read. BeesServer routes this request
+/// through GetSettings and returns a UserDataResponse with Type get-settings.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GetUserSettingsRequest {
+    #[serde(rename = "Type")]
+    pub message_type: String,
+    #[serde(rename = "Hash")]
+    pub hash: i64,
+    #[serde(rename = "UserId")]
+    pub user_id: String,
+    #[serde(rename = "DataFile")]
+    pub data_file: String,
+    #[serde(rename = "AuthTicket")]
+    pub auth_ticket: Option<String>,
+    #[serde(rename = "Version")]
+    pub version: f32,
+}
+
+impl GetUserSettingsRequest {
+    pub fn new(
+        hash: i64, user_id: u64, data_file: String, auth_ticket: Option<String>, version: f32,
+    ) -> Result<Self, HiveMindProtocolError> {
+        if !valid_user_data_request(hash, user_id, &data_file, auth_ticket.as_deref()) ||
+            !version.is_finite() || version < 0.0
+        {
+            return Err(HiveMindProtocolError::InvalidRequest);
+        }
+        Ok(Self { message_type: GET_SETTINGS_TYPE.to_owned(), hash,
+            user_id: user_id.to_string(), data_file, auth_ticket, version })
     }
 }
 

@@ -2308,8 +2308,11 @@ fn apply_remote_side_input(
 enum NativeUserDataOperation {
     Get(PathBuf),
     GetCampaignCheckpoint(PathBuf),
+    ImportUnityProfile(PathBuf),
     Store(PathBuf),
 }
+
+const UNITY_SETTINGS_VERSION: f32 = 5.0;
 
 fn validate_native_user_data_contents(contents: &str) -> io::Result<()> {
     if contents.len() > 6 * 1024 * 1024 {
@@ -2327,6 +2330,7 @@ fn validate_native_user_data_contents(contents: &str) -> io::Result<()> {
 fn extract_unity_campaign_checkpoint(
     bytes: &[u8], output: &Path,
     campaign_catalog: Option<&Path>, challenge_catalog: Option<&Path>,
+    settings_contents: Option<&str>,
 ) -> Result<usize, Box<dyn Error>> {
     const FILES: [&str; 7] = [
         "user_progress",
@@ -2343,6 +2347,14 @@ fn extract_unity_campaign_checkpoint(
     }
     for name in FILES {
         validate_native_user_data_contents(&bundle[name])?;
+    }
+    if let Some(contents) = settings_contents {
+        if contents.len() > 64 * 1024 {
+            return Err(invalid("user-settings data exceeded the 64 KiB limit").into());
+        }
+        let json = contents.strip_prefix('\u{feff}').unwrap_or(contents);
+        serde_json::from_str::<Value>(json)
+            .map_err(|error| invalid(format!("user-settings data must contain valid JSON: {error}")))?;
     }
     let extracted_bytes = FILES.iter().map(|name| bundle[*name].len()).sum();
 
@@ -2361,6 +2373,15 @@ fn extract_unity_campaign_checkpoint(
         }
         UnityLibraryProgress::import(&output.join("user_progress"), output)
             .map_err(|error| contextual("import native library progress from campaign checkpoint", error))?;
+        if let Some(contents) = settings_contents {
+            let settings_path = output.join("user_settings_data");
+            persist_new_private_bytes(&settings_path, contents.as_bytes())
+                .map_err(|error| contextual("publish extracted Unity settings", error))?;
+            #[cfg(feature = "client")]
+            bees_host::presentation::import_unity_controls_for_profile(
+                &settings_path, Some(output),
+            ).map_err(|error| contextual("import native controls from account settings", error))?;
+        }
         #[cfg(feature = "client")]
         unity_freeplay::OwnedFreeplayFleet::import(unity_freeplay::FleetFiles {
             fleet: &output.join("fleet_data"),
@@ -2410,7 +2431,7 @@ fn run_extract_unity_campaign_checkpoint(
 ) -> Result<(), Box<dyn Error>> {
     let bytes = unity_library_progress::read_json_bytes(source, 8 * 1024 * 1024)?;
     let extracted_bytes = extract_unity_campaign_checkpoint(
-        &bytes, output, campaign_catalog, challenge_catalog,
+        &bytes, output, campaign_catalog, challenge_catalog, None,
     )?;
     println!("{}", json!({
         "kind": "native_unity_campaign_checkpoint_extracted",
@@ -2426,19 +2447,26 @@ fn run_extract_unity_campaign_checkpoint(
     Ok(())
 }
 
-/// Native one-file account access uses the same durable Hash allocator and
-/// authenticated socket as gameplay. Downloads are create-only private files,
-/// so an existing local save can never be silently overwritten by a remote row.
+/// Native account access uses the same durable Hash allocator and authenticated
+/// socket as gameplay. Downloads are create-only private files, so an existing
+/// local save can never be silently overwritten by a remote row.
 fn run_hivemind_user_data(
     endpoint: String, user_id: u64, data_file: String,
     checkpoint: &Path, operation: NativeUserDataOperation,
     auth_ticket: Option<String>, allow_insecure_loopback: bool,
     campaign_catalog: Option<&Path>, challenge_catalog: Option<&Path>,
 ) -> Result<(), Box<dyn Error>> {
-    if matches!(&operation, NativeUserDataOperation::GetCampaignCheckpoint(_)) &&
+    if matches!(&operation,
+        NativeUserDataOperation::GetCampaignCheckpoint(_) |
+        NativeUserDataOperation::ImportUnityProfile(_)
+    ) &&
         data_file != "__campaign_checkpoint__"
     {
         return Err(invalid("campaign checkpoint download requires DataFile __campaign_checkpoint__").into());
+    }
+    #[cfg(not(feature = "client"))]
+    if matches!(&operation, NativeUserDataOperation::ImportUnityProfile(_)) {
+        return Err(invalid("full Unity profile import requires a client-enabled build").into());
     }
     let store_contents = match &operation {
         NativeUserDataOperation::Store(path) => {
@@ -2456,25 +2484,45 @@ fn run_hivemind_user_data(
             validate_native_user_data_contents(&contents)?;
             Some(contents)
         }
-        NativeUserDataOperation::Get(_) | NativeUserDataOperation::GetCampaignCheckpoint(_) => None,
+        NativeUserDataOperation::Get(_) |
+        NativeUserDataOperation::GetCampaignCheckpoint(_) |
+        NativeUserDataOperation::ImportUnityProfile(_) => None,
     };
 
     let mut connection = DurableHiveMindConnection::open(checkpoint)?;
     let mut worker = NativeSocketWorker::start(endpoint, allow_insecure_loopback)
         .map_err(|error| contextual("HiveMind user-data socket", format!("{error:?}")))?;
     let store_bytes = store_contents.as_ref().map_or(0, String::len);
-    let request_hash = match (&operation, store_contents) {
-        (NativeUserDataOperation::Get(_) | NativeUserDataOperation::GetCampaignCheckpoint(_), None) => worker.get_user_data(
-            &mut connection, user_id, &data_file, auth_ticket.as_deref(),
-        ),
-        (NativeUserDataOperation::Store(_), Some(contents)) => worker.store_user_data(
+    let request_data_files: Vec<&str> = if matches!(&operation, NativeUserDataOperation::ImportUnityProfile(_)) {
+        vec!["__campaign_checkpoint__", "user_settings_data"]
+    } else {
+        vec![data_file.as_str()]
+    };
+    let request_hashes = match (&operation, store_contents) {
+        (NativeUserDataOperation::Get(_) |
+            NativeUserDataOperation::GetCampaignCheckpoint(_), None) => vec![worker.get_user_data(
+                &mut connection, user_id, &data_file, auth_ticket.as_deref(),
+            )],
+        (NativeUserDataOperation::ImportUnityProfile(_), None) => {
+            let checkpoint_hash = worker.get_user_data(
+                &mut connection, user_id, "__campaign_checkpoint__", auth_ticket.as_deref(),
+            );
+            let settings_hash = worker.get_user_settings(
+                &mut connection, user_id, "user_settings_data", auth_ticket.as_deref(),
+                UNITY_SETTINGS_VERSION,
+            );
+            vec![checkpoint_hash, settings_hash]
+        }
+        (NativeUserDataOperation::Store(_), Some(contents)) => vec![worker.store_user_data(
             &mut connection, user_id, &data_file, contents, auth_ticket.as_deref(),
-        ),
+        )],
         _ => return Err(invalid("invalid native user-data operation").into()),
-    }.map_err(|error| contextual("queue HiveMind user-data request", format!("{error:?}")))?;
+    }.into_iter().collect::<Result<Vec<_>, _>>()
+        .map_err(|error| contextual("queue HiveMind user-data request", format!("{error:?}")))?;
 
     let deadline = Instant::now() + Duration::from_secs(30);
-    let response = loop {
+    let mut responses = HashMap::with_capacity(request_hashes.len());
+    while responses.len() < request_hashes.len() {
         if let Some(event) = worker.poll_event()
             .map_err(|error| contextual("HiveMind user-data response", format!("{error:?}")))?
         {
@@ -2483,16 +2531,16 @@ fn run_hivemind_user_data(
             } = event else {
                 return Err(invalid("unexpected HiveMind setup response to user-data request").into());
             };
-            if response_hash != request_hash {
+            if !request_hashes.contains(&response_hash) {
                 return Err(invalid("HiveMind returned a different user-data request hash").into());
             }
             let response = bees_hivemind::wire::decode_user_data_response_frame(
-                &frame, request_hash,
+                &frame, response_hash,
             ).map_err(|error| contextual("decode HiveMind user-data response", format!("{error:?}")))?;
             if response.message_type != message_type {
                 return Err(invalid("HiveMind user-data response type changed during decoding").into());
             }
-            break response;
+            responses.insert(response_hash, response);
         }
         if worker.closed() {
             return Err(invalid("HiveMind user-data socket closed before its response").into());
@@ -2502,46 +2550,76 @@ fn run_hivemind_user_data(
                 "HiveMind user-data request timed out after 30 seconds").into());
         }
         std::thread::sleep(Duration::from_millis(10));
-    };
+    }
 
     let expected_user_id = user_id.to_string();
+    let validate_response = |response: &bees_hivemind::protocol::UserDataResponse, expected_file: &str| {
+        if let Some(status) = response.status.filter(|&status| status != 200) {
+            return Err(invalid(format!("HiveMind rejected user-data read with status {status}")));
+        }
+        if response.contents.is_some() && (
+            response.filename.as_deref() != Some(expected_file) ||
+            response.user_id.as_deref() != Some(expected_user_id.as_str())
+        ) {
+            return Err(invalid("HiveMind user-data response does not match the requested account file"));
+        }
+        Ok(())
+    };
+    let operation_name = match &operation {
+        NativeUserDataOperation::Get(_) => "get",
+        NativeUserDataOperation::GetCampaignCheckpoint(_) => "get_campaign_checkpoint",
+        NativeUserDataOperation::ImportUnityProfile(_) => "import_unity_profile",
+        NativeUserDataOperation::Store(_) => "store",
+    };
     let transferred_bytes = match operation {
         NativeUserDataOperation::Get(path) => {
-            if let Some(status) = response.status.filter(|&status| status != 200) {
-                return Err(invalid(format!("HiveMind rejected user-data read with status {status}")).into());
-            }
+            let response = responses.get(&request_hashes[0]).ok_or_else(|| invalid("missing correlated user-data response"))?;
+            validate_response(response, &data_file)?;
             let Some(contents) = response.contents.as_deref() else {
                 return Err(io::Error::new(ErrorKind::NotFound,
                     "HiveMind has no stored contents for this DataFile").into());
             };
-            if response.filename.as_deref() != Some(data_file.as_str()) ||
-                response.user_id.as_deref() != Some(expected_user_id.as_str())
-            {
-                return Err(invalid("HiveMind user-data response does not match the requested account file").into());
-            }
             validate_native_user_data_contents(contents)?;
             persist_new_private_bytes(&path, contents.as_bytes())?;
             contents.len()
         }
         NativeUserDataOperation::GetCampaignCheckpoint(output) => {
-            if let Some(status) = response.status.filter(|&status| status != 200) {
-                return Err(invalid(format!("HiveMind rejected user-data read with status {status}")).into());
-            }
+            let response = responses.get(&request_hashes[0]).ok_or_else(|| invalid("missing correlated user-data response"))?;
+            validate_response(response, &data_file)?;
             let Some(contents) = response.contents.as_deref() else {
                 return Err(io::Error::new(ErrorKind::NotFound,
                     "HiveMind has no stored campaign checkpoint for this account").into());
             };
-            if response.filename.as_deref() != Some(data_file.as_str()) ||
-                response.user_id.as_deref() != Some(expected_user_id.as_str())
-            {
-                return Err(invalid("HiveMind user-data response does not match the requested account file").into());
-            }
             validate_native_user_data_contents(contents)?;
             extract_unity_campaign_checkpoint(
-                contents.as_bytes(), &output, campaign_catalog, challenge_catalog,
+                contents.as_bytes(), &output, campaign_catalog, challenge_catalog, None,
             )?
         }
+        NativeUserDataOperation::ImportUnityProfile(output) => {
+            #[cfg(feature = "client")]
+            {
+                let checkpoint_response = responses.get(&request_hashes[0])
+                    .ok_or_else(|| invalid("missing campaign checkpoint response"))?;
+                validate_response(checkpoint_response, "__campaign_checkpoint__")?;
+                let Some(contents) = checkpoint_response.contents.as_deref() else {
+                    return Err(io::Error::new(ErrorKind::NotFound,
+                        "HiveMind has no stored campaign checkpoint for this account").into());
+                };
+                validate_native_user_data_contents(contents)?;
+                let settings_response = responses.get(&request_hashes[1])
+                    .ok_or_else(|| invalid("missing user-settings response"))?;
+                validate_response(settings_response, "user_settings_data")?;
+                let settings = settings_response.contents.as_deref();
+                let imported_bytes = extract_unity_campaign_checkpoint(
+                    contents.as_bytes(), &output, campaign_catalog, challenge_catalog, settings,
+                )?;
+                imported_bytes + settings.map_or(0, str::len)
+            }
+            #[cfg(not(feature = "client"))]
+            return Err(invalid("full Unity profile import requires a client-enabled build").into());
+        }
         NativeUserDataOperation::Store(_) => {
+            let response = responses.get(&request_hashes[0]).ok_or_else(|| invalid("missing correlated user-data response"))?;
             if response.status != Some(200) {
                 return Err(invalid(format!("HiveMind rejected user-data write with status {:?}",
                     response.status)).into());
@@ -2551,11 +2629,13 @@ fn run_hivemind_user_data(
     };
     println!("{}", json!({
         "kind": "native_hivemind_user_data",
-        "operation": if response.message_type == bees_hivemind::protocol::GET_USER_DATA_TYPE { "get" } else { "store" },
+        "operation": operation_name,
         "user_id": user_id,
         "data_file": data_file,
-        "request_hash": request_hash,
-        "status": response.status,
+        "request_data_files": request_data_files,
+        "request_hashes": request_hashes,
+        "response_statuses": request_hashes.iter().filter_map(|hash|
+            responses.get(hash).map(|response| response.status)).collect::<Vec<_>>(),
         "transferred_bytes": transferred_bytes,
         "socket_measurements": worker.measurements(),
     }));
@@ -2565,7 +2645,7 @@ fn run_hivemind_user_data(
 const USAGE: &str = "Usage: bees [play|run|serve] <run.json> [--output-dir <new-dir>] [--capture <frame.ppm>]
        bees hivemind-reconcile <connection-checkpoint.json> --list
        bees hivemind-reconcile <connection-checkpoint.json> --review <review.json>
-       bees hivemind-user-data <endpoint> <user-id|steam> <DataFile> (--get <new-file> | --get-campaign-checkpoint <new-private-dir> | --store <source-file>) --checkpoint <connection.json> [--campaign-catalog <catalog.json>] [--challenge-catalog <catalog.json>] [--auth-ticket-env <name>] [--allow-insecure-loopback]
+       bees hivemind-user-data <endpoint> <user-id|steam> <DataFile> (--get <new-file> | --get-campaign-checkpoint <new-private-dir> | --import-unity-profile <new-private-dir> | --store <source-file>) --checkpoint <connection.json> [--campaign-catalog <catalog.json>] [--challenge-catalog <catalog.json>] [--auth-ticket-env <name>] [--allow-insecure-loopback]
        bees extract-unity-campaign-checkpoint <__campaign_checkpoint__> --output-dir <new-private-dir> [--campaign-catalog <catalog.json>] [--challenge-catalog <catalog.json>]
        bees menu <catalog.json> --output-dir <battle-runs>
        bees library <library.json> --output-dir <player-save-root>
@@ -3263,6 +3343,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     operation = Some(NativeUserDataOperation::GetCampaignCheckpoint(PathBuf::from(
                         args.next().ok_or_else(|| invalid(USAGE))?,
                     ))),
+                Some("--import-unity-profile") if operation.is_none() =>
+                    operation = Some(NativeUserDataOperation::ImportUnityProfile(PathBuf::from(
+                        args.next().ok_or_else(|| invalid(USAGE))?,
+                    ))),
                 Some("--store") if operation.is_none() =>
                     operation = Some(NativeUserDataOperation::Store(PathBuf::from(
                         args.next().ok_or_else(|| invalid(USAGE))?,
@@ -3284,7 +3368,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         let operation = operation.ok_or_else(|| invalid(USAGE))?;
         let checkpoint = checkpoint.ok_or_else(|| invalid(USAGE))?;
         if (campaign_catalog.is_some() || challenge_catalog.is_some()) &&
-            !matches!(&operation, NativeUserDataOperation::GetCampaignCheckpoint(_))
+            !matches!(&operation,
+                NativeUserDataOperation::GetCampaignCheckpoint(_) |
+                NativeUserDataOperation::ImportUnityProfile(_)
+            )
         {
             return Err(invalid("career catalogs require --get-campaign-checkpoint").into());
         }
