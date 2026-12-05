@@ -3338,20 +3338,21 @@ fn collect_remote_audio(
 /// same bounded collider schema is used by ships and obstacles: LAN cursor
 /// selection must not substitute a fixed-size point for wide live hulls.
 fn wire_primary_hull(shape: &ShipShape) -> Value {
+    const MAX_REMOTE_HULL_VERTICES: usize = 8192;
     match shape {
         ShipShape::Circle { offset, radius } =>
             json!({"kind":"circle","offset":[offset.x,offset.y],"radius":radius}),
         ShipShape::Box { offset, half_extents } =>
             json!({"kind":"box","offset":[offset.x,offset.y],
                    "half_extents":[half_extents.x,half_extents.y]}),
-        ShipShape::Polygon(vertices) if vertices.len()<=64 =>
+        ShipShape::Polygon(vertices) if vertices.len() <= MAX_REMOTE_HULL_VERTICES =>
             json!({"kind":"polygon","vertices":vertices.iter()
                 .map(|point|[point.x,point.y]).collect::<Vec<_>>()}),
-        // The caller also emits the actual cached primary AABB for older
-        // imported polygons with more vertices. Never truncate a hull.
+        // The caller also emits exact bounds if invalid geometry ever reaches
+        // the transport. Never truncate a valid source hull.
         ShipShape::Polygon(_) => Value::Null,
         ShipShape::CompoundPolygon(paths)
-            if paths.iter().map(|path| path.len()).sum::<usize>() <= 64 =>
+            if paths.iter().map(|path| path.len()).sum::<usize>() <= MAX_REMOTE_HULL_VERTICES =>
         {
             json!({"kind":"compound_polygon","paths":paths.iter().map(|path|
                 path.iter().map(|point|[point.x,point.y]).collect::<Vec<_>>()

@@ -2404,10 +2404,15 @@ fn point_from_wire(value: &Value) -> Option<Vec2> {
 enum RemotePrimaryHull {
     Circle { center: Vec2, radius: f32 },
     Polygon { vertices: [Vec2; 64], len: usize },
+    LargePolygon { vertices: Box<[Vec2]> },
     CompoundPolygon {
         vertices: [Vec2; 64],
         ranges: [(usize, usize); 64],
         path_count: usize,
+    },
+    LargeCompoundPolygon {
+        vertices: Box<[Vec2]>,
+        ranges: Box<[(usize, usize)]>,
     },
 }
 
@@ -2433,6 +2438,16 @@ impl RemotePrimaryHull {
                 }
                 Aabb { min, max }
             }
+            Self::LargePolygon { vertices } => {
+                let mut points = vertices.iter();
+                let mut min = *points.next().expect("nonempty validated polygon");
+                let mut max = min;
+                for &point in points {
+                    min = Vec2::new(min.x.min(point.x), min.y.min(point.y));
+                    max = Vec2::new(max.x.max(point.x), max.y.max(point.y));
+                }
+                Aabb { min, max }
+            }
             Self::CompoundPolygon { vertices, ranges, path_count } => {
                 let mut min = Vec2::new(f32::INFINITY, f32::INFINITY);
                 let mut max = Vec2::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
@@ -2441,6 +2456,16 @@ impl RemotePrimaryHull {
                         min = Vec2::new(min.x.min(point.x), min.y.min(point.y));
                         max = Vec2::new(max.x.max(point.x), max.y.max(point.y));
                     }
+                }
+                Aabb { min, max }
+            }
+            Self::LargeCompoundPolygon { vertices, .. } => {
+                let mut points = vertices.iter();
+                let mut min = *points.next().expect("nonempty validated compound polygon");
+                let mut max = min;
+                for &point in points {
+                    min = Vec2::new(min.x.min(point.x), min.y.min(point.y));
+                    max = Vec2::new(max.x.max(point.x), max.y.max(point.y));
                 }
                 Aabb { min, max }
             }
@@ -2453,8 +2478,13 @@ impl RemotePrimaryHull {
                 circles_overlap(point, radius, *center, *hull_radius),
             Self::Polygon { vertices, len } =>
                 circle_overlaps_polygon(point, radius, &vertices[..*len]),
+            Self::LargePolygon { vertices } =>
+                circle_overlaps_polygon(point, radius, vertices),
             Self::CompoundPolygon { vertices, ranges, path_count } =>
                 ranges[..*path_count].iter().any(|&(start, len)|
+                    circle_overlaps_polygon(point, radius, &vertices[start..start + len])),
+            Self::LargeCompoundPolygon { vertices, ranges } =>
+                ranges.iter().any(|&(start, len)|
                     circle_overlaps_polygon(point, radius, &vertices[start..start + len])),
         }
     }
@@ -2469,8 +2499,13 @@ impl RemotePrimaryHull {
                 circle_overlaps_polygon(*center,*radius,&rectangle),
             Self::Polygon{vertices,len} =>
                 polygons_overlap(&vertices[..*len],&rectangle),
+            Self::LargePolygon { vertices } =>
+                polygons_overlap(vertices, &rectangle),
             Self::CompoundPolygon { vertices, ranges, path_count } =>
                 ranges[..*path_count].iter().any(|&(start, len)|
+                    polygons_overlap(&vertices[start..start + len], &rectangle)),
+            Self::LargeCompoundPolygon { vertices, ranges } =>
+                ranges.iter().any(|&(start, len)|
                     polygons_overlap(&vertices[start..start + len], &rectangle)),
         }
     }
@@ -2495,8 +2530,22 @@ impl RemotePrimaryHull {
                         screen(camera, vertices[(index + 1) % *len]), color);
                 }
             }
+            Self::LargePolygon { vertices } => {
+                for index in 0..vertices.len() {
+                    line(pixels, screen(camera, vertices[index]),
+                        screen(camera, vertices[(index + 1) % vertices.len()]), color);
+                }
+            }
             Self::CompoundPolygon { vertices, ranges, path_count } => {
                 for &(start, len) in &ranges[..*path_count] {
+                    for index in 0..len {
+                        line(pixels, screen(camera, vertices[start + index]),
+                            screen(camera, vertices[start + (index + 1) % len]), color);
+                    }
+                }
+            }
+            Self::LargeCompoundPolygon { vertices, ranges } => {
+                for &(start, len) in ranges.iter() {
                     for index in 0..len {
                         line(pixels, screen(camera, vertices[start + index]),
                             screen(camera, vertices[start + (index + 1) % len]), color);
@@ -2539,34 +2588,62 @@ fn remote_collider_hull(collider: &Value, center: Vec2,
         }
         Some("polygon") => {
             let points = collider["vertices"].as_array()
-                .filter(|vertices| (3..=64).contains(&vertices.len()))?;
-            let mut vertices = [Vec2::ZERO; 64];
-            for (index, source) in points.iter().enumerate() {
-                vertices[index] = pose.transform_point(point_from_wire(source)?);
+                .filter(|vertices| (3..=8192).contains(&vertices.len()))?;
+            if points.len() <= 64 {
+                let mut vertices = [Vec2::ZERO; 64];
+                for (index, source) in points.iter().enumerate() {
+                    vertices[index] = pose.transform_point(point_from_wire(source)?);
+                }
+                return Some(RemotePrimaryHull::Polygon {
+                    vertices, len: points.len(),
+                });
             }
-            return Some(RemotePrimaryHull::Polygon {
-                vertices, len: points.len(),
+            let vertices = points.iter().map(|source|
+                point_from_wire(source).map(|point| pose.transform_point(point)))
+                .collect::<Option<Vec<_>>>()?;
+            return Some(RemotePrimaryHull::LargePolygon {
+                vertices: vertices.into_boxed_slice(),
             });
         }
         Some("compound_polygon") => {
             let paths = collider["paths"].as_array()
-                .filter(|paths| !paths.is_empty() && paths.len() <= 64)?;
-            let mut vertices = [Vec2::ZERO; 64];
-            let mut ranges = [(0, 0); 64];
-            let mut vertex_count = 0;
-            for (path_index, path) in paths.iter().enumerate() {
-                let points = path.as_array()
-                    .filter(|points| points.len() >= 3 &&
-                        vertex_count + points.len() <= vertices.len())?;
-                let start = vertex_count;
-                for source in points {
-                    vertices[vertex_count] = pose.transform_point(point_from_wire(source)?);
-                    vertex_count += 1;
+                .filter(|paths| !paths.is_empty())?;
+            let total_vertices = paths.iter().try_fold(0usize, |total, path| {
+                let count = path.as_array()?.len();
+                if count < 3 { return None; }
+                (total.checked_add(count)? <= 8192).then_some(total + count)
+            })?;
+            if total_vertices <= 64 {
+                let mut fixed_vertices = [Vec2::ZERO; 64];
+                let mut fixed_ranges = [(0, 0); 64];
+                let mut vertex_count = 0;
+                for (path_index, path) in paths.iter().enumerate() {
+                    let points = path.as_array()?;
+                    let start = vertex_count;
+                    for source in points {
+                        fixed_vertices[vertex_count] = pose.transform_point(point_from_wire(source)?);
+                        vertex_count += 1;
+                    }
+                    fixed_ranges[path_index] = (start, points.len());
                 }
-                ranges[path_index] = (start, points.len());
+                return Some(RemotePrimaryHull::CompoundPolygon {
+                    vertices: fixed_vertices, ranges: fixed_ranges,
+                    path_count: paths.len(),
+                });
             }
-            return Some(RemotePrimaryHull::CompoundPolygon {
-                vertices, ranges, path_count: paths.len(),
+            let mut vertices = Vec::with_capacity(total_vertices);
+            let mut ranges = Vec::with_capacity(paths.len());
+            for path in paths {
+                let points = path.as_array()?;
+                let start = vertices.len();
+                for source in points {
+                    vertices.push(pose.transform_point(point_from_wire(source)?));
+                }
+                ranges.push((start, points.len()));
+            }
+            return Some(RemotePrimaryHull::LargeCompoundPolygon {
+                vertices: vertices.into_boxed_slice(),
+                ranges: ranges.into_boxed_slice(),
             });
         }
         _ => {}
