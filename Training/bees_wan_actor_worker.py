@@ -2253,6 +2253,8 @@ class ActorSession:
         self._discard_metrics_lock = threading.Lock()
         self._discard_metrics = collections.Counter()
         self._completed_unity_steps_total = 0
+        self._completed_episode_steps = 0
+        self._completed_episodes = 0
         self._staged_steps_total = 0
         self._staged_steps_per_sec = None
         self._last_staged_rate_sample = None
@@ -2424,6 +2426,8 @@ class ActorSession:
                 "env_count": self.env_count,
                 "staged_steps_total": self._staged_steps_total,
                 "completed_unity_steps_total": self._completed_unity_steps_total,
+                "completed_episode_steps_total": self._completed_episode_steps,
+                "completed_agent_episodes_total": self._completed_episodes,
                 "accepted_steps_total": self._accepted_steps_total,
                 "accepted_trajectories_total": self._accepted_trajectories_total,
                 "learner_consumed_steps_total": self._learner_consumed_steps_total,
@@ -2765,8 +2769,9 @@ class ActorSession:
             behavior_specs = _expand_hybrid_behavior_specs(behavior_specs, hybrid_ratio)
         self._behavior_specs = dict(behavior_specs)
 
+        actor = self
         class _DiscardingActorStatsReporter(StatsReporter):
-            """Do not retain ML-Agents stats in a rollout-only process.
+            """Keep only bounded, additive episode-length counters in actors.
 
             StatsReporter.add_stat appends to process-global lists that only
             StatsReporter.write_stats clears. WAN actors have no trainer stats
@@ -2775,7 +2780,10 @@ class ActorSession:
             """
 
             def add_stat(self, key: str, value: float, aggregation=None) -> None:
-                pass
+                if key == "Environment/Episode Length" and math.isfinite(value) and value >= 0:
+                    with actor._throughput_lock:
+                        actor._completed_episode_steps += int(value)
+                        actor._completed_episodes += 1
 
             def set_stat(self, key: str, value: float) -> None:
                 pass
