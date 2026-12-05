@@ -2508,7 +2508,9 @@ on each captured decision. Supply enough learner decisions for a configured
 minibatch. The learner uses the native group's terminal rewards. For an individual death, it closes that
 controller's trajectory and bootstraps using surviving teammates. Controllers
 lost when their side is eliminated receive the source's inactive faction
-observation and final group reward. Controller rebinding is still unsupported.
+observation and final group reward. Recycled source Agents are split into
+authenticated physical binding lifetimes for PPO trajectory reconstruction;
+group rewards remain attributed to the original MA-POCA Agent and team.
 
 For one operator- or Experiment Hub-owned rollout followed by one optimizer
 update, run
