@@ -2282,7 +2282,11 @@ function allocationBlockReason(machines,job,preferredMachineId=null) {
                     mismatches.push('trainer protocol or hyperparameters');
                 if((frozen.wan_actors||0)>0)for(const key of ['wan_release_sha256','wan_key_fingerprint'])
                     if(!frozen[key]||pinned[key]!==frozen[key])mismatches.push(key);
-                return machine.id+': incompatible '+(mismatches.join(', ')||'frozen runtime');
+                const details=mismatches.includes('runtime_version')
+                    ?' (job '+String(frozen.runtime_version||'missing').slice(0,12)+
+                        ', worker '+String(pinned.runtime_version||'missing').slice(0,12)+')'
+                    :'';
+                return machine.id+': incompatible '+(mismatches.join(', ')||'frozen runtime')+details;
             }).join('; ');
         }
         const evaluated=compatible.filter(machine=>supportsEvaluation(machine.evaluation_suites,job));
