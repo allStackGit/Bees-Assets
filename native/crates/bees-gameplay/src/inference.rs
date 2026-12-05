@@ -436,6 +436,12 @@ impl NativeLevelInferenceBatch {
             .map_err(|_| NativeInferenceError::SnapshotStateMismatch)?;
         let special = combat.policy_special_observations(ship_id)
             .ok_or(NativeInferenceError::SnapshotStateMismatch)?;
+        let mining_possible = combat.policy_mining_capability(ship_id)
+            .ok_or(NativeInferenceError::SnapshotStateMismatch)?;
+        let healing_possible = combat.policy_healing_capability(ship_id)
+            .ok_or(NativeInferenceError::SnapshotStateMismatch)?;
+        let warp_possible = combat.policy_warp_capability(ship_id)
+            .ok_or(NativeInferenceError::SnapshotStateMismatch)?;
         let obs = snapshot.ship;
         if !body.active || ship.vitals.is_dead() ||
             obs.ship_type != ship.ship_type ||
@@ -451,6 +457,9 @@ impl NativeLevelInferenceBatch {
             obs.live_enemies != counts.opponents ||
             obs.has_special != special.has_special ||
             obs.special_ready != special.ready ||
+            snapshot.capability.mining_possible != mining_possible ||
+            snapshot.capability.healing_possible != healing_possible ||
+            snapshot.capability.warp_possible != warp_possible ||
             snapshot.capability.special_resource_fraction != special.resource_fraction ||
             snapshot.capability.special_cooldown_fraction != special.cooldown_fraction ||
             snapshot.capability.special_phase != special.phase {
