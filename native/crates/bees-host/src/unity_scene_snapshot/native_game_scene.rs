@@ -1276,7 +1276,6 @@ impl NativePhysicalScene {
                 });
                 source_policy_inputs.insert(id, NativeSourcePolicyInputs {
                     controller: ControlledShipPerception {
-                        effective_vision_range: ship.sight.effective_range as f32,
                         movement_disabled_for_team: policy.movement_disabled,
                     },
                     capability: CapabilitySource {

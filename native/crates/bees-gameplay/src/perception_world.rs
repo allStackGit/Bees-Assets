@@ -68,6 +68,8 @@ impl From<CombatWorldError> for NativeWorldPerceptionError {
 /// the native Level's actual visibility and discovery registries.
 pub struct NativeLevelPerceptionInputs<'a> {
     pub level_bounds: Aabb,
+    /// Source-authored range from the owning Level's live vision registry.
+    pub effective_vision_range: f32,
     pub controller: ControlledShipPerception,
     pub capability: CapabilitySource,
     /// Original living carrier, if the observer is its child. Its
@@ -224,7 +226,8 @@ impl NativeWorldPerceptionAssembler {
         let metadata = authored_ship(ship_id)
             .ok_or(NativeWorldPerceptionError::MissingAuthoredShip(ship_id))?;
         let ship = self_source_from_world(
-            world, ship_id, inputs.level_bounds, metadata,
+            world, ship_id, inputs.level_bounds,
+            inputs.effective_vision_range, metadata,
             inputs.controller, &mut self.identities,
         )?;
         let mut capability =

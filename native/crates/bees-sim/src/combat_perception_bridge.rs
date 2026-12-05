@@ -138,7 +138,6 @@ fn total_observed_firepower(
 /// movement-enabled flag is independent of ship's base physical mobility.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ControlledShipPerception {
-    pub effective_vision_range: f32,
     pub movement_disabled_for_team: bool,
 }
 
@@ -255,6 +254,7 @@ pub fn self_source_from_world(
     world: &CombatWorld,
     entity_id: i64,
     level_bounds: Aabb,
+    effective_vision_range: f32,
     metadata: AuthoredShipPerception,
     controller: ControlledShipPerception,
     identities: &mut EpisodeShipIdentities,
@@ -263,8 +263,7 @@ pub fn self_source_from_world(
     let has_weapons = metadata.observed_weapons.iter().any(Option::is_some) ||
         world.ship_has_turrets(entity_id);
     if !metadata.valid() ||
-        !controller.effective_vision_range.is_finite() ||
-        controller.effective_vision_range < 0.0 ||
+        !effective_vision_range.is_finite() || effective_vision_range < 0.0 ||
         (world.ship_has_turrets(entity_id) && !has_weapons) {
         return Err(CombatPerceptionError::InvalidAuthoredMetadata);
     }
@@ -292,7 +291,7 @@ pub fn self_source_from_world(
         linear_velocity: body.motion.body_velocity,
         rotation_speed: body.motion.rotation_speed_degrees_per_second,
         longest_side: authored_longest_side(ship.ship_type)?,
-        effective_vision_range: controller.effective_vision_range,
+        effective_vision_range,
         max_range: maximum_weapon_range(&observed_weapons),
         firepower: total_observed_firepower(
             world, entity_id, &observed_weapons, metadata.firepower,
@@ -1149,9 +1148,8 @@ mod tests {
         };
         let mut identities = EpisodeShipIdentities::new(5, 100).unwrap();
         let own = self_source_from_world(
-            &world, 1, bounds, metadata,
+            &world, 1, bounds, 50.0, metadata,
             ControlledShipPerception {
-                effective_vision_range: 50.0,
                 movement_disabled_for_team: false,
             },
             &mut identities,

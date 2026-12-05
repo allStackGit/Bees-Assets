@@ -618,8 +618,6 @@ impl NativePolicyOnlyMetadata {
                 !saved.authored_ships.contains_key(&id) ||
                 !self.sides.contains_key(&agent.side) ||
                 agent.route.team_id > 1 ||
-                !agent.controller.effective_vision_range.is_finite() ||
-                agent.controller.effective_vision_range < 0.0 ||
                 [
                     agent.capability.special_resource_fraction,
                     agent.capability.special_cooldown_fraction,
@@ -943,8 +941,6 @@ impl NativePolicyOnlyMetadata {
         let mut seen_group_agents = std::collections::HashSet::new();
         for agent in agents {
             if agent.ship_id <= 0 || agent.side <= 0 ||
-                !agent.controller.effective_vision_range.is_finite() ||
-                agent.controller.effective_vision_range < 0.0 ||
                 !agent.capability.special_resource_fraction.is_finite() ||
                 !agent.capability.special_cooldown_fraction.is_finite() ||
                 !agent.capability.special_phase.is_finite() ||
@@ -1245,7 +1241,6 @@ impl NativeLevelRewardMetadata for NativePolicyOnlyMetadata {
             }
             let route = parent_agent.route;
             let mut controller = parent_agent.controller;
-            controller.effective_vision_range = template.vision.effective_range as f32;
             controller.has_weapons = true;
             controller.has_turrets = false;
             controller.has_special_action = true;
@@ -2463,6 +2458,9 @@ impl NativeLevelObservationContext for NativePolicyOnlyMetadata {
             .minerals_mined_this_level;
         Ok(NativeLevelPerceptionInputs {
             level_bounds: self.bounds,
+            effective_vision_range: self.effective_vision.get(&ship_id)
+                .ok_or(PolicyOnlyMetadataError::InvalidSource)?
+                .effective_range as f32,
             controller: agent.controller,
             capability,
             parent_carrier_id,

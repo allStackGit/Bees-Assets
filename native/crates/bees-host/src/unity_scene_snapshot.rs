@@ -6220,7 +6220,6 @@ impl NativePhysicalScene {
                     ));
                 }
                 let controller = ControlledShipPerception {
-                    effective_vision_range: ship.effective_vision_range as f32,
                     movement_disabled_for_team: ship.policy_movement_disabled,
                 };
                 let capability = CapabilitySource {
