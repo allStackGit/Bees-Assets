@@ -1457,9 +1457,34 @@ def run_local_inference_owner(directory: Path) -> int:
             width = 1 if overflow else 2
             for start in range(0,len(work),width):
                 wave = work[start:start+width]
+                prepared = []
+                assembly_started = time.perf_counter()
+                # CPU-only assembly neither owns nor touches the GPU.
+                # Let PPO run while the owner packs the admitted cohorts.
+                for key,group in wave:
+                    try:
+                        policy = policies[key]
+                        stage_cpu=time.thread_time()
+                        from bees_mlagents_structured_policy import CompactLocalDecisions, BEES_OBSERVATION_SIZE
+                        compact_requests=[steps for steps,_,_ in group if isinstance(steps,CompactLocalDecisions)]
+                        if compact_requests:
+                            add_stage(compact_requests=len(compact_requests),
+                                      compact_agents=sum(len(steps) for steps in compact_requests),
+                                      compact_observation_bytes=sum(steps.observations.nbytes for steps in compact_requests),
+                                      compact_observation_dense_bytes=sum(len(steps)*BEES_OBSERVATION_SIZE*4 for steps in compact_requests))
+                        combined = _merge_local_decisions(group,policy.behavior_spec.action_spec)
+                        ids = [agent for _,local_ids,_ in group for agent in local_ids]
+                        add_stage(merge_cpu_seconds=time.thread_time()-stage_cpu)
+                        prepared.append((key,group,combined,ids))
+                    except Exception as exc:
+                        for _,_,result in group:
+                            respond(result,error=exc)
+                assembly_seconds = time.perf_counter()-assembly_started
+                if not prepared:
+                    continue
                 with try_overflow_gpu() as admitted:
                     if not admitted:
-                        for _,group in wave:
+                        for _,group,_,_ in prepared:
                             total_refusals += len(group)
                             for _,_,result in group:
                                 respond(result,None)
@@ -1468,20 +1493,9 @@ def run_local_inference_owner(directory: Path) -> int:
                     wave_started = time.perf_counter()
                     completed_batches = 0
                     failed_launch = False
-                    for key,group in wave:
+                    for key,group,combined,ids in prepared:
                         try:
                             policy = policies[key]
-                            stage_cpu=time.thread_time()
-                            from bees_mlagents_structured_policy import CompactLocalDecisions, BEES_OBSERVATION_SIZE
-                            compact_requests=[steps for steps,_,_ in group if isinstance(steps,CompactLocalDecisions)]
-                            if compact_requests:
-                                add_stage(compact_requests=len(compact_requests),
-                                          compact_agents=sum(len(steps) for steps in compact_requests),
-                                          compact_observation_bytes=sum(steps.observations.nbytes for steps in compact_requests),
-                                          compact_observation_dense_bytes=sum(len(steps)*BEES_OBSERVATION_SIZE*4 for steps in compact_requests))
-                            combined = _merge_local_decisions(group,policy.behavior_spec.action_spec)
-                            ids = [agent for _,local_ids,_ in group for agent in local_ids]
-                            add_stage(merge_cpu_seconds=time.thread_time()-stage_cpu)
                             stage_cpu=time.thread_time()
                             with torch.inference_mode():
                                 if getattr(policy,"bees_batch_inference_safe",False):
@@ -1544,7 +1558,7 @@ def run_local_inference_owner(directory: Path) -> int:
                     if completed_batches:
                         # Count overlapped owner wall time once, not once per
                         # overlapping cohort. Gathering uses amortized latency.
-                        elapsed = time.perf_counter()-wave_started
+                        elapsed = assembly_seconds+time.perf_counter()-wave_started
                         inference_seconds += elapsed
                         total_inference_seconds += elapsed
                         recent_forward_seconds = 0.9*recent_forward_seconds+0.1*elapsed/completed_batches
