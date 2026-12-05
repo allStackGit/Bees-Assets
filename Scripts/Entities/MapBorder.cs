@@ -79,7 +79,7 @@ namespace Assets.Scripts.Entities
                 // guard is disabled in this mode so border contact remains an observable lethal
                 // consequence instead of being silently clamped away.
                 if (global::RlOneVsOneTrainingBootstrap.IsActiveFor(Stage) &&
-                    global::RlOneVsOneTrainingBootstrap.CurrentStaticObstaclesEnabled)
+                    global::RlOneVsOneTrainingBootstrap.OptionsFor(_collidingShip.Level).StaticObstaclesEnabled)
                 {
                     _collidingShip.LogDamage(_collidingShip.Health, "map_border");
                     return;

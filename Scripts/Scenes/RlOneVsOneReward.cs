@@ -181,8 +181,12 @@ internal static class RlOneVsOneReward
     /// </summary>
     internal static float CalculateTimePenalty(float elapsedSeconds)
     {
-        float timeoutSeconds = Mathf.Max(1f, RlOneVsOneTrainingBootstrap.CurrentTimeoutSeconds);
-        float normalizedElapsed = Mathf.Clamp01(elapsedSeconds / timeoutSeconds);
+        return CalculateTimePenaltyForArena(elapsedSeconds, RlOneVsOneTrainingBootstrap.CurrentTimeoutSeconds);
+    }
+
+    internal static float CalculateTimePenaltyForArena(float elapsedSeconds, float timeoutSeconds)
+    {
+        float normalizedElapsed = Mathf.Clamp01(elapsedSeconds / Mathf.Max(1f, timeoutSeconds));
         return -normalizedElapsed * MaximumEpisodeTimePenalty;
     }
 

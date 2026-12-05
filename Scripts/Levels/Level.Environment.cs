@@ -236,7 +236,7 @@ namespace Assets.Scripts.Levels
         private float GetRlStaticObstacleMinimumCorridorHalfWidth()
         {
             float largestShipExtent = 0f;
-            int shipCount = global::RlOneVsOneTrainingBootstrap.CurrentShipsPerSide;
+            int shipCount = global::RlOneVsOneTrainingBootstrap.OptionsFor(this).ShipsPerSide;
             int[] sides =
             {
                 ConfigData.Configuration.BeeSide,
@@ -430,7 +430,7 @@ namespace Assets.Scripts.Levels
 
                 if (global::RlOneVsOneTrainingBootstrap.IsActiveFor(Stage))
                 {
-                    float spawnSeconds = global::RlOneVsOneTrainingBootstrap.CurrentCollisionAsteroidSpawnSeconds;
+                    float spawnSeconds = global::RlOneVsOneTrainingBootstrap.OptionsFor(this).CollisionAsteroidSpawnSeconds;
                     if (spawnSeconds > 0f)
                     {
                         _asteroidSpawnTimer.Reuse(spawnSeconds, SpawnAsteroid, true);

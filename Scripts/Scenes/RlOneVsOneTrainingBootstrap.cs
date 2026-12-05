@@ -72,18 +72,50 @@ internal static class RlOneVsOneTrainingBootstrap
 
     private static CurriculumDefinition _curriculum;
     private static RlOneVsOneTrainingOptions[] _curriculumOptions;
-    private static System.Random _curriculumRandom;
-    private static int _curriculumScenario;
-    private static int _curriculumScheduledStage;
-    private static float _curriculumBattleProbability;
+    private static int _curriculumRootSeed;
+
+    private sealed class ArenaCurriculum
+    {
+        internal System.Random Random;
+        internal int Scenario;
+        internal int ScheduledStage;
+        internal float ReplayProbability;
+    }
+
+    private static readonly Dictionary<Level, ArenaCurriculum> ArenaCurricula =
+        new Dictionary<Level, ArenaCurriculum>();
 
     internal static bool HasCurriculum => _curriculum != null;
-    internal static int CurriculumScenario => _curriculumScenario;
-    internal static int CurriculumScheduledStage => _curriculumScheduledStage;
-    // Stage and selected scenario belong to the battle, not the latest learner message.
-    internal static int CurriculumBattleIdentity => _curriculumScheduledStage * 128 + _curriculumScenario;
-    internal static float CurriculumBattleProbability => _curriculumBattleProbability;
+    internal static int CurriculumScenarioFor(Level level) =>
+        level != null && ArenaCurricula.TryGetValue(level, out var state)
+            ? state.Scenario : _curriculum?.initial_stage ?? 0;
+    internal static int CurriculumScheduledStageFor(Level level) =>
+        level != null && ArenaCurricula.TryGetValue(level, out var state)
+            ? state.ScheduledStage : _curriculum?.initial_stage ?? 0;
+    internal static int CurriculumBattleIdentityFor(Level level) =>
+        CurriculumScheduledStageFor(level) * 128 + CurriculumScenarioFor(level);
+    internal static float CurriculumBattleProbabilityFor(Level level) =>
+        level != null && ArenaCurricula.TryGetValue(level, out var state)
+            ? state.ReplayProbability : _curriculum?.initial_replay_probability ?? 0f;
+
+    // Process defaults define the immutable policy ABI. Mutable battle
+    // settings are read from the owning Level, including mid-battle spawns.
     internal static RlOneVsOneTrainingOptions CurrentOptions => RuntimeOptions;
+    internal static RlOneVsOneTrainingOptions OptionsFor(Level level) =>
+        _curriculumOptions != null && level != null && ArenaCurricula.TryGetValue(level, out var state)
+            ? _curriculumOptions[state.Scenario - 1] : RuntimeOptions;
+
+    internal static float MaximumArenaMapSize
+    {
+        get
+        {
+            float maximum = RuntimeOptions.MapSizeMaximum;
+            if (_curriculumOptions != null)
+                foreach (var options in _curriculumOptions)
+                    maximum = Mathf.Max(maximum, options.MapSizeMaximum);
+            return maximum;
+        }
+    }
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
     private static void ResetTrainingOptions()
@@ -91,10 +123,8 @@ internal static class RlOneVsOneTrainingBootstrap
         _runtimeOptions = null;
         _curriculum = null;
         _curriculumOptions = null;
-        _curriculumRandom = null;
-        _curriculumScenario = 0;
-        _curriculumScheduledStage = 0;
-        _curriculumBattleProbability = 0f;
+        _curriculumRootSeed = 0;
+        ArenaCurricula.Clear();
     }
 
     private static void LoadCurriculum()
@@ -108,10 +138,6 @@ internal static class RlOneVsOneTrainingBootstrap
         if (encoded == null)
         {
             return;
-        }
-        if (RlOneVsOneMultiArenaBootstrap.ReadRequestedArenaCount(args) != 1)
-        {
-            throw new ArgumentException("Curriculum sampling requires one arena per Unity process.");
         }
         CurriculumDefinition plan = JsonUtility.FromJson<CurriculumDefinition>(
             encoded.Substring(CurriculumArgument.Length));
@@ -164,11 +190,8 @@ internal static class RlOneVsOneTrainingBootstrap
         ValidateReplayProbability(plan.stages[plan.initial_stage - 1], plan.initial_replay_probability);
         _curriculumOptions = options;
         _curriculum = plan;
-        _curriculumScenario = plan.initial_stage;
-        _curriculumScheduledStage = plan.initial_stage;
-        _curriculumBattleProbability = plan.initial_replay_probability;
-        _runtimeOptions = options[_curriculumScenario - 1];
-        _curriculumRandom = new System.Random(RlOneVsOneScenarioSeed.DeriveProcessRoot(plan.seed, args));
+        _runtimeOptions = options[plan.initial_stage - 1];
+        _curriculumRootSeed = RlOneVsOneScenarioSeed.DeriveProcessRoot(plan.seed, args);
     }
 
     private static void ValidateReplayProbability(CurriculumStage stage, float probability)
@@ -182,7 +205,7 @@ internal static class RlOneVsOneTrainingBootstrap
 
     // SetupLevel is called after the previous battle has terminated and before
     // a new map, fleet, timeout or any ship observations are initialized.
-    internal static bool PrepareCurriculumEpisode(Stage stage)
+    internal static bool PrepareCurriculumEpisode(Level level)
     {
         if (_curriculum == null)
         {
@@ -200,20 +223,25 @@ internal static class RlOneVsOneTrainingBootstrap
             CurriculumReplayParameter, current == _curriculum.initial_stage
                 ? _curriculum.initial_replay_probability : definition.replay_fraction);
         ValidateReplayProbability(definition, probability);
-        int selected = current;
-        if (definition.replay_stages.Length > 0 &&
-            _curriculumRandom.NextDouble() < probability)
+        if (!ArenaCurricula.TryGetValue(level, out ArenaCurriculum arena))
         {
-            selected = definition.replay_stages[_curriculumRandom.Next(definition.replay_stages.Length)];
+            int index = RlOneVsOneScenarioSeed.GetArenaIndex(level);
+            int seed = index == 0 ? _curriculumRootSeed :
+                RlOneVsOneScenarioSeed.Derive(_curriculumRootSeed, index, 0x43555252);
+            arena = new ArenaCurriculum
+            {
+                Random = new System.Random(seed),
+                Scenario = _curriculum.initial_stage
+            };
+            ArenaCurricula.Add(level, arena);
         }
-        _curriculumScheduledStage = current;
-        _curriculumBattleProbability = probability;
-        bool changed = selected != _curriculumScenario;
-        _curriculumScenario = selected;
-        _runtimeOptions = _curriculumOptions[selected - 1];
-        stage.TimeoutTime = _runtimeOptions.EpisodeTimeoutSeconds;
-        stage.OverrideBeeShipTypes = new List<ConfigData.ShipTypes>(_runtimeOptions.BeeShipTypes);
-        stage.OverrideHumanShipTypes = new List<ConfigData.ShipTypes>(_runtimeOptions.HumanShipTypes);
+        int selected = current;
+        if (definition.replay_stages.Length > 0 && arena.Random.NextDouble() < probability)
+            selected = definition.replay_stages[arena.Random.Next(definition.replay_stages.Length)];
+        bool changed = selected != arena.Scenario;
+        arena.ScheduledStage = current;
+        arena.ReplayProbability = probability;
+        arena.Scenario = selected;
         return changed;
     }
 
@@ -261,14 +289,15 @@ internal static class RlOneVsOneTrainingBootstrap
     internal static ConfigData.ShipTypes GetInitialRosterShipType(Level level, int side, int slot)
     {
         ConfigData.ShipTypes type = RlOneVsOnePerArenaMatchups.GetShipType(level, side, slot);
-        if (slot == 0 || RuntimeOptions.MatchupMode != RlOneVsOneMatchupMode.Fixed)
+        var options = OptionsFor(level);
+        if (slot == 0 || options.MatchupMode != RlOneVsOneMatchupMode.Fixed)
         {
             return type;
         }
 
         IReadOnlyList<ConfigData.ShipTypes> configured = side == ConfigData.Configuration.BeeSide
-            ? RuntimeOptions.BeeShipTypes
-            : RuntimeOptions.HumanShipTypes;
+            ? options.BeeShipTypes
+            : options.HumanShipTypes;
         if (configured.Count == 1 &&
             (type == ConfigData.ShipTypes.Queen ||
              type == ConfigData.ShipTypes.Scout ||
@@ -288,7 +317,7 @@ internal static class RlOneVsOneTrainingBootstrap
             return int.MaxValue;
         }
 
-        int available = CurrentShipsPerSide;
+        int available = OptionsFor(level).ShipsPerSide;
         List<Ship> ships = level.State.GetShips(side);
         for (int i = 0; i < ships.Count && available > 0; i++)
         {
@@ -303,8 +332,8 @@ internal static class RlOneVsOneTrainingBootstrap
     internal static double? CurrentHybridSelfPlayLatestRatio => RuntimeOptions.HybridSelfPlayLatestRatio;
     // Use the scheduled stage even when replaying an earlier environment.
     // Keep the original role ABI fixed for the whole job.
-    internal static double? CurrentBattleSelfPlayLatestRatio =>
-        _curriculum?.stages[_curriculumScheduledStage - 1].self_play is CurriculumSelfPlay selfPlay
+    internal static double? BattleSelfPlayLatestRatioFor(Level level) =>
+        _curriculum?.stages[CurriculumScheduledStageFor(level) - 1].self_play is CurriculumSelfPlay selfPlay
             ? (double?)selfPlay.latest_ratio : CurrentHybridSelfPlayLatestRatio;
     internal static bool HasCurriculumSelfPlayOverrides =>
         _curriculum != null && Array.Exists(_curriculum.stages, stage => stage.self_play != null);
@@ -314,7 +343,7 @@ internal static class RlOneVsOneTrainingBootstrap
     internal static bool CurrentMovementDisabledForTeam(int teamId) =>
         RuntimeOptions.MovementDisabledForTeam(teamId);
     internal static bool CurrentMovementDisabledForSide(Level level, int side) =>
-        RuntimeOptions.MovementDisabledForTeam(
+        OptionsFor(level).MovementDisabledForTeam(
             RlOneVsOneEpisodeCoordinator.GetAssignedOrNextTeamIdForSide(level, side));
     internal static float CurrentCollisionAsteroidSpawnSeconds => RuntimeOptions.CollisionAsteroidSpawnSeconds;
     internal static bool CurrentStaticObstaclesEnabled => RuntimeOptions.StaticObstaclesEnabled;
@@ -718,15 +747,15 @@ internal sealed class RlOneVsOneTrainingRuntimeGuard : MonoBehaviour
 
     private void FixedUpdate()
     {
-        if (!RlOneVsOneTrainingBootstrap.IsActiveFor(_stage) ||
-            !RlOneVsOneTrainingBootstrap.ShouldConstrainShipsToArena(
-                RlOneVsOneTrainingBootstrap.CurrentStaticObstaclesEnabled))
+        if (!RlOneVsOneTrainingBootstrap.IsActiveFor(_stage))
         {
             return;
         }
 
         Level level = _stage.PrimaryLevel;
-        if (level == null || level.State == null)
+        if (level == null || level.State == null ||
+            !RlOneVsOneTrainingBootstrap.ShouldConstrainShipsToArena(
+                RlOneVsOneTrainingBootstrap.OptionsFor(level).StaticObstaclesEnabled))
         {
             return;
         }
@@ -752,7 +781,7 @@ internal sealed class RlOneVsOneTrainingRuntimeGuard : MonoBehaviour
             return;
         }
 
-        _stage.Camera.orthographicSize = RlOneVsOneTrainingBootstrap.CurrentCameraSize;
+        _stage.Camera.orthographicSize = RlOneVsOneArenaMapSizeState.GetMapSize(_stage.PrimaryLevel) / 2f;
         _stage.Camera.transform.position = new Vector3(0f, 0f, -10f);
         _cameraInitialized = true;
     }

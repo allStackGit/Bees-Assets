@@ -133,7 +133,7 @@ namespace Assets.Scripts.Levels
                 _rlSpawnShips[otherIndex] = temporary;
             }
 
-            float engagementDistance = global::RlOneVsOneTrainingBootstrap.CurrentOptions.InitialEngagementDistance;
+            float engagementDistance = global::RlOneVsOneTrainingBootstrap.OptionsFor(this).InitialEngagementDistance;
             if (engagementDistance > 0f && _rlSpawnShips.Count != 2)
                 throw new System.InvalidOperationException("Configured RL engagement distance requires exactly two starting ships.");
 
@@ -256,7 +256,7 @@ namespace Assets.Scripts.Levels
                 }
             }
 
-            if (!global::RlOneVsOneTrainingBootstrap.CurrentStaticObstaclesEnabled ||
+            if (!global::RlOneVsOneTrainingBootstrap.OptionsFor(this).StaticObstaclesEnabled ||
                 ObstacleMap == null ||
                 ObstacleMap.Obstacles == null)
             {
@@ -323,7 +323,7 @@ namespace Assets.Scripts.Levels
 
         private void AddRlOneVsOneSquadForSetup(int side)
         {
-            int shipCount = global::RlOneVsOneTrainingBootstrap.CurrentShipsPerSide;
+            int shipCount = global::RlOneVsOneTrainingBootstrap.OptionsFor(this).ShipsPerSide;
 
             // Dedicated RL finalizes after server settings and deliberately never loads the player's
             // fleet/profile facade. Hash() is already process-unique, so transient negative IDs do not

@@ -84,7 +84,7 @@ internal static class RlOneVsOnePerArenaMatchups
 
         if (RlOneVsOneTrainingBootstrap.HasCurriculum)
         {
-            int scenario = RlOneVsOneTrainingBootstrap.CurriculumScenario;
+            int scenario = RlOneVsOneTrainingBootstrap.CurriculumScenarioFor(level);
             var key = (level, scenario);
             if (!CurriculumSelectors.TryGetValue(key, out RlOneVsOneAdversarialMatchupSelector curriculumSelector))
             {
@@ -92,7 +92,7 @@ internal static class RlOneVsOnePerArenaMatchups
                     RlOneVsOneScenarioSeed.Create(level, RlOneVsOneScenarioSeed.MatchupStreamSalt),
                     scenario, RlOneVsOneScenarioSeed.MatchupStreamSalt);
                 curriculumSelector = new RlOneVsOneAdversarialMatchupSelector(
-                    RlOneVsOneTrainingBootstrap.CurrentOptions,
+                    RlOneVsOneTrainingBootstrap.OptionsFor(level),
                     seed, Array.Empty<RlPlayerDerivedAdversarialScenario>());
                 CurriculumSelectors.Add(key, curriculumSelector);
             }

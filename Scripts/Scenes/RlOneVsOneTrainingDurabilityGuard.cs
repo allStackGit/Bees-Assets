@@ -33,7 +33,7 @@ internal static class RlOneVsOneTrainingDurabilityGuard
             return;
         }
 
-        int trainingHealth = CalculateTrainingHealth(ship.OriginalHealth);
+        int trainingHealth = CalculateTrainingHealth(ship.OriginalHealth, RlOneVsOneTrainingBootstrap.OptionsFor(ship.Level).HealthRatio);
         bool durabilityChanged = ship.MaxHealth != trainingHealth || ship.Health > trainingHealth;
         ship.MaxHealth = trainingHealth;
 

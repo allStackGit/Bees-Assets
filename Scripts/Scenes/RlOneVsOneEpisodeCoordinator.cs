@@ -317,7 +317,7 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
         // A stationary training side does not need an exploration-grid pass
         // every rendered frame. Refresh immediately before its observation so
         // its current sight is included at the decision boundary.
-        if (RlOneVsOneTrainingBootstrap.CurrentMovementDisabledForTeam(
+        if (RlOneVsOneTrainingBootstrap.OptionsFor(level).MovementDisabledForTeam(
             side == ConfigData.Configuration.BeeSide
                 ? coordinator._beeTeamId : coordinator._humanTeamId))
         {
@@ -398,7 +398,7 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
     private static int GetPolicyTeamIdForSide(Level level, int side, int episodeNumber)
     {
         int teamId = GetTeamIdForSide(side, episodeNumber);
-        double? latestRatio = RlOneVsOneTrainingBootstrap.CurrentBattleSelfPlayLatestRatio;
+        double? latestRatio = RlOneVsOneTrainingBootstrap.BattleSelfPlayLatestRatioFor(level);
         if (teamId < 0 || level == null || !latestRatio.HasValue || latestRatio.Value >= 1d)
         {
             return teamId;
@@ -687,7 +687,7 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
 
     internal static void RecordCommunicationAction(Ship ship, Vector4 communication)
     {
-        if (!RlOneVsOneTrainingBootstrap.CurrentCommunicationLoggingEnabled ||
+        if (!RlOneVsOneTrainingBootstrap.OptionsFor(ship?.Level).CommunicationLoggingEnabled ||
             !TryGetTrackedSide(ship, out RlOneVsOneEpisodeCoordinator coordinator, out int sideIndex))
         {
             return;
@@ -1166,7 +1166,7 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
         int humanStartingTsv = level.State.InitialTsv[humanSide - 1];
         List<Ship> beeShips = level.State.GetShips(beeSide);
         List<Ship> humanShips = level.State.GetShips(humanSide);
-        int expectedShips = RlOneVsOneTrainingBootstrap.CurrentShipsPerSide;
+        int expectedShips = RlOneVsOneTrainingBootstrap.OptionsFor(level).ShipsPerSide;
 
         if (beeStartingTsv <= 0 || humanStartingTsv <= 0 ||
             CountActiveShips(beeShips) < expectedShips || CountActiveShips(humanShips) < expectedShips ||
@@ -1270,13 +1270,13 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
         // Moving ships can cross multiple cells between decisions. Keep their
         // original frame-cadence coverage so that transits remain observable.
         if (includeStationarySides ||
-            !RlOneVsOneTrainingBootstrap.CurrentMovementDisabledForTeam(_beeTeamId))
+            !RlOneVsOneTrainingBootstrap.OptionsFor(level).MovementDisabledForTeam(_beeTeamId))
         {
             _beeExplorationGrid.Update(
                 level, level.State.GetShips(ConfigData.Configuration.BeeSide), progress);
         }
         if (includeStationarySides ||
-            !RlOneVsOneTrainingBootstrap.CurrentMovementDisabledForTeam(_humanTeamId))
+            !RlOneVsOneTrainingBootstrap.OptionsFor(level).MovementDisabledForTeam(_humanTeamId))
         {
             _humanExplorationGrid.Update(
                 level, level.State.GetShips(ConfigData.Configuration.HumanSide), progress);
@@ -1727,7 +1727,7 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
             };
         }
 
-        RlEpisodeRecordWriter.Write(new Dictionary<string, object>
+        RlEpisodeRecordWriter.WriteForArena(new Dictionary<string, object>
         {
             ["schema"] = 1,
             ["episode"] = result.EpisodeNumber,
@@ -1737,11 +1737,11 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
             ["curriculum"] = RlOneVsOneTrainingBootstrap.HasCurriculum
                 ? new Dictionary<string, object>
                 {
-                    ["scheduled_stage"] = RlOneVsOneTrainingBootstrap.CurriculumScheduledStage,
-                    ["scenario_stage"] = RlOneVsOneTrainingBootstrap.CurriculumScenario,
-                    ["replay"] = RlOneVsOneTrainingBootstrap.CurriculumScenario !=
-                                 RlOneVsOneTrainingBootstrap.CurriculumScheduledStage,
-                    ["replay_probability"] = RlOneVsOneTrainingBootstrap.CurriculumBattleProbability
+                    ["scheduled_stage"] = RlOneVsOneTrainingBootstrap.CurriculumScheduledStageFor(level),
+                    ["scenario_stage"] = RlOneVsOneTrainingBootstrap.CurriculumScenarioFor(level),
+                    ["replay"] = RlOneVsOneTrainingBootstrap.CurriculumScenarioFor(level) !=
+                                 RlOneVsOneTrainingBootstrap.CurriculumScheduledStageFor(level),
+                    ["replay_probability"] = RlOneVsOneTrainingBootstrap.CurriculumBattleProbabilityFor(level)
                 }
                 : null,
             ["outcome"] = result.TimedOut ? "timeout"
@@ -1751,7 +1751,7 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
             ["environment"] = diagnostic["environment"],
             ["bee"] = BuildUnifiedSideData(true, result, bee),
             ["human"] = BuildUnifiedSideData(false, result, human)
-        });
+        }, RlOneVsOneTrainingBootstrap.OptionsFor(level).EpisodeLogCategories);
     }
 
     private int GetRetainedMiningTsvForWinningSide(int side, int winningSide)
@@ -1774,7 +1774,7 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
         int humanSide = ConfigData.Configuration.HumanSide;
         int beeFinalTsv = level.State.GetTsvBySide(beeSide);
         int humanFinalTsv = level.State.GetTsvBySide(humanSide);
-        float durationSeconds = Mathf.Clamp(ElapsedEpisodeSeconds, 0f, RlOneVsOneTrainingBootstrap.CurrentTimeoutSeconds);
+        float durationSeconds = Mathf.Clamp(ElapsedEpisodeSeconds, 0f, RlOneVsOneTrainingBootstrap.OptionsFor(level).EpisodeTimeoutSeconds);
         FinalizeEnemyVisibilityDiagnostics(durationSeconds);
         float mapSize = RlOneVsOneArenaMapSizeState.GetMapSize(level);
         float beeNoEnemyVisibleFraction = durationSeconds > 0f ? _beeNoEnemyVisibleSeconds / durationSeconds : 0f;
@@ -1805,8 +1805,8 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
             beeSide, winningSide, timedOut, beeNonOpponentElimination);
         float humanTerminal = RlOneVsOneReward.CalculateTerminalReward(
             humanSide, winningSide, timedOut, humanNonOpponentElimination);
-        float beeTimeReward = winningSide == beeSide ? RlOneVsOneReward.CalculateTimePenalty(durationSeconds) : 0f;
-        float humanTimeReward = winningSide == humanSide ? RlOneVsOneReward.CalculateTimePenalty(durationSeconds) : 0f;
+        float beeTimeReward = winningSide == beeSide ? RlOneVsOneReward.CalculateTimePenaltyForArena(durationSeconds, RlOneVsOneTrainingBootstrap.OptionsFor(level).EpisodeTimeoutSeconds) : 0f;
+        float humanTimeReward = winningSide == humanSide ? RlOneVsOneReward.CalculateTimePenaltyForArena(durationSeconds, RlOneVsOneTrainingBootstrap.OptionsFor(level).EpisodeTimeoutSeconds) : 0f;
 
         _beeRetainedMinedTsvThisEpisode = GetRetainedMiningTsvForWinningSide(beeSide, winningSide);
         _humanRetainedMinedTsvThisEpisode = GetRetainedMiningTsvForWinningSide(humanSide, winningSide);
@@ -1831,7 +1831,7 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
         // Diagnostics must never make an otherwise valid training episode fail.
         try
         {
-            if (RlOneVsOneTrainingBootstrap.CurrentEpisodeLoggingEnabled)
+            if (RlOneVsOneTrainingBootstrap.OptionsFor(level).EpisodeLoggingEnabled)
             {
                 WriteUnifiedEpisodeRecord(level, result, mapSize);
             }

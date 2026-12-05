@@ -121,8 +121,8 @@ internal sealed class RlOneVsOneMultiArenaBootstrap : MonoBehaviour
             _stage.LevelCount = arenaCount;
             if (arenaCount > 1)
             {
-                RlOneVsOneTrainingOptions options = RlOneVsOneTrainingOptions.Parse(Environment.GetCommandLineArgs());
-                _stage.LevelLayouts[arenaCount] = BuildLayout(arenaCount, options.MapSizeMaximum);
+                _stage.LevelLayouts[arenaCount] = BuildLayout(arenaCount,
+                    RlOneVsOneTrainingBootstrap.MaximumArenaMapSize);
             }
             Debug.Log($"RL training arenas_per_environment={arenaCount}");
         }
@@ -170,9 +170,7 @@ internal sealed class RlOneVsOneMultiArenaBootstrap : MonoBehaviour
 
     private void FixedUpdate()
     {
-        if (!_applied || _stage == null || !RlOneVsOneTrainingBootstrap.IsActiveFor(_stage) ||
-            !RlOneVsOneTrainingBootstrap.ShouldConstrainShipsToArena(
-                RlOneVsOneTrainingBootstrap.CurrentStaticObstaclesEnabled))
+        if (!_applied || _stage == null || !RlOneVsOneTrainingBootstrap.IsActiveFor(_stage))
         {
             return;
         }
@@ -184,7 +182,9 @@ internal sealed class RlOneVsOneMultiArenaBootstrap : MonoBehaviour
         for (int levelIndex = 1; levelIndex < levels.Count; levelIndex++)
         {
             Level level = levels[levelIndex];
-            if (level == null || level.State == null)
+            if (level == null || level.State == null ||
+                !RlOneVsOneTrainingBootstrap.ShouldConstrainShipsToArena(
+                    RlOneVsOneTrainingBootstrap.OptionsFor(level).StaticObstaclesEnabled))
             {
                 continue;
             }

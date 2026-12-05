@@ -165,7 +165,12 @@ internal static class RlEpisodeRecordWriter
 
     internal static void Write(Dictionary<string, object> episode)
     {
-        FilterCategories(episode, RlOneVsOneTrainingBootstrap.CurrentEpisodeLogCategories);
+        WriteForArena(episode, RlOneVsOneTrainingBootstrap.CurrentEpisodeLogCategories);
+    }
+
+    internal static void WriteForArena(Dictionary<string, object> episode, RlEpisodeLogCategory categories)
+    {
+        FilterCategories(episode, categories);
         episode["utc"] = DateTime.UtcNow.ToString("o");
         string line = JsonConvert.SerializeObject(episode, Formatting.None);
         string root = Environment.GetEnvironmentVariable("BEES_TRAINING_LOG_DIR");

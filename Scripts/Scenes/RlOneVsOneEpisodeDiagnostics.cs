@@ -719,9 +719,9 @@ internal static class RlOneVsOneEpisodeDiagnostics
     private static void CaptureEnvironmentBaseline(ArenaState state)
     {
         Level level = state.Level;
-        state.StaticObstaclesEnabled = RlOneVsOneTrainingBootstrap.CurrentStaticObstaclesEnabled;
-        state.CollisionAsteroidsEnabled = RlOneVsOneTrainingBootstrap.CurrentCollisionAsteroidSpawnSeconds > 0f;
-        state.MiningAsteroidsEnabled = RlOneVsOneTrainingBootstrap.CurrentMiningAsteroidsEnabled;
+        state.StaticObstaclesEnabled = RlOneVsOneTrainingBootstrap.OptionsFor(level).StaticObstaclesEnabled;
+        state.CollisionAsteroidsEnabled = RlOneVsOneTrainingBootstrap.OptionsFor(level).CollisionAsteroidSpawnSeconds > 0f;
+        state.MiningAsteroidsEnabled = RlOneVsOneTrainingBootstrap.OptionsFor(level).MiningAsteroidsEnabled;
 
         float staticArea = 0f;
         if (level.ObstacleMap != null && level.ObstacleMap.Obstacles != null)

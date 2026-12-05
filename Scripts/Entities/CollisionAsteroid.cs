@@ -44,7 +44,8 @@ namespace Assets.Scripts.Entities
         {
             base.Setup(level);
             EffectiveMaxHealth = global::RlOneVsOneTrainingBootstrap.IsActiveFor(Stage)
-                ? global::RlOneVsOneTrainingDurabilityGuard.CalculateTrainingHealth(OriginalHealth)
+                ? global::RlOneVsOneTrainingDurabilityGuard.CalculateTrainingHealth(OriginalHealth,
+                    global::RlOneVsOneTrainingBootstrap.OptionsFor(level).HealthRatio)
                 : OriginalHealth;
             Health = EffectiveMaxHealth;
             transform.parent = Level.Map.Transform;

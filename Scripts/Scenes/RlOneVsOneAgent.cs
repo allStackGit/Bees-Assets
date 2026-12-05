@@ -160,7 +160,6 @@ internal sealed class RlOneVsOneAgent : Agent
         _lastProvisionFrame = -1;
         _invalidEnvironmentReported = false;
 
-        int initialSlots = RlOneVsOneTrainingBootstrap.CurrentShipsPerSide;
         IReadOnlyList<Level> levels = stage.Levels;
         for (int levelIndex = 0; levelIndex < levels.Count; levelIndex++)
         {
@@ -170,6 +169,7 @@ internal sealed class RlOneVsOneAgent : Agent
                 continue;
             }
 
+            int initialSlots = RlOneVsOneTrainingBootstrap.OptionsFor(level).ShipsPerSide;
             for (int slot = 0; slot < initialSlots; slot++)
             {
                 CreateAgent(stage, level, ConfigData.Configuration.BeeSide, 0, $"Arena {levelIndex} Bee Team 0 Slot {slot}");
@@ -395,8 +395,7 @@ internal sealed class RlOneVsOneAgent : Agent
     private static void ProvisionAgentsForSpawnedShips(Stage stage)
     {
         if (stage == null || ConfigData.Configuration == null ||
-            Time.frameCount == _lastProvisionFrame ||
-            Time.frameCount % RlOneVsOneTrainingBootstrap.CurrentDecisionPeriod != 0)
+            Time.frameCount == _lastProvisionFrame)
         {
             return;
         }
@@ -411,10 +410,13 @@ internal sealed class RlOneVsOneAgent : Agent
                 continue;
             }
 
+            var options = RlOneVsOneTrainingBootstrap.OptionsFor(level);
+            if (Time.frameCount % options.DecisionPeriod != 0)
+                continue;
             int beeSide = ConfigData.Configuration.BeeSide;
             int humanSide = ConfigData.Configuration.HumanSide;
-            int beeRequired = Mathf.Max(RlOneVsOneTrainingBootstrap.CurrentShipsPerSide, CountPolicyControlledShips(level, beeSide));
-            int humanRequired = Mathf.Max(RlOneVsOneTrainingBootstrap.CurrentShipsPerSide, CountPolicyControlledShips(level, humanSide));
+            int beeRequired = Mathf.Max(options.ShipsPerSide, CountPolicyControlledShips(level, beeSide));
+            int humanRequired = Mathf.Max(options.ShipsPerSide, CountPolicyControlledShips(level, humanSide));
             EnsureAgentCount(stage, level, beeSide, 0, beeRequired);
             EnsureAgentCount(stage, level, beeSide, 1, beeRequired);
             EnsureAgentCount(stage, level, humanSide, 0, humanRequired);
@@ -547,7 +549,7 @@ internal sealed class RlOneVsOneAgent : Agent
         }
 
         _decisionCounter++;
-        if (_decisionCounter >= RlOneVsOneTrainingBootstrap.CurrentDecisionPeriod)
+        if (_decisionCounter >= RlOneVsOneTrainingBootstrap.OptionsFor(_level).DecisionPeriod)
         {
             _decisionCounter = 0;
             RefreshFullTeamReward();
@@ -616,7 +618,7 @@ internal sealed class RlOneVsOneAgent : Agent
 
         int frameQuarterTurns = RlPolicyCoordinateFrame.GetQuarterTurns(_ship.Level, _teamId);
         var continuous = actions.ContinuousActions;
-        bool movementDisabled = RlOneVsOneTrainingBootstrap.CurrentMovementDisabledForTeam(_teamId);
+        bool movementDisabled = RlOneVsOneTrainingBootstrap.OptionsFor(_level).MovementDisabledForTeam(_teamId);
         if (movementDisabled)
         {
             // Stationary agents still apply every turret aim/fire action.
@@ -1106,9 +1108,9 @@ internal sealed class RlOneVsOneAgent : Agent
         if (RlOneVsOneTrainingBootstrap.HasCurriculum)
         {
             Academy.Instance.StatsRecorder.Add("Bees/FullTeamReturns/Curriculum/" + group.GetId(),
-                RlOneVsOneTrainingBootstrap.CurriculumBattleIdentity);
+                RlOneVsOneTrainingBootstrap.CurriculumBattleIdentityFor(level));
             Academy.Instance.StatsRecorder.Add("Bees/FullTeamReturns/CurriculumProbability/" + group.GetId(),
-                RlOneVsOneTrainingBootstrap.CurriculumBattleProbability);
+                RlOneVsOneTrainingBootstrap.CurriculumBattleProbabilityFor(level));
         }
         FullTeamRewardTotals[group] = total + GetExplicitOutcomeMarker(side, result);
         group.SetGroupReward(FullTeamRewardTotals[group]);

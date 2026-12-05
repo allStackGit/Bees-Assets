@@ -77,7 +77,7 @@ namespace Assets.Scripts.Levels
             StartTime = Time.realtimeSinceStartup;
             bool isDedicatedRlTraining = global::RlOneVsOneTrainingBootstrap.IsActiveFor(Stage);
             bool curriculumChanged = isDedicatedRlTraining &&
-                global::RlOneVsOneTrainingBootstrap.PrepareCurriculumEpisode(Stage);
+                global::RlOneVsOneTrainingBootstrap.PrepareCurriculumEpisode(this);
             // A headless obstacle-free RL arena keeps the same map prefab, parent and
             // authored borders across episodes. Reuse its active instance instead of
             // releasing/reacquiring it (which toggles every map child). Only do this
@@ -87,9 +87,9 @@ namespace Assets.Scripts.Levels
             bool reuseTrainingMap = isDedicatedRlTraining && !curriculumChanged &&
                 !Stage.IsRendering &&
                 !Stage.HasRandomizedOptions &&
-                !global::RlOneVsOneTrainingBootstrap.CurrentStaticObstaclesEnabled &&
-                global::RlOneVsOneTrainingBootstrap.CurrentCollisionAsteroidSpawnSeconds <= 0f &&
-                !global::RlOneVsOneTrainingBootstrap.CurrentMiningAsteroidsEnabled &&
+                !global::RlOneVsOneTrainingBootstrap.OptionsFor(this).StaticObstaclesEnabled &&
+                global::RlOneVsOneTrainingBootstrap.OptionsFor(this).CollisionAsteroidSpawnSeconds <= 0f &&
+                !global::RlOneVsOneTrainingBootstrap.OptionsFor(this).MiningAsteroidsEnabled &&
                 Map != null && Map.Index == Stage.OverrideMapIndex &&
                 Map.transform.parent == transform &&
                 Map.transform.localPosition == Vector3.zero &&

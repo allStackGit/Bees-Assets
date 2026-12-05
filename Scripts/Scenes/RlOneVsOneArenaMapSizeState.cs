@@ -74,7 +74,7 @@ internal static class RlOneVsOneArenaMapSizeState
             else
             {
                 RlOneVsOneTrainingOptions options = RlOneVsOneTrainingBootstrap.HasCurriculum
-                    ? RlOneVsOneTrainingBootstrap.CurrentOptions : Options;
+                    ? RlOneVsOneTrainingBootstrap.OptionsFor(level) : Options;
                 // A sampled pair may need more room than either ship alone. Rejecting
                 // that episode prevents Unity reset from completing and leaves the
                 // remote rollout actor stuck waiting for its first environment step.
@@ -111,7 +111,7 @@ internal static class RlOneVsOneArenaMapSizeState
             return Mathf.Max(level.Map.SpriteRenderer.size.x, level.Map.SpriteRenderer.size.y);
         }
 
-        return RlOneVsOneTrainingBootstrap.CurrentMapSize;
+        return RlOneVsOneTrainingBootstrap.OptionsFor(level).MapSize;
     }
 
     internal static float GetSpawnRadius(Level level)
@@ -145,7 +145,7 @@ internal static class RlOneVsOneArenaMapSizeState
     private static float GetMinimumSafeMapSizeForPreparedMatchup(Level level)
     {
         float required = 0f;
-        int shipCount = RlOneVsOneTrainingBootstrap.CurrentShipsPerSide;
+        int shipCount = RlOneVsOneTrainingBootstrap.OptionsFor(level).ShipsPerSide;
         int[] sides =
         {
             ConfigData.Configuration.BeeSide,
@@ -184,7 +184,7 @@ internal static class RlOneVsOneArenaMapSizeState
 
     internal static Vector2 GetShipFormationOffset(Level level, int shipIndex)
     {
-        int shipCount = RlOneVsOneTrainingBootstrap.CurrentShipsPerSide;
+        int shipCount = RlOneVsOneTrainingBootstrap.OptionsFor(level).ShipsPerSide;
         if (shipIndex < 0 || shipIndex >= shipCount)
         {
             throw new ArgumentOutOfRangeException(nameof(shipIndex));

@@ -113,7 +113,7 @@ internal static class RlOneVsOneScenarioSeed
         return _rootSeed.Value;
     }
 
-    private static int GetArenaIndex(Level level)
+    internal static int GetArenaIndex(Level level)
     {
         IReadOnlyList<Level> levels = level.Stage?.Levels;
         if (levels != null)

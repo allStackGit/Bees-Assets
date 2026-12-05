@@ -90,9 +90,12 @@ namespace Assets.Scripts.Levels
                 if (!_hasSetTimeoutTimer)
                 {
                     _hasSetTimeoutTimer = true;
-                    if (Stage.TimeoutTime > 0)
+                    int timeout = global::RlOneVsOneTrainingBootstrap.IsActiveFor(Stage)
+                        ? global::RlOneVsOneTrainingBootstrap.OptionsFor(this).EpisodeTimeoutSeconds
+                        : Stage.TimeoutTime;
+                    if (timeout > 0)
                     {
-                        _timeoutTimer.Reuse(Stage.TimeoutTime, LevelTimeOut);
+                        _timeoutTimer.Reuse(timeout, LevelTimeOut);
                         AddTimer(_timeoutTimer);
                     }
                 }

@@ -241,7 +241,7 @@ internal sealed class RlCombatPerception
         sensor.AddObservation(NormalizePositive(ship.MaxRange, 80f));
         sensor.AddObservation(NormalizePositive(ship.Firepower, 200f));
         sensor.AddObservation(ship.IsMobile &&
-            !RlOneVsOneTrainingBootstrap.CurrentMovementDisabledForTeam(teamId) ? 1f : 0f);
+            !RlOneVsOneTrainingBootstrap.OptionsFor(level).MovementDisabledForTeam(teamId) ? 1f : 0f);
         sensor.AddObservation(ship.IsBomber ? 1f : 0f);
         sensor.AddObservation(ship.IsCarrierShip ? 1f : 0f);
         sensor.AddObservation(ship.HasWeapons ? 1f : 0f);
