@@ -227,6 +227,45 @@ const METRICS=Object.freeze(['training_steps','training_steps_this_job','elapsed
         ...(bucket==='unknown'?[]:['probe_rows','probe_components','sampled_kl','clip_fraction','effective_clip_fraction','gradient_cosine',
             'aim_circular_variance','aim_change_probability','aim_probe_slots'])
     ].map(suffix=>'policy_lag_'+bucket+'_'+suffix)),
+    'process_attributed_cpu_cores','process_sample_seconds','local_reported_active_arenas',
+    ...['supervisor','learner','inference','collector','unity_player',
+        'supervisor_child','learner_child','inference_child','collector_child'].flatMap(role=>
+        ['processes','threads','thread_sample_processes','cpu_sample_processes','switch_sample_processes',
+            'cpu_cores','user_cores','system_cores','voluntary_switches_per_second',
+            'involuntary_switches_per_second','rss_bytes','pss_bytes','pss_processes']
+            .map(suffix=>'process_'+role+'_'+suffix)),
+    ...[
+        ...['observations','action_mask','actions','agent_fixed_update','level_update','episode_update',
+            'physics_step','fixed_scripts','update_scripts','late_scripts']
+            .flatMap(stage=>['seconds','calls'].map(suffix=>'unity_'+stage+'_'+suffix)),
+        ...['step','get_steps'].flatMap(stage=>['wall_seconds','cpu_seconds','calls']
+            .map(suffix=>'communicator_'+stage+'_'+suffix)),
+    ].flatMap(stage=>['per_second','processes'].map(suffix=>'runtime_'+stage+'_'+suffix)),
+    ...Array.from({length:8},(_,i)=>[
+        'env_count','local_env_count','completed_unity_steps_total','arenas_per_process','active_arenas',
+        'accepted_steps_total','learner_consumed_steps_total','upload_pending_batches','upload_inflight_requests',
+        'raw_upload_requests_total','compressed_upload_requests_total','upload_serialized_bytes_total',
+        'upload_wire_bytes_total',
+        ...['window_seconds','inference_batches_count','inference_agents_total','inference_batch_max_agents',
+            'policy_inference_seconds','policy_forward_seconds','policy_inference_prepare_seconds',
+            'policy_inference_async_latency_seconds','policy_inference_async_latency_count',
+            'unity_wait_first_seconds','trajectory_processing_seconds','upload_queue_wait_seconds',
+            'upload_http_seconds','actor_threads','mean_inference_wave_seconds'].map(key=>'profile_'+key)
+    ].map(key=>'collector_'+i+'_'+key)).flat(),
+    ...['shared_inference','overflow_inference'].flatMap(prefix=>[
+        'snapshot_fetches','snapshot_reuses','model_reuses','snapshot_fetch_seconds','spare_models',
+        'graph_captures','graph_replays','graph_eager','graph_failures','graph_entries',
+        'graph_snapshot_reuses','graph_evictions','graph_memory_skips','graph_capture_seconds',
+        'graph_replay_gpu_seconds_sampled','graph_replay_samples','queue_depth',
+        'gpu_allocator_allocated_bytes','gpu_allocator_reserved_bytes','gpu_allocator_peak_bytes',
+        'request_decode_cpu_seconds','request_wire_bytes','request_messages','reply_encode_cpu_seconds',
+        'reply_send_wall_seconds','reply_wire_bytes','reply_messages','merge_cpu_seconds',
+        'compact_requests','compact_agents','compact_observation_bytes','compact_observation_dense_bytes',
+        'prepare_forward_cpu_seconds','output_wait_wall_seconds','output_wait_cpu_seconds',
+        'reply_split_cpu_seconds','mean_agents_per_request','mean_agents_per_batch',
+        'mean_batch_service_seconds','agents_per_service_second','mean_graph_replay_gpu_seconds',
+        'compact_observation_saved_fraction','graph_replay_fraction',
+    ].map(key=>prefix+'_'+key)),
     'shared_inference_batches','shared_inference_requests','shared_inference_agents',
     'shared_inference_forward_seconds','shared_inference_policy_loads',
     'shared_inference_active_policy_versions','shared_inference_clients',
