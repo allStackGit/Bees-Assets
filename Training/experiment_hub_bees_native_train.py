@@ -1610,6 +1610,11 @@ def main():
         log("[Bees native Hub] Action-group entropy coefficients: " +
               group_entropy, flush=True)
     if actor_pipeline:
+        # Idle native numerical pools should block, not compete with Unity,
+        # inference dispatch and trajectory preparation for the same CPU lease.
+        child_env.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+        child_env.setdefault("KMP_BLOCKTIME", "0")
+        child_env.setdefault("GOMP_SPINCOUNT", "0")
         # Leave the bulk of the leased CPU population available for Unity
         # and trajectory processing, rather than a host-sized BLAS pool.
         learner_threads=max(1,min(4,job["cpu_quota"]//4)) if job["device"]=="cuda" else max(1,job["cpu_quota"]//2)
@@ -2205,21 +2210,22 @@ def main():
         # A large first PPO buffer can take many minutes to fill at the
         # starting population. Waiting for three completed updates before
         # probing even one larger population traps an undersupplied learner.
-        # Bootstrap from broker-delivered training experiences, not raw Unity
-        # steps. While the learner is undersupplied, screen GPU placement at
-        # a fixed population before waiting for multiple large PPO buffers.
-        # These provisional rates never enter the optimizer objective.
+        # Bootstrap from broker-delivered experience only until the first
+        # completed PPO update. After that, completed optimizer work per
+        # wall second includes both experience starvation and CPU contention.
+        # A low broker backlog alone cannot distinguish those two cases.
+        if not state["bootstrap_done"] and ppo is not None and ppo["updates"]>0:
+            state.update(bootstrap_done=True,bootstrap_sample=None,
+                         bootstrap_finished=True,bootstrap_route_finished=True,
+                         baseline=None,trial_started=None,deadline=now+30,
+                         peak_ratio=0.0,peak_vram=0.0,
+                         measured_route=gpu_trial["count"])
+            gpu_trial.update(best_count=gpu_trial["count"],settled=True,population=None)
+            log("[Bees adaptive collectors] first PPO completion; switch to optimizer throughput objective.",flush=True)
+            return
         if not state["bootstrap_done"]:
-            # The first update does not prove that experience supply is
-            # sufficient. Continue screening while the learner drains the
-            # broker without backlog, even after training has begun.
             if state["bootstrap_finished"] and (overflow_route is None or
                     state["bootstrap_route_finished"]):
-                if ppo is not None and ppo["updates"]>0:
-                    state.update(bootstrap_done=True,bootstrap_sample=None,
-                                 baseline=None,trial_started=None,deadline=now+30,
-                                 peak_ratio=0.0,peak_vram=0.0)
-                    log("[Bees adaptive collectors] provisional supply search complete; switch to optimizer throughput objective.",flush=True)
                 return
             delivered=[sample.get("broker_ppo_delivered_steps_total") for sample in samples]
             pending=[sample.get("broker_pending_remote_experiences") for sample in samples]
@@ -2233,10 +2239,6 @@ def main():
                 # A sustained backlog means collection alone is no longer
                 # the objective. Retain the present route and measure PPO.
                 state["bootstrap_sample"]=None
-                if ppo is not None and ppo["updates"]>0:
-                    state.update(bootstrap_finished=True,bootstrap_route_finished=True,
-                                 measured_route=gpu_trial["count"])
-                    gpu_trial.update(best_count=gpu_trial["count"],settled=True,population=None)
                 return
             if any(inflight):
                 # Exclude optimizer-active time from the supply-only sample.

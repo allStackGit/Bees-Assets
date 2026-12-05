@@ -3055,8 +3055,16 @@ def _poca_cpu_tensor(values, dtype):
     import numpy as np
     from mlagents.torch_utils import torch
 
+    # Materialize list-backed buffer fields directly in the final dtype.
+    # Otherwise scalar lists commonly become float64/int64 arrays and a
+    # second allocation and conversion is needed by torch.as_tensor.
+    numpy_dtype = {
+        torch.float32: np.float32,
+        torch.long: np.int64,
+        torch.bool: np.bool_,
+    }.get(dtype)
     with learner_stage("ppo.tensor.numpy_contiguous"):
-        array = np.ascontiguousarray(np.asarray(values))
+        array = np.ascontiguousarray(values, dtype=numpy_dtype)
     with learner_stage("ppo.tensor.torch_cpu"):
         return torch.as_tensor(
             array,

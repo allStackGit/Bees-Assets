@@ -2851,6 +2851,43 @@ def _install_thread_rpc_channel():
     UnityToExternalServicerImplementation.__init__ = initialize_channel
 
 
+def _install_local_player_priority():
+    """Keep local GPU dispatch/learner work ahead of simulation CPU bursts."""
+    if not sys.platform.startswith("linux") or not os.environ.get(LOCAL_INFERENCE_ENV):
+        return
+    import shutil
+    from mlagents_envs import env_utils
+    from mlagents_envs.exception import UnityEnvironmentException
+    from mlagents_envs.logging_util import DEBUG
+
+    nice = shutil.which("nice")
+    if nice is None:
+        print("[Bees WAN actor] nice unavailable; Unity uses normal CPU priority.", file=sys.stderr)
+        return
+
+    def launch(file_name, args):
+        # Match the pinned ML-Agents launcher contract. nice execs the
+        # player in the same PID/session; every Unity thread inherits its
+        # priority without lowering that of the communicator.
+        executable = env_utils.validate_environment_path(file_name)
+        if executable is None:
+            raise UnityEnvironmentException(
+                f"Couldn't launch the {file_name} environment. Provided filename does not match any environments."
+            )
+        output = subprocess.DEVNULL if env_utils.logger.level > DEBUG else None
+        try:
+            return subprocess.Popen(
+                [nice, "-n", "5", "--", executable, *args],
+                start_new_session=True, stdout=output, stderr=output,
+            )
+        except PermissionError as exc:
+            raise UnityEnvironmentException(
+                f"Error when trying to launch environment {executable}; check executable permissions."
+            ) from exc
+
+    env_utils.launch_executable = launch
+
+
 def _profile_environment_factory(factory):
     """Verify local arena count and measure communicator CPU versus wait."""
     directory=os.environ.get("BEES_RL_PROFILE_DIR")
@@ -2859,6 +2896,7 @@ def _profile_environment_factory(factory):
         # The factory is executed inside the communicator subprocess, not
         # the collector. Patch only that process's same-process gRPC channel.
         _install_thread_rpc_channel()
+        _install_local_player_priority()
         env=factory(worker_id,side_channels)
         if requested is not None:
             from mlagents_envs.side_channel.stats_side_channel import StatsSideChannel
