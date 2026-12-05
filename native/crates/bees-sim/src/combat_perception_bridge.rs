@@ -97,7 +97,6 @@ fn authored_longest_side(ship_type: u8) -> Result<f32, CombatPerceptionError> {
 pub struct ControlledShipPerception {
     pub effective_vision_range: f32,
     pub movement_disabled_for_team: bool,
-    pub has_weapons: bool,
     pub has_special_action: bool,
     pub special_ready: bool,
 }
@@ -223,10 +222,12 @@ pub fn self_source_from_world(
     identities: &mut EpisodeShipIdentities,
 ) -> Result<SelfSource, CombatPerceptionError> {
     let (ship, body) = live_ship(world, entity_id)?;
+    let has_weapons = metadata.observed_weapons.iter().any(Option::is_some) ||
+        world.ship_has_turrets(entity_id);
     if !metadata.valid() ||
         !controller.effective_vision_range.is_finite() ||
         controller.effective_vision_range < 0.0 ||
-        (world.ship_has_turrets(entity_id) && !controller.has_weapons) {
+        (world.ship_has_turrets(entity_id) && !has_weapons) {
         return Err(CombatPerceptionError::InvalidAuthoredMetadata);
     }
     if !level_bounds.min.is_finite() || !level_bounds.max.is_finite() ||
@@ -256,7 +257,7 @@ pub fn self_source_from_world(
         can_move: body.motion.mobile && !controller.movement_disabled_for_team,
         is_bomber: matches!(ship.ship_type, 10 | 19 | 22),
         is_carrier: metadata.is_carrier_ship,
-        has_weapons: controller.has_weapons,
+        has_weapons,
         has_turrets: world.ship_has_turrets(entity_id),
         has_special: native_special.map_or(
             controller.has_special_action, |special| special.has_special,
@@ -1110,7 +1111,6 @@ mod tests {
             ControlledShipPerception {
                 effective_vision_range: 50.0,
                 movement_disabled_for_team: false,
-                has_weapons: false,
                 has_special_action: false, special_ready: false,
             },
             &mut identities,
