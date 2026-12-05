@@ -919,6 +919,9 @@ def run_local_inference_owner(directory: Path) -> int:
     # remote policy downloads, verification and deserialization.
     snapshot_jobs = queue.Queue(maxsize=8)
     snapshot_waiters = {}
+    # Latest exact wire snapshots, shared by all remote sibling collectors.
+    # Prefetch never creates a live policy reference or touches GPU storage.
+    prefetched_snapshots = collections.OrderedDict()
     policies = {}
     metadata = {}
     # Recycle immutable Torch model storage across publications on both
@@ -1265,8 +1268,22 @@ def run_local_inference_owner(directory: Path) -> int:
                         total_snapshot_fetch_seconds += seconds
                         if status == "ready" and error is None:
                             total_snapshot_fetches += 1
+                        if remote_group and status == "ready" and error is None and payload is not None:
+                            prefetched_snapshots[identity] = payload
+                            prefetched_snapshots.move_to_end(identity)
+                            while len(prefetched_snapshots) > 8:
+                                prefetched_snapshots.popitem(last=False)
                         for waiting_owner, binding, waiting_result in waiters:
-                            if error is not None:
+                            if binding[0] == "prefetch":
+                                # A newer central snapshot can supersede the
+                                # requested version. Activation still checks
+                                # its exact generation before binding.
+                                respond(waiting_result, {"status": (
+                                    "ready" if status == "ready" and error is None
+                                    and payload is not None
+                                    and payload.get("_bees_wire_version") == binding[1][2]
+                                    else "retry")})
+                            elif error is not None:
                                 respond(waiting_result, error=error)
                             elif status != "ready":
                                 respond(waiting_result, {"status": status})
@@ -1277,6 +1294,27 @@ def run_local_inference_owner(directory: Path) -> int:
                                 items.append((waiting_owner, (
                                     "bind-ready", binding, payload,
                                 ), waiting_result))
+                        continue
+                    if command == "prefetch":
+                        _, generation, broker_address = message
+                        session_id, behavior, version = generation
+                        if not remote_group or broker_address[0] not in ("127.0.0.1", "localhost", "::1"):
+                            raise RuntimeError("Remote policy prefetch requires the private inference owner.")
+                        identity = (tuple(broker_address), session_id, behavior)
+                        cached = prefetched_snapshots.get(identity)
+                        if (any(key[:3] == generation for key in policies)
+                                or (cached is not None and cached.get("_bees_wire_version") == version)):
+                            respond(result, {"status": "ready"})
+                            continue
+                        if identity in snapshot_waiters:
+                            snapshot_waiters[identity].append((owner, message, result))
+                            continue
+                        try:
+                            snapshot_jobs.put_nowait(identity)
+                        except queue.Full:
+                            respond(result, {"status": "retry"})
+                            continue
+                        snapshot_waiters[identity] = [(owner, message, result)]
                         continue
                     if command == "stats":
                         respond(result, statistics(time.monotonic()))
@@ -1315,6 +1353,14 @@ def run_local_inference_owner(directory: Path) -> int:
                                         total_refusals += 1
                                         respond(result, {"status": "retry"})
                                         continue
+                            if not fetched and remote_group:
+                                identity = (tuple(broker_address), session_id, behavior)
+                                prefetched = prefetched_snapshots.get(identity)
+                                if prefetched is not None and prefetched.get("_bees_wire_version") == version:
+                                    payload = prefetched
+                                    fetched = True
+                                    prefetched_snapshots.move_to_end(identity)
+                                    total_snapshot_reuses += 1
                             if not fetched:
                                 identity = (tuple(broker_address), session_id, behavior)
                                 if identity in snapshot_waiters:
@@ -3901,7 +3947,8 @@ class ActorSession:
 
     def _prefetch_policy_cohort(self, state):
         """Watcher-owned network work; never mutate the live inference model."""
-        if (self._local_inference is not None or self._stale.is_set()
+        if (self._stale.is_set()
+                or (self._local_inference is not None and os.environ.get("BEES_HUB_REMOTE_LEASE") != "1")
                 or self.session.get("max_policy_lag",0)<=0
                 or state.get("control_epoch")!=self.control_epoch):
             return
@@ -3909,6 +3956,20 @@ class ActorSession:
         if not isinstance(versions,Mapping) or set(versions)!=set(self.policy_versions):
             return
         if not _policy_versions_within_lag(versions, self.policy_versions, self.session["max_policy_lag"]):
+            return
+        # A watcher uses its own IPC connection. It must never read an
+        # outstanding inference reply from the rollout thread's connection.
+        if self._local_inference is not None:
+            connection = LocalInferenceClient(Path(os.environ[LOCAL_INFERENCE_ENV]))
+            try:
+                for name, version in versions.items():
+                    if self.stop.is_set() or self._upload_stop.is_set() or self._stale.is_set():
+                        return
+                    if version != self.policy_versions.get(name):
+                        connection.request("prefetch", (self.session_id, name, version),
+                                           (self.client._host, self.client._port, self.client.token))
+            finally:
+                connection.close()
             return
         for name,version in versions.items():
             if self.stop.is_set() or self._upload_stop.is_set() or self._stale.is_set():
