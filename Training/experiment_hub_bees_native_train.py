@@ -1902,7 +1902,8 @@ def main():
                 return
             state.update(planned_targets=planned,transition_started=now,
                          baseline=None,peak_ratio=0.0,peak_vram=0.0,trial_started=None,
-                         bootstrap_sample=None)
+                         bootstrap_sample=None,bootstrap_route_rates={},
+                         bootstrap_route_finished=False)
             print(f"[Bees adaptive collectors] {count}->{total} environments: {reason}",flush=True)
             advance_transition(emergency=emergency)
         # Do not wait for a measurement window while nearing the hard RAM
@@ -2185,6 +2186,8 @@ def main():
             state.update(best_count=0,best_rate=None,best_cost=None,
                          settled=True,retry_at=now+1800,rates={},reason="borrowed GPU headroom",
                          population=adaptive_state["best_count"])
+            adaptive_state.update(bootstrap_sample=None,bootstrap_route_rates={},
+                                  bootstrap_route_finished=True)
             return
         if not adaptive_state["settled"] or adaptive_state["planned_targets"] is not None:
             state["sample"]=None
@@ -2198,10 +2201,10 @@ def main():
         if state["settled"]:
             if now<state["retry_at"] and state["population"]==population:
                 return
-            # Re-establish the dedicated-only baseline at the new topology.
-            if state["count"]:
-                route(0,"re-establish baseline")
-            state.update(best_count=0,best_rate=None,best_cost=None,settled=False,
+            # Start at the currently operating route. Measure it before
+            # changing placement, then compare the dedicated baseline and
+            # alternatives without unnecessarily resetting the working split.
+            state.update(best_count=state["count"],best_rate=None,best_cost=None,settled=False,
                          sample=None,trial_started=now,deadline=now+30,rates={},reason=None,
                          population=population)
         if state["population"] is None:
@@ -2263,18 +2266,27 @@ def main():
         best_count=max(eligible,key=lambda n:(state["rates"][n]["rate"],-n))
         best=state["rates"][best_count]
         state.update(best_count=best_count,best_rate=best["rate"],best_cost=best["cost"])
-        # A mixed GPU route can be worse than the dedicated-only baseline
-        # even when a larger mixed route wins. Measure all feasible routes
-        # rather than assuming the first negative marginal result is final.
-        # Skip candidates whose optional borrowing is currently unsafe,
-        # but do not terminate the other device's placement search.
-        following=next((index for index in range(state["count"]+1,len(gpu_shares)*gpu_route_width)
-                        if gpu_route_memory_safe(index,ratios)),None)
+        # Probe the dedicated baseline, overflow endpoints and alternate
+        # optimizer shares at the measured best overflow fraction. Refine
+        # adjacent overflow fractions around that best point. Recompute the
+        # candidate set whenever the best changes; never assume an unmeasured
+        # route beats a measured one, or exhaust the Cartesian grid at every
+        # population.
+        share_index,slots=divmod(best_count,gpu_route_width)
+        base=share_index*gpu_route_width
+        candidates=list(dict.fromkeys([
+            0,base,base+collectors,base+max(1,collectors//2),
+            *(index*gpu_route_width+slots for index in range(len(gpu_shares))),
+            *([best_count-1] if slots>0 else []),
+            *([best_count+1] if slots<collectors else []),
+        ]))
+        following=next((index for index in candidates if index not in state["rates"]
+                        and gpu_route_memory_safe(index,ratios)),None)
         if following is None:
             if state["count"]!=best_count:
                 route(best_count,"retain best measured GPU placement")
             state.update(settled=True,retry_at=now+1800,
-                         reason="measured feasible GPU routes exhausted")
+                         reason="measured neighboring GPU routes exhausted")
             return
         route(following,"measure combined inference and optimizer placement")
 
@@ -2414,7 +2426,7 @@ def main():
                     gpu["route"]==environment["measured_route"] and
                     gpu["population"]==environment["best"] and now>=gpu_trial["deadline"])))
             complete=bool(settled and environment["reason"]=="measured neighboring populations exhausted"
-                and (not gpu["enabled"] or gpu["reason"]=="measured feasible GPU routes exhausted"))
+                and (not gpu["enabled"] or gpu["reason"]=="measured neighboring GPU routes exhausted"))
             record={"schema_version":1,"job_id":job["job_id"],"sampled_monotonic":now,
                     "settled":settled,"search_complete":complete,
                     "environment":environment,"gpu":gpu,
