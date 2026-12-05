@@ -2502,6 +2502,10 @@ def _evaluate_poca_trajectory_batch(
         with learner_stage("trajectory.group_cpu_preparation"):
             compact_source = _poca_staged_value_source(
                 prepared_current_parts, current_counts, slot_limits)
+    if compact_source is None and current_observations_cpu is None:
+        with learner_stage("trajectory.observations.copy"):
+            current_observations_cpu = _poca_staged_focal_tensor(
+                prepared_current_parts, merged.num_experiences)
     # Packed preparation holds all real group rows until both value passes
     # finish. On a small RAM lease retain the previous streaming gather path.
     group_bytes = sum(int(np.prod(spec.shape)) * 4
@@ -2787,6 +2791,97 @@ def _complete_poca_trajectory(
         trainer.collected_group_rewards.pop(agent_id)
 
 
+def _poca_staged_focal_tensor(parts, size):
+    """Dense fallback for a staged batch that cannot use compact value inputs."""
+    import numpy as np
+    from mlagents.torch_utils import torch
+
+    dense = np.empty((size, BEES_OBSERVATION_SIZE), dtype=np.float32)
+    offset = 0
+    for part in parts:
+        end = offset + part["rows"]
+        part["pool"].copy_prefix_into(dense[offset:end])
+        offset = end
+    return _poca_cpu_tensor(dense, torch.float32)
+
+
+def _poca_normalize_staged_focal(parts, vectors):
+    """Update every stock normalizer channel using bounded device-local tiles.
+
+    The compact source is exact, including negative zero and NaNs. Preserve
+    the stock per-channel mean/variance formula and one step-count increment
+    per logical batch; never normalize successive trajectory chunks separately.
+    """
+    import numpy as np
+    from mlagents.torch_utils import torch
+    from mlagents.trainers.torch_entities.encoders import Normalizer, VectorInput
+    from bees_poca_compact_observations import BLOCK
+
+    if any(type(vector) is not VectorInput for vector in vectors):
+        return False
+    normalizers = [vector.normalizer for vector in vectors if vector.normalizer is not None]
+    if not normalizers:
+        return True
+    if any(type(n) is not Normalizer or n.running_mean.dtype != torch.float32
+           or n.running_mean.numel() != BEES_OBSERVATION_SIZE
+           for n in normalizers):
+        return False
+    size = sum(part["rows"] for part in parts)
+    if not size:
+        return False
+    # Compute the focal-only block addresses once. The actor and critic
+    # can consume the same tile without a second host unpack or transfer.
+    rows_by_part = []
+    offset = 0
+    for part in parts:
+        pool = part["pool"]
+        count = part["rows"]
+        stop = int(pool.offsets[count])
+        row_ids = np.repeat(np.arange(offset, offset+count, dtype=np.int64),
+                            np.diff(pool.offsets[:count+1]))
+        rows_by_part.append((row_ids, pool.positions[:stop],
+                             pool.values.detach().numpy()[:stop]))
+        offset += count
+    states = [(n, n.normalization_steps + size, torch.empty_like(n.running_mean),
+               torch.empty_like(n.running_variance)) for n in normalizers]
+    with torch.no_grad():
+        total_blocks = (BEES_OBSERVATION_SIZE + BLOCK - 1) // BLOCK
+        # At most 2,048 columns resident per device, independent of ABI width.
+        for first in range(0, total_blocks, 64):
+            last = min(total_blocks, first+64)
+            blocks = last-first
+            selected_indices, selected_values = [], []
+            for rows, positions, values in rows_by_part:
+                mask = (positions >= first) & (positions < last)
+                selected_indices.append(rows[mask]*blocks + positions[mask].astype(np.int64)-first)
+                selected_values.append(values[mask])
+            index = torch.from_numpy(np.concatenate(selected_indices))
+            source = torch.from_numpy(np.concatenate(selected_values, axis=0))
+            lo, hi = first*BLOCK, min(last*BLOCK, BEES_OBSERVATION_SIZE)
+            device_tiles = {}
+            for n, steps, mean, variance in states:
+                device = n.running_mean.device
+                tile = device_tiles.get(device)
+                if tile is None:
+                    tile = torch.zeros((size*blocks, BLOCK), device=device, dtype=torch.float32)
+                    tile.index_copy_(0, index.to(device=device), source.to(device=device))
+                    tile = tile.reshape(size, blocks*BLOCK)[:, :hi-lo]
+                    device_tiles[device] = tile
+                old_mean = n.running_mean[lo:hi]
+                delta = tile-old_mean
+                new_mean = old_mean+(delta/steps).sum(0)
+                mean[lo:hi] = new_mean
+                variance[lo:hi] = n.running_variance[lo:hi]+((tile-new_mean)*delta).sum(0)
+            del device_tiles, tile, delta, new_mean
+        # Match the stock normalizer's buffer replacement semantics. No
+        # partially updated running statistics are published during tiling.
+        for n, steps, mean, variance in states:
+            n.running_mean = mean
+            n.running_variance = variance
+            n.normalization_steps = steps
+    return True
+
+
 def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
     """Finish a CPU-materialized trajectory batch once the learner model is available."""
 
@@ -2809,24 +2904,11 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
         }
     with learner_stage("trajectory.merge_and_normalize"):
         merged = _merge_agent_buffers(buffers)
-        with learner_stage("trajectory.observations.copy"):
-            # Staging has already built exact compact block pools. Reuse
-            # those for one bulk focal matrix rather than unpacking each
-            # individual wire bitmap a second time.
-            if prepared_current_limits is not None:
-                dense = np.empty((merged.num_experiences, BEES_OBSERVATION_SIZE), dtype=np.float32)
-                offset = 0
-                for part in parts:
-                    end = offset + part["rows"]
-                    part["pool"].copy_prefix_into(dense[offset:end])
-                    offset = end
-                current_observations_cpu = _poca_cpu_tensor(dense, torch.float32)
-                del dense
-            else:
+        current_observations_cpu = None
+        if prepared_current_limits is None:
+            with learner_stage("trajectory.observations.copy"):
                 current_observations_cpu = _poca_bounded_observation_tensor(
-                    ObsUtil.from_buffer(merged, 1)[0],
-                    (BEES_OBSERVATION_SIZE,),
-                )
+                    ObsUtil.from_buffer(merged, 1)[0], (BEES_OBSERVATION_SIZE,))
         # The batched preparation path bypasses the stock optimizer's
         # get_trajectory_and_baseline_value_estimates wrapper. Take the
         # same learner-priority lock around its actual GPU work.
@@ -2840,22 +2922,30 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
                     trainer.optimizer.critic.network_body
                     .observation_encoder.vector_input
                 )
-                for vector, stage in (
-                    (actor_vector, "trajectory.normalization.actor"),
-                    (critic_vector, "trajectory.normalization.critic"),
-                ):
-                    with learner_stage(stage):
-                        normalizer = vector.normalizer
-                        values = current_observations_cpu
-                        if normalizer is not None:
-                            key = (normalizer.running_mean.device, normalizer.running_mean.dtype)
-                            if key not in normalization_inputs:
-                                normalization_inputs[key] = current_observations_cpu.to(
-                                    device=key[0], dtype=key[1],
-                                )
-                            values = normalization_inputs[key]
-                        vector.update_normalization(values)
-                del values
+                normalized = False
+                if prepared_current_limits is not None:
+                    with learner_stage("trajectory.normalization.actor"):
+                        normalized = _poca_normalize_staged_focal(parts, (actor_vector, critic_vector))
+                if not normalized:
+                    if current_observations_cpu is None:
+                        with learner_stage("trajectory.observations.copy"):
+                            current_observations_cpu = _poca_staged_focal_tensor(
+                                parts, merged.num_experiences)
+                    for vector, stage in (
+                        (actor_vector, "trajectory.normalization.actor"),
+                        (critic_vector, "trajectory.normalization.critic"),
+                    ):
+                        with learner_stage(stage):
+                            normalizer = vector.normalizer
+                            values = current_observations_cpu
+                            if normalizer is not None:
+                                key = (normalizer.running_mean.device, normalizer.running_mean.dtype)
+                                if key not in normalization_inputs:
+                                    normalization_inputs[key] = current_observations_cpu.to(
+                                        device=key[0], dtype=key[1])
+                                values = normalization_inputs[key]
+                            vector.update_normalization(values)
+                    del values
     prepare_seconds = time.perf_counter() - prepare_started
 
     evaluate_started = time.perf_counter()
@@ -7100,7 +7190,7 @@ def _poca_try_dual_values(optimizer, buffer, observations_cpu, group_actions, co
     from bees_poca_device_exchange import secondary_row_count
 
     share = secondary_learner_share()
-    size = int(observations_cpu[0].shape[0])
+    size = len(counts) if compact_source is not None else int(observations_cpu[0].shape[0])
     if (not share or counts is None or size < 2 or default_device().type != "cuda"
             or not torch.cuda.is_available() or torch.cuda.device_count()!=2
             or torch.cuda.current_device()!=0 or optimizer.policy.use_recurrent
