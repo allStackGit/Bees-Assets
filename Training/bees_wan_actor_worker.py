@@ -811,6 +811,7 @@ def run_local_inference_owner(directory: Path) -> int:
     # session/behavior. Never retain spare models on the learner GPU.
     spares = {}
     references = {}
+    grouped_keys = set()
     configured = False
     window_start = time.monotonic()
     batches = agents = requests = 0
@@ -970,6 +971,10 @@ def run_local_inference_owner(directory: Path) -> int:
 
     def collect_unused():
         used = {key for mapping in references.values() for key in mapping.values()}
+        # A disconnect or bind can be gathered after an authorized infer
+        # request. Its queued actions must retain their exact policy until
+        # the execution owner completes the entire gathered group.
+        used.update(grouped_keys)
         removed = False
         active_behaviors = {key[:2] for key in used
                             if metadata.get(key, {}).get("kind") == "torch"}
@@ -1264,6 +1269,7 @@ def run_local_inference_owner(directory: Path) -> int:
                         if len(steps) != len(ids) or not len(steps):
                             raise RuntimeError("Invalid shared inference batch.")
                         grouped.setdefault(key, []).append((steps, ids, result))
+                        grouped_keys.add(key)
                     else:
                         raise RuntimeError("Unknown local inference operation.")
                 except Exception as exc:
@@ -1369,6 +1375,12 @@ def run_local_inference_owner(directory: Path) -> int:
                     if shared_primary or overflow:
                         publish_statistics(time.monotonic(),memory_changed=True)
 
+            if grouped_keys:
+                used = {key for mapping in references.values() for key in mapping.values()}
+                retire = not grouped_keys.issubset(used)
+                grouped_keys.clear()
+                if retire:
+                    collect_unused()
             now = time.monotonic()
             publish_statistics(now)
             if now - window_start >= 30:
