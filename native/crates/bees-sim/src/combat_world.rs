@@ -6241,6 +6241,9 @@ impl CombatWorld {
                     piece_id, profile, pose, velocity, angular_velocity,
                 );
                 self.reserved_entity_ids.remove(&piece_id);
+                self.observe_entity_frontier(
+                    piece_id.checked_add(1).ok_or(CombatWorldError::EntityIdExhausted)?,
+                );
                 if let Some(slot) = self.free_piece_slots.pop() {
                     self.pieces[slot] = piece;
                 } else {
