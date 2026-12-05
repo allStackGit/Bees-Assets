@@ -115,19 +115,21 @@ function parsePrefab(name, text) {
         if (halfExtents.some(value => value <= 0)) fail(source, 'invalid box size');
         shape = { kind: 'box', offset, half_extents: halfExtents };
     } else if (collider.kind === 'PolygonCollider2D') {
-        const paths = /m_Paths:\r?\n([\s\S]*?)(?=\n  m_\w+:|$)/.exec(collider.body)?.[1] || '';
-        const pathCount = (paths.match(/^    - /gm) || []).length;
-        if (pathCount !== 1) {
-            fail(source, `expected one polygon path, found ${pathCount}`);
+        const serializedPaths = /m_Paths:\r?\n([\s\S]*?)(?=\n  m_\w+:|$)/.exec(collider.body)?.[1] || '';
+        // Unity writes each active path at four spaces and each vertex at
+        // six. Split only on the outer path indentation so separate islands
+        // never become a single polygon with invented connecting edges.
+        const paths = serializedPaths.split(/^    - /m).slice(1).map(path =>
+            [...path.matchAll(/\{x:\s*([^,]+), y:\s*([^}]+)\}/g)]
+                .map(match => [Number(match[1]), Number(match[2])])
+                .map(point => point.map((value, i) => value * scale[i] + offset[i])));
+        if (!paths.length || paths.some(vertices => vertices.length < 3 ||
+            vertices.some(point => point.some(value => !Number.isFinite(value))))) {
+            fail(source, 'invalid polygon paths');
         }
-        const vertices = [...paths.matchAll(/\{x:\s*([^,]+), y:\s*([^}]+)\}/g)]
-            .map(match => [Number(match[1]), Number(match[2])])
-            .map(point => point.map((value, i) => value * scale[i] + offset[i]));
-        if (vertices.length < 3 || vertices.some(point =>
-            point.some(value => !Number.isFinite(value)))) {
-            fail(source, 'invalid polygon vertices');
-        }
-        shape = { kind: 'polygon', vertices };
+        shape = paths.length === 1
+            ? { kind: 'polygon', vertices: paths[0] }
+            : { kind: 'polygon', paths };
     } else {
         fail(source, `unsupported primary collider ${collider.kind}`);
     }
