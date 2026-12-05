@@ -77,7 +77,10 @@ impl AuthoredShipPerception {
         self.observed_weapons.iter().flatten().all(|weapon| {
             weapon.weapon_type < 10 &&
             [weapon.range, weapon.power, weapon.rate_of_fire]
-                .iter().all(|v| v.is_finite() && *v >= 0.0)
+                .iter().all(|v| v.is_finite() && *v >= 0.0) &&
+            weapon.firepower.map_or(true, |value|
+                value.is_finite() && value >= 0.0
+            )
         })
     }
 }
@@ -106,6 +109,28 @@ fn live_weapon_slots(
 fn maximum_weapon_range(weapons: &[Option<ObservedWeapon>; 5]) -> f32 {
     weapons.iter().flatten().fold(0.0_f32, |range, weapon|
         range.max(weapon.range))
+}
+
+fn total_observed_firepower(
+    world: &CombatWorld, entity_id: i64,
+    weapons: &[Option<ObservedWeapon>; 5], fallback: f32,
+) -> f32 {
+    let mut total = 0.0_f32;
+    let mut count = 0;
+    for weapon in weapons.iter().flatten() {
+        let Some(firepower) = weapon.firepower else { return fallback };
+        total += firepower;
+        count += 1;
+    }
+    if count == 0 || !total.is_finite() { return fallback; }
+    // A Bomb's source statistics may be absent in historical/ordinary game
+    // scenes. Do not treat its unobserved slot as zero firepower.
+    if world.special_weapon_spec(entity_id).is_some_and(|spec|
+        weapons.get(spec.slot).map_or(true, |weapon| weapon.is_none())
+    ) {
+        return fallback;
+    }
+    total
 }
 
 /// Additional authoritative data for the observing ship, which must come
@@ -207,7 +232,9 @@ pub fn observed_ship_from_world(
         linear_velocity: body.motion.body_velocity,
         longest_side: authored_longest_side(ship.ship_type)?,
         max_range: maximum_weapon_range(&observed_weapons),
-        firepower: metadata.firepower,
+        firepower: total_observed_firepower(
+            world, entity_id, &observed_weapons, metadata.firepower,
+        ),
         is_mobile: body.motion.mobile,
         is_bomber: matches!(ship.ship_type, 10 | 19 | 22),
         is_alive: true,
@@ -267,7 +294,9 @@ pub fn self_source_from_world(
         longest_side: authored_longest_side(ship.ship_type)?,
         effective_vision_range: controller.effective_vision_range,
         max_range: maximum_weapon_range(&observed_weapons),
-        firepower: metadata.firepower,
+        firepower: total_observed_firepower(
+            world, entity_id, &observed_weapons, metadata.firepower,
+        ),
         can_move: body.motion.mobile && !controller.movement_disabled_for_team,
         is_bomber: matches!(ship.ship_type, 10 | 19 | 22),
         is_carrier: metadata.is_carrier_ship,

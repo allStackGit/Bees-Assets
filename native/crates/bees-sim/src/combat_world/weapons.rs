@@ -350,6 +350,11 @@ impl MountedTurret {
             range: self.spec.range,
             power: self.spec.power as f32,
             rate_of_fire: self.spec.rate_of_fire,
+            firepower: crate::perception_entities::source_weapon_firepower(
+                self.spec.power as f32, self.spec.range,
+                self.spec.rate_of_fire, self.spec.rotation_rate,
+                self.spec.projectile_value, 0.0,
+            ),
         }
     }
 }

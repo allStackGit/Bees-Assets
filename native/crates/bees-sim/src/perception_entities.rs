@@ -26,6 +26,34 @@ pub struct ObservedWeapon {
     pub range: f32,
     pub power: f32,
     pub rate_of_fire: f32,
+    /// Source Weapon.Firepower for this exact inventory slot. None keeps
+    /// older Unity snapshots compatible; complete inventories are summed
+    /// by native perception instead of trusting a copied ship total.
+    #[serde(default)]
+    pub firepower: Option<f32>,
+}
+
+/// Port of Utilities.CalculateFirepower, including C# integer division in
+/// its `(range / 20)` term. Authored weapon ranges are integer-valued.
+pub fn source_weapon_firepower(
+    power: f32, range: f32, rate_of_fire: f32,
+    rotation_rate: f32, projectile_value: f32, special_firepower: f32,
+) -> Option<f32> {
+    if [power, range, rate_of_fire, rotation_rate, projectile_value,
+        special_firepower].iter().any(|value|
+            !value.is_finite() || *value < 0.0
+        ) || range.fract() != 0.0 || range >= i32::MAX as f32 {
+        return None;
+    }
+    let value = if rate_of_fire > 0.0 {
+        let range_factor = ((range as i32) / 20) as f32;
+        (((power * projectile_value) / rate_of_fire) *
+            (rotation_rate / 128.0).clamp(0.5, 1.25)) *
+            range_factor.powi(2)
+    } else {
+        special_firepower
+    };
+    (value.is_finite() && value >= 0.0).then_some(value)
 }
 
 /// A live ship with its actual type, stats, weapon mounts and identity.
@@ -294,7 +322,7 @@ mod tests {
         let mut ally = ship(2, 1, 10.0);
         ally.weapons[1] = Some(ObservedWeapon {
             weapon_type: 0, range: 80.0, power: 100.0,
-            rate_of_fire: 5.0,
+            rate_of_fire: 5.0, firepower: None,
         });
         ally.communication = Some([0.1, -0.2, 0.3, -0.4]);
         assert_eq!(writer.write_allies(

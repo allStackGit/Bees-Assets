@@ -883,6 +883,8 @@ struct UnityObservedWeapon {
     range: f32,
     power: f32,
     rate_of_fire: f32,
+    #[serde(default)]
+    firepower: Option<f32>,
 }
 
 #[derive(Deserialize)]
@@ -6097,6 +6099,7 @@ impl NativePhysicalScene {
                     range: weapon.range,
                     power: weapon.power,
                     rate_of_fire: weapon.rate_of_fire,
+                    firepower: weapon.firepower,
                 });
             }
             let comm = ship.communication;

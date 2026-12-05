@@ -4,6 +4,15 @@
 //! collider catalogs is explicitly authored here.
 use super::*;
 
+fn special_firepower(ship_type: u8, power: i32, projectile_value: f32) -> f32 {
+    match ship_type {
+        0 | 19 => (power / 3) as f32,
+        10 => power as f32 * projectile_value,
+        22 => (power / 5) as f32,
+        _ => 0.0,
+    }
+}
+
 fn default_time_scale() -> f32 { 1.0 }
 
 #[derive(Deserialize)]
@@ -429,6 +438,11 @@ impl GameQueenSpawn {
             observed_weapons[weapon.slot] = Some(ObservedWeapon {
                 weapon_type, range: observed.range, power: weapon.power as f32,
                 rate_of_fire: observed.rate_of_fire,
+                firepower: bees_sim::perception_entities::source_weapon_firepower(
+                    weapon.power as f32, observed.range, observed.rate_of_fire,
+                    observed.rotation_rate, observed.projectile_value,
+                    special_firepower(22, weapon.power, observed.projectile_value),
+                ),
             });
         } else if minion.observed_weapon_type.is_some() {
             return Err(invalid());
@@ -1142,6 +1156,10 @@ impl NativePhysicalScene {
                     range: spec.range,
                     power: spec.power as f32,
                     rate_of_fire: spec.rate_of_fire,
+                    firepower: bees_sim::perception_entities::source_weapon_firepower(
+                        spec.power as f32, spec.range, spec.rate_of_fire,
+                        spec.rotation_rate, spec.projectile_value, 0.0,
+                    ),
                 });
                 // The source self-weapon fallback uses actual authored
                 // muzzle geometry. After binding, the canonical physical
@@ -1182,6 +1200,12 @@ impl NativePhysicalScene {
                 observed_weapons[slot] = Some(ObservedWeapon {
                     weapon_type: 0, range: observed.range,
                     power: power as f32, rate_of_fire: observed.rate_of_fire,
+                    firepower: bees_sim::perception_entities::source_weapon_firepower(
+                        power as f32, observed.range, observed.rate_of_fire,
+                        observed.rotation_rate, observed.projectile_value,
+                        special_firepower(ship.ship_type, power,
+                            observed.projectile_value),
+                    ),
                 });
                 self_weapons[slot] = Some(SelfWeapon {
                     weapon_type: 0, position: muzzle,

@@ -133,7 +133,7 @@ internal static class NativePhysicalSceneExporter
     private sealed class SourceObservedWeapon
     {
         public int slot, weapon_type;
-        public float range, power, rate_of_fire;
+        public float range, power, rate_of_fire, firepower;
     }
 
     [Serializable]
@@ -1701,7 +1701,8 @@ internal static class NativePhysicalSceneExporter
                 weapon_type = (int)weapon.Type,
                 range = weapon.Range,
                 power = weapon.Power,
-                rate_of_fire = weapon.RateOfFire
+                rate_of_fire = weapon.RateOfFire,
+                firepower = weapon.Firepower
             });
         }
         return entries;
