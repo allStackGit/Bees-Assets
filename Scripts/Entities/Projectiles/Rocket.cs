@@ -19,6 +19,15 @@ namespace Assets.Scripts.Entities.Projectiles
         public RocketExplosion RocketExplosion;
         private ScaledTimer _speedIncreaseTimer = new ScaledTimer();
 
+        public bool TryCopySpeedTimerForNativeSnapshot(out float elapsed, out bool startImmediate)
+        {
+            elapsed = _speedIncreaseTimer.Elapsed;
+            startImmediate = _speedIncreaseTimer.StartImmediate;
+            return !_speedIncreaseTimer.IsCanceled && _speedIncreaseTimer.IsRecurring &&
+                Mathf.Abs(_speedIncreaseTimer.Length - 0.1f) <= 0.0001f &&
+                !float.IsNaN(elapsed) && !float.IsInfinity(elapsed) && elapsed >= 0f;
+        }
+
         public override void Setup(Level level, Weapon weapon, Ship shooter, Ship target, Vector2 startingPosition, float angle, int range, int power)
         {
             base.Setup(level, weapon, shooter, target, startingPosition, angle, range, power);

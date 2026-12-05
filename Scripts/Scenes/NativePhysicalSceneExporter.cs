@@ -418,8 +418,10 @@ internal static class NativePhysicalSceneExporter
         public int projectile_type, power, range;
         public Vector2 position, starting_position, velocity;
         public float angle_radians, rotation_degrees;
+        public float rocket_timer_elapsed_seconds;
         public long shooter_id, target_id, root_shot_id, command_outcome_id;
         public int shooter_side;
+        public bool shooter_is_fire_barge, has_rocket_timer, rocket_timer_start_immediate;
         public List<long> ignored_ship_ids = new List<long>();
         public List<long> hit_ship_ids = new List<long>();
     }
@@ -1022,11 +1024,14 @@ internal static class NativePhysicalSceneExporter
             int projectileType = (int)projectile.Type;
             if (!(projectileType == 1 || projectileType == 2 ||
                   projectileType == 3 || projectileType == 4 ||
-                  projectileType == 6 || projectileType == 7 ||
+                  projectileType == 5 || projectileType == 6 || projectileType == 7 ||
                   projectileType == 9 || projectileType == 10 ||
                   projectileType == 11) || !projectile.HasBody ||
                 !projectile.HasCollider || projectile.RlTrackShot ||
                 projectile.CommandOutcomeId != 0 || projectile.Shooter == null ||
+                (projectileType == 4 && !(projectile is PowerShot)) ||
+                (projectileType == 5 && !(projectile is Rocket)) ||
+                (projectileType == 9 && !(projectile is SplitterShot)) ||
                 projectile.Body == null || projectile.Collider == null ||
                 projectile.Id <= 0 || projectile.Shooter.Id <= 0 ||
                 projectile.Shooter.Side <= 0 || projectile.Power < 0 ||
@@ -1060,11 +1065,24 @@ internal static class NativePhysicalSceneExporter
                 rotation_degrees = projectile.Rotation,
                 shooter_id = projectile.Shooter.Id,
                 shooter_side = projectile.Shooter.Side,
+                shooter_is_fire_barge = projectile.Shooter.ShipType == ConfigData.ShipTypes.FireBarge,
                 target_id = projectile.Target != null && !projectile.Target.IsDead
                     ? projectile.Target.Id : 0,
                 root_shot_id = projectile.RlRootProjectileId,
                 command_outcome_id = projectile.CommandOutcomeId,
             };
+            if (projectile is Rocket rocket)
+            {
+                if (!rocket.TryCopySpeedTimerForNativeSnapshot(
+                    out float elapsed, out bool startImmediate))
+                {
+                    throw new InvalidOperationException(
+                        "Cannot export an active Rocket without its timer state: " + projectile.Id);
+                }
+                captured.has_rocket_timer = true;
+                captured.rocket_timer_elapsed_seconds = elapsed;
+                captured.rocket_timer_start_immediate = startImmediate;
+            }
             foreach (Ship ignored in projectile.ShipsToIgnore)
                 if (ignored != null) captured.ignored_ship_ids.Add(ignored.Id);
             if (projectile is PowerShot powerShot)

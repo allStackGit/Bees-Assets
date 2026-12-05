@@ -769,11 +769,15 @@ struct UnityProjectile {
     velocity: UnityVec2,
     angle_radians: f32,
     rotation_degrees: f32,
+    rocket_timer_elapsed_seconds: f32,
     shooter_id: i64,
     shooter_side: i32,
+    shooter_is_fire_barge: bool,
     target_id: i64,
     root_shot_id: i64,
     command_outcome_id: i64,
+    has_rocket_timer: bool,
+    rocket_timer_start_immediate: bool,
     ignored_ship_ids: Vec<i64>,
     hit_ship_ids: Vec<i64>,
 }
@@ -6730,7 +6734,7 @@ impl NativePhysicalScene {
         for projectile in raw.projectiles {
             let id = projectile.entity_id;
             let supported_shot = matches!(projectile.projectile_type,
-                1 | 2 | 3 | 4 | 6 | 7 | 9 | 10 | 11);
+                1 | 2 | 3 | 4 | 5 | 6 | 7 | 9 | 10 | 11);
             let position = projectile.position.into_vec();
             let starting_position = projectile.starting_position.into_vec();
             let velocity = projectile.velocity.into_vec();
@@ -6744,6 +6748,10 @@ impl NativePhysicalScene {
                 !position.is_finite() || !starting_position.is_finite() ||
                 !velocity.is_finite() || !projectile.angle_radians.is_finite() ||
                 !projectile.rotation_degrees.is_finite() ||
+                (projectile.projectile_type == 5 && (!projectile.has_rocket_timer ||
+                    !projectile.rocket_timer_elapsed_seconds.is_finite() ||
+                    projectile.rocket_timer_elapsed_seconds < 0.0)) ||
+                (projectile.projectile_type != 5 && projectile.has_rocket_timer) ||
                 projectile.ignored_ship_ids.iter().any(|&ship_id| ship_id <= 0)
             {
                 return Err(NativeSnapshotError::InvalidProjectile(id));
@@ -6752,7 +6760,10 @@ impl NativePhysicalScene {
                 NativeAuthoredEntity::Ship(ship) if ship.entity_id == projectile.shooter_id => Some(ship),
                 _ => None,
             }) {
-                if shooter.side != projectile.shooter_side || id <= projectile.shooter_id {
+                if shooter.side != projectile.shooter_side ||
+                    projectile.shooter_is_fire_barge != (shooter.ship_type == 10) ||
+                    id <= projectile.shooter_id
+                {
                     return Err(NativeSnapshotError::InvalidProjectile(id));
                 }
             } else if id <= projectile.shooter_id {
@@ -6781,7 +6792,7 @@ impl NativePhysicalScene {
                 owner: ShotOwner {
                     shooter_id: projectile.shooter_id,
                     shooter_side: projectile.shooter_side,
-                    shooter_is_fire_barge: false,
+                    shooter_is_fire_barge: projectile.shooter_is_fire_barge,
                     self_detonation: false,
                 },
                 power: projectile.power,
@@ -6797,6 +6808,10 @@ impl NativePhysicalScene {
                     },
                 },
                 rotation_degrees: projectile.rotation_degrees,
+                rocket_timer_elapsed_seconds: projectile.has_rocket_timer.then_some(
+                    projectile.rocket_timer_elapsed_seconds,
+                ),
+                rocket_timer_start_immediate: projectile.rocket_timer_start_immediate,
                 target_id,
                 ignored_ship_ids,
                 piercing_hit_ship_ids: projectile.hit_ship_ids,

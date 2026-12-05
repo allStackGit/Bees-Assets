@@ -536,6 +536,26 @@ pub struct CombatProjectile {
 }
 
 impl CombatProjectile {
+    /// Restore the source Rocket's repeating acceleration timer at the same
+    /// point in its 0.1 second cycle before the shot enters the world.
+    pub fn restore_rocket_timer(
+        &mut self,
+        elapsed_seconds: f32,
+        start_immediate: bool,
+    ) -> Result<(), CombatWorldError> {
+        let ImpactBehavior::Rocket { acceleration_timer, .. } = &mut self.behavior else {
+            return Err(CombatWorldError::InvalidRecoveryCheckpoint);
+        };
+        if self.projectile_type != 5 || !elapsed_seconds.is_finite() ||
+            elapsed_seconds < 0.0
+        {
+            return Err(CombatWorldError::InvalidRecoveryCheckpoint);
+        }
+        acceleration_timer.elapsed_seconds = elapsed_seconds;
+        acceleration_timer.start_immediate = start_immediate;
+        Ok(())
+    }
+
     /// Restore an authored PowerShot's contact set before it enters the
     /// world. Reusing the source hits prevents a penetrating shot from
     /// damaging the same ship twice after scene import.

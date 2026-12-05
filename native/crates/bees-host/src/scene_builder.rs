@@ -266,7 +266,7 @@ pub struct NativeAuthoredLevel<M, A> {
     /// neural controllers. Mutually exclusive with lethal contact.
     pub constrain_map_borders: bool,
     pub entities: Vec<NativeAuthoredEntity>,
-    /// Active basic, PowerShot and SplitterShot states captured from an
+    /// Active basic, PowerShot, Rocket and SplitterShot states captured from an
     /// initial Unity physical scene. Other lifecycles need more source state.
     pub initial_projectiles: Vec<NativeAuthoredProjectile>,
     pub squads: Vec<NativeAuthoredSquad>,
@@ -302,6 +302,8 @@ pub struct NativeAuthoredProjectile {
     pub power: i32,
     pub motion: ProjectileMotion,
     pub rotation_degrees: f32,
+    pub rocket_timer_elapsed_seconds: Option<f32>,
+    pub rocket_timer_start_immediate: bool,
     pub target_id: Option<i64>,
     pub ignored_ship_ids: Vec<i64>,
     pub piercing_hit_ship_ids: Vec<i64>,
@@ -477,6 +479,11 @@ impl NativeSceneAssets {
                         projectile.owner, projectile.power, asset.rocket_max_speed,
                         asset.explosion_events.clone(), asset.split_count,
                     ).map_err(NativeSceneBuildError::Combat)?;
+                    if let Some(elapsed) = projectile.rocket_timer_elapsed_seconds {
+                        metadata.restore_rocket_timer(
+                            elapsed, projectile.rocket_timer_start_immediate,
+                        ).map_err(NativeSceneBuildError::Combat)?;
+                    }
                     metadata.ignored_ships.extend(projectile.ignored_ship_ids);
                     if projectile.projectile_type == 4 {
                         metadata.restore_power_shot_contacts(
