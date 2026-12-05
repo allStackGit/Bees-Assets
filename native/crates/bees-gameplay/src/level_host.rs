@@ -1130,7 +1130,7 @@ impl NativeLevelBatchDriver {
     /// World, roster, authored ShipTypeLetter and user-progress roster.
     /// Request creation remains outside the physics step and outside this
     /// driver: the host's durable connection owns the one hash namespace.
-    /// The canonical two-faction Level roster determines the opposing side;
+    /// The canonical configured side pair determines the opposing side;
     /// callers cannot choose a different side and silently change source bans.
     /// The full Type A-X ban universe is fixed in source
     /// UserProgressData.SetShipTypes.
@@ -1147,9 +1147,17 @@ impl NativeLevelBatchDriver {
             .map_err(NativeTargetingRequestSourceError::Routing)?
             .ok_or(NativeTargetingRequestSourceError::MissingOwner)?;
         let world = simulation.world(index).expect("located live world");
+        let [first_side, second_side] = world.state.events.sides();
+        let side = world.state.events.roster().get(owner)
+            .ok_or(NativeTargetingRequestSourceError::MissingOwner)?.side;
+        let enemy_side = if side == first_side { second_side }
+            else if side == second_side { first_side }
+            else { return Err(NativeTargetingRequestSourceError::Source(
+                crate::squad_targeting::NativeTargetingSourceError::InvalidEnemySide,
+            )); };
         crate::squad_targeting::build_source_targeting_request(
             &world.state.combat, world.state.events.roster(),
-            owner,
+            owner, enemy_side,
         ).map_err(NativeTargetingRequestSourceError::Source)
     }
 

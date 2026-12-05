@@ -121,16 +121,14 @@ impl<'a> NativeSourceTargetingBatch<'a> {
     /// one in a two-side battle, independent of requesting squad count.
     pub fn enemy_type_scans(&self) -> usize { self.enemy_types.len() }
 
-    pub fn build(&mut self, owner: SquadLifetime)
+    pub fn build(&mut self, owner: SquadLifetime, enemy_side: i32)
         -> Result<NativeTargetingRequestInputs, NativeTargetingSourceError>
     {
         use NativeTargetingSourceError as Error;
         let squad = self.roster.get(owner).ok_or(Error::MissingOwner)?;
-        let enemy_side = match squad.side {
-            1 => 2,
-            2 => 1,
-            _ => return Err(Error::InvalidEnemySide),
-        };
+        if enemy_side <= 0 || enemy_side == squad.side {
+            return Err(Error::InvalidEnemySide);
+        }
         if squad.members.is_empty() {
             return Err(Error::EmptySquad);
         }
@@ -193,6 +191,7 @@ pub fn build_source_targeting_request(
     world: &CombatWorld,
     roster: &NativeSquadRoster,
     owner: SquadLifetime,
+    enemy_side: i32,
 ) -> Result<NativeTargetingRequestInputs, NativeTargetingSourceError> {
-    NativeSourceTargetingBatch::new(world, roster)?.build(owner)
+    NativeSourceTargetingBatch::new(world, roster)?.build(owner, enemy_side)
 }
