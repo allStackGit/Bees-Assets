@@ -56,11 +56,12 @@ pub fn encode_profile(root: &Path) -> io::Result<String> {
             return Err(invalid("native profile changed while it was being read"));
         }
         let path = relative.to_str()
-            .ok_or_else(|| invalid("native profile contains a non-UTF-8 path"))?
-            .replace('\\', "/");
-        if path.contains('\\') || path.contains(':') {
-            return Err(invalid("native profile path is not portable across Windows and Linux"));
-        }
+            .ok_or_else(|| invalid("native profile contains a non-UTF-8 path"))?;
+        #[cfg(windows)]
+        let path = path.replace('\\', "/");
+        #[cfg(not(windows))]
+        let path = path.to_owned();
+        validate_portable_path(&path)?;
         files.push(BackupFile {
             path,
             contents: base64::engine::general_purpose::STANDARD.encode(bytes),
@@ -91,9 +92,9 @@ pub fn restore_profile(contents: &str, destination: &Path) -> io::Result<usize> 
     let mut total = 0usize;
     for file in backup.files {
         let relative = Path::new(&file.path);
-        if relative.as_os_str().is_empty() || file.path.contains('\\') || file.path.contains(':') ||
-            relative.components().any(|component|
-            !matches!(component, Component::Normal(_))) || !seen.insert(file.path.clone()) {
+        validate_portable_path(&file.path)
+            .map_err(|_| invalid("native profile backup contains an unsafe path"))?;
+        if !seen.insert(file.path.clone()) {
             return Err(invalid("native profile backup contains an unsafe or duplicate path"));
         }
         let bytes = base64::engine::general_purpose::STANDARD.decode(file.contents)
@@ -156,6 +157,36 @@ fn collect_files(root: &Path, directory: &Path, files: &mut Vec<PathBuf>) -> io:
         }
         if files.len() > MAX_FILES {
             return Err(invalid("native profile contains too many files"));
+        }
+    }
+    Ok(())
+}
+
+/// Backups move between Windows and Linux, so reject names that either
+/// platform can interpret as a device, alternate stream, or path escape.
+fn validate_portable_path(path: &str) -> io::Result<()> {
+    let relative = Path::new(path);
+    if relative.as_os_str().is_empty() || path.contains('\\') ||
+        relative.components().any(|component| !matches!(component, Component::Normal(_))) {
+        return Err(invalid("native profile backup contains an unsafe path"));
+    }
+    for component in relative.components() {
+        let Component::Normal(name) = component else { unreachable!() };
+        let name = name.to_str()
+            .ok_or_else(|| invalid("native profile backup contains a non-UTF-8 path"))?;
+        if name.is_empty() || name.ends_with(' ') || name.ends_with('.') ||
+            name.chars().any(|ch| ch < ' ' || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\\')) {
+            return Err(invalid("native profile backup path is not portable across Windows and Linux"));
+        }
+        let device_stem = name.split('.').next().unwrap_or("").trim_end_matches([' ', '.']);
+        let upper = device_stem.to_ascii_uppercase();
+        if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") ||
+            upper.strip_prefix("COM").or_else(|| upper.strip_prefix("LPT"))
+                .is_some_and(|number| matches!(number, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")) ||
+            ["COM", "LPT"].iter().any(|prefix| {
+                upper.strip_prefix(prefix).is_some_and(|number| matches!(number, "¹" | "²" | "³"))
+            }) {
+            return Err(invalid("native profile backup contains a reserved Windows device name"));
         }
     }
     Ok(())
