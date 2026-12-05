@@ -408,6 +408,15 @@ class _InferenceGraphCache:
         self.next_slot = 0
         self.enabled = True
         self.captures = self.replays = self.eager = self.failures = 0
+        self.snapshot_reuses = 0
+
+    @staticmethod
+    def storage_signature(policy):
+        actor = policy.actor
+        tensors = (*actor.named_parameters(),*actor.named_buffers())
+        return (id(actor),id(actor.network_body),id(actor.action_model),
+                tuple((name,t.data_ptr(),tuple(t.shape),tuple(t.stride()),t.dtype,t.device)
+                      for name,t in tensors))
 
     def discard(self, policy):
         for mapping in (self.entries, self.candidates):
@@ -439,7 +448,7 @@ class _InferenceGraphCache:
         if event is None:
             event = slot["event"] = torch.cuda.Event()
         event.record(self.stream)
-        return *targets,key
+        return targets[0],targets[1],key
 
     def execute(self, policy, packed, masks, forward):
         from bees_mlagents_structured_policy import _training_packed_entity_plan
@@ -724,6 +733,12 @@ def run_local_inference_owner(directory: Path) -> int:
             try:
                 broker = BrokerClient(*broker_address)
                 payload = broker.policy(session_id, behavior, -1)
+                if payload is not None and payload.get("kind")=="torch":
+                    # Transport SHA includes serialization and the training
+                    # step. Derive actual weight/normalizer identity on the
+                    # CPU snapshot thread, not on the GPU execution owner.
+                    payload = dict(payload)
+                    payload["_bees_inference_identity"] = wan._policy_identity_digest(payload)
             except BrokerUnavailable:
                 status = "unavailable"
             except BrokerSessionChanged:
@@ -746,15 +761,20 @@ def run_local_inference_owner(directory: Path) -> int:
         for key in list(policies):
             if key not in used:
                 policy = policies.pop(key)
-                if graph_cache is not None:
-                    graph_cache.discard(policy)
                 kind = metadata.pop(key, {}).get("kind")
                 if not overflow and kind == "torch" and key[:2] in active_behaviors:
+                    previous = spares.get(key[:2])
+                    if graph_cache is not None and previous is not None:
+                        graph_cache.discard(previous)
                     spares[key[:2]] = policy
+                elif graph_cache is not None:
+                    graph_cache.discard(policy)
                 removed = True
         for identity in list(spares):
             if identity not in active_behaviors:
-                del spares[identity]
+                policy = spares.pop(identity)
+                if graph_cache is not None:
+                    graph_cache.discard(policy)
         if overflow and removed:
             # Release unused cached allocator blocks to the learner. This
             # does not launch a model forward on the borrowed device.
@@ -787,6 +807,7 @@ def run_local_inference_owner(directory: Path) -> int:
             "graph_eager": graph_cache.eager if graph_cache else 0,
             "graph_failures": graph_cache.failures if graph_cache else 0,
             "graph_entries": len(graph_cache.entries) if graph_cache else 0,
+            "graph_snapshot_reuses": graph_cache.snapshot_reuses if graph_cache else 0,
             "gpu_allocator_allocated_bytes": int(torch.cuda.memory_allocated(0)),
             "gpu_allocator_reserved_bytes": int(torch.cuda.memory_reserved(0)),
             "gpu_allocator_peak_bytes": int(torch.cuda.max_memory_allocated(0)),
@@ -953,6 +974,11 @@ def run_local_inference_owner(directory: Path) -> int:
                                     if kind not in ("torch", "frozen_onnx"):
                                         raise RuntimeError("Unsupported inference policy kind.")
                                     policy = spares.pop(key[:2], None) if kind == "torch" else None
+                                    previous_storage = None
+                                    if (graph_cache is not None and policy is not None
+                                            and _structured_graph_eligible(policy)
+                                            and any(k[0]==id(policy) for k in graph_cache.entries)):
+                                        previous_storage = graph_cache.storage_signature(policy)
                                     if policy is None:
                                         policy = _build_template_policy(key[1], spec, options, seed)
                                     else:
@@ -972,12 +998,22 @@ def run_local_inference_owner(directory: Path) -> int:
                                         finally:
                                             model_path.unlink(missing_ok=True)
                                     else:
-                                        policy.load_weights(payload["weights"])
-                                        policy.set_step(payload["step"])
+                                        try:
+                                            policy.load_weights(payload["weights"])
+                                            policy.set_step(payload["step"])
+                                        except Exception:
+                                            if graph_cache is not None:
+                                                graph_cache.discard(policy)
+                                            raise
+                                        if graph_cache is not None and previous_storage is not None:
+                                            if previous_storage==graph_cache.storage_signature(policy):
+                                                graph_cache.snapshot_reuses += 1
+                                            else:
+                                                graph_cache.discard(policy)
                                     policies[key] = policy
                                     metadata[key] = {"kind": payload.get("kind", "torch"),
                                                      "step": int(payload.get("step", 0)),
-                                                     "verified_digest": binding}
+                                                     "inference_identity": payload.get("_bees_inference_identity") if binding else None}
                                     total_loads += 1
                                     if shared_primary:
                                         publish_statistics(time.monotonic(), memory_changed=True)
@@ -1016,8 +1052,9 @@ def run_local_inference_owner(directory: Path) -> int:
             for key,group in grouped.items():
                 policy = policies[key]
                 representative = key
-                if metadata[key].get("verified_digest") and _structured_graph_eligible(policy):
-                    identity = (key[0],key[1].split("?")[0],key[3],
+                weight_identity = metadata[key].get("inference_identity")
+                if weight_identity and _structured_graph_eligible(policy):
+                    identity = (key[0],key[1].split("?")[0],weight_identity,
                                 wan._behavior_spec_signature(policy.behavior_spec))
                     other = identical.setdefault(identity,key)
                     if policies[other].network_settings == policy.network_settings:
@@ -1046,7 +1083,6 @@ def run_local_inference_owner(directory: Path) -> int:
                             policy = policies[key]
                             combined = _merge_local_decisions(group,policy.behavior_spec.action_spec)
                             ids = [agent for _,local_ids,_ in group for agent in local_ids]
-                            started = time.perf_counter()
                             with torch.inference_mode():
                                 if getattr(policy,"bees_batch_inference_safe",False):
                                     info = policy.get_action(combined,0)
@@ -1058,7 +1094,7 @@ def run_local_inference_owner(directory: Path) -> int:
                                             policy,combined,ids,graph_cache,defer=True)
                                 else:
                                     output = _evaluate_structured_inference(policy,combined,ids)
-                            pending_outputs.append((group,len(combined),started,output))
+                            pending_outputs.append((group,len(combined),output))
                         except torch.cuda.OutOfMemoryError as exc:
                             failed_launch = True
                             if overflow:
@@ -1070,7 +1106,7 @@ def run_local_inference_owner(directory: Path) -> int:
                             failed_launch = True
                             for _,_,result in group:
                                 respond(result,error=exc)
-                    for group,count,started,output in pending_outputs:
+                    for group,count,output in pending_outputs:
                         try:
                             if callable(output):
                                 output = output()
