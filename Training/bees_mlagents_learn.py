@@ -811,6 +811,36 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
         while getattr(self,"_bees_inference_waves",None):
             poll_inference(self,wait=True,dispatch=dispatch)
 
+    def evaluate_remote_structured(manager, policy, decisions, ids):
+        from bees_wan_actor_worker import _evaluate_structured_inference, _InferenceGraphCache
+
+        device = next(policy.actor.parameters()).device
+        if device.type != "cuda" or len(decisions) > 128:
+            return _evaluate_structured_inference(policy, decisions, ids, allow_cpu=True)
+        with torch.cuda.device(device):
+            cache = getattr(manager, "_bees_remote_graph_cache", None)
+            if cache is None:
+                cache = manager._bees_remote_graph_cache = _InferenceGraphCache(torch)
+            if not cache.enabled:
+                return _evaluate_structured_inference(policy, decisions, ids)
+            cache.stream.wait_stream(torch.cuda.current_stream(device))
+            try:
+                with torch.cuda.stream(cache.stream):
+                    result = _evaluate_structured_inference(policy, decisions, ids, cache)
+                cache.finish_timings()
+                return result
+            except torch.cuda.OutOfMemoryError:
+                # Graph pools are optional; release their memory before
+                # retrying the original eager route under the same snapshot.
+                cache.stream.synchronize()
+                cache.entries.clear()
+                cache.candidates.clear()
+                cache.replay_events.clear()
+                cache.enabled = False
+            torch.cuda.empty_cache()
+            print("[Bees remote inference] Graph cache retired after GPU memory pressure.", flush=True)
+            return _evaluate_structured_inference(policy, decisions, ids)
+
     def batched_queue_steps(self) -> None:
         profiler = batched_queue_steps._bees_stage_profiler
         allowed = getattr(self,"_bees_async_inference_allowed",None)
@@ -951,7 +981,9 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                 shared_clients.setdefault(client,[]).append((behavior_name,key,steps,ids))
             if shared_batches and profiler is not None:
                 profiler.observe("policy_inference_prepare",time.perf_counter()-prepare_started)
-        streaming = bool(shared_clients)
+        # A ready remote Unity worker need not wait for unrelated policy
+        # cohorts on the same actor. Dispatch completed actions immediately.
+        streaming = bool(shared_clients) or os.environ.get("BEES_HUB_REMOTE_LEASE") == "1"
         send_ready()
         # Local frozen opponents can run while the GPU owner processes
         # shared cohorts. Only the rollout thread dispatches actions; no
@@ -1070,10 +1102,10 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                             # The compact structured path skips empty entity
                             # rows on both devices and retains the exact
                             # vendor ActionInfo contract for fallback policies.
-                            from bees_wan_actor_worker import _evaluate_structured_inference, _structured_graph_eligible
+                            from bees_wan_actor_worker import _structured_graph_eligible
                             if _structured_graph_eligible(policy):
-                                run_out = _evaluate_structured_inference(
-                                    policy, batched_steps, global_agent_ids, allow_cpu=True)
+                                run_out = evaluate_remote_structured(
+                                    self, policy, batched_steps, global_agent_ids)
                             else:
                                 run_out = policy.evaluate(batched_steps, global_agent_ids)
                         else:
