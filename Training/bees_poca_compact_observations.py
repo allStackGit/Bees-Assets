@@ -297,6 +297,98 @@ class CompactObservationPool:
 
 
 
+class CompactObservationRow:
+    """Immutable CPU row reference used only in completed PPO buffers.
+
+    The same lossless block storage supplies the fast tensor cache and the
+    NumPy fallback. Materialize one row at a time when the latter needs it.
+    """
+    __slots__ = ("pool", "index")
+
+    def __init__(self, pool, index):
+        self.pool = pool
+        self.index = index
+
+    @property
+    def shape(self):
+        return (self.pool.width,)
+
+    @property
+    def dtype(self):
+        return np.dtype(np.float32)
+
+    def __array__(self, dtype=None, copy=None):
+        pool = self.pool
+        lo, hi = pool.offsets[self.index:self.index+2]
+        result = np.zeros((pool.blocks, BLOCK), dtype=np.float32)
+        result[pool.positions[lo:hi]] = pool.values[lo:hi].detach().numpy()
+        result = result.reshape(-1)[:pool.width]
+        return result if dtype is None else result.astype(dtype, copy=False)
+
+
+def replace_completed_observation_rows(target, source, start, part):
+    """Release dense observations only after value/return calculation.
+
+    All original rows, including next-observation references and distinct
+    bootstrap tails, remain representable for the stock fallback. Copy an
+    unmatched tail so its NumPy view cannot pin a whole uploaded dense batch.
+    """
+    from mlagents.trainers.trajectory import ObsUtil, GroupObsUtil
+
+    pool = part["pool"]
+    count = part["rows"]
+    focal_key = ObsUtil.get_name_at(0)
+    group_key = GroupObsUtil.get_name_at(0)
+    rows = [CompactObservationRow(pool, i) for i in range(len(pool))]
+    by_identity = {id(value): rows[i] for i, value in enumerate(source[focal_key])}
+    groups = []
+    for group, indices in zip(source[group_key], part["groups"]):
+        packed = [rows[int(index)] for index in indices[:len(group)]]
+        by_identity.update((id(original), row) for original, row in zip(group, packed))
+        groups.append(packed)
+
+    def reference(value):
+        packed = by_identity.get(id(value))
+        if packed is None:
+            # A final next observation may not appear in any current row.
+            packed = np.array(value, dtype=np.float32, copy=True)
+            by_identity[id(value)] = packed
+        return packed
+
+    target[focal_key][start:start+count] = rows[:count]
+    target[group_key][start:start+count] = groups
+    for key, grouped in ((ObsUtil.get_name_at_next(0), False),
+                         (GroupObsUtil.get_name_at_next(0), True)):
+        if key not in source:
+            continue
+        target[key][start:start+count] = (
+            [[reference(row) for row in group] for group in source[key]]
+            if grouped else [reference(row) for row in source[key]])
+    target._bees_compact_buffer_rows = True
+
+
+def restore_completed_observation_rows(buffer):
+    """Restore vendor ndarray fields only for the uncached optimizer path."""
+    if not getattr(buffer, "_bees_compact_buffer_rows", False):
+        return
+    from mlagents.trainers.trajectory import ObsUtil, GroupObsUtil
+
+    def restore(row):
+        return np.asarray(row) if isinstance(row, CompactObservationRow) else row
+
+    # Do not keep a full second dense representation alive in an identity
+    # cache; only the exceptional uncached path needs these fields.
+    for key, grouped in ((ObsUtil.get_name_at(0), False),
+                         (GroupObsUtil.get_name_at(0), True),
+                         (ObsUtil.get_name_at_next(0), False),
+                         (GroupObsUtil.get_name_at_next(0), True)):
+        if key in buffer:
+            field = buffer[key]
+            for index, row in enumerate(field):
+                field[index] = [restore(value) for value in row] if grouped else restore(row)
+    buffer._bees_compact_buffer_rows = False
+
+
 class PreparedObservationChunks:
     """CPU-only compact observation staging for a growing, unshuffled buffer.
 
