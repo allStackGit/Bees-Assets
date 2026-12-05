@@ -339,7 +339,7 @@ internal static class NativePhysicalSceneExporter
     [Serializable]
     private sealed class PhysicalScene
     {
-        public int schema_version = 39;
+        public int schema_version = 40;
         public SourceTargetingContext targeting_context;
         public int source_frame_count = Time.frameCount;
         // Stage.Pool.ItemCount is the source's shared next-identity
@@ -422,15 +422,19 @@ internal static class NativePhysicalSceneExporter
         public float rocket_timer_elapsed_seconds;
         public float beam_length_scale;
         public float bomb_timer_elapsed_seconds, bomb_local_rotation;
+        public float explosion_elapsed_seconds, explosion_radius;
         public long shooter_id, target_id, root_shot_id, command_outcome_id;
         public long contacted_ship_id, shooter_fleet_ship_id;
         public int shooter_side, weapon_slot;
-        public bool shooter_is_fire_barge, has_rocket_timer, rocket_timer_start_immediate;
+        public bool shooter_is_fire_barge, self_detonation;
+        public bool has_rocket_timer, rocket_timer_start_immediate;
         public bool has_beam_state;
         public bool has_bomb_state, bomb_pending_damage;
         public Vector2 bomb_local_offset;
+        public bool has_explosion_state, explosion_harmless;
         public List<long> ignored_ship_ids = new List<long>();
         public List<long> hit_ship_ids = new List<long>();
+        public List<long> hit_obstacle_ids = new List<long>();
     }
 
     [Serializable]
@@ -1030,16 +1034,23 @@ internal static class NativePhysicalSceneExporter
             if (projectile == null || projectile.IsDead) continue;
             int projectileType = (int)projectile.Type;
             bool isStrikerBomb = projectileType == 12 && projectile is StrikerBomb;
+            bool isExplosion = projectileType >= 13 && projectileType <= 15 &&
+                projectile is RocketExplosion;
             if (!(projectileType == 1 || projectileType == 2 ||
                   projectileType == 3 || projectileType == 4 ||
                   projectileType == 5 || projectileType == 6 || projectileType == 7 ||
                   projectileType == 8 || projectileType == 12 ||
+                  (projectileType >= 13 && projectileType <= 15) ||
                   projectileType == 9 || projectileType == 10 ||
                   projectileType == 11) ||
                 (projectileType == 12 && !isStrikerBomb) ||
-                (projectileType != 12 && (!projectile.HasBody || !projectile.HasCollider ||
+                (projectileType != 12 && !isExplosion &&
+                    (!projectile.HasBody || !projectile.HasCollider ||
                     projectile.Body == null || projectile.Collider == null)) ||
                 (projectileType == 12 && (projectile.HasBody || projectile.HasCollider)) ||
+                (isExplosion && (projectile.HasBody || !projectile.HasCollider ||
+                    projectile.Body != null || projectile.Collider == null)) ||
+                (projectileType >= 13 && projectileType <= 15 && !isExplosion) ||
                 projectile.RlTrackShot ||
                 projectile.CommandOutcomeId != 0 || projectile.Shooter == null ||
                 (projectileType == 4 && !(projectile is PowerShot)) ||
@@ -1049,7 +1060,7 @@ internal static class NativePhysicalSceneExporter
                 (projectileType == 9 && !(projectile is SplitterShot)) ||
                 projectile.Id <= 0 || projectile.Shooter.Id <= 0 ||
                 projectile.Shooter.Side <= 0 || projectile.Power < 0 ||
-                (projectileType != 12 && projectile.Range <= 0) ||
+                (projectileType != 12 && !isExplosion && projectile.Range <= 0) ||
                 projectile.RlRootProjectileId <= 0)
             {
                 throw new InvalidOperationException(
@@ -1147,6 +1158,26 @@ internal static class NativePhysicalSceneExporter
                 captured.bomb_local_offset = localOffset;
                 captured.bomb_local_rotation = localRotation;
                 captured.target_id = targetId;
+            }
+            if (isExplosion)
+            {
+                var explosion = (RocketExplosion)projectile;
+                if (!explosion.TryCopyNativeSnapshotState(
+                    out float elapsed, out float radius, out bool harmless,
+                    captured.hit_ship_ids, captured.hit_obstacle_ids,
+                    out long reservationTargetId))
+                {
+                    throw new InvalidOperationException(
+                        "Cannot export an active explosion without its animation, contacts, and reservation state: " +
+                        projectile.Id);
+                }
+                captured.has_explosion_state = true;
+                captured.explosion_elapsed_seconds = elapsed;
+                captured.explosion_radius = radius;
+                captured.explosion_harmless = harmless;
+                captured.target_id = reservationTargetId;
+                if (projectileType == 14 && projectile.Shooter is FireBarge fireBarge)
+                    captured.self_detonation = fireBarge.RlSelfDetonationRequested;
             }
             snapshot.projectiles.Add(captured);
         }

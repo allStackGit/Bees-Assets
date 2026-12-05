@@ -264,6 +264,28 @@ namespace Assets.Scripts.Entities.Projectiles
             _reservedDamageAmount = 0;
         }
 
+        public bool TryCopyNativeDamageReservation(out long targetId)
+        {
+            targetId = 0;
+            if (_damageReservation == null)
+            {
+                return _reservedDamageAmount == 0;
+            }
+
+            Ship target = _damageReservation.Ship;
+            if (target == null || target.IsDead)
+            {
+                return true;
+            }
+            if (target.Id <= 0 || _reservedDamageAmount != Power)
+            {
+                return false;
+            }
+
+            targetId = target.Id;
+            return true;
+        }
+
         public virtual void RemoveDamageSentEntry()
         {
             if (_damageReservation == null)

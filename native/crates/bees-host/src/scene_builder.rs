@@ -266,9 +266,9 @@ pub struct NativeAuthoredLevel<M, A> {
     /// neural controllers. Mutually exclusive with lethal contact.
     pub constrain_map_borders: bool,
     pub entities: Vec<NativeAuthoredEntity>,
-    /// Active basic shots, PowerShots, Rockets, SplitterShots, LaserBeams and
-    /// StrikerBombs captured from an initial Unity scene. Other lifecycles need
-    /// more state.
+    /// Active direct shots, PowerShots, Rockets, SplitterShots, LaserBeams,
+    /// StrikerBombs and explosions captured from an initial Unity scene.
+    /// Other lifecycles need more state.
     pub initial_projectiles: Vec<NativeAuthoredProjectile>,
     pub squads: Vec<NativeAuthoredSquad>,
     /// Exact scenario count, not a population estimate.
@@ -311,6 +311,7 @@ pub struct NativeAuthoredProjectile {
     pub ignored_ship_ids: Vec<i64>,
     pub piercing_hit_ship_ids: Vec<i64>,
     pub striker_bomb: Option<NativeAuthoredStrikerBomb>,
+    pub explosion: Option<NativeAuthoredExplosion>,
 }
 
 #[derive(Clone)]
@@ -321,6 +322,15 @@ pub struct NativeAuthoredStrikerBomb {
     pub timer_elapsed_seconds: f32,
     pub local_offset: Vec2,
     pub local_rotation: f32,
+}
+
+#[derive(Clone)]
+pub struct NativeAuthoredExplosion {
+    pub elapsed_seconds: f32,
+    pub radius: f32,
+    pub harmless: bool,
+    pub hit_ship_ids: Vec<i64>,
+    pub hit_obstacle_ids: Vec<i64>,
 }
 
 #[derive(Debug)]
@@ -510,6 +520,12 @@ impl NativeSceneAssets {
                             asset.explosion_events.clone(), asset.split_count,
                         ).map_err(NativeSceneBuildError::Combat)?
                     };
+                    if let Some(explosion) = projectile.explosion.as_ref() {
+                        metadata.restore_explosion_state(
+                            explosion.elapsed_seconds, explosion.harmless,
+                            &explosion.hit_ship_ids, &explosion.hit_obstacle_ids,
+                        ).map_err(NativeSceneBuildError::Combat)?;
+                    }
                     if let Some(elapsed) = projectile.rocket_timer_elapsed_seconds {
                         metadata.restore_rocket_timer(
                             elapsed, projectile.rocket_timer_start_immediate,
@@ -521,12 +537,18 @@ impl NativeSceneAssets {
                             &projectile.piercing_hit_ship_ids,
                         ).map_err(NativeSceneBuildError::Combat)?;
                     }
-                    let body = asset.spawn_physics_body(
+                    let mut body = asset.spawn_physics_body(
                         projectile.entity_id, projectile.motion,
                         projectile.rotation_degrees,
                     ).map_err(|error| NativeSceneBuildError::Combat(
                         CombatWorldError::Physics(error),
                     ))?;
+                    if let Some(explosion) = projectile.explosion.as_ref() {
+                        body.replace_circle_radius(explosion.radius)
+                            .map_err(|error| NativeSceneBuildError::Combat(
+                                CombatWorldError::Physics(error),
+                            ))?;
+                    }
                     combat.add_projectile(metadata, body)
                         .map_err(NativeSceneBuildError::Combat)?;
                     if projectile.projectile_type == 8 {

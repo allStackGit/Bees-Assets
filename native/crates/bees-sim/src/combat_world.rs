@@ -536,6 +536,27 @@ pub struct CombatProjectile {
 }
 
 impl CombatProjectile {
+    /// Restore a live Unity Rocket, Fire Barge, or Fire Tank explosion at
+    /// the same authored clip phase and contact ledger before simulation.
+    pub fn restore_explosion_state(
+        &mut self,
+        elapsed_seconds: f32,
+        harmless: bool,
+        hit_ship_ids: &[i64],
+        hit_obstacle_ids: &[i64],
+    ) -> Result<(), CombatWorldError> {
+        let ImpactBehavior::Explosion { contacts, timeline } = &mut self.behavior else {
+            return Err(CombatWorldError::InvalidRecoveryCheckpoint);
+        };
+        if !(13..=15).contains(&self.projectile_type) ||
+            !timeline.restore_active_state(elapsed_seconds) ||
+            !contacts.restore_state(harmless, hit_ship_ids, hit_obstacle_ids)
+        {
+            return Err(CombatWorldError::InvalidRecoveryCheckpoint);
+        }
+        Ok(())
+    }
+
     /// Restore an attached StrikerBomb's target-local pose and exact timer
     /// stage before it enters the scene's live projectile collection.
     pub fn restore_striker_bomb_state(

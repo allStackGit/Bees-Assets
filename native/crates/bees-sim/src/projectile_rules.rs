@@ -158,6 +158,22 @@ impl ExplosionContacts {
         }
     }
 
+    pub fn restore_state(
+        &mut self, harmless: bool, ship_ids: &[i64], obstacle_ids: &[i64],
+    ) -> bool {
+        let mut ships = HashSet::with_capacity(ship_ids.len());
+        let mut obstacles = HashSet::with_capacity(obstacle_ids.len());
+        if ship_ids.iter().any(|&id| id <= 0 || !ships.insert(id)) ||
+            obstacle_ids.iter().any(|&id| id <= 0 || !obstacles.insert(id))
+        {
+            return false;
+        }
+        self.harmless = harmless;
+        self.ships_hit = ships;
+        self.obstacles_hit = obstacles;
+        true
+    }
+
     pub fn accept_ship(
         &mut self,
         ship_id: i64,

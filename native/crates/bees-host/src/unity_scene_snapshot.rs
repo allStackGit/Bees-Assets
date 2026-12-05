@@ -78,7 +78,7 @@ mod saved_squad_formation;
 mod native_squad_merge;
 pub use saved_squad_formation::{NativeSavedSquadFormation, NativeSquadFormationKind};
 
-const SNAPSHOT_VERSION: u32 = 39;
+const SNAPSHOT_VERSION: u32 = 40;
 
 /// Uranus II scripts six physical MiningAsteroids and then moves each
 /// source-owned collider to a particular location before play. Use the
@@ -772,12 +772,18 @@ struct UnityProjectile {
     rotation_degrees: f32,
     rocket_timer_elapsed_seconds: f32,
     beam_length_scale: f32,
+    #[serde(default)]
+    explosion_elapsed_seconds: f32,
+    #[serde(default)]
+    explosion_radius: f32,
     bomb_timer_elapsed_seconds: f32,
     bomb_local_rotation: f32,
     bomb_local_offset: UnityVec2,
     shooter_id: i64,
     shooter_side: i32,
     shooter_is_fire_barge: bool,
+    #[serde(default)]
+    self_detonation: bool,
     weapon_slot: i32,
     target_id: i64,
     root_shot_id: i64,
@@ -785,12 +791,18 @@ struct UnityProjectile {
     has_rocket_timer: bool,
     rocket_timer_start_immediate: bool,
     has_beam_state: bool,
+    #[serde(default)]
+    has_explosion_state: bool,
+    #[serde(default)]
+    explosion_harmless: bool,
     has_bomb_state: bool,
     bomb_pending_damage: bool,
     contacted_ship_id: i64,
     shooter_fleet_ship_id: i64,
     ignored_ship_ids: Vec<i64>,
     hit_ship_ids: Vec<i64>,
+    #[serde(default)]
+    hit_obstacle_ids: Vec<i64>,
 }
 
 #[derive(Deserialize)]
@@ -6745,12 +6757,13 @@ impl NativePhysicalScene {
         for projectile in raw.projectiles {
             let id = projectile.entity_id;
             let supported_shot = matches!(projectile.projectile_type,
-                1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12);
+                1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15);
+            let is_explosion = (13..=15).contains(&projectile.projectile_type);
             let position = projectile.position.into_vec();
             let starting_position = projectile.starting_position.into_vec();
             let velocity = projectile.velocity.into_vec();
             if id <= 0 || !seen.insert(id) || !supported_shot || projectile.power < 0 ||
-                (projectile.projectile_type != 12 && projectile.range <= 0) ||
+                (projectile.projectile_type != 12 && !is_explosion && projectile.range <= 0) ||
                 (projectile.projectile_type == 12 && projectile.range < 0) ||
                 projectile.shooter_id <= 0 ||
                 !matches!(projectile.shooter_side,
@@ -6770,6 +6783,15 @@ impl NativePhysicalScene {
                     !projectile.beam_length_scale.is_finite() ||
                     projectile.beam_length_scale < 1.0)) ||
                 (projectile.projectile_type != 8 && projectile.has_beam_state) ||
+                (is_explosion && (!projectile.has_explosion_state ||
+                    !projectile.explosion_elapsed_seconds.is_finite() ||
+                    projectile.explosion_elapsed_seconds < 0.0 ||
+                    !projectile.explosion_radius.is_finite() ||
+                    projectile.explosion_radius <= 0.0)) ||
+                (projectile.self_detonation &&
+                    (projectile.projectile_type != 14 || !projectile.shooter_is_fire_barge)) ||
+                (!is_explosion && projectile.has_explosion_state) ||
+                (!is_explosion && !projectile.hit_obstacle_ids.is_empty()) ||
                 (projectile.projectile_type == 12 && (!projectile.has_bomb_state ||
                     projectile.contacted_ship_id <= 0 ||
                     projectile.contacted_ship_id != projectile.target_id ||
@@ -6846,6 +6868,13 @@ impl NativePhysicalScene {
             } else {
                 None
             };
+            let explosion = is_explosion.then_some(NativeAuthoredExplosion {
+                elapsed_seconds: projectile.explosion_elapsed_seconds,
+                radius: projectile.explosion_radius,
+                harmless: projectile.explosion_harmless,
+                hit_ship_ids: projectile.hit_ship_ids.clone(),
+                hit_obstacle_ids: projectile.hit_obstacle_ids.clone(),
+            });
             let ignored_ship_ids = projectile.ignored_ship_ids;
             let mut unique_ignored = HashSet::with_capacity(ignored_ship_ids.len());
             if ignored_ship_ids.iter().any(|ship_id| !unique_ignored.insert(*ship_id)) {
@@ -6854,8 +6883,14 @@ impl NativePhysicalScene {
             let mut unique_hits = HashSet::with_capacity(projectile.hit_ship_ids.len());
             if projectile.hit_ship_ids.iter().any(|&ship_id|
                 ship_id <= 0 || !unique_hits.insert(ship_id)
-            ) || (!matches!(projectile.projectile_type, 4 | 8) &&
+            ) || (!matches!(projectile.projectile_type, 4 | 8 | 13 | 14 | 15) &&
                 !projectile.hit_ship_ids.is_empty()) {
+                return Err(NativeSnapshotError::InvalidProjectile(id));
+            }
+            let mut unique_hit_obstacles = HashSet::with_capacity(projectile.hit_obstacle_ids.len());
+            if projectile.hit_obstacle_ids.iter().any(|&obstacle_id|
+                obstacle_id <= 0 || !unique_hit_obstacles.insert(obstacle_id)
+            ) {
                 return Err(NativeSnapshotError::InvalidProjectile(id));
             }
             initial_projectiles.push(NativeAuthoredProjectile {
@@ -6865,7 +6900,7 @@ impl NativePhysicalScene {
                     shooter_id: projectile.shooter_id,
                     shooter_side: projectile.shooter_side,
                     shooter_is_fire_barge: projectile.shooter_is_fire_barge,
-                    self_detonation: false,
+                    self_detonation: projectile.self_detonation,
                 },
                 power: projectile.power,
                 motion: ProjectileMotion {
@@ -6892,6 +6927,7 @@ impl NativePhysicalScene {
                 ignored_ship_ids,
                 piercing_hit_ship_ids: projectile.hit_ship_ids,
                 striker_bomb,
+                explosion,
             });
         }
         // Fire Tanks may break only an actual imported static Obstacle.

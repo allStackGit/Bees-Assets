@@ -54,6 +54,30 @@ impl ExplosionTimeline {
         }
     }
 
+    /// Restore an active clip without replaying any event the source already
+    /// applied. The source must still be before its terminal Kill event.
+    pub fn restore_active_state(&mut self, elapsed_seconds: f32) -> bool {
+        if !elapsed_seconds.is_finite() || elapsed_seconds < 0.0 {
+            return false;
+        }
+        let Some(kill_time) = self.events.iter().find_map(|event|
+            matches!(event.action, ExplosionAction::Kill).then_some(event.time_seconds)
+        ) else {
+            return false;
+        };
+        if elapsed_seconds >= kill_time {
+            return false;
+        }
+        self.elapsed_seconds = elapsed_seconds;
+        self.next_event = self.events.iter()
+            // Reapplying an event on its exact timestamp is idempotent and
+            // handles Unity snapshots taken before a time-zero animation
+            // callback has run.
+            .take_while(|event| event.time_seconds < elapsed_seconds)
+            .count();
+        true
+    }
+
     pub fn advance(&mut self, dt: f32) {
         self.elapsed_seconds += dt;
     }

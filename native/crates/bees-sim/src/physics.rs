@@ -1001,6 +1001,17 @@ impl ProjectileBody {
         Ok(())
     }
 
+    pub fn replace_circle_radius(&mut self, radius: f32) -> Result<(), PhysicsError> {
+        if !radius.is_finite() || radius <= 0.0 {
+            return Err(PhysicsError::InvalidCollider);
+        }
+        let offset = match self.shape() {
+            Some(ShipShape::Circle { offset, .. }) => *offset,
+            _ => return Err(PhysicsError::InvalidCollider),
+        };
+        self.replace_shape(Some(ShipShape::Circle { offset, radius }))
+    }
+
     fn update_hull(&mut self) {
         if let Some(collider) = &mut self.collider {
             collider.update(Pose {

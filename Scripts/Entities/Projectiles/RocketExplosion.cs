@@ -13,6 +13,46 @@ namespace Assets.Scripts.Entities.Projectiles
         private readonly HashSet<Obstacle> _obstaclesHit = new HashSet<Obstacle>(ReferenceIdentityComparer<Obstacle>.Instance);
         public CircleCollider2D CircleCollider;
 
+        public bool TryCopyNativeSnapshotState(
+            out float elapsedSeconds, out float radius, out bool harmless,
+            List<long> hitShipIds, List<long> hitObstacleIds,
+            out long reservationTargetId)
+        {
+            elapsedSeconds = 0f;
+            radius = 0f;
+            harmless = IsHarmless;
+            reservationTargetId = 0;
+            if (Animator == null || !Animator.isActiveAndEnabled ||
+                CircleCollider == null || !CircleCollider.enabled ||
+                hitShipIds == null || hitObstacleIds == null ||
+                !TryCopyNativeDamageReservation(out reservationTargetId))
+            {
+                return false;
+            }
+
+            AnimatorStateInfo state = Animator.GetCurrentAnimatorStateInfo(0);
+            elapsedSeconds = state.normalizedTime * state.length;
+            radius = CircleCollider.radius;
+            if (float.IsNaN(elapsedSeconds) || float.IsInfinity(elapsedSeconds) ||
+                elapsedSeconds < 0f || float.IsNaN(radius) ||
+                float.IsInfinity(radius) || radius <= 0f)
+            {
+                return false;
+            }
+
+            foreach (Ship ship in _shipsHit)
+            {
+                if (ship == null || ship.Id <= 0) return false;
+                hitShipIds.Add(ship.Id);
+            }
+            foreach (Obstacle obstacle in _obstaclesHit)
+            {
+                if (obstacle == null || obstacle.Id <= 0) return false;
+                hitObstacleIds.Add(obstacle.Id);
+            }
+            return true;
+        }
+
         public override void ClearData()
         {
             base.ClearData();
