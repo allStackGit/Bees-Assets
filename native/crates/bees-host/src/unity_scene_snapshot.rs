@@ -2162,6 +2162,26 @@ impl NativePhysicalScene {
         }
     }
 
+    /// Source Pluto III/IV officer dialogue includes one line per surviving
+    /// human FleetShip class. Derive the speaker mask from the live roster.
+    fn pluto_officer_speaker_mask(&self, player_side: i32) -> u8 {
+        const OFFICERS: [(u8, u8); 4] = [
+            (18, 0), // Scout / Oviya
+            (12, 1), // Frigate / Joey
+            (13, 2), // Gunship / Marco
+            (7, 3),  // Dreadnought / Yoshiko
+        ];
+        let mut mask = 0_u8;
+        for entity in &self.entities {
+            let NativeAuthoredEntity::Ship(ship) = entity else { continue };
+            if ship.side != player_side || ship.vitals.is_dead() { continue; }
+            for (kind, bit) in OFFICERS {
+                if ship.ship_type == kind { mask |= 1_u8 << bit; }
+            }
+        }
+        mask
+    }
+
     /// Pluto II starts with four real player squads (two single Scouts,
     /// two pairs of Gunships) but only the first Scout accepts orders.
     /// The first authentic player selection releases the original squad
@@ -5102,7 +5122,8 @@ impl NativePhysicalScene {
                     setup.extraction.is_some() =>
                 return Err(NativePolicyOnlyLevelError::InvalidCampaignDialogue),
             Some(CampaignDialogueSpec::PlutoPushback { player_side, speaker_mask })
-                if player_side != human_side || speaker_mask > 0b1111 ||
+                if player_side != human_side ||
+                    speaker_mask != self.pluto_officer_speaker_mask(player_side) ||
                     self.activate_hivemind != Some(true) ||
                     // Source Pluto III's introduction completes before
                     // the one authentic Bee reinforcement deployment.
@@ -5253,7 +5274,8 @@ impl NativePhysicalScene {
                 return Err(NativePolicyOnlyLevelError::InvalidCampaignDialogue),
             Some(CampaignDialogueSpec::PlutoEvacuation {
                 player_side, protected_ship_id, speaker_mask,
-            }) if player_side != human_side || speaker_mask > 0b1111 ||
+            }) if player_side != human_side ||
+                    speaker_mask != self.pluto_officer_speaker_mask(player_side) ||
                     !setup.survival.is_some_and(|objective|
                     objective.defending_side == player_side &&
                     objective.protected_ship_id == protected_ship_id &&
