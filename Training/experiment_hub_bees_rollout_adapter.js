@@ -166,6 +166,7 @@ function createBeesRolloutAdapter({
                     'actor_consumed_steps','actor_consumed_steps_per_second',
                     'actor_accepted_steps','actor_accepted_steps_per_second',
                     'actor_process_count','actor_active_environments','actor_target_environments',
+                    'actor_arenas_per_process','actor_active_arenas',
                     'actor_adaptive_memory_bytes']}}:{}),
             worker_sha256:approved.worker_sha256,
             worker_payload_sha256:approved.worker_payload_sha256,
