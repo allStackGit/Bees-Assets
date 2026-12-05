@@ -2222,10 +2222,12 @@ fn original_random_cover(size: u32, seed: u64)
     let mut rng=DotNetRandom::new(seed as i32);
     // The run seed is persisted with the battle. Seeded source draws make
     // an authored layout reproducible across native clients and platforms.
-    let count=1+rng.next(10);
-    let mut result=Vec::with_capacity(count as usize);
+    let mut result=Vec::with_capacity(10);
     let half_size = size as f32 * 0.5;
-    for index in 0..count {
+    let mut index = 0;
+    // Unity evaluates RandomInt(10) in the for-loop condition each pass.
+    // Keep that draw interleaved with each obstacle's authored RNG calls.
+    while index < 1 + rng.next(10) {
         let wide=rng.next(2)==0;
         let (width,height)=if wide {
             (20+rng.next(150),20+rng.next(50))
@@ -2253,6 +2255,7 @@ fn original_random_cover(size: u32, seed: u64)
             ]),
             local_scale: None, kills_ships_on_contact: false, authored_health: None,
         });
+        index += 1;
     }
     Ok(result)
 }
