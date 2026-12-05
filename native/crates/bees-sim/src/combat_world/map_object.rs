@@ -98,6 +98,14 @@ impl CombatWorld {
         for visible in self.range_visible_map_objects_by_side.values_mut() {
             visible.remove(&entity_id);
         }
+        // A player can keep a direct fire order after its MapObject leaves
+        // the world. Retire that authority with the object so the mounted
+        // weapons return to ordinary targeting and recovery has no dead ID.
+        for weapons in self.ship_weapons.values_mut() {
+            if weapons.manual_map_object == Some(entity_id) {
+                weapons.manual_map_object = None;
+            }
+        }
         self.discovery.retire(DiscoveryKind::MapObject, entity_id);
         self.free_obstacle_slots.push(index);
         true
