@@ -92,10 +92,13 @@ def resized_sample(source, count):
     from mlagents_envs.base_env import DecisionSteps
     indices = np.arange(count) % len(source)
     return DecisionSteps(
-        obs=[item[indices] for item in source.obs],
-        reward=source.reward[indices], agent_id=np.arange(count, dtype=np.int32),
-        action_mask=None if source.action_mask is None else [item[indices] for item in source.action_mask],
-        group_id=source.group_id[indices], group_reward=source.group_reward[indices],
+        obs=[np.asarray(item)[indices] for item in source.obs],
+        reward=np.asarray(source.reward, dtype=np.float32)[indices],
+        agent_id=np.arange(count, dtype=np.int32),
+        action_mask=None if source.action_mask is None else [np.asarray(item)[indices] for item in source.action_mask],
+        # ML-Agents RPC produces a Python list for group IDs.
+        group_id=np.asarray(source.group_id, dtype=np.int32)[indices],
+        group_reward=np.asarray(source.group_reward, dtype=np.float32)[indices],
     )
 
 
