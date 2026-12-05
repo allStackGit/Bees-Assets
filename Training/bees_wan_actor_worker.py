@@ -78,8 +78,13 @@ class LocalInferencePool:
         self.collector_count = int(os.environ.get("BEES_LOCAL_INFERENCE_COLLECTOR_COUNT", "1"))
         if self.secondary is not None and not 0<=self.index<self.collector_count:
             raise RuntimeError("Invalid shared inference collector population.")
-        self.route_position = self.index
+        self.route_credit = 0.0
         self.route_slots = 0
+        self.overflow_fraction = 0.0
+        self.owner_samples = {}
+        self.owner_rates = {}
+        self.routed_agents = 0
+        self.overflow_agents = 0
         self.routes = {}
         self.primary_only = set()
         self.secondary_keys = {}
@@ -97,32 +102,77 @@ class LocalInferencePool:
                 self.route_slots = count if 0<=count<=self.collector_count else 0
             except (OSError, ValueError):
                 self.route_slots = 0
-            if not self.route_slots and self.secondary_keys:
-                for behavior in list(self.secondary_keys):
-                    self.secondary.request("unregister", behavior)
-                self.secondary_keys.clear()
-    def _overflow_behaviors(self):
+            if not self.route_slots:
+                self.route_credit = 0.0
+                self.overflow_fraction = 0.0
+                if self.secondary_keys:
+                    for behavior in list(self.secondary_keys):
+                        self.secondary.request("unregister", behavior)
+                    self.secondary_keys.clear()
+                return
+            # The supervisor's route is a ceiling, not a forced placement.
+            # Compare actual service rates (agents, not behavior names).
+            # A slow or repeatedly refused borrower cannot monopolize
+            # the work merely because a noisy supply probe selected 4/4.
+            cap = self.route_slots/self.collector_count
+            rates = {}
+            pressure = {}
+            for name,file in (("primary","inference-live.json"),
+                              ("secondary","overflow-inference-live.json")):
+                try:
+                    row = json.loads((self.control.parent/file).read_text())
+                    stamp = float(row["sampled_monotonic"])
+                    if not 0<=now-stamp<=15:
+                        raise ValueError("stale inference owner")
+                    sample = (stamp,int(row["agents"]),float(row["forward_seconds"]),
+                              int(row["requests"]),int(row["refusals"]))
+                    previous = self.owner_samples.get(name)
+                    if previous is None or sample[0]>previous[0]:
+                        self.owner_samples[name] = sample
+                        base = previous if previous is not None else (0,0,0,0,0)
+                        agents,seconds,requests,refusals = (sample[i]-base[i] for i in range(1,5))
+                        if agents>0 and seconds>0 and requests>0 and refusals>=0:
+                            rate = agents/seconds
+                            # Account for refusals without pretending they
+                            # represent completed inference service.
+                            rate *= requests/(requests+refusals)
+                            old = self.owner_rates.get(name,rate)
+                            self.owner_rates[name] = 0.7*old+0.3*rate
+                    if name in self.owner_rates:
+                        rates[name] = self.owner_rates[name]
+                    pressure[name] = max(0,min(64,int(row.get("queue_depth",0))))
+                except (OSError,ValueError,KeyError,TypeError,OverflowError):
+                    pass
+            if "primary" in rates and "secondary" in rates:
+                # Modest pressure correction, based on a recent owner
+                # sample. Never starve the faster dedicated owner.
+                primary = rates["primary"]*(1+0.125*min(8,pressure.get("secondary",0)))
+                secondary = rates["secondary"]*(1+0.125*min(8,pressure.get("primary",0)))
+                target = secondary/max(1.0,primary+secondary)
+                target = max(0.05,min(0.80,target))
+            else:
+                target = 0.25
+            self.overflow_fraction = min(cap,target)
+
+    def _overflow_indices(self, requests, start, stop):
         self._refresh_route()
-        if self.secondary is None or not self.route_slots:
-            return set()
-        # Assign complete behavior cohorts to the same owner across all
-        # collectors. Splitting each collector's wave independently reduced
-        # same-policy batch size on both devices. Only the fractional
-        # boundary behavior needs round-robin routing.
-        behaviors = sorted(set(self.routes) - self.primary_only)
-        if all(name in ("BeesRL1v1?team=0", "BeesRL1v1?team=1",
-                        "BeesRL1v1?team=2", "BeesRL1v1?team=3") for name in behaviors):
-            # Interleave current and historical roles. At a half split each
-            # GPU gets one current and one historical role, rather than
-            # routing the far more frequent current policies to one device.
-            behaviors.sort(key=lambda name: (int(name[-1])%2,int(name[-1])//2))
-        whole, remainder = divmod(len(behaviors)*self.route_slots, self.collector_count)
-        selected = set(behaviors[:whole])
-        if remainder:
-            self.route_position += remainder
-            if self.route_position >= self.collector_count:
-                self.route_position -= self.collector_count
-                selected.add(behaviors[whole])
+        if self.secondary is None or not self.overflow_fraction:
+            return []
+        selected = []
+        # Route complete cohorts, charging their actual number of agents.
+        # Bound credit so a refused cohort cannot trigger a later burst.
+        for i in range(start,stop):
+            key,steps,_ = requests[i]
+            if key[1] in self.primary_only:
+                continue
+            count = len(steps)
+            self.routed_agents += count
+            self.route_credit += self.overflow_fraction*count
+            if self.route_credit>=count*0.5 and self._secondary_ready(key):
+                selected.append(i)
+                self.route_credit -= count
+                self.overflow_agents += count
+            self.route_credit = max(-count,min(count,self.route_credit))
         return selected
 
     def request(self, *message):
@@ -229,10 +279,7 @@ class LocalInferencePool:
 
         for start in range(0,len(requests),16):
             stop = min(start+16,len(requests))
-            selected = self._overflow_behaviors()
-            secondary = [i for i in range(start,stop)
-                         if requests[i][0][1] in selected
-                         and self._secondary_ready(requests[i][0])]
+            secondary = self._overflow_indices(requests,start,stop)
             secondary_set = set(secondary)
             primary = [i for i in range(start,stop) if i not in secondary_set]
             refused = []
@@ -241,6 +288,8 @@ class LocalInferencePool:
                     if index not in secondary_set:
                         raise RuntimeError("Incomplete primary inference cohort.")
                     self.retry_secondary[requests[index][0][1]] = time.monotonic()+0.05
+                    # The borrower did not execute this cohort. Do not
+                    # repay a refusal with more work on the same GPU.
                     refused.append(index)
                 else:
                     yield index,output
@@ -397,8 +446,11 @@ def _slice_local_inference(value, start, end):
 
 class _InferenceGraphCache:
     """Bounded replay cache for immutable feed-forward actors on the inference GPU."""
-    def __init__(self, torch):
+    def __init__(self, torch, *, overflow=False):
         self.torch = torch
+        self.overflow = overflow
+        self.max_entries = 12 if overflow else 32
+        self.max_reserved = (768 if overflow else 1536)*1024**2
         self.stream = torch.cuda.Stream()
         self.entries = collections.OrderedDict()
         self.candidates = collections.OrderedDict()
@@ -409,6 +461,11 @@ class _InferenceGraphCache:
         self.enabled = True
         self.captures = self.replays = self.eager = self.failures = 0
         self.snapshot_reuses = 0
+        self.evictions = self.memory_skips = 0
+        self.capture_seconds = 0.0
+        self.replay_gpu_seconds = 0.0
+        self.replay_samples = 0
+        self.replay_events = []
 
     @staticmethod
     def storage_signature(policy):
@@ -464,20 +521,50 @@ class _InferenceGraphCache:
             graph,static,output,host = entry
             self.entries.move_to_end(key)
             # CPU staging already copied directly into the captured inputs.
-            graph.replay()
+            # Sample device execution rather than counting the Python
+            # graph submission as GPU time. Resolve after the output event.
+            if self.replays%128==0:
+                begin,end = torch.cuda.Event(enable_timing=True),torch.cuda.Event(enable_timing=True)
+                begin.record(self.stream)
+                graph.replay()
+                end.record(self.stream)
+                self.replay_events.append((begin,end))
+            else:
+                graph.replay()
             self.replays += 1
             return output,host
-        # Warm real requests on the side stream; avoid capture for rare layouts.
+        # Require repeated evidence before replacing a useful graph.
         visits = self.candidates.pop(key,0) + 1
         self.candidates[key] = visits
-        while len(self.candidates)>32:
+        while len(self.candidates)>128:
             self.candidates.popitem(last=False)
-        if visits<3:
+        if visits<(8 if len(self.entries)>=self.max_entries else 4):
             self.eager += 1
             return forward(packed,masks),None
-        if len(self.entries)>=8:
+        # Retain bounded private pools on the borrowed GPU; the owner's
+        # process allocator is also capped independently by the supervisor.
+        # Capture only with physical room for a new graph and the existing
+        # learner reserve. Never evict allocations still in flight.
+        free,_ = torch.cuda.mem_get_info()
+        if free < (1024 if self.overflow else 512)*1024**2:
+            self.memory_skips += 1
+            self.eager += 1
+            return forward(packed,masks),None
+        if len(self.entries)>=self.max_entries or torch.cuda.memory_reserved()>self.max_reserved:
+            if not self.entries:
+                self.memory_skips += 1
+                self.eager += 1
+                return forward(packed,masks),None
+            self.stream.synchronize()
             self.entries.popitem(last=False)
+            self.evictions += 1
+            torch.cuda.empty_cache()
+            if torch.cuda.memory_reserved()>self.max_reserved:
+                self.memory_skips += 1
+                self.eager += 1
+                return forward(packed,masks),None
         graph = torch.cuda.CUDAGraph()
+        capture_started = time.perf_counter()
         try:
             with torch.cuda.graph(graph,stream=self.stream,capture_error_mode="thread_local"):
                 output = forward(packed,masks)
@@ -498,10 +585,17 @@ class _InferenceGraphCache:
             return forward(packed,masks),None
         graph.replay()
         self.captures += 1
+        self.capture_seconds += time.perf_counter()-capture_started
         host = torch.empty(output.shape,dtype=output.dtype,device="cpu",pin_memory=True)
         self.entries[key] = (graph,inputs,output,host)
         self.candidates.pop(key,None)
         return output,host
+
+    def finish_timings(self):
+        for begin,end in self.replay_events:
+            self.replay_gpu_seconds += begin.elapsed_time(end)/1000
+            self.replay_samples += 1
+        self.replay_events.clear()
 
 
 def _structured_graph_eligible(policy):
@@ -649,8 +743,9 @@ def run_local_inference_owner(directory: Path) -> int:
     last_metric_at = 0.0
     last_memory_signature = None
     shared_primary = bool(os.environ.get("BEES_PRIMARY_INFERENCE_GPU_LOCK"))
-    # Do not retain private graph pools on the learner-priority overflow GPU.
-    graph_cache = None if overflow else _InferenceGraphCache(torch)
+    # Both owners can replay. The borrower retains smaller, admission-
+    # bounded graph pools and never executes outside its learner-priority lock.
+    graph_cache = _InferenceGraphCache(torch,overflow=overflow)
     address, family, key = local_inference_endpoint(directory)
     listener = Listener(address, family=family, backlog=16, authkey=key)
 
@@ -808,6 +903,12 @@ def run_local_inference_owner(directory: Path) -> int:
             "graph_failures": graph_cache.failures if graph_cache else 0,
             "graph_entries": len(graph_cache.entries) if graph_cache else 0,
             "graph_snapshot_reuses": graph_cache.snapshot_reuses if graph_cache else 0,
+            "graph_evictions": graph_cache.evictions,
+            "graph_memory_skips": graph_cache.memory_skips,
+            "graph_capture_seconds": graph_cache.capture_seconds,
+            "graph_replay_gpu_seconds_sampled": graph_cache.replay_gpu_seconds,
+            "graph_replay_samples": graph_cache.replay_samples,
+            "queue_depth": pending.qsize(),
             "gpu_allocator_allocated_bytes": int(torch.cuda.memory_allocated(0)),
             "gpu_allocator_reserved_bytes": int(torch.cuda.memory_reserved(0)),
             "gpu_allocator_peak_bytes": int(torch.cuda.max_memory_allocated(0)),
@@ -1137,6 +1238,7 @@ def run_local_inference_owner(directory: Path) -> int:
                         # Successful deferred outputs have synchronized their
                         # events already. Drain any incomplete launch on error.
                         graph_cache.stream.synchronize()
+                    graph_cache.finish_timings()
                     if completed_batches:
                         # Count overlapped owner wall time once, not once per
                         # overlapping cohort. Gathering uses amortized latency.
@@ -1144,7 +1246,7 @@ def run_local_inference_owner(directory: Path) -> int:
                         inference_seconds += elapsed
                         total_inference_seconds += elapsed
                         recent_forward_seconds = 0.9*recent_forward_seconds+0.1*elapsed/completed_batches
-                    if shared_primary:
+                    if shared_primary or overflow:
                         publish_statistics(time.monotonic(),memory_changed=True)
 
             now = time.monotonic()
