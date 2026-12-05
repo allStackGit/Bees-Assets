@@ -10191,7 +10191,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         """Bounded, fixed-weight actor gradient and action-ratio samples by learner age."""
         import numpy as np
         from mlagents.torch_utils import torch
-        if tensor_cache is None or self.policy.sequence_length != 1 or (index - 1) % 16:
+        if tensor_cache is None or self.policy.sequence_length != 1 or (index > 4 and (index - 1) % 16):
             return None
         params = tuple(p for p in self.policy.actor.parameters() if p.requires_grad)
         if not params:
@@ -10259,7 +10259,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         if not configured() or tensor_cache is None or self.policy.sequence_length != 1:
             return None
         update_index = completed_ppo_work()["completed_ppo_updates"] + 1
-        if (update_index - 1) % 16:
+        # Capture the rapidly changing early policy rather than leaving
+        # short Hub jobs with only a single initialization measurement.
+        if update_index > 4 and (update_index - 1) % 16:
             return None
         probe_rows = min(512, batch_size)
         if probe_rows < 2 or update_buffer.num_experiences < probe_rows:
