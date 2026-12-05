@@ -182,6 +182,25 @@ def check_compiled_training_targets(
     return target
 
 
+def steam_api_runtime(target: tuple[str, str]) -> tuple[Path, str] | None:
+    """Return the bundled Steam client runtime for supported x64 releases."""
+    platform, architecture = target
+    if architecture != "x86_64":
+        return None
+    if platform == "windows":
+        name = "steam_api64.dll"
+    elif platform == "linux":
+        name = "libsteam_api.so"
+    else:
+        raise ValueError(f"unsupported Steam client platform: {platform}")
+    source = ROOT / "com.rlabrecque.steamworks.net" / "Plugins" / name
+    if not source.is_file():
+        raise FileNotFoundError(f"Steam client runtime is missing: {source}")
+    if executable_target(source) != target:
+        raise ValueError(f"Steam client runtime does not match game target: {source}")
+    return source, name
+
+
 def package_native_training_runtime(
     destination: Path, rollout_binary: Path | None,
     manifest_binary: Path | None,
@@ -803,6 +822,7 @@ def write_launchers(output: Path, binary_name: str,
 def create_manifest(
     output: Path, *, include_training: bool = False, audio_paths: list[Path] | None = None,
     dedicated_server: bool = False, original_source: dict | None = None,
+    steam_runtime: str | None = None,
 ) -> None:
     files = []
     for path in sorted(output.rglob("*")):
@@ -824,6 +844,7 @@ def create_manifest(
         "content": files,
         **({"dedicated_server": True} if dedicated_server else {}),
         **({"original_source": original_source} if original_source is not None else {}),
+        **({"steam_runtime": steam_runtime} if steam_runtime is not None else {}),
     }
     if audio_paths is not None:
         manifest["presentation_version"] = 2
@@ -1122,11 +1143,19 @@ def verify_native_package(directory: Path) -> dict:
         raise ValueError("native release dedicated-server marker must be boolean")
     if dedicated_server != headless.is_file():
         raise ValueError("native release dedicated-server executable differs from manifest")
-    check_compiled_training_targets(
+    target = check_compiled_training_targets(
         game, rollout if rollout.is_file() else None,
         generator if generator.is_file() else None,
         headless if dedicated_server else None,
     )
+    steam_runtime = manifest.get("steam_runtime")
+    if steam_runtime is not None:
+        expected_runtime = "steam_api64.dll" if target[0] == "windows" else "libsteam_api.so"
+        if (target[1] != "x86_64" or steam_runtime != expected_runtime or
+                steam_runtime not in expected):
+            raise ValueError("native release Steam runtime differs from game platform")
+        if executable_target(directory / steam_runtime) != target:
+            raise ValueError("native release Steam runtime has a different OS/CPU target")
     if dedicated_server:
         launcher_name = ("serve-bees.cmd" if binary_suffix
                          else "serve-bees.sh")
@@ -1399,6 +1428,11 @@ def main() -> None:
     staging = Path(tempfile.mkdtemp(prefix=".bees-native-", dir=output.parent))
     try:
         shutil.copy2(binary, staging / binary.name)
+        game_target = executable_target(binary)
+        steam_runtime = steam_api_runtime(game_target)
+        if steam_runtime is not None:
+            source, name = steam_runtime
+            shutil.copy2(source, staging / name)
         server_name = "bees-server.exe" if binary.suffix == ".exe" else "bees-server"
         if server_binary is not None:
             shutil.copy2(server_binary, staging / server_name)
@@ -1468,7 +1502,8 @@ def main() -> None:
                         server_name if server_binary is not None else None)
         create_manifest(staging, include_training=args.include_training,
                         audio_paths=[relative for _, relative in audio],
-                        dedicated_server=server_binary is not None, original_source=original_source)
+                        dedicated_server=server_binary is not None, original_source=original_source,
+                        steam_runtime=steam_runtime[1] if steam_runtime is not None else None)
         # A release is only discoverable once all playable scenes, model
         # assets and optional learner/source dependencies have passed the
         # same complete inventory verifier used by a receiving computer.
