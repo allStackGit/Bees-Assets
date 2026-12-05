@@ -142,6 +142,8 @@ struct StoredBindings {
 
 const NUMBER_KEYS: [Key; 10] = [Key::Key0, Key::Key1, Key::Key2, Key::Key3, Key::Key4,
     Key::Key5, Key::Key6, Key::Key7, Key::Key8, Key::Key9];
+const NUMPAD_KEYS: [Key; 10] = [Key::NumPad0, Key::NumPad1, Key::NumPad2, Key::NumPad3,
+    Key::NumPad4, Key::NumPad5, Key::NumPad6, Key::NumPad7, Key::NumPad8, Key::NumPad9];
 const CAMERA_ACTIONS: [&str; 4] = [
     "Move Camera Right", "Move Camera Left", "Move Camera Up", "Move Camera Down",
 ];
@@ -170,13 +172,22 @@ fn unity_key(code: u16) -> Option<Key> {
     Some(match code {
         97..=122 => LETTERS[usize::from(code - 97)],
         48..=57 => NUMBER_KEYS[usize::from(code - 48)],
+        256..=265 => NUMPAD_KEYS[usize::from(code - 256)],
         282..=293 => FUNCTION[usize::from(code - 282)],
         8 => Key::Backspace, 9 => Key::Tab, 13 => Key::Enter, 27 => Key::Escape,
-        32 => Key::Space, 44 => Key::Comma, 45 => Key::Minus, 61 => Key::Equal,
+        32 => Key::Space, 39 => Key::Apostrophe, 44 => Key::Comma,
+        45 => Key::Minus, 46 => Key::Period, 47 => Key::Slash,
+        59 => Key::Semicolon, 61 => Key::Equal,
+        91 => Key::LeftBracket, 92 => Key::Backslash, 93 => Key::RightBracket,
+        96 => Key::GraveAccent,
         127 => Key::Delete,
+        266 => Key::NumPadDecimal, 267 => Key::NumPadDivide,
+        268 => Key::NumPadMultiply, 269 => Key::NumPadSubtract,
+        270 => Key::NumPadAdd, 271 => Key::NumPadEnter, 272 => Key::NumPadEquals,
         273 => Key::Up, 274 => Key::Down, 275 => Key::Right, 276 => Key::Left,
         277 => Key::Insert, 278 => Key::Home, 279 => Key::End,
         280 => Key::PageUp, 281 => Key::PageDown,
+        300 => Key::NumLock, 301 => Key::CapsLock, 302 => Key::ScrollLock,
         303 => Key::RightShift, 304 => Key::LeftShift,
         305 => Key::RightCtrl, 306 => Key::LeftCtrl,
         307 => Key::RightAlt, 308 => Key::LeftAlt,
