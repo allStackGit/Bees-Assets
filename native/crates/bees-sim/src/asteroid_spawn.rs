@@ -159,7 +159,7 @@ pub fn create_full_asteroid_prototype(
     }
     let speed = MINIMUM_ASTEROID_SPEED +
         if settings.asteroid_max_speed_exclusive == 0 { 0 } else {
-            rng.next_below(u64::from(settings.asteroid_max_speed_exclusive)) as i32
+            rng.unity_next(settings.asteroid_max_speed_exclusive) as i32
         };
     Ok(FullAsteroidPrototype { prefab_number, speed })
 }
@@ -168,7 +168,7 @@ pub fn create_full_asteroid_prototype(
 /// Spawn edge choice and sign/RandomInt order preserve the actual C# call
 /// order, including the initially sampled Y edge before CoinToss may replace
 /// it with an X-edge spawn. The native RandomStream is reproducible but is
-/// not numerically identical to System.Random.
+/// uses the legacy Unity/Mono `System.Random` stream.
 pub fn sample_full_asteroid_motion(
     settings: FragmentSpawnSettings,
     prototype: FullAsteroidPrototype,
@@ -188,23 +188,23 @@ pub fn sample_full_asteroid_motion(
     let half_x = settings.half_map_extents.x as u64;
     let half_y = settings.half_map_extents.y as u64;
     let sign = |rng: &mut RandomStream| -> f32 {
-        if rng.next_below(2) == 0 { -1.0 } else { 1.0 }
+        if rng.unity_next(2) > 0 { 1.0 } else { -1.0 }
     };
     // Unity constructs the first (X edge, arbitrary Y) candidate:
     // RandomSign(), then RandomSign(), then RandomInt(HalfMapHeight).
     let x = sign(rng) *
         (settings.half_map_extents.x + MINIMUM_ASTEROID_SPAWN_DISTANCE);
-    let y = sign(rng) * rng.next_below(half_y) as f32;
+    let y = sign(rng) * rng.unity_next(half_y as u32) as f32;
     let mut position = Vec2::new(x, y);
     // Unity CoinToss can replace the first candidate with a Y-edge spawn.
-    if rng.next_below(2) == 0 {
+    if rng.unity_next(2) == 0 {
         position = Vec2::new(
-            sign(rng) * rng.next_below(half_x) as f32,
+            sign(rng) * rng.unity_next(half_x as u32) as f32,
             sign(rng) *
                 (settings.half_map_extents.y + MINIMUM_ASTEROID_SPAWN_DISTANCE),
         );
     }
-    let rotation_degrees = rng.next_below(360) as f32;
+    let rotation_degrees = rng.unity_next(360) as f32;
     let (destination, destination_attempts, destination_accepted) = random_map_destination(
         rng, settings.map_bounds, settings.half_map_extents,
     );

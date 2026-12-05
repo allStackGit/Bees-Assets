@@ -17,16 +17,17 @@ use crate::telemetry::{Measurements, StepCounts};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct WorldId(pub u64);
 
-/// Fast, repeatable, per-world integer random stream. Gameplay porting must
-/// explicitly decide where Unity's historical RNG semantics are required.
+/// Per-world random streams: fast native draws for scheduling and the
+/// checkpointed legacy stream for Unity-authored gameplay draws.
 #[derive(Clone, Debug)]
 pub struct RandomStream {
     state: u64,
+    unity: DotNetRandom,
 }
 
 impl RandomStream {
     pub const fn new(seed: u64) -> Self {
-        Self { state: seed }
+        Self { state: seed, unity: DotNetRandom::new_const(seed as i32) }
     }
 
     #[inline]
@@ -55,13 +56,24 @@ impl RandomStream {
     pub const fn state(&self) -> u64 {
         self.state
     }
+
+    /// Source `Utilities.RandomInt`: the game's legacy Mono `System.Random`
+    /// stream is kept separate from native scheduling randomness so adding a
+    /// gameplay random draw cannot perturb rollout/window selection.
+    pub fn unity_next(&mut self, max_exclusive: u32) -> u32 {
+        self.unity.next(max_exclusive)
+    }
+
+    /// Source `Utilities.RandomFloat`: cast the legacy double sample to f32
+    /// before multiplying, matching the C# expression's evaluation order.
+    pub fn unity_float(&mut self, max: f32) -> f32 {
+        (self.unity.next_double() as f32) * max
+    }
 }
 
-/// The subtractive generator used by the Unity/Mono `System.Random`
-/// implementation that authored training obstacle layouts. Keep it
-/// separate from the faster native gameplay stream so importing legacy
-/// random contracts does not alter simulation RNG consumption.
-#[derive(Clone, Debug)]
+/// The subtractive generator used by Unity/Mono `System.Random` and its
+/// training obstacle layout authoring path.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct DotNetRandom {
     seed_array: [i32; 56],
     inext: usize,
@@ -72,26 +84,49 @@ impl DotNetRandom {
     const BIG: i32 = i32::MAX;
     const SEED: i32 = 161_803_398;
 
-    pub fn new(seed: i32) -> Self {
-        let subtraction = if seed == i32::MIN { i32::MAX } else { seed.abs() };
+    const fn new_const(seed: i32) -> Self {
+        let subtraction = if seed == i32::MIN {
+            i32::MAX
+        } else if seed < 0 {
+            -seed
+        } else {
+            seed
+        };
         let mut seed_array = [0; 56];
         let mut mj = Self::SEED - subtraction;
         seed_array[55] = mj;
         let mut mk = 1;
-        for i in 1..55 {
+        let mut i = 1;
+        while i < 55 {
             let index = (21 * i) % 55;
             seed_array[index] = mk;
             mk = mj - mk;
             if mk < 0 { mk += Self::BIG; }
             mj = seed_array[index];
+            i += 1;
         }
-        for _ in 1..5 {
-            for i in 1..56 {
+        let mut pass = 0;
+        while pass < 4 {
+            i = 1;
+            while i < 56 {
                 seed_array[i] -= seed_array[1 + (i + 30) % 55];
                 if seed_array[i] < 0 { seed_array[i] += Self::BIG; }
+                i += 1;
             }
+            pass += 1;
         }
         Self { seed_array, inext: 0, inextp: 21 }
+    }
+
+    pub fn new(seed: i32) -> Self {
+        Self::new_const(seed)
+    }
+
+    fn valid_recovery(&self) -> bool {
+        self.inext < 56 && self.inextp < 56 &&
+            (self.inextp + 55 - self.inext) % 55 == 21 &&
+            self.seed_array[0] == 0 &&
+            self.seed_array.iter().all(|&value| (0..Self::BIG).contains(&value))
     }
 
     fn internal_sample(&mut self) -> i32 {
@@ -133,6 +168,8 @@ pub struct WorldCheckpoint<S> {
     id: WorldId,
     state: S,
     random_state: u64,
+    #[serde(default)]
+    unity_random_state: Option<DotNetRandom>,
     fixed_step_seconds: Option<f32>,
     tick: u64,
     episode_revision: u64,
@@ -159,11 +196,11 @@ impl<T> WorldCheckpoint<T> {
     /// clock/RNG envelope without cloning battle state.
     pub fn split_state(self) -> (WorldCheckpoint<()>, T) {
         let WorldCheckpoint {
-            schema_version, id, state, random_state,
+            schema_version, id, state, random_state, unity_random_state,
             fixed_step_seconds, tick, episode_revision, failed, measurements,
         } = self;
         (WorldCheckpoint {
-            schema_version, id, state: (), random_state,
+            schema_version, id, state: (), random_state, unity_random_state,
             fixed_step_seconds, tick, episode_revision, failed, measurements,
         }, state)
     }
@@ -227,6 +264,7 @@ impl<S> World<S> {
             id: self.id,
             state,
             random_state: self.random.state(),
+            unity_random_state: Some(self.random.unity.clone()),
             fixed_step_seconds: self.fixed_step_seconds,
             tick: self.tick,
             episode_revision: self.episode_revision,
@@ -273,7 +311,9 @@ impl<S> World<S> {
             snapshot.measurements.ticks != snapshot.tick ||
             snapshot.measurements.sampled_ticks > snapshot.tick ||
             snapshot.measurements.sampled_failed_steps >
-                snapshot.measurements.failed_steps
+                snapshot.measurements.failed_steps ||
+            snapshot.unity_random_state.as_ref()
+                .is_some_and(|random| !random.valid_recovery())
         {
             return Err("native World ownership checkpoint disagrees with source identity or clock");
         }
@@ -284,6 +324,7 @@ impl<S> World<S> {
     /// state-specific gameplay owners. The envelope contains no new state.
     pub fn commit_owner_checkpoint(&mut self, snapshot: WorldCheckpoint<()>) {
         self.random = RandomStream::new(snapshot.random_state);
+        if let Some(unity) = snapshot.unity_random_state { self.random.unity = unity; }
         self.fixed_step_seconds = snapshot.fixed_step_seconds;
         self.tick = snapshot.tick;
         self.episode_revision = snapshot.episode_revision;
@@ -297,14 +338,20 @@ impl<S> World<S> {
                 !seconds.is_finite() || seconds <= 0.0) ||
             snapshot.measurements.ticks != snapshot.tick ||
             snapshot.measurements.sampled_ticks > snapshot.tick ||
-            snapshot.measurements.sampled_failed_steps > snapshot.measurements.failed_steps
+            snapshot.measurements.sampled_failed_steps > snapshot.measurements.failed_steps ||
+            snapshot.unity_random_state.as_ref()
+                .is_some_and(|random| !random.valid_recovery())
         {
             return Err("invalid native fixed-step World checkpoint");
         }
         Ok(Self {
             id: snapshot.id,
             state: snapshot.state,
-            random: RandomStream::new(snapshot.random_state),
+            random: {
+                let mut random = RandomStream::new(snapshot.random_state);
+                if let Some(unity) = snapshot.unity_random_state { random.unity = unity; }
+                random
+            },
             fixed_step_seconds: snapshot.fixed_step_seconds,
             tick: snapshot.tick,
             episode_revision: snapshot.episode_revision,

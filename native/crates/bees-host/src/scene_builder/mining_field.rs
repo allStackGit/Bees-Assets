@@ -53,10 +53,10 @@ pub(super) fn spawn(
     let palette = PALETTE.get_or_init(load_palette).as_ref()
         .ok_or(CombatWorldError::InvalidObstacle)?;
     let inset = Vec2::new(half.x - 64.0, half.y - 64.0);
-    let count = 1 + random.next_below(5);
+    let count = 1 + random.unity_next(5);
     let mut discovery: i32 = 0;
     for _ in 0..count {
-        let prototype = &palette[random.next_below(palette.len() as u64) as usize];
+        let prototype = &palette[random.unity_next(palette.len() as u32) as usize];
         let position = random_coordinate(random, bounds, inset);
         world.spawn_mining_asteroid(
             Pose { position, rotation_degrees: prototype.rotation_degrees },

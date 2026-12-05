@@ -70,11 +70,11 @@ impl AsteroidFragmentPalette {
     pub fn piece_prefabs(&self) -> &[u8] { &self.pieces }
 
     pub fn choose_shard(&self, rng: &mut RandomStream) -> u8 {
-        self.shards[rng.next_below(self.shards.len() as u64) as usize]
+        self.shards[rng.unity_next(self.shards.len() as u32) as usize]
     }
 
     pub fn choose_piece(&self, rng: &mut RandomStream) -> u8 {
-        self.pieces[rng.next_below(self.pieces.len() as u64) as usize]
+        self.pieces[rng.unity_next(self.pieces.len() as u32) as usize]
     }
 }
 
@@ -124,7 +124,7 @@ pub fn new_shard_prototype(
     let speed = 2 + if settings.asteroid_max_speed_exclusive == 0 {
         0
     } else {
-        rng.next_below(u64::from(settings.asteroid_max_speed_exclusive)) as i32
+        rng.unity_next(settings.asteroid_max_speed_exclusive) as i32
     };
     FragmentPrototype { prefab_number, speed }
 }
@@ -138,7 +138,7 @@ pub fn new_piece_prototype(
     let speed = 2 + if settings.asteroid_max_speed_exclusive == 0 {
         0
     } else {
-        rng.next_below(u64::from(settings.asteroid_max_speed_exclusive)) as i32
+        rng.unity_next(settings.asteroid_max_speed_exclusive) as i32
     };
     FragmentPrototype { prefab_number, speed }
 }
@@ -146,8 +146,9 @@ pub fn new_piece_prototype(
 /// One fragment's movement. Unity positions the shard/piece at the killed
 /// parent's position, gives it a random heading, and points its velocity at
 /// a RandomCoordinate sampled near (0, 0); it inherits the parent's angular
-/// velocity. The native seed stream is deterministic but is not .NET Random,
-/// so the numeric draw sequence cannot be assumed identical to Unity.
+/// velocity. Random draws use the same legacy subtractive generator as
+/// Unity's `Utilities` helpers; world-local seeding keeps native arenas
+/// deterministic and independent.
 pub fn spawn_fragment_motion(
     rng: &mut RandomStream,
     settings: FragmentSpawnSettings,
@@ -155,7 +156,7 @@ pub fn spawn_fragment_motion(
     parent_angular_velocity: f32,
     speed: i32,
 ) -> (Pose, Vec2, f32) {
-    let heading = rng.next_below(360) as f32;
+    let heading = rng.unity_next(360) as f32;
     let (destination, _, _) = random_map_destination(
         rng, settings.map_bounds, settings.half_map_extents,
     );
@@ -192,16 +193,13 @@ pub(crate) fn random_map_destination(
 }
 
 pub(crate) fn random_unit_float(rng: &mut RandomStream) -> f32 {
-    // Same 24-bit uniform source as random_coordinate; world-local and
-    // deterministic, but intentionally not Unity's System.Random stream.
-    (rng.next_u64() >> 40) as f32 / 16_777_216.0
+    rng.unity_float(1.0)
 }
 
 fn random_coordinate(rng: &mut RandomStream, half_extent: f32) -> f32 {
-    // A 24-bit float fraction suffices for native f32 world positions.
-    let fraction = random_unit_float(rng);
-    let sign = if rng.next_below(2) == 0 { -1.0 } else { 1.0 };
-    fraction * half_extent * sign
+    let distance = rng.unity_float(half_extent);
+    let sign = if rng.unity_next(2) > 0 { 1.0 } else { -1.0 };
+    distance * sign
 }
 
 /// The Unity AsteroidPiece has no gameplay collider. It is kept separately

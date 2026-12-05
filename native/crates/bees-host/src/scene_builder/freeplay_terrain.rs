@@ -12,9 +12,9 @@ pub(super) fn random_coordinate(random: &mut RandomStream, bounds: Aabb, extent:
     let mut position = center;
     for _ in 0..35 {
         let mut component = |distance: f32| {
-            let fraction = (random.next_u64() >> 40) as f32 / 16_777_216.0;
-            let sign = if random.next_below(2) == 0 { -1.0 } else { 1.0 };
-            fraction * distance * sign
+            let value = random.unity_float(distance);
+            let sign = if random.unity_next(2) > 0 { 1.0 } else { -1.0 };
+            value * sign
         };
         position = center + Vec2::new(component(extent.x), component(extent.y));
         if position != center && position.x > bounds.min.x && position.x < bounds.max.x &&
@@ -38,10 +38,10 @@ pub(super) fn spawn(
     let mut values = Vec::new();
     let mut index = 0;
     // The original for loop samples its stop condition again on every iteration.
-    while index < 1 + random.next_below(10) {
-        let (width_range, height_range) = if random.next_below(2) == 0 { (150, 50) } else { (50, 150) };
-        let width = (20 + random.next_below(width_range)) as f32;
-        let height = (20 + random.next_below(height_range)) as f32;
+    while index < 1 + random.unity_next(10) as u64 {
+        let (width_range, height_range) = if random.unity_next(2) == 0 { (150, 50) } else { (50, 150) };
+        let width = (20 + random.unity_next(width_range)) as f32;
+        let height = (20 + random.unity_next(height_range)) as f32;
         let position = random_coordinate(random, bounds,
             Vec2::new(half_map.x - 150.0, half_map.y - 150.0 - height * 0.5));
         let x = offset.x * width;

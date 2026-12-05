@@ -3278,7 +3278,7 @@ impl CombatWorld {
             profile
         } else {
             let selected = stage.prefabs[
-                random.next_below(stage.prefabs.len() as u64) as usize
+                random.unity_next(stage.prefabs.len() as u32) as usize
             ];
             create_full_asteroid_prototype(
                 &stage.catalog, selected, stage.settings, random,
