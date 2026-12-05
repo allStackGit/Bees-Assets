@@ -6923,6 +6923,8 @@ impl NativePhysicalScene {
             NativeAuthoredEntity::Ship(ship) => Some((ship.entity_id, ship.ship_type)),
             _ => None,
         }).collect();
+        let squads_by_item_id: HashMap<_, _> = source_squads.iter()
+            .map(|squad| (squad.item_id, squad)).collect();
         for squad in &source_squads {
             let beacon_members: Vec<_> = squad.members.iter().filter(|&&id|
                 ship_types.get(&id) == Some(&BEACON_TYPE)
@@ -6933,9 +6935,8 @@ impl NativePhysicalScene {
                 let mother_id = squad.mother_squad_item_id
                     .filter(|id| *id > 0)
                     .ok_or(NativeSnapshotError::InvalidSquad(squad.item_id))?;
-                let parent = source_squads.iter().find(|candidate|
-                    candidate.item_id == mother_id
-                ).ok_or(NativeSnapshotError::InvalidSquad(squad.item_id))?;
+                let parent = squads_by_item_id.get(&mother_id).copied()
+                    .ok_or(NativeSnapshotError::InvalidSquad(squad.item_id))?;
                 if squad.is_carrier_squad == Some(true) ||
                     !squad.is_minion_squad ||
                     squad.members.len() != 1 ||

@@ -1616,6 +1616,8 @@ impl NativePhysicalScene {
         {
             return Err(invalid("live ships and inactive Carrier children each need exactly one appropriate source squad"));
         }
+        let squads_by_item_id: HashMap<_, _> = source_squads.iter()
+            .map(|squad| (squad.item_id, squad)).collect();
         for squad in &source_squads {
             let beacon_members = squad.members.iter().filter(|&&id|
                 ship_types.get(&id) == Some(&BEACON_TYPE)
@@ -1623,9 +1625,8 @@ impl NativePhysicalScene {
             if !beacon_members.is_empty() || squad.mother_squad_item_id.is_some() {
                 let mother_id = squad.mother_squad_item_id
                     .ok_or(invalid("live Beacon Squad needs its exact mother identity"))?;
-                let mother = source_squads.iter().find(|candidate|
-                    candidate.item_id == mother_id
-                ).ok_or(invalid("Beacon mother Squad is not present in this Level"))?;
+                let mother = squads_by_item_id.get(&mother_id).copied()
+                    .ok_or(invalid("Beacon mother Squad is not present in this Level"))?;
                 if !squad.is_minion_squad || squad.members.len() != 1 ||
                     beacon_members.as_slice() != squad.members.as_slice() ||
                     mother.item_id >= squad.item_id || mother.side != squad.side ||
