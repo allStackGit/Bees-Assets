@@ -326,7 +326,10 @@ def inspect_job(filename: Path, *, evaluation_only=False) -> dict:
         raise ValueError("Invalid Bees evaluation outcome reporting preference.")
     if job["evaluation_profile"] == "design-v1":
         definition = job.get("evaluation_definition")
-        if not isinstance(definition, dict) or set(definition) != {"environment_args", "opponents"}:
+        if (not isinstance(definition, dict) or
+            set(definition) not in ({"environment_args", "opponents"},
+                                    {"environment_args", "opponents", "faction_balanced"}) or
+            ("faction_balanced" in definition and definition["faction_balanced"] is not True)):
             raise ValueError("Invalid frozen Bees evaluation definition.")
         if (not isinstance(definition["environment_args"], list) or
             not all(isinstance(arg, str) and arg.startswith("--rl-") for arg in definition["environment_args"]) or
@@ -370,7 +373,7 @@ def inspect_job(filename: Path, *, evaluation_only=False) -> dict:
     if job.get("evaluation_schedule") is not None:
         from bees_hub_checkpoint_evaluation import validate_schedule
         validate_schedule(job["evaluation_schedule"], job["evaluation_profile"],
-                          job["evaluation_matches"], len(evaluation_cases(job)))
+                          evaluation_match_count(job), len(evaluation_cases(job)))
     verify_pinned_runtime(job)
     pci = job["expected_gpu_pci"]
     if job["device"] == "cuda":
@@ -1277,15 +1280,20 @@ def evaluation_cases(job: dict) -> tuple:
 MATCH_SHARDS_PER_CASE = 16
 
 
+def evaluation_match_count(job: dict) -> int:
+    return job["evaluation_matches"] * (2 if job.get("evaluation_definition", {}).get("faction_balanced") is True else 1)
+
+
 def benchmark_partition(job: dict, index: int, shard=None):
     matches = job["evaluation_matches"]
+    multiplier = evaluation_match_count(job) // matches
     seed = (job.get("evaluation_seed", job["seed"]) + 131071 + index * 65537) % (2**31)
     if shard is None:
-        return matches, seed
+        return matches * multiplier, seed
     count = min(MATCH_SHARDS_PER_CASE, matches)
     if type(shard) is not int or not 0 <= shard < count:
         raise ValueError("Invalid benchmark match group.")
-    return matches // count + int(shard < matches % count), (seed + shard * 104729) % (2**31)
+    return multiplier * (matches // count + int(shard < matches % count)), (seed + shard * 104729) % (2**31)
 
 
 def benchmark_recipe(root: Path, job: dict, case: tuple, index: int, shard=None) -> Path:
@@ -1311,6 +1319,8 @@ def benchmark_recipe(root: Path, job: dict, case: tuple, index: int, shard=None)
     }
     if job["evaluation_profile"] == "design-v1":
         recipe["env_args"] = job["evaluation_definition"]["environment_args"]
+        if job["evaluation_definition"].get("faction_balanced") is True:
+            recipe["faction_balanced"] = True
     file = root / ("recipe-"+label+("" if shard is None else f"-group-{shard}")+".json")
     with file.open("x",encoding="utf-8") as handle:
         json.dump(recipe,handle,sort_keys=True)
@@ -1368,10 +1378,26 @@ def collect_benchmark(evaluation_root: Path, report_file: Path, job: dict,
     if(results["wins"]+results["losses"]+results["draws"]!=results["matches"] or
        results["timeouts"]>results["draws"]):
         raise RuntimeError("Benchmark outcome accounting is inconsistent.")
+    balanced = job.get("evaluation_definition", {}).get("faction_balanced") is True
+    if balanced:
+        factions = report.get("faction_outcomes")
+        if (source.get("faction_balanced") is not True or not isinstance(factions, dict)
+                or set(factions) != {"bee", "human"}):
+            raise RuntimeError("Missing balanced faction evaluation evidence.")
+        for item in factions.values():
+            if (not isinstance(item, dict) or set(item) != set(results)
+                    or item["matches"] != expected_matches // 2
+                    or any(type(v) is not int or not 0 <= v <= item["matches"] for v in item.values())
+                    or item["wins"] + item["losses"] + item["draws"] != item["matches"]
+                    or item["timeouts"] > item["draws"]):
+                raise RuntimeError("Invalid faction-specific benchmark outcomes.")
+        if any(sum(item[key] for item in factions.values()) != results[key] for key in results):
+            raise RuntimeError("Faction-specific outcomes differ from benchmark totals.")
     return {
         "case":label,"opponent":opponent,
         "report_file":report_file.name,"report_sha256":sha256_file(report_file),
         **results,
+        **({"faction_outcomes": factions} if balanced else {}),
     }
 
 def leased_vram_ratio(pcis):
@@ -1651,7 +1677,7 @@ def main():
         (checkpoint_root / "queued").mkdir(mode=0o700)
         child_env[ENV] = json.dumps({
             "root": str(checkpoint_root), "schedule": schedule,
-            "profile": job["evaluation_profile"], "matches": job["evaluation_matches"],
+            "profile": job["evaluation_profile"], "matches": evaluation_match_count(job),
             "case_count": len(evaluation_cases(job)),
         })
     evaluation_child = None
