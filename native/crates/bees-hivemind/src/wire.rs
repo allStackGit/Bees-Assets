@@ -30,14 +30,15 @@ impl From<serde_json::Error> for HiveMindWireError {
     }
 }
 
-/// Three HiveMind reply types that are already source-ported. The same
-/// authenticated WebSocket also carries Level setup, settings and other
-/// replies; these are deliberately left to their existing host handlers.
+/// Typed HiveMind replies used by native gameplay and account persistence.
+/// The same authenticated WebSocket also carries Level setup and unrelated
+/// settings replies; those remain with their existing host handlers.
 #[derive(Debug)]
 pub enum HiveMindServerResponse {
     Strategy(GetStrategyResponse),
     Targeting(GetTargetingResponse),
     StoreCommands(StoreCommandsResponse),
+    UserData(UserDataResponse),
 }
 
 #[derive(serde::Deserialize)]
@@ -65,6 +66,9 @@ pub fn decode_hivemind_response_frame(
         STORE_COMMANDS_TYPE => Ok(Some(HiveMindServerResponse::StoreCommands(
             decode_store_commands_response(data)?,
         ))),
+        GET_USER_DATA_TYPE | STORE_USER_DATA_TYPE => Ok(Some(HiveMindServerResponse::UserData(
+            decode_user_data_response(data)?,
+        ))),
         _ => Ok(None),
     }
 }
@@ -75,10 +79,18 @@ pub fn decode_hivemind_response_frame(
 pub fn decode_user_data_response_frame(
     data: &[u8], expected_hash: i64,
 ) -> Result<UserDataResponse, HiveMindWireError> {
+    let response = decode_user_data_response(data)?;
+    if response.hash != expected_hash {
+        return Err(HiveMindWireError::InvalidMessageType);
+    }
+    Ok(response)
+}
+
+fn decode_user_data_response(data: &[u8]) -> Result<UserDataResponse, HiveMindWireError> {
     within_limit(data)?;
     let response: UserDataResponse = serde_json::from_slice(data)?;
     if !matches!(response.message_type.as_str(), GET_USER_DATA_TYPE | STORE_USER_DATA_TYPE) ||
-        !valid_hash(response.hash) || response.hash != expected_hash {
+        !valid_hash(response.hash) {
         return Err(HiveMindWireError::InvalidMessageType);
     }
     Ok(response)

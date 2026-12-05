@@ -480,6 +480,7 @@ pub enum NativeHiveMindFrameDelivery {
     Strategy(NativeLevelStrategyDelivery),
     Targeting(NativeLevelTargetingDelivery),
     StoreCommands(StoreAcknowledgement),
+    UserData(bees_hivemind::protocol::UserDataResponse),
 }
 
 #[derive(Debug)]
@@ -1337,10 +1338,11 @@ impl NativeLevelBatchDriver {
     }
 
     /// Complete authenticated-WebSocket JSON ingress for all supported
-    /// HiveMind response types. The host socket authenticates first, then
-    /// passes the exact raw frame here. No retry/ack or strategy attribution
-    /// is fabricated on an unrecognized setup/settings message: the caller
-    /// receives None and dispatches that frame to its separate owner.
+    /// HiveMind gameplay and account-data response types. The host socket
+    /// authenticates first, then passes the exact raw frame here. No retry,
+    /// acknowledgement, or strategy attribution is fabricated for an
+    /// unrecognized setup/settings message: the caller receives None and
+    /// dispatches that frame to its separate owner.
     ///
     /// Successful StoreCommands acknowledgements must be persisted via
     /// NativeHiveMindConnection::checkpoint. Actual network I/O, auth and
@@ -1377,6 +1379,8 @@ impl NativeLevelBatchDriver {
                     connection.acknowledge_store(&response)
                         .map_err(NativeHiveMindFrameError::StoreCommands)?,
                 ),
+            HiveMindServerResponse::UserData(response) =>
+                NativeHiveMindFrameDelivery::UserData(response),
         };
         Ok(Some(delivery))
     }

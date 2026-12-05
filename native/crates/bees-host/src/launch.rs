@@ -2063,6 +2063,7 @@ impl RecordedNetwork {
                     Some(bees_gameplay::level_host::NativeHiveMindFrameDelivery::Strategy(_))
                         if self.issue_source_commands => {}
                     Some(bees_gameplay::level_host::NativeHiveMindFrameDelivery::StoreCommands(_)) => {}
+                    Some(bees_gameplay::level_host::NativeHiveMindFrameDelivery::UserData(_)) => {}
                     _ => return Err(invalid("unowned recorded HiveMind response")),
                 }
             }
