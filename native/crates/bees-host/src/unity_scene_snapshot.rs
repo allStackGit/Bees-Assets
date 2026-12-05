@@ -6216,7 +6216,6 @@ impl NativePhysicalScene {
                     effective_vision_range: ship.effective_vision_range as f32,
                     movement_disabled_for_team: ship.policy_movement_disabled,
                     has_weapons: ship.has_weapons,
-                    has_turrets: ship.has_turrets,
                     has_special_action: ship.has_special_action,
                     special_ready: ship.special_ready,
                 };

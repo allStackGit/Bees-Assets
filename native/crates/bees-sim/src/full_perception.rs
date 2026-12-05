@@ -200,7 +200,7 @@ mod tests {
             effective_vision_range: 40.0,
             max_range: 80.0, firepower: 20.0,
             can_move: true, is_bomber: false, is_carrier: false,
-            has_weapons: false, has_turrets: false,
+            has_weapons: false,
             has_special: false, special_ready: false,
             live_allies_including_self: 1, live_enemies: 0,
         };

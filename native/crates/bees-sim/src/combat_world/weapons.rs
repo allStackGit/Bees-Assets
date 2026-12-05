@@ -402,6 +402,13 @@ impl PendingTurretShot {
 }
 
 impl CombatWorld {
+    /// Whether this live ship owns an installed turret controller. This is
+    /// read from the same mount registry that drives targeting and firing.
+    pub fn ship_has_turrets(&self, ship_id: i64) -> bool {
+        self.ship_weapons.get(&ship_id).is_some_and(|weapons|
+            weapons.turrets.iter().any(Option::is_some))
+    }
+
     /// Actual child trigger, in turret coordinates. Nominal weapon range is
     /// insufficient (Frigate, for example, shortens this collider by seven).
     pub fn configure_turret_range(&mut self, ship_id: i64, slot: usize,
