@@ -675,9 +675,64 @@ impl ActiveCommandCheckpoint {
         }).transpose()?;
         let selection = NativeCommandSelection::from_checkpoint(self.selection)?;
         let kind = selection.kind();
+        let command_poll_required = matches!(kind,
+            LocalCommandKind::MoveToPoint | LocalCommandKind::MoveToRandom |
+            LocalCommandKind::Patrol | LocalCommandKind::Mining |
+            LocalCommandKind::Heal | LocalCommandKind::Scouting |
+            LocalCommandKind::FullRetreat | LocalCommandKind::ClosestFriendly |
+            LocalCommandKind::Guard | LocalCommandKind::CircleSquad |
+            LocalCommandKind::RightSwipe | LocalCommandKind::LeftSwipe |
+            LocalCommandKind::InAndOut | LocalCommandKind::Aggressive |
+            LocalCommandKind::BombingRun | LocalCommandKind::Charge
+        ) || (kind == LocalCommandKind::Retreat && self.timeout.is_none());
+        let command_state_missing = match kind {
+            LocalCommandKind::Patrol => self.patrol.is_none(),
+            LocalCommandKind::ClosestFriendly | LocalCommandKind::Guard =>
+                self.following.is_none(),
+            LocalCommandKind::CircleSquad => self.circle.is_none(),
+            LocalCommandKind::RightSwipe | LocalCommandKind::LeftSwipe =>
+                self.swipe.is_none(),
+            LocalCommandKind::InAndOut => self.in_and_out.is_none(),
+            LocalCommandKind::Aggressive => self.aggressive.is_none(),
+            LocalCommandKind::BombingRun => self.bombing.is_none(),
+            LocalCommandKind::Charge => self.charge.is_none(),
+            LocalCommandKind::Mining => self.mining.is_none(),
+            LocalCommandKind::Heal => self.heal.is_none(),
+            LocalCommandKind::Scouting => self.scouting.is_none(),
+            LocalCommandKind::FullRetreat => self.full_retreat.is_none(),
+            _ => false,
+        };
+        let enemy_required = matches!(kind,
+            LocalCommandKind::Aggressive | LocalCommandKind::BombingRun |
+            LocalCommandKind::Charge | LocalCommandKind::Retreat |
+            LocalCommandKind::CircleSquad | LocalCommandKind::RightSwipe |
+            LocalCommandKind::LeftSwipe | LocalCommandKind::InAndOut
+        );
+        let weapon_enemy_required = matches!(kind,
+            LocalCommandKind::Aggressive | LocalCommandKind::BombingRun |
+            LocalCommandKind::Charge | LocalCommandKind::CircleSquad |
+            LocalCommandKind::RightSwipe | LocalCommandKind::LeftSwipe |
+            LocalCommandKind::InAndOut
+        );
+        let player_hold = kind == LocalCommandKind::Hold && matches!(
+            selection.origin(),
+            NativeCommandOrigin::Local(identity)
+                if identity.source == NativeLocalCommandSource::Player
+        );
         // A restored command may retain historical dead ship identities,
         // but it cannot execute the controller for another command kind.
-        if self.bombard_map_object.is_some_and(|id| id <= 0 ||
+        if command_state_missing ||
+            player_hold ||
+            command_poll_required != self.command_poll.is_some() ||
+            enemy_required != self.selected_enemy.is_some() ||
+            (weapon_enemy_required &&
+                self.preferred_weapon_enemy != self.selected_enemy) ||
+            (!weapon_enemy_required && self.preferred_weapon_enemy.is_some()) ||
+            self.movement_route_unavailable && !matches!(kind,
+                LocalCommandKind::MoveToPoint | LocalCommandKind::MoveToRandom |
+                LocalCommandKind::Retreat
+            ) ||
+            self.bombard_map_object.is_some_and(|id| id <= 0 ||
             kind != LocalCommandKind::Hold || !matches!(selection.origin(),
                 NativeCommandOrigin::Local(identity)
                     if identity.source == NativeLocalCommandSource::Scripted
