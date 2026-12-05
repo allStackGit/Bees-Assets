@@ -1277,6 +1277,16 @@ def main():
     root=Path(args.job).absolute().parent
     job=inspect_job(Path(args.job).absolute())
     kernel_environment = native_gpu_kernel_environment(job["device"],os.environ)
+    # Docker's HOME and scratch tmpfs are not executable. Triton loads its
+    # compiled HIP helpers from TRITON_CACHE_DIR, so keep that cache on the
+    # existing executable artifact bind (also used by staged Unity players).
+    # A private sibling of the job directory keeps compiled objects out of
+    # job exports and shares them across the probe, learner and inference.
+    triton_cache = None
+    if any(kernel_environment[key] == "1" for key in
+           ("BEES_PACKED_ATTENTION_TRITON", "BEES_LEARNER_FUSED_LOSSES")):
+        triton_cache = tempfile.TemporaryDirectory(prefix=".bees-triton-cache-", dir=root.parent)
+        kernel_environment["TRITON_CACHE_DIR"] = triton_cache.name
     learner_gpu_env = {}
     collector_gpu_env = {}
     dual_learner_env = {}
@@ -2690,6 +2700,8 @@ def main():
                     port_lock.close()
                     if auth_owner is not None:
                         auth_owner.cleanup()
+                    if triton_cache is not None:
+                        triton_cache.cleanup()
 
 if __name__=="__main__":
     try:
