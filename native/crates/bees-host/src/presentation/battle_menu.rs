@@ -2279,10 +2279,20 @@ fn select_battle_inner(
                         spent.is_some_and(|spent| row.cart_error(shop_quantity, banked_tsv,
                             shop_cart.first().map(|line| line.side), ships, spent).is_none()))
                     {
-                        shop_cart.push(ShipyardCartLine {
-                            side: row.side, ship_type: row.ship_type, destination: row.saved_squad_id,
-                            quantity: shop_quantity, catalog_row: Some(shop_selected),
-                        });
+                        if let Some(line) = shop_cart.iter_mut().find(|line|
+                            line.side == row.side && line.ship_type == row.ship_type &&
+                                line.destination == row.saved_squad_id)
+                        {
+                            // Keep repeated additions readable and editable
+                            // as one requisition line in the checkout review.
+                            line.quantity += shop_quantity;
+                        } else {
+                            shop_cart.push(ShipyardCartLine {
+                                side: row.side, ship_type: row.ship_type,
+                                destination: row.saved_squad_id,
+                                quantity: shop_quantity, catalog_row: Some(shop_selected),
+                            });
+                        }
                         shop_error = None;
                     }
                 }
