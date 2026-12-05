@@ -270,6 +270,7 @@ impl ShipyardButton {
 }
 
 const OPEN_SHIPYARD: ShipyardButton = ShipyardButton::new(566, 700, 24, "Shipyard (B)");
+const NEW_SHIPYARD: ShipyardButton = ShipyardButton::new(566, 700, 24, "NEW Shipyard (B)");
 const SHIPYARD_BACK: ShipyardButton = ShipyardButton::new(100, 180, 452, "Back");
 const SHIPYARD_LESS: ShipyardButton = ShipyardButton::new(196, 260, 452, "- Qty");
 const SHIPYARD_MORE: ShipyardButton = ShipyardButton::new(272, 336, 452, "+ Qty");
@@ -842,12 +843,15 @@ pub fn select_battle(
     codex_types: Option<&[u8]>,
     practice_missions: &[bool],
     career_stats: NativeCampaignMenuStats,
+    shipyard_intro_seen: bool,
+    mut mark_shipyard_intro_seen: impl FnMut(),
     rejected_tactics: Option<(&NativeSavedSquadTactics, &str)>,
     rejected_purchase: Option<&NativeShipyardDraft>,
     mut load_formations: impl FnMut(i32) -> HashMap<i64, NativeTacticsFormationPreview>,
 ) -> Result<Option<NativeBattleMenuAction>, minifb::Error> {
     select_battle_inner(rows, selected, launch_failed, fleet_rows, squad_rows,
         ranking_rows, squad_ranking_rows, shop_rows, banked_tsv, shipyard_available,
+        shipyard_intro_seen, &mut mark_shipyard_intro_seen,
         transfer_rows, create_rows, tactics_rows,
         delete_rows, name_rows, codex_types, practice_missions, Some(career_stats), None,
         rejected_tactics, rejected_purchase, &mut load_formations)
@@ -865,7 +869,9 @@ pub fn select_library_list(
     title: &str, rows: &[BattleMenuRow<'_>], selected: &mut usize, launch_failed: bool,
 ) -> Result<Option<usize>, minifb::Error> {
     match select_battle_inner(rows, selected, launch_failed,
-        &[], &[], None, None, &[], 0, false, &[], &[], &[], &[], &[], None, &[], None, Some(title),
+        &[], &[], None, None, &[], 0, false,
+        false, &mut || {},
+        &[], &[], &[], &[], &[], None, &[], None, Some(title),
         None, None, &mut |_| HashMap::new())? {
         Some(NativeBattleMenuAction::Play(index)) => Ok(Some(index)),
         _ => Ok(None),
@@ -1449,6 +1455,7 @@ fn select_battle_inner(
     ranking_rows: Option<&[Vec<String>; 6]>,
     squad_ranking_rows: Option<&[Vec<String>; 5]>,
     shop_rows: &[NativeShopMenuRow], banked_tsv: u64, shipyard_available: bool,
+    shipyard_intro_seen: bool, mark_shipyard_intro_seen: &mut dyn FnMut(),
     transfer_rows: &[NativeTransferMenuRow],
     create_rows: &[NativeCreateSquadMenuRow],
     tactics_rows: &[NativeTacticsMenuRow],
@@ -1491,6 +1498,8 @@ fn select_battle_inner(
     let mut codex_description_lines = Vec::<String>::new();
     let mut codex_description_scroll = 0_usize;
     let mut show_shop = rejected_purchase.is_some();
+    let mut shipyard_intro_seen = shipyard_intro_seen;
+    let mut show_shipyard_intro = !shipyard_intro_seen;
     let mut show_transfer = false;
     let mut show_create = false;
     let mut reserve_draft: Option<ReserveSquadDraft> = None;
@@ -1611,6 +1620,7 @@ fn select_battle_inner(
             } else if show_shop || show_transfer || show_create ||
                 show_delete || show_tactics
             {
+                if show_shop { show_shipyard_intro = false; }
                 show_shop = false;
                 show_transfer = false;
                 show_create = false;
@@ -2001,6 +2011,12 @@ fn select_battle_inner(
         }
         if !library_mode && shipyard_available && window.is_key_pressed(Key::B, KeyRepeat::No) {
             show_shop = !show_shop;
+            if show_shop && !shipyard_intro_seen {
+                mark_shipyard_intro_seen();
+                shipyard_intro_seen = true;
+            } else if !show_shop {
+                show_shipyard_intro = false;
+            }
             show_transfer = false;
             show_create = false;
             show_tactics = false;
@@ -2081,6 +2097,7 @@ fn select_battle_inner(
             if show_shop {
                 if SHIPYARD_BACK.hit(click) {
                     show_shop = false;
+                    show_shipyard_intro = false;
                     window.update();
                     continue;
                 }
@@ -2480,7 +2497,11 @@ fn select_battle_inner(
                 let cart_total = cart_tsv.map_or_else(|| "price unavailable".to_owned(),
                     |cost| format!("{cost} TSV"));
                 text::draw_centered(&mut pixels, WIDTH, 55,
-                    "Matching reserve ships fill available squad vacancies after an order", 1, MUTED);
+                    if show_shipyard_intro {
+                        "Build unlocked ships with mined TSV; choose a squad or reserve"
+                    } else {
+                        "Matching reserve ships fill available squad vacancies after an order"
+                    }, 1, MUTED);
                 text::draw_centered(&mut pixels, WIDTH, 74,
                     &format!("Balance {banked_tsv} TSV   |   Quantity x{shop_quantity}   |   Cart {cart_ships} ships, {cart_total}"),
                     1, TEXT);
@@ -2701,6 +2722,10 @@ fn select_battle_inner(
         if pressed && !mouse_down {
             if !library_mode && shipyard_available && OPEN_SHIPYARD.hit(pointer) {
                 show_shop = true;
+                if !shipyard_intro_seen {
+                    mark_shipyard_intro_seen();
+                    shipyard_intro_seen = true;
+                }
                 mouse_down = pressed;
                 window.update();
                 continue;
@@ -2727,7 +2752,11 @@ fn select_battle_inner(
         text::draw_centered(&mut pixels, WIDTH, 24,
             text::fit(library_title.unwrap_or("Battles"), (WIDTH - 60) / 2), 2, TEXT);
         if !library_mode && shipyard_available {
-            OPEN_SHIPYARD.draw(&mut pixels, pointer, true);
+            if show_shipyard_intro {
+                NEW_SHIPYARD.draw(&mut pixels, pointer, true);
+            } else {
+                OPEN_SHIPYARD.draw(&mut pixels, pointer, true);
+            }
         }
         let subtitle = match library_title {
             Some("Bees Native") => "Campaigns and quick battles",

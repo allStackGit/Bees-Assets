@@ -13281,7 +13281,7 @@ fn run_campaign_game_menu(
         NativeDeleteSquadMenuRow, NativeTacticsMenuRow,
         NativeNameMenuRow, NativeNameTarget, NativeCampaignMenuStats,
         select_battle, select_library, show_campaign_intermission, show_library_notice,
-        NativeCampaignIntermission,
+        NativeCampaignIntermission, NativeControls,
     };
 
     let catalog_path = catalog_path.canonicalize()?;
@@ -13300,9 +13300,10 @@ fn run_campaign_game_menu(
     let mut feedback = None;
     let mut rejected_tactics = None::<(NativeSavedSquadTactics, String)>;
     let mut rejected_purchase = None::<NativeShipyardDraft>;
-    let audio_preferences = career_saves::profile_root(output_root)
-        .map(Path::to_owned).unwrap_or_else(|| default_native_user_save_root(root))
-        .join("audio-settings.json");
+    let profile_root = career_saves::profile_root(output_root)
+        .map(Path::to_owned).unwrap_or_else(|| default_native_user_save_root(root));
+    let audio_preferences = profile_root.join("audio-settings.json");
+    let mut controls = NativeControls::load_for_profile(Some(&profile_root))?;
     // Scenario cap values are immutable authored Level options. Cache the
     // parsed cap once per route/config; progress can redirect a mission to
     // a different physical Level after the preceding result.
@@ -13768,7 +13769,9 @@ fn run_campaign_game_menu(
                     total_mined_tsv: counts.player_minerals_mined,
                     match_history_complete,
                 }
-            }, rejected_tactics.as_ref().map(|(edit, error)| (edit, error.as_str())),
+            }, controls.has_seen_build_interface(),
+            || controls.complete_build_interface_intro(),
+            rejected_tactics.as_ref().map(|(edit, error)| (edit, error.as_str())),
             rejected_purchase.as_ref(), |side| {
                 match campaign_tactics_formation_previews(&catalog, root, &progress, side, &ship_classes) {
                     Ok(rows) => rows,

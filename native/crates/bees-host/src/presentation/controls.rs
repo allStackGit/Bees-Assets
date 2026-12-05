@@ -431,6 +431,7 @@ struct BattleViewPreferences {
     wasd_camera: Option<bool>,
     campaign_tooltips: Option<bool>,
     has_seen_carrier_intro: bool,
+    has_seen_build_interface: bool,
     /// Render pacing only; deterministic physics and PPO step cadence are
     /// independent of the user's presentation frame rate.
     render_fps: Option<u32>,
@@ -468,6 +469,8 @@ struct ImportedViewPreferences {
     mouse_edge_scrolling: Option<bool>,
     #[serde(default)]
     has_seen_carrier_intro: bool,
+    #[serde(default)]
+    has_seen_build_interface: bool,
 }
 
 impl ImportedViewPreferences {
@@ -752,6 +755,19 @@ impl NativeControls {
 
     pub(crate) fn has_seen_carrier_intro(&self) -> bool {
         self.camera.has_seen_carrier_intro || self.imported_view.has_seen_carrier_intro
+    }
+
+    pub(crate) fn has_seen_build_interface(&self) -> bool {
+        self.camera.has_seen_build_interface || self.imported_view.has_seen_build_interface
+    }
+
+    pub(crate) fn complete_build_interface_intro(&mut self) {
+        if self.has_seen_build_interface() { return; }
+        self.camera.has_seen_build_interface = true;
+        if let Err(error) = self.save_view_preferences() {
+            self.camera.has_seen_build_interface = false;
+            eprintln!("Could not save Shipyard introduction progress: {error}");
+        }
     }
 
     pub(crate) fn complete_carrier_intro(&mut self) {
