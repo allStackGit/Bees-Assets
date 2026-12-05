@@ -629,6 +629,8 @@ def _compare_parameter_updates(reference, candidate):
                 if value.shape!=other.shape:
                     raise RuntimeError("Learner comparison Adam moment shape differs.")
                 a,b = value.double(),other.double()
+                if not torch.isfinite(a).all() or not torch.isfinite(b).all():
+                    raise RuntimeError("Nonfinite learner comparison Adam moment: "+name)
                 mass,delta = moments.get(name,(0.0,0.0))
                 moments[name] = (mass+float(a.square().sum()),
                                  delta+float((b-a).square().sum()))
@@ -752,10 +754,10 @@ def report_optimizer_trace(root, label, reference):
     """Locate the first gross gradient/moment anomaly even if a worker failed."""
     path = root/(label+"-work")/"optimizer-trace.jsonl"
     if not path.is_file():
-        return reference
+        return reference, None, False
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     if label=="reference":
-        return {(row["update"],row["minibatch"]):row for row in rows}
+        return {(row["update"],row["minibatch"]):row for row in rows}, None, bool(rows)
     first = None
     maxima = {}
     for row in rows:
@@ -777,7 +779,8 @@ def report_optimizer_trace(root, label, reference):
     print(json.dumps({"component":"numerical_optimizer_trace","mode":label,
                       "steps_observed":len(rows),"first_gross_anomaly":first,
                       "largest_relative_maxima":maxima},allow_nan=False),flush=True)
-    return reference
+    complete = bool(rows) and reference is not None and {(row["update"],row["minibatch"]) for row in rows} == set(reference)
+    return reference, first, complete
 
 
 def compare_numerical_modes(root, job, fixture, updates, buffer_minibatches, tolerance,
@@ -829,7 +832,11 @@ def compare_numerical_modes(root, job, fixture, updates, buffer_minibatches, tol
             except ProcessLookupError:
                 pass
         if trace_gradients:
-            reference_trace = report_optimizer_trace(root,label,reference_trace)
+            reference_trace, anomaly, complete = report_optimizer_trace(root,label,reference_trace)
+            if anomaly is not None and label not in failures:
+                failures.append(label)
+            if not complete and process.exitcode == 0:
+                inconclusive.append(label)
         if process.exitcode!=0 or not destination.is_file():
             failures.append(label)
             print(json.dumps({"component":"numerical_mode_failed","mode":label,
@@ -889,8 +896,15 @@ def compare_numerical_modes(root, job, fixture, updates, buffer_minibatches, tol
             ]
             errors = [check[role]["relative_update_error"] for check in checks for role in ("actor","critic")]
             errors.extend(check[role]["relative_l2"] for check in gradients for role in ("actor","critic"))
-            if tolerance is not None and any(value is None or value>tolerance for value in errors):
-                failures.append(label)
+            # A finite Adam moment can already be catastrophically corrupted.
+            # Reject gross divergence independently of an optional precision bound.
+            moments = [moment for check in checks for moment in check["adam_moments"].values()]
+            gross_adam = any(moment["difference_l2"] > 1000 * max(1.0, moment["reference_l2"])
+                             for moment in moments)
+            errors.extend(moment["relative_error"] for moment in moments)
+            if gross_adam or (tolerance is not None and any(value is None or value>tolerance for value in errors)):
+                if label not in failures:
+                    failures.append(label)
             print(json.dumps({"component":"numerical_mode_result","mode":label,
                               "parameter_and_adam_comparison_by_update":checks,
                               "first_two_gradient_comparisons":gradients,
