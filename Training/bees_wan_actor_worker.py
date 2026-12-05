@@ -89,6 +89,9 @@ class LocalInferencePool:
         self.primary_only = set()
         self.secondary_keys = {}
         self.retry_secondary = {}
+        self.overflow_priority_lock = os.environ.get("BEES_LOCAL_INFERENCE_PRIORITY_LOCK")
+        self.overflow_retry_at = 0.0
+        self.overflow_retry_delay = 0.025
         self.next_read = 0.0
         # One worker can own only one unsent action; the manager excludes
         # workers already awaiting inference. Permit independent ready
@@ -170,9 +173,33 @@ class LocalInferencePool:
                 target = 0.25
             self.overflow_fraction = min(cap,target)
 
+    def _overflow_priority_available(self):
+        # The learner holds the intent lock during priority GPU work.
+        # Read that admission signal before sending a full cohort to a
+        # borrower that would immediately refuse it. This is advisory;
+        # the actual owner's nonblocking lease remains authoritative.
+        if self.overflow_priority_lock is None or os.name != "posix":
+            return True
+        import fcntl
+        with open(self.overflow_priority_lock + ".intent", "a+b") as intent:
+            try:
+                fcntl.flock(intent, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            return True
+
+    def _overflow_refused(self):
+        now = time.monotonic()
+        if now >= self.overflow_retry_at:
+            self.overflow_retry_at = now + self.overflow_retry_delay
+            self.overflow_retry_delay = min(0.25, self.overflow_retry_delay * 2)
+        # Refused requests have already used their overflow credit.
+        # Do not repay them with another burst while the borrower is busy.
+
     def _overflow_indices(self, requests, start, stop):
         self._refresh_route()
-        if self.secondary is None or not self.overflow_fraction:
+        if (self.secondary is None or not self.overflow_fraction
+                or time.monotonic() < self.overflow_retry_at):
             return []
         # Route in bounded bursts instead of fragmenting every small wave
         # across the two owners. Accumulate fractional credit across waves;
@@ -186,7 +213,7 @@ class LocalInferencePool:
         self.route_credit += self.overflow_fraction*count
         bound = max(16,count)
         self.route_credit = min(bound,self.route_credit)
-        if self.route_credit < max(8,count)*0.5:
+        if self.route_credit < max(8,count)*0.5 or not self._overflow_priority_available():
             return []
         selected = []
         for i in eligible:
@@ -358,9 +385,12 @@ class LocalInferencePool:
                         raise RuntimeError("Incomplete primary inference cohort.")
                     request = wave["requests"][index]
                     self.retry_secondary[request[0][1]] = time.monotonic()+0.05
+                    self._overflow_refused()
                     wave["owners"][index] = self.primary
                     self.primary.submit("infer-async",wave_id,((index,request),))
                     continue
+                if client is self.secondary:
+                    self.overflow_retry_delay = 0.025
                 del wave["owners"][index]
                 if not wave["owners"]:
                     del self._async_waves[wave_id]
@@ -411,10 +441,13 @@ class LocalInferencePool:
                     if index not in secondary_set:
                         raise RuntimeError("Incomplete primary inference cohort.")
                     self.retry_secondary[requests[index][0][1]] = time.monotonic()+0.05
+                    self._overflow_refused()
                     # The borrower did not execute this cohort. Do not
                     # repay a refusal with more work on the same GPU.
                     refused.append(index)
                 else:
+                    if index in secondary_set:
+                        self.overflow_retry_delay = 0.025
                     yield index,output
             # Overflow refusal precedes sampling. Reissue only those indices,
             # never a cohort whose actions have already reached Unity.
@@ -3722,8 +3755,8 @@ class ActorSession:
                 horizon,
                 threaded=False,
                 compact_observations=(
-                    os.environ.get("BEES_LOCAL_TRAJECTORY_UPLOAD") == "1"
-                    and behavior_id in prepared_behaviors
+                    behavior_id in prepared_behaviors
+                    and self.session.get("external_trajectory_buffers") is True
                     and len(spec.observation_specs) == 1
                     and len(spec.observation_specs[0].shape) == 1),
                 **({
