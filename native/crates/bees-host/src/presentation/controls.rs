@@ -153,7 +153,6 @@ struct UnityHotkeys {
     codes: BTreeMap<String, Vec<u16>>,
     chords: BTreeMap<String, UnityChord>,
     claimed: bool,
-    event_key: Option<Key>,
     window_was_inactive: bool,
 }
 
@@ -190,6 +189,7 @@ fn unity_inputs_down(window: &Window) -> Vec<UnityInput> {
 #[derive(Clone, Default)]
 struct UnityChord {
     keys: Vec<UnityInput>,
+    event_keys: Vec<Key>,
     latched: bool,
     blocked_until_release: bool,
     pressed: bool,
@@ -315,13 +315,14 @@ impl UnityHotkeys {
 
     fn sample(&mut self, window: &Window, captured: bool) {
         self.claimed = false;
-        self.event_key = None;
         if self.chords.is_empty() { return; }
         let active = window.is_active();
         let block = captured || !active || self.window_was_inactive;
         self.window_was_inactive = !active;
         let down = unity_inputs_down(window);
+        let pressed = window.get_keys_pressed(KeyRepeat::No);
         for chord in self.chords.values_mut() {
+            chord.event_keys.clear();
             let held_count = chord.keys.iter().filter(|input| down.contains(input)).count();
             let all_held = held_count != 0 && held_count == chord.keys.len();
             let exact = all_held && held_count == down.len();
@@ -339,20 +340,19 @@ impl UnityHotkeys {
             chord.pressed = chord.held_exactly && !chord.latched;
             if chord.pressed {
                 chord.latched = true;
-                // All matching chords have the same key set. A stable
-                // representative lets both clients dispatch release-into-
-                // chord events through their existing keyboard handlers.
-                self.event_key = down.iter().rev().find_map(|input| match input {
-                    UnityInput::Key(key) => Some(*key),
-                    UnityInput::Mouse(_) => None,
-                });
+                // Dispatch the key or keys pressed this frame that complete
+                // this exact chord. Held-key ordering is platform-dependent
+                // and cannot stand in for key-down order.
+                let pressed_chord_keys = pressed.iter().copied().filter(|key|
+                    chord.keys.contains(&UnityInput::Key(*key))).collect::<Vec<_>>();
+                chord.event_keys.extend(pressed_chord_keys);
             }
         }
     }
 
     fn event(&self, key: Key, action: &str) -> Option<bool> {
         self.chord(action).map(|chord| chord.pressed && (
-            self.event_key == Some(key) || self.event_key.is_none() &&
+            chord.event_keys.contains(&key) || chord.event_keys.is_empty() &&
                 chord.keys.iter().any(|input| matches!(input, UnityInput::Mouse(_)))
         ))
     }
@@ -949,13 +949,20 @@ impl NativeControls {
 
     pub(crate) fn battle_keys_pressed(&self, window: &Window) -> Vec<Key> {
         if self.unity.claimed {
-            self.unity.event_key.or_else(|| {
+            let mut keys = Vec::new();
+            for chord in self.unity.chords.values().filter(|chord| chord.pressed) {
+                for &key in &chord.event_keys {
+                    if !keys.contains(&key) { keys.push(key); }
+                }
+            }
+            if keys.is_empty() && self.unity.chords.values().any(|chord| chord.pressed &&
+                chord.keys.iter().any(|input| matches!(input, UnityInput::Mouse(_))))
+            {
                 // Reuse the existing key-action dispatch path for mouse-only
                 // chords; event() recognizes this only for pressed mouse chords.
-                self.unity.chords.values().any(|chord| chord.pressed &&
-                    chord.keys.iter().any(|input| matches!(input, UnityInput::Mouse(_))))
-                    .then_some(Key::F15)
-            }).into_iter().collect()
+                keys.push(Key::F15);
+            }
+            keys
         } else {
             window.get_keys_pressed(KeyRepeat::No)
         }
