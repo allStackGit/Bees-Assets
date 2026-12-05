@@ -90,6 +90,18 @@ class LocalInferencePool:
         self.secondary_keys = {}
         self.retry_secondary = {}
         self.next_read = 0.0
+        # The rollout thread owns this state and both sockets. At most two
+        # waves may be outstanding, and every cohort has an exact reply ID.
+        self._async_waves = {}
+        self._async_next = 0
+
+    @property
+    def pending_waves(self):
+        return len(self._async_waves)
+
+    def _owner_pending(self, client):
+        return any(owner is client for wave in self._async_waves.values()
+                   for owner in wave["owners"].values())
 
     def _refresh_route(self):
         if self.secondary is None or self.control is None:
@@ -105,7 +117,7 @@ class LocalInferencePool:
             if not self.route_slots:
                 self.route_credit = 0.0
                 self.overflow_fraction = 0.0
-                if self.secondary_keys:
+                if self.secondary_keys and not self._owner_pending(self.secondary):
                     for behavior in list(self.secondary_keys):
                         self.secondary.request("unregister", behavior)
                     self.secondary_keys.clear()
@@ -176,6 +188,8 @@ class LocalInferencePool:
         return selected
 
     def request(self, *message):
+        if self._async_waves:
+            raise RuntimeError("Synchronous inference/control requires drained action waves.")
         command = message[0]
         if command == "bind":
             result = self.primary.request(*message)
@@ -237,6 +251,11 @@ class LocalInferencePool:
         if now < self.retry_secondary.get(behavior, 0):
             return False
         if self.secondary_keys.get(behavior) != key:
+            # Control RPCs on this connection must not consume an outstanding
+            # asynchronous action reply. Until the borrower is idle, route
+            # an unbound snapshot to the dedicated owner instead.
+            if self._owner_pending(self.secondary):
+                return False
             attached = self.secondary.request(*registration)
             ready = (attached["status"] == "ready" and attached["key"] == key
                      if bound else bool(attached))
@@ -246,8 +265,74 @@ class LocalInferencePool:
             self.secondary_keys[behavior] = key
         return True
 
+    def submit_async(self, requests):
+        """Queue another exact-policy wave without waiting for earlier replies."""
+        if not 1<=len(requests)<=16 or self.pending_waves>=2:
+            raise RuntimeError("Invalid outstanding inference wave.")
+        requests = tuple(requests)
+        selected = set(self._overflow_indices(requests,0,len(requests)))
+        wave_id = self._async_next
+        self._async_next += 1
+        owners = {i:self.secondary if i in selected else self.primary
+                  for i in range(len(requests))}
+        self._async_waves[wave_id] = {"requests":requests,"owners":owners,
+                                     "started":time.monotonic()}
+        for client in (self.primary,self.secondary):
+            if client is None:
+                continue
+            cohorts = tuple((i,requests[i]) for i,owner in owners.items() if owner is client)
+            if cohorts:
+                client.submit("infer-async",wave_id,cohorts)
+        return wave_id
+
+    def poll_async(self, timeout=0.0):
+        """Return any ready cohort, including replies from different waves.
+
+        The rollout thread owns the sockets and retains the original decision
+        order. A refused borrower is reissued exactly once on the primary.
+        """
+        from multiprocessing.connection import wait
+        ready_results = []
+        deadline = time.monotonic()+max(0.0,timeout)
+        while self._async_waves:
+            now = time.monotonic()
+            if any(now-wave["started"]>120 for wave in self._async_waves.values()):
+                raise TimeoutError("Local GPU inference wave stalled.")
+            active = {client.connection:client for client in (self.primary,self.secondary)
+                      if client is not None and self._owner_pending(client)}
+            if not active:
+                raise RuntimeError("Outstanding inference wave has no owner.")
+            remaining = max(0.0,deadline-now) if not ready_results else 0.0
+            ready = wait(list(active),timeout=remaining)
+            if not ready:
+                break
+            for conn in ready:
+                client = active[conn]
+                wave_id,index,ok,output = client.receive()
+                wave = self._async_waves.get(wave_id)
+                if (wave is None or type(index) is not int
+                        or wave["owners"].get(index) is not client):
+                    raise RuntimeError("Invalid asynchronous inference reply.")
+                if not ok:
+                    raise RuntimeError("Local GPU inference: "+str(output))
+                if output is None:
+                    if client is not self.secondary:
+                        raise RuntimeError("Incomplete primary inference cohort.")
+                    request = wave["requests"][index]
+                    self.retry_secondary[request[0][1]] = time.monotonic()+0.05
+                    wave["owners"][index] = self.primary
+                    self.primary.submit("infer-async",wave_id,((index,request),))
+                    continue
+                del wave["owners"][index]
+                if not wave["owners"]:
+                    del self._async_waves[wave_id]
+                ready_results.append((wave_id,index,output))
+        return ready_results
+
     def iter_results(self, requests):
         """Stream ready cohorts independently, preserving exact request indices."""
+        if self._async_waves:
+            raise RuntimeError("Synchronous inference requires drained action waves.")
         from multiprocessing.connection import wait
 
         def exchange(assignments):
@@ -761,14 +846,48 @@ def run_local_inference_owner(directory: Path) -> int:
         def put(self,outcome):
             self.done.put((self.index,*outcome))
 
+    class AsyncReply:
+        def __init__(self, replies, wave_id, index):
+            self.replies,self.wave_id,self.index = replies,wave_id,index
+
+        def put(self, outcome):
+            self.replies.put((True,(self.wave_id,self.index,*outcome)))
+
     def serve(connection, owner):
+        # The socket reader never waits for a GPU result in asynchronous
+        # mode. A single writer serializes all reply frames, so a slow
+        # collector cannot stall the execution owner or other collectors.
+        replies = queue.Queue()
+        def send_replies():
+            try:
+                while True:
+                    reply = replies.get()
+                    if reply is None:
+                        return
+                    connection.send_bytes(pickle.dumps(reply,protocol=5))
+            except (EOFError,OSError):
+                connection.close()
+        writer = threading.Thread(target=send_replies,daemon=True,
+                                  name="bees-local-inference-replies")
+        writer.start()
         try:
             while True:
                 message = pickle.loads(connection.recv_bytes(wan.MAX_DECOMPRESSED_PAYLOAD_BYTES))
+                if message[0] == "infer-async":
+                    _,wave_id,cohorts = message
+                    if (type(wave_id) is not int or not isinstance(cohorts,tuple)
+                            or not 1<=len(cohorts)<=16
+                            or any(type(index) is not int for index,_ in cohorts)
+                            or len({index for index,_ in cohorts})!=len(cohorts)):
+                        replies.put((False,"Invalid asynchronous inference wave."))
+                        continue
+                    for index,cohort in cohorts:
+                        pending.put((owner,("infer",*cohort),AsyncReply(replies,wave_id,index)))
+                    continue
                 if message[0] == "infer-stream":
                     cohorts = message[1]
                     if not isinstance(cohorts,tuple) or not 1<=len(cohorts)<=16:
-                        connection.send_bytes(pickle.dumps((False,"Invalid inference stream size."),protocol=5))
+                        replies.put((False,"Invalid inference stream size."))
                         continue
                     done = queue.Queue()
                     for index,cohort in enumerate(cohorts):
@@ -776,7 +895,7 @@ def run_local_inference_owner(directory: Path) -> int:
                     for _ in cohorts:
                         # Send completed cohorts in readiness order rather
                         # than holding them behind an unrelated policy.
-                        connection.send_bytes(pickle.dumps((True,done.get()),protocol=5))
+                        replies.put((True,done.get()))
                     continue
                 if message[0] == "infer-many":
                     cohorts = message[1]
@@ -797,10 +916,11 @@ def run_local_inference_owner(directory: Path) -> int:
                                  (True,[value for _,value in outcomes]))
                 else:
                     reply = submit(owner, message)
-                connection.send_bytes(pickle.dumps(reply, protocol=5))
+                replies.put(reply)
         except (EOFError, OSError):
             pass
         finally:
+            replies.put(None)
             connection.close()
             submit(owner, ("disconnect",))
 
