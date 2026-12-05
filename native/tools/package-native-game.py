@@ -839,12 +839,12 @@ def create_manifest(
         })
     manifest = {
         "format": "bees-native-game-package",
-        "version": 1,
+        "version": 2,
         "training_runtime": include_training,
         "content": files,
         **({"dedicated_server": True} if dedicated_server else {}),
         **({"original_source": original_source} if original_source is not None else {}),
-        **({"steam_runtime": steam_runtime} if steam_runtime is not None else {}),
+        "steam_runtime": steam_runtime,
     }
     if audio_paths is not None:
         manifest["presentation_version"] = 2
@@ -1088,7 +1088,7 @@ def verify_native_package(directory: Path) -> dict:
     manifest = json.loads(receipt.read_text(encoding="utf-8"))
     if (not isinstance(manifest, dict) or
             manifest.get("format") != "bees-native-game-package" or
-            manifest.get("version") != 1 or
+            manifest.get("version") not in (1, 2) or
             not isinstance(manifest.get("content"), list)):
         raise ValueError("unsupported native game release manifest")
 
@@ -1149,6 +1149,12 @@ def verify_native_package(directory: Path) -> dict:
         headless if dedicated_server else None,
     )
     steam_runtime = manifest.get("steam_runtime")
+    if manifest["version"] == 2 and "steam_runtime" not in manifest:
+        raise ValueError("native release manifest is missing its Steam runtime declaration")
+    if manifest["version"] == 2 and target[1] == "x86_64" and steam_runtime is None:
+        raise ValueError("x64 native release is missing its bundled Steam runtime")
+    if manifest["version"] == 2 and target[1] != "x86_64" and steam_runtime is not None:
+        raise ValueError("native release declares a Steam runtime for an unsupported CPU")
     if steam_runtime is not None:
         expected_runtime = "steam_api64.dll" if target[0] == "windows" else "libsteam_api.so"
         if (target[1] != "x86_64" or steam_runtime != expected_runtime or
