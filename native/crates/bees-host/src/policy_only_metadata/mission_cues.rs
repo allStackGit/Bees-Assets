@@ -51,6 +51,7 @@ pub enum NativeMissionCue {
     BeenocularsDefeat,
     PlutoPushbackBriefing,
     PlutoPushbackBriefingSpeakerMask { speaker_mask: u8 },
+    PlutoPushbackCombatReady,
     PlutoPushbackVictory,
     PlutoPushbackDefeat,
     NeptunePressingForwardBriefing,
@@ -268,6 +269,7 @@ impl NativeMissionCue {
             (Self::BeenocularsVictory, CampaignCue::BeenocularsVictory) |
             (Self::BeenocularsDefeat, CampaignCue::BeenocularsDefeat) |
             (Self::PlutoPushbackBriefing, CampaignCue::PlutoPushbackBriefing { .. }) |
+            (Self::PlutoPushbackCombatReady, CampaignCue::PlutoPushbackCombatReady) |
             (Self::PlutoPushbackVictory, CampaignCue::PlutoPushbackVictory) |
             (Self::PlutoPushbackDefeat, CampaignCue::PlutoPushbackDefeat) |
             (Self::NeptunePressingForwardBriefing, CampaignCue::NeptunePressingForwardBriefing) |
@@ -415,6 +417,7 @@ impl NativeMissionCue {
             Some(CampaignDialogueSpec::PlutoPushback { .. }) =>
                 matches!(self, Self::PlutoPushbackBriefing |
                     Self::PlutoPushbackBriefingSpeakerMask { .. } |
+                    Self::PlutoPushbackCombatReady |
                     Self::PlutoPushbackVictory | Self::PlutoPushbackDefeat),
             Some(CampaignDialogueSpec::NeptuneSeizeMeans { .. }) =>
                 matches!(self, Self::NeptuneSeizeBriefing |

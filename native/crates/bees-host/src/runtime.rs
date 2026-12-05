@@ -67,6 +67,7 @@ pub enum NativePlayerInputOutcome {
     Chase(bees_gameplay::player_inputs::NativePlayerCommandCounts),
     Select(usize),
     PlutoFleetPractice,
+    PlutoPushbackCombatReady,
     RetreatActivated,
     Surrender,
 }
@@ -740,6 +741,29 @@ where
                     return Err(HostPlayerInputError::Gameplay(NativePlayerInputError::NotControllable));
                 }
                 Ok(Outcome::PlutoFleetPractice)
+            },
+            Input::PlutoPushbackCombatReady {
+                world_id, episode_revision, side, sequence,
+            } => {
+                let index = (0..self.simulation.world_count()).find(|&index|
+                    self.simulation.world(index).is_some_and(|world| world.id == *world_id)
+                ).ok_or(HostPlayerInputError::Gameplay(NativePlayerInputError::StaleWorld))?;
+                let world = self.simulation.world_mut(index).expect("located world");
+                if world.episode_revision() != *episode_revision {
+                    return Err(HostPlayerInputError::Gameplay(NativePlayerInputError::StaleWorld));
+                }
+                if world.is_failed() || world.state.events.is_failed() || world.state.events.completed() {
+                    return Err(HostPlayerInputError::Gameplay(NativePlayerInputError::InactiveWorld));
+                }
+                let state = &mut world.state;
+                if state.metadata.player_viewer_side() != Some(*side) ||
+                    !state.campaign_dialogue.as_mut().is_some_and(|dialogue|
+                        dialogue.player_side() == *side &&
+                            dialogue.set_pluto_pushback_combat_ready(*sequence))
+                {
+                    return Err(HostPlayerInputError::Gameplay(NativePlayerInputError::NotControllable));
+                }
+                Ok(Outcome::PlutoPushbackCombatReady)
             },
             Input::ActivateRetreat { world_id, episode_revision, side } => {
                 let index = (0..self.simulation.world_count()).find(|&index|

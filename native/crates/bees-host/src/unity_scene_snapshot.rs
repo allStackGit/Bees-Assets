@@ -2182,6 +2182,64 @@ impl NativePhysicalScene {
         mask
     }
 
+    /// Pluto III stages its real Bee SavedSquads after the introduction,
+    /// entering from AIStartingPosition + (100,0). Empty fleets remain a
+    /// valid story outcome, but cannot conceal a living opening Bee hull.
+    fn pluto_pushback_wave_is_authored(
+        &self, player_side: i32,
+        waves: &[crate::reinforcements::NativeReinforcementPlan],
+    ) -> bool {
+        use crate::reinforcements::NativeReinforcementActivation::OnCampaignCue;
+        use crate::policy_only_metadata::NativeMissionCue;
+        if waves.len() != 1 { return false; }
+        let wave = &waves[0];
+        if wave.activation != OnCampaignCue(NativeMissionCue::PlutoPushbackCombatReady) ||
+            wave.squad_item_ids.len() > 5
+        {
+            return false;
+        }
+        let enemy_side = 3 - player_side;
+        let Some(home) = self.starting_positions
+            .as_ref().map(|homes| homes[(enemy_side - 1) as usize])
+        else { return false };
+        if !wave.spawn.is_some_and(|spawn|
+            spawn.unity_equal(home + Vec2::new(100.0, 0.0))) ||
+            !wave.entry.is_some_and(|entry| entry.unity_equal(home))
+        {
+            return false;
+        }
+        if wave.squad_item_ids.is_empty() {
+            return !self.entities.iter().any(|entity| matches!(entity,
+                NativeAuthoredEntity::Ship(ship)
+                    if ship.side == enemy_side && !ship.vitals.is_dead()
+            ));
+        }
+        let by_squad = self.source_squads.iter()
+            .map(|squad| (squad.item_id, squad)).collect::<HashMap<_, _>>();
+        let by_ship = self.entities.iter().filter_map(|entity| match entity {
+            NativeAuthoredEntity::Ship(ship) => Some((ship.entity_id, ship)),
+            _ => None,
+        }).collect::<HashMap<_, _>>();
+        let Some(actual) = authored_reinforcement_types(
+            wave, enemy_side, &by_squad, &by_ship,
+        ) else { return false };
+        if !authored_type_sequence_matches(&actual, &[14, 15, 15, 21, 21], false) {
+            return false;
+        }
+        let mut deferred_ships = HashSet::new();
+        for id in &wave.squad_item_ids {
+            let Some(squad) = by_squad.get(id) else { return false };
+            deferred_ships.extend(squad.members.iter().copied());
+        }
+        let living_bees = self.entities.iter().filter_map(|entity| match entity {
+            NativeAuthoredEntity::Ship(ship)
+                if ship.side == enemy_side && !ship.vitals.is_dead() =>
+                    Some(ship.entity_id),
+            _ => None,
+        }).collect::<HashSet<_>>();
+        deferred_ships == living_bees
+    }
+
     /// Pluto II starts with four real player squads (two single Scouts,
     /// two pairs of Gunships) but only the first Scout accepts orders.
     /// The first authentic player selection releases the original squad
@@ -5124,15 +5182,9 @@ impl NativePhysicalScene {
             Some(CampaignDialogueSpec::PlutoPushback { player_side, speaker_mask })
                 if player_side != human_side ||
                     speaker_mask != self.pluto_officer_speaker_mask(player_side) ||
-                    self.activate_hivemind != Some(true) ||
-                    // Source Pluto III's introduction completes before
-                    // the one authentic Bee reinforcement deployment.
-                    // This native snapshot begins AFTER that introduction,
-                    // with the actual physical enemy roster already bound
-                    // to HiveMind, not a second scripted imitation.
-                    !setup.reinforcements.is_empty() ||
-                    !self.source_squads.iter().any(|squad|
-                        squad.side == bee_side && !squad.members.is_empty()) ||
+                    self.activate_hivemind != Some(false) ||
+                    !self.pluto_pushback_wave_is_authored(player_side,
+                        &setup.reinforcements) ||
                     self.source_squads.iter().any(|squad|
                         squad.side == bee_side && !squad.members.is_empty() &&
                         !squad.hivemind.is_some_and(|source|

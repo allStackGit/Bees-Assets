@@ -199,6 +199,7 @@ pub enum CampaignCue {
     BeenocularsVictory,
     BeenocularsDefeat,
     PlutoPushbackBriefing { speaker_mask: u8 },
+    PlutoPushbackCombatReady,
     PlutoPushbackVictory,
     PlutoPushbackDefeat,
     NeptunePressingForwardBriefing,
@@ -315,7 +316,11 @@ enum DialogueMode {
     },
     Minesweeper { tracked_tank: Option<i64> },
     Beenoculars { under_heavy_fire: bool, next_milestone: usize },
-    PlutoPushback { speaker_mask: u8 },
+    PlutoPushback {
+        speaker_mask: u8,
+        #[serde(default)]
+        combat_released: bool,
+    },
     NeptunePressingForward {
         has_factory: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -465,7 +470,7 @@ impl CampaignDialogue {
                 CampaignCue::BeenocularsBriefing { under_heavy_fire },
             ),
             CampaignDialogueSpec::PlutoPushback { speaker_mask, .. } => (
-                DialogueMode::PlutoPushback { speaker_mask },
+                DialogueMode::PlutoPushback { speaker_mask, combat_released: false },
                 CampaignCue::PlutoPushbackBriefing { speaker_mask },
             ),
             CampaignDialogueSpec::NeptunePressingForward {
@@ -595,8 +600,8 @@ impl CampaignDialogue {
             (DialogueMode::Beenoculars { under_heavy_fire: saved, .. },
                 DialogueMode::Beenoculars { under_heavy_fire: authored, .. }) =>
                 saved == authored,
-            (DialogueMode::PlutoPushback { speaker_mask: saved },
-                DialogueMode::PlutoPushback { speaker_mask: authored }) =>
+            (DialogueMode::PlutoPushback { speaker_mask: saved, .. },
+                DialogueMode::PlutoPushback { speaker_mask: authored, .. }) =>
                 saved == authored,
             (DialogueMode::NeptunePressingForward {
                 has_factory: saved, has_factory_reserve: saved_reserve,
@@ -842,12 +847,15 @@ impl CampaignDialogue {
                 CampaignCue::BeenocularsVictory | CampaignCue::BeenocularsDefeat) =>
                 *next_milestone <= UploadMilestone::ORDERED.len() &&
                 usize::from(sequence) == *next_milestone + 1,
-            (DialogueMode::PlutoPushback { speaker_mask: authored },
+            (DialogueMode::PlutoPushback { speaker_mask: authored, combat_released: false },
                 CampaignCue::PlutoPushbackBriefing { speaker_mask }) =>
                 sequence == 0 && *authored == speaker_mask && speaker_mask <= 0b1111,
-            (DialogueMode::PlutoPushback { speaker_mask },
+            (DialogueMode::PlutoPushback { speaker_mask: authored, combat_released: true },
+                CampaignCue::PlutoPushbackCombatReady) =>
+                sequence == 1 && *authored <= 0b1111,
+            (DialogueMode::PlutoPushback { speaker_mask, combat_released: true },
                 CampaignCue::PlutoPushbackVictory | CampaignCue::PlutoPushbackDefeat) =>
-                sequence == 1 && *speaker_mask <= 0b1111,
+                sequence == 2 && *speaker_mask <= 0b1111,
             (DialogueMode::NeptuneProduction {
                 waves_reported: 0, retreat_reported: false,
             }, CampaignCue::NeptuneProductionBriefing) => sequence == 0,
@@ -1089,6 +1097,21 @@ impl CampaignDialogue {
             return true;
         }
         false
+    }
+
+    /// Source Pluto III releases its Bee fleet after the final introduction
+    /// line. The campaign owner sends this versioned one-shot transition;
+    /// the normal reinforcement event then admits the physical source hulls.
+    pub fn set_pluto_pushback_combat_ready(&mut self, sequence: u32) -> bool {
+        if self.sequence != sequence || self.cue != CampaignCue::PlutoPushbackBriefing {
+            return false;
+        }
+        let DialogueMode::PlutoPushback { combat_released, .. } = &mut self.mode
+            else { return false };
+        if *combat_released { return false; }
+        *combat_released = true;
+        self.set_cue(CampaignCue::PlutoPushbackCombatReady);
+        true
     }
 
     pub fn pluto_reinforcements_progress(&self) -> Option<(bool, bool)> {

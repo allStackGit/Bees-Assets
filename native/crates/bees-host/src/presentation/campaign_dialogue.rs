@@ -289,6 +289,7 @@ pub(crate) fn lines(cue: CampaignCue) -> &'static [(&'static str, &'static str)]
         // this battle's gated dialogue starts at source index 1.
         // victory 13..22, defeat 22..31. Source one-second pauses
         // remain empty, non-speaking dialogue lines.
+        CampaignCue::PlutoPushbackCombatReady => &[],
         CampaignCue::PlutoPushbackBriefing { .. } => &[
             ("Samuel", "Alright, commander, we have all of our Lieutenants online. They’ll be giving orders for each of your vessels as you direct the entire fleet."),
             ("Oviya", "I'm Oviya, your scout lieutenant. Use the scout to… well, scout the battlefield. They get around fast, so as long as you keep giving orders they probably won't get hit by enemy fire. They don’t have any guns, though, so please don’t leave them out to dry when they can’t fight back."),

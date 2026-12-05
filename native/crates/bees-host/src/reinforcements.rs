@@ -844,7 +844,10 @@ impl<A> NativeAuthoredLevel<NativePolicyOnlyMetadata, A> {
                         NativeMissionCue::PlutoGunshipBriefingComplete)) |
                 (Some(CampaignDialogueSpec::PlutoReinforcements { .. }),
                     NativeReinforcementActivation::OnCampaignCue(
-                        NativeMissionCue::PlutoReinforcementsCombatReady)) => true,
+                        NativeMissionCue::PlutoReinforcementsCombatReady)) |
+                (Some(CampaignDialogueSpec::PlutoPushback { .. }),
+                    NativeReinforcementActivation::OnCampaignCue(
+                        NativeMissionCue::PlutoPushbackCombatReady)) => true,
                 _ => false,
             };
             if (plan.squad_item_ids.is_empty() &&

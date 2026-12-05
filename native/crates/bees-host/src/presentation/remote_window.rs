@@ -1946,6 +1946,7 @@ impl PeerClient {
         // outcome. The LAN window must obey the same presentation rule.
         // End is still allowed to release a live held-fire gesture.
         if self.input_suppressed && action["kind"] != "pluto_fleet_practice" &&
+            action["kind"] != "pluto_pushback_combat_ready" &&
             !(action["kind"]=="held_fire" && action["input"]["action"]=="End") &&
             !(action["kind"]=="surrender" &&
                 self.state.as_ref().is_some_and(|state|
@@ -5094,6 +5095,7 @@ pub fn connect_remote_with_trust(
         let mut dialogue_skip_key=false;
         let mut level_intro_visible = false;
         let mut fleet_practice_input = None;
+        let mut pushback_ready_input = None;
         let finale_focus = peer.state.as_ref().and_then(|state|
             point_from_wire(&state["campaign_dialogue"]["finale_focus"]));
         if let Some(state)=peer.state.as_ref() {
@@ -5173,6 +5175,17 @@ pub fn connect_remote_with_trust(
                 dialogue_line = super::campaign_dialogue::fleet_practice_cursor(
                     practice, skip_tooltips(dialogue_line),
                 );
+                if matches!(authored_cue, Some(CampaignCue::PlutoPushbackBriefing { .. })) &&
+                    prior_line < count && dialogue_line >= count
+                {
+                    if let Some((world, revision, sequence)) = dialogue_key {
+                        pushback_ready_input = Some(json!({
+                            "kind": "pluto_pushback_combat_ready",
+                            "input": {"world_id": world, "episode_revision": revision,
+                                "side": expected_side, "sequence": sequence},
+                        }));
+                    }
+                }
                 let pause = authored_cue.and_then(|cue|
                     super::campaign_dialogue::pause_seconds(cue, dialogue_line));
                 if let (Some(key),Some(seconds))=(dialogue_key,pause) {
@@ -5353,6 +5366,11 @@ pub fn connect_remote_with_trust(
         if !terminal && !lobby_waiting && !reconnect_waiting && !menu_action_consumed &&
             peer.authenticated && peer.connected && !peer.spectator && peer.fleet_practice_pending.is_none()
         {
+            if let Some(action) = pushback_ready_input {
+                if let Err(error) = peer.send_action(action, "Combat release requested".into()) {
+                    peer.notice = error.to_string();
+                }
+            }
             if let Some((phase, action)) = fleet_practice_input {
                 let request = peer.next_request;
                 match peer.send_action(action, "Fleet practice transition requested".into()) {

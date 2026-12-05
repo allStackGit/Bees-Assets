@@ -1578,6 +1578,20 @@ impl NativeClient {
                         skip_disabled_tooltip_lines(cue, self.dialogue_line + 1, show_tooltips);
                 }
             }
+            if fleet_practice_input.is_none() && !self.playback &&
+                accepts_dialogue_keys && view.terminal_result.is_none() &&
+                cue == bees_gameplay::campaign_dialogue::CampaignCue::PlutoPushbackBriefing &&
+                prior_line < count && self.dialogue_line >= count
+            {
+                if let Some(side) = view.campaign_dialogue_side {
+                    fleet_practice_input = Some(NativePlayerInput::PlutoPushbackCombatReady {
+                        world_id: view.world_id,
+                        episode_revision: view.episode_revision,
+                        side,
+                        sequence,
+                    });
+                }
+            }
             if let Some(seconds) =
                 crate::presentation::campaign_dialogue::pause_seconds(cue,self.dialogue_line)
             {

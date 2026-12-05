@@ -1382,6 +1382,10 @@ impl NativeLevelRewardMetadata for NativePolicyOnlyMetadata {
             // Original Stage.ActivateHiveMind becomes true only as the
             // real deferred Honeybee/Hornet squads enter combat.
             self.hivemind_active = Some(true);
+        } else if cue == bees_gameplay::campaign_dialogue::CampaignCue::PlutoPushbackCombatReady {
+            // Pluto III enables the HiveMind only after its introductory
+            // dialogue and the source Bee reinforcement wave has arrived.
+            self.hivemind_active = Some(true);
         }
     }
 

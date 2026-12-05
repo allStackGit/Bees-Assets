@@ -2134,6 +2134,7 @@ fn apply_player_input(host: &mut RolloutHost, action: NativePlayerInput)
                 NativePlayerInput::Chase(_) => "Squad cannot change Chase",
                 NativePlayerInput::Select(_) => "Selection has no controllable squads",
                 NativePlayerInput::PlutoFleetPractice { .. } => "Fleet practice transition is unavailable",
+                NativePlayerInput::PlutoPushbackCombatReady { .. } => "Campaign combat transition is unavailable",
                 NativePlayerInput::ActivateRetreat { .. } =>
                     "Campaign retreat corridor is not available",
                 NativePlayerInput::Surrender { .. } => "Surrender is not available",
@@ -2155,6 +2156,7 @@ fn apply_player_input(host: &mut RolloutHost, action: NativePlayerInput)
             message != "No selected weapons accepted held fire",
         // Clearing a selection is also a valid non-command user input.
         Outcome::Select(_) | Outcome::PlutoFleetPractice |
+        Outcome::PlutoPushbackCombatReady |
         Outcome::RetreatActivated | Outcome::Surrender => true,
     };
     let feedback = match (action, outcome) {
@@ -2165,6 +2167,8 @@ fn apply_player_input(host: &mut RolloutHost, action: NativePlayerInput)
                 "Fleet practice complete"
             }
         }
+        (NativePlayerInput::PlutoPushbackCombatReady { .. },
+            Outcome::PlutoPushbackCombatReady) => "Combat released",
         (NativePlayerInput::Surrender { .. }, Outcome::Surrender) => "Surrender accepted",
         (NativePlayerInput::ActivateRetreat { .. }, Outcome::RetreatActivated) =>
             "Retreat corridor opened; withdraw surviving ships",
@@ -2260,6 +2264,12 @@ fn remote_side_owns_input(host: &RolloutHost, action: &NativePlayerInput, side: 
             return *claimed == side && world.state.campaign_dialogue.as_ref().is_some_and(|dialogue|
                 dialogue.player_side() == side && dialogue.current().0 == *sequence &&
                 dialogue.pluto_fleet_practice().is_some());
+        }
+        NativePlayerInput::PlutoPushbackCombatReady { side: claimed, sequence, .. } => {
+            return *claimed == side && world.state.campaign_dialogue.as_ref().is_some_and(|dialogue|
+                dialogue.player_side() == side && dialogue.current().0 == *sequence &&
+                matches!(dialogue.current().1,
+                    bees_gameplay::campaign_dialogue::CampaignCue::PlutoPushbackBriefing { .. }));
         }
         NativePlayerInput::ActivateRetreat { side: claimed, .. } |
         NativePlayerInput::Surrender { side: claimed, .. } => {
@@ -16930,11 +16940,14 @@ fn run_battle(
                 // A story briefing blocks physical orders from both player
                 // sides until its authored viewer releases the real Level.
                 // End still frees an existing peer-owned held-fire gesture.
-                let practice_transition = matches!(&order.action, NativePlayerInput::PlutoFleetPractice { .. });
-                let opens_practice = matches!(&order.action, NativePlayerInput::PlutoFleetPractice {
-                    phase: bees_gameplay::campaign_dialogue::PlutoFleetPractice::Active, ..
-                });
-                if ((remote_briefing_waiting && !opens_practice) ||
+                let campaign_transition = matches!(&order.action,
+                    NativePlayerInput::PlutoFleetPractice { .. } |
+                    NativePlayerInput::PlutoPushbackCombatReady { .. });
+                let opens_briefing = matches!(&order.action,
+                    NativePlayerInput::PlutoFleetPractice {
+                        phase: bees_gameplay::campaign_dialogue::PlutoFleetPractice::Active, ..
+                    } | NativePlayerInput::PlutoPushbackCombatReady { .. });
+                if ((remote_briefing_waiting && !opens_briefing) ||
                     remote_lobby_waiting || remote_reconnect_waiting) &&
                     !matches!(&order.action, NativePlayerInput::HeldFire(input)
                         if matches!(input.action,
@@ -17014,7 +17027,7 @@ fn run_battle(
                 }
                 match apply_remote_side_input(&mut host, order.action, order.side) {
                     Ok(feedback) if feedback.accepted => {
-                        if practice_transition {
+                        if campaign_transition {
                             let battle_view = host.render_world(0).expect("remote presentation Level");
                             remote_briefing_waiting = remote.as_mut().expect("remote listener")
                                 .campaign_briefing_waiting(&battle_view);
