@@ -1523,6 +1523,9 @@ internal static class NativePhysicalSceneExporter
             queen.NextWaveSequence < queen.ActiveWaveExportState.Count ||
             queen.MinionSquadsCount != queen.MinionSquadWaveIdentities.Count ||
             queen.MinionsSpawned < 0 || queen.MaxConcurrentWaves < 0 ||
+            queen.MaxConcurrentWaves < queen.ActiveWaveExportState.Count ||
+            queen.ActiveWaveExportState.Select(wave => wave.sequence).Distinct().Count() !=
+                queen.ActiveWaveExportState.Count ||
             queen.ActiveWaveExportState.Any(wave =>
                 wave.sequence <= 0 || wave.sequence > queen.NextWaveSequence ||
                 wave.next_minion_index < 0 || wave.next_minion_index >= queen.MinionCount ||
