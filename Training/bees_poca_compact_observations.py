@@ -628,55 +628,69 @@ class PreparedObservationChunks:
                 selections.append((chunk,rows))
 
         width = self.chunks[0]["pool"].width
-        counts = np.concatenate([np.diff(self.chunks[i]["pool"].offsets)[rows]
-                                 for i,rows in selections])
-        offsets = np.empty(len(counts)+1,dtype=np.int64)
+        def prefix(rows):
+            # Selections are ordered and contain no duplicate row IDs.
+            return bool(len(rows) and rows[0] == 0 and rows[-1] == len(rows)-1)
+
+        # Assemble final row offsets directly, without first concatenating
+        # a second count array or gathering the focal prefixes by index.
+        offsets = np.empty(next_row+1,dtype=np.int64)
         offsets[0] = 0
-        np.cumsum(counts,out=offsets[1:])
+        row_cursor = 0
+        for i,rows in selections:
+            source = self.chunks[i]["pool"].offsets
+            end = row_cursor+len(rows)
+            if prefix(rows):
+                offsets[row_cursor+1:end+1] = source[1:len(rows)+1]+offsets[row_cursor]
+            else:
+                counts = source[rows+1]-source[rows]
+                np.cumsum(counts,out=offsets[row_cursor+1:end+1])
+                offsets[row_cursor+1:end+1] += offsets[row_cursor]
+            row_cursor = end
         positions = np.empty(int(offsets[-1]),dtype=np.uint16)
         values = np.empty((len(positions)+1,BLOCK),dtype=np.float32)
         values[-1].fill(0)
-        presence_parts = {name:[] for name in self.chunks[0]["presence"]}
-        cursor = 0
+        limits = {name:max(part["limits"][name] for part in self.chunks)
+                  for name in self.chunks[0]["limits"]}
+        # Allocate exactly the final slot prefixes. Previously every chunk
+        # contributed a full-width gathered mask before a second wide
+        # concatenation and a final narrow contiguous copy.
+        presence = {name:np.empty((next_row,limits.get(name,mask.shape[1])),dtype=mask.dtype)
+                    for name,mask in self.chunks[0]["presence"].items()}
+        weapon_ids = {}
+        if self.weapon_keys is not None:
+            weapon_ids = {name:np.empty((next_row,limits.get(name,ids.shape[1])),dtype=ids.dtype)
+                          for name,ids in self.chunks[0]["weapon_ids"].items()}
+        cursor = row_cursor = 0
         for i,rows in selections:
             part = self.chunks[i]
             pool = part["pool"]
             # Focal prefixes are contiguous by construction. Copy their
             # compact blocks directly instead of creating gather indices and
             # a second temporary copy of most of the packed payload.
-            if len(rows) and rows[0]==0 and rows[-1]==len(rows)-1:
+            if prefix(rows):
+                row_selection = slice(0,len(rows))
                 selected = slice(0,int(pool.offsets[len(rows)]))
                 blocks = selected.stop
             else:
+                row_selection = rows
                 _,_,selected = pool._selection(rows)
                 blocks = len(selected)
             end = cursor+blocks
             positions[cursor:end] = pool.positions[selected]
             values[cursor:end] = pool.values.numpy()[selected]
             cursor = end
-            for name,mask in part["presence"].items():
-                presence_parts[name].append(mask[rows])
-        presence = {name:np.concatenate(parts,axis=0) for name,parts in presence_parts.items()}
+            row_end = row_cursor+len(rows)
+            for name,dest in presence.items():
+                dest[row_cursor:row_end] = part["presence"][name][row_selection,:dest.shape[1]]
+            for name,dest in weapon_ids.items():
+                dest[row_cursor:row_end] = part["weapon_ids"][name][row_selection,:dest.shape[1]]
+            row_cursor = row_end
         pool = CompactObservationPool(width,offsets,positions,torch.from_numpy(values))
-
-        limits = {name:max(part["limits"][name] for part in self.chunks)
-                  for name in self.chunks[0]["limits"]}
-        for name in presence:
-            if name in limits:
-                presence[name] = np.ascontiguousarray(presence[name][:,:limits[name]])
         pool.prepare_feature_counts(presence)
 
         if self.weapon_keys is not None:
             from bees_mlagents_structured_policy import ENTITY_WEAPON_COUNT
-            weapon_ids = {}
-            for name in self.chunks[0]["weapon_ids"]:
-                parts = []
-                for i,rows in selections:
-                    ids = self.chunks[i]["weapon_ids"][name][rows]
-                    if name in limits:
-                        ids = ids[:,:limits[name]]
-                    parts.append(ids)
-                weapon_ids[name] = np.concatenate(parts,axis=0)
             active = np.asarray(self.weapon_active,dtype=np.bool_).reshape(-1,ENTITY_WEAPON_COUNT)
             pool.weapon_index = WeaponSetIndex(weapon_ids,active)
 
@@ -741,7 +755,13 @@ def rebase_completed_observation_rows(buffer, pool, row_maps):
             continue
         field = buffer[key]
         for i,row in enumerate(field):
-            field[i] = [rebase(value) for value in row] if grouped else rebase(row)
+            if grouped:
+                # Duel curricula have no teammate observations. Do not
+                # allocate a replacement empty list for every sample.
+                if row:
+                    field[i] = [rebase(value) for value in row]
+            else:
+                field[i] = rebase(row)
 
 
 class WeaponSetIndex:
