@@ -199,6 +199,8 @@ pub enum ShipShape {
     Box { offset: Vec2, half_extents: Vec2 },
 }
 
+const MAX_SHAPE_VERTICES: usize = 8192;
+
 impl From<Arc<[Vec2]>> for ShipShape {
     fn from(hull: Arc<[Vec2]>) -> Self {
         Self::Polygon(hull)
@@ -270,10 +272,16 @@ impl ShipShape {
     fn valid(&self) -> bool {
         match self {
             Self::Polygon(vertices) => {
-                vertices.len() >= 3 && vertices.iter().all(|vertex| vertex.is_finite())
+                (3..=MAX_SHAPE_VERTICES).contains(&vertices.len()) &&
+                    vertices.iter().all(|vertex| vertex.is_finite())
             }
-            Self::CompoundPolygon(paths) => !paths.is_empty() && paths.iter().all(|path|
-                path.len() >= 3 && path.iter().all(|vertex| vertex.is_finite())),
+            Self::CompoundPolygon(paths) => {
+                let vertex_count = paths.iter().try_fold(0usize, |count, path|
+                    count.checked_add(path.len()));
+                !paths.is_empty() && vertex_count.is_some_and(|count|
+                    count <= MAX_SHAPE_VERTICES) && paths.iter().all(|path|
+                    path.len() >= 3 && path.iter().all(|vertex| vertex.is_finite()))
+            }
             Self::Circle { offset, radius } => {
                 offset.is_finite() && radius.is_finite() && *radius >= 0.0
             }
