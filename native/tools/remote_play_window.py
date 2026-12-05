@@ -893,7 +893,7 @@ class RemoteBattleWindow:
         collider = override if override is not None else obj.get("collider") or {}
         kind = collider.get("kind")
         scale, cx, cy = self.transform()
-        if kind in ("circle", "box", "polygon"):
+        if kind in ("circle", "box", "polygon", "compound_polygon"):
             angle = math.radians(obj["rotation"])
             sn, cs = math.sin(angle), math.cos(angle)
 
@@ -911,8 +911,24 @@ class RemoteBattleWindow:
                 hx, hy = collider["half_extents"]
                 vertices = ((ox-hx, oy-hy), (ox+hx, oy-hy),
                             (ox+hx, oy+hy), (ox-hx, oy+hy))
-            else:
+            elif kind == "polygon":
                 vertices = collider["vertices"]
+            else:
+                paths = collider.get("paths")
+                if not isinstance(paths, list) or not paths:
+                    paths = []
+                projected = []
+                for vertices in paths:
+                    if not isinstance(vertices, list) or len(vertices) < 3:
+                        projected = []
+                        break
+                    points = []
+                    for px, py in vertices:
+                        points.extend(project(px, py))
+                    projected.append(points)
+                if projected:
+                    return "compound_polygon", projected
+                vertices = []
             if len(vertices) >= 3:
                 points = []
                 for px, py in vertices:
@@ -956,6 +972,11 @@ class RemoteBattleWindow:
             return points
         if shape == "polygon":
             return min(points[::2]), min(points[1::2]), max(points[::2]), max(points[1::2])
+        if shape == "compound_polygon":
+            xs = [path[::2] for path in points]
+            ys = [path[1::2] for path in points]
+            return (min(min(axis) for axis in xs), min(min(axis) for axis in ys),
+                    max(max(axis) for axis in xs), max(max(axis) for axis in ys))
         x, y = points
         return x-4, y-4, x+4, y+4
 
@@ -967,6 +988,9 @@ class RemoteBattleWindow:
         if shape == "oval":
             ax, ay, bx, by = points
             return max(0.0, math.hypot(x-(ax+bx)/2, y-(ay+by)/2) - (bx-ax)/2)
+        if shape == "compound_polygon":
+            return min(RemoteBattleWindow.obstacle_distance("polygon", path, x, y)
+                       for path in points)
         if shape == "bounds":
             ax, ay, bx, by = points
             vertices = ((ax, ay), (bx, ay), (bx, by), (ax, by))
@@ -997,6 +1021,9 @@ class RemoteBattleWindow:
             return False
         if shape in ("bounds", "point"):
             return True
+        if shape == "compound_polygon":
+            return any(cls.collider_overlaps_selection("polygon", path, rect)
+                       for path in points)
         if shape == "oval":
             # Rotated source circles remain circles. The generalized
             # ellipse form also works for rectangular display scaling.
@@ -1813,9 +1840,12 @@ class RemoteBattleWindow:
                 obstacles_drawn += 1
             shape, points = self.obstacle_screen_shape(obj)
             color = MINERAL if obj["mining"] else NEUTRAL
-            if shape == "polygon":
-                self.canvas.create_polygon(*points, outline=color, fill="", width=2)
-                xs, ys = points[::2], points[1::2]
+            if shape in ("polygon", "compound_polygon"):
+                paths = points if shape == "compound_polygon" else [points]
+                for path in paths:
+                    self.canvas.create_polygon(*path, outline=color, fill="", width=2)
+                xs = [value for path in paths for value in path[::2]]
+                ys = [value for path in paths for value in path[1::2]]
                 extent = (min(xs), min(ys), max(xs), max(ys))
             elif shape == "oval":
                 self.canvas.create_oval(*points, outline=color, width=2)
@@ -1896,10 +1926,12 @@ class RemoteBattleWindow:
             color = ("#f0a365" if exploding else
                      "#f6ca8a" if projectile_type in (5, 12) else
                      "#ffe4a2")
-            if shape == "polygon":
-                self.canvas.create_polygon(*points,
-                                           fill="" if exploding else color,
-                                           outline=color)
+            if shape in ("polygon", "compound_polygon"):
+                paths = points if shape == "compound_polygon" else [points]
+                for path in paths:
+                    self.canvas.create_polygon(*path,
+                                               fill="" if exploding else color,
+                                               outline=color)
             elif shape == "oval":
                 # Subpixel bullets remain perceptible at battle-map zoom.
                 cx, cy = (left+right)*0.5, (top+bottom)*0.5
@@ -1998,8 +2030,10 @@ class RemoteBattleWindow:
                            else OUTLINE)
             outline = squad_color if ship["owned"] else color
             left, top, right, bottom = self.collider_screen_bounds(shape, points)
-            if shape == "polygon":
-                self.canvas.create_polygon(*points, fill=color, outline=outline)
+            if shape in ("polygon", "compound_polygon"):
+                paths = points if shape == "compound_polygon" else [points]
+                for path in paths:
+                    self.canvas.create_polygon(*path, fill=color, outline=outline)
             elif shape == "oval":
                 self.canvas.create_oval(*points, fill=color, outline=outline)
             elif shape == "bounds":
@@ -2009,8 +2043,10 @@ class RemoteBattleWindow:
                 self.canvas.create_oval(px-4, py-4, px+4, py+4,
                                         fill=color, outline=outline)
             if ship["id"] in selected_ship_ids:
-                if shape == "polygon":
-                    self.canvas.create_polygon(*points, fill="", outline="#ffffff", width=2)
+                if shape in ("polygon", "compound_polygon"):
+                    paths = points if shape == "compound_polygon" else [points]
+                    for path in paths:
+                        self.canvas.create_polygon(*path, fill="", outline="#ffffff", width=2)
                 elif shape == "oval":
                     self.canvas.create_oval(*points, outline="#ffffff", width=2)
                 elif shape == "bounds":
