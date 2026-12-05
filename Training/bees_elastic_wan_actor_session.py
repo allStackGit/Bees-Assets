@@ -232,6 +232,8 @@ class ElasticActorSession(worker.ActorSession):
             "actor_count": 1,
             "env_count": int(self._registered_env_count),
             "local_env_count": int(self.env_count),
+            "arenas_per_process": int(self.arenas_per_process),
+            "active_arenas": int(self.env_count*self.arenas_per_process),
             "resize_in_progress": bool(self._pending_scale_up is not None or
                 self._pending_retirement is not None or self._downscale_registration_pending),
         }
