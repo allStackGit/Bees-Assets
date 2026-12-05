@@ -21,6 +21,7 @@ use bees_sim::asteroid_assets::CollisionAsteroidCatalog;
 use bees_sim::box_obstacle_assets::BoxObstacleCatalog;
 use bees_sim::collision::{Aabb, Pose};
 use bees_sim::geometry::Vec2;
+use bees_sim::simulation::DotNetRandom;
 use bees_sim::ship_assets::ShipAssetCatalog;
 use serde_json::{json, Value};
 
@@ -2191,6 +2192,24 @@ fn place_free_carrier_child(
 /// gameplay RNG: once authored, the immutable scene contains every exact
 /// collider, so local clients, dedicated hosts, replay and native PPO
 /// execute identical physical geometry on Linux and Windows.
+fn original_obstacle_coordinate(
+    rng: &mut DotNetRandom, max_distance: Vec2, half_size: f32,
+) -> Vec2 {
+    let mut point = Vec2::ZERO;
+    for _ in 0..35 {
+        let x = (rng.next_double() as f32 * max_distance.x) *
+            if rng.next(2) > 0 { 1.0 } else { -1.0 };
+        let y = (rng.next_double() as f32 * max_distance.y) *
+            if rng.next(2) > 0 { 1.0 } else { -1.0 };
+        point = Vec2::new(x, y);
+        if point != Vec2::ZERO && point.x > -half_size && point.x < half_size &&
+            point.y > -half_size && point.y < half_size {
+            break;
+        }
+    }
+    point
+}
+
 fn original_random_cover(size: u32)
     -> Result<Vec<NativePlacedStaticBox>, Box<dyn Error>>
 {
@@ -2199,39 +2218,34 @@ fn original_random_cover(size: u32)
             "original random cover requires a native arena at least 512 units wide",
         ).into());
     }
-    let mut entropy=[0_u8; 8];
+    let mut entropy=[0_u8; 4];
     getrandom::getrandom(&mut entropy).map_err(|_|
         invalid("random obstacle authoring requires OS entropy"))?;
-    let mut rng=u64::from_le_bytes(entropy);
-    if rng==0 {rng=0x9e37_79b9_7f4a_7c15;}
+    let mut rng=DotNetRandom::new(i32::from_le_bytes(entropy));
     // Only offline setup draws from this stream. The actual World's RNG,
     // projectile damage, reinforcement schedule and learner are unaffected.
-    let mut draw=|exclusive:u64| -> u64 {
-        rng^=rng<<13;
-        rng^=rng>>7;
-        rng^=rng<<17;
-        rng%exclusive
-    };
-    let count=1+draw(10);
+    let count=1+rng.next(10);
     let mut result=Vec::with_capacity(count as usize);
+    let half_size = size as f32 * 0.5;
     for index in 0..count {
-        let wide=draw(2)==0;
+        let wide=rng.next(2)==0;
         let (width,height)=if wide {
-            (20+draw(150),20+draw(50))
-        } else {(20+draw(50),20+draw(150))};
+            (20+rng.next(150),20+rng.next(50))
+        } else {(20+rng.next(50),20+rng.next(150))};
         // Unity subtracts half of the obstacle's Y scale from the original
         // MaxY-150 spawn distance before choosing its random coordinate.
-        let margin=size as f32*0.5-150.0;
-        let x_span=margin;
-        let y_span=(margin-height as f32*0.5).max(0.0);
-        let fx=draw(1_000_000) as f32/1_000_000.0*2.0-1.0;
-        let fy=draw(1_000_000) as f32/1_000_000.0*2.0-1.0;
+        let margin=half_size-150.0;
+        let position=original_obstacle_coordinate(
+            &mut rng,
+            Vec2::new(margin, margin-height as f32*0.5),
+            half_size,
+        );
         let hw=width as f32*0.5;
         let hh=height as f32*0.5;
         result.push(NativePlacedStaticBox {
             entity_id:20_201+index as i64,
             prefab_name:"Box".to_owned(),
-            position:[fx*x_span,fy*y_span],
+            position:[position.x,position.y],
             rotation_degrees:0.0,
             // Use the full original StaticObstacle scale, not the fixed
             // 25x source Box prefab. The same native collider installer
