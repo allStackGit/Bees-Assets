@@ -101,18 +101,23 @@ class LocalInferencePool:
                 for behavior in list(self.secondary_keys):
                     self.secondary.request("unregister", behavior)
                 self.secondary_keys.clear()
-    def _eligible(self):
-        if self.secondary is None or self.control is None:
-            return False
+    def _overflow_behaviors(self):
         self._refresh_route()
-        # Allocate a fraction of arriving cohort waves, not a permanent subset
-        # of collectors. Faster simulations naturally receive more turns.
-        # The destination still admits only immediately available GPU work.
-        self.route_position += self.route_slots
-        if self.route_position >= self.collector_count:
-            self.route_position -= self.collector_count
-            return True
-        return False
+        if self.secondary is None or not self.route_slots:
+            return set()
+        # Assign complete behavior cohorts to the same owner across all
+        # collectors. Splitting each collector's wave independently reduced
+        # same-policy batch size on both devices. Only the fractional
+        # boundary behavior needs round-robin routing.
+        behaviors = sorted(set(self.routes) - self.primary_only)
+        whole, remainder = divmod(len(behaviors)*self.route_slots, self.collector_count)
+        selected = set(behaviors[:whole])
+        if remainder:
+            self.route_position += remainder
+            if self.route_position >= self.collector_count:
+                self.route_position -= self.collector_count
+                selected.add(behaviors[whole])
+        return selected
 
     def request(self, *message):
         command = message[0]
@@ -186,41 +191,51 @@ class LocalInferencePool:
         return True
 
     @staticmethod
-    def _request_cohorts(client, requests):
-        # Keep the protocol's bounded request count and stable output order.
-        outputs = []
-        for start in range(0, len(requests), 16):
-            chunk = requests[start:start+16]
-            if len(chunk) == 1:
-                outputs.append(client.request("infer", *chunk[0]))
-            else:
-                outputs.extend(client.request("infer-many", tuple(chunk)))
-        return outputs
+    def _submit_cohorts(client, requests):
+        if len(requests) == 1:
+            client.submit("infer", *requests[0])
+        else:
+            client.submit("infer-many", tuple(requests))
+
+    @staticmethod
+    def _receive_cohorts(client, count):
+        output = client.receive()
+        return [output] if count == 1 else output
 
     def request_many(self, requests):
-        """Route one ready cohort wave without serializing its policy requests.
+        """Send the two ready policy batches before waiting for either.
 
-        Independent collectors can execute on both owners concurrently.
-        Only a pre-execution refusal permits an exact-key primary fallback.
+        A collector still owns its exact wave and output order. The only
+        repeated inference is a secondary refusal without returned actions.
         """
-        if not requests:
-            return []
-        if not self._eligible():
-            return self._request_cohorts(self.primary, requests)
-        secondary_indices = [
-            i for i, (key, _, _) in enumerate(requests)
-            if self._secondary_ready(key)
-        ]
         outputs = [None] * len(requests)
-        for i, output in zip(secondary_indices, self._request_cohorts(
-                self.secondary, [requests[i] for i in secondary_indices])):
-            outputs[i] = output
-            if output is None:
-                self.retry_secondary[requests[i][0][1]] = time.monotonic() + 0.05
-        primary_indices = [i for i, output in enumerate(outputs) if output is None]
-        for i, output in zip(primary_indices, self._request_cohorts(
-                self.primary, [requests[i] for i in primary_indices])):
-            outputs[i] = output
+        for start in range(0, len(requests), 16):
+            stop = min(start+16,len(requests))
+            selected = self._overflow_behaviors()
+            secondary = [i for i in range(start,stop)
+                         if requests[i][0][1] in selected
+                         and self._secondary_ready(requests[i][0])]
+            secondary_set = set(secondary)
+            primary = [i for i in range(start,stop) if i not in secondary_set]
+            if primary:
+                self._submit_cohorts(self.primary,[requests[i] for i in primary])
+            if secondary:
+                self._submit_cohorts(self.secondary,[requests[i] for i in secondary])
+            if primary:
+                for i, output in zip(primary,self._receive_cohorts(self.primary,len(primary))):
+                    outputs[i] = output
+            if secondary:
+                for i, output in zip(secondary,self._receive_cohorts(self.secondary,len(secondary))):
+                    outputs[i] = output
+            refused = [i for i in secondary if outputs[i] is None]
+            if refused:
+                for i in refused:
+                    self.retry_secondary[requests[i][0][1]] = time.monotonic()+0.05
+                self._submit_cohorts(self.primary,[requests[i] for i in refused])
+                for i, output in zip(refused,self._receive_cohorts(self.primary,len(refused))):
+                    outputs[i] = output
+            if any(outputs[i] is None for i in range(start,stop)):
+                raise RuntimeError("Incomplete primary inference cohort.")
         return outputs
 
     def close(self):
@@ -252,16 +267,22 @@ class LocalInferenceClient:
         address, family, key = local_inference_endpoint(directory)
         self.connection = Client(address, family=family, authkey=key)
 
-    def request(self, *message):
+    def submit(self, *message):
         # Plain pickle over an authenticated private socket avoids CUDA tensor
         # handles, multiprocessing resource-sharer FDs and network compression.
         self.connection.send_bytes(pickle.dumps(message, protocol=5))
+
+    def receive(self):
         if not self.connection.poll(120):
             raise TimeoutError("Local GPU inference owner did not respond.")
         ok, result = pickle.loads(self.connection.recv_bytes(wan.MAX_DECOMPRESSED_PAYLOAD_BYTES))
         if not ok:
             raise RuntimeError("Local GPU inference: " + result)
         return result
+
+    def request(self, *message):
+        self.submit(*message)
+        return self.receive()
 
     def close(self):
         self.connection.close()
