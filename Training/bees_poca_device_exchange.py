@@ -4,6 +4,56 @@ The caller serializes all uses of the replica and holds the destination GPU
 lease through backward and gradient reduction. No optimizer state is replicated.
 """
 from collections import defaultdict
+from functools import lru_cache
+
+
+@lru_cache(maxsize=None)
+def _rocm_needs_host_staging(source_index, destination_index):
+    import torch
+
+    return bool(torch.version.hip and not torch.cuda.can_device_access_peer(
+        source_index, destination_index
+    ))
+
+
+def _needs_host_staging(source, destination):
+    import torch
+
+    destination = torch.device(destination)
+    if source.device.type != "cuda" or destination.type != "cuda":
+        return False
+    index = destination.index
+    if index is None:
+        index = torch.cuda.current_device()
+    return (source.device.index != index and
+            _rocm_needs_host_staging(source.device.index, index))
+
+
+def _host_stage(source):
+    import torch
+
+    # No direct peer access: avoid the HIP device-to-device memcpy path.
+    # Complete D2H on the producer's current stream before submitting H2D.
+    # PyTorch's pinned host allocator retains the staging allocation until
+    # an asynchronous H2D consumer finishes; it can then reuse the block.
+    with torch.cuda.device(source.device):
+        host = torch.empty_like(source, device="cpu", pin_memory=True)
+        host.copy_(source, non_blocking=False)
+    return host
+
+
+def transfer_tensor(source, device, *, non_blocking=False, dtype=None):
+    """Move a tensor, explicitly staging non-peer ROCm transfers via RAM."""
+    if _needs_host_staging(source, device):
+        source = _host_stage(source)
+    return source.to(device=device, dtype=dtype, non_blocking=non_blocking)
+
+
+def copy_tensor(destination, source, *, non_blocking=False):
+    """Copy into stable destination storage without changing its identity."""
+    if _needs_host_staging(source, destination.device):
+        source = _host_stage(source)
+    return destination.copy_(source, non_blocking=non_blocking)
 
 
 class DeviceExchange:
@@ -110,7 +160,7 @@ class DeviceExchange:
                 if changed:
                     # Reuse the source-device staging allocation rather than
                     # allocate a new flat model on every optimizer step.
-                    # Cross-device copy_ orders reuse on the producing stream.
+                    # Peer copies order source reuse; staged copies finish D2H first.
                     pack = self.source_packs.get(key)
                     if pack is None or pack.numel() < length:
                         with torch.inference_mode(False):
@@ -133,13 +183,13 @@ class DeviceExchange:
                     cursor = 0
                     if len(runs)<=2:
                         for start,end in runs:
-                            target[start:end].copy_(
+                            copy_tensor(target[start:end],
                                 packed[cursor:cursor+end-start],non_blocking=True)
                             cursor += end-start
                     else:
                         # Fragmented updates still use one peer transfer,
                         # followed by a coalesced local scatter per run.
-                        packed = packed.to(device,non_blocking=True)
+                        packed = transfer_tensor(packed, device, non_blocking=True)
                         destinations, sources = [], []
                         for start,end in runs:
                             destinations.append(target[start:end])
@@ -223,7 +273,7 @@ class DeviceExchange:
             packed_groups = self.pack_gradients(pairs)
         with torch.no_grad():
             for destination, source, entries in packed_groups:
-                packed = source.to(destination, non_blocking=True)
+                packed = transfer_tensor(source, destination, non_blocking=True)
                 self.gradient_transfer_bytes += packed.numel()*packed.element_size()
                 offset = 0
                 accumulated, contributions = [], []
