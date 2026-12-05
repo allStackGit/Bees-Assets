@@ -1,15 +1,33 @@
 #!/usr/bin/env node
-// Import the exact shard/debris prefab palettes serialized on the RL scene.
-// Runtime assets retain prefab identities, not Unity GUIDs. Run --check to
-// detect scene/prefab drift. This script never runs inside the native game.
+// Import the exact shard/debris prefab palettes serialized on a Unity Stage.
+// Runtime assets retain prefab identities, not Unity GUIDs. A Stage palette
+// JSON can be updated in place so native runtime loads all three ordered
+// prefab lists from the same Stage-owned asset document.
 import fs from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-const scenePath = 'Scenes/RL 1v1 Training.unity';
+const args = process.argv.slice(2);
+function option(name, fallback = null) {
+    const index = args.indexOf(name);
+    if (index < 0) return fallback;
+    const value = args[index + 1];
+    if (!value || value.startsWith('--')) throw new Error('Missing value for ' + name);
+    return value;
+}
+for (let index = 0; index < args.length; index++) {
+    if (args[index] === '--check') continue;
+    if (!['--scene', '--stage-palette', '--output'].includes(args[index]) ||
+        !args[index + 1] || args[index + 1].startsWith('--')) {
+        throw new Error('Invalid option or missing value: ' + args[index]);
+    }
+    index++;
+}
+const scenePath = option('--scene', 'Scenes/RL 1v1 Training.unity');
 const sourceDir = 'Prefabs/Entities/Obstacles/Collision Asteroids';
-const output = path.join(root, 'native/assets/asteroid-fragments.json');
+const stagePalettePath = option('--stage-palette');
+const output = path.resolve(root, option('--output', stagePalettePath ?? 'native/assets/asteroid-fragments.json'));
 const scene = fs.readFileSync(path.join(root, scenePath), 'utf8');
 
 function readList(field) {
@@ -56,16 +74,33 @@ function palette(field, index, expectedCount) {
     });
 }
 
-const manifest = {
-    schema_version: 1,
-    source: scenePath + ' Prefabs.BreakawayAsteroids / Prefabs.AsteroidPieces',
+const fragmentPalette = {
     shard_prefab_numbers: palette('BreakawayAsteroids', asteroidGuids, 13),
     piece_prefab_numbers: palette('AsteroidPieces', pieceGuids, 18),
 };
+let manifest = {
+    schema_version: 1,
+    source: scenePath + ' Prefabs.BreakawayAsteroids / Prefabs.AsteroidPieces',
+    ...fragmentPalette,
+};
+if (stagePalettePath) {
+    const stageDocument = JSON.parse(fs.readFileSync(output, 'utf8'));
+    if (stageDocument.schema_version !== 1 ||
+        typeof stageDocument.stage_name !== 'string' || !stageDocument.stage_name ||
+        !Number.isInteger(stageDocument.asteroid_max_speed_exclusive) ||
+        !Array.isArray(stageDocument.prefab_numbers) || !stageDocument.prefab_numbers.length) {
+        throw new Error('Invalid Stage asteroid palette JSON: ' + stagePalettePath);
+    }
+    manifest = {
+        ...stageDocument,
+        ...fragmentPalette,
+        fragment_palette_source: manifest.source,
+    };
+}
 const generated = JSON.stringify(manifest, null, 2) + '\n';
 if (process.argv.includes('--check')) {
     if (!fs.existsSync(output) || fs.readFileSync(output, 'utf8') !== generated) {
-        throw new Error('Asteroid fragment palette differs from the RL scene');
+        throw new Error('Asteroid fragment palette differs from ' + scenePath);
     }
 } else {
     fs.writeFileSync(output, generated);
