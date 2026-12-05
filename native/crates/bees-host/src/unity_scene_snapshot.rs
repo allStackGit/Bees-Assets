@@ -1,13 +1,13 @@
 //! Strict source-owned Unity physical scene snapshot importer.
 //!
-//! The Unity Editor captures active ships, physical obstacles and their real
-//! source fields. This importer converts them to NativeAuthoredEntity and
-//! NativeFleetInventory without guessing the remaining SquadLifetime,
+//! The Unity Editor captures active ships, physical obstacles and supported
+//! direct projectile state. This importer converts them to authored native
+//! scene data and NativeFleetInventory without guessing the remaining SquadLifetime,
 //! episode policy frame, model weights, weapon mounts or command metadata.
 //! Those must be supplied independently to NativeAuthoredLevel.
 //!
 //! This is INITIAL WORLD CONSTRUCTION, not a mid-episode recovery mechanism:
-//! learned vision, missiles in flight, command timers, pending outcomes, PPO
+//! learned vision, special projectile lifecycles, command timers, pending outcomes, PPO
 //! trajectories and random stream position are not reconstructed here.
 
 use std::collections::{HashMap, HashSet};
@@ -18,7 +18,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use bees_sim::asteroid_spawn::FullAsteroidPrototype;
-use bees_sim::combat_world::{NativeFirePattern, NativeTurretSpec, NativeTurretRangeSpec, NativeShipTargetGeometry, NativeLevelGeometry, NativeWeaponRankSource, GameStrikerCarrier, ScoutBeaconSpec};
+use bees_sim::combat_world::{NativeFirePattern, NativeTurretSpec, NativeTurretRangeSpec, NativeShipTargetGeometry, NativeLevelGeometry, NativeWeaponRankSource, GameStrikerCarrier, ScoutBeaconSpec, ShotOwner};
 use bees_sim::perception_entities::ObservedWeapon;
 use bees_sim::control::PolicyFrame;
 use bees_hivemind::session::SquadLifetime;
@@ -33,6 +33,7 @@ use bees_sim::obstacle::{CombatObstacle, ObstacleKind, ObstacleVitals};
 use bees_sim::movement::ShipMotion;
 use bees_sim::navigation_movement::GameMovementProfile;
 use bees_sim::simulation::WorldId;
+use bees_sim::projectile::{ProjectileMotion, ShotAttribution};
 use bees_sim::ship_assets::{ShipAssetCatalog, AssetError, BEACON_TYPE};
 use bees_sim::combat_perception_bridge::{
     AuthoredShipPerception, ControlledShipPerception,
@@ -55,7 +56,7 @@ use crate::fleet_inventory::{
     NativeFleetInventory, NativeFleetInventoryError, NativeFleetShipValue,
 };
 use crate::scene_builder::{
-    NativeAuthoredEntity, NativeAuthoredShip, NativeAuthoredPolicy,
+    NativeAuthoredEntity, NativeAuthoredShip, NativeAuthoredPolicy, NativeAuthoredProjectile,
     NativeAuthoredTurret, NativeAuthoredSquad, NativeAuthoredLevel,
     NativeAuthoredGroups, NativeRuntimeBuildError,
     NativeAuthoredPolicyCapabilities, NativeHealingEligibility,
@@ -76,7 +77,7 @@ mod saved_squad_formation;
 mod native_squad_merge;
 pub use saved_squad_formation::{NativeSavedSquadFormation, NativeSquadFormationKind};
 
-const SNAPSHOT_VERSION: u32 = 38;
+const SNAPSHOT_VERSION: u32 = 39;
 
 /// Uranus II scripts six physical MiningAsteroids and then moves each
 /// source-owned collider to a particular location before play. Use the
@@ -616,6 +617,8 @@ struct UnitySnapshot {
     ships: Vec<UnityShip>,
     obstacles: Vec<UnityObstacle>,
     map_objects: Vec<UnityMapObject>,
+    #[serde(default)]
+    projectiles: Vec<UnityProjectile>,
     squads: Vec<UnitySquad>,
 }
 
@@ -753,6 +756,25 @@ struct UnityShip {
     self_weapons: Vec<UnitySelfWeapon>,
     // Required in v2, exported from the actual Unity Weapon/Piece instances.
     turrets: Vec<UnityTurret>,
+}
+
+#[derive(Deserialize)]
+struct UnityProjectile {
+    entity_id: i64,
+    projectile_type: u8,
+    power: i32,
+    range: i32,
+    position: UnityVec2,
+    starting_position: UnityVec2,
+    velocity: UnityVec2,
+    angle_radians: f32,
+    rotation_degrees: f32,
+    shooter_id: i64,
+    shooter_side: i32,
+    target_id: i64,
+    root_shot_id: i64,
+    command_outcome_id: i64,
+    ignored_ship_ids: Vec<i64>,
 }
 
 #[derive(Deserialize)]
@@ -1136,6 +1158,7 @@ pub enum NativeSnapshotError {
     InvalidNativeLayout(&'static str),
     CampaignTerrainOverlap { ship_id: i64, obstacle_id: i64 },
     InvalidMapObject(i64),
+    InvalidProjectile(i64),
     DuplicateEntity(i64),
     InvalidSquad(i64),
     DuplicateSquad(i64),
@@ -1535,6 +1558,7 @@ pub struct NativePhysicalScene {
     pub has_obstacles: bool,
     pub command_settings: bees_gameplay::commands::HiveMindCommandSettings,
     pub entities: Vec<NativeAuthoredEntity>,
+    pub initial_projectiles: Vec<NativeAuthoredProjectile>,
     // Present only when a native-game scene explicitly owns its mission
     // behavior. Legacy snapshots have no implicit/guessed mission scripts.
     native_mission: Option<NativeSceneMission>,
@@ -5695,6 +5719,7 @@ impl NativePhysicalScene {
             lethal_map_borders: self.lethal_map_borders,
             constrain_map_borders: self.constrain_map_borders,
             entities: self.entities,
+            initial_projectiles: self.initial_projectiles,
             squads,
             initial_full_asteroids: setup.initial_full_asteroids,
             randomize_mining_asteroids: self.randomize_mining_asteroids,
@@ -5875,6 +5900,7 @@ impl NativePhysicalScene {
             for id in raw.ships.iter().map(|ship| ship.entity_id)
                 .chain(raw.obstacles.iter().map(|obstacle| obstacle.entity_id))
                 .chain(raw.map_objects.iter().map(|object| object.entity_id))
+                .chain(raw.projectiles.iter().map(|projectile| projectile.entity_id))
                 .chain(raw.squads.iter().map(|squad| squad.item_id))
             {
                 if id <= 0 || id >= frontier || !source_ids.insert(id) {
@@ -6058,6 +6084,7 @@ impl NativePhysicalScene {
         let mut entities = Vec::with_capacity(
             raw.ships.len().saturating_add(raw.obstacles.len())
                 .saturating_add(raw.map_objects.len())
+                .saturating_add(raw.projectiles.len())
         );
         let mut fleet_values = Vec::with_capacity(raw.ships.len());
         let mut authored_ship_perceptions = HashMap::with_capacity(raw.ships.len());
@@ -6698,6 +6725,74 @@ impl NativePhysicalScene {
             ).map_err(|_| NativeSnapshotError::InvalidMapObject(id))?;
             entities.push(NativeAuthoredEntity::MapObject { object, body });
         }
+        let mut initial_projectiles = Vec::with_capacity(raw.projectiles.len());
+        for projectile in raw.projectiles {
+            let id = projectile.entity_id;
+            let direct_shot = matches!(projectile.projectile_type, 1 | 2 | 3 | 6 | 7 | 10 | 11);
+            let position = projectile.position.into_vec();
+            let starting_position = projectile.starting_position.into_vec();
+            let velocity = projectile.velocity.into_vec();
+            if id <= 0 || !seen.insert(id) || !direct_shot || projectile.power < 0 ||
+                projectile.range <= 0 || projectile.shooter_id <= 0 ||
+                !matches!(projectile.shooter_side,
+                    side if side == raw.bee_side || side == raw.human_side) ||
+                projectile.root_shot_id <= 0 || projectile.root_shot_id > id ||
+                projectile.target_id < 0 ||
+                projectile.command_outcome_id != 0 ||
+                !position.is_finite() || !starting_position.is_finite() ||
+                !velocity.is_finite() || !projectile.angle_radians.is_finite() ||
+                !projectile.rotation_degrees.is_finite() ||
+                projectile.ignored_ship_ids.iter().any(|&ship_id| ship_id <= 0)
+            {
+                return Err(NativeSnapshotError::InvalidProjectile(id));
+            }
+            if let Some(shooter) = entities.iter().find_map(|entity| match entity {
+                NativeAuthoredEntity::Ship(ship) if ship.entity_id == projectile.shooter_id => Some(ship),
+                _ => None,
+            }) {
+                if shooter.side != projectile.shooter_side || id <= projectile.shooter_id {
+                    return Err(NativeSnapshotError::InvalidProjectile(id));
+                }
+            } else if id <= projectile.shooter_id {
+                return Err(NativeSnapshotError::InvalidProjectile(id));
+            }
+            let target_id = (projectile.target_id > 0).then_some(projectile.target_id);
+            if target_id.is_some_and(|target_id| !entities.iter().any(|entity|
+                matches!(entity, NativeAuthoredEntity::Ship(ship) if ship.entity_id == target_id)
+            )) {
+                return Err(NativeSnapshotError::InvalidProjectile(id));
+            }
+            let ignored_ship_ids = projectile.ignored_ship_ids;
+            let mut unique_ignored = HashSet::with_capacity(ignored_ship_ids.len());
+            if ignored_ship_ids.iter().any(|ship_id| !unique_ignored.insert(*ship_id)) {
+                return Err(NativeSnapshotError::InvalidProjectile(id));
+            }
+            initial_projectiles.push(NativeAuthoredProjectile {
+                entity_id: id,
+                projectile_type: projectile.projectile_type,
+                owner: ShotOwner {
+                    shooter_id: projectile.shooter_id,
+                    shooter_side: projectile.shooter_side,
+                    shooter_is_fire_barge: false,
+                    self_detonation: false,
+                },
+                power: projectile.power,
+                motion: ProjectileMotion {
+                    position,
+                    starting_position,
+                    velocity,
+                    angle_radians: projectile.angle_radians,
+                    range: projectile.range as f32,
+                    attribution: ShotAttribution {
+                        root_shot_id: projectile.root_shot_id,
+                        command_outcome_id: projectile.command_outcome_id,
+                    },
+                },
+                rotation_degrees: projectile.rotation_degrees,
+                target_id,
+                ignored_ship_ids,
+            });
+        }
         // Fire Tanks may break only an actual imported static Obstacle.
         // Never quietly point a blast at a nonexistent/other-kind entity.
         let static_obstacle_ids: HashSet<i64> = entities.iter()
@@ -7080,6 +7175,7 @@ impl NativePhysicalScene {
             has_obstacles: raw.has_obstacles,
             command_settings,
             entities,
+            initial_projectiles,
             fleet_templates: Vec::new(),
             fleet_template_squads: Vec::new(),
             source_episode,

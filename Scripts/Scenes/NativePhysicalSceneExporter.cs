@@ -16,9 +16,9 @@ using UnityEditor;
 using UnityEngine;
 
 /// <summary>
-/// Export SOURCE-owned physical ship/obstacle inputs from a live Unity Level.
-/// This is NOT a full episode checkpoint: learned visibility, projectile
-/// history, existing commands, squad lifecycle tokens, trained-policy state,
+/// Export SOURCE-owned physical scene inputs from a live Unity Level.
+/// This is NOT a full episode checkpoint: learned visibility, unsupported
+/// projectile histories, existing commands, squad lifecycle tokens, trained-policy state,
 /// and reward progress are deliberately not synthesized here.
 /// </summary>
 internal static class NativePhysicalSceneExporter
@@ -338,7 +338,7 @@ internal static class NativePhysicalSceneExporter
     [Serializable]
     private sealed class PhysicalScene
     {
-        public int schema_version = 38;
+        public int schema_version = 39;
         public SourceTargetingContext targeting_context;
         public int source_frame_count = Time.frameCount;
         // Stage.Pool.ItemCount is the source's shared next-identity
@@ -408,6 +408,19 @@ internal static class NativePhysicalSceneExporter
         public List<SourceSquad> squads = new List<SourceSquad>();
         public List<SourceObstacle> obstacles = new List<SourceObstacle>();
         public List<SourceMapObject> map_objects = new List<SourceMapObject>();
+        public List<SourceProjectile> projectiles = new List<SourceProjectile>();
+    }
+
+    [Serializable]
+    private sealed class SourceProjectile
+    {
+        public long entity_id;
+        public int projectile_type, power, range;
+        public Vector2 position, starting_position, velocity;
+        public float angle_radians, rotation_degrees;
+        public long shooter_id, target_id, root_shot_id, command_outcome_id;
+        public int shooter_side;
+        public List<long> ignored_ship_ids = new List<long>();
     }
 
     [Serializable]
@@ -1002,11 +1015,57 @@ internal static class NativePhysicalSceneExporter
             AddMapObject(level, snapshot, obj, exportedIds);
         }
 
-        if (level.State.Projectiles.Count != 0)
+        foreach (Projectile projectile in level.State.Projectiles)
         {
-            throw new InvalidOperationException(
-                "Physical scene snapshots cannot omit active projectiles. " +
-                "Capture before combat begins.");
+            if (projectile == null || projectile.IsDead) continue;
+            int projectileType = (int)projectile.Type;
+            if (!(projectileType == 1 || projectileType == 2 ||
+                  projectileType == 3 || projectileType == 6 ||
+                  projectileType == 7 || projectileType == 10 ||
+                  projectileType == 11) || !projectile.HasBody ||
+                !projectile.HasCollider || projectile.RlTrackShot ||
+                projectile.CommandOutcomeId != 0 || projectile.Shooter == null ||
+                projectile.Body == null || projectile.Collider == null ||
+                projectile.Id <= 0 || projectile.Shooter.Id <= 0 ||
+                projectile.Shooter.Side <= 0 || projectile.Power < 0 ||
+                projectile.Range <= 0 || projectile.RlRootProjectileId <= 0)
+            {
+                throw new InvalidOperationException(
+                    "Cannot export an active projectile without its supported direct-shot state: " +
+                    projectile.Id);
+            }
+            Vector2 position = projectile.GetPosition();
+            Vector2 velocity = projectile.Body.linearVelocity;
+            if (!IsFinite(position.x) || !IsFinite(position.y) ||
+                !IsFinite(projectile.StartingPosition.x) ||
+                !IsFinite(projectile.StartingPosition.y) ||
+                !IsFinite(velocity.x) || !IsFinite(velocity.y) ||
+                !IsFinite(projectile.Angle) || !IsFinite(projectile.Rotation) ||
+                !IsFinite((float)projectile.Speed))
+            {
+                throw new InvalidOperationException(
+                    "Cannot export non-finite active projectile state: " + projectile.Id);
+            }
+            var captured = new SourceProjectile {
+                entity_id = projectile.Id,
+                projectile_type = projectileType,
+                power = projectile.Power,
+                range = projectile.Range,
+                position = position,
+                starting_position = projectile.StartingPosition,
+                velocity = velocity,
+                angle_radians = projectile.Angle,
+                rotation_degrees = projectile.Rotation,
+                shooter_id = projectile.Shooter.Id,
+                shooter_side = projectile.Shooter.Side,
+                target_id = projectile.Target != null && !projectile.Target.IsDead
+                    ? projectile.Target.Id : 0,
+                root_shot_id = projectile.RlRootProjectileId,
+                command_outcome_id = projectile.CommandOutcomeId,
+            };
+            foreach (Ship ignored in projectile.ShipsToIgnore)
+                if (ignored != null) captured.ignored_ship_ids.Add(ignored.Id);
+            snapshot.projectiles.Add(captured);
         }
 
         // Capture the stable physical scene and actual participating

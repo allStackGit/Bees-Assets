@@ -18,7 +18,7 @@ use bees_gameplay::squads::SquadRosterError;
 use bees_hivemind::session::SquadLifetime;
 use bees_sim::collision::{Aabb, Pose};
 use bees_sim::combat::ShipVitals;
-use bees_sim::combat_world::{CombatWorld, CombatWorldError, NativeTurretSpec, NativeTurretRangeSpec, NativeShipTargetGeometry, NativeLevelGeometry, NativeWeaponRankSource, ShipCollisionProfile};
+use bees_sim::combat_world::{CombatWorld, CombatWorldError, CombatProjectile, ShotOwner, NativeTurretSpec, NativeTurretRangeSpec, NativeShipTargetGeometry, NativeLevelGeometry, NativeWeaponRankSource, ShipCollisionProfile};
 use bees_sim::asteroid_spawn::FullAsteroidPrototype;
 use bees_sim::geometry::Vec2;
 use bees_sim::navigation::NavigationError;
@@ -27,6 +27,7 @@ use bees_sim::control::PolicyFrame;
 use bees_sim::movement::ShipMotion;
 use bees_sim::navigation_movement::GameMovementProfile;
 use bees_sim::map_object::CombatMapObject;
+use bees_sim::projectile::ProjectileMotion;
 use bees_sim::physics::{ObstacleBody, ShipShape};
 use bees_sim::obstacle::CombatObstacle;
 use bees_sim::simulation::{DotNetRandom, RandomStream, Simulation, World, WorldId};
@@ -265,6 +266,9 @@ pub struct NativeAuthoredLevel<M, A> {
     /// neural controllers. Mutually exclusive with lethal contact.
     pub constrain_map_borders: bool,
     pub entities: Vec<NativeAuthoredEntity>,
+    /// Active direct shots captured from an initial Unity physical scene.
+    /// Other projectile lifecycles require additional source-owned state.
+    pub initial_projectiles: Vec<NativeAuthoredProjectile>,
     pub squads: Vec<NativeAuthoredSquad>,
     /// Exact scenario count, not a population estimate.
     pub initial_full_asteroids: usize,
@@ -288,6 +292,18 @@ pub struct NativeAuthoredLevel<M, A> {
     pub groups: Option<NativeAuthoredGroups>,
     pub metadata: M,
     pub allocate_minion: A,
+}
+
+#[derive(Clone)]
+pub struct NativeAuthoredProjectile {
+    pub entity_id: i64,
+    pub projectile_type: u8,
+    pub owner: ShotOwner,
+    pub power: i32,
+    pub motion: ProjectileMotion,
+    pub rotation_degrees: f32,
+    pub target_id: Option<i64>,
+    pub ignored_ship_ids: Vec<i64>,
 }
 
 #[derive(Debug)]
@@ -419,20 +435,63 @@ impl NativeSceneAssets {
         }
 
         // Unity assigns GameState entity IDs from a monotonic Stage pool.
-        // Imported ship/obstacle lists arrive separately; sort their
-        // original IDs once at setup, never in the simulation hot path.
+        // Imported ships, obstacles and active shots arrive separately;
+        // sort their original IDs once at setup, never in the hot path.
         let mut entities = authored.entities;
+        enum InitialSpawn {
+            Entity(NativeAuthoredEntity),
+            Projectile(NativeAuthoredProjectile),
+        }
+        impl InitialSpawn {
+            fn entity_id(&self) -> i64 {
+                match self {
+                    Self::Entity(entity) => entity.entity_id(),
+                    Self::Projectile(projectile) => projectile.entity_id,
+                }
+            }
+        }
+        let mut initial_spawns = entities.drain(..).map(InitialSpawn::Entity)
+            .chain(authored.initial_projectiles.into_iter().map(InitialSpawn::Projectile))
+            .collect::<Vec<_>>();
         let mut reserved = authored.reserved_ship_ids;
         reserved.sort_unstable_by_key(|&(id, _)| id);
         let mut reserved = reserved.into_iter().peekable();
         let mut attachments = Vec::new();
-        entities.sort_unstable_by_key(NativeAuthoredEntity::entity_id);
-        for entity in entities {
-            while reserved.peek().is_some_and(|&(id, _)| id < entity.entity_id()) {
+        initial_spawns.sort_unstable_by_key(InitialSpawn::entity_id);
+        for spawn in initial_spawns {
+            while reserved.peek().is_some_and(|&(id, _)| id < spawn.entity_id()) {
                 let (id, side) = reserved.next().expect("next reserved ship");
                 combat.reserve_future_ship_id(id, side)
                     .map_err(NativeSceneBuildError::Combat)?;
             }
+            let entity = match spawn {
+                InitialSpawn::Entity(entity) => entity,
+                InitialSpawn::Projectile(projectile) => {
+                    let asset = self.projectile_catalog().by_type(projectile.projectile_type)
+                        .ok_or(NativeSceneBuildError::Combat(
+                            CombatWorldError::InvalidProjectileType(projectile.projectile_type),
+                        ))?;
+                    let mut metadata = CombatProjectile::new(
+                        projectile.entity_id, projectile.projectile_type,
+                        projectile.owner, projectile.power, asset.rocket_max_speed,
+                        asset.explosion_events.clone(), asset.split_count,
+                    ).map_err(NativeSceneBuildError::Combat)?;
+                    metadata.ignored_ships.extend(projectile.ignored_ship_ids);
+                    let body = asset.spawn_physics_body(
+                        projectile.entity_id, projectile.motion,
+                        projectile.rotation_degrees,
+                    ).map_err(|error| NativeSceneBuildError::Combat(
+                        CombatWorldError::Physics(error),
+                    ))?;
+                    combat.add_projectile(metadata, body)
+                        .map_err(NativeSceneBuildError::Combat)?;
+                    if let Some(target_id) = projectile.target_id {
+                        combat.reserve_projectile_damage(projectile.entity_id, target_id)
+                            .map_err(NativeSceneBuildError::Combat)?;
+                    }
+                    continue;
+                }
+            };
             match entity {
                 NativeAuthoredEntity::Ship(ship) => {
                     attachments.extend(spawn_authored_ship(self.ship_catalog(), &mut combat, ship, false)?);
