@@ -2404,6 +2404,11 @@ fn point_from_wire(value: &Value) -> Option<Vec2> {
 enum RemotePrimaryHull {
     Circle { center: Vec2, radius: f32 },
     Polygon { vertices: [Vec2; 64], len: usize },
+    CompoundPolygon {
+        vertices: [Vec2; 64],
+        ranges: [(usize, usize); 64],
+        path_count: usize,
+    },
 }
 
 impl RemotePrimaryHull {
@@ -2428,6 +2433,17 @@ impl RemotePrimaryHull {
                 }
                 Aabb { min, max }
             }
+            Self::CompoundPolygon { vertices, ranges, path_count } => {
+                let mut min = Vec2::new(f32::INFINITY, f32::INFINITY);
+                let mut max = Vec2::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
+                for &(start, len) in &ranges[..*path_count] {
+                    for &point in &vertices[start..start + len] {
+                        min = Vec2::new(min.x.min(point.x), min.y.min(point.y));
+                        max = Vec2::new(max.x.max(point.x), max.y.max(point.y));
+                    }
+                }
+                Aabb { min, max }
+            }
         }
     }
 
@@ -2437,6 +2453,9 @@ impl RemotePrimaryHull {
                 circles_overlap(point, radius, *center, *hull_radius),
             Self::Polygon { vertices, len } =>
                 circle_overlaps_polygon(point, radius, &vertices[..*len]),
+            Self::CompoundPolygon { vertices, ranges, path_count } =>
+                ranges[..*path_count].iter().any(|&(start, len)|
+                    circle_overlaps_polygon(point, radius, &vertices[start..start + len])),
         }
     }
 
@@ -2450,6 +2469,9 @@ impl RemotePrimaryHull {
                 circle_overlaps_polygon(*center,*radius,&rectangle),
             Self::Polygon{vertices,len} =>
                 polygons_overlap(&vertices[..*len],&rectangle),
+            Self::CompoundPolygon { vertices, ranges, path_count } =>
+                ranges[..*path_count].iter().any(|&(start, len)|
+                    polygons_overlap(&vertices[start..start + len], &rectangle)),
         }
     }
 
@@ -2471,6 +2493,14 @@ impl RemotePrimaryHull {
                 for index in 0..*len {
                     line(pixels, screen(camera, vertices[index]),
                         screen(camera, vertices[(index + 1) % *len]), color);
+                }
+            }
+            Self::CompoundPolygon { vertices, ranges, path_count } => {
+                for &(start, len) in &ranges[..*path_count] {
+                    for index in 0..len {
+                        line(pixels, screen(camera, vertices[start + index]),
+                            screen(camera, vertices[start + (index + 1) % len]), color);
+                    }
                 }
             }
         }
@@ -2516,6 +2546,27 @@ fn remote_collider_hull(collider: &Value, center: Vec2,
             }
             return Some(RemotePrimaryHull::Polygon {
                 vertices, len: points.len(),
+            });
+        }
+        Some("compound_polygon") => {
+            let paths = collider["paths"].as_array()
+                .filter(|paths| !paths.is_empty() && paths.len() <= 64)?;
+            let mut vertices = [Vec2::ZERO; 64];
+            let mut ranges = [(0, 0); 64];
+            let mut vertex_count = 0;
+            for (path_index, path) in paths.iter().enumerate() {
+                let points = path.as_array()
+                    .filter(|points| points.len() >= 3 &&
+                        vertex_count + points.len() <= vertices.len())?;
+                let start = vertex_count;
+                for source in points {
+                    vertices[vertex_count] = pose.transform_point(point_from_wire(source)?);
+                    vertex_count += 1;
+                }
+                ranges[path_index] = (start, points.len());
+            }
+            return Some(RemotePrimaryHull::CompoundPolygon {
+                vertices, ranges, path_count: paths.len(),
             });
         }
         _ => {}

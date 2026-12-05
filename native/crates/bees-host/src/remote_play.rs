@@ -3350,8 +3350,14 @@ fn wire_primary_hull(shape: &ShipShape) -> Value {
         // The caller also emits the actual cached primary AABB for older
         // imported polygons with more vertices. Never truncate a hull.
         ShipShape::Polygon(_) => Value::Null,
-        // The remote hull protocol represents one path. The authoritative
-        // collider bounds remain available as its conservative fallback.
+        ShipShape::CompoundPolygon(paths)
+            if paths.iter().map(|path| path.len()).sum::<usize>() <= 64 =>
+        {
+            json!({"kind":"compound_polygon","paths":paths.iter().map(|path|
+                path.iter().map(|point|[point.x,point.y]).collect::<Vec<_>>()
+            ).collect::<Vec<_>>()})
+        }
+        // The caller also emits exact cached bounds, never a truncated hull.
         ShipShape::CompoundPolygon(_) => Value::Null,
     }
 }
