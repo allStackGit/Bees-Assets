@@ -9733,6 +9733,9 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
 
     def pipelined_poca_save_model(self):
         """Finish any in-flight optimizer update before writing its checkpoint."""
+        invalid = getattr(self, "_bees_invalid_optimizer_state", None)
+        if invalid is not None:
+            raise RuntimeError("Cannot save invalid PPO optimizer state: " + invalid)
         if getattr(self, "_bees_poca_update_future", None) is not None:
             started = time.perf_counter()
             print(
@@ -10867,10 +10870,50 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 learning_stats[stat] = float(value)
                 self._stats_reporter.add_stat(stat, float(value))
 
+        # The Hub intentionally filters nonfinite telemetry, but that must
+        # never turn a numerically failed update into a published policy.
+        # Check the already reduced statistics before counting this update
+        # or allowing the asynchronous pipeline to publish the new weights.
+        invalid_stats = [name for name, value in learning_stats.items()
+                         if (name.startswith(("Losses/", "Policy/Entropy"))
+                             and not math.isfinite(value))]
+        if invalid_stats:
+            self._bees_invalid_optimizer_state = (
+                "nonfinite completed-update statistics: " + ", ".join(invalid_stats))
+            raise RuntimeError("[Bees PPO] " + self._bees_invalid_optimizer_state)
+
         if self.optimizer.bc_module:
             update_stats = self.optimizer.bc_module.update()
             for stat, val in update_stats.items():
                 self._stats_reporter.add_stat(stat, val)
+
+        # A finite loss does not guarantee that the last Adam step left
+        # finite weights. Check at the publication boundary, not per
+        # minibatch; reduce one scalar per device without host copies of
+        # model weights. Include normalizers and optimizer moments.
+        with torch.no_grad():
+            checks = {}
+            for role, module in (("actor", self.optimizer.policy.actor),
+                                 ("critic", self.optimizer.critic)):
+                for name, tensor in module.state_dict().items():
+                    if torch.is_tensor(tensor) and tensor.is_floating_point():
+                        checks.setdefault(tensor.device, []).append(
+                            (role + "." + name, torch.isfinite(tensor).all()))
+            for index, state in enumerate(self.optimizer.optimizer.state.values()):
+                for name, tensor in state.items():
+                    if torch.is_tensor(tensor) and tensor.is_floating_point():
+                        checks.setdefault(tensor.device, []).append(
+                            (f"adam.{index}.{name}", torch.isfinite(tensor).all()))
+            invalid_state = []
+            for group in checks.values():
+                flags = torch.stack([flag for _, flag in group])
+                if not bool(flags.all().item()):
+                    invalid_state.extend(name for (name, _), valid in
+                                         zip(group, flags.cpu().tolist()) if not valid)
+        if invalid_state:
+            self._bees_invalid_optimizer_state = (
+                "nonfinite model/Adam state: " + ", ".join(invalid_state[:12]))
+            raise RuntimeError("[Bees PPO] " + self._bees_invalid_optimizer_state)
 
         factorized_critic = getattr(self.optimizer, "critic", None)
         if (

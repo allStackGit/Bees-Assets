@@ -2470,8 +2470,16 @@ def main():
             if not stopped:
                 observe_stop_marker()
                 if not stopped:
-                    if any(owner.poll() is not None for owner in inference_owners):
-                        raise RuntimeError("Shared Bees GPU inference owner exited before the learner.")
+                    for index, owner in enumerate(inference_owners):
+                        status = owner.poll()
+                        if status is not None:
+                            role = "primary" if index == 0 else "overflow"
+                            # Emit the causal exit before cooperative learner
+                            # checkpoint/export cleanup can flood the log.
+                            message = (f"Shared Bees GPU inference owner {role} "
+                                       f"(pid={owner.pid}, returncode={status}) exited before the learner.")
+                            print("[Bees native Hub] " + message, file=sys.stderr, flush=True)
+                            raise RuntimeError(message)
                     for process, _, _ in local_workers:
                         if process is not None and process.poll() is not None:
                             raise RuntimeError("Isolated Bees collector exited before the learner: "+str(process.returncode))
