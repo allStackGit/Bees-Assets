@@ -821,7 +821,8 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
             finish_inference(self,dispatch=False)
         else:
             poll_inference(self)
-            if len(getattr(self,"_bees_inference_waves",{}))>=2:
+            waves = getattr(self,"_bees_inference_waves",{})
+            if waves and len(waves)>=self._bees_inference_client.max_pending_waves:
                 return
         pending = getattr(self,"_bees_inference_workers",set())
         idle_workers = [worker for worker in self.env_workers
@@ -1169,8 +1170,9 @@ def _install_fast_env_manager(stage_profiler=None):
                         client = self._bees_inference_client
                         activity = client.wait_activity(self.step_queue,0.05)
                         if activity is False:
-                            self._queue_steps()
-                            continue
+                            # Leave the wait timer before dispatching newly
+                            # ready GPU actions or submitting another wave.
+                            raise EmptyQueueException
                         first_step = self.step_queue.get(timeout=0.001)
                     else:
                         first_step = self.step_queue.get()
