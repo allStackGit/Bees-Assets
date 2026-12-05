@@ -2878,10 +2878,10 @@ fn choose_random_coordinate(
     let mut location = Vec2::ZERO;
     for _ in 0..RANDOM_POSITION_ATTEMPTS {
         let x = position.x +
-            (next_unit(random) * max_distance + min_distance) *
+            (random.unity_float(max_distance) + min_distance) *
                 next_sign(random);
         let y = position.y +
-            (next_unit(random) * max_distance + min_distance) *
+            (random.unity_float(max_distance) + min_distance) *
                 next_sign(random);
         location = Vec2::new(x, y);
         if location != Vec2::ZERO &&
@@ -2893,13 +2893,8 @@ fn choose_random_coordinate(
     location
 }
 
-fn next_unit(random: &mut RandomStream) -> f32 {
-    let high = random.next_u64() >> 11;
-    (high as f64 / ((1_u64 << 53) as f64)) as f32
-}
-
 fn next_sign(random: &mut RandomStream) -> f32 {
-    if random.next_below(2) != 0 { 1.0 } else { -1.0 }
+    if random.unity_next(2) > 0 { 1.0 } else { -1.0 }
 }
 
 /// Rebase one command's surviving member offsets from the same source

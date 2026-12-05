@@ -1122,7 +1122,7 @@ impl NativeCollisionAsteroidTimer {
     {
         if !spec.valid() { return None; }
         let width = spec.maximum_seconds - spec.minimum_seconds;
-        let delay = spec.minimum_seconds + random.next_below(u64::from(width.max(1))) as u32;
+        let delay = spec.minimum_seconds + random.unity_next(width.max(1));
         Some(Self {
             spec, interval_seconds: delay as f32,
             elapsed_seconds: 0.0, spawned: 0,
@@ -1761,7 +1761,7 @@ where
                 state.command_bomber_contacts.len() as u64;
             for &contact in &state.command_bomber_contacts {
                 state.events.deliver_commanded_bomber_contact(
-                    completed_tick, &mut state.combat,
+                    completed_tick, &mut state.combat, &mut world.random,
                     contact.bomber_id, contact.contacted_target_id,
                     &self.collision_matrix,
                 )?;
@@ -1911,7 +1911,7 @@ where
                     }
                     let seconds = f64::from(dt_seconds) * completed_tick as f64;
                     let choice = dialogue.reinforcement_choice_count(seconds)
-                        .map(|total| world.random.next_below(total));
+                        .map(|total| world.random.unity_next(total as u32) as u64);
                     if let Some(cue) = dialogue.reinforcement_arrived(
                         seconds, choice,
                     ) {

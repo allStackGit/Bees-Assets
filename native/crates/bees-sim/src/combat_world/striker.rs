@@ -262,6 +262,7 @@ impl CombatWorld {
         striker_id: i64, contacted_target_id: i64,
         command_outcome_id: Option<i64>,
         collisions: &CollisionMatrix,
+        random: &mut RandomStream,
     ) -> Result<bool, CombatWorldError> {
         if command_outcome_id.is_some_and(|id| id <= 0) {
             return Err(CombatWorldError::InvalidBombTarget);
@@ -311,7 +312,7 @@ impl CombatWorld {
         if self.reservations.held_by(shot_id).is_some() {
             return Err(CombatWorldError::InvalidBombTarget);
         }
-        let position = self.game_striker_attachment_point(ship_index, target_index, shot_id);
+        let position = self.game_striker_attachment_point(ship_index, target_index, random);
         self.spawn_striker_bomb(
             shot_id,
             ShotOwner {
@@ -345,10 +346,10 @@ impl CombatWorld {
     }
 
     /// Ship.GetRandomPointOnShip samples the contacted hull near the
-    /// Striker, with a bounded grid fallback. Seed this visual placement
-    /// from the real projectile ID so it cannot change gameplay draws.
+    /// Striker, with the same nested RandomCoordinate retries and bounded
+    /// grid fallback. Its Unity random draws belong to the world checkpoint.
     fn game_striker_attachment_point(
-        &self, striker_index: usize, target_index: usize, shot_id: i64,
+        &self, striker_index: usize, target_index: usize, random: &mut RandomStream,
     ) -> Vec2 {
         let target = &self.ships[target_index];
         let body = &self.physics.ships()[target_index];
@@ -363,20 +364,37 @@ impl CombatWorld {
         let Some(&front) = self.ship_target_front_offsets.get(&target.entity_id) else {
             return center;
         };
-        let half_width = size.x * 0.5;
-        let half_height = size.y * 0.5;
-        let inset = half_height - front;
-        let width = (half_width - inset).clamp(0.0, half_width);
-        let height = (half_height - inset).clamp(0.0, half_height);
+        let half_width = size.x * 0.5 - front;
+        let half_height = size.y * 0.5 - front;
+        let source_clamp = |value: f32, minimum: f32, maximum: f32| {
+            if value < minimum { minimum }
+            else if value > maximum { maximum }
+            else { value }
+        };
+        let random_width = source_clamp(10.0, -half_width, half_width);
+        let random_height = source_clamp(10.0, -half_height, half_height);
         let origin = self.physics.ships()[striker_index].motion.position;
-        let mut random = RandomStream::new(shot_id as u64);
-        let mut sample = || (random.next_u64() >> 40) as f32 * (2.0 / 16_777_216.0) - 1.0;
         for _ in 0..21 {
-            let point = origin + Vec2::new(sample() * width.min(10.0), sample() * height.min(10.0));
+            let mut offset = Vec2::ZERO;
+            for _ in 0..35 {
+                let x = random.unity_float(random_width) *
+                    if random.unity_next(2) > 0 { 1.0 } else { -1.0 };
+                let y = random.unity_float(random_height) *
+                    if random.unity_next(2) > 0 { 1.0 } else { -1.0 };
+                offset = Vec2::new(x, y);
+                let in_bounds = self.level_geometry.is_none_or(|geometry|
+                    offset.x > geometry.map_bounds.min.x &&
+                    offset.x < geometry.map_bounds.max.x &&
+                    offset.y > geometry.map_bounds.min.y &&
+                    offset.y < geometry.map_bounds.max.y
+                );
+                if offset != Vec2::ZERO && in_bounds { break; }
+            }
+            let point = origin + offset;
             if body.primary_contains_point(point) { return point; }
         }
-        for x in (-width as i32)..(width.ceil() as i32) {
-            for y in (-height as i32)..(height.ceil() as i32) {
+        for x in (-half_width as i32)..(half_width as i32) {
+            for y in (-half_height as i32)..(half_height as i32) {
                 let point = origin + Vec2::new(x as f32, y as f32);
                 if body.primary_contains_point(point) { return point; }
             }

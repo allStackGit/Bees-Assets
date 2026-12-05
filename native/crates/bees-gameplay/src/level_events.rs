@@ -1065,6 +1065,7 @@ impl NativeLevelEventProcessor {
     pub fn deliver_commanded_bomber_contact(
         &mut self,
         completed_tick: u64, world: &mut CombatWorld,
+        random: &mut bees_sim::simulation::RandomStream,
         bomber_id: i64, contacted_target_id: i64,
         collisions: &CollisionMatrix,
     ) -> Result<bool, NativeLevelEventError> {
@@ -1086,6 +1087,7 @@ impl NativeLevelEventProcessor {
             Some(19) => world.drop_game_striker_bomb_on_contact(
                 bomber_id, contacted_target_id,
                 command_outcome_id, collisions,
+                random,
             ),
             Some(22) => world.detonate_game_yellow_jacket_on_contact(
                 bomber_id, contacted_target_id, command_outcome_id, collisions,

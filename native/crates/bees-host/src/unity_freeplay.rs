@@ -504,7 +504,7 @@ impl SourceMap {
         if eligible.is_empty() {
             return Err(invalid("no original planet fits the selected obstacle layout"));
         }
-        Ok(eligible[random.next_below(eligible.len() as u64) as usize].backdrop)
+        Ok(eligible[random.unity_next(eligible.len() as u32) as usize].backdrop)
     }
 
     pub(super) fn for_backdrop(backdrop: NativeMapBackdrop) -> io::Result<Self> {
@@ -572,7 +572,7 @@ impl SourceLevel {
             return Err(invalid("native FreePlay map catalog is empty").into());
         }
         let index = if self.map_index == -1 {
-            random.next_below(maps.len() as u64) as usize
+            random.unity_next(maps.len() as u32) as usize
         } else {
             usize::try_from(self.map_index).map_err(|_| invalid("unknown Unity FreePlay MapIndex"))?
         };
@@ -635,15 +635,15 @@ pub(super) fn environment_random(seed: u64) -> RandomStream {
 }
 
 pub(super) fn random_collision_asteroids(random: &mut RandomStream, static_terrain: bool) -> bool {
-    random.next_below(if static_terrain { 4 } else { 2 }) == 0
+    random.unity_next(if static_terrain { 4 } else { 2 }) == 0
 }
 
 pub(super) fn random_fog(random: &mut RandomStream) -> bool {
-    random.next_below(2) == 0
+    random.unity_next(2) == 0
 }
 
 pub(super) fn random_mining(random: &mut RandomStream, obstacles_or_asteroids: bool) -> bool {
-    !obstacles_or_asteroids && random.next_below(2) == 0
+    !obstacles_or_asteroids && random.unity_next(2) == 0
 }
 
 fn stage_switch(option: i32, resolve_random: impl FnOnce() -> bool) -> io::Result<bool> {
@@ -3324,7 +3324,7 @@ fn prepare_squad_practice(
     available.sort_unstable();
     available.dedup();
     let opposition = FreeplayOpposition::Generated {
-        count: 4 * (random.next_below(3) as usize + 1),
+        count: 4 * (random.unity_next(3) as usize + 1),
         classes: OpponentClasses::Mixed,
         available,
     };
@@ -3961,7 +3961,7 @@ fn generated_squad(
 ) -> io::Result<SourceSquad> {
     let (minimum, maximum) = generated_squad_size(kind)?;
     let count = if minimum == maximum { minimum }
-        else { minimum + random.next_below((maximum - minimum + 1) as u64) as usize };
+        else { minimum + random.unity_next((maximum - minimum + 1) as u32) as usize };
     source_formation_squad(side, kind, count, names)
 }
 
@@ -4010,7 +4010,7 @@ fn generate_opposition(
     }
     let mut random = RandomStream::new(seed ^ 0xcae9_71f2_3a65_b013);
     if matches!(classes, OpponentClasses::OneRandomClass) {
-        let selected = palette[random.next_below(palette.len() as u64) as usize];
+        let selected = palette[random.unity_next(palette.len() as u32) as usize];
         palette = vec![selected];
     }
     let mut has_armed = false;
@@ -4027,8 +4027,8 @@ fn generate_opposition(
             eligible.retain(|&kind| source_armed_class(kind));
         }
         let kind = loop {
-            let candidate = eligible[random.next_below(eligible.len() as u64) as usize];
-            if candidate != 17 || palette.len() == 1 || random.next_below(4) == 3 {
+            let candidate = eligible[random.unity_next(eligible.len() as u32) as usize];
+            if candidate != 17 || palette.len() == 1 || random.unity_next(4) == 3 {
                 break candidate;
             }
         };
@@ -4322,7 +4322,7 @@ fn prepare_generated_freeplay_run(
             .map(|(index, _)| index as i32).collect::<Vec<_>>();
         if candidates.is_empty() { return Err(invalid("no original planet fits the selected terrain").into()); }
         let mut selector = environment_random(seed);
-        map_index = candidates[selector.next_below(candidates.len() as u64) as usize];
+        map_index = candidates[selector.unity_next(candidates.len() as u32) as usize];
     }
     let level = SourceLevel {
         id: i64::from_le_bytes(seed.to_le_bytes()), side,

@@ -26,7 +26,7 @@ pub use bees_sim::targeting::NativeEnemyTargetStats;
 ///
 /// Unity List.Sort is not stable. Equal-ranked enemies have no contractual
 /// order; native uses an unstable comparison sort likewise. Random uses the
-/// world-local seeded stream, not Unity's process-global System.Random.
+/// world's checkpointed legacy `System.Random` stream.
 pub fn sort_native_command_targets(
     world: &CombatWorld,
     roster: &NativeSquadRoster,
@@ -161,7 +161,7 @@ pub fn select_native_game_bomb_target(
         }
     }
     let chosen = chosen.unwrap_or_else(|| {
-        let index = random.next_below(candidates.len() as u64) as usize;
+        let index = random.unity_next(candidates.len() as u32) as usize;
         candidates[index].ship_id
     });
     world.assign_game_bomb_target(bomber_id, bomb_weapon_id, chosen, bomb_power)?;

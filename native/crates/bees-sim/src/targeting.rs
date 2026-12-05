@@ -46,7 +46,7 @@ pub fn sort_shooting_targets(
     if strategy_id == 2 {
         // Source Utilities.Shuffle is Fisher-Yates from the last index down.
         for index in (1..targets.len()).rev() {
-            let swap = random.next_below((index + 1) as u64) as usize;
+            let swap = random.unity_next((index + 1) as u32) as usize;
             targets.swap(index, swap);
         }
         return Ok(());

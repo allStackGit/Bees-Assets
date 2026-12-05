@@ -114,7 +114,7 @@ pub fn select_matchup_squad(
     }
     let Some(first) = candidates.first() else { return Ok(None); };
     if strategy.id == 1 {
-        let index = random.next_below(candidates.len() as u64) as usize;
+        let index = random.unity_next(candidates.len() as u32) as usize;
         return Ok(Some(candidates[index].owner));
     }
     if strategy.id == 15 {

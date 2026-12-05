@@ -1325,7 +1325,7 @@ fn choose_environment(
     let (terrain, random_level) = match setup {
         TerrainSetup::Fixed(terrain) => (terrain, false),
         TerrainSetup::RandomCover => {
-            let terrain = if random.next_below(2) == 0 { Terrain::RandomCover } else { Terrain::Open };
+            let terrain = if random.unity_next(2) == 0 { Terrain::RandomCover } else { Terrain::Open };
             (terrain, false)
         }
         TerrainSetup::RandomLevel => (Terrain::Open, true),

@@ -73,11 +73,48 @@ impl RandomStream {
 
 /// The subtractive generator used by Unity/Mono `System.Random` and its
 /// training obstacle layout authoring path.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug)]
 pub struct DotNetRandom {
     seed_array: [i32; 56],
     inext: usize,
     inextp: usize,
+}
+
+impl serde::Serialize for DotNetRandom {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where S: serde::Serializer {
+        #[derive(serde::Serialize)]
+        struct State<'a> {
+            seed_array: &'a [i32],
+            inext: usize,
+            inextp: usize,
+        }
+        serde::Serialize::serialize(&State {
+            seed_array: &self.seed_array,
+            inext: self.inext,
+            inextp: self.inextp,
+        }, serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for DotNetRandom {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where D: serde::Deserializer<'de> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct State {
+            seed_array: Vec<i32>,
+            inext: usize,
+            inextp: usize,
+        }
+        let state: State = serde::Deserialize::deserialize(deserializer)?;
+        let seed_array = state.seed_array.try_into().map_err(|_| {
+            <D::Error as serde::de::Error>::custom(
+                "legacy Unity random state must contain 56 values",
+            )
+        })?;
+        Ok(Self { seed_array, inext: state.inext, inextp: state.inextp })
+    }
 }
 
 impl DotNetRandom {
