@@ -308,6 +308,8 @@ struct WorldCollider {
     #[serde(skip)]
     polygon_world_parts: Vec<Vec<Vec2>>,
     #[serde(skip)]
+    polygon_world_part_bounds: Vec<Option<Aabb>>,
+    #[serde(skip)]
     circle_world: Vec2,
     #[serde(skip)]
     bounds: Option<Aabb>,
@@ -324,6 +326,7 @@ impl WorldCollider {
             shape,
             polygon_world: Vec::new(),
             polygon_world_parts: Vec::new(),
+            polygon_world_part_bounds: Vec::new(),
             circle_world: Vec2::ZERO,
             bounds: None,
             cached_pose: None,
@@ -350,16 +353,22 @@ impl WorldCollider {
         match &self.shape {
             ShipShape::Polygon(vertices) => {
                 self.polygon_world_parts.clear();
+                self.polygon_world_part_bounds.clear();
                 pose.transform_into(vertices, &mut self.polygon_world);
                 self.bounds = Aabb::from_points(&self.polygon_world);
             }
             ShipShape::CompoundPolygon(paths) => {
                 self.polygon_world.clear();
                 self.polygon_world_parts.resize_with(paths.len(), Vec::new);
+                self.polygon_world_part_bounds.resize(paths.len(), None);
                 let mut bounds = None;
-                for (source, target) in paths.iter().zip(&mut self.polygon_world_parts) {
+                for ((source, target), part_bounds) in paths.iter()
+                    .zip(&mut self.polygon_world_parts)
+                    .zip(&mut self.polygon_world_part_bounds)
+                {
                     pose.transform_into(source, target);
-                    if let Some(part) = Aabb::from_points(target) {
+                    *part_bounds = Aabb::from_points(target);
+                    if let Some(part) = *part_bounds {
                         bounds = Some(bounds.map_or(part, |all: Aabb| Aabb {
                             min: Vec2::new(all.min.x.min(part.min.x), all.min.y.min(part.min.y)),
                             max: Vec2::new(all.max.x.max(part.max.x), all.max.y.max(part.max.y)),
@@ -369,6 +378,8 @@ impl WorldCollider {
                 self.bounds = bounds;
             }
             ShipShape::Box { offset, half_extents } => {
+                self.polygon_world_parts.clear();
+                self.polygon_world_part_bounds.clear();
                 let x = half_extents.x;
                 let y = half_extents.y;
                 let corners = [
@@ -383,6 +394,7 @@ impl WorldCollider {
             ShipShape::Circle { offset, radius } => {
                 self.polygon_world.clear();
                 self.polygon_world_parts.clear();
+                self.polygon_world_part_bounds.clear();
                 // Centered projectile/ship circles are rotation-invariant.
                 // Most moving shots use a zero local offset, so avoid a
                 // sin/cos calculation on every fixed physics step.
@@ -416,7 +428,11 @@ impl WorldCollider {
                 (point - self.circle_world).length_squared() <= radius * radius
             }
             ShipShape::CompoundPolygon(_) => self.polygon_world_parts.iter()
-                .any(|path| crate::collision::circle_overlaps_polygon(point, 0.0, path)),
+                .zip(&self.polygon_world_part_bounds)
+                .any(|(path, bounds)| bounds.is_some_and(|bounds|
+                    bounds.min.x <= point.x && point.x <= bounds.max.x &&
+                    bounds.min.y <= point.y && point.y <= bounds.max.y) &&
+                    crate::collision::circle_overlaps_polygon(point, 0.0, path)),
             _ => crate::collision::circle_overlaps_polygon(point, 0.0, &self.polygon_world),
         }
     }
@@ -444,8 +460,14 @@ impl WorldCollider {
         if self.bounds.is_none_or(|hull| !hull.overlaps(bounds)) { return false; }
         match &self.shape {
             ShipShape::Circle { radius: own, .. } => circles_overlap(self.circle_world, *own, center, radius),
-            ShipShape::CompoundPolygon(_) => self.polygon_world_parts.iter()
-                .any(|path| circle_overlaps_polygon(center, radius, path)),
+            ShipShape::CompoundPolygon(_) => {
+                let circle_bounds = Aabb::circle(center, radius);
+                self.polygon_world_parts.iter()
+                    .zip(&self.polygon_world_part_bounds)
+                    .any(|(path, bounds)| bounds.is_some_and(|bounds|
+                        bounds.overlaps(circle_bounds)) &&
+                        circle_overlaps_polygon(center, radius, path))
+            }
             _ => circle_overlaps_polygon(center, radius, &self.polygon_world),
         }
     }
@@ -599,15 +621,20 @@ impl WorldCollider {
                 circles_overlap(self.circle_world, *r1, other.circle_world, *r2)
             }
             (ShipShape::Circle { radius, .. }, _) => {
-                other.for_each_polygon(&mut |path|
-                    circle_overlaps_polygon(self.circle_world, *radius, path))
+                let bounds = Aabb::circle(self.circle_world, *radius);
+                other.for_each_polygon_with_bounds(&mut |path, part_bounds|
+                    part_bounds.overlaps(bounds) &&
+                        circle_overlaps_polygon(self.circle_world, *radius, path))
             }
             (_, ShipShape::Circle { radius, .. }) => {
-                self.for_each_polygon(&mut |path|
-                    circle_overlaps_polygon(other.circle_world, *radius, path))
+                let bounds = Aabb::circle(other.circle_world, *radius);
+                self.for_each_polygon_with_bounds(&mut |path, part_bounds|
+                    part_bounds.overlaps(bounds) &&
+                        circle_overlaps_polygon(other.circle_world, *radius, path))
             }
-            _ => self.for_each_polygon(&mut |first| other.for_each_polygon(&mut |second|
-                polygons_overlap(first, second))),
+            _ => self.for_each_polygon_with_bounds(&mut |first, first_bounds|
+                other.for_each_polygon_with_bounds(&mut |second, second_bounds|
+                    first_bounds.overlaps(second_bounds) && polygons_overlap(first, second))),
         }
     }
 
@@ -620,6 +647,22 @@ impl WorldCollider {
             ShipShape::CompoundPolygon(_) => self.polygon_world_parts.iter()
                 .any(|path| visit(path)),
             ShipShape::Polygon(_) | ShipShape::Box { .. } => visit(&self.polygon_world),
+        }
+    }
+
+    /// Visit each polygon together with its cached tight bounds. Compound
+    /// islands use these bounds to avoid expensive edge tests against distant
+    /// paths; ordinary shapes keep the same one-polygon path.
+    fn for_each_polygon_with_bounds(
+        &self, visit: &mut impl FnMut(&[Vec2], Aabb) -> bool,
+    ) -> bool {
+        match &self.shape {
+            ShipShape::Circle { .. } => false,
+            ShipShape::CompoundPolygon(_) => self.polygon_world_parts.iter()
+                .zip(&self.polygon_world_part_bounds)
+                .any(|(path, bounds)| bounds.is_some_and(|bounds| visit(path, bounds))),
+            ShipShape::Polygon(_) | ShipShape::Box { .. } => self.bounds
+                .is_some_and(|bounds| visit(&self.polygon_world, bounds)),
         }
     }
 }
@@ -2317,9 +2360,13 @@ impl KinematicPhysics {
                     &corners, direction, distance, collider.circle_world, *radius,
                 ),
                 ShipShape::CompoundPolygon(_) => collider.polygon_world_parts.iter()
-                    .filter_map(|path| swept_box_polygon_distance(
-                        &corners, direction, distance, path,
-                    )).min_by(f32::total_cmp),
+                    .zip(&collider.polygon_world_part_bounds)
+                    .filter_map(|(path, bounds)| bounds
+                        .filter(|bounds| bounds.overlaps(sweep_bounds))
+                        .and_then(|_| swept_box_polygon_distance(
+                            &corners, direction, distance, path,
+                        )))
+                    .min_by(f32::total_cmp),
                 _ => swept_box_polygon_distance(
                     &corners, direction, distance, &collider.polygon_world,
                 ),
