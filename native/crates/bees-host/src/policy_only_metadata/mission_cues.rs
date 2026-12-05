@@ -19,6 +19,19 @@ pub enum NativeMissionCue {
     PlutoGunshipArrived,
     PlutoReinforcementsScoutSelected,
     PlutoReinforcementsCombatReady,
+    PlutoPushbackBriefing,
+    PlutoPushbackVictory,
+    PlutoPushbackDefeat,
+    NeptunePressingForwardBriefing,
+    NeptunePressingForwardVictory,
+    NeptunePressingForwardDefeat,
+    NeptuneSeizeBriefing,
+    NeptuneSeizeVictory,
+    NeptuneSeizeDefeat,
+    PlutoEvacuationBriefing,
+    PlutoEvacuationSplitterShot,
+    PlutoEvacuationYellowJacketHit,
+    PlutoEvacuationComplete,
     /// The actual wave arrival, not a guessed elapsed-time trigger.
     /// Its selected narrative line remains unrelated to order scheduling.
     NeptuneProductionWave { number: u32 },
@@ -63,6 +76,19 @@ impl NativeMissionCue {
                 CampaignCue::PlutoAnomalyGunshipArrived | CampaignCue::PlutoAnomalyGunshipApproaching) |
             (Self::PlutoReinforcementsScoutSelected, CampaignCue::PlutoReinforcementsScoutSelected) |
             (Self::PlutoReinforcementsCombatReady, CampaignCue::PlutoReinforcementsCombatReady) |
+            (Self::PlutoPushbackBriefing, CampaignCue::PlutoPushbackBriefing { .. }) |
+            (Self::PlutoPushbackVictory, CampaignCue::PlutoPushbackVictory) |
+            (Self::PlutoPushbackDefeat, CampaignCue::PlutoPushbackDefeat) |
+            (Self::NeptunePressingForwardBriefing, CampaignCue::NeptunePressingForwardBriefing) |
+            (Self::NeptunePressingForwardVictory, CampaignCue::NeptunePressingForwardVictory) |
+            (Self::NeptunePressingForwardDefeat, CampaignCue::NeptunePressingForwardDefeat { .. }) |
+            (Self::NeptuneSeizeBriefing, CampaignCue::NeptuneSeizeBriefing) |
+            (Self::NeptuneSeizeVictory, CampaignCue::NeptuneSeizeVictory) |
+            (Self::NeptuneSeizeDefeat, CampaignCue::NeptuneSeizeDefeat) |
+            (Self::PlutoEvacuationBriefing, CampaignCue::PlutoEvacuationBriefing { .. }) |
+            (Self::PlutoEvacuationSplitterShot, CampaignCue::PlutoEvacuationSplitterShot) |
+            (Self::PlutoEvacuationYellowJacketHit, CampaignCue::PlutoEvacuationYellowJacketHit) |
+            (Self::PlutoEvacuationComplete, CampaignCue::PlutoEvacuationComplete { .. }) |
             (Self::UranusBumblebeeSpotted, CampaignCue::UranusOffensiveBumblebeeSpotted) |
             (Self::UranusBumblebeeHit, CampaignCue::UranusOffensiveBumblebeeHit) |
             (Self::UranusBumblebeeDestroyed, CampaignCue::UranusOffensiveBumblebeeDestroyed) |
@@ -107,10 +133,22 @@ impl NativeMissionCue {
             Some(CampaignDialogueSpec::UranusNewThreat { .. }) =>
                 matches!(self, Self::UranusBargeLost | Self::UranusBargeCharged |
                     Self::UranusReinforcements),
-            Some(CampaignDialogueSpec::PlutoPushback { .. }) |
-            Some(CampaignDialogueSpec::NeptuneSeizeMeans { .. }) |
-            Some(CampaignDialogueSpec::NeptunePressingForward { .. }) |
-            Some(CampaignDialogueSpec::PlutoEvacuation { .. }) | None => false,
+            Some(CampaignDialogueSpec::PlutoPushback { .. }) =>
+                matches!(self, Self::PlutoPushbackBriefing |
+                    Self::PlutoPushbackVictory | Self::PlutoPushbackDefeat),
+            Some(CampaignDialogueSpec::NeptuneSeizeMeans { .. }) =>
+                matches!(self, Self::NeptuneSeizeBriefing |
+                    Self::NeptuneSeizeVictory | Self::NeptuneSeizeDefeat),
+            Some(CampaignDialogueSpec::NeptunePressingForward { .. }) =>
+                matches!(self, Self::NeptunePressingForwardBriefing |
+                    Self::NeptunePressingForwardVictory |
+                    Self::NeptunePressingForwardDefeat),
+            Some(CampaignDialogueSpec::PlutoEvacuation { .. }) =>
+                matches!(self, Self::PlutoEvacuationBriefing |
+                    Self::PlutoEvacuationSplitterShot |
+                    Self::PlutoEvacuationYellowJacketHit |
+                    Self::PlutoEvacuationComplete),
+            None => false,
         }
     }
 }
