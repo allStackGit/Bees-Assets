@@ -4850,9 +4850,8 @@ impl NativeSoftwareRenderer {
                             view.combat.player_fire_barge_detonation_ready(ship_id));
                     }
                     0 if can_issue => {
-                        // Legacy snapshots intentionally lack authenticated
-                        // CanOverrideBounds and player Charge configuration.
-                        // Do not advertise an unsupported ability.
+                        // A player Charge appears only after scene startup
+                        // has installed its exact native world configuration.
                         if view.combat.player_game_barge_configured(ship_id) {
                             charge_barges += 1;
                             charges_ready += usize::from(

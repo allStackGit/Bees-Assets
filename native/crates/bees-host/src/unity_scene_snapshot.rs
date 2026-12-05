@@ -787,6 +787,12 @@ impl UnityShipSpecial {
                 .ok_or_else(invalid)?.into_native(catalog, true)?,
             ("none", 17) => return Err(invalid()),
             ("none", kind) if !matches!(kind, 0 | 10 | 18 | 19 | 22) => return Ok(None),
+            // Ship.ClearData resets CanOverrideBounds to false. The only
+            // source assignment to true is the Pluto campaign Scout, so an
+            // older Barge snapshot has an exact false value.
+            ("barge", 0) if schema < 30 => NativeAuthoredShipSpecial::Barge {
+                power: self.power, can_override_bounds: Some(false),
+            },
             ("barge", 0) if schema >= 30 && self.can_override_bounds.is_none() =>
                 return Err(invalid()),
             ("barge", 0) => NativeAuthoredShipSpecial::Barge {

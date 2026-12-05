@@ -51,9 +51,6 @@ impl NativeAuthoredShipSpecial {
                 else if let Some(can_override_bounds) = can_override_bounds {
                     world.configure_game_barge(id, power, can_override_bounds)?;
                 }
-                // Legacy snapshots never authenticated this source flag:
-                // retain automated Charge support but do not fabricate
-                // the player-specific bounds capability.
             }
             Self::YellowJacket { power } if policy => world.configure_policy_yellow_jacket(id, power)?,
             Self::Queen { minions } => {
