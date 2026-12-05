@@ -34,7 +34,8 @@ function validateDefinition(parameters) {
         return null;
     }
     if(!value||typeof value!=='object'||Array.isArray(value)||
-        Object.keys(value).sort().join(',')!=='environment_args,opponents'||
+        !['environment_args,opponents','environment_args,faction_balanced,opponents'].includes(Object.keys(value).sort().join(','))||
+        (Object.hasOwn(value,'faction_balanced')&&value.faction_balanced!==true)||
         !Array.isArray(value.opponents)||value.opponents.length<1||value.opponents.length>8)
         throw Error('Bees Design evaluation requires a frozen environment and 1–8 opponents.');
     const args=validateEnvironmentArgs(value.environment_args);
@@ -58,14 +59,15 @@ function validateDefinition(parameters) {
     });
     if(new Set(opponents.filter(o=>typeof o!=='string').map(o=>o.machine_id)).size>1)
         throw Error('Frozen Bees opponents must currently be stored on one learner machine.');
-    const definition={environment_args:args,opponents};
+    const definition={environment_args:args,opponents,...(value.faction_balanced===true?{faction_balanced:true}:{})};
     if(Buffer.byteLength(JSON.stringify(canonicalConditions(definition)))>3000)
         throw Error('Bees evaluation environment and opponent definition exceeds its immutable receipt limit.');
     return definition;
 }
 function canonicalConditions(definition) {
     return {environment_args:definition.environment_args,
-        opponents:definition.opponents.map(o=>typeof o==='string'?'scripted:'+o:'frozen:'+o.model_sha256)};
+        opponents:definition.opponents.map(o=>typeof o==='string'?'scripted:'+o:'frozen:'+o.model_sha256),
+        ...(definition.faction_balanced===true?{faction_balanced:true}:{})};
 }
 function casesFor(job) {
     if(job.evaluation_profile==='design-v1')return job.evaluation_definition.opponents.map((o,i)=>
