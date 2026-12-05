@@ -49,4 +49,8 @@ RUN set -e; mkdir -p /tmp/mlagents-wheels/original /tmp/mlagents-wheels/unpacked
     && python -m pip check \
     && python -c 'import sys, torch, triton, mlagents, mlagents_envs, yaml, tensorboard, onnxruntime; from mlagents.trainers.poca.trainer import POCATrainer; from mlagents.trainers.settings import RunOptions; assert sys.version_info[:2]==(3,11) and torch.version.hip; print(sys.version, torch.__version__, torch.version.hip, triton.__version__)' \
     && rm -rf /tmp/mlagents-wheels
+# Release 22 uses the TorchScript exporter (opset and dynamic_axes contract).
+# Torch >=2.9 defaults to dynamo; preserve the original export semantics.
+RUN python -c 'from pathlib import Path; from mlagents.trainers.torch_entities import model_serialization as m; p=Path(m.__file__); s=p.read_text(); old="torch.onnx.export(\\n"; assert s.count(old)==1 and "dynamo=" not in s; p.write_text(s.replace(old,old+"                dynamo=False,\\n"))' \
+    && python -c 'import io, torch, onnx, onnxruntime; from mlagents.trainers.torch_entities.model_serialization import SerializationSettings; model=torch.nn.Linear(4,2).eval(); x=torch.ones(1,4,device="cpu"); buffer=io.BytesIO(); torch.onnx.export(model,(x,),buffer,dynamo=False,opset_version=SerializationSettings.onnx_opset,input_names=["obs"],output_names=["actions"],dynamic_axes={"obs":{0:"batch"},"actions":{0:"batch"}}); data=buffer.getvalue(); onnx.checker.check_model(onnx.load_model_from_string(data)); session=onnxruntime.InferenceSession(data,providers=["CPUExecutionProvider"]); inputs=torch.ones(3,4); torch.testing.assert_close(torch.from_numpy(session.run(None,{"obs":inputs.numpy()})[0]),model(inputs).detach()); print("Legacy ONNX export and dynamic batch execution verified")'
 ENTRYPOINT []
