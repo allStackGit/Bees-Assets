@@ -1990,7 +1990,12 @@ impl BattleCatalog {
     pub(super) fn shipyard_has_factory(
         &self, progress: &CampaignProgress<'_>, side: i32,
     ) -> bool {
-        let source_shipyard = self.battles.iter().filter_map(|entry| entry.mission.as_ref())
+        // The original Challenge SquadMaker exposes ship construction only
+        // while the player still owns a living Factory, just like Campaign.
+        // Its missions have no NeptuneSeizeMeans preparation marker, so keep
+        // the canonical source campaign identity in this shared gate.
+        let source_shipyard = self.campaign_id.as_deref() == Some("original-human-challenge") ||
+            self.battles.iter().filter_map(|entry| entry.mission.as_ref())
             .any(|mission| mission.player_side == side && matches!(mission.preparation,
                 Some(bees_host::presentation::NativeCampaignPreparation::NeptuneSeizeMeans)));
         !source_shipyard || progress.owns_living_factory(side)
