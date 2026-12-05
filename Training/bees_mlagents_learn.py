@@ -803,6 +803,71 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                         (worker, decision_steps)
                     )
 
+        remaining = {worker.worker_id:0 for worker in idle_workers}
+        for entries in behavior_entries.values():
+            for worker,_ in entries:
+                remaining[worker.worker_id] += 1
+        sent = set()
+        streaming = False
+
+        def send_ready(force=False):
+            if not force and not streaming:
+                return
+            ready = [worker for worker in idle_workers
+                     if worker.worker_id not in sent and remaining[worker.worker_id]==0]
+            if force and len(sent)+len(ready)!=len(idle_workers):
+                raise RuntimeError("Incomplete actions for a ready Unity worker.")
+            sent.update(worker.worker_id for worker in ready)
+            with hierarchical_timer("BeesBatch.send"):
+                for worker in ready:
+                    all_action_info = worker_actions[worker.worker_id]
+                    # This full object never leaves the trainer process and remains
+                    # the source of PPO trajectory action/log-prob/entropy data.
+                    worker.previous_all_action_info = all_action_info
+                    ipc_action_info = {
+                        behavior_name: make_ipc_action_info(info)
+                        for behavior_name, info in all_action_info.items()
+                    }
+                    try:
+                        parameters = getattr(self, "_bees_policy_telemetry_parameters", None)
+                        if (parameters is not None and
+                                getattr(worker, "_bees_policy_telemetry_parameters", None) is not parameters):
+                            # The worker queues these side-channel values before
+                            # the same STEP's actions. Unity processes them before
+                            # applying the actions, not at the end of the battle.
+                            worker.send(EnvironmentCommand.ENVIRONMENT_PARAMETERS, parameters)
+                            worker._bees_policy_telemetry_parameters = parameters
+                        worker.send(EnvironmentCommand.STEP, ipc_action_info)
+                        worker.waiting = True
+                    except UnityCommunicationException as exc:
+                        # A Unity child can disappear after we selected it as idle but before the
+                        # batched action send reaches its multiprocessing pipe. Route that race back
+                        # through ML-Agents' normal ENV_EXITED recovery instead of letting a local
+                        # broken pipe escape and recycle the entire WAN actor session.
+                        self.step_queue.put(
+                            EnvironmentResponse(
+                                EnvironmentCommand.ENV_EXITED,
+                                worker.worker_id,
+                                exc,
+                            )
+                        )
+
+
+        def finish_shared(name, run_out):
+            policy = self.policies[name]
+            _,global_agent_ids,ranges = shared_batches[name]
+            policy.save_memories(global_agent_ids,run_out.get("memory_out"))
+            policy.check_nan_action(run_out.get("action"))
+            with hierarchical_timer("BeesBatch.split"):
+                for worker,decisions,start,end in ranges:
+                    local_outputs = split_outputs(run_out,start,end)
+                    worker_actions[worker.worker_id][name] = ActionInfo(
+                        action=local_outputs.get("action",ActionTuple()),
+                        env_action=local_outputs.get("env_action",ActionTuple()),
+                        outputs=local_outputs,agent_ids=list(decisions.agent_id))
+                    remaining[worker.worker_id] -= 1
+            send_ready()
+
         # Shared GPU Torch policies have immutable per-behavior keys.
         # Prepare each ready cohort once and submit all of them before the
         # first blocking response. The owner can combine the same keys from
@@ -833,22 +898,29 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                 shared_clients.setdefault(client,[]).append((behavior_name,key,steps,ids))
             if shared_batches and profiler is not None:
                 profiler.observe("policy_inference_prepare",time.perf_counter()-prepare_started)
-        shared_outputs = {}
+        streaming = bool(shared_clients)
+        send_ready()
         for client,cohorts in shared_clients.items():
             started = time.perf_counter()
-            outputs = client.request_many([(key,steps,ids) for _,key,steps,ids in cohorts])
-            if len(outputs)!=len(cohorts):
+            requests = [(key,steps,ids) for _,key,steps,ids in cohorts]
+            iterator = (client.iter_results(requests) if callable(getattr(client,"iter_results",None))
+                        else enumerate(client.request_many(requests)))
+            received = set()
+            for index,output in iterator:
+                if type(index) is not int or not 0<=index<len(cohorts) or index in received:
+                    raise RuntimeError("Invalid shared inference cohort index.")
+                received.add(index)
+                finish_shared(cohorts[index][0],output)
+            if len(received)!=len(cohorts):
                 raise RuntimeError("Shared inference returned an incomplete policy cohort.")
             if profiler is not None:
-                # Attribute cohort wall time once, not once per overlapping
-                # request, while retaining each actual batch's agent count.
                 profiler.observe("policy_inference",time.perf_counter()-started)
                 for _,_,steps,_ in cohorts:
                     profiler.observe_inference_batch(len(steps))
-            for (name,_,_,_),output in zip(cohorts,outputs):
-                shared_outputs[name] = output
 
         for behavior_name, entries in behavior_entries.items():
+            if behavior_name in shared_batches:
+                continue
             policy = self.policies[behavior_name]
             if not isinstance(policy, TorchPolicy):
                 if getattr(policy, "bees_batch_inference_safe", False) and len(entries) > 1:
@@ -877,53 +949,52 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                         worker_actions[worker.worker_id][behavior_name] = policy.get_action(
                             decision_steps, worker.worker_id
                         )
+                for worker,_ in entries:
+                    remaining[worker.worker_id] -= 1
+                send_ready()
                 continue
 
-            if behavior_name in shared_outputs:
-                batched_steps,global_agent_ids,ranges = shared_batches[behavior_name]
-                run_out = shared_outputs[behavior_name]
-            else:
-                prepare_started = time.perf_counter() if profiler is not None else 0.0
-                with hierarchical_timer("BeesBatch.prepare"):
-                    batched_steps = concatenate_decision_steps(
-                        entries, policy.behavior_spec.action_spec
+            prepare_started = time.perf_counter() if profiler is not None else 0.0
+            with hierarchical_timer("BeesBatch.prepare"):
+                batched_steps = concatenate_decision_steps(
+                    entries, policy.behavior_spec.action_spec
+                )
+                global_agent_ids = []
+                ranges = []
+                start = 0
+                for worker, decision_steps in entries:
+                    end = start + len(decision_steps)
+                    ranges.append((worker, decision_steps, start, end))
+                    global_agent_ids.extend(
+                        get_global_agent_id(worker.worker_id, int(agent_id))
+                        for agent_id in decision_steps.agent_id
                     )
-                    global_agent_ids = []
-                    ranges = []
-                    start = 0
-                    for worker, decision_steps in entries:
-                        end = start + len(decision_steps)
-                        ranges.append((worker, decision_steps, start, end))
-                        global_agent_ids.extend(
-                            get_global_agent_id(worker.worker_id, int(agent_id))
-                            for agent_id in decision_steps.agent_id
-                        )
-                        start = end
+                    start = end
 
+            if profiler is not None:
+                profiler.observe(
+                    "policy_inference_prepare", time.perf_counter() - prepare_started
+                )
+                profiler.observe_inference_batch(len(batched_steps))
+            inference_started = time.perf_counter() if profiler is not None else 0.0
+            try:
+                if cpu_actor_cache is None:
+                    # Action selection does not need autograd bookkeeping.
+                    with torch.inference_mode():
+                        run_out = policy.evaluate(batched_steps, global_agent_ids)
+                else:
+                    cpu_actor = cpu_actor_cache.get(behavior_name, policy)
+                    run_out = evaluate_on_cpu(
+                        policy,
+                        cpu_actor,
+                        batched_steps,
+                        global_agent_ids,
+                    )
+            finally:
                 if profiler is not None:
                     profiler.observe(
-                        "policy_inference_prepare", time.perf_counter() - prepare_started
+                        "policy_inference", time.perf_counter() - inference_started
                     )
-                    profiler.observe_inference_batch(len(batched_steps))
-                inference_started = time.perf_counter() if profiler is not None else 0.0
-                try:
-                    if cpu_actor_cache is None:
-                        # Action selection does not need autograd bookkeeping.
-                        with torch.inference_mode():
-                            run_out = policy.evaluate(batched_steps, global_agent_ids)
-                    else:
-                        cpu_actor = cpu_actor_cache.get(behavior_name, policy)
-                        run_out = evaluate_on_cpu(
-                            policy,
-                            cpu_actor,
-                            batched_steps,
-                            global_agent_ids,
-                        )
-                finally:
-                    if profiler is not None:
-                        profiler.observe(
-                            "policy_inference", time.perf_counter() - inference_started
-                        )
 
             policy.save_memories(global_agent_ids, run_out.get("memory_out"))
             policy.check_nan_action(run_out.get("action"))
@@ -937,40 +1008,10 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                         outputs=local_outputs,
                         agent_ids=list(decision_steps.agent_id),
                     )
+                    remaining[worker.worker_id] -= 1
+            send_ready()
 
-        with hierarchical_timer("BeesBatch.send"):
-            for worker in idle_workers:
-                all_action_info = worker_actions[worker.worker_id]
-                # This full object never leaves the trainer process and remains
-                # the source of PPO trajectory action/log-prob/entropy data.
-                worker.previous_all_action_info = all_action_info
-                ipc_action_info = {
-                    behavior_name: make_ipc_action_info(info)
-                    for behavior_name, info in all_action_info.items()
-                }
-                try:
-                    parameters = getattr(self, "_bees_policy_telemetry_parameters", None)
-                    if (parameters is not None and
-                            getattr(worker, "_bees_policy_telemetry_parameters", None) is not parameters):
-                        # The worker queues these side-channel values before
-                        # the same STEP's actions. Unity processes them before
-                        # applying the actions, not at the end of the battle.
-                        worker.send(EnvironmentCommand.ENVIRONMENT_PARAMETERS, parameters)
-                        worker._bees_policy_telemetry_parameters = parameters
-                    worker.send(EnvironmentCommand.STEP, ipc_action_info)
-                    worker.waiting = True
-                except UnityCommunicationException as exc:
-                    # A Unity child can disappear after we selected it as idle but before the
-                    # batched action send reaches its multiprocessing pipe. Route that race back
-                    # through ML-Agents' normal ENV_EXITED recovery instead of letting a local
-                    # broken pipe escape and recycle the entire WAN actor session.
-                    self.step_queue.put(
-                        EnvironmentResponse(
-                            EnvironmentCommand.ENV_EXITED,
-                            worker.worker_id,
-                            exc,
-                        )
-                    )
+        send_ready(force=True)
 
     batched_queue_steps._bees_batched_inference = True
     batched_queue_steps._bees_cpu_inference = bool(cpu_inference)
