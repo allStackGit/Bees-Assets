@@ -440,29 +440,39 @@ class PreparedObservationChunks:
         pool = chunk["pool"]
         index = len(self.chunks)
         self.chunks.append(chunk)
-        ids = np.empty(len(pool), dtype=np.int64)
-        for row,key in enumerate(chunk.pop("fingerprints")):
-            candidates = self.candidates.setdefault(key, [])
-            identity = None
-            for candidate in candidates:
-                prior_chunk, prior_row = self.canonical[candidate]
-                if self._equal(self.chunks[prior_chunk]["pool"], prior_row, pool, row):
-                    identity = candidate
-                    break
-            if identity is None:
-                identity = len(self.canonical)
-                self.canonical.append((index,row))
-                self.focal.append(-1)
-                candidates.append(identity)
-            ids[row] = identity
-            if row < chunk["rows"] and self.focal[identity] < 0:
-                self.focal[identity] = self.rows+row
+        fingerprints = chunk.pop("fingerprints")
+        if chunk["groups"].shape[1] == 0:
+            # Duel samples have no teammate rows. Focal rows must always
+            # remain distinct PPO samples, so hashing and interning them
+            # cannot reduce this chunk. Later fleet chunks can maintain
+            # their own canonical rows without changing any values.
+            if len(pool) != chunk["rows"]:
+                raise RuntimeError("Unexpected extra observations in a focal-only chunk.")
+            ids = None
+        else:
+            ids = np.empty(len(pool), dtype=np.int64)
+            for row,key in enumerate(fingerprints):
+                candidates = self.candidates.setdefault(key, [])
+                identity = None
+                for candidate in candidates:
+                    prior_chunk, prior_row = self.canonical[candidate]
+                    if self._equal(self.chunks[prior_chunk]["pool"], prior_row, pool, row):
+                        identity = candidate
+                        break
+                if identity is None:
+                    identity = len(self.canonical)
+                    self.canonical.append((index,row))
+                    self.focal.append(-1)
+                    candidates.append(identity)
+                ids[row] = identity
+                if row < chunk["rows"] and self.focal[identity] < 0:
+                    self.focal[identity] = self.rows+row
         chunk["canonical"] = ids
         self.rows += chunk["rows"]
-        self.nbytes += (pool.nbytes + chunk["groups"].nbytes + ids.nbytes
+        self.nbytes += (pool.nbytes + chunk["groups"].nbytes
                         + sum(mask.nbytes for mask in chunk["presence"].values())
                         + chunk["movement"].nbytes + chunk["faction"].nbytes
-                        + len(pool)*256)
+                        + (ids.nbytes + len(pool)*256 if ids is not None else 0))
         weapons = chunk.pop("weapons")
         if self.weapon_keys is not None and weapons is not None:
             # Intern exact occupied weapon-set bit keys during ingestion,
@@ -577,7 +587,8 @@ class PreparedObservationChunks:
             local = part["groups"]
             dest = groups[start:start+part["rows"],:local.shape[1]]
             valid = local>=0
-            dest[valid] = remap[part["canonical"][local[valid]]]
+            if part["canonical"] is not None:
+                dest[valid] = remap[part["canonical"][local[valid]]]
             start += part["rows"]
         # The frozen buffer still owns references into each original pool.
         # Preserve an exact row map so it can use the combined pool too,
@@ -585,8 +596,12 @@ class PreparedObservationChunks:
         row_maps = {}
         start = 0
         for part in self.chunks:
-            mapping = remap[part["canonical"]].copy()
-            mapping[:part["rows"]] = np.arange(start,start+part["rows"],dtype=np.int64)
+            focal_rows = np.arange(start,start+part["rows"],dtype=np.int64)
+            if part["canonical"] is None:
+                mapping = focal_rows
+            else:
+                mapping = remap[part["canonical"]].copy()
+                mapping[:part["rows"]] = focal_rows
             row_maps[id(part["pool"])] = mapping
             start += part["rows"]
         return {"pool":pool,"presence":presence,"groups":groups,"limits":limits,
