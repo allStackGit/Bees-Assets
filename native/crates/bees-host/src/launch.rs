@@ -57,6 +57,8 @@ use sha2::{Digest, Sha256};
 mod battle_catalog;
 #[path = "career_saves.rs"]
 mod career_saves;
+#[path = "native_profile_backup.rs"]
+mod native_profile_backup;
 #[path = "terminal_recording.rs"]
 mod terminal_recording;
 #[path = "unity_library_progress.rs"]
@@ -2310,6 +2312,8 @@ enum NativeUserDataOperation {
     GetCampaignCheckpoint(PathBuf),
     ImportUnityProfile(PathBuf),
     Store(PathBuf),
+    BackupNativeProfile(PathBuf),
+    RestoreNativeProfile(PathBuf),
 }
 
 const UNITY_SETTINGS_VERSION: f32 = 5.0;
@@ -2464,6 +2468,12 @@ fn run_hivemind_user_data(
     {
         return Err(invalid("campaign checkpoint download requires DataFile __campaign_checkpoint__").into());
     }
+    if matches!(&operation,
+        NativeUserDataOperation::BackupNativeProfile(_) |
+        NativeUserDataOperation::RestoreNativeProfile(_)
+    ) && data_file != "__native_profile_v1__" {
+        return Err(invalid("native profile backup requires DataFile __native_profile_v1__").into());
+    }
     #[cfg(not(feature = "client"))]
     if matches!(&operation, NativeUserDataOperation::ImportUnityProfile(_)) {
         return Err(invalid("full Unity profile import requires a client-enabled build").into());
@@ -2484,9 +2494,15 @@ fn run_hivemind_user_data(
             validate_native_user_data_contents(&contents)?;
             Some(contents)
         }
+        NativeUserDataOperation::BackupNativeProfile(path) => {
+            let contents = native_profile_backup::encode_profile(path)?;
+            validate_native_user_data_contents(&contents)?;
+            Some(contents)
+        }
         NativeUserDataOperation::Get(_) |
         NativeUserDataOperation::GetCampaignCheckpoint(_) |
-        NativeUserDataOperation::ImportUnityProfile(_) => None,
+        NativeUserDataOperation::ImportUnityProfile(_) |
+        NativeUserDataOperation::RestoreNativeProfile(_) => None,
     };
 
     let mut connection = DurableHiveMindConnection::open(checkpoint)?;
@@ -2515,6 +2531,12 @@ fn run_hivemind_user_data(
         }
         (NativeUserDataOperation::Store(_), Some(contents)) => vec![worker.store_user_data(
             &mut connection, user_id, &data_file, contents, auth_ticket.as_deref(),
+        )],
+        (NativeUserDataOperation::BackupNativeProfile(_), Some(contents)) => vec![worker.store_user_data(
+            &mut connection, user_id, &data_file, contents, auth_ticket.as_deref(),
+        )],
+        (NativeUserDataOperation::RestoreNativeProfile(_), None) => vec![worker.get_user_data(
+            &mut connection, user_id, &data_file, auth_ticket.as_deref(),
         )],
         _ => return Err(invalid("invalid native user-data operation").into()),
     }.into_iter().collect::<Result<Vec<_>, _>>()
@@ -2570,6 +2592,8 @@ fn run_hivemind_user_data(
         NativeUserDataOperation::GetCampaignCheckpoint(_) => "get_campaign_checkpoint",
         NativeUserDataOperation::ImportUnityProfile(_) => "import_unity_profile",
         NativeUserDataOperation::Store(_) => "store",
+        NativeUserDataOperation::BackupNativeProfile(_) => "backup_native_profile",
+        NativeUserDataOperation::RestoreNativeProfile(_) => "restore_native_profile",
     };
     let transferred_bytes = match operation {
         NativeUserDataOperation::Get(path) => {
@@ -2626,6 +2650,24 @@ fn run_hivemind_user_data(
             }
             store_bytes
         }
+        NativeUserDataOperation::BackupNativeProfile(_) => {
+            let response = responses.get(&request_hashes[0]).ok_or_else(|| invalid("missing correlated native profile backup response"))?;
+            if response.status != Some(200) {
+                return Err(invalid(format!("HiveMind rejected native profile backup with status {:?}",
+                    response.status)).into());
+            }
+            store_bytes
+        }
+        NativeUserDataOperation::RestoreNativeProfile(destination) => {
+            let response = responses.get(&request_hashes[0]).ok_or_else(|| invalid("missing correlated native profile response"))?;
+            validate_response(response, &data_file)?;
+            let Some(contents) = response.contents.as_deref() else {
+                return Err(io::Error::new(ErrorKind::NotFound,
+                    "HiveMind has no native profile backup for this account").into());
+            };
+            validate_native_user_data_contents(contents)?;
+            native_profile_backup::restore_profile(contents, &destination)?
+        }
     };
     println!("{}", json!({
         "kind": "native_hivemind_user_data",
@@ -2645,7 +2687,7 @@ fn run_hivemind_user_data(
 const USAGE: &str = "Usage: bees [play|run|serve] <run.json> [--output-dir <new-dir>] [--capture <frame.ppm>]
        bees hivemind-reconcile <connection-checkpoint.json> --list
        bees hivemind-reconcile <connection-checkpoint.json> --review <review.json>
-       bees hivemind-user-data <endpoint> <user-id|steam> <DataFile> (--get <new-file> | --get-campaign-checkpoint <new-private-dir> | --import-unity-profile <new-private-dir> | --store <source-file>) --checkpoint <connection.json> [--campaign-catalog <catalog.json>] [--challenge-catalog <catalog.json>] [--auth-ticket-env <name>] [--allow-insecure-loopback]
+       bees hivemind-user-data <endpoint> <user-id|steam> <DataFile> (--get <new-file> | --get-campaign-checkpoint <new-private-dir> | --import-unity-profile <new-private-dir> | --store <source-file> | --backup-native-profile <save-root> | --restore-native-profile <new-private-dir>) --checkpoint <connection.json> [--campaign-catalog <catalog.json>] [--challenge-catalog <catalog.json>] [--auth-ticket-env <name>] [--allow-insecure-loopback]
        bees extract-unity-campaign-checkpoint <__campaign_checkpoint__> --output-dir <new-private-dir> [--campaign-catalog <catalog.json>] [--challenge-catalog <catalog.json>]
        bees menu <catalog.json> --output-dir <battle-runs>
        bees library <library.json> --output-dir <player-save-root>
@@ -3349,6 +3391,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     ))),
                 Some("--store") if operation.is_none() =>
                     operation = Some(NativeUserDataOperation::Store(PathBuf::from(
+                        args.next().ok_or_else(|| invalid(USAGE))?,
+                    ))),
+                Some("--backup-native-profile") if operation.is_none() =>
+                    operation = Some(NativeUserDataOperation::BackupNativeProfile(PathBuf::from(
+                        args.next().ok_or_else(|| invalid(USAGE))?,
+                    ))),
+                Some("--restore-native-profile") if operation.is_none() =>
+                    operation = Some(NativeUserDataOperation::RestoreNativeProfile(PathBuf::from(
                         args.next().ok_or_else(|| invalid(USAGE))?,
                     ))),
                 Some("--checkpoint") if checkpoint.is_none() =>
