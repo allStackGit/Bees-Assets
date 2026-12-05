@@ -16,9 +16,9 @@ use bees_gameplay::level_host::NativeLevelStopKind;
 use bees_gameplay::squads::SquadRosterError;
 use bees_hivemind::session::SquadLifetime;
 use bees_host::durable_connection::DurableHiveMindConnection;
-use bees_host::socket_worker::NativeSocketWorker;
-use bees_host::socket::{SetupKind, SetupLevelIdentity};
-use bees_host::runtime::{NativeHostRuntime, NativeHostSocketEvent};
+use bees_host::socket_worker::{NativeSocketWorker, NativeSocketWorkerError};
+use bees_host::socket::{HiveMindSocketError, SetupKind, SetupLevelIdentity};
+use bees_host::runtime::{HostNetworkError, NativeHostRuntime, NativeHostSocketEvent};
 use bees_host::checkpoint_file::{NativeHostCheckpointFile, persist_new_json};
 use bees_host::source_command_scheduler::{NativeSourceCommandScheduler, NativeSourceCommandSchedulerCheckpoint};
 use bees_host::policy_only_metadata::NativePolicyOnlyMetadata;
@@ -1674,12 +1674,16 @@ fn bind_evaluation_episode(
 
 struct RunNetwork {
     worker: NativeSocketWorker,
+    endpoint: String,
+    allow_insecure_loopback: bool,
     levels: Vec<i32>,
     next_level: usize,
     server_game_id: Option<i64>,
     user_id: u64,
     version: f32,
     auth_ticket: Option<String>,
+    steam_ticket: bool,
+    auth_retry_attempted: bool,
     flush_seconds: u32,
     issue_source_commands: bool,
     scheduler: NativeSourceCommandScheduler,
@@ -1690,16 +1694,16 @@ struct RunNetwork {
     setup_requested: bool,
 }
 
-fn resolve_hivemind_credentials(config: &HiveMindConfig) -> io::Result<(u64, Option<String>)> {
+fn resolve_hivemind_credentials(config: &HiveMindConfig) -> io::Result<(u64, Option<String>, bool)> {
     if let Some(name) = config.auth_ticket_env.as_ref() {
         if let Ok(ticket) = env::var(name) {
-            return Ok((config.user_id, Some(ticket)));
+            return Ok((config.user_id, Some(ticket), false));
         }
     }
     #[cfg(feature = "client")]
     if config.endpoint.starts_with("wss://") {
         if let Some(identity) = steam_auth::identity() {
-            return Ok((identity.user_id, Some(identity.ticket_hex)));
+            return Ok((identity.user_id, Some(identity.ticket_hex), true));
         }
         return Err(invalid(
             "secure HiveMind requires a configured auth ticket or an available Steam Web API ticket",
@@ -1716,7 +1720,7 @@ fn resolve_hivemind_credentials(config: &HiveMindConfig) -> io::Result<(u64, Opt
             "headless secure HiveMind requires auth_ticket_env",
         ));
     }
-    Ok((config.user_id, None))
+    Ok((config.user_id, None, false))
 }
 
 impl RunNetwork {
@@ -1752,7 +1756,7 @@ impl RunNetwork {
                 "source": "original_connection_checkpoint",
             }));
         }
-        let (user_id, auth_ticket) = resolve_hivemind_credentials(config)?;
+        let (user_id, auth_ticket, steam_ticket) = resolve_hivemind_credentials(config)?;
         let levels = levels.iter().map(|level| i32::try_from(level.level_id)
             .map_err(|_| invalid("HiveMind server LevelId must fit int32"))).collect::<Result<Vec<_>,_>>()?;
         if fixed_dt_by_level.len() != levels.len() {
@@ -1762,9 +1766,12 @@ impl RunNetwork {
         let network = Self {
             worker: NativeSocketWorker::start(config.endpoint.clone(), config.allow_insecure_loopback)
                 .map_err(|error| contextual("HiveMind network startup", error))?,
+            endpoint: config.endpoint.clone(),
+            allow_insecure_loopback: config.allow_insecure_loopback,
             levels, next_level: 0, server_game_id: game_id,
             user_id, version: config.version,
-            auth_ticket, flush_seconds: config.shutdown_flush_seconds,
+            auth_ticket, steam_ticket, auth_retry_attempted: false,
+            flush_seconds: config.shutdown_flush_seconds,
             issue_source_commands: config.issue_source_commands,
             scheduler, recorded_network_events: 0,
             recorded_network_syncs: 0,
@@ -1818,13 +1825,55 @@ impl RunNetwork {
     ) -> io::Result<()> {
         let mut recorded_this_poll = false;
         for _ in 0..16 {
-            let event = if self.issue_source_commands {
+            let result = if self.issue_source_commands {
                 host.poll_network_and_continue_source_commands(&mut self.worker)
             } else {
                 host.poll_network(&mut self.worker)
             };
-            let Some(event) = event
-                .map_err(|error| contextual("HiveMind network", error))? else { break; };
+            let event = match result {
+                Ok(Some(event)) => event,
+                Ok(None) => break,
+                Err(HostNetworkError::Transport {
+                    error: NativeSocketWorkerError::Socket(
+                        HiveMindSocketError::SetupRejected(401),
+                    ), ..
+                }) if self.steam_ticket && !self.auth_retry_attempted => {
+                    // The server explicitly refused authentication, so the
+                    // prior initial setup is known not to have created a
+                    // Game. Retire that exact checkpointed attempt before
+                    // obtaining a fresh Steam ticket and allocating a new
+                    // setup hash on a replacement socket.
+                    self.auth_retry_attempted = true;
+                    #[cfg(feature = "client")]
+                    {
+                        let identity = steam_auth::identity().ok_or_else(|| invalid(
+                            "Steam could not refresh the rejected HiveMind authentication ticket",
+                        ))?;
+                        let request_hash = host.connection_mut().connection()
+                            .pending_setup_hash(&self.run_identity)
+                            .ok_or_else(|| invalid(
+                                "rejected HiveMind setup has no durable pending request hash",
+                            ))?;
+                        host.connection_mut().reject_setup_authentication(
+                            &self.run_identity, request_hash, 401,
+                        ).map_err(|error| contextual("retire rejected HiveMind setup", error))?;
+                        self.user_id = identity.user_id;
+                        self.auth_ticket = Some(identity.ticket_hex);
+                        self.worker = NativeSocketWorker::start(
+                            self.endpoint.clone(), self.allow_insecure_loopback,
+                        ).map_err(|error| contextual("restart HiveMind network", error))?;
+                        let (kind, game_id) = self.server_game_id
+                            .map_or((SetupKind::Initial, 0), |id| (SetupKind::Reconnect, id));
+                        self.setup_next(host.connection_mut(), kind, game_id)?;
+                        println!("{}", json!({"kind": "hivemind_auth_ticket_refreshed",
+                            "retry": 1, "reason": "setup_rejected_401"}));
+                        continue;
+                    }
+                    #[cfg(not(feature = "client"))]
+                    return Err(invalid("Steam ticket refresh is unavailable in this build"));
+                }
+                Err(error) => return Err(contextual("HiveMind network", error)),
+            };
             // Snapshot the authenticated ingress after the canonical host
             // accepted it but before consuming this event's setup/command
             // continuation. No second response decoder or game ledger.

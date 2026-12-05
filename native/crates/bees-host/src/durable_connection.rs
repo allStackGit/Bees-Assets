@@ -195,6 +195,17 @@ impl DurableHiveMindConnection {
         self.persist_or_poison()
     }
 
+    /// Persist retirement of an explicitly rejected Steam authentication
+    /// attempt before the launcher allocates and transmits its replacement.
+    pub fn reject_setup_authentication(
+        &mut self, run_identity: &str, request_hash: i64, status: i32,
+    ) -> Result<(), DurableConnectionError> {
+        self.ensure_available()?;
+        self.connection.reject_setup_authentication(run_identity, request_hash, status)
+            .map_err(DurableConnectionError::Protocol)?;
+        self.persist_or_poison()
+    }
+
     pub fn request_strategy(
         &mut self,
         owner: SquadLifetime,

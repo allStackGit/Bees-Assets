@@ -283,6 +283,11 @@ impl NativeHiveMindConnection {
             setup.game_id.is_none() && setup.pending_hash.is_some())
     }
 
+    pub fn pending_setup_hash(&self, run_identity: &str) -> Option<i64> {
+        self.setup_binding.as_ref().filter(|setup|
+            setup.run_identity == run_identity).and_then(|setup| setup.pending_hash)
+    }
+
     /// Persist this setup request before the socket can transmit it.
     /// If an earlier initial setup may have reached the server but its
     /// response was never committed, refuse to create a duplicate Game.
@@ -332,6 +337,33 @@ impl NativeHiveMindConnection {
         }
         setup.game_id = Some(game_id);
         setup.pending_hash = None;
+        Ok(())
+    }
+
+    /// Retire an explicitly authentication-rejected setup before issuing a
+    /// fresh ticket and a new request hash. This is safe only for HTTP 401:
+    /// the server has affirmatively refused the request, so an initial
+    /// setup cannot have created an untracked Game. Other setup failures
+    /// remain ambiguous and must not authorize a duplicate Game.
+    pub fn reject_setup_authentication(
+        &mut self, run_identity: &str, request_hash: i64, status: i32,
+    ) -> Result<(), HiveMindProtocolError> {
+        if status != 401 {
+            return Err(HiveMindProtocolError::InvalidRequest);
+        }
+        let has_game_id = {
+            let setup = self.setup_binding.as_mut()
+                .ok_or(HiveMindProtocolError::InvalidRequest)?;
+            if setup.run_identity != run_identity || setup.pending_hash != Some(request_hash) {
+                return Err(HiveMindProtocolError::InvalidRequest);
+            }
+            let has_game_id = setup.game_id.is_some();
+            if has_game_id { setup.pending_hash = None; }
+            has_game_id
+        };
+        if !has_game_id {
+            self.setup_binding = None;
+        }
         Ok(())
     }
 
