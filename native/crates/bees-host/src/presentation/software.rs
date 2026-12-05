@@ -3502,13 +3502,16 @@ impl NativeSoftwareRenderer {
             view.combat.events().len(), view.player_authority.player_viewer_side());
         if self.beacon_alert_frame == Some(frame) { return None; }
         self.beacon_alert_frame = Some(frame);
-        let ids = view.combat.render_ships().filter_map(|(ship, _)| {
+        let ships: Vec<_> = view.combat.render_ships().collect();
+        let ids = ships.iter().filter_map(|(ship, _)| {
             (ship.ship_type == bees_sim::ship_assets::BEACON_TYPE &&
                 view.roster.owning_squad(ship.entity_id)
                     .is_some_and(|owner| view.is_local_player_squad(owner)))
                 .then_some(ship.entity_id)
         });
-        let measurements = beacon_alerts_for(view, ids, &mut self.beacon_alert_workspace);
+        let measurements = beacon_alerts_for(
+            view, &ships, ids, &mut self.beacon_alert_workspace,
+        );
         Some(measurements)
     }
 

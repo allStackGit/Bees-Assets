@@ -3415,8 +3415,9 @@ fn current_state(
     let source_fog = view.player_authority.player_fog_of_war_enabled();
     let finale_focus = (!spectator).then(|| view.pluto_finale_focus_for(side)).flatten();
     let fog = source_fog && finale_focus.is_none();
+    let rendered_ships: Vec<_> = view.combat.render_ships().collect();
     let beacon_counts = crate::presentation::beacon_alerts_for(view,
-        view.combat.render_ships().filter_map(|(ship, _)| {
+        &rendered_ships, rendered_ships.iter().filter_map(|(ship, _)| {
             (!spectator && ship.ship_type == bees_sim::ship_assets::BEACON_TYPE &&
                 view.roster.owning_squad(ship.entity_id)
                     .is_some_and(|owner| owns_player_side(view, owner, side)))
@@ -3431,7 +3432,7 @@ fn current_state(
     // ship roster on every network state projection. Fogged contacts still
     // share one precomputed visibility set with ships and squad overlays.
     let visible_ids: Option<HashSet<i64>> = if fog {
-        Some(view.combat.render_ships()
+        Some(rendered_ships.iter().copied()
             .filter(|(ship, body)|
                 view.roster.owning_squad(ship.entity_id)
                     .is_some_and(|owner| owns_player_side(view, owner, side)) ||
@@ -3440,7 +3441,7 @@ fn current_state(
     } else { None };
     let mut visible_ship_types = [false; SHIP_TYPE_COUNT];
     let mut visible_class_vitals = [None; SHIP_TYPE_COUNT];
-    let ships: Vec<_> = view.combat.render_ships().filter_map(|(ship, body)| {
+    let ships: Vec<_> = rendered_ships.iter().copied().filter_map(|(ship, body)| {
         if visible_ids.as_ref().is_some_and(|ids| !ids.contains(&ship.entity_id)) { return None; }
         let owner = view.roster.owning_squad(ship.entity_id);
         let owned = !spectator && owner.is_some_and(|owner|

@@ -9,7 +9,8 @@ use bees_gameplay::{squads::NativeSquadRoster,
     commands::NativeSquadCommandDirector,
     player_inputs::NativePlayerAuthority};
 use bees_sim::collision::Aabb;
-use bees_sim::combat_world::CombatWorld;
+use bees_sim::combat_world::{CombatShip, CombatWorld};
+use bees_sim::physics::ShipBody;
 use bees_sim::simulation::WorldId;
 use bees_sim::geometry::Vec2;
 use bees_hivemind::session::SquadLifetime;
@@ -29,7 +30,8 @@ pub(crate) struct BeaconAlertWorkspace {
 /// hulls. Use a bounds grid for multiple Beacons, with exact hull narrowphase.
 /// Callers supply only the Beacons whose warning is authorized.
 pub(crate) fn beacon_alerts_for(
-    view: &NativeRenderWorldView<'_>, beacon_ids: impl IntoIterator<Item = i64>,
+    view: &NativeRenderWorldView<'_>,
+    ships: &[(&CombatShip, &ShipBody)], beacon_ids: impl IntoIterator<Item = i64>,
     workspace: &mut BeaconAlertWorkspace,
 ) -> (usize, usize, usize) {
     workspace.alerts.clear();
@@ -40,18 +42,18 @@ pub(crate) fn beacon_alerts_for(
         let id = *workspace.beacon_ids.iter().next().expect("one Beacon ID");
         let mut candidates = 0;
         let mut hull_tests = 0;
-        let Some(beacon) = view.combat.ship(id).filter(|ship|
-            ship.ship_type == bees_sim::ship_assets::BEACON_TYPE && !ship.vitals.is_dead())
+        let Some((beacon, beacon_body)) = ships.iter().find(|(ship, _)| ship.entity_id == id)
+            .copied().filter(|(ship, body)|
+                ship.ship_type == bees_sim::ship_assets::BEACON_TYPE &&
+                !ship.vitals.is_dead() && body.active)
         else { return (0, 0, 0); };
         let side = beacon.side;
-        let Some(origin) = view.combat.ship_body(id)
-            .filter(|body| body.active).map(|body| body.motion.position)
-        else { return (0, 0, 0); };
+        let origin = beacon_body.motion.position;
         let Some(radius) = view.player_authority.player_fog_vision_radius(id)
             .filter(|radius| radius.is_finite() && *radius > 0.0)
         else { return (0, 0, 0); };
         let radius_squared = radius * radius;
-        for (enemy, body) in view.combat.render_ships() {
+        for &(enemy, body) in ships {
             candidates += 1;
             if enemy.side == side { continue; }
             hull_tests += 1;
@@ -63,7 +65,6 @@ pub(crate) fn beacon_alerts_for(
         }
         return (candidates, hull_tests, 0);
     }
-    let ships: Vec<_> = view.combat.render_ships().collect();
     let beacons: Vec<_> = ships.iter().enumerate().filter_map(|(index, (ship, body))| {
         let id = ship.entity_id;
         if !workspace.beacon_ids.contains(&id) ||
@@ -738,7 +739,8 @@ impl<'a> NativeRenderWorldView<'a> {
     /// or the viewer's possibly hidden ship projection.
     pub fn beacon_has_nearby_enemy(&self, beacon_id: i64) -> bool {
         let mut workspace = BeaconAlertWorkspace::default();
-        beacon_alerts_for(self, [beacon_id], &mut workspace);
+        let ships: Vec<_> = self.combat.render_ships().collect();
+        beacon_alerts_for(self, &ships, [beacon_id], &mut workspace);
         workspace.alerts.contains(&beacon_id)
     }
 
