@@ -196,30 +196,38 @@ class LocalInferencePool:
             self.secondary_keys[behavior] = key
         return True
 
-    @staticmethod
-    def _submit_cohorts(client, requests):
-        if len(requests) == 1:
-            client.submit("infer", *requests[0])
-        else:
-            client.submit("infer-many", tuple(requests))
+    def iter_results(self, requests):
+        """Stream ready cohorts independently, preserving exact request indices."""
+        from multiprocessing.connection import wait
 
-    @staticmethod
-    def _receive_cohorts(client, count):
-        output = client.receive()
-        if count == 1:
-            return [output]
-        if not isinstance(output,list) or len(output)!=count:
-            raise RuntimeError("Incomplete shared inference response.")
-        return output
+        def exchange(assignments):
+            outstanding = {}
+            for client, indices in assignments:
+                if not indices:
+                    continue
+                client.submit("infer-stream",tuple(requests[i] for i in indices))
+                outstanding[client.connection] = (client,indices,set(range(len(indices))))
+            error = None
+            while outstanding:
+                ready = wait(list(outstanding),timeout=120)
+                if not ready:
+                    raise TimeoutError("Local GPU inference stream stalled.")
+                for conn in ready:
+                    client,indices,pending = outstanding[conn]
+                    index,ok,value = client.receive()
+                    if type(index) is not int or index not in pending:
+                        raise RuntimeError("Invalid shared inference result index.")
+                    pending.remove(index)
+                    if not pending:
+                        del outstanding[conn]
+                    if not ok:
+                        error = error or str(value)
+                    elif error is None:
+                        yield indices[index],value
+            if error is not None:
+                raise RuntimeError("Local GPU inference: "+error)
 
-    def request_many(self, requests):
-        """Send the two ready policy batches before waiting for either.
-
-        A collector still owns its exact wave and output order. The only
-        repeated inference is a secondary refusal without returned actions.
-        """
-        outputs = [None] * len(requests)
-        for start in range(0, len(requests), 16):
+        for start in range(0,len(requests),16):
             stop = min(start+16,len(requests))
             selected = self._overflow_behaviors()
             secondary = [i for i in range(start,stop)
@@ -227,25 +235,28 @@ class LocalInferencePool:
                          and self._secondary_ready(requests[i][0])]
             secondary_set = set(secondary)
             primary = [i for i in range(start,stop) if i not in secondary_set]
-            if primary:
-                self._submit_cohorts(self.primary,[requests[i] for i in primary])
-            if secondary:
-                self._submit_cohorts(self.secondary,[requests[i] for i in secondary])
-            if primary:
-                for i, output in zip(primary,self._receive_cohorts(self.primary,len(primary))):
-                    outputs[i] = output
-            if secondary:
-                for i, output in zip(secondary,self._receive_cohorts(self.secondary,len(secondary))):
-                    outputs[i] = output
-            refused = [i for i in secondary if outputs[i] is None]
-            if refused:
-                for i in refused:
-                    self.retry_secondary[requests[i][0][1]] = time.monotonic()+0.05
-                self._submit_cohorts(self.primary,[requests[i] for i in refused])
-                for i, output in zip(refused,self._receive_cohorts(self.primary,len(refused))):
-                    outputs[i] = output
-            if any(outputs[i] is None for i in range(start,stop)):
-                raise RuntimeError("Incomplete primary inference cohort.")
+            refused = []
+            for index,output in exchange(((self.primary,primary),(self.secondary,secondary))):
+                if output is None:
+                    if index not in secondary_set:
+                        raise RuntimeError("Incomplete primary inference cohort.")
+                    self.retry_secondary[requests[index][0][1]] = time.monotonic()+0.05
+                    refused.append(index)
+                else:
+                    yield index,output
+            # Overflow refusal precedes sampling. Reissue only those indices,
+            # never a cohort whose actions have already reached Unity.
+            for index,output in exchange(((self.primary,refused),)):
+                if output is None:
+                    raise RuntimeError("Incomplete primary inference cohort.")
+                yield index,output
+
+    def request_many(self, requests):
+        outputs = [None]*len(requests)
+        for index,output in self.iter_results(requests):
+            outputs[index] = output
+        if any(output is None for output in outputs):
+            raise RuntimeError("Incomplete shared inference response.")
         return outputs
 
     def close(self):
@@ -607,10 +618,30 @@ def run_local_inference_owner(directory: Path) -> int:
         pending.put((owner, message, result))
         return result.get()
 
+    class IndexedReply:
+        def __init__(self,done,index):
+            self.done,self.index = done,index
+
+        def put(self,outcome):
+            self.done.put((self.index,*outcome))
+
     def serve(connection, owner):
         try:
             while True:
                 message = pickle.loads(connection.recv_bytes(wan.MAX_DECOMPRESSED_PAYLOAD_BYTES))
+                if message[0] == "infer-stream":
+                    cohorts = message[1]
+                    if not isinstance(cohorts,tuple) or not 1<=len(cohorts)<=16:
+                        connection.send_bytes(pickle.dumps((False,"Invalid inference stream size."),protocol=5))
+                        continue
+                    done = queue.Queue()
+                    for index,cohort in enumerate(cohorts):
+                        pending.put((owner,("infer",*cohort),IndexedReply(done,index)))
+                    for _ in cohorts:
+                        # Send completed cohorts in readiness order rather
+                        # than holding them behind an unrelated policy.
+                        connection.send_bytes(pickle.dumps((True,done.get()),protocol=5))
+                    continue
                 if message[0] == "infer-many":
                     cohorts = message[1]
                     # Enqueue every cohort from this collector before
