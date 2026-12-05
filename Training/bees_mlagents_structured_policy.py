@@ -1110,9 +1110,148 @@ def _gpu_inference_plan_active():
                 and binding[0].get("gpu_inference", False))
 
 
+_INFERENCE_ENTITY_FAMILIES = (
+    ("parent", PARENT_START, 1, PARENT_SIZE),
+    ("allies", ALLY_START, ALLY_COUNT, ALLY_SIZE),
+    ("enemies", ENEMY_START, ENEMY_COUNT, ENEMY_SIZE),
+    ("mining", MINING_START, MINING_COUNT, MINING_SIZE),
+    ("map_objects", MAP_OBJECT_START, MAP_OBJECT_COUNT, MAP_OBJECT_SIZE),
+    ("collisions", COLLISION_START, COLLISION_COUNT, COLLISION_SIZE),
+)
+
+
+def _inference_concat(parts):
+    import numpy as np
+    return parts[0] if len(parts)==1 else np.concatenate(parts,axis=0)
+
+
+class CompactInferenceObservations:
+    """Lossless CPU wire rows; graph packing consumes them without densifying.
+
+    Preserve nonzero bits even in inactive slots (including signed zero and
+    nonfinite values), so any vendor fallback can reconstruct the exact ABI.
+    """
+    def __init__(self,count,fixed,self_weapons,faction,families):
+        self.count=count
+        self.fixed=fixed
+        self.self_weapons=self_weapons
+        self.faction=faction
+        self.families=families
+
+    @property
+    def nbytes(self):
+        return (self.fixed.nbytes+self.self_weapons.nbytes+self.faction.nbytes+
+                sum(indices.nbytes+rows.nbytes for indices,rows in self.families.values()))
+
+    @classmethod
+    def pack(cls,values):
+        import numpy as np
+        if (not isinstance(values,np.ndarray) or values.dtype!=np.float32
+                or values.ndim!=2 or values.shape[1]!=BEES_OBSERVATION_SIZE or not len(values)):
+            return None
+        count=len(values)
+        families={}
+        for name,start,slots,width in _INFERENCE_ENTITY_FAMILIES:
+            family=values[:,start:start+slots*width].reshape(count,slots,width)
+            bits=family.view(np.uint32)
+            present=np.bitwise_or.reduce(bits,axis=2)!=0
+            rows,columns=np.nonzero(present)
+            indices=(rows*slots+columns).astype(np.int32,copy=False)
+            families[name]=(indices,family[rows,columns])
+        return cls(count,np.concatenate([values[:,start:start+size]
+                                         for start,size in _NORMALIZED_FIXED_RANGES],axis=1),
+                   np.ascontiguousarray(values[:,SELF_WEAPON_START:
+                       SELF_WEAPON_START+BEES_WEAPON_SLOTS*SELF_WEAPON_SIZE]).reshape(
+                           count,BEES_WEAPON_SLOTS,SELF_WEAPON_SIZE),
+                   np.ascontiguousarray(values[:,FACTION_INDEX:FACTION_INDEX+1]),families)
+
+    @classmethod
+    def merge(cls,parts):
+        if len(parts)==1:
+            return parts[0]
+        families={}
+        for name,_,slots,_ in _INFERENCE_ENTITY_FAMILIES:
+            indices,rows=[],[]
+            offset=0
+            for part in parts:
+                local,values=part.families[name]
+                indices.append(local+offset*slots)
+                rows.append(values)
+                offset+=part.count
+            families[name]=(_inference_concat(indices),_inference_concat(rows))
+        return cls(sum(p.count for p in parts),_inference_concat([p.fixed for p in parts]),
+                   _inference_concat([p.self_weapons for p in parts]),
+                   _inference_concat([p.faction for p in parts]),families)
+
+    def dense(self):
+        import numpy as np
+        values=np.zeros((self.count,BEES_OBSERVATION_SIZE),dtype=np.float32)
+        cursor=0
+        for start,size in _NORMALIZED_FIXED_RANGES:
+            values[:,start:start+size]=self.fixed[:,cursor:cursor+size]
+            cursor+=size
+        values[:,SELF_WEAPON_START:SELF_WEAPON_START+BEES_WEAPON_SLOTS*SELF_WEAPON_SIZE]=(
+            self.self_weapons.reshape(self.count,-1))
+        values[:,FACTION_INDEX:FACTION_INDEX+1]=self.faction
+        for name,start,slots,width in _INFERENCE_ENTITY_FAMILIES:
+            indices,rows=self.families[name]
+            values[:,start:start+slots*width].reshape(self.count,slots,width)[
+                indices//slots,indices%slots]=rows
+        return values
+
+
+class CompactLocalDecisions:
+    """The exact DecisionSteps contract with separately packed observation rows."""
+    def __init__(self,observations,reward,agent_id,action_mask,group_id,group_reward):
+        self.observations=observations
+        self.reward=reward
+        self.agent_id=agent_id
+        self.action_mask=action_mask
+        self.group_id=group_id
+        self.group_reward=group_reward
+
+    def __len__(self):
+        return self.observations.count
+
+    def dense(self):
+        from mlagents_envs.base_env import DecisionSteps
+        return DecisionSteps(obs=[self.observations.dense()],reward=self.reward,
+            agent_id=self.agent_id,action_mask=self.action_mask,group_id=self.group_id,
+            group_reward=self.group_reward)
+
+    @classmethod
+    def merge(cls,steps,action_spec,*,require_savings=False):
+        import numpy as np
+        parts=[]
+        for row in steps:
+            if isinstance(row,cls):
+                packed=row.observations
+            elif len(row.obs)==1:
+                packed=CompactInferenceObservations.pack(row.obs[0])
+            else:
+                return None
+            if packed is None:
+                return None
+            parts.append(packed)
+        observations=CompactInferenceObservations.merge(parts)
+        if require_savings and observations.nbytes>=observations.count*BEES_OBSERVATION_SIZE*4*0.8:
+            return None
+        masks=None
+        if action_spec.discrete_size and any(row.action_mask is not None for row in steps):
+            masks=[_inference_concat([
+                row.action_mask[i] if row.action_mask is not None else
+                np.zeros((len(row),width),dtype=bool) for row in steps])
+                for i,width in enumerate(action_spec.discrete_branches)]
+        return cls(observations,*[_inference_concat([row.reward for row in steps]),
+                    _inference_concat([row.agent_id for row in steps]),masks,
+                    _inference_concat([row.group_id for row in steps]),
+                    _inference_concat([row.group_reward for row in steps])])
+
+
 @contextmanager
 def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=False,
-                         graph_staging=None, action_mask=None):
+                         graph_staging=None, action_mask=None, compact_observations=None,
+                         padded_batch_size=None):
     """Use CPU decision presence to avoid GPU nonzero synchronization.
 
     Bind only for one feed-forward structured Torch actor evaluation. The
@@ -1125,26 +1264,23 @@ def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=F
     encoder = getattr(body, "observation_encoder", None)
     if (not isinstance(encoder, BeesStructuredObservationEncoder)
             or not encoder._bees or getattr(policy, "use_recurrent", False)
-            or len(observations) != 1):
+            or (compact_observations is None and len(observations) != 1)
+            or (compact_observations is not None and not compact)):
         yield
         return
     parameter = next(actor.parameters(), None)
-    values = np.asarray(observations[0])
+    values = None if compact_observations is not None else np.asarray(observations[0])
     if (parameter is None or parameter.device.type != "cuda"
-            or values.dtype != np.float32 or values.ndim != 2
-            or values.shape[1] != BEES_OBSERVATION_SIZE or not len(values)):
+            or (values is not None and (values.dtype != np.float32 or values.ndim != 2
+                or values.shape[1] != BEES_OBSERVATION_SIZE or not len(values)))):
         yield
         return
     device = parameter.device
-    batch_size = len(values)
-    families = (
-        ("parent", PARENT_START, 1, PARENT_SIZE),
-        ("allies", ALLY_START, ALLY_COUNT, ALLY_SIZE),
-        ("enemies", ENEMY_START, ENEMY_COUNT, ENEMY_SIZE),
-        ("mining", MINING_START, MINING_COUNT, MINING_SIZE),
-        ("map_objects", MAP_OBJECT_START, MAP_OBJECT_COUNT, MAP_OBJECT_SIZE),
-        ("collisions", COLLISION_START, COLLISION_COUNT, COLLISION_SIZE),
-    )
+    real_count = compact_observations.count if compact_observations is not None else len(values)
+    batch_size = real_count if padded_batch_size is None else padded_batch_size
+    if not 0<real_count<=batch_size:
+        raise ValueError("Invalid compact inference batch size.")
+    families = _INFERENCE_ENTITY_FAMILIES
     # Use the learner's inert sentinel convention, but form the buckets on
     # CPU before the two existing transfers. No per-family GPU padding or
     # data-dependent device read is needed. Use the same bounded minimum
@@ -1158,13 +1294,29 @@ def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=F
     weapons = []
     features = {}
     for name, start, count, width in families:
-        family = values[:, start:start+count*width].reshape(batch_size, count, width)
-        presence = family[:, :, 0]
-        if not np.isfinite(presence).all():
-            yield
-            return
-        rows, slots = np.nonzero(presence > 0.0)
-        active = rows.astype(np.int64, copy=False)*count+slots
+        if compact_observations is not None:
+            indices,wire_rows=compact_observations.families[name]
+            presence=wire_rows[:,0]
+            if not np.isfinite(presence).all():
+                yield
+                return
+            valid=presence>0.0
+            if valid.all():
+                active=indices.astype(np.int64,copy=False)
+                selected=wire_rows
+            else:
+                active=indices[valid].astype(np.int64,copy=False)
+                selected=wire_rows[valid]
+            rows=active//count
+        else:
+            family = values[:, start:start+count*width].reshape(batch_size, count, width)
+            presence = family[:, :, 0]
+            if not np.isfinite(presence).all():
+                yield
+                return
+            rows, slots = np.nonzero(presence > 0.0)
+            active = rows.astype(np.int64, copy=False)*count+slots
+            selected=family[rows,slots]
         # Round capacity geometrically, rather than generating a different
         # graph for every four entities in each of six independent families.
         # The parent has at most one entity per observation.
@@ -1196,11 +1348,10 @@ def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=F
                 scope[name]["attention_padding"] = len(active)
             segments.append((name,offsets,maximum))
         if compact:
-            selected = family[rows,slots]
             features[name] = (np.pad(selected,((0,padding),(0,0)))
                               if padding else selected)
         if name in ("parent","allies","enemies"):
-            selected = features[name] if compact else family[rows,slots]
+            selected = features[name] if compact else selected
             weapons.append(selected[:,ENTITY_BASE_SIZE:ENEMY_SIZE:OBSERVED_WEAPON_SIZE])
     observed = np.concatenate(weapons, axis=0)
     if not np.isfinite(observed).all():
@@ -1218,12 +1369,18 @@ def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=F
     # graph replay can copy directly into the captured flat input addresses.
     index_values = np.concatenate([a for _,a in arrays]+[a for _,a,_ in segments])
     if compact:
-        features["fixed"] = np.concatenate(
-            [values[:,start:start+size] for start,size in _NORMALIZED_FIXED_RANGES],axis=1)
-        features["self_weapons"] = values[:,SELF_WEAPON_START:
-            SELF_WEAPON_START+BEES_WEAPON_SLOTS*SELF_WEAPON_SIZE].reshape(
-                batch_size,BEES_WEAPON_SLOTS,SELF_WEAPON_SIZE)
-        features["faction"] = values[:,FACTION_INDEX:FACTION_INDEX+1]
+        if compact_observations is not None:
+            for name in ("fixed","self_weapons","faction"):
+                feature=getattr(compact_observations,name)
+                features[name]=(np.pad(feature,((0,batch_size-real_count),)+
+                                    ((0,0),)*(feature.ndim-1)) if batch_size>real_count else feature)
+        else:
+            features["fixed"] = np.concatenate(
+                [values[:,start:start+size] for start,size in _NORMALIZED_FIXED_RANGES],axis=1)
+            features["self_weapons"] = values[:,SELF_WEAPON_START:
+                SELF_WEAPON_START+BEES_WEAPON_SLOTS*SELF_WEAPON_SIZE].reshape(
+                    batch_size,BEES_WEAPON_SLOTS,SELF_WEAPON_SIZE)
+            features["faction"] = values[:,FACTION_INDEX:FACTION_INDEX+1]
         if action_mask is not None:
             features["action_mask"] = action_mask
         flat_values = np.concatenate([value.reshape(-1) for value in features.values()])
