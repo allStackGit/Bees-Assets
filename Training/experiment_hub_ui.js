@@ -711,7 +711,98 @@ const HUB_GPU_METRIC_SUFFIXES=Object.freeze({
     hotspot_temperature_c: "Hottest reported on-chip sensor. Can exceed average GPU temperature; compare with device-specific limits.",
     power_w: "Current physical GPU power draw. Indicates load, not energy attributable to this particular job.",
 });
+const HUB_BEES_PROCESS_METRIC_SUFFIXES=Object.freeze({
+    processes:'Number of live processes attributed to this role.',
+    threads:'Total live threads reported by sampled processes in this role.',
+    thread_sample_processes:'Number of processes with successful thread-count samples.',
+    cpu_sample_processes:'Number of processes with consecutive CPU-time samples.',
+    switch_sample_processes:'Number of processes with consecutive context-switch samples.',
+    cpu_cores:'User plus system CPU seconds divided by sampling interval seconds. One unit is one fully occupied logical CPU.',
+    user_cores:'User-mode CPU seconds divided by the sampling interval.',
+    system_cores:'Kernel-mode CPU seconds divided by the sampling interval.',
+    voluntary_switches_per_second:'Voluntary context switches per second across threads present in consecutive samples. Typically indicates blocking or yielding.',
+    involuntary_switches_per_second:'Involuntary context switches per second across threads present in consecutive samples. Indicates preemption; compare with CPU saturation.',
+    rss_bytes:'Sum of resident memory across sampled processes. Shared pages may be counted more than once.',
+    pss_bytes:'Proportional resident memory, apportioning shared pages among processes.',
+    pss_processes:'Number of processes with available proportional-memory samples.',
+});
+const HUB_BEES_INFERENCE_METRIC_SUFFIXES=Object.freeze({
+    mean_agents_per_request:'Agent decisions divided by inference requests received. Measures collector-side batching.',
+    mean_agents_per_batch:'Agent decisions divided by executed batches. Measures GPU-side batching.',
+    mean_batch_service_seconds:'Amortized elapsed inference service time per executed batch, including preparation and output handling.',
+    agents_per_service_second:'Agent decisions divided by recorded service time. Not end-to-end training throughput.',
+    mean_graph_replay_gpu_seconds:'Mean GPU event duration of sampled graph replays.',
+    graph_replay_fraction:'Graph replays divided by replays, captures and eager executions.',
+    graph_captures:'Cumulative actor graph captures.',
+    graph_replays:'Cumulative actor graph replays.',
+    graph_eager:'Cumulative eager graph-cache executions.',
+    graph_failures:'Cumulative graph capture failures.',
+    graph_entries:'Currently retained actor graph cache entries.',
+    graph_snapshot_reuses:'Cumulative graph cache reuses across policy snapshot changes.',
+    graph_evictions:'Cumulative actor graph cache evictions.',
+    graph_memory_skips:'Cumulative graph captures skipped by the memory guard.',
+    graph_capture_seconds:'Cumulative elapsed graph capture time.',
+    graph_replay_gpu_seconds_sampled:'Sum of measured GPU replay durations for sampled replays.',
+    graph_replay_samples:'Number of graph replays with measured GPU durations.',
+    queue_depth:'Current number of pending inference requests.',
+    request_decode_cpu_seconds:'Cumulative socket-reader thread CPU time deserializing requests.',
+    reply_encode_cpu_seconds:'Cumulative socket-writer thread CPU time serializing replies.',
+    merge_cpu_seconds:'Cumulative inference-owner CPU time merging request cohorts.',
+    prepare_forward_cpu_seconds:'Cumulative inference-owner thread CPU time preparing and submitting actor execution.',
+    output_wait_wall_seconds:'Cumulative elapsed time waiting for and decoding deferred GPU output.',
+    output_wait_cpu_seconds:'Cumulative inference-owner CPU time during deferred output handling.',
+    reply_split_cpu_seconds:'Cumulative CPU time splitting batch outputs into request replies.',
+    reply_send_wall_seconds:'Cumulative elapsed socket-write time.',
+    request_wire_bytes:'Cumulative serialized request payload bytes received.',
+    reply_wire_bytes:'Cumulative serialized reply payload bytes sent.',
+    request_messages:'Cumulative request messages received.',
+    reply_messages:'Cumulative reply messages sent.',
+    compact_requests:'Cumulative requests containing compact observation rows.',
+    compact_agents:'Cumulative decisions in compact requests.',
+    compact_observation_bytes:'Cumulative compact observation data bytes, excluding message metadata.',
+    compact_observation_dense_bytes:'Dense-equivalent observation bytes for the same compact decisions.',
+    compact_observation_saved_fraction:'One minus compact observation bytes divided by dense-equivalent bytes. Excludes message metadata.',
+    gpu_allocator_allocated_bytes:'GPU tensor bytes currently allocated by the inference owner.',
+    gpu_allocator_reserved_bytes:'GPU allocator reserved bytes, including cached allocations.',
+    gpu_allocator_peak_bytes:'Peak GPU allocated bytes reported by the inference owner.',
+    snapshot_fetches:'Cumulative policy snapshot fetches.',
+    snapshot_reuses:'Cumulative policy snapshot reuses.',
+    model_reuses:'Cumulative reused model instances.',
+    snapshot_fetch_seconds:'Cumulative policy snapshot fetch time.',
+    spare_models:'Currently retained spare model instances.',
+});
+function hubBeesDiagnosticMetricDescription(name) {
+    if(name==='process_attributed_cpu_cores')return 'Sum of CPU core equivalents attributed to sampled live process roles. Processes that exited between samples are not included.';
+    if(name==='process_sample_seconds')return 'Elapsed seconds between process-resource samples.';
+    if(name==='local_reported_active_arenas')return 'Independent arenas reported by local collectors with recent telemetry; excludes remote arenas.';
+    const role=/^process_(supervisor_child|learner_child|inference_child|collector_child|unity_player|supervisor|learner|inference|collector)_(.+)$/.exec(name);
+    if(role&&Object.hasOwn(HUB_BEES_PROCESS_METRIC_SUFFIXES,role[2]))
+        return role[1].replaceAll('_',' ')+': '+HUB_BEES_PROCESS_METRIC_SUFFIXES[role[2]];
+    const inference=/^(shared|overflow)_inference_(.+)$/.exec(name);
+    if(inference&&Object.hasOwn(HUB_BEES_INFERENCE_METRIC_SUFFIXES,inference[2]))
+        return (inference[1]==='shared'?'Primary inference GPU: ':'Overflow inference GPU: ')+HUB_BEES_INFERENCE_METRIC_SUFFIXES[inference[2]];
+    const runtime=/^runtime_(unity|communicator)_(.+)_(seconds|calls)_(per_second|processes)$/.exec(name);
+    if(runtime) {
+        const stage=runtime[1]+' '+runtime[2].replaceAll('_',' ');
+        if(runtime[4]==='processes')return 'Number of live '+runtime[1]+' processes contributing consecutive samples for '+stage+'.';
+        if(runtime[3]==='calls')return 'Total '+stage+' calls per wall-clock second across contributing processes.';
+        return 'Sum of '+stage+' measured seconds per wall-clock second across contributing processes. '+(runtime[2].endsWith('_cpu')?'CPU-time rate, excluding blocked time.':'Elapsed-time rate, not CPU utilization; nested stages overlap.');
+    }
+    const collector=/^collector_(\d+)_(arenas_per_process|active_arenas|local_env_count|profile_.+)$/.exec(name);
+    if(collector) {
+        const suffix=collector[2];
+        const lead='Local Bees collector '+collector[1]+': ';
+        if(suffix==='arenas_per_process')return lead+'Independent Unity arenas hosted by each player process.';
+        if(suffix==='active_arenas')return lead+'Current active independent arena population.';
+        if(suffix==='local_env_count')return lead+'Current local Unity player process count.';
+        if(suffix==='profile_mean_inference_wave_seconds')return lead+'Mean asynchronous inference wave latency in the reporting window.';
+        return lead+'Rollout profile '+suffix.slice(8).replaceAll('_',' ')+' in the latest reported window. Concurrent stages may overlap.';
+    }
+    return null;
+}
 function hubMetricDescription(name,units=[]) {
+    const beesDiagnostic=hubBeesDiagnosticMetricDescription(name);
+    if(beesDiagnostic)return beesDiagnostic;
     if(name==='training_completed_episodes')return 'Cumulative number of completed training episodes, including wins, draws and timeouts, across all configured simulation sources. Use to judge the amount of experience and outcome sample size.';
     if(name==='mean_episode_duration_seconds')return 'Total duration of completed training episodes divided by their count, in simulation seconds. Use to detect faster victories or prolonged fights.';
     const faction=/^(bee|human)_(.+)$/.exec(name);
@@ -6752,7 +6843,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 :'Supported for this configuration; an individual run may not emit it.');
             option.selected=requested.has(key);
             option.dataset.category=key.startsWith('eval_')||(knownLearningMetrics.includes(key)||key.startsWith('group_')&&knownLearningMetrics.includes(key.slice(6)))
-                ?'Learning outcomes':knownPerformanceMetrics.includes(key)
+                ?'Learning outcomes':knownPerformanceMetrics.includes(key)||Boolean(hubBeesDiagnosticMetricDescription(key))
                     ?'Performance and resources':'Other supported metrics';
             return option;
         }),force===true);
