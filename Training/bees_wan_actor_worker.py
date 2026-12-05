@@ -110,6 +110,12 @@ class LocalInferencePool:
         # same-policy batch size on both devices. Only the fractional
         # boundary behavior needs round-robin routing.
         behaviors = sorted(set(self.routes) - self.primary_only)
+        if all(name in ("BeesRL1v1?team=0", "BeesRL1v1?team=1",
+                        "BeesRL1v1?team=2", "BeesRL1v1?team=3") for name in behaviors):
+            # Interleave current and historical roles. At a half split each
+            # GPU gets one current and one historical role, rather than
+            # routing the far more frequent current policies to one device.
+            behaviors.sort(key=lambda name: (int(name[-1])%2,int(name[-1])//2))
         whole, remainder = divmod(len(behaviors)*self.route_slots, self.collector_count)
         selected = set(behaviors[:whole])
         if remainder:
@@ -200,7 +206,11 @@ class LocalInferencePool:
     @staticmethod
     def _receive_cohorts(client, count):
         output = client.receive()
-        return [output] if count == 1 else output
+        if count == 1:
+            return [output]
+        if not isinstance(output,list) or len(output)!=count:
+            raise RuntimeError("Incomplete shared inference response.")
+        return output
 
     def request_many(self, requests):
         """Send the two ready policy batches before waiting for either.
