@@ -64,7 +64,7 @@ LOCAL_INFERENCE_ENV = "BEES_LOCAL_INFERENCE_DIRECTORY"
 class LocalInferencePool:
     """Keep the dedicated GPU ready; borrow learner GPU only when admitted.
 
-    A collector owns one in-flight request. An overflow refusal happens before
+    A collector owns one in-flight cohort wave. An overflow refusal happens before
     execution, so fallback cannot duplicate or relabel a sampled action.
     """
 
@@ -105,7 +105,7 @@ class LocalInferencePool:
         if self.secondary is None or self.control is None:
             return False
         self._refresh_route()
-        # Allocate a fraction of arriving requests, not a permanent subset
+        # Allocate a fraction of arriving cohort waves, not a permanent subset
         # of collectors. Faster simulations naturally receive more turns.
         # The destination still admits only immediately available GPU work.
         self.route_position += self.route_slots
@@ -156,50 +156,72 @@ class LocalInferencePool:
                 self.secondary.request(*message)
                 self.secondary_keys.pop(behavior, None)
             return self.primary.request(*message)
-        if command == "infer" and self._eligible():
-            key = message[1]
-            behavior = key[1]
-            if behavior in self.primary_only:
-                return self.primary.request(*message)
-            registration = self.routes.get(behavior)
-            if registration is None:
-                raise RuntimeError("Overflow inference lacks the exact policy snapshot.")
-            bound = registration[0] == "bind"
-            if (bound and (registration[1] != key[:3] or registration[-1] != key[3])) or (
-                not bound and registration[1] != key
-            ):
-                raise RuntimeError("Overflow inference lacks the exact policy snapshot.")
-            # ONNX policies are kept primary-only before arriving here.
-            now = time.monotonic()
-            if now >= self.retry_secondary.get(behavior, 0):
-                if self.secondary_keys.get(behavior) != key:
-                    attached = self.secondary.request(*registration)
-                    ready = (attached["status"] == "ready" and attached["key"] == key
-                             if bound else bool(attached))
-                    if ready:
-                        self.secondary_keys[behavior] = key
-                    else:
-                        self.retry_secondary[behavior] = now + 0.25
-                if self.secondary_keys.get(behavior) == key:
-                    result = self.secondary.request(*message)
-                    if result is not None:
-                        return result
-                    self.retry_secondary[behavior] = now + 0.05
+        if command == "infer":
+            return self.request_many([message[1:]])[0]
         return self.primary.request(*message)
 
-    def request_many(self, requests):
-        """Submit all ready exact-policy cohorts before awaiting GPU results.
+    def _secondary_ready(self, key):
+        behavior = key[1]
+        if behavior in self.primary_only:
+            return False
+        registration = self.routes.get(behavior)
+        if registration is None:
+            raise RuntimeError("Overflow inference lacks the exact policy snapshot.")
+        bound = registration[0] == "bind"
+        if (bound and (registration[1] != key[:3] or registration[-1] != key[3])) or (
+            not bound and registration[1] != key
+        ):
+            raise RuntimeError("Overflow inference lacks the exact policy snapshot.")
+        now = time.monotonic()
+        if now < self.retry_secondary.get(behavior, 0):
+            return False
+        if self.secondary_keys.get(behavior) != key:
+            attached = self.secondary.request(*registration)
+            ready = (attached["status"] == "ready" and attached["key"] == key
+                     if bound else bool(attached))
+            if not ready:
+                self.retry_secondary[behavior] = now + 0.25
+                return False
+            self.secondary_keys[behavior] = key
+        return True
 
-        Preserve the existing request-level overflow admission and refusal
-        semantics whenever the route uses the learner GPU. On the dedicated
-        route, avoid one blocking IPC round trip per behavior.
+    @staticmethod
+    def _request_cohorts(client, requests):
+        # Keep the protocol's bounded request count and stable output order.
+        outputs = []
+        for start in range(0, len(requests), 16):
+            chunk = requests[start:start+16]
+            if len(chunk) == 1:
+                outputs.append(client.request("infer", *chunk[0]))
+            else:
+                outputs.extend(client.request("infer-many", tuple(chunk)))
+        return outputs
+
+    def request_many(self, requests):
+        """Route one ready cohort wave without serializing its policy requests.
+
+        Independent collectors can execute on both owners concurrently.
+        Only a pre-execution refusal permits an exact-key primary fallback.
         """
-        self._refresh_route()
-        if len(requests)==1 or self.route_slots or len(requests)>16:
-            return [self.request("infer",*request) for request in requests]
         if not requests:
             return []
-        return self.primary.request("infer-many",tuple(requests))
+        if not self._eligible():
+            return self._request_cohorts(self.primary, requests)
+        secondary_indices = [
+            i for i, (key, _, _) in enumerate(requests)
+            if self._secondary_ready(key)
+        ]
+        outputs = [None] * len(requests)
+        for i, output in zip(secondary_indices, self._request_cohorts(
+                self.secondary, [requests[i] for i in secondary_indices])):
+            outputs[i] = output
+            if output is None:
+                self.retry_secondary[requests[i][0][1]] = time.monotonic() + 0.05
+        primary_indices = [i for i, output in enumerate(outputs) if output is None]
+        for i, output in zip(primary_indices, self._request_cohorts(
+                self.primary, [requests[i] for i in primary_indices])):
+            outputs[i] = output
+        return outputs
 
     def close(self):
         try:
