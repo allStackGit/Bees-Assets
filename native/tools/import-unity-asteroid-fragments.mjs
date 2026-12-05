@@ -62,11 +62,8 @@ function indexByGuid(folder, prefix, count) {
 
 const asteroidGuids = indexByGuid('', 'Asteroid ', 28);
 const pieceGuids = indexByGuid('Pieces', 'Piece ', 18);
-function palette(field, index, expectedCount) {
+function palette(field, index) {
     const guids = readList(field);
-    if (guids.length !== expectedCount) {
-        throw new Error('Unexpected palette length in ' + field);
-    }
     return guids.map(guid => {
         const number = index.get(guid);
         if (!number) throw new Error('Unknown prefab in ' + field + ': ' + guid);
@@ -75,8 +72,8 @@ function palette(field, index, expectedCount) {
 }
 
 const fragmentPalette = {
-    shard_prefab_numbers: palette('BreakawayAsteroids', asteroidGuids, 13),
-    piece_prefab_numbers: palette('AsteroidPieces', pieceGuids, 18),
+    shard_prefab_numbers: palette('BreakawayAsteroids', asteroidGuids),
+    piece_prefab_numbers: palette('AsteroidPieces', pieceGuids),
 };
 let manifest = {
     schema_version: 1,
