@@ -9,7 +9,8 @@ use std::{
     time::Duration,
 };
 use bees_hivemind::protocol::{GetStrategyRequest, GetTargetingRequest,
-    GET_USER_DATA_TYPE, STORE_USER_DATA_TYPE, GET_SETTINGS_TYPE};
+    GET_USER_DATA_TYPE, STORE_USER_DATA_TYPE, STORE_USER_DATA_CONDITIONAL_TYPE,
+    GET_SETTINGS_TYPE};
 use crate::{durable_connection::DurableHiveMindConnection,
     socket::{HiveMindSocketError, HiveMindSocketEvent, NativeHiveMindSocket,
         NativeSocketMeasurements, PreparedSocketRequest, SetupLevelIdentity}};
@@ -228,6 +229,31 @@ impl NativeSocketWorker {
         Ok(hash)
     }
 
+    /// Compare the current native profile backup hash and write atomically.
+    /// The server's 409 response means another writer changed the profile
+    /// after the caller's read; it must be surfaced as a conflict.
+    pub fn store_user_data_conditionally(
+        &mut self, connection: &mut DurableHiveMindConnection, user_id: u64,
+        data_file: &str, contents: String, expected_contents_sha256: Option<String>,
+        auth_ticket: Option<&str>,
+    ) -> Result<i64, NativeSocketWorkerError> {
+        if self.pending_user_data.len() >= MAX_PENDING_USER_DATA_REQUESTS {
+            self.queue_backpressure += 1;
+            return Err(NativeSocketWorkerError::Backpressure);
+        }
+        let (hash, prepared) = PreparedSocketRequest::user_data_store_conditional(
+            connection, user_id, data_file.to_owned(), contents,
+            expected_contents_sha256, auth_ticket,
+        )?;
+        self.enqueue(prepared)?;
+        self.pending_user_data.insert(hash, PendingUserDataRequest {
+            message_type: STORE_USER_DATA_CONDITIONAL_TYPE,
+            user_id: user_id.to_string(),
+            data_file: data_file.to_owned(),
+        });
+        Ok(hash)
+    }
+
     /// Read the original versioned user-settings DataFile. It shares the
     /// durable account-data Hash namespace but retains its distinct
     /// get-settings wire type and version contract.
@@ -372,7 +398,8 @@ impl NativeSocketWorker {
                         {
                             if matches!(
                                 message_type.as_str(),
-                                GET_USER_DATA_TYPE | STORE_USER_DATA_TYPE | GET_SETTINGS_TYPE,
+                                GET_USER_DATA_TYPE | STORE_USER_DATA_TYPE |
+                                    STORE_USER_DATA_CONDITIONAL_TYPE | GET_SETTINGS_TYPE,
                             ) {
                                 let Some(expected) = self.pending_user_data.remove(request_hash) else {
                                     self.user_data_correlation_rejections += 1;

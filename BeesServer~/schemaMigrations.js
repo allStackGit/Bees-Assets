@@ -125,6 +125,23 @@ async function ensureLookupIndexes(db) {
     const applied = [...capacity.applied];
     const alreadyPresent = [...capacity.alreadyPresent];
 
+    const nativeProfileLockTable = await db.query(
+        `SELECT TABLE_NAME FROM information_schema.TABLES
+         WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?`,
+        [databaseName, 'native_user_data_write_locks']);
+    if (nativeProfileLockTable?.length) {
+        alreadyPresent.push('native_user_data_write_locks');
+    } else {
+        await db.query(
+            `CREATE TABLE IF NOT EXISTS native_user_data_write_locks (
+                userId BIGINT NOT NULL,
+                filename VARCHAR(128) NOT NULL,
+                PRIMARY KEY (userId, filename)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
+        );
+        applied.push('native_user_data_write_locks');
+    }
+
     for (const migration of LOOKUP_INDEXES) {
         const indexes = await getIndexColumns(db, databaseName, migration.table);
         if (hasPrefix(indexes, migration.columns.slice(0, 2))) {

@@ -17,6 +17,7 @@ pub const TARGETING_REQUEST_TYPE: &str = "get-matchup-strategy";
 pub const STORE_COMMANDS_TYPE: &str = "store-commands";
 pub const GET_USER_DATA_TYPE: &str = "get-user-data";
 pub const STORE_USER_DATA_TYPE: &str = "store-user-data";
+pub const STORE_USER_DATA_CONDITIONAL_TYPE: &str = "store-user-data-conditional";
 pub const GET_SETTINGS_TYPE: &str = "get-settings";
 /// Unity Utilities.Unique53Hash deliberately stays exactly representable
 /// in JavaScript Number, unlike generic 64-bit hash generators.
@@ -513,6 +514,43 @@ impl StoreUserDataRequest {
         }
         Ok(Self { message_type: STORE_USER_DATA_TYPE.to_owned(), hash,
             user_id: user_id.to_string(), data_file, contents, auth_ticket })
+    }
+}
+
+/// Conditional native profile backup. The server compares the expected
+/// SHA-256 and writes the DataFile under one database transaction/row lock.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreUserDataConditionalRequest {
+    #[serde(rename = "Type")]
+    pub message_type: String,
+    #[serde(rename = "Hash")]
+    pub hash: i64,
+    #[serde(rename = "UserId")]
+    pub user_id: String,
+    #[serde(rename = "DataFile")]
+    pub data_file: String,
+    #[serde(rename = "Contents")]
+    pub contents: String,
+    #[serde(rename = "ExpectedContentsSha256")]
+    pub expected_contents_sha256: Option<String>,
+    #[serde(rename = "AuthTicket")]
+    pub auth_ticket: Option<String>,
+}
+
+impl StoreUserDataConditionalRequest {
+    pub fn new(
+        hash: i64, user_id: u64, data_file: String, contents: String,
+        expected_contents_sha256: Option<String>, auth_ticket: Option<String>,
+    ) -> Result<Self, HiveMindProtocolError> {
+        if !valid_user_data_request(hash, user_id, &data_file, auth_ticket.as_deref()) ||
+            data_file != "__native_profile_v1__" || contents.len() > 6 * 1024 * 1024 ||
+            expected_contents_sha256.as_deref().is_some_and(|hash|
+                hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())) {
+            return Err(HiveMindProtocolError::InvalidRequest);
+        }
+        Ok(Self { message_type: STORE_USER_DATA_CONDITIONAL_TYPE.to_owned(), hash,
+            user_id: user_id.to_string(), data_file, contents,
+            expected_contents_sha256, auth_ticket })
     }
 }
 

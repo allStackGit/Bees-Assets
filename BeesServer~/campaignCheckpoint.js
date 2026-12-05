@@ -1,5 +1,6 @@
 'use strict';
 
+const { createHash } = require('node:crypto');
 const { installRlTelemetryUploadSecurity } = require('./rlTelemetryUploadSecurity');
 const { installRlModelDistributionSecurity } = require('./rlModelDistributionSecurity');
 const { installRuntimeSecurity } = require('./security');
@@ -16,6 +17,7 @@ const REQUIRED_FILES = [
     'challenge_fleet_data',
 ];
 const CREDENTIAL_GUARD = Symbol('beesProductionCredentialGuard');
+const NATIVE_PROFILE_BACKUP_FILE = '__native_profile_v1__';
 
 function parseCheckpoint(contents) {
     const checkpoint = JSON.parse(contents);
@@ -48,6 +50,43 @@ async function storeCampaignCheckpoint(user, contents) {
     return true;
 }
 
+async function storeNativeProfileBackup(user, contents, expectedContentsSha256) {
+    if (!user?.db?.transaction) throw new TypeError('Native profile backup storage requires transactional database access.');
+    if (typeof contents !== 'string' || Buffer.byteLength(contents, 'utf8') > 6 * 1024 * 1024 ||
+        (expectedContentsSha256 !== null &&
+            (typeof expectedContentsSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(expectedContentsSha256)))) {
+        throw new TypeError('Native profile backup contents or expected hash are invalid.');
+    }
+    const userId = user.determineUserId(NATIVE_PROFILE_BACKUP_FILE);
+    return user.db.transaction(async query => {
+        await query(
+            'INSERT IGNORE INTO native_user_data_write_locks (userId, filename) VALUES (?, ?)',
+            [userId, NATIVE_PROFILE_BACKUP_FILE]);
+        await query(
+            'SELECT userId FROM native_user_data_write_locks WHERE userId = ? AND filename = ? FOR UPDATE',
+            [userId, NATIVE_PROFILE_BACKUP_FILE]);
+        const rows = await query(
+            'SELECT contents FROM stored_user_data WHERE userId = ? AND filename = ? ORDER BY ID DESC LIMIT 1 FOR UPDATE',
+            [userId, NATIVE_PROFILE_BACKUP_FILE]);
+        const current = rows?.[0]?.contents;
+        const actualHash = typeof current === 'string'
+            ? createHash('sha256').update(current, 'utf8').digest('hex')
+            : null;
+        if (actualHash !== expectedContentsSha256) return { stored: false, actualHash };
+
+        if (current === undefined) {
+            await query(
+                'INSERT INTO stored_user_data (userId, filename, contents) VALUES (?, ?, ?)',
+                [userId, NATIVE_PROFILE_BACKUP_FILE, contents]);
+        } else {
+            await query(
+                'UPDATE stored_user_data SET contents = ? WHERE userId = ? AND filename = ?',
+                [contents, userId, NATIVE_PROFILE_BACKUP_FILE]);
+        }
+        return { stored: true, actualHash: createHash('sha256').update(contents, 'utf8').digest('hex') };
+    });
+}
+
 function installProductionCredentialGuard(runtime) {
     if (!runtime?.Server || runtime[CREDENTIAL_GUARD]) return;
     runtime[CREDENTIAL_GUARD] = true;
@@ -73,6 +112,12 @@ function installCampaignCheckpoint(runtime) {
         };
         Object.defineProperty(prototype, '__beesCampaignCheckpointInstalled', { value: true });
     }
+    if (!prototype.__beesNativeProfileBackupInstalled) {
+        prototype.storeNativeProfileBackup = function storeNativeProfileBackupWithCompare(contents, expectedHash) {
+            return storeNativeProfileBackup(this, contents, expectedHash);
+        };
+        Object.defineProperty(prototype, '__beesNativeProfileBackupInstalled', { value: true });
+    }
 
     // Install auxiliary RL routes below the existing security layer. Security remains outermost so
     // Steam authentication/claimed-user checks run before telemetry is accepted or model bytes served.
@@ -83,4 +128,6 @@ function installCampaignCheckpoint(runtime) {
     installProductionCredentialGuard(runtime);
 }
 
-module.exports = { CHECKPOINT_FILE, REQUIRED_FILES, parseCheckpoint, storeCampaignCheckpoint, installCampaignCheckpoint, installProductionCredentialGuard };
+module.exports = { CHECKPOINT_FILE, REQUIRED_FILES, NATIVE_PROFILE_BACKUP_FILE,
+    parseCheckpoint, storeCampaignCheckpoint, storeNativeProfileBackup,
+    installCampaignCheckpoint, installProductionCredentialGuard };

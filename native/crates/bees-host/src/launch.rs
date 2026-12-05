@@ -2610,10 +2610,13 @@ fn run_hivemind_user_data(
                     return Err(invalid("a different native profile backup already exists; review or restore it before using --replace-native-profile-backup").into());
                 }
             }
+            let expected_hash = response.contents.as_deref()
+                .map(|contents| format!("{:x}", Sha256::digest(contents.as_bytes())));
             let contents = store_contents.as_ref()
                 .ok_or_else(|| invalid("native profile backup contents are missing"))?.to_string();
-            let hash = worker.store_user_data(
-                &mut connection, user_id, &data_file, contents, auth_ticket.as_deref(),
+            let hash = worker.store_user_data_conditionally(
+                &mut connection, user_id, &data_file, contents, expected_hash,
+                auth_ticket.as_deref(),
             ).map_err(|error| contextual("queue native profile backup", format!("{error:?}")))?;
             request_hashes.push(hash);
             continue;
@@ -2702,6 +2705,9 @@ fn run_hivemind_user_data(
                     .ok_or_else(|| invalid("missing native profile backup request"))?;
                 let response = responses.get(hash)
                     .ok_or_else(|| invalid("missing correlated native profile backup response"))?;
+                if response.status == Some(409) {
+                    return Err(invalid("native profile backup changed during upload; no cloud data was overwritten").into());
+                }
                 if response.status != Some(200) {
                     return Err(invalid(format!("HiveMind rejected native profile backup with status {:?}",
                         response.status)).into());

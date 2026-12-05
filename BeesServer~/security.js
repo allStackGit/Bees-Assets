@@ -11,8 +11,9 @@ const {
     RlDemonstrationUploadManager,
 } = require('./rlDemonstrationUploads');
 
-const USER_DATA_TYPES = new Set(['get-user-data', 'store-user-data']);
+const USER_DATA_TYPES = new Set(['get-user-data', 'store-user-data', 'store-user-data-conditional']);
 const SHARED_READ_ONLY_FILES = new Set(['campaign_levels_data', 'challenge_levels_data']);
+const CONDITIONAL_PROFILE_FILE = '__native_profile_v1__';
 const MAX_WEBSOCKET_MESSAGE_BYTES = 8 * 1024 * 1024;
 const AUTHENTICATION_IDLE_TIMEOUT_MS = 30 * 1000;
 const CONSOLIDATION_RETRY_MS = 10 * 1000;
@@ -292,6 +293,18 @@ function installRuntimeSecurity(runtime, options = {}) {
                 }
                 if (!insecureAllowed && claimedUserId && claimedUserId !== String(this.authenticatedUserId)) { sendResponse(request, 403); return false; }
 
+                if (request.params.Type === 'store-user-data-conditional' && (
+                    request.params.DataFile !== CONDITIONAL_PROFILE_FILE ||
+                    typeof request.params.Contents !== 'string' ||
+                    Buffer.byteLength(request.params.Contents, 'utf8') > 6 * 1024 * 1024 ||
+                    !(request.params.ExpectedContentsSha256 === null ||
+                        (typeof request.params.ExpectedContentsSha256 === 'string' &&
+                         /^[a-f0-9]{64}$/.test(request.params.ExpectedContentsSha256)))
+                )) {
+                    sendResponse(request, 400, { Error: 'Invalid conditional native profile write.' });
+                    return false;
+                }
+
                 if (RL_DEMO_REQUEST_TYPES.has(request.params.Type)) {
                     if (!this.authenticatedUserId) {
                         sendResponse(request, 401, { ErrorCode: 'authentication-required' });
@@ -319,7 +332,12 @@ function installRuntimeSecurity(runtime, options = {}) {
                     return true;
                 }
 
-                if (request.params.Type === 'store-user-data' && SHARED_READ_ONLY_FILES.has(request.params.DataFile)) { sendResponse(request, 403); return false; }
+                if (request.params.Type === 'store-user-data' &&
+                    (SHARED_READ_ONLY_FILES.has(request.params.DataFile) ||
+                     request.params.DataFile === CONDITIONAL_PROFILE_FILE)) {
+                    sendResponse(request, 403);
+                    return false;
+                }
 
                 if (this.game) {
                     if (this.authenticatedUserId) this.game.userId = String(this.authenticatedUserId);

@@ -16,6 +16,7 @@ use std::time::Duration;
 use bees_hivemind::protocol::{
     GetStrategyRequest, GetTargetingRequest, StoreCommandsRequest,
     GetUserDataRequest, GetUserSettingsRequest, StoreUserDataRequest,
+    StoreUserDataConditionalRequest,
     MAX_SAFE_REQUEST_HASH,
 };
 use serde::{Deserialize, Serialize};
@@ -176,6 +177,7 @@ pub(crate) enum PreparedSocketRequest {
     UserDataGet(GetUserDataRequest),
     UserSettingsGet(GetUserSettingsRequest),
     UserDataStore(StoreUserDataRequest),
+    UserDataConditionalStore(StoreUserDataConditionalRequest),
 }
 
 impl PreparedSocketRequest {
@@ -240,6 +242,22 @@ impl PreparedSocketRequest {
             return Err(HiveMindSocketError::ServerFrameTooLarge);
         }
         Ok((hash, Self::UserDataStore(request)))
+    }
+
+    pub(crate) fn user_data_store_conditional(
+        connection: &mut DurableHiveMindConnection, user_id: u64,
+        data_file: String, contents: String, expected_contents_sha256: Option<String>,
+        auth_ticket: Option<&str>,
+    ) -> Result<(i64, Self), HiveMindSocketError> {
+        let hash = connection.next_hash()?;
+        let request = StoreUserDataConditionalRequest::new(
+            hash, user_id, data_file, contents, expected_contents_sha256,
+            auth_ticket.map(str::to_owned),
+        ).map_err(|_| HiveMindSocketError::InvalidRequestOwnership)?;
+        if serde_json::to_vec(&request)?.len() > MAX_SERVER_MESSAGE_BYTES {
+            return Err(HiveMindSocketError::ServerFrameTooLarge);
+        }
+        Ok((hash, Self::UserDataConditionalStore(request)))
     }
 
     pub(crate) fn user_settings_get(
@@ -548,6 +566,15 @@ impl NativeHiveMindSocket {
                 Ok(())
             }
             PreparedSocketRequest::UserDataStore(request) => {
+                self.check_available()?;
+                if self.secure && request.auth_ticket.as_deref().map_or(true, str::is_empty) {
+                    return Err(HiveMindSocketError::AuthenticationRequired);
+                }
+                self.send(&request)?;
+                self.measurements.user_data_writes += 1;
+                Ok(())
+            }
+            PreparedSocketRequest::UserDataConditionalStore(request) => {
                 self.check_available()?;
                 if self.secure && request.auth_ticket.as_deref().map_or(true, str::is_empty) {
                     return Err(HiveMindSocketError::AuthenticationRequired);

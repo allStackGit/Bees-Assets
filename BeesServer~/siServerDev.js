@@ -2225,6 +2225,22 @@ class SocketConnection {
                 });
                 this.server.pendingRequests.delete(request.params.Hash);
             }
+        } else if (request.params.Type === "store-user-data-conditional") {
+            if (!this.user) {
+                this.user = new User(this.db, request.params.UserId);
+                this.user_id = this.user.userId;
+            }
+            const result = await this.user.storeNativeProfileBackup(
+                request.params.Contents,
+                request.params.ExpectedContentsSha256,
+            );
+            request.respond({
+                Type: request.params.Type,
+                Hash: request.params.Hash,
+                Status: result.stored ? 200 : 409,
+                CurrentContentsSha256: result.actualHash,
+            });
+            this.server.pendingRequests.delete(request.params.Hash);
         } else if (request.params.Type === "get-user-data") {
             if (!this.user) {
                 // Create a new User instance if not already created

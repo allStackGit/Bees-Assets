@@ -15,6 +15,7 @@ const SERIALIZED_REQUEST_TYPES = new Set([
     'setup-level',
     'reconnect-level',
     'store-user-data',
+    'store-user-data-conditional',
     'get-user-data',
     'get-settings',
 ]);
@@ -219,7 +220,8 @@ function patchSocketConnection(socketConnection, server) {
     const execute = async request => {
         try {
             if (request?.params?.Type === 'store-user-data' &&
-                SHARED_SERVER_DATA_FILES.has(request.params.DataFile)) {
+                (SHARED_SERVER_DATA_FILES.has(request.params.DataFile) ||
+                 request.params.DataFile === '__native_profile_v1__')) {
                 request.respond({
                     Type: request.params.Type,
                     Hash: request.params.Hash,

@@ -8,7 +8,8 @@
 use crate::protocol::{
     GetStrategyRequest, GetStrategyResponse, GetTargetingRequest,
     GetTargetingResponse, StoreCommandsRequest, StoreCommandsResponse,
-    UserDataResponse, GET_USER_DATA_TYPE, STORE_USER_DATA_TYPE, GET_SETTINGS_TYPE,
+    UserDataResponse, GET_USER_DATA_TYPE, STORE_USER_DATA_TYPE,
+    STORE_USER_DATA_CONDITIONAL_TYPE, GET_SETTINGS_TYPE,
     MAX_SAFE_REQUEST_HASH, STORE_COMMANDS_TYPE, STRATEGY_REQUEST_TYPE,
     TARGETING_REQUEST_TYPE, LOCAL_MOVE_TO_POINT_NAME,
 };
@@ -66,7 +67,7 @@ pub fn decode_hivemind_response_frame(
         STORE_COMMANDS_TYPE => Ok(Some(HiveMindServerResponse::StoreCommands(
             decode_store_commands_response(data)?,
         ))),
-        GET_USER_DATA_TYPE | STORE_USER_DATA_TYPE | GET_SETTINGS_TYPE => Ok(Some(HiveMindServerResponse::UserData(
+        GET_USER_DATA_TYPE | STORE_USER_DATA_TYPE | STORE_USER_DATA_CONDITIONAL_TYPE | GET_SETTINGS_TYPE => Ok(Some(HiveMindServerResponse::UserData(
             decode_user_data_response(data)?,
         ))),
         _ => Ok(None),
@@ -90,7 +91,7 @@ fn decode_user_data_response(data: &[u8]) -> Result<UserDataResponse, HiveMindWi
     within_limit(data)?;
     let response: UserDataResponse = serde_json::from_slice(data)?;
     if !matches!(response.message_type.as_str(),
-        GET_USER_DATA_TYPE | STORE_USER_DATA_TYPE | GET_SETTINGS_TYPE
+        GET_USER_DATA_TYPE | STORE_USER_DATA_TYPE | STORE_USER_DATA_CONDITIONAL_TYPE | GET_SETTINGS_TYPE
     ) ||
         !valid_hash(response.hash) {
         return Err(HiveMindWireError::InvalidMessageType);
