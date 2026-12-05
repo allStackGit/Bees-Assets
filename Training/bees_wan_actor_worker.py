@@ -285,6 +285,22 @@ class LocalInferencePool:
                 client.submit("infer-async",wave_id,cohorts)
         return wave_id
 
+    def wait_activity(self, step_queue, timeout):
+        """Wait on Unity's multiprocessing queue and outstanding GPU sockets.
+
+        No receiver thread touches manager state. Return False for an
+        inference wakeup, True for a Unity response, None for an unsupported
+        queue implementation (the manager retains its bounded fallback).
+        """
+        from multiprocessing.connection import wait
+        reader = getattr(step_queue,"_reader",None)
+        if reader is None:
+            return None
+        active = [client.connection for client in (self.primary,self.secondary)
+                  if client is not None and self._owner_pending(client)]
+        ready = wait([reader,*active],timeout=max(0.0,timeout))
+        return reader in ready
+
     def poll_async(self, timeout=0.0):
         """Return any ready cohort, including replies from different waves.
 
@@ -534,7 +550,7 @@ class _InferenceGraphCache:
     def __init__(self, torch, *, overflow=False):
         self.torch = torch
         self.overflow = overflow
-        self.max_entries = 12 if overflow else 32
+        self.max_entries = 24 if overflow else 32
         self.max_reserved = (768 if overflow else 1536)*1024**2
         self.stream = torch.cuda.Stream()
         self.entries = collections.OrderedDict()
@@ -807,8 +823,8 @@ def run_local_inference_owner(directory: Path) -> int:
     snapshot_waiters = {}
     policies = {}
     metadata = {}
-    # Dedicated inference may recycle one retired Torch model per live
-    # session/behavior. Never retain spare models on the learner GPU.
+    # Recycle immutable Torch model storage across publications on both
+    # owners. Overflow retains only graph-backed spares within its budget.
     spares = {}
     references = {}
     grouped_keys = set()
@@ -982,7 +998,14 @@ def run_local_inference_owner(directory: Path) -> int:
             if key not in used:
                 policy = policies.pop(key)
                 kind = metadata.pop(key, {}).get("kind")
-                if not overflow and kind == "torch" and key[:2] in active_behaviors:
+                # Preserve captured addresses across snapshot generations.
+                # On the borrowed GPU retain at most two graph-backed spares,
+                # only below the same graph memory budget used for capture.
+                can_spare = (not overflow or
+                    (any(k[0]==id(policy) for k in graph_cache.entries)
+                     and (len(spares)<2 or key[:2] in spares)
+                     and torch.cuda.memory_reserved()<graph_cache.max_reserved))
+                if can_spare and kind == "torch" and key[:2] in active_behaviors:
                     previous = spares.get(key[:2])
                     if graph_cache is not None and previous is not None:
                         graph_cache.discard(previous)
@@ -995,9 +1018,9 @@ def run_local_inference_owner(directory: Path) -> int:
                 policy = spares.pop(identity)
                 if graph_cache is not None:
                     graph_cache.discard(policy)
-        if overflow and removed:
-            # Release unused cached allocator blocks to the learner. This
-            # does not launch a model forward on the borrowed device.
+        if overflow and removed and torch.cuda.memory_reserved()>graph_cache.max_reserved:
+            # Keep useful graph pools warm, but promptly release unused
+            # allocator blocks when the bounded borrowing budget is reached.
             torch.cuda.empty_cache()
 
     def respond(result, value=None, error=None):
@@ -1074,30 +1097,35 @@ def run_local_inference_owner(directory: Path) -> int:
                 publish_statistics(time.monotonic())
                 continue
             items = [first]
-            # Amortize a measured forward across all ready collector clients.
-            # The former <=1 ms window was shorter than the 4-5 ms forward
-            # and produced mostly one-request batches. Wait at most one
-            # forward's worth of time, and stop immediately when all
-            # clients bound to the first request's exact policy are ready.
-            # Control messages must not count as inference participants.
-            first_key = first[1][1] if first[1][0] == "infer" else None
-            expected = ({owner for owner,mapping in references.items()
-                         if first_key in mapping.values()} if first_key is not None else set())
-            gathered = {first[0]} if first_key is not None else set()
-            # Graph replay can be faster than the old 1 ms minimum wait.
-            # Scale the window down with actual service time rather than
-            # replacing dispatch latency with artificial queue latency.
-            gather = min(0.005, max(0.00005, recent_forward_seconds * 0.8)) if len(expected) > 1 else 0.0
-            deadline = time.monotonic() + gather
-            while len(items) < 64:
+            # Batch by verified model identity, not merely the number of
+            # clients that have sent a message. With asynchronous collectors
+            # a client can submit several independent waves. Seeing one
+            # request from each client does not establish a full batch.
+            def batch_identity(key):
+                row = metadata.get(key,{})
+                identity = row.get("inference_identity")
+                if identity and key in policies and _structured_graph_eligible(policies[key]):
+                    return (key[0],key[1].split("?")[0],identity,
+                            wan._behavior_spec_signature(policies[key].behavior_spec))
+                return key
+            first_key = first[1][1] if first[1][0]=="infer" else None
+            first_identity = batch_identity(first_key) if first_key is not None else None
+            gathered_agents = len(first[1][2]) if first_key is not None else 0
+            # Never hold control RPCs to fill an inference batch. Cap the
+            # extra delay; once 16 compatible decisions are queued execute
+            # immediately. Drain already available work even after the cap.
+            gather = min(0.002,max(0.0005,recent_forward_seconds*0.65)) if first_key is not None else 0.0
+            deadline = time.monotonic()+gather
+            while len(items)<64:
                 try:
-                    remaining = deadline - time.monotonic() if not expected.issubset(gathered) else 0
-                    item = pending.get(timeout=remaining) if remaining > 0 else pending.get_nowait()
+                    remaining = deadline-time.monotonic() if gathered_agents<16 else 0.0
+                    item = pending.get(timeout=remaining) if remaining>0 else pending.get_nowait()
                     items.append(item)
-                    if item[1][0] == "infer":
-                        # A ready wave may contain another exact-policy cohort
-                        # before the first key; that client is already present.
-                        gathered.add(item[0])
+                    if item[1][0]=="infer" and first_identity is not None:
+                        if batch_identity(item[1][1])==first_identity:
+                            gathered_agents += len(item[1][2])
+                    elif item[1][0]!="infer":
+                        deadline = 0.0
                 except queue.Empty:
                     break
 
@@ -3294,10 +3322,10 @@ class ActorSession:
             if torch.device(actor_device).type != "cpu":
                 raise RuntimeError("Shared local GPU collectors must not own CUDA contexts.")
             self._local_inference = LocalInferencePool(Path(inference_directory))
-            # Asynchronous waves supply the GPU while Unity is running.
-            # Avoid the old 4 ms artificial collection delay by default;
-            # the managed actor may still tune this target at runtime.
-            self._requested_gather_index = READY_GATHER_MICROSECONDS.index(250)
+            # Gather ready environments within a short, event-interruptible
+            # window. The former 250 us window fragmented requests into
+            # nearly single-agent forwards even with spare GPU capacity.
+            self._requested_gather_index = READY_GATHER_MICROSECONDS.index(2000)
         self._ensure_unity_timer_directory()
         factory = learn.create_environment_factory(
             options.env_settings.env_path,
