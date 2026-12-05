@@ -184,13 +184,32 @@ pub struct NativeAuthoredSquad {
     pub owner: SquadLifetime,
     pub side: i32,
     pub members: Vec<i64>,
+    /// Source Squad.ItemId of the mother for an already-live Beacon minion.
+    pub mother_squad_item_id: Option<i64>,
 }
 
 impl NativeAuthoredSquad {
     pub(crate) fn register(self, combat: &CombatWorld, roster: &mut bees_gameplay::squads::NativeSquadRoster)
         -> Result<(), SquadRosterError>
     {
-        roster.register_squad(combat, self.owner, self.side, &self.members)?;
+        if let Some(mother_id) = self.mother_squad_item_id {
+            if mother_id <= 0 || self.members.len() != 1 {
+                return Err(SquadRosterError::InvalidBeaconEvent);
+            }
+            roster.register_authored_beacon(
+                combat,
+                self.owner,
+                self.side,
+                self.members[0],
+                SquadLifetime {
+                    level_id: self.owner.level_id,
+                    squad_id: mother_id,
+                    lifecycle_id: mother_id as u64,
+                },
+            )?;
+        } else {
+            roster.register_squad(combat, self.owner, self.side, &self.members)?;
+        }
         if let Some(count) = self.original_squad_count {
             roster.set_source_hotkey(self.owner, self.hotkey_number, count)?;
         }
@@ -505,7 +524,12 @@ impl NativeSceneAssets {
             events.configure_group_delivery(groups.delivery)
                 .map_err(NativeSceneBuildError::GroupConfiguration)?;
         }
-        for squad in authored.squads {
+        // Stage allocates ItemIds at Squad.Setup. Register in that order so
+        // a Beacon's already-live mother always exists before its minion,
+        // while retaining the source Level's squad creation order.
+        let mut squads = authored.squads;
+        squads.sort_unstable_by_key(|squad| squad.owner.squad_id);
+        for squad in squads {
             squad.register(&combat, events.roster_mut()).map_err(NativeSceneBuildError::Squad)?;
         }
         if !events.roster().covers_live_roster(&combat) {

@@ -1577,7 +1577,9 @@ impl NativePhysicalScene {
                 is_carrier_squad: Some(squad.is_carrier_squad),
                 hotkey_number: squad.hotkey_number,
                 original_squad_count: squad.original_squad_count,
+                is_minion_squad: false,
                 hivemind,
+                mother_squad_item_id: None,
                 player_permissions: bees_gameplay::player_inputs::NativePlayerPermissions {
                     user_controlled: squad.user_controlled,
                     can_accept_input: squad.can_accept_input,

@@ -76,7 +76,7 @@ mod saved_squad_formation;
 mod native_squad_merge;
 pub use saved_squad_formation::{NativeSavedSquadFormation, NativeSquadFormationKind};
 
-const SNAPSHOT_VERSION: u32 = 35;
+const SNAPSHOT_VERSION: u32 = 36;
 
 /// Uranus II scripts six physical MiningAsteroids and then moves each
 /// source-owned collider to a particular location before play. Use the
@@ -1027,6 +1027,7 @@ struct UnitySquad {
     is_carrier_squad: Option<bool>,
     squad_number: Option<i32>,
     is_minion_squad: Option<bool>,
+    mother_squad_item_id: Option<i64>,
     is_hivemind_controlled: Option<bool>,
     is_immobile: Option<bool>,
     opponent_id_decimal: Option<String>,
@@ -1794,8 +1795,11 @@ pub struct NativeSourceSquad {
     pub hotkey_number: Option<u32>,
     /// Unity GameState.OriginalSquadCounts[Side-1], never live count.
     pub original_squad_count: Option<u32>,
+    pub is_minion_squad: bool,
     pub hivemind: Option<bees_gameplay::level_host::NativeHiveMindSquadSource>,
     pub item_id: i64,
+    /// Source mother Squad.ItemId for a live Beacon minion.
+    pub mother_squad_item_id: Option<i64>,
     pub side: i32,
     pub members: Vec<i64>,
     pub player_permissions: bees_gameplay::player_inputs::NativePlayerPermissions,
@@ -5713,6 +5717,7 @@ impl NativePhysicalScene {
                 },
                 side: source.side,
                 members: source.members.clone(),
+                mother_squad_item_id: source.mother_squad_item_id,
             }
         ).collect())
     }
@@ -6862,6 +6867,11 @@ impl NativePhysicalScene {
                 // channels; they must not invalidate a physics snapshot.
                 _ => None,
             };
+            let mother_squad_item_id = match squad.mother_squad_item_id {
+                Some(id) if id > 0 => Some(id),
+                Some(0) | None => None,
+                Some(_) => return Err(NativeSnapshotError::InvalidSquad(squad.item_id)),
+            };
             source_squads.push(NativeSourceSquad {
                 saved_squad_id,
                 custom_color_rgb,
@@ -6873,11 +6883,14 @@ impl NativePhysicalScene {
                 cease_fire: squad.cease_fire,
                 hotkey_number,
                 original_squad_count,
+                is_minion_squad: squad.is_minion_squad.unwrap_or(false),
                 shooting: bees_hivemind::protocol::StrategyIdentity {
                     id: (shooting_index + 1) as u8,
                     name: bees_hivemind::protocol::SHOOTING_STRATEGIES[shooting_index],
                 },
-                item_id: squad.item_id, side: squad.side,
+                item_id: squad.item_id,
+                mother_squad_item_id,
+                side: squad.side,
                 members: squad.member_ids,
                 player_permissions: bees_gameplay::player_inputs::NativePlayerPermissions {
                     user_controlled: squad.user_controlled,
@@ -6887,6 +6900,38 @@ impl NativePhysicalScene {
         }
         if registered_ships.len() != live_ships.len() {
             return Err(NativeSnapshotError::InvalidSquad(0));
+        }
+        let ship_types: HashMap<i64, u8> = entities.iter().filter_map(|entity| match entity {
+            NativeAuthoredEntity::Ship(ship) => Some((ship.entity_id, ship.ship_type)),
+            _ => None,
+        }).collect();
+        for squad in &source_squads {
+            let beacon_members: Vec<_> = squad.members.iter().filter(|&&id|
+                ship_types.get(&id) == Some(&BEACON_TYPE)
+            ).copied().collect();
+            if raw.schema_version >= 36 &&
+                (!beacon_members.is_empty() || squad.mother_squad_item_id.is_some())
+            {
+                let mother_id = squad.mother_squad_item_id
+                    .filter(|id| *id > 0)
+                    .ok_or(NativeSnapshotError::InvalidSquad(squad.item_id))?;
+                let parent = source_squads.iter().find(|candidate|
+                    candidate.item_id == mother_id
+                ).ok_or(NativeSnapshotError::InvalidSquad(squad.item_id))?;
+                if squad.is_carrier_squad == Some(true) ||
+                    !squad.is_minion_squad ||
+                    squad.members.len() != 1 ||
+                    beacon_members.as_slice() != squad.members.as_slice() ||
+                    parent.item_id == squad.item_id || parent.side != squad.side ||
+                    parent.mother_squad_item_id.is_some()
+                {
+                    return Err(NativeSnapshotError::InvalidSquad(squad.item_id));
+                }
+            } else if !beacon_members.is_empty() || squad.mother_squad_item_id.is_some() {
+                // Older exports did not capture MotherSquad ownership.
+                // Refuse to infer it from proximity, side or fleet identity.
+                return Err(NativeSnapshotError::InvalidSquad(squad.item_id));
+            }
         }
         // A carrier-child policy observes the original living parent as
         // a special entity BEFORE ordinary allies. Reject dangling links

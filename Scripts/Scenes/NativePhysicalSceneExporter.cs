@@ -246,6 +246,7 @@ internal static class NativePhysicalSceneExporter
         public int side;
         public int squad_number;
         public bool is_minion_squad;
+        public long mother_squad_item_id;
         public List<long> member_ids = new List<long>();
         public bool user_controlled, can_accept_input, locked_on, is_carrier_squad;
         // Source Squad.Setup sets this separately from any active command.
@@ -333,7 +334,7 @@ internal static class NativePhysicalSceneExporter
     [Serializable]
     private sealed class PhysicalScene
     {
-        public int schema_version = 35;
+        public int schema_version = 36;
         public SourceTargetingContext targeting_context;
         public int source_frame_count = Time.frameCount;
         // Stage.Pool.ItemCount is the source's shared next-identity
@@ -900,6 +901,7 @@ internal static class NativePhysicalSceneExporter
             if (squad.HasCommand || squad.HasCommandQueue || squad.CommandQueue.Count > 0)
                 throw new InvalidOperationException(
                     "Export a fresh scene before commands start; command history is not a checkpoint: " + squad.ItemId);
+            long motherSquadItemId = 0;
             foreach (Ship ship in members)
             {
                 if (ship == null || ship.IsDead || ship.Side != squad.Side ||
@@ -909,8 +911,21 @@ internal static class NativePhysicalSceneExporter
                         "Invalid/duplicate live Squad membership in " +
                         squad.ItemId);
                 }
+                if (ship is Beacon)
+                {
+                    if (!squad.IsMinionSquad || ship.MotherSquad == null ||
+                        ship.MotherSquad.IsDead || ship.MotherSquad.ItemId <= 0 ||
+                        (motherSquadItemId != 0 &&
+                         motherSquadItemId != ship.MotherSquad.ItemId))
+                    {
+                        throw new InvalidOperationException(
+                            "Cannot export a Beacon without one valid mother Squad: " + ship.Id);
+                    }
+                    motherSquadItemId = ship.MotherSquad.ItemId;
+                }
                 sourceSquad.member_ids.Add(ship.Id);
             }
+            sourceSquad.mother_squad_item_id = motherSquadItemId;
             foreach (var banned in squad.BannedStrats)
                 sourceSquad.banned_strategies.Add(Utilities.ConvertCommandTypeToName[banned]);
             sourceSquad.banned_strategies.Sort(StringComparer.Ordinal);

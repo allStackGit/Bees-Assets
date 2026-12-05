@@ -504,6 +504,37 @@ impl NativeSquadRoster {
         Ok(())
     }
 
+    /// Register a Beacon that was already alive in an imported scene.
+    /// Unity creates each Beacon in its own minion Squad and points
+    /// `Ship.MotherSquad` at the Scout's source Squad. Preserve that exact
+    /// ownership instead of treating the Beacon as an ordinary fleet hull.
+    pub fn register_authored_beacon(
+        &mut self,
+        world: &CombatWorld,
+        owner: SquadLifetime,
+        side: i32,
+        beacon_id: i64,
+        mother_squad: SquadLifetime,
+    ) -> Result<(), SquadRosterError> {
+        if self.failed { return Err(SquadRosterError::FailedRoster); }
+        if !owner.valid() || owner.level_id != mother_squad.level_id ||
+            owner == mother_squad || side <= 0 || beacon_id <= 0 ||
+            !world.ship(beacon_id).is_some_and(|ship|
+                ship.ship_type == BEACON_TYPE && ship.side == side && !ship.vitals.is_dead()) ||
+            !world.ship_body(beacon_id).is_some_and(|body| body.active) ||
+            !self.active.get(&mother_squad).is_some_and(|mother|
+                mother.side == side)
+        {
+            return Err(SquadRosterError::InvalidBeaconEvent);
+        }
+        self.register_squad(world, owner, side, &[beacon_id])?;
+        let entry = self.active.get_mut(&owner)
+            .expect("registered authored Beacon squad");
+        entry.mother_squad = Some(mother_squad);
+        self.measurements.minion_squads_registered += 1;
+        Ok(())
+    }
+
     /// Add an actual living ship to an existing Squad, matching the source
     /// Squad.AddShip. The Level caller must then refresh composition-specific
     /// command bans and mark its formation for recalculation. A ship already
