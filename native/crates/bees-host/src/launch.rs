@@ -14883,10 +14883,25 @@ fn run_battle(
                     .is_some_and(|purchases| purchases.iter().any(|ship|
                         ship.ship_type == 6 &&
                         lost.is_none_or(|lost| !lost.contains(&ship.fleet_ship_id))));
+            let deployed_cruiser_ids = template.entities.iter().chain(&source.entities)
+                .filter_map(|entity| match entity {
+                    NativeAuthoredEntity::Ship(ship)
+                        if ship.side == player_side && ship.ship_type == 6 =>
+                            ship.fleet_ship_id.filter(|id|
+                                lost.is_none_or(|lost| !lost.contains(id))),
+                    _ => None,
+                }).collect::<HashSet<_>>();
+            let has_cruiser_reserve = mission.and_then(|owner| owner.owned_purchases)
+                .is_some_and(|purchases| purchases.iter().any(|ship|
+                    ship.ship_type == 6 &&
+                    lost.is_none_or(|lost| !lost.contains(&ship.fleet_ship_id)) &&
+                    !deployed_cruiser_ids.contains(&ship.fleet_ship_id)
+                ));
             level.campaign_dialogue = match level.campaign_dialogue {
                 Some(CampaignDialogueSpec::UranusNewThreat { barges, .. }) =>
                     Some(CampaignDialogueSpec::UranusNewThreat {
                         player_side, barges, has_cruiser,
+                        has_cruiser_reserve: Some(has_cruiser_reserve),
                     }),
                 Some(CampaignDialogueSpec::UranusDefensive {
                     met_scientists, automatic_withdrawal, ..

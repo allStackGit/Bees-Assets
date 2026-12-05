@@ -26,6 +26,18 @@ fn factory_available(
     )
 }
 
+fn cruiser_available(
+    authored_at_start: bool, reserve: Option<bool>, player_side: i32,
+    world: &CombatWorld,
+) -> bool {
+    let Some(has_reserve) = reserve else { return authored_at_start };
+    has_reserve || world.ships().iter().any(|ship|
+        ship.side == player_side && ship.ship_type == 6 &&
+        world.ship_fleet_identity(ship.entity_id).is_some_and(|id| id > 0) &&
+        !ship.vitals.is_dead()
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum CampaignDialogueSpec {
@@ -80,7 +92,13 @@ pub enum CampaignDialogueSpec {
         speaker_mask: u8,
     },
     /// Source Uranus III protects exactly three real Barge hulls.
-    UranusNewThreat { player_side: i32, barges: [i64; 3], has_cruiser: bool },
+    UranusNewThreat {
+        player_side: i32, barges: [i64; 3], has_cruiser: bool,
+        /// Source Uranus III checks CurrentShips when the ending plays.
+        /// This tracks owned reserves separately from deployed hulls.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        has_cruiser_reserve: Option<bool>,
+    },
     /// Source Uranus II: survive six timed Bee waves, mine and withdraw
     /// the fleet at any point using the genuine physical retreat zone.
     UranusDefensive {
@@ -309,6 +327,8 @@ enum DialogueMode {
     },
     UranusNewThreat {
         barges: [i64; 3], has_cruiser: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        has_cruiser_reserve: Option<bool>,
         loss_reported: bool, charge_observed: bool, charge_reported: bool,
         reinforcement_reported: bool,
     },
@@ -456,9 +476,11 @@ impl CampaignDialogue {
                 },
                 CampaignCue::PlutoEvacuationBriefing { speaker_mask },
             ),
-            CampaignDialogueSpec::UranusNewThreat { barges, has_cruiser, .. } => (
+            CampaignDialogueSpec::UranusNewThreat {
+                barges, has_cruiser, has_cruiser_reserve, ..
+            } => (
                 DialogueMode::UranusNewThreat {
-                    barges, has_cruiser, loss_reported: false,
+                    barges, has_cruiser, has_cruiser_reserve, loss_reported: false,
                     charge_observed: false, charge_reported: false,
                     reinforcement_reported: false,
                 },
@@ -570,10 +592,13 @@ impl CampaignDialogue {
                 protected_ship_id: authored, speaker_mask: authored_mask, ..
             }) => saved == authored && saved_mask == authored_mask,
             (DialogueMode::UranusNewThreat {
-                barges: saved, has_cruiser: saved_cruiser, ..
+                barges: saved, has_cruiser: saved_cruiser,
+                has_cruiser_reserve: saved_reserve, ..
             }, DialogueMode::UranusNewThreat {
-                barges: authored, has_cruiser: authored_cruiser, ..
-            }) => saved == authored && saved_cruiser == authored_cruiser,
+                barges: authored, has_cruiser: authored_cruiser,
+                has_cruiser_reserve: authored_reserve, ..
+            }) => saved == authored && saved_cruiser == authored_cruiser &&
+                (saved_reserve.is_none() || saved_reserve == authored_reserve),
             (DialogueMode::UranusDefensive {
                 has_cruiser: old_cruiser, met_scientists: old_scientists, ..
             }, DialogueMode::UranusDefensive {
@@ -600,6 +625,9 @@ impl CampaignDialogue {
                 DialogueMode::NeptunePressingForward { has_factory_reserve: Some(current), .. })
             | (DialogueMode::UranusOffensive { has_factory_reserve: saved, .. },
                 DialogueMode::UranusOffensive { has_factory_reserve: Some(current), .. })
+                if saved.is_none() => *saved = Some(*current),
+            (DialogueMode::UranusNewThreat { has_cruiser_reserve: saved, .. },
+                DialogueMode::UranusNewThreat { has_cruiser_reserve: Some(current), .. })
                 if saved.is_none() => *saved = Some(*current),
             _ => {},
         }
@@ -899,9 +927,14 @@ impl CampaignDialogue {
                     u32::from(*charge_reported),
             (DialogueMode::UranusNewThreat {
                 loss_reported, charge_observed, charge_reported,
-                reinforcement_reported, has_cruiser: authored, ..
+                reinforcement_reported, has_cruiser: authored,
+                has_cruiser_reserve,
             }, CampaignCue::UranusNewThreatEnding { has_cruiser, .. }) =>
-                *authored == has_cruiser &&
+                match has_cruiser_reserve {
+                    Some(true) => has_cruiser,
+                    Some(false) => true,
+                    None => *authored == has_cruiser,
+                } &&
                 (!*charge_reported || *charge_observed) &&
                 sequence == 1 + u32::from(*loss_reported) +
                     u32::from(*charge_reported) + u32::from(*reinforcement_reported),
@@ -1160,11 +1193,14 @@ impl CampaignDialogue {
                     last_ship_retreated: world.extraction_retreat_completed(),
                     player_victory,
                 },
-            (DialogueMode::UranusNewThreat { barges, has_cruiser, .. }, _) =>
+            (DialogueMode::UranusNewThreat {
+                barges, has_cruiser, has_cruiser_reserve, ..
+            }, _) =>
                 CampaignCue::UranusNewThreatEnding {
                     barges_survived: barges.iter().any(|id|
                         world.ship(*id).is_some_and(|ship| !ship.vitals.is_dead())),
-                    has_cruiser: *has_cruiser,
+                    has_cruiser: cruiser_available(*has_cruiser,
+                        *has_cruiser_reserve, self.player_side, world),
                 },
             (DialogueMode::PlutoEvacuation { protected_ship_id, .. }, _) => {
                 let status = survival.expect("Pluto evacuation requires survival");
