@@ -1395,7 +1395,7 @@ class _RolloutStageProfiler:
     REPORT_INTERVAL_SECONDS = 30.0
     STAGES = (
         "unity_get_steps", "unity_wait_first", "policy_inference",
-        "policy_inference_prepare", "policy_forward",
+        "policy_inference_prepare", "policy_forward", "policy_inference_async_latency",
         "trajectory_processing", "trajectory_collection",
         "upload_queue_wait", "upload_encode", "upload_http",
         "upload_broker_body_read", "upload_broker_decode",
@@ -2430,6 +2430,11 @@ def _drain_inflight_without_training(manager: Any, worker_offset: int, timeout_s
     """Drain old actions; optionally process them before changing policy identity."""
     from mlagents.trainers.subprocess_env_manager import EnvironmentCommand
 
+    finish = getattr(manager,"_bees_finish_inference",None)
+    if finish is not None:
+        # Drain old-policy inference replies without applying unsent actions.
+        # Already dispatched Unity actions retain their existing drain path.
+        finish()
     deadline = time.monotonic() + timeout_seconds
     responses = []
     while any(worker.waiting for worker in manager.env_workers):
@@ -3056,6 +3061,15 @@ class ActorSession:
         self._step_diagnostic_stop.set()
         if self.manager is not None:
             try:
+                finish = getattr(self.manager,"_bees_finish_inference",None)
+                if finish is not None:
+                    try:
+                        finish()
+                    except Exception as exc:
+                        # A failed inference session is already being
+                        # retired. Still reclaim every Unity subprocess.
+                        print(f"[Bees WAN actor] inference drain during shutdown: {exc}",
+                              file=sys.stderr,flush=True)
                 self.manager.close()
             except Exception as exc:
                 print(
@@ -3268,11 +3282,10 @@ class ActorSession:
             if torch.device(actor_device).type != "cpu":
                 raise RuntimeError("Shared local GPU collectors must not own CUDA contexts.")
             self._local_inference = LocalInferencePool(Path(inference_directory))
-            # Shared GPU collectors pay IPC and forward-launch overhead per
-            # cohort. Allow more Unity responses to arrive within the bounded
-            # ready window; the manager stops early when every worker is ready.
-            # The existing actor target may still adjust this at runtime.
-            self._requested_gather_index = READY_GATHER_MICROSECONDS.index(4000)
+            # Asynchronous waves supply the GPU while Unity is running.
+            # Avoid the old 4 ms artificial collection delay by default;
+            # the managed actor may still tune this target at runtime.
+            self._requested_gather_index = READY_GATHER_MICROSECONDS.index(250)
         self._ensure_unity_timer_directory()
         factory = learn.create_environment_factory(
             options.env_settings.env_path,
@@ -3292,6 +3305,11 @@ class ActorSession:
             factory = _hybrid_environment_factory(factory, hybrid_ratio, bool(curriculum and any(
                 "self_play" in stage for stage in curriculum["stages"])))
         self.manager = SubprocessEnvManager(factory, options, self.env_count)
+        if self._local_inference is not None:
+            self.manager._bees_async_inference_allowed = lambda: (
+                self._allow_early_dispatch() and not self.stop.is_set()
+                and not self._state_changed.is_set() and not self._stale.is_set()
+                and not self._session_changed.is_set())
 
         self._report_startup_phase("waiting-initial-control")
         control = self._retry_broker_unavailable(
@@ -3587,6 +3605,11 @@ class ActorSession:
         return True
 
     def _synchronize_state(self, *, require_policy: bool = False) -> bool:
+        # This also protects topology/learning-team-only synchronization
+        # in the elastic subclass, which can use the same inference sockets.
+        finish = getattr(self.manager,"_bees_finish_inference",None)
+        if finish is not None:
+            finish()
         state = self.client.state(
             self.session_id,
             self.policy_epoch,
