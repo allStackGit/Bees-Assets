@@ -3877,7 +3877,13 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
             )
 
     def field_tensor(key, dtype):
-        return _poca_cpu_tensor(buffer[key].get_batch(), dtype)
+        # This cache only supports sequence_length=1 and consumes the whole
+        # frozen field. Vendor get_batch() would copy the complete list
+        # (including another AgentBufferField wrapper) without padding.
+        field = buffer[key]
+        if len(field) != size:
+            raise RuntimeError("PPO cache field length differs from frozen buffer.")
+        return _poca_cpu_tensor(field, dtype)
 
     with learner_stage("ppo.cache.actions_and_masks"):
         continuous_actions = field_tensor(
