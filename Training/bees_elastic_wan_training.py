@@ -785,6 +785,9 @@ class ElasticWanBroker(base.WanActorBroker):
             raise base.StaleActorStateError(
                 f"actor control epoch {payload.get('control_epoch')!r} != central epoch {self.control_epoch}"
             )
+        density = payload.get("arenas_per_process", 1)
+        if type(density) is not int or not 1 <= density <= 16:
+            raise ValueError("Invalid arena density.")
         behavior_specs = payload.get("behavior_specs")
         if not isinstance(behavior_specs, Mapping) or not behavior_specs:
             raise ValueError("actor registration requires non-empty behavior_specs")
@@ -852,6 +855,8 @@ class ElasticWanBroker(base.WanActorBroker):
             )
             if same_owner and previous.get("supply_group") != supply_group:
                 raise ValueError("A live actor cannot change its machine supply group.")
+            if same_owner and previous.get("arenas_per_process", 1) != density:
+                raise ValueError("A live actor cannot change its Unity arena density.")
             changed = not same_owner or int(previous["env_count"]) != env_count
             owner = (actor_key, actor_instance_id)
             if self._counter_owners.get(actor_id) != owner:
@@ -868,6 +873,7 @@ class ElasticWanBroker(base.WanActorBroker):
                 "behavior_specs": dict(behavior_specs),
                 "signatures": signatures,
                 "env_count": env_count,
+                "arenas_per_process": density,
                 "actor_key": actor_key,
                 "actor_instance_id": actor_instance_id,
                 "supply_group": supply_group,
@@ -998,6 +1004,8 @@ class ElasticWanBroker(base.WanActorBroker):
                 "registered_execution_revisions": {str(actor):self._registrations[actor]["execution_revision"]
                                                    for actor in active},
                 "remote_envs": sum(active.values()),
+                "remote_arenas": sum(count * self._registrations[actor].get("arenas_per_process", 1)
+                                     for actor, count in active.items()),
                 "local_envs": self.local_envs,
                 "trainer_step": int(self._trainer_step),
                 "optimizer_busy_seconds_total": float(
