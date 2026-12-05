@@ -1542,6 +1542,7 @@ impl CampaignDialogue {
             }
             return None;
         }
+        let player_side = self.player_side;
         if let DialogueMode::PlutoEvacuation {
             splitter_seen, splitter_reported,
             splitter_projectile,
@@ -1573,7 +1574,12 @@ impl CampaignDialogue {
                     match event {
                         bees_sim::combat_world::CombatEvent::YellowJacketDetonated {
                             ship_id, target_id,
-                        } => Some((*ship_id, *target_id)),
+                        } if world.ship(*ship_id).is_some_and(|ship|
+                            ship.ship_type == 22 && ship.side > 0 &&
+                                ship.side != player_side) &&
+                            world.ship(*target_id).is_some_and(|ship|
+                                ship.side == player_side) =>
+                            Some((*ship_id, *target_id)),
                         _ => None,
                     });
                 *yellow_jacket_contact_seen = yellow_jacket_contact.is_some();
