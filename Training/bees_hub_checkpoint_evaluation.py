@@ -412,6 +412,11 @@ def evaluate_pending(job_file, workers=1):
                             "groups": grouped,
                             **{key: sum(group[key] for group in grouped)
                                for key in ("matches", "wins", "draws", "losses", "timeouts")},
+                            **({"faction_outcomes": {
+                                faction: {key: sum(group["faction_outcomes"][faction][key] for group in grouped)
+                                          for key in ("matches", "wins", "draws", "losses", "timeouts")}
+                                for faction in ("bee", "human")
+                            }} if job.get("evaluation_definition", {}).get("faction_balanced") is True else {}),
                         })
                         grouped = []
                     print(f"[Bees Hub evaluation] Checkpoint {step}: {index+1}/{len(tasks)} match groups complete.",
