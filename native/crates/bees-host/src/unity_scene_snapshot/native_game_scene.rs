@@ -194,6 +194,10 @@ struct GameShip {
     #[serde(default)]
     user_controlled: bool,
     #[serde(default)]
+    has_initial_move_destination: bool,
+    #[serde(default)]
+    initial_move_destination: [f32; 2],
+    #[serde(default)]
     can_override_bounds: bool,
     #[serde(default)]
     cease_fire: bool,
@@ -1352,6 +1356,24 @@ impl NativePhysicalScene {
                 vitals, motion, game_movement,
                 path_clearance: ship.path_clearance,
                 can_override_bounds: ship.can_override_bounds,
+                initial_move_order: if ship.has_initial_move_destination {
+                    let destination = Vec2::new(
+                        ship.initial_move_destination[0],
+                        ship.initial_move_destination[1],
+                    );
+                    if !destination.is_finite() || ship.policy.is_some() {
+                        return Err(invalid("invalid initial native game movement order"));
+                    }
+                    Some(bees_sim::combat_world::GamePointOrder {
+                        destination,
+                        ship_clearance: ship.path_clearance,
+                        map_bounds: bounds,
+                        has_obstacles: raw.randomize_static_obstacles ||
+                            raw.activate_collision_asteroids,
+                        can_override_bounds: ship.can_override_bounds,
+                        newly_found_obstacle: false,
+                    })
+                } else { None },
                 original_health: ship.original_health, size_class: ship.size_class,
                 healing_zone: if ship.ship_type == 2 { support_zone.clone() } else { None },
                 warp_zone: if ship.ship_type == 20 { support_zone } else { None },

@@ -505,7 +505,7 @@ fn uranus_defensive_waves_match_source(
     true
 }
 
-#[derive(Deserialize, Clone, Copy)]
+#[derive(Deserialize, Clone, Copy, Default)]
 struct UnityVec2 { x: f32, y: f32 }
 
 #[derive(Deserialize, Clone, Copy)]
@@ -716,6 +716,10 @@ struct UnityShip {
     user_controlled: bool,
     has_target_coordinates: bool,
     target_coordinates: UnityVec2,
+    #[serde(default)]
+    has_initial_move_destination: bool,
+    #[serde(default)]
+    initial_move_destination: UnityVec2,
     is_rl_policy_controlled: bool,
     is_moving: bool,
     movement_direction: u16,
@@ -6216,12 +6220,28 @@ impl NativePhysicalScene {
             source_formation.insert(ship.entity_id, NativeSourceFormation {
                 offset, clearance: ship.path_clearance,
             });
-            // This format constructs fresh worlds. A target alone cannot
-            // reconstruct a running game's waypoint/retry/command history.
+            // Point orders carry their final endpoint separately and native
+            // pathfinding rebuilds them after scene installation. Directional
+            // game movement still has no equivalent snapshot field.
             if (!ship.is_rl_policy_controlled || ship.user_controlled) &&
-                (ship.has_target_coordinates || ship.is_moving) {
+                    ship.is_moving && !ship.has_target_coordinates {
                 return Err(NativeSnapshotError::InvalidShip(ship.entity_id));
             }
+            let initial_move_order = if ship.has_initial_move_destination {
+                let destination = ship.initial_move_destination.into_vec();
+                if !destination.is_finite() || ship.is_rl_policy_controlled ||
+                    !ship.mobile {
+                    return Err(NativeSnapshotError::InvalidShip(ship.entity_id));
+                }
+                Some(bees_sim::combat_world::GamePointOrder {
+                    destination,
+                    ship_clearance: ship.path_clearance,
+                    map_bounds: bounds,
+                    has_obstacles: raw.has_obstacles,
+                    can_override_bounds: ship.can_override_bounds,
+                    newly_found_obstacle: false,
+                })
+            } else { None };
 
             let healing_zone = if ship.has_healing_zone {
                 if ship.ship_type != 2 { return Err(NativeSnapshotError::InvalidShip(ship.entity_id)); }
@@ -6533,6 +6553,7 @@ impl NativePhysicalScene {
                 side: ship.side, vitals, motion, game_movement,
                 path_clearance: ship.path_clearance,
                 can_override_bounds: ship.can_override_bounds,
+                initial_move_order,
                 original_health: ship.original_health,
                 size_class: ship.size_class,
                 healing_zone, warp_zone, policy_capabilities,

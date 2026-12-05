@@ -51,6 +51,8 @@ internal static class NativePhysicalSceneExporter
         public int path_clearance;
         public bool mobile, cannot_change_orders, user_controlled;
         public bool has_target_coordinates, is_rl_policy_controlled, is_moving;
+        public bool has_initial_move_destination;
+        public Vector2 initial_move_destination;
         public int movement_direction;
         public float longest_side, max_weapon_range, firepower;
         public bool is_bomber, is_carrier_ship, has_communication;
@@ -687,10 +689,10 @@ internal static class NativePhysicalSceneExporter
                     "Bound policy ship has no configured source episode TSV: " + ship.Id);
             }
             if ((!ship.IsRlPolicyControlled || ship.IsUserControlled) &&
-                (ship.HasTargetCoordinates || ship.IsMoving))
+                ship.IsMoving && !ship.HasTargetCoordinates)
             {
                 throw new InvalidOperationException(
-                    "Export a fresh scene before game movement starts; active routes are not checkpoints: " + ship.Id);
+                    "Cannot export an active directional movement order: " + ship.Id);
             }
             float turningRadius = ConfigData.ShipTurningRadius;
             float halfWidth = ship.GetHalfWidth();
@@ -758,6 +760,10 @@ internal static class NativePhysicalSceneExporter
                 user_controlled = ship.IsUserControlled,
                 has_target_coordinates = ship.HasTargetCoordinates,
                 target_coordinates = ship.TargetCoordinates,
+                has_initial_move_destination = !ship.IsRlPolicyControlled &&
+                    (ship.HasTargetCoordinates || ship.HasWaitingTargetCoordinates),
+                initial_move_destination = ship.HasWaitingTargetCoordinates
+                    ? ship.WaitingTargetCoordinates : ship.FinalDestination,
                 is_rl_policy_controlled = ship.IsRlPolicyControlled,
                 is_moving = ship.IsMoving,
                 movement_direction = ship.RlMovementDirection,

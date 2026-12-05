@@ -60,6 +60,8 @@ pub struct NativeAuthoredShip {
     /// Source Ship.CanOverrideBounds is a ship property, not inferred from
     /// a particular weapon or a currently active Barge special.
     pub can_override_bounds: bool,
+    /// Reissue the source point order after all authored obstacles load.
+    pub initial_move_order: Option<bees_sim::combat_world::GamePointOrder>,
     pub original_health: i32,
     pub size_class: f32,
     /// Actual child trigger geometry, in the same body-local frame as the hull.
@@ -496,6 +498,7 @@ impl NativeSceneAssets {
         reserved.sort_unstable_by_key(|&(id, _)| id);
         let mut reserved = reserved.into_iter().peekable();
         let mut attachments = Vec::new();
+        let mut initial_move_orders = Vec::new();
         initial_spawns.sort_unstable_by_key(InitialSpawn::entity_id);
         for spawn in initial_spawns {
             while reserved.peek().is_some_and(|&(id, _)| id < spawn.entity_id()) {
@@ -588,7 +591,12 @@ impl NativeSceneAssets {
             };
             match entity {
                 NativeAuthoredEntity::Ship(ship) => {
+                    let entity_id = ship.entity_id;
+                    let initial_move_order = ship.initial_move_order;
                     attachments.extend(spawn_authored_ship(self.ship_catalog(), &mut combat, ship, false)?);
+                    if let Some(order) = initial_move_order {
+                        initial_move_orders.push((entity_id, order));
+                    }
                 }
                 NativeAuthoredEntity::BoxObstacle {
                     entity_id, prefab_name, pose, live_corners,
@@ -661,6 +669,10 @@ impl NativeSceneAssets {
             combat.reserve_future_ship_id(id, side).map_err(NativeSceneBuildError::Combat)?;
         }
         install_ship_attachments(&mut combat, attachments)?;
+        for (ship_id, order) in initial_move_orders {
+            combat.move_ship_to_point(ship_id, order)
+                .map_err(NativeSceneBuildError::Combat)?;
+        }
         if let Some(allocator) = entity_id_allocator {
             combat.share_entity_id_allocator(allocator)
                 .map_err(NativeSceneBuildError::Combat)?;
