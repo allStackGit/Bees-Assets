@@ -51,7 +51,23 @@ for path in files:
         if isinstance(node, ast.Assign)
         and any(isinstance(t, ast.Name) and t.id == "DESCRIPTOR" for t in node.targets)
     )
-    value = next(k.value for k in descriptor.keywords if k.arg == "serialized_pb")
+    # Published wheels may already contain pool-based generated bindings,
+    # even when the source tag contains direct descriptor constructors.
+    if not isinstance(descriptor, ast.Call):
+        raise ValueError(f"{path}: unexpected DESCRIPTOR expression")
+    method = getattr(descriptor.func, "attr", None)
+    if method == "AddSerializedFile" and len(descriptor.args) == 1:
+        value = descriptor.args[0]
+        # Already modern generated code needs no rewriting.
+        if "_builder.BuildTopDescriptorsAndMessages" in source:
+            print("Keeping existing pool/builder binding:", path.name)
+            continue
+    elif method == "FileDescriptor":
+        value = next((k.value for k in descriptor.keywords if k.arg == "serialized_pb"), None)
+        if value is None:
+            raise ValueError(f"{path}: missing serialized FileDescriptor bytes")
+    else:
+        raise ValueError(f"{path}: unsupported descriptor constructor {method!r}")
     if isinstance(value, ast.Call):
         assert isinstance(value.func, ast.Name) and value.func.id == "_b"
         assert len(value.args) == 1
@@ -79,7 +95,7 @@ for path in files:
     ])
     compile(generated, str(path), "exec")
     path.write_text(generated)
-print("Regenerated", len(files), "Unity communicator protobuf modules")
+print("Processed", len(files), "Unity communicator protobuf modules")
 PY
 RUN set -e; for package in /tmp/mlagents-wheels/unpacked/*; do \
         sed -i -E \
