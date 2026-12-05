@@ -349,7 +349,14 @@ class LocalInferencePool:
         active = [client.connection for client in (self.primary,self.secondary)
                   if client is not None and self._owner_pending(client)]
         ready = wait([reader,*active],timeout=max(0.0,timeout))
-        return reader in ready
+        # An action reply immediately unblocks simulation. Do not let a
+        # continuously readable Unity queue starve completed inference.
+        return reader in ready and not any(conn in ready for conn in active)
+
+    def has_ready_reply(self):
+        return any(client.connection.poll(0)
+                   for client in (self.primary,self.secondary)
+                   if client is not None and self._owner_pending(client))
 
     def poll_async(self, timeout=0.0):
         """Return any ready cohort, including replies from different waves.
