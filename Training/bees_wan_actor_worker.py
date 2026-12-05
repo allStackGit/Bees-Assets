@@ -799,7 +799,7 @@ def _structured_graph_eligible(policy):
             and actor.action_model._bees)
 
 
-def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, defer=False):
+def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, defer=False, allow_cpu=False):
     """Keep the vendor action/statistics contract with one output transfer.
 
     This path is limited to the exact feed-forward Bees Torch actor. Other
@@ -838,7 +838,8 @@ def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, 
                               graph_staging=graph_cache.stage if use_graph else None,
                               action_mask=allowed if use_graph else None,
                               compact_observations=decisions.observations if compact_rows else None,
-                              padded_batch_size=bucket if compact_rows else None) as packed:
+                              padded_batch_size=bucket if compact_rows else None,
+                              allow_cpu=allow_cpu) as packed:
         if packed is None:
             return policy.evaluate(decisions.dense() if compact_rows else decisions,ids)
         if use_graph:
