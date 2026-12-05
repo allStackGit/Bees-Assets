@@ -1970,6 +1970,10 @@ class BrokerClient:
         self._upload_receipts_enabled = False
         self._prepared_poca_behaviors = frozenset()
         self._external_trajectory_buffers = False
+        self._demand_admission = False
+        self._admission_pressure = False
+        self._admission_retry_at = 0.0
+        self._admission_lock = threading.Lock()
         self._upload_sequence = 0
         self._encoding_session = None
         self._encoding_lock = threading.Lock()
@@ -2244,6 +2248,10 @@ class BrokerClient:
             self._encoding_session = value.get("session_id")
         self._upload_receipts_enabled = value.get("idempotent_trajectory_upload") is True
         self._external_trajectory_buffers = value.get("external_trajectory_buffers") is True
+        self._demand_admission = (value.get("demand_upload_admission") is True
+                                  and os.environ.get("BEES_HUB_REMOTE_LEASE") == "1")
+        self._admission_pressure = False
+        self._admission_retry_at = 0.0
         self._adaptive_trajectory_upload = (
             not self._raw_trajectory_upload
             and value.get("adaptive_trajectory_upload") is True
@@ -2273,6 +2281,12 @@ class BrokerClient:
         value = json.loads(body.decode("utf-8"))
         if not isinstance(value, Mapping):
             raise RuntimeError("WAN broker state response is malformed")
+        if self._demand_admission:
+            for depth, limit in (("trajectory_queue_depth", "trajectory_queue_capacity"),
+                                 ("pending_remote_experiences", "pending_remote_experience_limit")):
+                used, capacity = value.get(depth), value.get(limit)
+                if type(used) is int and type(capacity) is int and capacity > 0 and used >= capacity * 0.75:
+                    self._admission_pressure = True
         return value
 
     def policy(self, session_id: str, behavior: str, version: int) -> Optional[Mapping[str, Any]]:
@@ -2324,7 +2338,29 @@ class BrokerClient:
         with self._encoding_lock:
             return dict(self._encoding_totals)
 
+    def _check_upload_demand(self, payload):
+        # A separate RTT on every upload penalizes a healthy WAN. Use the
+        # existing state stream to detect pressure and probe only while
+        # congested. One lane probes for the client; the others keep their
+        # original cohorts instead of serializing or retransmitting them.
+        if not self._demand_admission or not self._admission_pressure:
+            return
+        if time.monotonic() < self._admission_retry_at or not self._admission_lock.acquire(False):
+            raise BrokerBackpressure("Awaiting learner experience capacity.")
+        try:
+            self._request("GET", "/upload-ready", query={
+                "session": payload["session_id"],
+                "steps": _trajectory_step_count(payload["trajectories"]),
+            })
+            self._admission_pressure = False
+        except BrokerBackpressure:
+            self._admission_retry_at = time.monotonic() + 0.25
+            raise
+        finally:
+            self._admission_lock.release()
+
     def trajectories(self, payload: Mapping[str, Any]) -> None:
+        self._check_upload_demand(payload)
         # Each uploader retains its immutable wire request across retries.
         from bees_wan_transport import UploadEncoding
 
@@ -2383,6 +2419,9 @@ class BrokerClient:
         try:
             self._request("POST","/trajectories",encoded_upload=body,raw_upload=raw)
         except BrokerBackpressure:
+            if self._demand_admission:
+                self._admission_pressure = True
+                self._admission_retry_at = time.monotonic() + 0.25
             raise
         except BrokerUnavailable:
             if raw:
