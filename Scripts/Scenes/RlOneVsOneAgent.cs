@@ -190,6 +190,7 @@ internal sealed class RlOneVsOneAgent : Agent
         // The stock communicator announces a behavior spec only when that
         // role first requests a real decision. Prove the new role ABI at reset
         // independently of which matchup happened to be sampled first.
+        Academy.Instance.StatsRecorder.Add("Bees/Runtime/ArenasPerProcess", levels.Count);
         double? hybridRatio = RlOneVsOneTrainingBootstrap.CurrentHybridSelfPlayLatestRatio;
         if (hybridRatio.HasValue)
         {
