@@ -3230,6 +3230,7 @@ class ActorSession:
         self.policy_epoch = -1
         self.policy_versions: Dict[str, int] = {}
         self._prefetched_policies = {}
+        self._snapshot_payloads = collections.OrderedDict()
         self._prefetch_lock = threading.Lock()
         self._prefetched_policy_count = 0
         self.templates: Dict[str, Any] = {}
@@ -3980,6 +3981,29 @@ class ActorSession:
             path.write_bytes(model_bytes)
         return path
 
+    def _policy_snapshot(self, behavior, version, digest):
+        # The broker's state pairs each role version with its verified
+        # transport digest. Reuse immutable payloads across current roles,
+        # but never substitute another role's numerical version blindly.
+        if digest is not None:
+            with self._prefetch_lock:
+                cached = self._snapshot_payloads.get(digest)
+                if cached is not None:
+                    self._snapshot_payloads.move_to_end(digest)
+                    return {**cached, "_bees_wire_version": version}
+        payload = self.client.policy(self.session_id, behavior, -1)
+        if payload is not None and payload.get("_bees_wire_version") == version:
+            actual = payload.get("_bees_wire_sha256")
+            if digest is not None and actual != digest:
+                return None
+            if actual is not None:
+                with self._prefetch_lock:
+                    self._snapshot_payloads[actual] = payload
+                    self._snapshot_payloads.move_to_end(actual)
+                    while len(self._snapshot_payloads) > 4:
+                        self._snapshot_payloads.popitem(last=False)
+        return payload
+
     def _prefetch_policy_cohort(self, state):
         """Watcher-owned network work; never mutate the live inference model."""
         if (self._stale.is_set()
@@ -4012,6 +4036,7 @@ class ActorSession:
                 if connection is not None:
                     connection.close()
             return
+        digests = state.get("policy_digests", {})
         for name,version in versions.items():
             if self.stop.is_set() or self._upload_stop.is_set() or self._stale.is_set():
                 return
@@ -4021,7 +4046,7 @@ class ActorSession:
                 cached=self._prefetched_policies.get(name)
             if cached is not None and cached.get("_bees_wire_version")==version:
                 continue
-            payload=self.client.policy(self.session_id,name,-1)
+            payload=self._policy_snapshot(name, version, digests.get(name))
             if payload is not None:
                 with self._prefetch_lock:
                     self._prefetched_policies[name]=payload
@@ -4066,12 +4091,14 @@ class ActorSession:
                 raise RuntimeError("Invalid local inference binding response.")
         with self._prefetch_lock:
             payload=self._prefetched_policies.pop(behavior,None)
-        if payload is None or payload.get("_bees_wire_version")!=version:
-            payload = self.client.policy(self.session_id, behavior, -1)
+        if (payload is None or payload.get("_bees_wire_version") != version
+                or (digest is not None and payload.get("_bees_wire_sha256") != digest)):
+            payload = self._policy_snapshot(behavior, version, digest)
         else:
             self._prefetched_policy_count += 1
         if payload is None:
-            raise RuntimeError(f"Central WAN policy {behavior} unexpectedly returned no payload")
+            self._state_changed.set()
+            return False
         if payload.get("_bees_wire_version") != version:
             # Never stamp actions from a newer snapshot with an older version.
             self._state_changed.set()
