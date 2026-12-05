@@ -686,6 +686,7 @@ class WanActorBroker:
                 )
                 body_reservation = 0
                 decoder_reserved = False
+                decode_admission = None
                 try:
                     if parsed.path == "/trajectories":
                         incoming_steps = int(self.headers.get("X-Bees-Trajectory-Steps", "0"))
@@ -717,7 +718,7 @@ class WanActorBroker:
                             broker.observe_upload_decoder_wait()
                             broker._upload_decode_slots.acquire()
                             decoder_reserved = True
-                        rejection = broker.upload_admission_failure(incoming_steps)
+                        decode_admission, rejection = broker.reserve_decode_admission(incoming_steps)
                         if rejection is not None:
                             broker.observe_upload_rejection(rejection)
                             self._error(429, "backpressure", f"Broker upload admission: {rejection}.")
@@ -772,6 +773,7 @@ class WanActorBroker:
                         accepted = broker.submit_trajectory_batch(
                             payload, timings=timings,
                             serialized_payload=serialized_payload,
+                            decode_admission=decode_admission,
                         )
                         if timings is None:
                             self._json({"status": "accepted", "trajectories": accepted})
@@ -801,6 +803,8 @@ class WanActorBroker:
                 except (ValueError, RuntimeError) as exc:
                     self._error(400, "invalid-request", str(exc))
                 finally:
+                    if decode_admission is not None:
+                        broker.release_decode_admission(decode_admission)
                     if decoder_reserved:
                         broker._upload_decode_slots.release()
                     if body_reservation:
@@ -1029,6 +1033,7 @@ class WanActorBroker:
         self, payload: Mapping[str, Any], *,
         timings: Optional[Dict[str, float]] = None,
         serialized_payload: Optional[bytes] = None,
+        decode_admission=None,
     ) -> int:
         actor_id = self._validate_actor_id(payload.get("actor_id"))
         if actor_id not in self.registered_actor_ids():
@@ -1100,6 +1105,12 @@ class WanActorBroker:
             if self._trajectory_batches.full():
                 return "broker_queue"
             return None
+
+    def reserve_decode_admission(self, incoming_steps):
+        return None, self.upload_admission_failure(incoming_steps)
+
+    def release_decode_admission(self, token):
+        pass
 
     def can_accept_upload_without_decoding(self) -> bool:
         return self.upload_admission_failure() is None
