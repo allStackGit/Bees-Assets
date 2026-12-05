@@ -2310,7 +2310,7 @@ def _poca_group_obs_tensors_from_buffer(
 
 def _evaluate_poca_trajectory_batch(
     trainer, merged, trajectories, current_observations_cpu, normalized_device_inputs=None,
-    prepared_current_limits=None,
+    prepared_current_limits=None, prepared_current_parts=None,
 ):
     """Evaluate feed-forward POCA value, baseline and bootstrap targets in batches."""
 
@@ -2368,17 +2368,42 @@ def _evaluate_poca_trajectory_batch(
     )
     next_valid_rows = _poca_groupmate_valid_row_indices(next_counts)
 
-    def prepare_group_inputs(buffer, counts):
+    def prepare_group_inputs(buffer, counts, parts=None):
         # Pack each real group position exactly once, outside GPU admission.
         # The same immutable CPU source serves either device placement and
         # the fallback if secondary memory admission fails.
-        ragged = _PocaRaggedGroupObs(tuple(
-            buffer[GroupObsUtil.get_name_at(i)] for i in range(n_obs)
-        ))
-        prepared = _poca_prepare_compact_group_obs(
-            ragged, np.arange(buffer.num_experiences, dtype=np.int64), counts,
-            factorized=factorized_poca,
-        )
+        if parts is not None and n_obs == 1 and not factorized_poca:
+            # The trajectory stager has already losslessly packed these
+            # observations, including groupmates. Restore each group position
+            # in bulk instead of unpacking individual collector wire rows again.
+            positions = []
+            maximum = int(counts.max()) if counts.size else 0
+            for position in range(maximum):
+                valid_rows = np.flatnonzero(counts > position)
+                values = np.empty((len(valid_rows), BEES_OBSERVATION_SIZE), dtype=np.float32)
+                offset = 0
+                for part in parts:
+                    lookup = part["groups"]
+                    if position >= lookup.shape[1]:
+                        continue
+                    ids = lookup[:, position]
+                    ids = ids[ids >= 0]
+                    end = offset + len(ids)
+                    if end > offset:
+                        part["pool"].copy_selected_into(ids, values[offset:end])
+                    offset = end
+                if offset != len(valid_rows):
+                    raise RuntimeError("Staged POCA group row count mismatch.")
+                positions.append(_PocaPreparedGroupPosition(valid_rows, torch.from_numpy(values)))
+            prepared = _PocaPreparedGroupObs((positions,), buffer.num_experiences)
+        else:
+            ragged = _PocaRaggedGroupObs(tuple(
+                buffer[GroupObsUtil.get_name_at(i)] for i in range(n_obs)
+            ))
+            prepared = _poca_prepare_compact_group_obs(
+                ragged, np.arange(buffer.num_experiences, dtype=np.int64), counts,
+                factorized=factorized_poca,
+            )
         positions = []
         nbytes = 0
         for field in prepared.fields:
@@ -2411,10 +2436,10 @@ def _evaluate_poca_trajectory_batch(
                 from concurrent.futures import ThreadPoolExecutor
                 with ThreadPoolExecutor(max_workers=1, thread_name_prefix="bees-poca-bootstrap") as executor:
                     future = executor.submit(prepare_group_inputs, next_buffer, next_counts)
-                    current_prepared, current_packed = prepare_group_inputs(merged, current_counts)
+                    current_prepared, current_packed = prepare_group_inputs(merged, current_counts, prepared_current_parts)
                     next_prepared, next_packed = future.result()
             else:
-                current_prepared, current_packed = prepare_group_inputs(merged, current_counts)
+                current_prepared, current_packed = prepare_group_inputs(merged, current_counts, prepared_current_parts)
                 next_prepared, next_packed = prepare_group_inputs(next_buffer, next_counts)
     slot_token = set_training_slot_limits(slot_limits)
     try:
@@ -2699,7 +2724,6 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
                     ObsUtil.from_buffer(merged, 1)[0],
                     (BEES_OBSERVATION_SIZE,),
                 )
-            del parts
         # The batched preparation path bypasses the stock optimizer's
         # get_trajectory_and_baseline_value_estimates wrapper. Take the
         # same learner-priority lock around its actual GPU work.
@@ -2740,6 +2764,7 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
             current_observations_cpu,
             normalization_inputs,
             prepared_current_limits,
+            parts if prepared_current_limits is not None else None,
         )
     normalization_inputs.clear()
     evaluate_seconds = time.perf_counter() - evaluate_started
