@@ -1695,9 +1695,9 @@ where
                 NativeLevelRoutingError::UnregisteredWorldCount,
             ));
         }
-        // Only (lifetime, opponent, enemy side) crosses the preflight:
-        // commands, combat positions and source authorization stay in the
-        // owning Level; requests use their ORIGINAL connection allocator.
+        // Only the lifetime and opponent ID cross preflight; faction bans
+        // are derived from the same canonical roster that owns the ships.
+        // Requests use their ORIGINAL connection allocator.
         let mut issue = Vec::with_capacity(max_new_requests.min(64));
         let mut home = Vec::new();
         for index in 0..self.simulation.world_count() {
@@ -1762,10 +1762,10 @@ where
                 // Validate enemy routing only for requests admitted this
                 // pulse; exhausted-budget squads have no wire destination.
                 if issue.len() < max_new_requests {
-                    let enemy_side = if squad.side == bee_side { human_side }
-                        else if squad.side == human_side { bee_side }
-                        else { return Err(HostSourceCommandError::InvalidSquadSide(owner)); };
-                    issue.push((index, owner, source.opponent_id, enemy_side));
+                    if squad.side != bee_side && squad.side != human_side {
+                        return Err(HostSourceCommandError::InvalidSquadSide(owner));
+                    }
+                    issue.push((index, owner, source.opponent_id));
                 }
             }
         }
@@ -1797,8 +1797,8 @@ where
                 ).map_err(|error| HostSourceCommandError::TargetingSource {
                     owner: issue[cursor].1, error,
                 })?;
-                for &(_, owner, opponent_id, enemy_side) in &issue[cursor..end] {
-                    let inputs = batch.build(owner, enemy_side)
+                for &(_, owner, opponent_id) in &issue[cursor..end] {
+                    let inputs = batch.build(owner)
                         .map_err(|error| HostSourceCommandError::TargetingSource {
                             owner, error,
                         })?;

@@ -1147,18 +1147,9 @@ impl NativeLevelBatchDriver {
             .map_err(NativeTargetingRequestSourceError::Routing)?
             .ok_or(NativeTargetingRequestSourceError::MissingOwner)?;
         let world = simulation.world(index).expect("located live world");
-        let side = world.state.events.roster().get(owner)
-            .ok_or(NativeTargetingRequestSourceError::MissingOwner)?.side;
-        let enemy_side = match side {
-            1 => 2,
-            2 => 1,
-            _ => return Err(NativeTargetingRequestSourceError::Source(
-                crate::squad_targeting::NativeTargetingSourceError::InvalidEnemySide,
-            )),
-        };
         crate::squad_targeting::build_source_targeting_request(
             &world.state.combat, world.state.events.roster(),
-            owner, enemy_side,
+            owner,
         ).map_err(NativeTargetingRequestSourceError::Source)
     }
 
