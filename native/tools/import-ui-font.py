@@ -1,11 +1,15 @@
 """Rasterize the project's UI font into an alpha atlas for the native client."""
 
 from pathlib import Path
+import argparse
 
 from PIL import Image, ImageDraw, ImageFont
 
 
 root = Path(__file__).resolve().parents[2]
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--output", type=Path, default=root / "native/assets/ui-font.alpha")
+output = parser.parse_args().output
 font = ImageFont.truetype(str(root / "TextMesh Pro/Fonts/PathwayGothicOne-Regular.ttf"), 24)
 # Keep this order aligned with glyph_index in presentation/text.rs.
 characters = [chr(code) for code in range(32, 127)]
@@ -22,4 +26,5 @@ for character in characters:
     # The shipped ASCII atlas rounds advances to the nearest pixel.
     data.append(round(font.getlength(character)))
     data.extend(glyph.tobytes())
-(root / "native/assets/ui-font.alpha").write_bytes(data)
+output.parent.mkdir(parents=True, exist_ok=True)
+output.write_bytes(data)

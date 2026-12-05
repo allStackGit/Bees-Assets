@@ -9,7 +9,9 @@
 // suite. A successful asset-only run does NOT constitute a native build.
 
 import { spawnSync } from 'node:child_process';
-import { dirname, resolve } from 'node:path';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
@@ -58,6 +60,57 @@ for (const check of checks) {
     const label = 'Verify authored assets: ' + check;
     const args = [resolve(root, 'native', 'tools', check), '--check'];
     if (!run(label, process.execPath, args)) assetsPassed = false;
+}
+
+// Rebuild presentation assets into an isolated temporary directory and
+// compare them byte-for-byte with the files consumed by the native client.
+// This catches stale converted artwork without ever rewriting tracked assets.
+const staged = mkdtempSync(join(tmpdir(), 'bees-native-assets-'));
+try {
+    const expected = [
+        'map-backgrounds.rgba', 'map-fog.rgba', 'dialogue-portraits.rgba',
+        'ship-sprites.rgba', 'beacon-enemy.rgba', 'projectile-sprites.rgba',
+        'projectile-impacts.rgba', 'asteroid-sprites.rgba', 'ship-animations.rgba',
+        'ship-remains.rgba', 'carrier-decks.rgba', 'queen-parts.rgba',
+        'ship-effects.rgba', 'queen-explosion.rgba',
+    ];
+    const args = ['native/tools/import-ship-sprites.py'];
+    const outputFlags = [
+        '--map-background-output', '--map-fog-output', '--portrait-output',
+        '--ship-output', '--beacon-output', '--projectile-output',
+        '--projectile-impact-output', '--asteroid-output', '--animation-output',
+        '--remains-output', '--deck-output', '--queen-output', '--effects-output',
+        '--queen-explosion-output',
+    ];
+    for (let index = 0; index < expected.length; index++) {
+        args.push(outputFlags[index], join(staged, expected[index]));
+    }
+    const python = process.platform === 'win32' ? 'python' : 'python3';
+    let visualsPassed = run('Rebuild authored ship and presentation artwork', python, args);
+    visualsPassed = run('Rebuild authored Fire Tank artwork', python,
+        ['native/tools/import-fire-tank-sprites.py', '--output-dir', staged]) && visualsPassed;
+    visualsPassed = run('Rebuild native UI font atlas', python,
+        ['native/tools/import-ui-font.py', '--output', join(staged, 'ui-font.alpha')]) && visualsPassed;
+    if (visualsPassed) {
+        for (const filename of [...expected,
+            'fire-tank-body.rgba', 'fire-tank-smoke.rgba',
+            'fire-tank-debris.rgba', 'ui-font.alpha']) {
+            const stagedPath = join(staged, filename);
+            try {
+                const generated = readFileSync(stagedPath);
+                const packaged = readFileSync(resolve(root, 'native/assets', filename));
+                if (generated.equals(packaged)) continue;
+                process.stderr.write(`Native presentation asset is stale: ${filename}\n`);
+                visualsPassed = false;
+            } catch (error) {
+                process.stderr.write(`Native presentation asset is missing: ${filename} (${error.message})\n`);
+                visualsPassed = false;
+            }
+        }
+    }
+    if (!visualsPassed) assetsPassed = false;
+} finally {
+    rmSync(staged, { recursive: true, force: true });
 }
 
 if (!assetsPassed) {

@@ -1,6 +1,7 @@
 """Pack the Fire Tank prefab's body, smoke, and debris sprite slices."""
 
 from itertools import groupby
+import argparse
 import re
 import struct
 from pathlib import Path
@@ -9,6 +10,9 @@ from PIL import Image
 
 
 root = Path(__file__).resolve().parents[2]
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--output-dir", type=Path, default=root / "native/assets")
+output_dir = parser.parse_args().output_dir
 prefab = (root / "Prefabs/Entities/Objects/Fire Tank.prefab").read_text(encoding="utf-8")
 
 
@@ -54,7 +58,8 @@ def pack(field, next_field, sheets, target):
                 length = min(count, 65535)
                 data.extend(struct.pack("<H4B", length, *color))
                 count -= length
-    (root / "native/assets" / target).write_bytes(data)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / target).write_bytes(data)
 
 
 pack("Sprites", "Level", ["Sprites/Objects/fire_tank_red.png", "Sprites/Objects/fire_tank_grey.png"],
