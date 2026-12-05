@@ -215,7 +215,9 @@ pub enum CampaignCue {
     /// Original Pluto IV combat callouts come from actual Leafcutter
     /// SplitterShot creation and YellowJacket ship contact, respectively.
     PlutoEvacuationSplitterShot,
+    PlutoEvacuationSplitterShotBy { ship_id: i64, slot: u8, projectile_id: i64 },
     PlutoEvacuationYellowJacketHit,
+    PlutoEvacuationYellowJacketHitBy { ship_id: i64, target_id: i64 },
     PlutoEvacuationComplete { personnel_saved: u32, shield_health: i32, shield_max: i32 },
     UranusNewThreatBriefing,
     UranusNewThreatBargeLost,
@@ -329,8 +331,12 @@ enum DialogueMode {
         #[serde(default)] speaker_mask: u8,
         #[serde(default)] splitter_seen: bool,
         #[serde(default)] splitter_reported: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        splitter_projectile: Option<(i64, u8, i64)>,
         #[serde(default)] yellow_jacket_contact_seen: bool,
         #[serde(default)] yellow_jacket_contact_reported: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        yellow_jacket_contact: Option<(i64, i64)>,
     },
     UranusNewThreat {
         barges: [i64; 3], has_cruiser: bool,
@@ -484,7 +490,9 @@ impl CampaignDialogue {
                 DialogueMode::PlutoEvacuation {
                     protected_ship_id, speaker_mask,
                     splitter_seen: false, splitter_reported: false,
+                    splitter_projectile: None,
                     yellow_jacket_contact_seen: false, yellow_jacket_contact_reported: false,
+                    yellow_jacket_contact: None,
                 },
                 CampaignCue::PlutoEvacuationBriefing { speaker_mask },
             ),
@@ -672,6 +680,24 @@ impl CampaignDialogue {
                 (lost_barge_id.is_some() && !loss_reported) ||
                 charge_object_id.is_some_and(|id| !barges.contains(&id)) ||
                 (charge_object_id.is_some() && !charge_observed) {
+                return Err(CampaignDialogueRestoreError::InvalidProgress);
+            }
+        }
+        if let DialogueMode::PlutoEvacuation {
+            yellow_jacket_contact_seen, yellow_jacket_contact, ..
+        } = &mode {
+            if yellow_jacket_contact.is_some_and(|(ship_id, target_id)|
+                ship_id <= 0 || target_id <= 0 || ship_id == target_id) ||
+                (yellow_jacket_contact.is_some() && !yellow_jacket_contact_seen) {
+                return Err(CampaignDialogueRestoreError::InvalidProgress);
+            }
+        }
+        if let DialogueMode::PlutoEvacuation {
+            splitter_seen, splitter_projectile, ..
+        } = &mode {
+            if splitter_projectile.is_some_and(|(ship_id, slot, projectile_id)|
+                ship_id <= 0 || slot >= 5 || projectile_id <= 0) ||
+                (splitter_projectile.is_some() && !splitter_seen) {
                 return Err(CampaignDialogueRestoreError::InvalidProgress);
             }
         }
@@ -867,9 +893,25 @@ impl CampaignDialogue {
                 speaker_mask <= 0b1111,
             (DialogueMode::PlutoEvacuation {
                 splitter_seen: true, splitter_reported: true,
+                splitter_projectile: Some((expected_ship, expected_slot, expected_projectile)),
+                yellow_jacket_contact_reported, ..
+            }, CampaignCue::PlutoEvacuationSplitterShotBy { ship_id, slot, projectile_id }) =>
+                ship_id == *expected_ship && slot == *expected_slot &&
+                    projectile_id == *expected_projectile &&
+                    sequence == 1 + u32::from(*yellow_jacket_contact_reported),
+            (DialogueMode::PlutoEvacuation {
+                splitter_seen: true, splitter_reported: true,
                 yellow_jacket_contact_reported, ..
             }, CampaignCue::PlutoEvacuationSplitterShot) =>
                 sequence == 1 + u32::from(*yellow_jacket_contact_reported),
+            (DialogueMode::PlutoEvacuation {
+                yellow_jacket_contact_seen: true,
+                yellow_jacket_contact_reported: true,
+                yellow_jacket_contact: Some((expected_ship, expected_target)),
+                splitter_reported, ..
+            }, CampaignCue::PlutoEvacuationYellowJacketHitBy { ship_id, target_id }) =>
+                ship_id == *expected_ship && target_id == *expected_target &&
+                    sequence == 1 + u32::from(*splitter_reported),
             (DialogueMode::PlutoEvacuation {
                 yellow_jacket_contact_seen: true,
                 yellow_jacket_contact_reported: true,
@@ -1502,7 +1544,9 @@ impl CampaignDialogue {
         }
         if let DialogueMode::PlutoEvacuation {
             splitter_seen, splitter_reported,
-            yellow_jacket_contact_seen, yellow_jacket_contact_reported, ..
+            splitter_projectile,
+            yellow_jacket_contact_seen, yellow_jacket_contact_reported,
+            yellow_jacket_contact, ..
         } = &mut self.mode {
             // Source Pluto4BluerPastures watches the first REAL
             // SplitShotProjectile pool creation and the first
@@ -1511,28 +1555,46 @@ impl CampaignDialogue {
             // fixed step are delivered exactly once across subsequent
             // steps and durable campaign recovery.
             if !*splitter_seen {
-                *splitter_seen = world.events().iter().any(|event|
+                *splitter_projectile = world.events().iter().find_map(|event|
                     match event {
                         bees_sim::combat_world::CombatEvent::GameWeaponFired {
-                            ship_id, slot, ..
+                            ship_id, slot, projectile_id,
                         } |
                         bees_sim::combat_world::CombatEvent::PolicyWeaponFired {
-                            ship_id, slot, ..
-                        } => world.weapon_projectile_type(*ship_id, *slot) == Some(9),
-                        _ => false,
+                            ship_id, slot, projectile_id,
+                        } if world.weapon_projectile_type(*ship_id, *slot) == Some(9) =>
+                            Some((*ship_id, *slot, *projectile_id)),
+                        _ => None,
                     });
+                *splitter_seen = splitter_projectile.is_some();
             }
-            *yellow_jacket_contact_seen |= world.events().iter().any(|event|
-                matches!(event,
-                    bees_sim::combat_world::CombatEvent::YellowJacketDetonated { .. })
-            );
+            if !*yellow_jacket_contact_seen {
+                *yellow_jacket_contact = world.events().iter().find_map(|event|
+                    match event {
+                        bees_sim::combat_world::CombatEvent::YellowJacketDetonated {
+                            ship_id, target_id,
+                        } => Some((*ship_id, *target_id)),
+                        _ => None,
+                    });
+                *yellow_jacket_contact_seen = yellow_jacket_contact.is_some();
+            }
             if *splitter_seen && !*splitter_reported {
                 *splitter_reported = true;
-                return Some(CampaignCue::PlutoEvacuationSplitterShot);
+                return Some((*splitter_projectile).map_or(
+                    CampaignCue::PlutoEvacuationSplitterShot,
+                    |(ship_id, slot, projectile_id)|
+                        CampaignCue::PlutoEvacuationSplitterShotBy {
+                            ship_id, slot, projectile_id,
+                        },
+                ));
             }
             if *yellow_jacket_contact_seen && !*yellow_jacket_contact_reported {
                 *yellow_jacket_contact_reported = true;
-                return Some(CampaignCue::PlutoEvacuationYellowJacketHit);
+                return Some((*yellow_jacket_contact).map_or(
+                    CampaignCue::PlutoEvacuationYellowJacketHit,
+                    |(ship_id, target_id)|
+                        CampaignCue::PlutoEvacuationYellowJacketHitBy { ship_id, target_id },
+                ));
             }
             return None;
         }

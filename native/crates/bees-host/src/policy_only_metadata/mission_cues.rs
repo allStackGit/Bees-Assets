@@ -70,7 +70,9 @@ pub enum NativeMissionCue {
     PlutoEvacuationBriefing,
     PlutoEvacuationBriefingSpeakerMask { speaker_mask: u8 },
     PlutoEvacuationSplitterShot,
+    PlutoEvacuationSplitterShotBy { ship_id: i64, slot: u8 },
     PlutoEvacuationYellowJacketHit,
+    PlutoEvacuationYellowJacketHitBy { ship_id: i64, target_id: i64 },
     PlutoEvacuationComplete,
     PlutoEvacuationCompleteOutcome {
         personnel_saved: u32,
@@ -229,6 +231,15 @@ impl NativeMissionCue {
                 personnel_saved, shield_health, shield_max,
             }) => expected_personnel == personnel_saved &&
                 expected_health == shield_health && expected_max == shield_max,
+            (Self::PlutoEvacuationYellowJacketHitBy {
+                ship_id: expected_ship, target_id: expected_target,
+            }, CampaignCue::PlutoEvacuationYellowJacketHitBy { ship_id, target_id }) =>
+                expected_ship == ship_id && expected_target == target_id,
+            (Self::PlutoEvacuationSplitterShotBy {
+                ship_id: expected_ship, slot: expected_slot,
+            }, CampaignCue::PlutoEvacuationSplitterShotBy {
+                ship_id, slot, ..
+            }) => expected_ship == ship_id && expected_slot == slot,
             pair => matches!(pair,
             (Self::PlutoAnomalyBriefing, CampaignCue::PlutoAnomalyBriefing) |
             (Self::PlutoHoneybeeSpotted,
@@ -269,8 +280,12 @@ impl NativeMissionCue {
             (Self::NeptuneProductionRetreatOpened, CampaignCue::NeptuneProductionRetreatOpened) |
             (Self::NeptuneProductionEnding, CampaignCue::NeptuneProductionEnding { .. }) |
             (Self::PlutoEvacuationBriefing, CampaignCue::PlutoEvacuationBriefing { .. }) |
-            (Self::PlutoEvacuationSplitterShot, CampaignCue::PlutoEvacuationSplitterShot) |
+            (Self::PlutoEvacuationSplitterShot,
+                CampaignCue::PlutoEvacuationSplitterShot |
+                    CampaignCue::PlutoEvacuationSplitterShotBy { .. }) |
             (Self::PlutoEvacuationYellowJacketHit, CampaignCue::PlutoEvacuationYellowJacketHit) |
+            (Self::PlutoEvacuationYellowJacketHit,
+                CampaignCue::PlutoEvacuationYellowJacketHitBy { .. }) |
             (Self::PlutoEvacuationComplete, CampaignCue::PlutoEvacuationComplete { .. }) |
             (Self::UranusNewThreatBriefing, CampaignCue::UranusNewThreatBriefing) |
             (Self::UranusBumblebeeSpotted,
@@ -410,7 +425,12 @@ impl NativeMissionCue {
                     Self::PlutoEvacuationSplitterShot |
                     Self::PlutoEvacuationYellowJacketHit |
                     Self::PlutoEvacuationComplete |
-                    Self::PlutoEvacuationCompleteOutcome { .. }),
+                    Self::PlutoEvacuationCompleteOutcome { .. }) ||
+                matches!(self, Self::PlutoEvacuationYellowJacketHitBy { ship_id, target_id }
+                    if ship_id > 0 && target_id > 0 && ship_id != target_id) ||
+                matches!(self, Self::PlutoEvacuationSplitterShotBy {
+                    ship_id, slot,
+                } if ship_id > 0 && slot < 5),
             None => false,
         }
     }

@@ -593,10 +593,12 @@ pub(crate) fn lines(cue: CampaignCue) -> &'static [(&'static str, &'static str)]
         ],
         // Original PlutoLines_BluerPastures[14..18]. Each is released
         // only by its corresponding live physical weapon/contact event.
-        CampaignCue::PlutoEvacuationSplitterShot => &[
+        CampaignCue::PlutoEvacuationSplitterShot |
+        CampaignCue::PlutoEvacuationSplitterShotBy { .. } => &[
             ("Joey", "That ship's blasts are splitting up on impact. Don't group yer ships up near it."),
         ],
-        CampaignCue::PlutoEvacuationYellowJacketHit => &[
+        CampaignCue::PlutoEvacuationYellowJacketHit |
+        CampaignCue::PlutoEvacuationYellowJacketHitBy { .. } => &[
             ("Yoshiko", "So those are suicide ships! Don't let them near any of our ships."),
             ("Samuel", "I hope they aren't manned…"),
             ("Marco", "This is a war, boy, worry about it later."),
