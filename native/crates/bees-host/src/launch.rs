@@ -48,7 +48,7 @@ use bees_sim::collision::Aabb;
 use bees_sim::control::distinct_team_frames;
 use bees_sim::geometry::Vec2;
 use bees_sim::policy_batch::{PolicyActionMask, PolicyAgentKey};
-use bees_sim::simulation::{RandomStream, WorldId};
+use bees_sim::simulation::{DotNetRandom, RandomStream, WorldId};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -1209,6 +1209,16 @@ fn bind_group_routes(
     Ok(sides)
 }
 
+fn rl_environment_random(seed: u64, arena_index: usize) -> io::Result<DotNetRandom> {
+    let arena_index = i32::try_from(arena_index)
+        .map_err(|_| invalid("native training arena index exceeds Unity seed range"))?;
+    // Port RlOneVsOneScenarioSeed.Derive(root, arenaIndex, EnvironmentStreamSalt)
+    // with explicit wrapping so Linux and Windows use the same 32-bit result.
+    let derived = ((seed as u32 as i32).wrapping_mul(397) ^ arena_index)
+        .wrapping_mul(397) ^ 0x454E_5652;
+    Ok(DotNetRandom::new(derived & i32::MAX))
+}
+
 fn make_setup(
     config: &RunConfig,
     level: &LevelConfig,
@@ -1217,7 +1227,7 @@ fn make_setup(
     next_id: Arc<AtomicI64>,
     seed: u64,
     episode_offset: u32,
-    arena_index: usize,
+    environment_seed: i32,
     sides: [i32; 2],
     remapped_squads: &HashMap<i64, i64>,
 ) -> io::Result<NativeExportedPolicyLevelSetup<MinionAllocator>> {
@@ -1233,14 +1243,6 @@ fn make_setup(
                 .collect(),
         })
     }).transpose()?;
-
-    let arena_index = i32::try_from(arena_index)
-        .map_err(|_| invalid("native training arena index exceeds Unity seed range"))?;
-    // Port RlOneVsOneScenarioSeed.Derive(root, arenaIndex, EnvironmentStreamSalt)
-    // with explicit wrapping so Linux and Windows use the same 32-bit result.
-    let environment_seed = ((seed as u32 as i32).wrapping_mul(397) ^ arena_index)
-        .wrapping_mul(397) ^ 0x454E_5652;
-    let environment_seed = environment_seed & i32::MAX;
 
     Ok(NativeExportedPolicyLevelSetup {
         world_id: WorldId(level.world_id),
@@ -15740,13 +15742,17 @@ fn run_battle(
         if replay_inputs.is_some() { client.set_playback(); }
         Some(client)
     } else { None };
+    let mut environment_randoms = config.levels.iter().enumerate()
+        .map(|(index, level)| rl_environment_random(level.episode_seed(0), index))
+        .collect::<io::Result<Vec<_>>>()?;
     let mut launches = Vec::with_capacity(source_levels.len());
     for (index, (source, level)) in source_levels.into_iter()
         .zip(&config.levels).enumerate()
     {
+        let environment_seed = environment_randoms[index].next(i32::MAX as u32) as i32;
         let mut setup = make_setup(
             &config, level, &assets, period,
-            Arc::clone(&next_id), level.episode_seed(0), 0, index,
+            Arc::clone(&next_id), level.episode_seed(0), 0, environment_seed,
             source_sides[index], &remapped_squads_by_level[index],
         )?;
         if let Some(mission) = mission {
@@ -16066,6 +16072,17 @@ fn run_battle(
     if let Some(snapshot) = saved_host_checkpoint {
         host.restore_recovery_checkpoint(snapshot)
             .map_err(|error| contextual("native World/Level/journal recovery", error))?;
+        // The initial setup consumed layout seed zero. A restored World's
+        // episode revision is the number of later layouts already installed,
+        // including resets that completed after the last counted boundary.
+        for (index, random) in environment_randoms.iter_mut().enumerate() {
+            let revision = host.simulation().world(index)
+                .ok_or_else(|| invalid("recovered Level disappeared"))?
+                .episode_revision();
+            for _ in 0..revision {
+                random.next(i32::MAX as u32);
+            }
+        }
     } else {
         for (index, level) in config.levels.iter().enumerate() {
             bind_evaluation_episode(
@@ -17533,6 +17550,8 @@ fn run_battle(
                 scene.remap_native_mission_squad_ids(&remapped);
                 scene.set_native_campaign_dialogue(level.campaign_dialogue);
                 let seed = level.episode_seed(completed_episodes[index]);
+                let environment_seed = environment_randoms[index]
+                    .next(i32::MAX as u32) as i32;
                 if let Some(group) = &level.groups {
                     bind_group_routes(
                         &mut scene, group, completed_episodes[index], false,
@@ -17541,7 +17560,8 @@ fn run_battle(
                 }
                 let setup = make_setup(
                     &config, level, &assets, period, Arc::clone(&next_id), seed,
-                    completed_episodes[index], index, source_sides[index], &remapped,
+                    completed_episodes[index], environment_seed,
+                    source_sides[index], &remapped,
                 )?;
                 let authored = scene.into_exported_policy_only_level(setup)
                     .map_err(|error| contextual("replayed Level source", error))?;
