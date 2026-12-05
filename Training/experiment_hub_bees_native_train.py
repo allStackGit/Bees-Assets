@@ -904,6 +904,33 @@ class EventProgress:
                         and replay+capture+eager>0):
                     metrics[prefix+"_graph_replay_fraction"]={
                         "value":replay/(replay+capture+eager),"unit":"ratio"}
+        process_file=self.root/"memory-live.json"
+        try:
+            if process_file.is_file() and not process_file.is_symlink() and process_file.stat().st_size<=32768:
+                data=json.loads(process_file.read_text())
+                if (data.get("schema_version")==1 and data.get("job_id")==self.job_id
+                        and 0<=current-data["sampled_monotonic"]<=90):
+                    attributed=0.0
+                    for role,row in data["roles"].items():
+                        if role not in ("supervisor","learner","inference","collector","unity_player",
+                                        "supervisor_child","learner_child","inference_child","collector_child"):
+                            continue
+                        for source,unit in (
+                            ("processes","count"),("threads","count"),("thread_sample_processes","count"),
+                            ("cpu_sample_processes","count"),("switch_sample_processes","count"),
+                            ("cpu_cores","scalar"),("user_cores","scalar"),("system_cores","scalar"),
+                            ("voluntary_switches_per_second","rate"),("involuntary_switches_per_second","rate"),
+                            ("rss_bytes","bytes"),("pss_bytes","bytes"),("pss_processes","count"),
+                        ):
+                            value=row.get(source)
+                            if type(value) in (float,int) and math.isfinite(value) and 0<=value<=1e12:
+                                metrics["process_"+role+"_"+source]={"value":value,"unit":unit}
+                        attributed+=row.get("cpu_cores",0.0)
+                    if data.get("sample_seconds"):
+                        metrics["process_attributed_cpu_cores"]={"value":attributed,"unit":"scalar"}
+                        metrics["process_sample_seconds"]={"value":data["sample_seconds"],"unit":"seconds"}
+        except (OSError,ValueError,TypeError,KeyError,AttributeError):
+            pass
         route=self.root/"inference-route"
         if route.is_file():
             try:
@@ -2522,9 +2549,11 @@ def main():
             release_capacity_trial()
 
     next_memory_sample=0.0
+    process_cpu_previous={}
+    process_sample_at=None
 
     def publish_memory_state():
-        nonlocal next_memory_sample
+        nonlocal next_memory_sample,process_cpu_previous,process_sample_at
         now=time.monotonic()
         if now<next_memory_sample:
             return
@@ -2539,6 +2568,8 @@ def main():
             memory=cgroup_memory_sample(cg)
             roles={}
             seen=set()
+            current_cpu={}
+            sample_elapsed=(now-process_sample_at if process_sample_at is not None else None)
             player_name=Path(job["game_binary"]).name
             roots=[(os.getpid(),"supervisor")]
             if child is not None:
@@ -2550,11 +2581,61 @@ def main():
                 if proc.pid in seen:
                     return
                 seen.add(proc.pid)
+                row=roles.setdefault(role,{"processes":0,"rss_bytes":0,
+                    "pss_bytes":0,"pss_processes":0,"threads":0,
+                    "thread_sample_processes":0,"cpu_sample_processes":0,
+                    "cpu_delta_seconds":0.0,"user_delta_seconds":0.0,
+                    "system_delta_seconds":0.0,"voluntary_switch_delta":0,
+                    "involuntary_switch_delta":0,"switch_sample_processes":0})
+                row["processes"]+=1
+                try:
+                    with proc.oneshot():
+                        identity=(proc.pid,proc.create_time())
+                        times=proc.cpu_times()
+                        threads=proc.num_threads()
+                    row["threads"]+=threads
+                    row["thread_sample_processes"]+=1
+                    # Linux process-level status reports the main thread's
+                    # switches only. Sum task counters to cover Unity jobs,
+                    # communicator threads and native inference thread pools.
+                    # Track each TID separately so a departing thread cannot
+                    # cancel the increments of the surviving threads.
+                    switches={}
+                    if sys.platform.startswith("linux"):
+                        for entry in Path(f"/proc/{proc.pid}/task").iterdir():
+                            try:
+                                status=entry.joinpath("status").read_text()
+                                values=dict(line.split(":",1) for line in status.splitlines()
+                                            if ":" in line)
+                                switches[int(entry.name)]=(
+                                    int(values["voluntary_ctxt_switches"]),
+                                    int(values["nonvoluntary_ctxt_switches"]))
+                            except (OSError,KeyError,ValueError):
+                                continue
+                    else:
+                        ctx=proc.num_ctx_switches()
+                        switches[proc.pid]=(ctx.voluntary,ctx.involuntary)
+                    current_cpu[identity]=(times.user,times.system,switches)
+                    previous=process_cpu_previous.get(identity)
+                    if sample_elapsed and previous is not None:
+                        user=times.user-previous[0]
+                        system=times.system-previous[1]
+                        if user>=0 and system>=0:
+                            row["cpu_sample_processes"]+=1
+                            row["user_delta_seconds"]+=user
+                            row["system_delta_seconds"]+=system
+                            row["cpu_delta_seconds"]+=user+system
+                        if switches and previous[2]:
+                            row["switch_sample_processes"]+=1
+                            for tid,(vol,inv) in switches.items():
+                                old=previous[2].get(tid)
+                                if old is not None:
+                                    row["voluntary_switch_delta"]+=max(0,vol-old[0])
+                                    row["involuntary_switch_delta"]+=max(0,inv-old[1])
+                except (psutil.Error,OSError,ValueError):
+                    pass
                 try:
                     info=proc.memory_full_info()
-                    row=roles.setdefault(role,{"processes":0,"rss_bytes":0,
-                                              "pss_bytes":0,"pss_processes":0})
-                    row["processes"]+=1
                     row["rss_bytes"]+=int(info.rss)
                     pss=getattr(info,"pss",None)
                     if pss is not None:
@@ -2583,8 +2664,19 @@ def main():
                     except (psutil.Error,OSError):
                         is_player=False
                     sample_process(proc,"unity_player" if is_player else role+"_child")
+            if sample_elapsed and sample_elapsed>0:
+                for row in roles.values():
+                    if row["cpu_sample_processes"]:
+                        for name in ("cpu","user","system"):
+                            row[name+"_cores"]=row[name+"_delta_seconds"]/sample_elapsed
+                    if row["switch_sample_processes"]:
+                        for name in ("voluntary","involuntary"):
+                            row[name+"_switches_per_second"]=row[name+"_switch_delta"]/sample_elapsed
+            process_cpu_previous=current_cpu
+            process_sample_at=now
             record={"schema_version":1,"job_id":job["job_id"],
-                    "sampled_monotonic":now,"cgroup":memory,"roles":roles}
+                    "sampled_monotonic":now,"sample_seconds":sample_elapsed,
+                    "cgroup":memory,"roles":roles}
             temporary=root/"memory-live.tmp"
             temporary.write_text(json.dumps(record,separators=(",",":"),allow_nan=False)+"\n")
             os.replace(temporary,root/"memory-live.json")
