@@ -746,6 +746,12 @@ def numerical_modes():
         ("combined_eager_gpu1",eager_flags,False,1,False),
         ("combined_eager_dual",eager_flags,True,0,False),
         ("combined_graph_shaped_eager",all_flags,True,0,True),
+        ("fused_fp32_gpu0",{"BEES_PACKED_ATTENTION_TRITON":"1",
+                            "BEES_LEARNER_FUSED_LOSSES":"1"},False,0,False),
+        ("fused_fp32_gpu1",{"BEES_PACKED_ATTENTION_TRITON":"1",
+                            "BEES_LEARNER_FUSED_LOSSES":"1"},False,1,False),
+        ("fused_fp32_dual",{"BEES_PACKED_ATTENTION_TRITON":"1",
+                            "BEES_LEARNER_FUSED_LOSSES":"1"},True,0,False),
     ])
     return modes
 
