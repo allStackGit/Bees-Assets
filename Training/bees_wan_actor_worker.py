@@ -2027,7 +2027,9 @@ class BrokerClient:
         self._encoding_totals = {"raw_upload_requests_total":0,
                                  "compressed_upload_requests_total":0,
                                  "upload_serialized_bytes_total":0,
-                                 "upload_wire_bytes_total":0}
+                                 "upload_wire_bytes_total":0,
+                                 "upload_admission_checks_total":0,
+                                 "upload_admission_deferrals_total":0}
         self.token = token
         self.timeout = timeout
         self._traffic_enabled = os.environ.get("BEES_DIAGNOSTICS_NETWORK", "1") != "0"
@@ -2393,8 +2395,12 @@ class BrokerClient:
         if not self._demand_admission or not self._admission_pressure:
             return
         if time.monotonic() < self._admission_retry_at or not self._admission_lock.acquire(False):
+            with self._encoding_lock:
+                self._encoding_totals["upload_admission_deferrals_total"] += 1
             raise BrokerBackpressure("Awaiting learner experience capacity.")
         try:
+            with self._encoding_lock:
+                self._encoding_totals["upload_admission_checks_total"] += 1
             self._request("GET", "/upload-ready", query={
                 "session": payload["session_id"],
                 "steps": _trajectory_step_count(payload["trajectories"]),
@@ -2402,6 +2408,8 @@ class BrokerClient:
             self._admission_pressure = False
         except BrokerBackpressure:
             self._admission_retry_at = time.monotonic() + 0.25
+            with self._encoding_lock:
+                self._encoding_totals["upload_admission_deferrals_total"] += 1
             raise
         finally:
             self._admission_lock.release()
@@ -3960,16 +3968,22 @@ class ActorSession:
         # A watcher uses its own IPC connection. It must never read an
         # outstanding inference reply from the rollout thread's connection.
         if self._local_inference is not None:
-            connection = LocalInferenceClient(Path(os.environ[LOCAL_INFERENCE_ENV]))
+            connection = None
             try:
+                connection = LocalInferenceClient(Path(os.environ[LOCAL_INFERENCE_ENV]))
                 for name, version in versions.items():
                     if self.stop.is_set() or self._upload_stop.is_set() or self._stale.is_set():
                         return
                     if version != self.policy_versions.get(name):
                         connection.request("prefetch", (self.session_id, name, version),
                                            (self.client._host, self.client._port, self.client.token))
+            except (OSError, EOFError, RuntimeError):
+                # Prefetch is advisory; the authoritative policy binding
+                # handles owner/network failures at the activation boundary.
+                pass
             finally:
-                connection.close()
+                if connection is not None:
+                    connection.close()
             return
         for name,version in versions.items():
             if self.stop.is_set() or self._upload_stop.is_set() or self._stale.is_set():
