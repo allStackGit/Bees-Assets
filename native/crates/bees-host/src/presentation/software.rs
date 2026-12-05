@@ -3516,6 +3516,9 @@ impl NativeSoftwareRenderer {
     }
 
     pub fn render(&mut self, view: &NativeRenderWorldView<'_>, bounds: Aabb) -> NativeRenderCounts {
+        // Presentation state can change while a paused World remains at the
+        // same authoritative tick. Cache alerts only within this render call.
+        self.beacon_alert_frame = None;
         let fog_frame = FogVisibilityFrame::for_view(view);
         self.advance_fog_sight(fog_frame, view.fixed_step_seconds, view.combat,
             view.roster, view.player_authority);
