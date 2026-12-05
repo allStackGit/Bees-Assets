@@ -43,6 +43,21 @@ class _PortReservation:
         self.handles.clear()
 
 
+def _ephemeral_port_range():
+    # A successful initial probe does not reserve unused TCP ports against
+    # later outbound connections. Never place a scalable worker block inside
+    # the kernel's automatic source-port range.
+    if os.name == "nt":
+        return 49152, 65535
+    try:
+        first, last = map(int, Path("/proc/sys/net/ipv4/ip_local_port_range").read_text().split())
+        if 0 < first <= last <= 65535:
+            return first, last
+    except (OSError, ValueError):
+        pass
+    return 32768, 60999
+
+
 def reserve_base_port(root: Path, job_id: str, num_envs: int):
     if not root.is_absolute() or type(num_envs) is not int or not 1 <= num_envs <= MAX_NATIVE_REMOTE_ENVS:
         raise ValueError("Unity communicator allocation needs an absolute owner and a bounded environment count.")
@@ -54,9 +69,12 @@ def reserve_base_port(root: Path, job_id: str, num_envs: int):
     blocks = (num_envs + 2 + PORT_WIDTH - 1) // PORT_WIDTH
     starts = capacity - blocks + 1
     start = int(hashlib.sha256(job_id.encode("ascii")).hexdigest()[:8], 16) % starts
+    ephemeral_first, ephemeral_last = _ephemeral_port_range()
     for offset in range(starts):
         slot = (start + offset) % starts
         port = PORT_BASE + slot * PORT_WIDTH
+        if port <= ephemeral_last and port + num_envs + 1 >= ephemeral_first:
+            continue
         reservation = _PortReservation([])
         checks = []
         admitted = False
