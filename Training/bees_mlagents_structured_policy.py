@@ -1265,8 +1265,8 @@ class CompactLocalDecisions:
 @contextmanager
 def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=False,
                          graph_staging=None, action_mask=None, compact_observations=None,
-                         padded_batch_size=None):
-    """Use CPU decision presence to avoid GPU nonzero synchronization.
+                         padded_batch_size=None, allow_cpu=False):
+    """Use packed decision presence to avoid repeated padded observation work.
 
     Bind only for one feed-forward structured Torch actor evaluation. The
     incoming DecisionSteps order is exactly the actor's observation order.
@@ -1284,7 +1284,8 @@ def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=F
         return
     parameter = next(actor.parameters(), None)
     values = None if compact_observations is not None else np.asarray(observations[0])
-    if (parameter is None or parameter.device.type != "cuda"
+    if (parameter is None or (parameter.device.type != "cuda" and
+                              not (allow_cpu and parameter.device.type == "cpu"))
             or (values is not None and (values.dtype != np.float32 or values.ndim != 2
                 or values.shape[1] != BEES_OBSERVATION_SIZE or not len(values)))):
         yield
@@ -1300,7 +1301,7 @@ def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=F
     # data-dependent device read is needed. Use the same bounded minimum
     # capacity for absent and lightly occupied families; a zero-presence
     # sentinel contributes nothing to an inference-only encoder.
-    graph_buckets = bool(graph_buckets and compact)
+    graph_buckets = bool(graph_buckets and compact and device.type == "cuda")
     # Sparse family encoders otherwise evaluate at least two padded rows
     # per observation even when a family is empty. Retain geometric graph
     # buckets and the inert sentinel, but halve the minimum padded work.
@@ -1353,7 +1354,7 @@ def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=F
         scope[name] = {"batch_size":batch_size, "slot_count":count,
                        "single_occupied":bool(not graph_buckets and
                                               (len(rows)<2 or np.all(rows[1:]!=rows[:-1])))}
-        if _PACKED_ATTENTION_TRITON and name != "parent" and (len(rows) or graph_buckets):
+        if _PACKED_ATTENTION_TRITON and device.type == "cuda" and name != "parent" and (len(rows) or graph_buckets):
             counts = np.bincount(rows,minlength=batch_size)
             offsets = np.empty(batch_size+1,dtype=np.int64)
             offsets[0] = 0
@@ -1442,7 +1443,7 @@ def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=F
             scope["features"][name] = flat[offset:offset+value.size].view(value.shape)
             offset += value.size
         packed_input = scope["features"]["faction"]
-    plan = {"full":scope,"gpu_inference":True}
+    plan = {"full":scope,"gpu_inference":device.type == "cuda"}
     if graph_buckets:
         plan["graph_inputs"] = (indices,flat)
         if graph_key is not None:
