@@ -884,6 +884,7 @@ class EventProgress:
                     ("gpu_allocator_reserved_bytes","count"),
                     ("gpu_allocator_peak_bytes","count"),
                     ("request_decode_cpu_seconds","seconds"),("request_wire_bytes","bytes"),
+                    ("request_shared_bytes","bytes"),("request_shared_messages","count"),
                     ("request_messages","count"),("reply_encode_cpu_seconds","seconds"),
                     ("reply_send_wall_seconds","seconds"),("reply_wire_bytes","bytes"),
                     ("reply_messages","count"),("merge_cpu_seconds","seconds"),
