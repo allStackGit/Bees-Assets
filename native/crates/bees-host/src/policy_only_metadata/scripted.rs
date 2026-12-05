@@ -370,7 +370,7 @@ impl NativePolicyOnlyMetadata {
     pub fn stage_scripted_queues(
         &mut self,
         squads: &[crate::scene_builder::NativeAuthoredSquad],
-        plans: Vec<NativeScriptedQueuePlan>,
+        mut plans: Vec<NativeScriptedQueuePlan>,
         deferred: &HashSet<i64>,
         with_entry_order: &HashSet<i64>,
         known_ships: &HashSet<i64>,
@@ -390,6 +390,32 @@ impl NativePolicyOnlyMetadata {
         }
         if !self.authored_scripted_queues.is_empty() || !self.scripted_queues.is_empty() {
             return Err("initial mission queues were already installed");
+        }
+        // Pluto I starts its Honeybee's source RunCommandQueue as soon as
+        // the Level is set up. The source completion delegate rebuilds the
+        // same six orders forever, so express that behavior in the existing
+        // native queue owner instead of retaining a Unity callback.
+        if let Some(CampaignDialogueSpec::PlutoAnomaly {
+            player_side, honeybee_id, ..
+        }) = campaign {
+            let honeybee = squads.iter().find(|squad|
+                squad.side != player_side && squad.members.contains(&honeybee_id)
+            ).ok_or("Pluto anomaly needs its live opposing Honeybee squad")?;
+            if !plans.iter().any(|plan| plan.squad_item_id == honeybee.owner.squad_id) {
+                let mut orders = Vec::with_capacity(6);
+                orders.push(NativeScriptedOrder::MoveToPoint {
+                    destination: Vec2::new(70.0, -30.0),
+                });
+                orders.extend((0..5).map(|_|
+                    NativeScriptedOrder::MoveToRandom { range: 16.0 }
+                ));
+                plans.push(NativeScriptedQueuePlan {
+                    squad_item_id: honeybee.owner.squad_id,
+                    repeat: true,
+                    activation: NativeScriptedActivation::Immediate,
+                    orders,
+                });
+            }
         }
         let mut seen = HashSet::new();
         let mut staged = Vec::with_capacity(plans.len());
