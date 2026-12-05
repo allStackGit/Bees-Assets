@@ -1426,11 +1426,14 @@ internal static class NativePhysicalSceneExporter
         Weapon weapon = null;
         if (ship is Striker striker)
         {
-            if (!striker.IsBombReady || striker.HasDroppedBomb || striker.HasCompletedRun ||
-                (striker.Carrier != null && striker.Carrier.IsDead))
+            if (!striker.IsBombReady || striker.HasDroppedBomb || striker.HasCompletedRun)
                 throw new InvalidOperationException("Cannot export an active Striker lifecycle: " + ship.Id);
             result.kind = "striker";
-            result.carrier_id = striker.Carrier != null ? striker.Carrier.Id : 0;
+            // CarrierShip clears a dead Carrier relationship. A living
+            // standalone Striker keeps the source behavior: it may deliver
+            // its loaded Bomb, but cannot reload from a missing Carrier.
+            result.carrier_id = striker.Carrier != null && !striker.Carrier.IsDead
+                ? striker.Carrier.Id : 0;
             result.offset_from_center = ship.OffsetFromCenter;
             // Source Striker.CheckCarrierReload uses the fixed 15-unit radius.
             result.refill_distance = 15f;
