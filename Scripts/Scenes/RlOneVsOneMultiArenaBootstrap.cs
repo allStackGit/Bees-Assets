@@ -3,6 +3,8 @@ using Assets.Scripts.Entities.Ships;
 using Assets.Scripts.Levels;
 using System;
 using System.Collections.Generic;
+using System.IO;
+using Unity.Profiling;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 
@@ -95,6 +97,7 @@ internal sealed class RlOneVsOneMultiArenaBootstrap : MonoBehaviour
 
     private void Update()
     {
+        RlTrainingStageProfile.Tick();
         if (_applied || _stage == null || !ConfigData.AreAllSettingsLoaded)
         {
             return;
@@ -278,5 +281,110 @@ internal sealed class RlOneVsOneMultiArenaBootstrap : MonoBehaviour
             minY,
             maxY,
             Time.fixedDeltaTime);
+    }
+}
+
+
+/// <summary>Bounded process-local stage accounting for native headless training.</summary>
+internal static class RlTrainingStageProfile
+{
+    internal enum Stage { Observations, ActionMask, Actions, AgentFixedUpdate, LevelUpdate, EpisodeUpdate }
+    private static readonly long[] Ticks = new long[6];
+    private static readonly long[] Calls = new long[6];
+    private static readonly string[] Names =
+        { "observations", "action_mask", "actions", "agent_fixed_update", "level_update", "episode_update" };
+    private static readonly string Root = Environment.GetEnvironmentVariable("BEES_RL_PROFILE_DIR");
+    private static double _nextWrite;
+    private static ProfilerRecorder _physics;
+    private static bool _initialized;
+    private static long _physicsNanoseconds;
+    private static long _physicsSamples;
+    private static bool _warned;
+
+    internal readonly struct Scope : IDisposable
+    {
+        private readonly int _stage;
+        private readonly long _started;
+        internal Scope(Stage stage)
+        {
+            _stage = (int)stage;
+            _started = string.IsNullOrEmpty(Root) ? 0 : System.Diagnostics.Stopwatch.GetTimestamp();
+        }
+        public void Dispose()
+        {
+            if (_started == 0) return;
+            Ticks[_stage] += System.Diagnostics.Stopwatch.GetTimestamp() - _started;
+            Calls[_stage]++;
+        }
+    }
+
+    internal static Scope Measure(Stage stage) => new Scope(stage);
+
+    internal static void Tick()
+    {
+        if (string.IsNullOrEmpty(Root)) return;
+        if (!_initialized)
+        {
+            _initialized = true;
+            // Availability is build/backend dependent; do not report a
+            // fabricated zero when Unity does not expose this marker.
+            try
+            {
+                _physics = ProfilerRecorder.StartNew(ProfilerCategory.Any, "Physics2D.Simulate", 1,
+                    ProfilerRecorderOptions.SumAllSamplesInFrame |
+                    ProfilerRecorderOptions.WrapAroundWhenCapacityReached);
+            }
+            catch (Exception) { }
+            Application.quitting += Dispose;
+        }
+        if (_physics.Valid && _physics.Count > 0)
+        {
+            _physicsNanoseconds += Math.Max(0L, _physics.LastValue);
+            _physicsSamples++;
+        }
+        double now = Time.realtimeSinceStartupAsDouble;
+        if (now < _nextWrite) return;
+        _nextWrite = now + 15;
+        try
+        {
+            int pid = System.Diagnostics.Process.GetCurrentProcess().Id;
+            var values = new Dictionary<string, object>();
+            for (int i = 0; i < Names.Length; i++)
+            {
+                values[Names[i] + "_seconds"] = Ticks[i] / (double)System.Diagnostics.Stopwatch.Frequency;
+                values[Names[i] + "_calls"] = Calls[i];
+            }
+            if (_physics.Valid && _physicsSamples > 0)
+            {
+                values["physics_marker_seconds"] = _physicsNanoseconds / 1e9;
+                values["physics_marker_samples"] = _physicsSamples;
+            }
+            var record = new Dictionary<string, object>
+            {
+                ["pid"] = pid,
+                ["unix_seconds"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000d,
+                ["values"] = values,
+            };
+            Directory.CreateDirectory(Root);
+            string path = Path.Combine(Root, $"unity-{pid}.json");
+            string temp = path + ".tmp";
+            File.WriteAllText(temp, Newtonsoft.Json.JsonConvert.SerializeObject(record));
+            // Same-directory rename keeps readers from seeing partial JSON.
+            if (File.Exists(path)) File.Replace(temp, path, null);
+            else File.Move(temp, path);
+        }
+        catch (Exception exception)
+        {
+            if (!_warned)
+            {
+                _warned = true;
+                Debug.LogWarning("RL stage profiling unavailable: " + exception.Message);
+            }
+        }
+    }
+
+    private static void Dispose()
+    {
+        if (_physics.Valid) _physics.Dispose();
     }
 }
