@@ -331,6 +331,70 @@ class ObservedTeamTrajectory:
         return getattr(object.__getattribute__(self, "trajectory"), name)
 
 
+def materialize_poca_trajectory(trajectory):
+    """Bulk-build the stock one-vector, feed-forward AgentBuffer.
+
+    Preserve every field, including next observations/actions and mask padding.
+    Custom trajectory conversions and other observation/memory contracts retain
+    their existing implementation.
+    """
+    import numpy as np
+    from mlagents.trainers.buffer import AgentBuffer, BufferKey
+    from mlagents.trainers.trajectory import GroupObsUtil, ObsUtil, Trajectory
+
+    convert = trajectory.to_agentbuffer
+    if getattr(convert, "__func__", None) is not Trajectory.to_agentbuffer:
+        return convert()
+    source = convert.__self__
+    steps = source.steps
+    if (not steps or len(source.next_obs) != 1
+            or any(len(step.obs) != 1 or step.memory is not None for step in steps)):
+        return convert()
+    buffer = AgentBuffer()
+    obs = [step.obs[0] for step in steps]
+    groups = [[status.obs[0] for status in step.group_status] for step in steps]
+    cont = [step.action.continuous for step in steps]
+    disc = [step.action.discrete for step in steps]
+    group_cont = [[status.action.continuous for status in step.group_status]
+                  for step in steps]
+    group_disc = [[status.action.discrete for status in step.group_status]
+                  for step in steps]
+    fields = (
+        (ObsUtil.get_name_at(0), obs),
+        (ObsUtil.get_name_at_next(0), obs[1:] + [source.next_obs[0]]),
+        (BufferKey.GROUP_CONTINUOUS_ACTION, group_cont),
+        (BufferKey.GROUP_DISCRETE_ACTION, group_disc),
+        (BufferKey.GROUPMATE_REWARDS,
+         [[status.reward for status in step.group_status] for step in steps]),
+        (BufferKey.GROUP_REWARD, [step.group_reward for step in steps]),
+        (BufferKey.GROUP_NEXT_CONT_ACTION, [list(row) for row in group_cont[1:]] + [list(group_cont[-1])]),
+        (BufferKey.GROUP_NEXT_DISC_ACTION, [list(row) for row in group_disc[1:]] + [list(group_disc[-1])]),
+        (GroupObsUtil.get_name_at(0), groups),
+        (GroupObsUtil.get_name_at_next(0), [list(row) for row in groups[1:]]
+         + [[observation[0] for observation in source.next_group_obs]]),
+        (BufferKey.MASKS, [1.0] * len(steps)),
+        (BufferKey.DONE, [step.done for step in steps]),
+        (BufferKey.GROUP_DONES, [[status.done for status in step.group_status] for step in steps]),
+        (BufferKey.CONTINUOUS_ACTION, cont),
+        (BufferKey.DISCRETE_ACTION, disc),
+        (BufferKey.NEXT_CONT_ACTION, cont[1:] + [np.zeros_like(cont[-1])]),
+        (BufferKey.NEXT_DISC_ACTION, disc[1:] + [np.zeros_like(disc[-1])]),
+        (BufferKey.CONTINUOUS_LOG_PROBS, [step.action_probs.continuous for step in steps]),
+        (BufferKey.DISCRETE_LOG_PROBS, [step.action_probs.discrete for step in steps]),
+        (BufferKey.ACTION_MASK, [
+            1 - np.concatenate(step.action_mask) if step.action_mask is not None
+            else np.ones(step.action.discrete.shape, dtype=np.float32)
+            for step in steps
+        ]),
+        (BufferKey.PREV_ACTION, [step.prev_action for step in steps]),
+        (BufferKey.ENVIRONMENT_REWARDS, [step.reward for step in steps]),
+    )
+    for key, rows in fields:
+        buffer[key].extend(rows)
+    buffer[BufferKey.ACTION_MASK].padding_value = 1
+    return buffer
+
+
 @dataclass
 class PreparedPocaTrajectory:
     """Materialize stock ML-Agents 1.1.0 AgentBuffer on the rollout uploader.
@@ -362,7 +426,7 @@ class PreparedPocaTrajectory:
                 last.reward, last.group_reward, last.done, last.interrupted,
             )),
             trajectory.next_obs, trajectory.next_group_obs,
-            trajectory.all_group_dones_reached, trajectory.to_agentbuffer(),
+            trajectory.all_group_dones_reached, materialize_poca_trajectory(trajectory),
             getattr(trajectory, "observed_team_tail", None),
             getattr(trajectory, "battle_duration_seconds", None),
             getattr(trajectory, "curriculum_battle_identity", None),
