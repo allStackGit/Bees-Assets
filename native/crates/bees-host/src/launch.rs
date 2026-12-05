@@ -2458,6 +2458,7 @@ fn run_hivemind_user_data(
     endpoint: String, user_id: u64, data_file: String,
     checkpoint: &Path, operation: NativeUserDataOperation,
     auth_ticket: Option<String>, allow_insecure_loopback: bool,
+    replace_native_profile_backup: bool,
     campaign_catalog: Option<&Path>, challenge_catalog: Option<&Path>,
 ) -> Result<(), Box<dyn Error>> {
     if matches!(&operation,
@@ -2473,6 +2474,10 @@ fn run_hivemind_user_data(
         NativeUserDataOperation::RestoreNativeProfile(_)
     ) && data_file != "__native_profile_v1__" {
         return Err(invalid("native profile backup requires DataFile __native_profile_v1__").into());
+    }
+    if replace_native_profile_backup &&
+        !matches!(&operation, NativeUserDataOperation::BackupNativeProfile(_)) {
+        return Err(invalid("--replace-native-profile-backup requires --backup-native-profile").into());
     }
     #[cfg(not(feature = "client"))]
     if matches!(&operation, NativeUserDataOperation::ImportUnityProfile(_)) {
@@ -2514,7 +2519,7 @@ fn run_hivemind_user_data(
     } else {
         vec![data_file.as_str()]
     };
-    let request_hashes = match (&operation, store_contents) {
+    let mut request_hashes = match (&operation, store_contents.as_ref()) {
         (NativeUserDataOperation::Get(_) |
             NativeUserDataOperation::GetCampaignCheckpoint(_), None) => vec![worker.get_user_data(
                 &mut connection, user_id, &data_file, auth_ticket.as_deref(),
@@ -2530,10 +2535,10 @@ fn run_hivemind_user_data(
             vec![checkpoint_hash, settings_hash]
         }
         (NativeUserDataOperation::Store(_), Some(contents)) => vec![worker.store_user_data(
-            &mut connection, user_id, &data_file, contents, auth_ticket.as_deref(),
+            &mut connection, user_id, &data_file, contents.to_string(), auth_ticket.as_deref(),
         )],
-        (NativeUserDataOperation::BackupNativeProfile(_), Some(contents)) => vec![worker.store_user_data(
-            &mut connection, user_id, &data_file, contents, auth_ticket.as_deref(),
+        (NativeUserDataOperation::BackupNativeProfile(_), Some(_)) => vec![worker.get_user_data(
+            &mut connection, user_id, &data_file, auth_ticket.as_deref(),
         )],
         (NativeUserDataOperation::RestoreNativeProfile(_), None) => vec![worker.get_user_data(
             &mut connection, user_id, &data_file, auth_ticket.as_deref(),
@@ -2543,38 +2548,79 @@ fn run_hivemind_user_data(
         .map_err(|error| contextual("queue HiveMind user-data request", format!("{error:?}")))?;
 
     let deadline = Instant::now() + Duration::from_secs(30);
+    let expected_user_id = user_id.to_string();
     let mut responses = HashMap::with_capacity(request_hashes.len());
-    while responses.len() < request_hashes.len() {
-        if let Some(event) = worker.poll_event()
-            .map_err(|error| contextual("HiveMind user-data response", format!("{error:?}")))?
-        {
-            let HiveMindSocketEvent::ServerFrame {
-                request_hash: response_hash, message_type, frame,
-            } = event else {
-                return Err(invalid("unexpected HiveMind setup response to user-data request").into());
-            };
-            if !request_hashes.contains(&response_hash) {
-                return Err(invalid("HiveMind returned a different user-data request hash").into());
+    let mut backup_preflight_complete = false;
+    let mut backup_already_current = false;
+    loop {
+        while responses.len() < request_hashes.len() {
+            if let Some(event) = worker.poll_event()
+                .map_err(|error| contextual("HiveMind user-data response", format!("{error:?}")))?
+            {
+                let HiveMindSocketEvent::ServerFrame {
+                    request_hash: response_hash, message_type, frame,
+                } = event else {
+                    return Err(invalid("unexpected HiveMind setup response to user-data request").into());
+                };
+                if !request_hashes.contains(&response_hash) {
+                    return Err(invalid("HiveMind returned a different user-data request hash").into());
+                }
+                let response = bees_hivemind::wire::decode_user_data_response_frame(
+                    &frame, response_hash,
+                ).map_err(|error| contextual("decode HiveMind user-data response", format!("{error:?}")))?;
+                if response.message_type != message_type {
+                    return Err(invalid("HiveMind user-data response type changed during decoding").into());
+                }
+                responses.insert(response_hash, response);
             }
-            let response = bees_hivemind::wire::decode_user_data_response_frame(
-                &frame, response_hash,
-            ).map_err(|error| contextual("decode HiveMind user-data response", format!("{error:?}")))?;
-            if response.message_type != message_type {
-                return Err(invalid("HiveMind user-data response type changed during decoding").into());
+            if worker.closed() {
+                return Err(invalid("HiveMind user-data socket closed before its response").into());
             }
-            responses.insert(response_hash, response);
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(ErrorKind::TimedOut,
+                    "HiveMind user-data request timed out after 30 seconds").into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
-        if worker.closed() {
-            return Err(invalid("HiveMind user-data socket closed before its response").into());
+
+        if !backup_preflight_complete &&
+            matches!(&operation, NativeUserDataOperation::BackupNativeProfile(_)) {
+            backup_preflight_complete = true;
+            let response = responses.get(&request_hashes[0])
+                .ok_or_else(|| invalid("missing native profile backup preflight response"))?;
+            if response.status.is_some_and(|status| status != 200) ||
+                response.user_id.as_deref() != Some(expected_user_id.as_str()) {
+                return Err(invalid("HiveMind native profile backup preflight did not match the account").into());
+            }
+            if response.contents.as_deref().is_some_and(|remote| {
+                response.filename.as_deref() != Some("__native_profile_v1__") ||
+                    response.user_id.as_deref() != Some(expected_user_id.as_str())
+            }) {
+                return Err(invalid("HiveMind native profile backup does not match the requested account file").into());
+            }
+            if let Some(remote) = response.contents.as_deref() {
+                validate_native_user_data_contents(remote)?;
+                let local = store_contents.as_deref()
+                    .ok_or_else(|| invalid("native profile backup contents are missing"))?;
+                if remote == local {
+                    backup_already_current = true;
+                    break;
+                }
+                if !replace_native_profile_backup {
+                    return Err(invalid("a different native profile backup already exists; review or restore it before using --replace-native-profile-backup").into());
+                }
+            }
+            let contents = store_contents.as_ref()
+                .ok_or_else(|| invalid("native profile backup contents are missing"))?.to_string();
+            let hash = worker.store_user_data(
+                &mut connection, user_id, &data_file, contents, auth_ticket.as_deref(),
+            ).map_err(|error| contextual("queue native profile backup", format!("{error:?}")))?;
+            request_hashes.push(hash);
+            continue;
         }
-        if Instant::now() >= deadline {
-            return Err(io::Error::new(ErrorKind::TimedOut,
-                "HiveMind user-data request timed out after 30 seconds").into());
-        }
-        std::thread::sleep(Duration::from_millis(10));
+        break;
     }
 
-    let expected_user_id = user_id.to_string();
     let validate_response = |response: &bees_hivemind::protocol::UserDataResponse, expected_file: &str| {
         if let Some(status) = response.status.filter(|&status| status != 200) {
             return Err(invalid(format!("HiveMind rejected user-data read with status {status}")));
@@ -2651,10 +2697,15 @@ fn run_hivemind_user_data(
             store_bytes
         }
         NativeUserDataOperation::BackupNativeProfile(_) => {
-            let response = responses.get(&request_hashes[0]).ok_or_else(|| invalid("missing correlated native profile backup response"))?;
-            if response.status != Some(200) {
-                return Err(invalid(format!("HiveMind rejected native profile backup with status {:?}",
-                    response.status)).into());
+            if !backup_already_current {
+                let hash = request_hashes.last()
+                    .ok_or_else(|| invalid("missing native profile backup request"))?;
+                let response = responses.get(hash)
+                    .ok_or_else(|| invalid("missing correlated native profile backup response"))?;
+                if response.status != Some(200) {
+                    return Err(invalid(format!("HiveMind rejected native profile backup with status {:?}",
+                        response.status)).into());
+                }
             }
             store_bytes
         }
@@ -2687,7 +2738,7 @@ fn run_hivemind_user_data(
 const USAGE: &str = "Usage: bees [play|run|serve] <run.json> [--output-dir <new-dir>] [--capture <frame.ppm>]
        bees hivemind-reconcile <connection-checkpoint.json> --list
        bees hivemind-reconcile <connection-checkpoint.json> --review <review.json>
-       bees hivemind-user-data <endpoint> <user-id|steam> <DataFile> (--get <new-file> | --get-campaign-checkpoint <new-private-dir> | --import-unity-profile <new-private-dir> | --store <source-file> | --backup-native-profile <save-root> | --restore-native-profile <new-private-dir>) --checkpoint <connection.json> [--campaign-catalog <catalog.json>] [--challenge-catalog <catalog.json>] [--auth-ticket-env <name>] [--allow-insecure-loopback]
+       bees hivemind-user-data <endpoint> <user-id|steam> <DataFile> (--get <new-file> | --get-campaign-checkpoint <new-private-dir> | --import-unity-profile <new-private-dir> | --store <source-file> | --backup-native-profile <save-root> [--replace-native-profile-backup] | --restore-native-profile <new-private-dir>) --checkpoint <connection.json> [--campaign-catalog <catalog.json>] [--challenge-catalog <catalog.json>] [--auth-ticket-env <name>] [--allow-insecure-loopback]
        bees extract-unity-campaign-checkpoint <__campaign_checkpoint__> --output-dir <new-private-dir> [--campaign-catalog <catalog.json>] [--challenge-catalog <catalog.json>]
        bees menu <catalog.json> --output-dir <battle-runs>
        bees library <library.json> --output-dir <player-save-root>
@@ -3375,6 +3426,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         let mut campaign_catalog = None;
         let mut challenge_catalog = None;
         let mut allow_insecure_loopback = false;
+        let mut replace_native_profile_backup = false;
         while let Some(flag) = args.next() {
             match flag.to_str() {
                 Some("--get") if operation.is_none() =>
@@ -3412,6 +3464,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         .ok_or_else(|| invalid(USAGE))?),
                 Some("--allow-insecure-loopback") if !allow_insecure_loopback =>
                     allow_insecure_loopback = true,
+                Some("--replace-native-profile-backup") if !replace_native_profile_backup =>
+                    replace_native_profile_backup = true,
                 _ => return Err(invalid(USAGE).into()),
             }
         }
@@ -3449,6 +3503,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         return run_hivemind_user_data(
             endpoint, user_id, data_file, &checkpoint, operation,
             auth_ticket, allow_insecure_loopback,
+            replace_native_profile_backup,
             campaign_catalog.as_deref(), challenge_catalog.as_deref(),
         );
     }
