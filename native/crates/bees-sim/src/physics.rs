@@ -192,6 +192,9 @@ impl CollisionMatrix {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ShipShape {
     Polygon(Arc<[Vec2]>),
+    /// Separate active paths from one Unity PolygonCollider2D. Keeping
+    /// paths distinct avoids inventing connecting edges between islands.
+    CompoundPolygon(Arc<[Arc<[Vec2]>]>),
     Circle { offset: Vec2, radius: f32 },
     Box { offset: Vec2, half_extents: Vec2 },
 }
@@ -217,6 +220,20 @@ impl ShipShape {
                 if circle_overlaps_polygon(point, 0.0, vertices) { point }
                 else { crate::collision::closest_polygon_boundary(point, vertices) }
             },
+            Self::CompoundPolygon(paths) => {
+                let mut closest = point;
+                let mut distance = f32::INFINITY;
+                for path in paths.iter() {
+                    if circle_overlaps_polygon(point, 0.0, path) { return point; }
+                    let candidate = crate::collision::closest_polygon_boundary(point, path);
+                    let candidate_distance = (point - candidate).length_squared();
+                    if candidate_distance < distance {
+                        closest = candidate;
+                        distance = candidate_distance;
+                    }
+                }
+                closest
+            }
         }
     }
 
@@ -225,6 +242,8 @@ impl ShipShape {
             Self::Circle { offset, radius } =>
                 crate::collision::segment_overlaps_circle(start, end, *offset, *radius),
             Self::Polygon(vertices) => crate::collision::segment_overlaps_polygon(start, end, vertices),
+            Self::CompoundPolygon(paths) => paths.iter().any(|path|
+                crate::collision::segment_overlaps_polygon(start, end, path)),
             Self::Box { offset: o, half_extents: h } => {
                 let vertices = [*o + Vec2::new(-h.x,-h.y), *o + Vec2::new(h.x,-h.y),
                     *o + Vec2::new(h.x,h.y), *o + Vec2::new(-h.x,h.y)];
@@ -237,6 +256,8 @@ impl ShipShape {
     pub fn maximum_extent(&self) -> f32 {
         match self {
             Self::Polygon(points) => points.iter()
+                .map(|p| p.length_squared()).fold(0.0_f32, f32::max).sqrt(),
+            Self::CompoundPolygon(paths) => paths.iter().flat_map(|path| path.iter())
                 .map(|p| p.length_squared()).fold(0.0_f32, f32::max).sqrt(),
             Self::Circle { offset, radius } =>
                 offset.length_squared().sqrt() + *radius,
@@ -251,6 +272,8 @@ impl ShipShape {
             Self::Polygon(vertices) => {
                 vertices.len() >= 3 && vertices.iter().all(|vertex| vertex.is_finite())
             }
+            Self::CompoundPolygon(paths) => !paths.is_empty() && paths.iter().all(|path|
+                path.len() >= 3 && path.iter().all(|vertex| vertex.is_finite())),
             Self::Circle { offset, radius } => {
                 offset.is_finite() && radius.is_finite() && *radius >= 0.0
             }
@@ -283,6 +306,8 @@ struct WorldCollider {
     #[serde(skip)]
     polygon_world: Vec<Vec2>,
     #[serde(skip)]
+    polygon_world_parts: Vec<Vec<Vec2>>,
+    #[serde(skip)]
     circle_world: Vec2,
     #[serde(skip)]
     bounds: Option<Aabb>,
@@ -298,6 +323,7 @@ impl WorldCollider {
         Ok(Self {
             shape,
             polygon_world: Vec::new(),
+            polygon_world_parts: Vec::new(),
             circle_world: Vec2::ZERO,
             bounds: None,
             cached_pose: None,
@@ -323,8 +349,24 @@ impl WorldCollider {
         }
         match &self.shape {
             ShipShape::Polygon(vertices) => {
+                self.polygon_world_parts.clear();
                 pose.transform_into(vertices, &mut self.polygon_world);
                 self.bounds = Aabb::from_points(&self.polygon_world);
+            }
+            ShipShape::CompoundPolygon(paths) => {
+                self.polygon_world.clear();
+                self.polygon_world_parts.resize_with(paths.len(), Vec::new);
+                let mut bounds = None;
+                for (source, target) in paths.iter().zip(&mut self.polygon_world_parts) {
+                    pose.transform_into(source, target);
+                    if let Some(part) = Aabb::from_points(target) {
+                        bounds = Some(bounds.map_or(part, |all: Aabb| Aabb {
+                            min: Vec2::new(all.min.x.min(part.min.x), all.min.y.min(part.min.y)),
+                            max: Vec2::new(all.max.x.max(part.max.x), all.max.y.max(part.max.y)),
+                        }));
+                    }
+                }
+                self.bounds = bounds;
             }
             ShipShape::Box { offset, half_extents } => {
                 let x = half_extents.x;
@@ -340,6 +382,7 @@ impl WorldCollider {
             }
             ShipShape::Circle { offset, radius } => {
                 self.polygon_world.clear();
+                self.polygon_world_parts.clear();
                 // Centered projectile/ship circles are rotation-invariant.
                 // Most moving shots use a zero local offset, so avoid a
                 // sin/cos calculation on every fixed physics step.
@@ -372,6 +415,8 @@ impl WorldCollider {
             ShipShape::Circle { radius, .. } => {
                 (point - self.circle_world).length_squared() <= radius * radius
             }
+            ShipShape::CompoundPolygon(_) => self.polygon_world_parts.iter()
+                .any(|path| crate::collision::circle_overlaps_polygon(point, 0.0, path)),
             _ => crate::collision::circle_overlaps_polygon(point, 0.0, &self.polygon_world),
         }
     }
@@ -388,6 +433,8 @@ impl WorldCollider {
                 delta.x.abs() <= half_extents.x && delta.y.abs() <= half_extents.y
             }
             ShipShape::Polygon(vertices) => circle_overlaps_polygon(point, 0.0, vertices),
+            ShipShape::CompoundPolygon(paths) => paths.iter()
+                .any(|path| circle_overlaps_polygon(point, 0.0, path)),
         }
     }
 
@@ -397,6 +444,8 @@ impl WorldCollider {
         if self.bounds.is_none_or(|hull| !hull.overlaps(bounds)) { return false; }
         match &self.shape {
             ShipShape::Circle { radius: own, .. } => circles_overlap(self.circle_world, *own, center, radius),
+            ShipShape::CompoundPolygon(_) => self.polygon_world_parts.iter()
+                .any(|path| circle_overlaps_polygon(center, radius, path)),
             _ => circle_overlaps_polygon(center, radius, &self.polygon_world),
         }
     }
@@ -414,6 +463,8 @@ impl WorldCollider {
                 x * x + y * y <= radius * radius
             }
             ShipShape::Polygon(vertices) => circle_overlaps_polygon(point, radius, vertices),
+            ShipShape::CompoundPolygon(paths) => paths.iter()
+                .any(|path| circle_overlaps_polygon(point, radius, path)),
         }
     }
 
@@ -447,6 +498,19 @@ impl WorldCollider {
             ShipShape::Circle { radius, .. } => {
                 self.circle_world +
                     (point - self.circle_world).normalized_or_zero() * *radius
+            }
+            ShipShape::CompoundPolygon(_) => {
+                let mut closest = Vec2::ZERO;
+                let mut distance = f32::INFINITY;
+                for path in &self.polygon_world_parts {
+                    let candidate = crate::collision::closest_polygon_boundary(point, path);
+                    let candidate_distance = (point - candidate).length_squared();
+                    if candidate_distance < distance {
+                        distance = candidate_distance;
+                        closest = candidate;
+                    }
+                }
+                closest
             }
             _ => {
                 crate::collision::closest_polygon_boundary(point, &self.polygon_world)
@@ -490,16 +554,20 @@ impl WorldCollider {
                 // Testing both sets captures the exact edge-to-edge
                 // minimum, including concave imported shapes.
                 let mut nearest = f32::INFINITY;
-                for &point in &self.polygon_world {
-                    let other_point = other.closest_point(point);
-                    nearest = nearest.min(
-                        (point - other_point).length_squared(),
-                    );
-                }
-                for &point in &other.polygon_world {
-                    let own_point = self.closest_point(point);
-                    nearest = nearest.min((point - own_point).length_squared());
-                }
+                self.for_each_polygon(&mut |path| {
+                    for &point in path {
+                        let other_point = other.closest_point(point);
+                        nearest = nearest.min((point - other_point).length_squared());
+                    }
+                    false
+                });
+                other.for_each_polygon(&mut |path| {
+                    for &point in path {
+                        let own_point = self.closest_point(point);
+                        nearest = nearest.min((point - own_point).length_squared());
+                    }
+                    false
+                });
                 nearest
             }
         }
@@ -531,12 +599,27 @@ impl WorldCollider {
                 circles_overlap(self.circle_world, *r1, other.circle_world, *r2)
             }
             (ShipShape::Circle { radius, .. }, _) => {
-                circle_overlaps_polygon(self.circle_world, *radius, &other.polygon_world)
+                other.for_each_polygon(&mut |path|
+                    circle_overlaps_polygon(self.circle_world, *radius, path))
             }
             (_, ShipShape::Circle { radius, .. }) => {
-                circle_overlaps_polygon(other.circle_world, *radius, &self.polygon_world)
+                self.for_each_polygon(&mut |path|
+                    circle_overlaps_polygon(other.circle_world, *radius, path))
             }
-            _ => polygons_overlap(&self.polygon_world, &other.polygon_world),
+            _ => self.for_each_polygon(&mut |first| other.for_each_polygon(&mut |second|
+                polygons_overlap(first, second))),
+        }
+    }
+
+    /// Visit every filled polygon part. Ordinary hulls and boxes stay on
+    /// the allocation-free one-polygon path; compound colliders preserve
+    /// the Unity paths without cross-path edges.
+    fn for_each_polygon(&self, visit: &mut impl FnMut(&[Vec2]) -> bool) -> bool {
+        match &self.shape {
+            ShipShape::Circle { .. } => false,
+            ShipShape::CompoundPolygon(_) => self.polygon_world_parts.iter()
+                .any(|path| visit(path)),
+            ShipShape::Polygon(_) | ShipShape::Box { .. } => visit(&self.polygon_world),
         }
     }
 }
@@ -2233,6 +2316,10 @@ impl KinematicPhysics {
                 ShipShape::Circle { radius, .. } => swept_box_circle_distance(
                     &corners, direction, distance, collider.circle_world, *radius,
                 ),
+                ShipShape::CompoundPolygon(_) => collider.polygon_world_parts.iter()
+                    .filter_map(|path| swept_box_polygon_distance(
+                        &corners, direction, distance, path,
+                    )).min_by(f32::total_cmp),
                 _ => swept_box_polygon_distance(
                     &corners, direction, distance, &collider.polygon_world,
                 ),

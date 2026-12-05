@@ -131,9 +131,9 @@ pub enum NativeAuthoredEntity {
     PolygonObstacle {
         entity_id: i64,
         pose: Option<Pose>,
-        /// Original source PolygonCollider2D path in owning obstacle-local
-        /// coordinates. None only for direct immutable prefab spawning.
-        live_vertices: Option<Vec<Vec2>>,
+        /// Original source PolygonCollider2D paths in owning obstacle-local
+        /// coordinates. Paths stay separate to preserve disjoint islands.
+        live_paths: Option<Vec<Vec<Vec2>>>,
         kills_ships_on_contact: bool,
     },
     /// Real source MapObject with its current primary collider and
@@ -445,14 +445,14 @@ impl NativeSceneAssets {
                         .map_err(NativeSceneBuildError::Combat)?;
                 }
                 NativeAuthoredEntity::PolygonObstacle {
-                    entity_id, pose, live_vertices, kills_ships_on_contact,
+                    entity_id, pose, live_paths, kills_ships_on_contact,
                 } => {
-                    if let Some(vertices) = live_vertices {
+                    if let Some(paths) = live_paths {
                         let pose = pose.ok_or(
                             NativeSceneBuildError::MissingLivePolygonPose(entity_id)
                         )?;
-                        combat.spawn_authored_polygon_obstacle(
-                            self.polygon_catalog(), entity_id, pose, vertices,
+                        combat.spawn_authored_polygon_obstacle_paths(
+                            self.polygon_catalog(), entity_id, pose, paths,
                         ).map_err(NativeSceneBuildError::Combat)?;
                     } else {
                         combat.spawn_polygon_obstacle(

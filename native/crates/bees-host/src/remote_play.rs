@@ -3350,6 +3350,9 @@ fn wire_primary_hull(shape: &ShipShape) -> Value {
         // The caller also emits the actual cached primary AABB for older
         // imported polygons with more vertices. Never truncate a hull.
         ShipShape::Polygon(_) => Value::Null,
+        // The remote hull protocol represents one path. The authoritative
+        // collider bounds remain available as its conservative fallback.
+        ShipShape::CompoundPolygon(_) => Value::Null,
     }
 }
 

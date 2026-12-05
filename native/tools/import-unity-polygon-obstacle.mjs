@@ -72,32 +72,36 @@ export function importPolygonObstacle(text, name = 'Polygon Obstacle', isTrigger
     const offset = pair(property(collider.body, 'm_Offset'), 'collider offset');
     const paths = /  m_Points:\r?\n    m_Paths:\r?\n([\s\S]*?)(?=^  m_UseDelaunayMesh:)/m.exec(collider.body)?.[1];
     if (!paths) fail('missing explicit polygon paths');
-    const vertices = [];
+    const polygonPaths = [];
+    let vertices = null;
     let activePaths = 0;
     for (const line of paths.split(/\r?\n/)) {
         if (/^    - - \{x: /.test(line)) {
             activePaths++;
-            if (activePaths !== 1) fail('multiple polygons require compound physics');
+            vertices = [];
+            polygonPaths.push(vertices);
             const [x, y] = pair(line, 'first vertex');
             vertices.push([(x + offset[0]) * scale[0], (y + offset[1]) * scale[1]]);
         } else if (/^      - \{x: /.test(line)) {
-            if (activePaths !== 1) fail('vertex without path');
+            if (!vertices) fail('vertex without path');
             const [x, y] = pair(line, 'vertex');
             vertices.push([(x + offset[0]) * scale[0], (y + offset[1]) * scale[1]]);
         } else if (line.trim()) {
             fail('unsupported polygon encoding: ' + line.trim());
         }
     }
-    if (activePaths !== 1 || vertices.length < 3 ||
-        vertices.some(v => v.some(n => !Number.isFinite(n))))
+    if (activePaths < 1 || polygonPaths.some(path => path.length < 3 ||
+        path.some(v => v.some(n => !Number.isFinite(n)))))
         fail('invalid active polygon');
-    let twiceArea = 0;
-    for (let i = 0; i < vertices.length; i++) {
-        const [x, y] = vertices[i];
-        const [nx, ny] = vertices[(i + 1) % vertices.length];
-        twiceArea += x * ny - y * nx;
+    for (const path of polygonPaths) {
+        let twiceArea = 0;
+        for (let i = 0; i < path.length; i++) {
+            const [x, y] = path[i];
+            const [nx, ny] = path[(i + 1) % path.length];
+            twiceArea += x * ny - y * nx;
+        }
+        if (Math.abs(twiceArea) <= 1e-6) fail('degenerate polygon');
     }
-    if (Math.abs(twiceArea) <= 1e-6) fail('degenerate polygon');
     const layer = number(property(game.body, 'm_Layer'), 'collision layer');
     if (!Number.isInteger(layer) || layer >= 32 || layer < 0)
         fail('invalid collision layer');
@@ -114,7 +118,9 @@ export function importPolygonObstacle(text, name = 'Polygon Obstacle', isTrigger
                 position,
                 rotation_degrees: 2 * Math.atan2(z, w) * 180 / Math.PI
             },
-            shape: {kind: 'polygon', vertices}
+            shape: polygonPaths.length === 1
+                ? {kind: 'polygon', vertices: polygonPaths[0]}
+                : {kind: 'polygon', paths: polygonPaths}
         }]
     };
 }

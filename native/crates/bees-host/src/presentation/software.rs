@@ -6200,6 +6200,14 @@ impl NativeSoftwareRenderer {
                     for &point in vertices.iter() { edge(previous, point); previous = point; }
                 }
             }
+            ShipShape::CompoundPolygon(paths) => {
+                for vertices in paths.iter() {
+                    if let Some(&last) = vertices.last() {
+                        let mut previous = last;
+                        for &point in vertices.iter() { edge(previous, point); previous = point; }
+                    }
+                }
+            }
             ShipShape::Box { offset: o, half_extents: h } => {
                 let corners = [*o + Vec2::new(-h.x, -h.y), *o + Vec2::new(h.x, -h.y),
                     *o + Vec2::new(h.x, h.y), *o + Vec2::new(-h.x, h.y)];

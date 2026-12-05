@@ -71,7 +71,7 @@ impl PolygonObstacleCatalog {
         }
         let shape = raw.shape.into_shape()
             .ok_or(PolygonObstacleAssetError::InvalidAsset)?;
-        if !matches!(&shape, ShipShape::Polygon(_)) {
+        if !matches!(&shape, ShipShape::Polygon(_) | ShipShape::CompoundPolygon(_)) {
             return Err(PolygonObstacleAssetError::InvalidAsset);
         }
         Ok(Self {
@@ -106,18 +106,28 @@ impl PolygonObstacleCatalog {
     pub fn scaled_local_vertices(
         &self, scale: [f32; 2],
     ) -> Result<Vec<Vec2>, PolygonObstacleAssetError> {
+        let mut paths = self.scaled_local_paths(scale)?;
+        if paths.len() != 1 { return Err(PolygonObstacleAssetError::InvalidAsset); }
+        Ok(paths.pop().unwrap())
+    }
+
+    pub fn scaled_local_paths(
+        &self, scale: [f32; 2],
+    ) -> Result<Vec<Vec<Vec2>>, PolygonObstacleAssetError> {
         let [sx, sy] = scale;
         if !sx.is_finite() || !sy.is_finite() ||
             !(1.0e-4..=4096.0).contains(&sx) ||
             !(1.0e-4..=4096.0).contains(&sy) {
             return Err(PolygonObstacleAssetError::InvalidAsset);
         }
-        let ShipShape::Polygon(vertices) = &self.shape else {
-            return Err(PolygonObstacleAssetError::InvalidAsset);
+        let source_paths: Vec<&[Vec2]> = match &self.shape {
+            ShipShape::Polygon(vertices) => vec![vertices],
+            ShipShape::CompoundPolygon(paths) => paths.iter().map(AsRef::as_ref).collect(),
+            _ => return Err(PolygonObstacleAssetError::InvalidAsset),
         };
-        let scaled = vertices.iter().map(|v|
-            Vec2::new(v.x * sx, v.y * sy)).collect::<Vec<_>>();
-        if scaled.iter().any(|v| !v.is_finite()) {
+        let scaled = source_paths.into_iter().map(|path| path.iter().map(|v|
+            Vec2::new(v.x * sx, v.y * sy)).collect::<Vec<_>>()).collect::<Vec<_>>();
+        if scaled.iter().flatten().any(|v| !v.is_finite()) {
             return Err(PolygonObstacleAssetError::InvalidAsset);
         }
         Ok(scaled)
@@ -129,14 +139,26 @@ impl PolygonObstacleCatalog {
     pub fn prepare_spawn_live_polygon(
         &self, entity_id: i64, pose: Pose, vertices: Vec<Vec2>,
     ) -> Result<(CombatObstacle, ObstacleBody), PolygonObstacleAssetError> {
-        if vertices.len() < 3 || vertices.len() > 8192 ||
-            vertices.iter().any(|v| !v.is_finite())
+        self.prepare_spawn_live_paths(entity_id, pose, vec![vertices])
+    }
+
+    pub fn prepare_spawn_live_paths(
+        &self, entity_id: i64, pose: Pose, paths: Vec<Vec<Vec2>>,
+    ) -> Result<(CombatObstacle, ObstacleBody), PolygonObstacleAssetError> {
+        if paths.is_empty() || paths.iter().map(Vec::len).sum::<usize>() > 8192 ||
+            paths.iter().any(|vertices| vertices.len() < 3 ||
+                vertices.iter().any(|v| !v.is_finite()))
         {
             return Err(PolygonObstacleAssetError::InvalidAsset);
         }
+        let shape = if paths.len() == 1 {
+            ShipShape::Polygon(Arc::from(paths.into_iter().next().unwrap().into_boxed_slice()))
+        } else {
+            ShipShape::CompoundPolygon(Arc::from(paths.into_iter().map(|path|
+                Arc::from(path.into_boxed_slice())).collect::<Vec<_>>().into_boxed_slice()))
+        };
         self.prepare_spawn_with_shape(
-            entity_id, Some(pose),
-            ShipShape::Polygon(Arc::from(vertices.into_boxed_slice())),
+            entity_id, Some(pose), shape,
         )
     }
 

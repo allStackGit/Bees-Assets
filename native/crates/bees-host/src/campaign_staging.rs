@@ -112,12 +112,12 @@ pub(crate) fn authored_obstacle_bodies(
                     body
                 }
                 NativeAuthoredEntity::PolygonObstacle {
-                    entity_id, pose, live_vertices, ..
+                    entity_id, pose, live_paths, ..
                 } => {
                     let catalog = &polygons;
-                    let (_, body) = if let Some(vertices) = live_vertices {
-                        catalog.prepare_spawn_live_polygon(*entity_id,
-                            pose.ok_or("Native level live polygon has no pose")?, vertices.clone())
+                    let (_, body) = if let Some(paths) = live_paths {
+                        catalog.prepare_spawn_live_paths(*entity_id,
+                            pose.ok_or("Native level live polygon has no pose")?, paths.clone())
                     } else { catalog.prepare_spawn(*entity_id, *pose) }
                         .map_err(|_| "Native level polygon obstacle has invalid geometry")?;
                     body

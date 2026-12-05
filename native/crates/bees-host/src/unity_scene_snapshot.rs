@@ -1041,10 +1041,15 @@ struct UnityObstacle {
     velocity: UnityVec2,
     angular_velocity_degrees: f32,
     collider_vertices: Vec<UnityVec2>,
+    #[serde(default)]
+    collider_paths: Vec<UnityColliderPath>,
     layer: u8,
     #[serde(default)]
     kills_ships_on_contact: bool,
 }
+
+#[derive(Deserialize)]
+struct UnityColliderPath { vertices: Vec<UnityVec2> }
 
 /// A physically present MapObject with authentic Unity collider geometry.
 #[derive(Deserialize)]
@@ -1281,9 +1286,9 @@ pub struct NativePlacedStaticPolygon {
 }
 
 impl NativePlacedStaticPolygon {
-    fn resolved_vertices(
+    fn resolved_paths(
         &self, catalog: &bees_sim::polygon_obstacle_assets::PolygonObstacleCatalog,
-    ) -> Result<Option<Vec<Vec2>>, NativeSnapshotError> {
+    ) -> Result<Option<Vec<Vec<Vec2>>>, NativeSnapshotError> {
         let invalid = NativeSnapshotError::InvalidNativeLayout;
         match (&self.local_vertices, self.local_scale) {
             (Some(_), Some(_)) =>
@@ -1297,9 +1302,9 @@ impl NativePlacedStaticPolygon {
                 if path.iter().any(|v| !v.is_finite()) {
                     return Err(invalid("authored polygon vertices must be finite"));
                 }
-                Ok(Some(path))
+                Ok(Some(vec![path]))
             }
-            (None, Some(scale)) => catalog.scaled_local_vertices(scale)
+            (None, Some(scale)) => catalog.scaled_local_paths(scale)
                 .map(Some)
                 .map_err(|_| invalid("scaled source polygon collider is invalid")),
             (None, None) => Ok(None),
@@ -2617,15 +2622,15 @@ impl NativePhysicalScene {
                     }
                 }
                 NativeAuthoredEntity::PolygonObstacle {
-                    entity_id, pose, live_vertices, ..
+                    entity_id, pose, live_paths, ..
                 } => {
                     let catalog = assets.polygon_catalog();
-                    if let Some(vertices) = live_vertices {
+                    if let Some(paths) = live_paths {
                         let position = pose.ok_or(invalid(
                             "Stage polygon lacks its world transform",
                         ))?;
-                        catalog.prepare_spawn_live_polygon(
-                            *entity_id, position, vertices.clone(),
+                        catalog.prepare_spawn_live_paths(
+                            *entity_id, position, paths.clone(),
                         ).map_err(|_| invalid("Stage polygon collider is invalid"))?.1
                     } else {
                         catalog.prepare_spawn(*entity_id, *pose)
@@ -4617,7 +4622,7 @@ impl NativePhysicalScene {
                     position: Vec2::new(placement.position[0], placement.position[1]),
                     rotation_degrees: placement.rotation_degrees,
                 }),
-                live_vertices: placement.resolved_vertices(polygons)?,
+                live_paths: placement.resolved_paths(polygons)?,
             });
         }
         self.entities.extend(fire_tanks);
@@ -6431,10 +6436,17 @@ impl NativePhysicalScene {
                     }
                 },
                 "polygon" => {
-                    let vertices: Vec<_> = obstacle.collider_vertices.iter()
-                        .map(|point| point.into_vec()).collect();
-                    if vertices.len() < 3 || vertices.len() > 8192 ||
-                        vertices.iter().any(|v| !v.is_finite()) {
+                    let paths = if obstacle.collider_paths.is_empty() {
+                        vec![obstacle.collider_vertices.iter()
+                            .map(|point| point.into_vec()).collect()]
+                    } else {
+                        obstacle.collider_paths.iter().map(|path| path.vertices.iter()
+                            .map(|point| point.into_vec()).collect()).collect()
+                    };
+                    if paths.is_empty() || paths.iter().map(Vec::len).sum::<usize>() > 8192 ||
+                        paths.iter().any(|vertices: &Vec<Vec2>|
+                        vertices.len() < 3 ||
+                        vertices.iter().any(|v| !v.is_finite())) {
                         return Err(NativeSnapshotError::InvalidObstacle(
                             obstacle.entity_id,
                         ));
@@ -6442,7 +6454,7 @@ impl NativePhysicalScene {
                     NativeAuthoredEntity::PolygonObstacle {
                         entity_id: obstacle.entity_id,
                         pose: Some(pose),
-                        live_vertices: Some(vertices),
+                        live_paths: Some(paths),
                         kills_ships_on_contact: obstacle.kills_ships_on_contact,
                     }
                 },

@@ -4645,8 +4645,15 @@ impl CombatWorld {
         &mut self, catalog: &PolygonObstacleCatalog,
         entity_id: i64, pose: Pose, vertices: Vec<Vec2>,
     ) -> Result<(), CombatWorldError> {
-        let (obstacle, body) = catalog.prepare_spawn_live_polygon(
-            entity_id, pose, vertices,
+        self.spawn_authored_polygon_obstacle_paths(catalog, entity_id, pose, vec![vertices])
+    }
+
+    pub fn spawn_authored_polygon_obstacle_paths(
+        &mut self, catalog: &PolygonObstacleCatalog,
+        entity_id: i64, pose: Pose, paths: Vec<Vec<Vec2>>,
+    ) -> Result<(), CombatWorldError> {
+        let (obstacle, body) = catalog.prepare_spawn_live_paths(
+            entity_id, pose, paths,
         ).map_err(|_| CombatWorldError::InvalidObstacle)?;
         self.add_obstacle(obstacle, body)
     }

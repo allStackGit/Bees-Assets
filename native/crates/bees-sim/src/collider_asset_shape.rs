@@ -10,7 +10,10 @@ use crate::physics::ShipShape;
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub(crate) enum RawShape {
-    Polygon { vertices: Vec<[f32; 2]> },
+    Polygon {
+        #[serde(default)] vertices: Vec<[f32; 2]>,
+        #[serde(default)] paths: Vec<Vec<[f32; 2]>>,
+    },
     Circle { offset: [f32; 2], radius: f32 },
     Box { offset: [f32; 2], half_extents: [f32; 2] },
 }
@@ -18,15 +21,20 @@ pub(crate) enum RawShape {
 impl RawShape {
     pub(crate) fn into_shape(self) -> Option<ShipShape> {
         match self {
-            Self::Polygon { vertices } => {
-                if vertices.len() < 3 ||
-                    vertices.iter().flatten().any(|value| !value.is_finite())
-                {
+            Self::Polygon { vertices, paths } => {
+                let paths = if paths.is_empty() { vec![vertices] } else { paths };
+                if paths.is_empty() || paths.iter().any(|path| path.len() < 3 ||
+                    path.iter().flatten().any(|value| !value.is_finite())) {
                     return None;
                 }
-                let hull: Vec<Vec2> = vertices.into_iter()
-                    .map(|xy| Vec2::new(xy[0], xy[1])).collect();
-                Some(ShipShape::Polygon(Arc::from(hull.into_boxed_slice())))
+                let mut paths = paths.into_iter().map(|path| path.into_iter()
+                    .map(|xy| Vec2::new(xy[0], xy[1])).collect::<Vec<_>>()).collect::<Vec<_>>();
+                if paths.len() == 1 {
+                    Some(ShipShape::Polygon(Arc::from(paths.pop().unwrap().into_boxed_slice())))
+                } else {
+                    Some(ShipShape::CompoundPolygon(Arc::from(paths.into_iter().map(|path|
+                        Arc::from(path.into_boxed_slice())).collect::<Vec<_>>().into_boxed_slice())))
+                }
             }
             Self::Circle { offset, radius } => {
                 if !radius.is_finite() || radius < 0.0 ||

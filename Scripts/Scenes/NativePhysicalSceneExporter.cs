@@ -213,6 +213,13 @@ internal static class NativePhysicalSceneExporter
         public Vector2 position, velocity;
         public float rotation_degrees, angular_velocity_degrees;
         public List<Vector2> collider_vertices = new List<Vector2>();
+        public List<SourceColliderPath> collider_paths = new List<SourceColliderPath>();
+    }
+
+    [Serializable]
+    private sealed class SourceColliderPath
+    {
+        public List<Vector2> vertices = new List<Vector2>();
     }
 
     [Serializable]
@@ -1204,18 +1211,25 @@ internal static class NativePhysicalSceneExporter
         else if (prefab.name == "Polygon Obstacle")
         {
             if (!(obstacle.Collider is PolygonCollider2D polygon) ||
-                polygon.pathCount != 1)
+                polygon.pathCount < 1)
             {
                 throw new InvalidOperationException(
-                    "Only a single actual primary PolygonCollider2D path " +
-                    "can be imported: " + obstacle.name);
+                    "An actual primary PolygonCollider2D path is required: " +
+                    obstacle.name);
             }
             entity.kind = "polygon";
-            Vector2[] points = polygon.GetPath(0);
-            for (int i = 0; i < points.Length; i++)
-                points[i] += polygon.offset;
-            ExportColliderVertices(map, polygon, entity.position,
-                entity.rotation_degrees, points, entity.collider_vertices);
+            for (int path = 0; path < polygon.pathCount; path++)
+            {
+                Vector2[] points = polygon.GetPath(path);
+                for (int i = 0; i < points.Length; i++)
+                    points[i] += polygon.offset;
+                var exported = new SourceColliderPath();
+                ExportColliderVertices(map, polygon, entity.position,
+                    entity.rotation_degrees, points, exported.vertices);
+                entity.collider_paths.Add(exported);
+                if (path == 0)
+                    entity.collider_vertices.AddRange(exported.vertices);
+            }
         }
         else if (obstacle is StaticObstacle || obstacle is MapBorder)
         {
