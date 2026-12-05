@@ -7966,6 +7966,8 @@ fn authored_menu_fleet(
     let mut common_destinations = HashMap::<i32, HashSet<i64>>::new();
     let mut common_templates = HashMap::<i32, HashSet<i64>>::new();
     let mut common_tactics = HashMap::<i32, HashSet<i64>>::new();
+    let mut scene_cache = HashMap::<PathBuf, NativePhysicalScene>::new();
+    let mut failed_scene_paths = HashSet::<PathBuf>::new();
     #[cfg(feature = "client")]
     let mut tactic_defaults = BTreeMap::new();
     let upcoming_sides = catalog.battles.iter().filter_map(|entry|
@@ -7986,7 +7988,14 @@ fn authored_menu_fleet(
             // Keep this read-only probe on the same source scene and
             // installer used by campaign preflight and actual gameplay.
             if let Ok(path) = resolve(root, config).canonicalize() {
-                if let Ok(mut scene) = load_native_fleet_edit_scene(&path) {
+                if !scene_cache.contains_key(&path) && !failed_scene_paths.contains(&path) {
+                    match load_native_fleet_edit_scene(&path) {
+                        Ok(scene) => { scene_cache.insert(path.clone(), scene); }
+                        Err(_) => { failed_scene_paths.insert(path.clone()); }
+                    }
+                }
+                if let Some(cached) = scene_cache.get(&path) {
+                    let mut scene = cached.clone();
                     if scene.install_created_squads(side, &created).is_ok() {
                         for shop in catalog.buildable_ships.iter().filter(|shop|
                             shop.player_side == side && shop.purchasable
