@@ -3033,15 +3033,15 @@ fn source_numbered_squads(state: &Value) -> Vec<(u64, i64)> {
     numbered
 }
 
-/// Unity numbered shortcuts wrap against the authored original side count,
-/// rather than renumbering after squad casualties.
+/// Unity numbered shortcuts wrap against the authored original side count
+/// when exported. Older snapshots without it target their exact squad number.
 fn numbered_squad(state: &Value, key: u64) -> Option<i64> {
     let first=state["squads"].as_array()?.iter()
         .find(|s| s["owned"]==true && s["source_number"].as_u64().is_some())?;
-    let count=first["original_squad_count"].as_u64()?;
-    if count==0 {return None;}
+    let count=first["original_squad_count"].as_u64();
+    if count==Some(0) {return None;}
     let input=if key==0 {10} else {key};
-    let target=(input-1)%count+1;
+    let target=count.map_or(input,|count|(input-1)%count+1);
     source_numbered_squads(state).into_iter()
         .find(|&(number,_)|number==target).map(|(_,id)|id)
 }

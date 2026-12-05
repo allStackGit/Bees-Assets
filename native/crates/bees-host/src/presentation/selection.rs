@@ -162,9 +162,10 @@ impl NativeSquadSelection {
         }
     }
 
-    /// Source LevelInputManager.SelectSquadByNumber: 0 is 10, then
-    /// wraps against the ORIGINAL side count even after casualties.
-    /// Do not silently remap a dead numbered squad to a survivor.
+    /// Source SelectSquadByNumber: 0 is 10, then wraps against the ORIGINAL
+    /// side count even after casualties when that count was exported. Older
+    /// snapshots still retain exact SquadNumber shortcuts without guessing
+    /// the missing wrap count. Never remap a dead number to a survivor.
     /// Mixed user-controlled sides require an existing selected side,
     /// otherwise the intended player's faction is ambiguous.
     pub fn select_source_number(
@@ -189,10 +190,10 @@ impl NativeSquadSelection {
         let count = view.roster.source_order().iter()
             .filter_map(|owner| view.roster.get(*owner))
             .find(|squad| squad.side == side && squad.source_hotkey_number.is_some())?
-            .original_squad_count?;
-        if count == 0 { return None; }
+            .original_squad_count;
+        if count == Some(0) { return None; }
         let input = if key == 0 { 10 } else { key };
-        let target = (input - 1) % count + 1;
+        let target = count.map_or(input, |count| (input - 1) % count + 1);
         let owner = view.roster.source_order().iter().copied().find(|&owner|
             view.roster.get(owner).is_some_and(|squad|
                 squad.side == side && squad.source_hotkey_number == Some(target)

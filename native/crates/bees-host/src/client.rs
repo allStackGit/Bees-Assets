@@ -2200,9 +2200,10 @@ impl NativeClient {
             self.last_left_press = None;
             self.double_left_press = false;
         }
-        // Schema-29 snapshots carry Unity's exact numbered squads and
-        // original per-side count. Legacy exports retain PgUp/PgDn cycling
-        // but do not guess 1-0 hotkey assignments from live roster order.
+        // Schema-29 snapshots preserve Unity's exact numbered squads and
+        // original per-side wrap count. Older exports can still use their
+        // explicit SquadNumber values; cycling remains available when the
+        // source export omitted those numbers.
         if accepts_orders && pointer_active && self.held_fire_target.is_none() {
             let selected = self.controls.battle_keys_pressed(&self.window).into_iter()
                 .find_map(|key| self.controls.squad_number_for_key(key))

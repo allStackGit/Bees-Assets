@@ -6664,7 +6664,22 @@ impl NativePhysicalScene {
                         return Err(NativeSnapshotError::InvalidSquad(squad.item_id));
                     }
                     ((!minion).then_some(number), Some(counts[side]))
-                } else { (None, None) };
+                } else {
+                    // Older Unity snapshots carried each Squad.SquadNumber
+                    // before the exporter added OriginalSquadCounts. Keep
+                    // exact shortcuts when that identity is explicit; the
+                    // client can select it directly without guessing a wrap.
+                    let number = squad.squad_number
+                        .and_then(|number| u32::try_from(number).ok())
+                        .filter(|&number| (1..=10).contains(&number));
+                    let numbered = squad.is_minion_squad == Some(false);
+                    if numbered && number.is_some_and(|number|
+                        !used_numbers.insert((squad.side, number)))
+                    {
+                        return Err(NativeSnapshotError::InvalidSquad(squad.item_id));
+                    }
+                    (numbered.then_some(number).flatten(), None)
+                };
             for &ship_id in &squad.member_ids {
                 if live_ships.get(&ship_id) != Some(&squad.side) {
                     return Err(NativeSnapshotError::InvalidSquad(squad.item_id));

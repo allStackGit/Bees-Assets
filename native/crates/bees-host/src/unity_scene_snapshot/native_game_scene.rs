@@ -1499,7 +1499,10 @@ impl NativePhysicalScene {
                 !matches!(squad.side, side if side == raw.bee_side || side == raw.human_side) ||
                 squad.members.is_empty() || squad.members.len() > 1024 ||
                 !(1..=40).contains(&squad.shooting_strategy_id) ||
-                squad.hotkey_number.is_some() != squad.original_squad_count.is_some() ||
+                squad.hotkey_number.is_some_and(|number| number == 0 ||
+                    squad.original_squad_count.is_some_and(|count| number > count)) ||
+                squad.original_squad_count.is_some_and(|count| count == 0 &&
+                    squad.hotkey_number.is_some()) ||
                 squad.matching_speed.is_some_and(|value| !value.is_finite() || value < 0.0) ||
                 squad.members.iter().any(|id|
                     !assigned_set.insert(*id) || ship_sides.get(id) != Some(&squad.side) ||
