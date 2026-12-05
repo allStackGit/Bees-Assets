@@ -32,6 +32,10 @@ pub(super) struct InAndOutRun {
 }
 
 impl InAndOutRun {
+    pub(super) fn valid_recovery(&self) -> bool {
+        self.formation.valid() && self.return_point.is_finite()
+    }
+
     pub(super) fn start(
         world: &CombatWorld,
         random: &mut RandomStream,

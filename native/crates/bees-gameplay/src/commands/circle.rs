@@ -147,6 +147,12 @@ pub(super) struct CircleRun {
 }
 
 impl CircleRun {
+    pub(super) fn valid_recovery(&self) -> bool {
+        self.formation.valid() && self.last_destination.is_finite() &&
+            self.ideal_distance.is_none_or(|distance|
+                distance.is_finite() && distance >= 0.0)
+    }
+
     pub(super) fn start(
         world: &CombatWorld,
         squad: NativeSquadOrder<'_>,

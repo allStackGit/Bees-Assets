@@ -365,6 +365,10 @@ pub struct NativeBombingRun {
 }
 
 impl NativeBombingRun {
+    pub(super) fn valid_recovery(&self) -> bool {
+        self.formation.valid()
+    }
+
     /// Source Execute assigns all live bombs before installing its
     /// two-second immediate recurring command timer. Caller owns both
     /// ScaledTimer and the normal HiveMind timeout/outcome settlement.

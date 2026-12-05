@@ -100,6 +100,11 @@ pub(super) struct SwipeRun {
 }
 
 impl SwipeRun {
+    pub(super) fn valid_recovery(&self, expected: LocalCommandKind) -> bool {
+        self.kind == expected && self.formation.valid() &&
+            self.swipe_destination.is_finite()
+    }
+
     pub(super) fn start(
         world: &CombatWorld,
         squad: NativeSquadOrder<'_>,

@@ -143,6 +143,10 @@ pub(super) struct AggressiveRun {
 }
 
 impl AggressiveRun {
+    pub(super) fn valid_recovery(&self) -> bool {
+        self.formation.valid()
+    }
+
     pub(super) fn start(
         world: &CombatWorld,
         squad: NativeSquadOrder<'_>,

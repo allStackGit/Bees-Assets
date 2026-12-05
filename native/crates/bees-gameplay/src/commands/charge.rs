@@ -42,6 +42,10 @@ pub struct NativeChargeRun {
 }
 
 impl NativeChargeRun {
+    pub(super) fn valid_recovery(&self) -> bool {
+        self.formation.valid()
+    }
+
     pub fn start(
         world: &mut CombatWorld,
         roster: &NativeSquadRoster,
