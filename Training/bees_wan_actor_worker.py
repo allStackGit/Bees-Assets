@@ -3763,10 +3763,11 @@ class ActorSession:
             curriculum = curriculum_from_options(options)
             factory = _hybrid_environment_factory(factory, hybrid_ratio, bool(curriculum and any(
                 "self_play" in stage for stage in curriculum["stages"])))
-        if (os.name == "posix" and (
-                (self._local_inference is not None and os.environ.get("BEES_LOCAL_TRAJECTORY_UPLOAD") == "1")
-                or (os.environ.get("BEES_HUB_REMOTE_LEASE") == "1"
-                    and self.session.get("external_trajectory_buffers") is True))):
+        if ((os.name == "posix" and self._local_inference is not None
+                and os.environ.get("BEES_LOCAL_TRAJECTORY_UPLOAD") == "1")
+                or (os.name in ("posix", "nt")
+                    and os.environ.get("BEES_HUB_REMOTE_LEASE") == "1"
+                    and self.session.get("external_trajectory_buffers") is True)):
             from bees_lightweight_unity_communicator import create_manager
             self.manager = create_manager(factory, options, self.env_count,
                                           WORKER_TIMER_SAMPLE_STEPS)
