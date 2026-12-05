@@ -1040,6 +1040,13 @@ internal static class NativePhysicalSceneExporter
             bool isStrikerBomb = projectileType == 12 && projectile is StrikerBomb;
             bool isExplosion = projectileType >= 13 && projectileType <= 15 &&
                 projectile is RocketExplosion;
+            // Unity stops accepting delayed TSV for an outcome as soon as
+            // StoreCommands removes it from this index. Preserve attribution
+            // only while the source still owns a mutable StoredCommand; the
+            // native scene importer intentionally has no server outcome ledger.
+            long projectileOutcomeId = projectile.CommandOutcomeId;
+            bool hasPendingOutcome = projectileOutcomeId > 0 &&
+                level.State.OutcomeIdToPastCommandIndex.ContainsKey(projectileOutcomeId);
             if (!(projectileType == 1 || projectileType == 2 ||
                   projectileType == 3 || projectileType == 4 ||
                   projectileType == 5 || projectileType == 6 || projectileType == 7 ||
@@ -1055,7 +1062,7 @@ internal static class NativePhysicalSceneExporter
                 (isExplosion && (projectile.HasBody || !projectile.HasCollider ||
                     projectile.Body != null || projectile.Collider == null)) ||
                 (projectileType >= 13 && projectileType <= 15 && !isExplosion) ||
-                projectile.CommandOutcomeId != 0 || projectile.Shooter == null ||
+                projectileOutcomeId < 0 || hasPendingOutcome || projectile.Shooter == null ||
                 (projectileType == 4 && !(projectile is PowerShot)) ||
                 (projectileType == 5 && !(projectile is Rocket)) ||
                 (projectileType == 8 && (!(projectile is LaserBeam) ||
@@ -1070,6 +1077,10 @@ internal static class NativePhysicalSceneExporter
                     "Cannot export an active projectile without its supported lifecycle state: " +
                     projectile.Id);
             }
+            // An outcome absent from the source credit index has already
+            // been submitted (or otherwise closed) and cannot receive more
+            // source TSV. Do not carry a dead identity into the native scene.
+            if (projectileOutcomeId > 0) projectileOutcomeId = 0;
             Vector2 position = isStrikerBomb
                 ? (Vector2)level.Map.Transform.InverseTransformPoint(projectile.Transform.position)
                 : projectile.GetPosition();
@@ -1101,7 +1112,7 @@ internal static class NativePhysicalSceneExporter
                 target_id = projectile.Target != null && !projectile.Target.IsDead
                     ? projectile.Target.Id : 0,
                 root_shot_id = projectile.RlRootProjectileId,
-                command_outcome_id = projectile.CommandOutcomeId,
+                command_outcome_id = projectileOutcomeId,
                 weapon_slot = -1,
             };
             if (projectile.Weapon != null)
