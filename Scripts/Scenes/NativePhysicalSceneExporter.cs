@@ -503,7 +503,7 @@ internal static class NativePhysicalSceneExporter
             fixed_dt_seconds = level.Stage.FixedDeltaTime,
             time_scale = level.Stage.TimeScale,
             stage_name = level.Stage.gameObject.name,
-            music_location = level.MapData != null
+            music_location = level.Stage.PlayMusic && level.MapData != null
                 ? level.MapData.Location.ToString().ToLowerInvariant() : null,
             // Map.Name is assigned from the actual selected prefab's
             // authored catalog name by Map.Create, not inferred from
