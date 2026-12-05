@@ -6080,8 +6080,29 @@ def _poca_publish_graph_gradients(gradients):
     Adam, and intervening eager minibatches must not mutate or take
     ownership of the storage used by the next replay.
     """
-    for parameter, grad in gradients:
-        parameter.grad = None if grad is None else grad.detach().clone()
+    from mlagents.torch_utils import torch
+
+    # autograd.grad returns the raw derivative, which may have a different
+    # dense stride order from the parameter. AccumulateGrad normally enforces
+    # the parameter's gradient layout contract; clone() preserves the source
+    # order instead. Fused Adam requires matching parameter/gradient/moment
+    # layouts. Copy into parameter-shaped storage, not derivative-shaped
+    # storage, while keeping graph-private outputs completely independent.
+    with torch.no_grad():
+        for parameter, grad in gradients:
+            if grad is None:
+                parameter.grad = None
+                continue
+            if (grad.shape != parameter.shape or grad.dtype != parameter.dtype
+                    or grad.device != parameter.device or grad.layout != parameter.layout):
+                raise RuntimeError(
+                    "Captured PPO gradient does not match parameter: "
+                    f"gradient={grad.shape}/{grad.dtype}/{grad.device}/{grad.layout}, "
+                    f"parameter={parameter.shape}/{parameter.dtype}/{parameter.device}/{parameter.layout}"
+                )
+            owned = torch.empty_like(parameter, memory_format=torch.preserve_format)
+            owned.copy_(grad)
+            parameter.grad = owned
 
 
 def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, execute, *, allow_capture=True):
