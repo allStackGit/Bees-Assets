@@ -40,7 +40,7 @@ def learner_kernel_requests():
     return {key: "1" for key in LEARNER_KERNEL_FLAGS if os.environ.get(key) == "1"}
 
 
-def capture(root, job, options, count):
+def capture(root, job, options, count, *, inference_sample=None):
     from mlagents_envs.environment import UnityEnvironment
     from mlagents_envs.side_channel.engine_configuration_channel import EngineConfigurationChannel
     from mlagents.trainers.action_info import ActionInfo
@@ -90,6 +90,8 @@ def capture(root, job, options, count):
             for name, policy in policies.items():
                 decisions, terminals = env.get_steps(name)
                 if name == selected:
+                    if inference_sample is not None and len(decisions) and not inference_sample:
+                        inference_sample.append(copy.deepcopy(decisions))
                     processor.add_experiences(decisions, terminals, 0, previous)
                 action = policy.get_action(decisions, 0)
                 if len(decisions):
@@ -236,7 +238,8 @@ def transport(options, behavior, spec, policy, records, clients, repeats):
         broker.close()
 
 
-def ppo(root, options, behavior, spec, policy, records, *, updates=1, snapshot=None):
+def ppo(root, options, behavior, spec, policy, records, *, updates=1, snapshot=None,
+        numerical=False, after_update=None):
     """Run full frozen-config updates on private, disposable weights."""
     from mlagents.trainers.poca.trainer import POCATrainer
     from mlagents.trainers.behavior_id_utils import BehaviorIdentifiers
@@ -246,6 +249,7 @@ def ppo(root, options, behavior, spec, policy, records, *, updates=1, snapshot=N
         _process_poca_trajectory_batch, POCA_TRAJECTORY_BATCH_MAX_EXPERIENCES)
 
     configure_poca_learner_optimizations(
+        sync_cleanup=numerical,
         cuda_graphs=os.environ.get("BEES_LEARNER_CUDA_GRAPHS") == "1",
     )
     install_value_estimate_key_fix()
@@ -269,8 +273,32 @@ def ppo(root, options, behavior, spec, policy, records, *, updates=1, snapshot=N
                                  ("critic", trainer.optimizer.critic))
         }
 
+    def adam_state():
+        return {
+            key: {name:(value.detach().cpu().clone() if torch.is_tensor(value) else value)
+                  for name,value in state.items()}
+            for key,state in trainer.optimizer.optimizer.state_dict()["state"].items()
+        }
+
     if snapshot is not None:
         snapshot["initial"] = parameter_state()
+    gradient_samples = []
+    if numerical:
+        # The native fused Adam step is eager even with a captured backward.
+        # Sample the first two actual reduced gradients, without changing
+        # the backward, optimizer or RNG. Never copy to host during capture.
+        def sample_gradient(adam, args, kwargs):
+            if len(gradient_samples) >= 2 or torch.cuda.is_current_stream_capturing():
+                return
+            gradient_samples.append({
+                role: {name: parameter.grad.detach().cpu().clone()
+                       for name, parameter in module.named_parameters()
+                       if parameter.requires_grad and parameter.grad is not None}
+                for role, module in (("actor", trainer.optimizer.policy.actor),
+                                     ("critic", trainer.optimizer.critic))
+            })
+        trainer.optimizer.optimizer.register_step_pre_hook(sample_gradient)
+        snapshot["updates"] = []
     target = settings.hyperparameters.buffer_size
     distinct = sum(len(record.steps) for record in records)
     if not distinct:
@@ -317,6 +345,28 @@ def ppo(root, options, behavior, spec, policy, records, *, updates=1, snapshot=N
         })
         if trainer.update_buffer.num_experiences:
             raise RuntimeError("Disposable PPO update did not consume its buffer.")
+        if numerical:
+            from bees_hub_live_metrics import ROOT_ENV
+            sample = json.loads((Path(os.environ[ROOT_ENV])/"ppo-live.json").read_text())
+            expected = {"Losses/Policy Loss", "Losses/Value Loss", "Losses/Baseline Loss",
+                        "Policy/Entropy", *("Policy/Entropy/"+group for group in
+                        ("movement","aiming","firing","special_abilities","communication"))}
+            stats = sample["learning_stats"]
+            if sample["updates"] != update+1 or set(stats) != expected:
+                raise RuntimeError("Incomplete PPO learning telemetry: "+str(sorted(expected-set(stats))))
+            measured[-1].update(learning_stats=stats,
+                                secondary_minibatches=sample.get("secondary_minibatches",0),
+                                secondary_rows=sample.get("secondary_rows",0))
+            snapshot["updates"].append({"initial":snapshot["initial"],
+                                        "final":parameter_state(), "adam":adam_state()})
+            print(json.dumps({"component":"numerical_update","update":update+1,
+                              **measured[-1]},allow_nan=False),flush=True)
+            if after_update is not None:
+                after_update(trainer.optimizer.policy, update+1)
+    if numerical:
+        if len(gradient_samples)!=2:
+            raise RuntimeError("Qualification did not sample two actual optimizer gradients.")
+        snapshot["gradients"] = gradient_samples
     if not all(torch.isfinite(value).all().item() for module in (
                    trainer.optimizer.policy.actor, trainer.optimizer.critic)
                for value in module.state_dict().values() if torch.is_tensor(value)):
@@ -346,7 +396,8 @@ def ppo(root, options, behavior, spec, policy, records, *, updates=1, snapshot=N
             "temporary_comparison_state":snapshot is not None}
 
 
-def _learner_comparison_worker(fixture, destination, selector, requests, updates):
+def _learner_comparison_worker(fixture, destination, selector, requests, updates,
+                               numerical=None):
     """Fresh process: import-time kernel flags cannot leak between modes."""
     import pickle
     import random
@@ -359,12 +410,14 @@ def _learner_comparison_worker(fixture, destination, selector, requests, updates
         os.environ.update(selector)
     # The fixture is generated by this tool in its private scratch directory.
     # Never load a user-supplied pickle or modify a source checkpoint.
-    options, behavior, spec, weights, records = pickle.loads(Path(fixture).read_bytes())
+    fixture_data = pickle.loads(Path(fixture).read_bytes())
+    options, behavior, spec, weights, records = fixture_data[:5]
     import numpy as np
     from bees_wan_actor_worker import _build_template_policy
     from mlagents.plugins.trainer_type import register_trainer_plugins
     register_trainer_plugins()
-    torch = configure_torch(options, "cuda")
+    torch = configure_torch(options, "cuda",gpu_count=2 if numerical and numerical["dual"] else 1)
+    torch.cuda.set_device(0)
     random.seed(42)
     np.random.seed(42)
     torch.manual_seed(42)
@@ -378,9 +431,104 @@ def _learner_comparison_worker(fixture, destination, selector, requests, updates
     work.mkdir(mode=0o700)
     os.environ["BEES_TRAINING_LOG_DIR"] = str(work)
     state = {}
-    metrics = ppo(work, options, behavior, spec, policy, records,
-                  updates=updates, snapshot=state)
+    if numerical:
+        settings = options.behaviors[behavior.split("?")[0]].hyperparameters
+        settings.buffer_size = min(settings.buffer_size,
+                                   settings.batch_size*numerical["buffer_minibatches"])
+        # The real publisher writes only to this private qualification UUID.
+        from bees_hub_live_metrics import ROOT_ENV, JOB_ENV
+        job_id = str(uuid.uuid4())
+        telemetry = work/job_id
+        telemetry.mkdir(mode=0o700)
+        os.environ.update({ROOT_ENV:str(telemetry), JOB_ENV:job_id})
+        with qualification_inference(work, telemetry, job_id, options, behavior,
+                                     spec, fixture_data[5], policy, numerical) as check:
+            metrics = ppo(work, options, behavior, spec, policy, records,
+                          updates=updates, snapshot=state, numerical=True,
+                          after_update=check)
+    else:
+        metrics = ppo(work, options, behavior, spec, policy, records,
+                      updates=updates, snapshot=state)
     torch.save({"state":state, "metrics":metrics}, output)
+
+
+from contextlib import contextmanager
+
+
+@contextmanager
+def qualification_inference(work, telemetry, job_id, options, behavior, spec,
+                            sample, policy, numerical):
+    """Real shared inference owner; publish successive disposable policy cohorts.
+
+    The dual mode uses its measured memory heartbeat and the production
+    secondary-device lease. No fake memory admission or live Hub paths.
+    """
+    import pickle
+    import numpy as np
+    from mlagents.torch_utils import torch
+    from mlagents.trainers.behavior_id_utils import get_global_agent_id
+    from bees_wan_actor_worker import LocalInferenceClient
+    from bees_inference_qualification import resized_sample, compare_outputs
+
+    with tempfile.TemporaryDirectory(prefix="bees-q-owner-",dir="/tmp") as temporary:
+        directory = Path(temporary)
+        (directory/"key").write_bytes(secrets.token_bytes(32))
+        (directory/"key").chmod(0o600)
+        env = os.environ.copy()
+        env.pop("CUDA_VISIBLE_DEVICES",None)
+        env.update(numerical["owner_selector"])
+        env.update({"BEES_HUB_WAN_JOB_ID":job_id,
+                    "BEES_LOCAL_INFERENCE_METRICS_PATH":str(telemetry/"inference-live.json"),
+                    "PYTHONFAULTHANDLER":"1"})
+        if numerical["dual"]:
+            lock = str(work/"secondary-gpu")
+            route = work/"secondary-share"
+            route.write_text("50\n",encoding="ascii")
+            os.environ.update({"BEES_SECONDARY_LEARNER_GPU_LOCK":lock,
+                               "BEES_SECONDARY_LEARNER_SHARE":str(route)})
+            env["BEES_PRIMARY_INFERENCE_GPU_LOCK"] = lock
+        owner = subprocess.Popen([sys.executable,"-B",str(Path(__file__).with_name(
+            "bees_wan_actor_worker.py")),"--local-inference-owner",str(directory)],env=env)
+        client = None
+        try:
+            deadline = time.monotonic()+90
+            while not (directory/"ready").exists():
+                if owner.poll() is not None or time.monotonic()>=deadline:
+                    raise RuntimeError(f"Qualification inference startup failed: {owner.poll()}")
+                time.sleep(0.1)
+            client = LocalInferenceClient(directory)
+            def check(updated, version):
+                weights = {name:value.detach().cpu().clone() if torch.is_tensor(value) else value
+                           for name,value in updated.get_weights().items()}
+                key = (job_id,behavior,version,hashlib.sha256(pickle.dumps(weights,protocol=5)).hexdigest())
+                if client.request("register",key,spec,copy.deepcopy(options),42,
+                                  {"weights":weights,"step":updated.get_current_step()}) is not True:
+                    raise RuntimeError("Inference owner did not install qualification policy.")
+                for count in (1,8,64):
+                    steps = resized_sample(sample,count)
+                    ids = [get_global_agent_id(0,int(agent)) for agent in steps.agent_id]
+                    for _ in range(4):
+                        result = client.request("infer",key,steps,ids)
+                        compare_outputs([result],[result],False)
+                stats = client.request("stats")
+                print(json.dumps({"component":"qualification_inference","version":version,
+                                  "requests":stats["requests"],"policy_loads":stats["policy_loads"],
+                                  "model_reuses":stats["model_reuses"]},allow_nan=False),flush=True)
+            check(policy,0)
+            yield check
+        finally:
+            if client is not None:
+                client.close()
+            status = owner.poll()
+            if status is None:
+                owner.terminate()
+                try:
+                    owner.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    owner.kill()
+                    owner.wait()
+            else:
+                print(f"[Bees numerical qualification] inference owner exited {status}",flush=True)
 
 
 def _compare_parameter_updates(reference, candidate):
@@ -523,6 +671,119 @@ def compare_learner_kernels(root, job, options, behavior, spec, policy, records,
             report["within_tolerance"] is not True for report in reports):
         raise RuntimeError("Candidate exceeded the requested parameter-update divergence bound.")
     return reports
+
+
+def compare_numerical_modes(root, job, options, behavior, spec, policy, records,
+                            sample, updates, buffer_minibatches, tolerance):
+    """Run the actual PPO path in fresh processes, with isolated mode flags."""
+    import multiprocessing as mp
+    import pickle
+    from mlagents.torch_utils import torch
+
+    selectors = gpu_selectors(job)
+    if len(selectors)!=2:
+        raise RuntimeError("Numerical lifecycle qualification requires both leased GPUs.")
+    dual_selector = {"HIP_VISIBLE_DEVICES":",".join(
+        selector["HIP_VISIBLE_DEVICES"] for selector in selectors)}
+    fixture = root/"numerical-fixture.pickle"
+    weights = {name:value.detach().cpu().clone() if torch.is_tensor(value) else value
+               for name,value in policy.get_weights().items()}
+    fixture.write_bytes(pickle.dumps((options,behavior,spec,weights,records,sample),protocol=5))
+    fixture.chmod(0o600)
+    all_flags = dict.fromkeys(LEARNER_KERNEL_FLAGS,"1")
+    modes = [("reference",{},False,0)]
+    modes.extend((flag.removeprefix("BEES_").lower(),{flag:"1"},False,0)
+                 for flag in LEARNER_KERNEL_FLAGS)
+    modes.extend([("dual_fp32",{},True,0),("combined_gpu0",all_flags,False,0),
+                  ("combined_gpu1",all_flags,False,1),("combined_dual",all_flags,True,0)])
+    context = mp.get_context("spawn")
+    reference = None
+    failures = []
+    inconclusive = []
+    for label,flags,dual,index in modes:
+        destination = root/(label+".pt")
+        selector = dual_selector if dual else selectors[index]
+        numerical = {"dual":dual,"owner_selector":selectors[1-index],
+                     "buffer_minibatches":buffer_minibatches}
+        print(json.dumps({"component":"numerical_mode_start","mode":label,
+                          "flags":flags,"dual":dual},allow_nan=False),flush=True)
+        process = context.Process(target=_learner_comparison_worker,args=(
+            str(fixture),str(destination),selector,flags,updates,numerical))
+        process.start()
+        try:
+            process.join(1800)
+        finally:
+            if process.is_alive():
+                process.terminate()
+                process.join(10)
+                if process.is_alive():
+                    process.kill()
+                    process.join()
+        if process.exitcode!=0 or not destination.is_file():
+            failures.append(label)
+            print(json.dumps({"component":"numerical_mode_failed","mode":label,
+                              "returncode":process.exitcode}),flush=True)
+            if label=="reference":
+                break
+            continue
+        candidate = torch.load(destination,map_location="cpu",weights_only=True)
+        destination.unlink()
+        if label=="reference":
+            reference = candidate
+        state = candidate["state"]
+        metrics = candidate["metrics"]
+        checks = []
+        for ref, alt in zip(reference["state"]["updates"],state["updates"]):
+            checks.append(_compare_parameter_updates(ref,alt))
+        gradients = []
+        for ref,alt in zip(reference["state"]["gradients"],state["gradients"]):
+            check = {}
+            for role in ("actor","critic"):
+                if ref[role].keys()!=alt[role].keys() or not ref[role]:
+                    raise RuntimeError("Qualification gradient participation differs: "+role)
+                mass = delta = 0.0
+                for name,g in ref[role].items():
+                    a,b = g.double(),alt[role][name].double()
+                    if not torch.isfinite(a).all() or not torch.isfinite(b).all():
+                        raise RuntimeError("Nonfinite qualification gradient: "+role+"."+name)
+                    mass += float(a.square().sum())
+                    delta += float((b-a).square().sum())
+                check[role] = {"relative_l2":(delta/mass)**0.5 if mass else (0.0 if not delta else None)}
+            gradients.append(check)
+        dispatches = metrics["kernel_python_dispatches"]
+        def used(*names):
+            return any(count>0 and key.split(":")[0] in names for key,count in dispatches.items())
+        rows = metrics["update_measurements"]
+        observed = {
+            "BEES_LEARNER_FUSED_LOSSES":used("fused_policy") and used("fused_value")
+                and used("fused_categorical") and used("fused_gaussian","fused_mixed_continuous"),
+            "BEES_PACKED_ATTENTION_TRITON":used("packed_attention","paired_packed_attention",
+                "fused_dense_attention","fixed_masked_pool"),
+            "BEES_LEARNER_BF16":used("bf16_linear","bf16_batched_linear","bf16_mlp",
+                "bf16_fused_small_mlp","bf16_fused_grouped_mlp","bf16_split_weight_gradient"),
+            "BEES_LEARNER_SDPA":used("sdpa_api"),
+            "BEES_LEARNER_CUDA_GRAPHS":any(
+                row.get("dual_graph_replays" if dual else "graph_full_replays",0)>0 for row in rows),
+        }
+        missing = [flag for flag in flags if not observed[flag]]
+        if dual and not any(row["secondary_minibatches"]>0 for row in rows):
+            missing.append("dual_gpu_minibatches")
+        if missing:
+            inconclusive.append(label)
+        errors = [check[role]["relative_update_error"] for check in checks for role in ("actor","critic")]
+        errors.extend(check[role]["relative_l2"] for check in gradients for role in ("actor","critic"))
+        if tolerance is not None and any(value is None or value>tolerance for value in errors):
+            failures.append(label)
+        print(json.dumps({"component":"numerical_mode_result","mode":label,
+                          "parameter_and_adam_comparison_by_update":checks,
+                          "first_two_gradient_comparisons":gradients,
+                          "metrics":metrics,"missing_execution_modes":missing,
+                          "max_relative_error_bound":tolerance},allow_nan=False),flush=True)
+    print(json.dumps({"component":"numerical_qualification_summary","failed":failures,
+                      "inconclusive":inconclusive,"scope":"disposable repeated trajectory fixture"}),
+          flush=True)
+    if failures or inconclusive:
+        raise RuntimeError("Numerical qualification failed or left execution modes unexercised.")
 
 
 def gpu_selectors(job):
@@ -1476,6 +1737,10 @@ def main():
                         help="Run the actual adaptive supervisor in a disposable local lineage for this many seconds after the first completed PPO update.")
     parser.add_argument("--compare-learner-kernels", action="store_true",
                         help="Compare the requested kernel modes against FP32 eager on identical disposable trajectory fixtures, on each leased GPU.")
+    parser.add_argument("--numerical-qualification", action="store_true",
+                        help="Isolate each native acceleration, compare repeated PPO updates and run updated policies through real shared inference.")
+    parser.add_argument("--comparison-buffer-minibatches",type=int,default=8,
+                        help="Cap disposable numerical PPO buffer at this many original-size minibatches.")
     parser.add_argument("--comparison-updates", type=int, default=3)
     parser.add_argument("--max-relative-update-error", type=float,
                         help="Optional explicit actor/critic relative parameter-update divergence bound for the kernel comparison.")
@@ -1486,8 +1751,14 @@ def main():
             args.adaptive_seconds or args.live_populations or args.disposable_ppo
             or not 2<=args.comparison_updates<=8 or not learner_kernel_requests()):
         parser.error("Kernel comparison is a separate mode, requires a requested kernel flag and 2–8 updates.")
+    if args.numerical_qualification and (
+            args.compare_learner_kernels or args.adaptive_seconds or args.live_populations
+            or args.disposable_ppo or not 2<=args.comparison_updates<=8
+            or not 4<=args.comparison_buffer_minibatches<=32):
+        parser.error("Numerical qualification is separate; requires 2–8 updates and 4–32 buffer minibatches.")
     if args.max_relative_update_error is not None and (
-            not args.compare_learner_kernels or not 0<=args.max_relative_update_error<1):
+            not (args.compare_learner_kernels or args.numerical_qualification)
+            or not 0<=args.max_relative_update_error<1):
         parser.error("--max-relative-update-error requires comparison mode and a finite bound in [0,1).")
     if args.target_sps is not None and (args.target_sps<=0 or not args.adaptive_seconds):
         parser.error("--target-sps requires a positive rate and adaptive qualification.")
@@ -1517,7 +1788,7 @@ def main():
                           "stage": 1, "environment_args": job["environment_args"],
                           "scope": "fixed initial curriculum scenario; not a transition test"}), flush=True)
     selectors = gpu_selectors(job) if args.live_populations and job["device"]=="cuda" else []
-    if (args.disposable_ppo or args.compare_learner_kernels) and job["device"]!="cuda":
+    if (args.disposable_ppo or args.compare_learner_kernels or args.numerical_qualification) and job["device"]!="cuda":
         parser.error("Disposable PPO qualification requires a GPU job.")
     if selectors and args.disposable_ppo and selectors[0]:
         os.environ.pop("CUDA_VISIBLE_DEVICES",None)
@@ -1541,7 +1812,18 @@ def main():
         options = RunOptions.from_dict(config)
         configure_torch(options, "cuda" if args.disposable_ppo else "cpu")
         os.environ["BEES_TRAINING_LOG_DIR"] = str(root)
-        behavior, specs, policies, records = capture(root, job, options, args.capture_experiences)
+        if args.numerical_qualification:
+            # Compiled HIP helper libraries need an executable cache. The
+            # caller may provide one; otherwise use private scratch storage.
+            os.environ.setdefault("TRITON_CACHE_DIR",str(root/"triton-cache"))
+        samples = [] if args.numerical_qualification else None
+        behavior, specs, policies, records = capture(root, job, options, args.capture_experiences,
+                                                      inference_sample=samples)
+        if args.numerical_qualification:
+            compare_numerical_modes(root,job,options,behavior,specs[behavior],
+                                    policies[behavior],records,samples[0],args.comparison_updates,
+                                    args.comparison_buffer_minibatches,args.max_relative_update_error)
+            return 0
         if args.compare_learner_kernels:
             compare_learner_kernels(root,job,options,behavior,specs[behavior],
                                     policies[behavior],records,args.comparison_updates,

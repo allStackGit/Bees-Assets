@@ -40,7 +40,7 @@ def initial_qualification_job(job):
     return {**job, "environment_args": list(stage["environment_args"])}
 
 
-def configure_torch(options, device):
+def configure_torch(options, device, *, gpu_count=1):
     from mlagents.torch_utils import torch, set_torch_config
     torch.set_num_threads(1)
     if torch.get_num_interop_threads() != 1:
@@ -48,8 +48,8 @@ def configure_torch(options, device):
     options.torch_settings.device = device
     set_torch_config(options.torch_settings)
     torch.set_default_device(None if device == "cpu" else device)
-    if device == "cuda" and (not torch.cuda.is_available() or torch.cuda.device_count() != 1):
-        raise RuntimeError("Qualification needs exactly one visible GPU.")
+    if device == "cuda" and (not torch.cuda.is_available() or torch.cuda.device_count() != gpu_count):
+        raise RuntimeError(f"Qualification needs exactly {gpu_count} visible GPU(s).")
     return torch
 
 
