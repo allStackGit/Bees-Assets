@@ -1545,7 +1545,8 @@ impl NativePhysicalScene {
                     id <= 0 || !saved_squad_ids.insert(id)) ||
                 !squad_ids.insert(squad.item_id) ||
                 !matches!(squad.side, side if side == raw.bee_side || side == raw.human_side) ||
-                squad.members.is_empty() || squad.members.len() > 1024 ||
+                squad.members.is_empty() ||
+                (squad.members.len() > 1024 && squad.queen_id.is_none()) ||
                 !(1..=40).contains(&squad.shooting_strategy_id) ||
                 squad.hotkey_number.is_some_and(|number| number == 0 ||
                     squad.original_squad_count.is_some_and(|count| number > count)) ||
