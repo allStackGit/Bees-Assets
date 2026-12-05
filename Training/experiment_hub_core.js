@@ -59,6 +59,7 @@ function supportsJobRuntime(machine,job) {
             machine?.installed_projects?.includes('bees_native')&&
             beesTrainerSettings.supports(pinned,job.frozen_parameters?.hyperparameters||{})&&
             (!job.frozen_parameters?.curriculum||pinned?.curriculum_experience_sampling===true)&&
+            (!job.frozen_parameters?.evaluation_definition?.faction_balanced||pinned?.faction_balanced_evaluation===true)&&
             (!(job.frozen_parameters?.local_collectors>0)&&job.frozen_parameters?.inference_device!=='cpu'||
                 pinned?.fields?.some(field=>field.key==='local_collectors'))&&
             (job.frozen_parameters?.inference_device!=='separate'||beesSplitGpu(job,machine))&&
@@ -772,7 +773,7 @@ function validateBeesFinalEvaluation(projectId,parameters,configuration) {
     for(const rule of [monitor,stop].filter(Boolean)) {
         if(!suite||rule.all_of||rule.suite_id!==suite)
             throw Error('Bees evaluation policy must select the saved scripted profile.');
-        if(rule.min_trials>cases*(parameters.evaluation_matches??8))
+        if(rule.min_trials>cases*(parameters.evaluation_matches??8)*(parameters.evaluation_definition?.faction_balanced?2:1))
             throw Error('Bees evaluation policy requests more trials than the frozen suite provides.');
     }
  }
