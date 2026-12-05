@@ -13,7 +13,7 @@ import threading
 import time
 from bees_learner_stall_diagnostics import learner_stage
 from bees_poca_device_exchange import transfer_tensor, copy_tensor
-from bees_wan_transport import materialize_poca_trajectory
+from bees_wan_transport import CollectorObservation, materialize_poca_trajectory
 from dataclasses import dataclass
 from typing import Callable, Optional
 
@@ -2865,6 +2865,9 @@ def _poca_bounded_observation_tensor(field, observation_shape):
                 np.stack(chunk, axis=0, out=observations[first:last])
             else:
                 for index, row in enumerate(chunk, first):
+                    if isinstance(row, CollectorObservation):
+                        row.copy_into(observations[index])
+                        continue
                     values = row if isinstance(row, np.ndarray) else np.asarray(row, dtype=np.float32)
                     if values.shape != shape:
                         raise ValueError(
@@ -3481,7 +3484,7 @@ def _prepare_poca_observation_chunk(policy, buffer):
             lookups[i,j] = index
     if len(rows)*BEES_OBSERVATION_SIZE*4 > bound:
         return None
-    if any(not isinstance(row,(np.ndarray,CompactObservationRow)) or row.dtype!=np.float32
+    if any(not isinstance(row,(np.ndarray,CompactObservationRow,CollectorObservation)) or row.dtype!=np.float32
            or row.shape!=(BEES_OBSERVATION_SIZE,) for row in rows):
         return None
     # Rebuilding a missing sidecar must not first expand the whole PPO
@@ -3491,7 +3494,10 @@ def _prepare_poca_observation_chunk(policy, buffer):
         np.stack(rows, axis=0, out=dense)
     else:
         for index,row in enumerate(rows):
-            dense[index] = np.asarray(row)
+            if isinstance(row, CollectorObservation):
+                row.copy_into(dense[index])
+            else:
+                dense[index] = np.asarray(row)
     if dense.shape!=(len(rows),BEES_OBSERVATION_SIZE):
         return None
     tensor = torch.from_numpy(dense)
