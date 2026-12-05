@@ -1392,6 +1392,7 @@ fn choose_environment(
         }
     };
     let used_random = !matches!(setup, TerrainSetup::Fixed(_)) ||
+        matches!(terrain, Terrain::RandomCover) ||
         matches!(planet, Random) || matches!(asteroids, Random)
         || matches!(visibility, Random) || matches!(mineral_option, Random);
     Ok(Some(BattleEnvironment {
@@ -2210,7 +2211,7 @@ fn original_obstacle_coordinate(
     point
 }
 
-fn original_random_cover(size: u32)
+fn original_random_cover(size: u32, seed: u64)
     -> Result<Vec<NativePlacedStaticBox>, Box<dyn Error>>
 {
     if size < 512 || size > 4000 {
@@ -2218,12 +2219,9 @@ fn original_random_cover(size: u32)
             "original random cover requires a native arena at least 512 units wide",
         ).into());
     }
-    let mut entropy=[0_u8; 4];
-    getrandom::getrandom(&mut entropy).map_err(|_|
-        invalid("random obstacle authoring requires OS entropy"))?;
-    let mut rng=DotNetRandom::new(i32::from_le_bytes(entropy));
-    // Only offline setup draws from this stream. The actual World's RNG,
-    // projectile damage, reinforcement schedule and learner are unaffected.
+    let mut rng=DotNetRandom::new(seed as i32);
+    // The run seed is persisted with the battle. Seeded source draws make
+    // an authored layout reproducible across native clients and platforms.
     let count=1+rng.next(10);
     let mut result=Vec::with_capacity(count as usize);
     let half_size = size as f32 * 0.5;
@@ -3725,7 +3723,9 @@ pub(super) fn archive(
         } else {
             let size = environment.arena_size.ok_or_else(||
                 invalid("random cover requires a sufficiently large map"))?;
-            cloned.add_static_boxes.extend(original_random_cover(size)?);
+            let seed = environment.seed.ok_or_else(||
+                invalid("random cover requires a persisted environment seed"))?;
+            cloned.add_static_boxes.extend(original_random_cover(size, seed)?);
         }
     }
     if let Some(size) = environment.arena_size {
