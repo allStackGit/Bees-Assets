@@ -215,9 +215,10 @@ impl ShipyardCartLine {
 }
 
 fn shipyard_cart_total(cart: &[ShipyardCartLine], rows: &[NativeShopMenuRow]) -> (u32, Option<u64>) {
-    let ships = cart.iter().map(|line| line.quantity).sum();
-    let cost = cart.iter().try_fold(0u64, |sum, line| sum.checked_add(line.cost(rows)?));
-    (ships, cost)
+    cart.iter().try_fold((0u32, 0u64), |(ships, cost), line| Some((
+        ships.checked_add(line.quantity)?,
+        cost.checked_add(line.cost(rows)?)?,
+    ))).map_or((u32::MAX, None), |(ships, cost)| (ships, Some(cost)))
 }
 
 fn shipyard_checkout_error(
