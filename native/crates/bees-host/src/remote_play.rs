@@ -520,6 +520,12 @@ pub struct RemotePlayMeasurements {
     pub snapshot_shared_frame_reuses: u64,
     #[serde(default)]
     pub snapshot_shared_payload_bytes_avoided: u64,
+    /// Active physical roster size and ships admitted to each authorized
+    /// side projection; visibility filtering remains measurable under fog.
+    #[serde(default)]
+    pub snapshot_active_ships: u64,
+    #[serde(default)]
+    pub snapshot_visible_ships: u64,
     /// Actual replacement frames submitted for compressed client seats.
     /// Original and encoded byte totals share the same frame denominator;
     /// superseded frames can be omitted before socket transmission.
@@ -3439,6 +3445,7 @@ fn current_state(
                 sources.covers(body.motion.position, measurements))
             .map(|(ship, _)| ship.entity_id).collect())
     } else { None };
+    measurements.snapshot_active_ships += rendered_ships.len() as u64;
     let mut visible_ship_types = [false; SHIP_TYPE_COUNT];
     let mut visible_class_vitals = [None; SHIP_TYPE_COUNT];
     let ships: Vec<_> = rendered_ships.iter().copied().filter_map(|(ship, body)| {
@@ -3628,6 +3635,7 @@ fn current_state(
         }
         Some(snapshot)
     }).collect();
+    measurements.snapshot_visible_ships += ships.len() as u64;
     // The local native Codex records genuinely encountered ship classes
     // in non-campaign matches. A remote client can retain only these
     // already-fog-visible identities as presentation history; it must not
