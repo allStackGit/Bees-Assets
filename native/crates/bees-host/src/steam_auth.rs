@@ -7,8 +7,8 @@
 use std::ffi::{c_char, c_int, c_void, CStr, CString, OsStr};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-use std::thread;
+use std::sync::{Mutex, OnceLock};
+use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
 const INTERFACE_VERSION: &[u8] = b"SteamUser023\0\0";
@@ -46,6 +46,7 @@ type FindUserInterface = unsafe extern "C" fn(c_int, *const c_char) -> *mut c_vo
 type GetSteamId = unsafe extern "C" fn(*mut c_void) -> u64;
 type IsLoggedOn = unsafe extern "C" fn(*mut c_void) -> bool;
 type GetWebApiTicket = unsafe extern "C" fn(*mut c_void, *const c_char) -> u32;
+type CancelWebApiTicket = unsafe extern "C" fn(*mut c_void, u32);
 type DispatchInit = unsafe extern "C" fn();
 type DispatchRunFrame = unsafe extern "C" fn(c_int);
 type DispatchGetNext = unsafe extern "C" fn(c_int, *mut CallbackMessage) -> bool;
@@ -55,8 +56,12 @@ struct SteamApi {
     _library: DynamicLibrary,
     shutdown: Shutdown,
     pipe: c_int,
+    owner: ThreadId,
+    steam_user: *mut c_void,
     user_id: u64,
     ticket_handle: u32,
+    get_web_api_ticket: GetWebApiTicket,
+    cancel_web_api_ticket: CancelWebApiTicket,
     dispatch_run_frame: DispatchRunFrame,
     dispatch_get_next: DispatchGetNext,
     dispatch_free_last: DispatchFreeLast,
@@ -82,6 +87,9 @@ impl SteamApi {
         };
         let get_ticket: GetWebApiTicket = unsafe {
             library.symbol(b"SteamAPI_ISteamUser_GetAuthTicketForWebApi\0")?
+        };
+        let cancel_ticket: CancelWebApiTicket = unsafe {
+            library.symbol(b"SteamAPI_ISteamUser_CancelAuthTicket\0")?
         };
         let dispatch_init: DispatchInit = unsafe {
             library.symbol(b"SteamAPI_ManualDispatch_Init\0")?
@@ -121,17 +129,36 @@ impl SteamApi {
             unsafe { shutdown() };
             return Err(io::Error::other("Steam returned an empty user identity"));
         }
-        let ticket_handle = unsafe {
-            get_ticket(steam_user, WEB_API_IDENTITY.as_ptr().cast())
-        };
-        if ticket_handle == 0 {
-            unsafe { shutdown() };
-            return Err(io::Error::other("Steam did not issue a Web API ticket"));
-        }
         Ok(Self {
-            _library: library, shutdown, pipe, user_id, ticket_handle,
+            _library: library, shutdown, pipe, owner: thread::current().id(),
+            steam_user, user_id, ticket_handle: 0, get_web_api_ticket: get_ticket,
+            cancel_web_api_ticket: cancel_ticket,
             dispatch_run_frame, dispatch_get_next, dispatch_free_last,
         })
+    }
+
+    fn request_ticket(&mut self) -> io::Result<String> {
+        if thread::current().id() != self.owner {
+            return Err(io::Error::other("Steam authentication must stay on its initializing thread"));
+        }
+        if self.ticket_handle != 0 {
+            unsafe { (self.cancel_web_api_ticket)(self.steam_user, self.ticket_handle) };
+            self.ticket_handle = 0;
+        }
+        self.ticket_handle = unsafe {
+            (self.get_web_api_ticket)(self.steam_user, WEB_API_IDENTITY.as_ptr().cast())
+        };
+        if self.ticket_handle == 0 {
+            return Err(io::Error::other("Steam did not issue a Web API ticket"));
+        }
+        match self.wait_for_ticket() {
+            Ok(ticket) => Ok(ticket),
+            Err(error) => {
+                unsafe { (self.cancel_web_api_ticket)(self.steam_user, self.ticket_handle) };
+                self.ticket_handle = 0;
+                Err(error)
+            }
+        }
     }
 
     fn wait_for_ticket(&mut self) -> io::Result<String> {
@@ -179,36 +206,42 @@ impl SteamApi {
 
 impl Drop for SteamApi {
     fn drop(&mut self) {
+        if self.ticket_handle != 0 {
+            unsafe { (self.cancel_web_api_ticket)(self.steam_user, self.ticket_handle) };
+        }
         unsafe { (self.shutdown)() };
     }
 }
 
-static IDENTITY: OnceLock<Option<SteamIdentity>> = OnceLock::new();
+static STEAM_API: OnceLock<Mutex<Option<SteamApi>>> = OnceLock::new();
+
+// Steam's client API is thread-affine. `identity` serializes access through
+// this mutex and every request checks that it runs on the initializing thread.
+unsafe impl Send for SteamApi {}
 
 /// Initialize once and keep Steam alive for the process so the issued ticket
 /// remains valid while the native HiveMind client uses it.
-pub(crate) fn identity() -> Option<&'static SteamIdentity> {
-    IDENTITY.get_or_init(|| {
-        let mut api = match SteamApi::initialize() {
-            Ok(api) => api,
+pub(crate) fn identity() -> Option<SteamIdentity> {
+    let api = STEAM_API.get_or_init(|| Mutex::new(None));
+    let mut api = api.lock().ok()?;
+    if api.is_none() {
+        match SteamApi::initialize() {
+            Ok(session) => *api = Some(session),
             Err(error) => {
                 eprintln!("Steam authentication unavailable; using configured identity: {error}");
                 return None;
             }
-        };
-        let ticket_hex = match api.wait_for_ticket() {
-            Ok(ticket) => ticket,
-            Err(error) => {
-                eprintln!("Steam authentication ticket unavailable; using configured identity: {error}");
-                return None;
-            }
-        };
-        let identity = SteamIdentity { user_id: api.user_id, ticket_hex };
-        // Keep SteamAPI initialized and the ticket handle alive until process
-        // exit. Shutting it down invalidates the credential during a session.
-        std::mem::forget(api);
-        Some(identity)
-    }).as_ref()
+        }
+    }
+    let session = api.as_mut()?;
+    let ticket_hex = match session.request_ticket() {
+        Ok(ticket) => ticket,
+        Err(error) => {
+            eprintln!("Steam authentication ticket unavailable; using configured identity: {error}");
+            return None;
+        }
+    };
+    Some(SteamIdentity { user_id: session.user_id, ticket_hex })
 }
 
 struct DynamicLibrary(*mut c_void);

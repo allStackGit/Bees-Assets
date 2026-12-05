@@ -1699,7 +1699,7 @@ fn resolve_hivemind_credentials(config: &HiveMindConfig) -> io::Result<(u64, Opt
     #[cfg(feature = "client")]
     if config.endpoint.starts_with("wss://") {
         if let Some(identity) = steam_auth::identity() {
-            return Ok((identity.user_id, Some(identity.ticket_hex.clone())));
+            return Ok((identity.user_id, Some(identity.ticket_hex)));
         }
         return Err(invalid(
             "secure HiveMind requires a configured auth ticket or an available Steam Web API ticket",
