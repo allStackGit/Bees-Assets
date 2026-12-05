@@ -688,6 +688,7 @@ pub struct CampaignProgress<'a> {
     spent_minerals: u64,
     purchases: Vec<(i32, NativePurchasedShip)>,
     purchased_by_id: HashMap<i64, usize>,
+    purchased_indices_by_side: HashMap<i32, Vec<usize>>,
     /// Awarded FleetShips share the ordinary deployment/transfer path
     /// with purchases, but never debit the source mineral account.
     awarded_fleet_ids: HashSet<i64>,
@@ -769,7 +770,13 @@ impl CampaignProgress<'_> {
         let index = self.purchases.len();
         self.purchases.push((side, ship));
         self.purchased_by_id.insert(ship.fleet_ship_id, index);
+        self.purchased_indices_by_side.entry(side).or_default().push(index);
         Ok(())
+    }
+
+    fn purchase_indices_for_side(&self, side: i32) -> impl Iterator<Item = usize> + '_ {
+        self.purchased_indices_by_side.get(&side).into_iter()
+            .flat_map(|indices| indices.iter().copied())
     }
 
     pub(super) fn fleet_inspection_history(
@@ -994,9 +1001,11 @@ impl CampaignProgress<'_> {
             fleet.ship_type == Some(MINING_FACTORY_TYPE) && living(fleet)) ||
             // One-time rewards have a verified type in their acquisition
             // record before their first deployment, even in reserve.
-            self.purchases.iter().any(|&(owner, ship)|
-                owner == side && ship.ship_type == MINING_FACTORY_TYPE &&
-                    self.fleet.get(&ship.fleet_ship_id).is_some_and(living))
+            self.purchase_indices_for_side(side).any(|index| {
+                let ship = self.purchases[index].1;
+                ship.ship_type == MINING_FACTORY_TYPE &&
+                    self.fleet.get(&ship.fleet_ship_id).is_some_and(living)
+            })
     }
 
     pub fn highest_fleet_id(&self) -> i64 {
@@ -1029,8 +1038,8 @@ impl CampaignProgress<'_> {
     }
 
     pub fn purchases_for_side(&self, side: i32) -> Vec<NativePurchasedShip> {
-        self.purchases.iter().filter_map(|&(owner, ship)|
-            (owner == side).then_some(ship)).collect()
+        self.purchase_indices_for_side(side)
+            .map(|index| self.purchases[index].1).collect()
     }
 
     fn authored_roster_for_all(&self) -> Vec<Value> {
@@ -1203,8 +1212,11 @@ impl CampaignProgress<'_> {
         &self, side: i32, transfers: &[(i64, i64, i64)], ids: &mut HashSet<i64>,
     ) -> io::Result<()> {
         if transfers.is_empty() { return Ok(()); }
-        let current = self.purchases.iter()
-            .map(|(owner, ship)| (ship.fleet_ship_id, (*owner, ship.saved_squad_id)))
+        let current = self.purchase_indices_for_side(side)
+            .map(|index| {
+                let (_, ship) = self.purchases[index];
+                (ship.fleet_ship_id, (side, ship.saved_squad_id))
+            })
             .collect::<HashMap<_, _>>();
         // First validate the complete edit against the current
         // folded career. No partial assignment is ever exposed.
@@ -2342,9 +2354,10 @@ impl BattleCatalog {
             purchased_fleet_ids.len() > 32768 || authored_fleet_ids.len() > 32768 {
             return Err(invalid("SavedSquad cannot be deleted or contains too many FleetShips"));
         }
-        let purchased = progress.purchases.iter().filter_map(|&(owner, ship)|
-            (owner == side && ship.saved_squad_id == saved_squad_id)
-                .then_some(ship.fleet_ship_id)).collect::<HashSet<_>>();
+        let purchased = progress.purchase_indices_for_side(side).filter_map(|index| {
+            let ship = progress.purchases[index].1;
+            (ship.saved_squad_id == saved_squad_id).then_some(ship.fleet_ship_id)
+        }).collect::<HashSet<_>>();
         let authored = progress.authored_roster.iter().filter_map(|(&id, owner)|
             (owner.side == side && owner.current_saved_squad_id == saved_squad_id)
                 .then_some(id)).collect::<HashSet<_>>();
@@ -2833,9 +2846,11 @@ impl BattleCatalog {
                 {
                     return Err(invalid("invalid sequenced SavedSquad retirement"));
                 }
-                let purchased = progress.purchases.iter().filter_map(|&(side, ship)|
-                    (side == edit.side && ship.saved_squad_id == edit.saved_squad_id)
-                        .then_some(ship.fleet_ship_id)).collect::<HashSet<_>>();
+                let purchased = progress.purchase_indices_for_side(edit.side).filter_map(|index| {
+                    let ship = progress.purchases[index].1;
+                    (ship.saved_squad_id == edit.saved_squad_id)
+                        .then_some(ship.fleet_ship_id)
+                }).collect::<HashSet<_>>();
                 let authored = progress.authored_roster.iter().filter_map(|(&id, owner)|
                     (owner.side == edit.side &&
                      owner.current_saved_squad_id == edit.saved_squad_id).then_some(id))
@@ -3827,9 +3842,11 @@ impl BattleCatalog {
                 edit.authored_fleet_ids.len() > 32768 {
                 return Err(invalid("invalid atomic SavedSquad retirement identity"));
             }
-            let purchased = progress.purchases.iter().filter_map(|&(owner, ship)|
-                (owner == edit.side && ship.saved_squad_id == edit.saved_squad_id)
-                    .then_some(ship.fleet_ship_id)).collect::<HashSet<_>>();
+            let purchased = progress.purchase_indices_for_side(edit.side).filter_map(|index| {
+                let ship = progress.purchases[index].1;
+                (ship.saved_squad_id == edit.saved_squad_id)
+                    .then_some(ship.fleet_ship_id)
+            }).collect::<HashSet<_>>();
             let authored = progress.authored_roster.iter().filter_map(|(&id, owner)|
                 (owner.side == edit.side &&
                     owner.current_saved_squad_id == edit.saved_squad_id).then_some(id))
