@@ -880,6 +880,12 @@ class EventProgress:
                     ("gpu_allocator_allocated_bytes","count"),
                     ("gpu_allocator_reserved_bytes","count"),
                     ("gpu_allocator_peak_bytes","count"),
+                    ("request_decode_cpu_seconds","seconds"),("request_wire_bytes","bytes"),
+                    ("request_messages","count"),("reply_encode_cpu_seconds","seconds"),
+                    ("reply_send_wall_seconds","seconds"),("reply_wire_bytes","bytes"),
+                    ("reply_messages","count"),("merge_cpu_seconds","seconds"),
+                    ("prepare_forward_cpu_seconds","seconds"),("output_wait_wall_seconds","seconds"),
+                    ("output_wait_cpu_seconds","seconds"),("reply_split_cpu_seconds","seconds"),
                 ):
                     value=inference.get(source)
                     if type(value) in (int,float) and 0<=value<=1e12 and (unit!="count" or type(value) is int):
