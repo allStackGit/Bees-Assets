@@ -1885,7 +1885,7 @@ where
             None => Ok(None),
             Some(crate::socket::HiveMindSocketEvent::SetupAccepted { request_hash, server_game_id }) =>
                 Ok(Some(NativeHostSocketEvent::SetupAccepted { request_hash, server_game_id })),
-            Some(crate::socket::HiveMindSocketEvent::ServerFrame { request_hash, frame }) => {
+            Some(crate::socket::HiveMindSocketEvent::ServerFrame { request_hash, frame, .. }) => {
                 let delivery = self.receive_frame(&frame).map_err(HostNetworkError::Connection)?;
                 let unhandled_frame = delivery.is_none().then(|| frame.clone());
                 Ok(Some(NativeHostSocketEvent::ServerFrame {

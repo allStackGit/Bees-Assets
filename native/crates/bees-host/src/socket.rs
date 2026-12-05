@@ -43,6 +43,8 @@ pub struct NativeSocketMeasurements {
     pub store_transmissions: u64,
     pub user_data_reads: u64,
     pub user_data_writes: u64,
+    pub user_data_responses: u64,
+    pub user_data_correlation_rejections: u64,
     pub transport_errors: u64,
     pub protocol_rejections: u64,
 }
@@ -127,7 +129,7 @@ pub enum HiveMindSocketEvent {
     },
     /// Always deliver to NativeHostRuntime::receive_frame or the other
     /// authenticated server-message owner. Never silently discard replies.
-    ServerFrame { request_hash: i64, frame: Vec<u8> },
+    ServerFrame { request_hash: i64, message_type: String, frame: Vec<u8> },
 }
 
 #[derive(Debug)]
@@ -634,7 +636,9 @@ impl NativeHiveMindSocket {
                     request_hash: pending.hash, server_game_id: id,
                 }));
             }
-            return Ok(Some(HiveMindSocketEvent::ServerFrame { request_hash: response.hash, frame }));
+            return Ok(Some(HiveMindSocketEvent::ServerFrame {
+                request_hash: response.hash, message_type: response.message_type, frame,
+            }));
         }
     }
 

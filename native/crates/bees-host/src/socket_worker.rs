@@ -1,13 +1,27 @@
 //! Bounded socket I/O for the shared game/headless runtime. The simulation
 //! thread retains its one durable connection; the transport holds only wire
 //! messages and ephemeral in-flight hashes, never a second outcome ledger.
-use std::{collections::HashSet, io, sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError}, thread, time::Duration};
-use bees_hivemind::protocol::{GetStrategyRequest, GetTargetingRequest};
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
+    thread,
+    time::Duration,
+};
+use bees_hivemind::protocol::{GetStrategyRequest, GetTargetingRequest,
+    GET_USER_DATA_TYPE, STORE_USER_DATA_TYPE};
 use crate::{durable_connection::DurableHiveMindConnection,
     socket::{HiveMindSocketError, HiveMindSocketEvent, NativeHiveMindSocket,
         NativeSocketMeasurements, PreparedSocketRequest, SetupLevelIdentity}};
 
 const QUEUE_CAPACITY: usize = 16;
+const MAX_PENDING_USER_DATA_REQUESTS: usize = 128;
+
+struct PendingUserDataRequest {
+    message_type: &'static str,
+    user_id: String,
+    data_file: String,
+}
 
 #[derive(Debug)]
 pub enum NativeSocketWorkerError {
@@ -41,6 +55,11 @@ pub struct NativeSocketWorker {
     // Socket-local flow control only; all pending request identity and
     // outcome correlation stays inside DurableHiveMindConnection.session.
     queued_requests: HashSet<i64>,
+    // User-data messages have no gameplay-session entry. Track bounded
+    // hash/type/user/file correlation until the authenticated response arrives.
+    pending_user_data: HashMap<i64, PendingUserDataRequest>,
+    user_data_responses: u64,
+    user_data_correlation_rejections: u64,
     // Source-hash ordering scratch reused across ticks; the durable
     // request objects and retry ownership stay inside the connection.
     pending_hivemind_order: Vec<(i64, bool)>,
@@ -97,14 +116,21 @@ impl NativeSocketWorker {
         }).map_err(NativeSocketWorkerError::Spawn)?;
         Ok(Self { outgoing, incoming, ready: false, closed: false, queued_stores: HashSet::new(),
             retried_stores: HashSet::new(), transient_store_retries: 0,
-            queued_requests: HashSet::new(), pending_hivemind_order: Vec::new(),
+            queued_requests: HashSet::new(), pending_user_data: HashMap::new(),
+            user_data_responses: 0, user_data_correlation_rejections: 0,
+            pending_hivemind_order: Vec::new(),
             measurements: NativeSocketMeasurements::default(), queue_backpressure: 0 })
     }
 
     pub fn ready(&self) -> bool { self.ready }
     pub fn closed(&self) -> bool { self.closed }
     /// Snapshot at the most recently delivered socket event.
-    pub fn measurements(&self) -> NativeSocketMeasurements { self.measurements }
+    pub fn measurements(&self) -> NativeSocketMeasurements {
+        let mut measurements = self.measurements;
+        measurements.user_data_responses = self.user_data_responses;
+        measurements.user_data_correlation_rejections = self.user_data_correlation_rejections;
+        measurements
+    }
     pub fn queue_backpressure(&self) -> u64 { self.queue_backpressure }
     pub fn transient_store_retries(&self) -> u64 { self.transient_store_retries }
 
@@ -157,15 +183,25 @@ impl NativeSocketWorker {
     /// Request an original BeesServer user-data file on this authenticated
     /// socket. The canonical connection persists the shared Hash allocation
     /// before the bounded I/O queue can transmit it. The response returns
-    /// through poll_event as an unhandled ServerFrame for the profile owner.
+    /// through poll_event as a typed UserData delivery. Its hash and response
+    /// type are checked against this worker's bounded outstanding requests.
     pub fn get_user_data(
         &mut self, connection: &mut DurableHiveMindConnection, user_id: u64,
         data_file: &str, auth_ticket: Option<&str>,
     ) -> Result<i64, NativeSocketWorkerError> {
+        if self.pending_user_data.len() >= MAX_PENDING_USER_DATA_REQUESTS {
+            self.queue_backpressure += 1;
+            return Err(NativeSocketWorkerError::Backpressure);
+        }
         let (hash, prepared) = PreparedSocketRequest::user_data_get(
             connection, user_id, data_file.to_owned(), auth_ticket,
         )?;
         self.enqueue(prepared)?;
+        self.pending_user_data.insert(hash, PendingUserDataRequest {
+            message_type: GET_USER_DATA_TYPE,
+            user_id: user_id.to_string(),
+            data_file: data_file.to_owned(),
+        });
         Ok(hash)
     }
 
@@ -176,10 +212,19 @@ impl NativeSocketWorker {
         &mut self, connection: &mut DurableHiveMindConnection, user_id: u64,
         data_file: &str, contents: String, auth_ticket: Option<&str>,
     ) -> Result<i64, NativeSocketWorkerError> {
+        if self.pending_user_data.len() >= MAX_PENDING_USER_DATA_REQUESTS {
+            self.queue_backpressure += 1;
+            return Err(NativeSocketWorkerError::Backpressure);
+        }
         let (hash, prepared) = PreparedSocketRequest::user_data_store(
             connection, user_id, data_file.to_owned(), contents, auth_ticket,
         )?;
         self.enqueue(prepared)?;
+        self.pending_user_data.insert(hash, PendingUserDataRequest {
+            message_type: STORE_USER_DATA_TYPE,
+            user_id: user_id.to_string(),
+            data_file: data_file.to_owned(),
+        });
         Ok(hash)
     }
 
@@ -298,6 +343,43 @@ impl NativeSocketWorker {
                 self.measurements = event.measurements;
                 match event.result {
                     Ok(Some(event)) => {
+                        if let HiveMindSocketEvent::ServerFrame {
+                            request_hash, message_type, frame,
+                        } = &event
+                        {
+                            if matches!(
+                                message_type.as_str(),
+                                GET_USER_DATA_TYPE | STORE_USER_DATA_TYPE,
+                            ) {
+                                let Some(expected) = self.pending_user_data.remove(request_hash) else {
+                                    self.user_data_correlation_rejections += 1;
+                                    self.ready = false;
+                                    return Err(HiveMindSocketError::InvalidRequestOwnership.into());
+                                };
+                                let response = match bees_hivemind::wire::decode_user_data_response_frame(
+                                    frame, *request_hash,
+                                ) {
+                                    Ok(response) => response,
+                                    Err(_) => {
+                                        self.user_data_correlation_rejections += 1;
+                                        self.ready = false;
+                                        return Err(HiveMindSocketError::InvalidServerFrame.into());
+                                    }
+                                };
+                                if expected.message_type != message_type.as_str() ||
+                                    response.message_type != expected.message_type ||
+                                    response.user_id.as_deref().is_some_and(|user_id|
+                                        user_id != expected.user_id.as_str()) ||
+                                    response.filename.as_deref().is_some_and(|filename|
+                                        filename != expected.data_file.as_str())
+                                {
+                                    self.user_data_correlation_rejections += 1;
+                                    self.ready = false;
+                                    return Err(HiveMindSocketError::InvalidRequestOwnership.into());
+                                }
+                                self.user_data_responses += 1;
+                            }
+                        }
                         if matches!(event, HiveMindSocketEvent::SetupAccepted { .. }) { self.ready = true; }
                         Ok(Some(event))
                     }
