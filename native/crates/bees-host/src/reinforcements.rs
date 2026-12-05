@@ -743,8 +743,10 @@ impl<A> NativeAuthoredLevel<NativePolicyOnlyMetadata, A> {
                             matches!(entity, NativeAuthoredEntity::Ship(ship)
                                 if ship.entity_id == id)),
                         |id| self.entities.iter().any(|entity|
-                            matches!(entity, NativeAuthoredEntity::MapObject { object, .. }
-                                if object.entity_id == id)),
+                            matches!(entity, NativeAuthoredEntity::MapObject { object, body }
+                                if object.entity_id == id &&
+                                    object.kind == bees_sim::map_object::MapObjectKind::FireTank &&
+                                    object.health > 0 && body.active)),
                         |_| false) {
                         return Err("Reinforcement campaign cue is unavailable in this Level");
                     }
