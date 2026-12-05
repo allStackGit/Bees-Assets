@@ -249,6 +249,7 @@ pub struct NativeAudioMeasurements {
     pub sound_clips_missing: usize,
     pub sound_effects_started: u64,
     pub sound_effects_dropped: u64,
+    pub gameplay_audio_disabled_ticks: u64,
     pub beam_voices_stopped: u64,
     pub expired_beam_cues_skipped: u64,
     pub duplicate_remote_launch_cues_skipped: u64,
@@ -302,6 +303,7 @@ pub struct NativeGameAudio {
     warp_gate_loops: HashMap<i64, Sink>,
     paused: bool,
     muted: bool,
+    gameplay_enabled: bool,
     music_level: f32,
     effects_level: f32,
     preferences_path: Option<PathBuf>,
@@ -345,7 +347,7 @@ impl NativeGameAudio {
             warp_audio_frame: 0,
             warp_gate_openings: HashMap::new(),
             warp_gate_loops: HashMap::new(),
-            paused: false, muted: false,
+            paused: false, muted: false, gameplay_enabled: true,
             music_level: 1.0, effects_level: 1.0,
             preferences_path: None,
             measurements, _stream: stream,
@@ -358,6 +360,18 @@ impl NativeGameAudio {
             music_level: self.music_level,
             effects_level: self.effects_level,
             ..self.measurements
+        }
+    }
+
+    /// Mirrors Stage.ActivateAudio for gameplay sounds. Menu feedback keeps
+    /// its independent client-owned audio lifecycle.
+    pub fn set_gameplay_enabled(&mut self, enabled: bool) {
+        if self.gameplay_enabled == enabled { return; }
+        self.gameplay_enabled = enabled;
+        if !enabled {
+            self.reset_warp_gate_audio();
+            self.stop_ended_beams(|_| false);
+            self.set_level_intro_ambience(false);
         }
     }
 
@@ -655,6 +669,7 @@ impl NativeGameAudio {
     /// The original LevelIntro runs a separate loop while its story is
     /// visible, even while physical gameplay and its soundtrack are paused.
     pub fn set_level_intro_ambience(&mut self, active: bool) {
+        let active = active && self.gameplay_enabled;
         if self.level_intro_active == active { return; }
         self.level_intro_active = active;
         if !active {
@@ -705,11 +720,13 @@ impl NativeGameAudio {
     /// It is a local user-command sound, never a fabricated CombatEvent
     /// or a headless training cost. Bound the burst for large selections.
     pub fn campaign_dialogue_presented(&mut self) {
+        if !self.gameplay_enabled { return; }
         self.voices.retain(|voice| !voice.sink.empty());
         self.play(Effect::Intercom);
     }
 
     pub fn click_fire_barge_detonation(&mut self, count: usize) {
+        if !self.gameplay_enabled { return; }
         self.voices.retain(|voice| !voice.sink.empty());
         self.measurements.sound_effects_dropped +=
             count.saturating_sub(MAX_NEW_EFFECTS_PER_FRAME) as u64;
@@ -906,8 +923,17 @@ impl NativeGameAudio {
             self.seen_projectiles.clear();
         }
         if self.last_tick.is_some_and(|previous| tick < previous) { return; }
-        self.observe_remote_warp_gates(state, visible);
+        self.set_gameplay_enabled(state["activate_audio"].as_bool().unwrap_or(true));
         if self.last_tick == Some(tick) { return; }
+        if !self.gameplay_enabled {
+            self.measurements.gameplay_audio_disabled_ticks =
+                self.measurements.gameplay_audio_disabled_ticks.saturating_add(1);
+            self.last_tick = Some(tick);
+            self.seen_projectiles.clear();
+            self.stop_ended_beams(|_| false);
+            return;
+        }
+        self.observe_remote_warp_gates(state, visible);
         let first_snapshot = self.last_tick.is_none();
         if let Some(previous) = self.last_tick {
             self.measurements.missed_visualized_ticks +=
@@ -1053,8 +1079,16 @@ impl NativeGameAudio {
             self.last_tick = None;
             self.seen_projectiles.clear();
         }
-        self.observe_local_warp_gates(combat, visible);
         if self.last_tick == Some(tick) { return; }
+        if !self.gameplay_enabled {
+            self.measurements.gameplay_audio_disabled_ticks =
+                self.measurements.gameplay_audio_disabled_ticks.saturating_add(1);
+            self.last_tick = Some(tick);
+            self.seen_projectiles.clear();
+            self.stop_ended_beams(|_| false);
+            return;
+        }
+        self.observe_local_warp_gates(combat, visible);
         // A client attaching to an already-running Level must not sound
         // every currently airborne projectile as a newly fired weapon.
         // Still record those identities so later frames remain launch-only.

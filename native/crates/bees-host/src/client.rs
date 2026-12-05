@@ -253,6 +253,7 @@ pub struct NativeClient {
     renderer: NativeSoftwareRenderer,
     audio: NativeGameAudio,
     music_locations: Vec<Option<NativeMusicLocation>>,
+    game_audio_enabled: Vec<bool>,
     map_backgrounds: Vec<Option<NativeMapBackdrop>>,
     bounds: Aabb,
     selected_world: usize,
@@ -491,7 +492,8 @@ impl NativeClient {
         window.set_target_fps(controls.render_fps(60));
         let now = Instant::now();
         Ok(Self { window, renderer, audio: NativeGameAudio::new(),
-            music_locations: Vec::new(), map_backgrounds: Vec::new(), bounds,
+            music_locations: Vec::new(), game_audio_enabled: Vec::new(),
+            map_backgrounds: Vec::new(), bounds,
             selected_world: 0, selection_owner: None,
             submitted_selection: Vec::new(), hotseat: None,
             paused: false, game_speed: None, source_game_speeds: Vec::new(), show_controls_help: false,
@@ -691,6 +693,19 @@ impl NativeClient {
     pub fn set_music_locations(&mut self, locations: Vec<Option<NativeMusicLocation>>) {
         self.music_locations = locations;
         self.audio.select_location(self.music_locations.first().copied().flatten());
+    }
+
+    pub fn set_game_audio_enabled(&mut self, enabled: Vec<bool>) {
+        self.game_audio_enabled = enabled;
+        for (location, &active) in self.music_locations.iter_mut()
+            .zip(&self.game_audio_enabled)
+        {
+            if !active { *location = None; }
+        }
+        self.audio.select_location(self.music_locations.first().copied().flatten());
+        self.audio.set_gameplay_enabled(
+            self.game_audio_enabled.first().copied().unwrap_or(true),
+        );
     }
 
     /// Choose the actual map prefab, never infer its art from music.
@@ -932,6 +947,9 @@ impl NativeClient {
         let camera = self.renderer.camera;
         let half = Vec2::new(width as f32, height as f32) *
             (0.5 / camera.pixels_per_unit);
+        self.audio.set_gameplay_enabled(
+            self.game_audio_enabled.get(self.selected_world).copied().unwrap_or(true),
+        );
         self.audio.observe_combat(world_id, episode_revision, tick, combat,
             Aabb { min: camera.center - half, max: camera.center + half });
     }
@@ -969,6 +987,9 @@ impl NativeClient {
         &mut self, view: NativeRenderWorldView<'_>, bounds: Aabb, world_count: usize,
         fixed_dt: Duration, cursor_drawn: &mut bool,
     ) -> Result<NativeClientAction, Box<dyn std::error::Error>> {
+        self.audio.set_gameplay_enabled(
+            self.game_audio_enabled.get(self.selected_world).copied().unwrap_or(true),
+        );
         self.pending_steps = 0;
         self.renderer.minimap_toggle_hovered = false;
         if !view.local_held_fire_active &&
@@ -1850,6 +1871,9 @@ impl NativeClient {
             );
             self.audio.select_location(
                 self.music_locations.get(self.selected_world).copied().flatten(),
+            );
+            self.audio.set_gameplay_enabled(
+                self.game_audio_enabled.get(self.selected_world).copied().unwrap_or(true),
             );
             self.renderer.selected_ship = None;
             self.renderer.selection.clear();

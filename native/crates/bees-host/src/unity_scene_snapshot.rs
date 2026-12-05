@@ -572,6 +572,8 @@ struct UnitySnapshot {
     schema_version: u32,
     level_name: String,
     stage_name: String,
+    #[serde(default)]
+    activate_audio: Option<bool>,
     music_location: Option<NativeMusicLocation>,
     map_background: Option<NativeMapBackdrop>,
     fixed_dt_seconds: f32,
@@ -1474,6 +1476,8 @@ pub struct NativePhysicalScene {
     pub level_name: String,
     /// Source Stage identity for validating the loaded prefab palette.
     pub stage_name: String,
+    /// Source Stage.ActivateAudio; missing on historical snapshots means enabled.
+    pub activate_audio: bool,
     pub music_location: Option<NativeMusicLocation>,
     pub map_background: Option<NativeMapBackdrop>,
     pub bounds: Aabb,
@@ -6953,6 +6957,7 @@ impl NativePhysicalScene {
             schema_version: raw.schema_version,
             level_name: raw.level_name,
             stage_name: raw.stage_name,
+            activate_audio: raw.activate_audio.unwrap_or(true),
             music_location: raw.music_location,
             map_background: raw.map_background,
             bounds: Aabb { min, max },

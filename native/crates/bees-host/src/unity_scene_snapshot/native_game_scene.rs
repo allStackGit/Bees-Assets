@@ -14,6 +14,7 @@ fn special_firepower(ship_type: u8, power: i32, projectile_value: f32) -> f32 {
 }
 
 fn default_time_scale() -> f32 { 1.0 }
+fn default_activate_audio() -> bool { true }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,6 +22,8 @@ struct GameScene {
     native_game_schema: u32,
     level_name: String,
     stage_name: String,
+    #[serde(default = "default_activate_audio")]
+    activate_audio: bool,
     #[serde(default)]
     music_location: Option<NativeMusicLocation>,
     #[serde(default)]
@@ -1661,6 +1664,7 @@ impl NativePhysicalScene {
             schema_version: SNAPSHOT_VERSION,
             level_name: raw.level_name,
             stage_name: raw.stage_name,
+            activate_audio: raw.activate_audio,
             music_location: raw.music_location,
             map_background: raw.map_background,
             bounds,

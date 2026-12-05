@@ -353,6 +353,8 @@ internal static class NativePhysicalSceneExporter
         public int source_level_supply_player_side;
         public string level_name;
         public string stage_name;
+        // Stage-level sound effects and music activation; menu audio remains client-owned.
+        public bool activate_audio;
         // Authored MapData.Location, used only by the client soundtrack.
         public string music_location;
         // Authored Map prefab, independent of soundtrack/mission identity.
@@ -503,7 +505,8 @@ internal static class NativePhysicalSceneExporter
             fixed_dt_seconds = level.Stage.FixedDeltaTime,
             time_scale = level.Stage.TimeScale,
             stage_name = level.Stage.gameObject.name,
-            music_location = level.Stage.PlayMusic && level.MapData != null
+            activate_audio = level.Stage.ActivateAudio,
+            music_location = level.Stage.ActivateAudio && level.Stage.PlayMusic && level.MapData != null
                 ? level.MapData.Location.ToString().ToLowerInvariant() : null,
             // Map.Name is assigned from the actual selected prefab's
             // authored catalog name by Map.Create, not inferred from

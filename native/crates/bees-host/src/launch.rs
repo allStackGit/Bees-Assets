@@ -15777,6 +15777,9 @@ fn run_battle(
         client.set_music_locations(
             source_levels.iter().map(|source| source.music_location).collect(),
         );
+        client.set_game_audio_enabled(
+            source_levels.iter().map(|source| source.activate_audio).collect(),
+        );
         client.set_map_backgrounds(
             source_levels.iter().map(|source| source.map_background).collect(),
         );
@@ -16325,6 +16328,7 @@ fn run_battle(
     }
     if let Some(server) = &mut remote {
         server.set_music_location(remote_music_location);
+        server.set_game_audio_enabled(source_levels[0].activate_audio);
         server.set_map_background(remote_map_background);
         server.set_camera_zoom_limits(remote_camera_zoom);
         server.set_camera_motion(remote_camera_motion);

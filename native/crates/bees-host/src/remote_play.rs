@@ -758,6 +758,7 @@ pub struct NativeRemotePlay {
     /// Reused scratch storage for side-authorized Beacon proximity snapshots.
     beacon_alert_workspace: crate::presentation::BeaconAlertWorkspace,
     music_location: Option<NativeMusicLocation>,
+    activate_audio: bool,
     /// Public source map identity shared by every authenticated spectator
     /// and player; never coupled to independently changing soundtrack.
     map_background: Option<NativeMapBackdrop>,
@@ -914,7 +915,8 @@ impl NativeRemotePlay {
             pending_audio: HashMap::new(), last_audio_tick: None,
             fog_by_side: HashMap::new(),
             beacon_alert_workspace: crate::presentation::BeaconAlertWorkspace::default(),
-            music_location: None, map_background: None, camera_zoom: None,
+            music_location: None, activate_audio: true,
+            map_background: None, camera_zoom: None,
             camera_motion: None, camera_edge_scrolling: None,
             held_fire: HashMap::new(), pending_releases: Vec::new(),
             briefing_ready: HashMap::new(),
@@ -1157,6 +1159,11 @@ impl NativeRemotePlay {
 
     pub fn set_music_location(&mut self, location: Option<NativeMusicLocation>) {
         self.music_location = location;
+    }
+
+    pub fn set_game_audio_enabled(&mut self, enabled: bool) {
+        self.activate_audio = enabled;
+        if !enabled { self.music_location = None; }
     }
 
     /// Set once from the validated authored Level, including after process
@@ -2487,6 +2494,7 @@ impl NativeRemotePlay {
             .into_iter().map(|(side, cues)| (side, cues.into())).collect();
         let empty_cues: Arc<[Value]> = Arc::default();
         let music_location = self.music_location;
+        let activate_audio = self.activate_audio;
         let map_background = self.map_background;
         let camera_zoom = self.camera_zoom;
         let camera_motion = self.camera_motion;
@@ -2651,7 +2659,7 @@ impl NativeRemotePlay {
             let state = projections.entry((side, spectator)).or_insert_with(|| {
                 let started = Instant::now();
                 let mut state = current_state(
-                    view, bounds, side, music_location, map_background, camera_zoom,
+                    view, bounds, side, music_location, activate_audio, map_background, camera_zoom,
                     camera_motion, camera_edge_scrolling, current_cues.as_ref(),
                     vision.get(&side).expect("authenticated side has sight"),
                     briefing_paused,
@@ -3419,6 +3427,7 @@ fn snapshot_line(payload: &[u8]) -> Arc<[u8]> {
 fn current_state(
     view: &NativeRenderWorldView<'_>, bounds: Aabb, side: i32,
     music_location: Option<NativeMusicLocation>,
+    activate_audio: bool,
     map_background: Option<NativeMapBackdrop>,
     camera_zoom: Option<(f32, f32)>,
     camera_motion: Option<NativeCameraMotion>,
@@ -3888,7 +3897,8 @@ fn current_state(
         "world_id": view.world_id.0,
         "episode_revision": view.episode_revision,
         "tick": view.tick, "fixed_step_seconds": view.fixed_step_seconds,
-        "music_location": music_location, "map_background": map_background,
+        "music_location": music_location, "activate_audio": activate_audio,
+        "map_background": map_background,
         "camera_zoom": camera_zoom, "camera_motion": camera_motion,
         "camera_edge_scrolling": camera_edge_scrolling, "audio_events": audio_events,
         "audible_beam_ids": audible_beam_ids,
