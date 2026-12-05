@@ -3487,8 +3487,11 @@ def _prepare_poca_observation_chunk(policy, buffer):
     # Rebuilding a missing sidecar must not first expand the whole PPO
     # buffer. Each bounded chunk can contain dense or already packed rows.
     dense = np.empty((len(rows),BEES_OBSERVATION_SIZE),dtype=np.float32)
-    for index,row in enumerate(rows):
-        dense[index] = np.asarray(row)
+    if all(isinstance(row, np.ndarray) for row in rows):
+        np.stack(rows, axis=0, out=dense)
+    else:
+        for index,row in enumerate(rows):
+            dense[index] = np.asarray(row)
     if dense.shape!=(len(rows),BEES_OBSERVATION_SIZE):
         return None
     tensor = torch.from_numpy(dense)
@@ -3508,7 +3511,7 @@ def _prepare_poca_observation_chunk(policy, buffer):
     return {"pool":pool,"rows":count,"groups":lookups,"limits":limits,
             "presence":presence,"weapons":weapons,"movement":movement,
             "faction":dense[:count,FACTION_INDEX].copy(),
-            "fingerprints":PreparedObservationChunks.fingerprints(pool)}
+            "fingerprints":PreparedObservationChunks.fingerprints(pool) if maximum else None}
 
 
 def _poca_observation_slice(buffer, start, stop):
