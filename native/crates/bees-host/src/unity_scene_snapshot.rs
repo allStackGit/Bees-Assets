@@ -549,6 +549,8 @@ impl UnityVec2 {
 #[derive(Deserialize)]
 struct UnitySnapshot {
     targeting_context: Option<UnityTargetingContext>,
+    #[serde(default)]
+    source_pool_item_count: Option<i64>,
     source_frame_count: Option<i32>,
     schema_version: u32,
     level_name: String,
@@ -1063,6 +1065,7 @@ pub enum NativeSnapshotError {
     Read { path: PathBuf, error: io::Error },
     Malformed(serde_json::Error),
     UnsupportedSchema(u32),
+    InvalidSourcePoolFrontier,
     InvalidLevelBounds,
     InvalidCameraZoom,
     MissingWeaponRankingClock,
@@ -1431,6 +1434,8 @@ pub struct NativeSceneMission {
 #[derive(Clone)]
 pub struct NativePhysicalScene {
     pub targeting_context: Option<bees_gameplay::squad_targeting::NativeTargetingContext>,
+    /// Unity's next unused Stage identity, including retired pooled objects.
+    pub source_pool_item_count: Option<i64>,
     bee_side: i32,
     pub human_side: i32,
     pub source_frame_count: Option<i32>,
@@ -4709,6 +4714,15 @@ impl NativePhysicalScene {
     ) -> Result<NativeAuthoredLevel<NativePolicyOnlyMetadata, A>,
         NativePolicyOnlyLevelError>
     {
+        if self.source_pool_item_count.is_some_and(|frontier|
+            setup.entity_id_allocator.load(
+                std::sync::atomic::Ordering::Relaxed,
+            ) < frontier
+        ) {
+            return Err(NativePolicyOnlyLevelError::Snapshot(
+                NativeSnapshotError::InvalidSourcePoolFrontier,
+            ));
+        }
         // Native scene files can own the complete campaign/wave/script
         // contract instead of needing a Unity-export launch wrapper.
         // An external setup remains valid for legacy scenes, but a
@@ -5733,6 +5747,24 @@ impl NativePhysicalScene {
         if !(20..=SNAPSHOT_VERSION).contains(&raw.schema_version) {
             return Err(NativeSnapshotError::UnsupportedSchema(raw.schema_version));
         }
+        let source_pool_item_count = if raw.schema_version >= 35 {
+            let frontier = raw.source_pool_item_count
+                .filter(|frontier| *frontier > 0 && *frontier < i64::MAX)
+                .ok_or(NativeSnapshotError::InvalidSourcePoolFrontier)?;
+            let mut source_ids = HashSet::new();
+            for id in raw.ships.iter().map(|ship| ship.entity_id)
+                .chain(raw.obstacles.iter().map(|obstacle| obstacle.entity_id))
+                .chain(raw.map_objects.iter().map(|object| object.entity_id))
+                .chain(raw.squads.iter().map(|squad| squad.item_id))
+            {
+                if id <= 0 || id >= frontier || !source_ids.insert(id) {
+                    return Err(NativeSnapshotError::InvalidSourcePoolFrontier);
+                }
+            }
+            Some(frontier)
+        } else {
+            raw.source_pool_item_count
+        };
         if raw.native_policy_authored_episode &&
             (raw.schema_version < 35 ||
              !raw.native_policy_capabilities_captured ||
@@ -6794,6 +6826,7 @@ impl NativePhysicalScene {
             randomize_static_obstacles: false,
             bee_side: raw.bee_side,
             human_side: raw.human_side,
+            source_pool_item_count,
             source_frame_count: raw.source_frame_count,
             targeting_context,
             schema_version: raw.schema_version,

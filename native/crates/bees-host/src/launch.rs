@@ -14875,7 +14875,9 @@ fn run_battle(
         highest_squad_item_id.checked_add(1)
             .filter(|&id| id < i64::MAX)
             .ok_or_else(|| invalid("Stage squad identities exhausted during setup"))?,
-    );
+    ).max(source_levels.iter().filter_map(|source|
+        source.source_pool_item_count
+    ).max().unwrap_or(1));
 
     // Every world shares the one source Stage pool identity stream, even
     // when an opted-in physics worker admits a newly spawned child squad.
