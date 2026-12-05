@@ -49,11 +49,19 @@ pub enum NativeMissionCue {
     NeptuneProductionBriefing,
     NeptuneProductionRetreatOpened,
     NeptuneProductionEnding,
+    NeptuneProductionEndingOutcome {
+        last_ship_retreated: bool,
+        player_victory: bool,
+    },
     PlutoEvacuationBriefing,
     PlutoEvacuationSplitterShot,
     PlutoEvacuationYellowJacketHit,
     PlutoEvacuationComplete,
     UranusNewThreatBriefing,
+    UranusNewThreatEndingOutcome {
+        barges_survived: bool,
+        has_cruiser: bool,
+    },
     /// The actual wave arrival, not a guessed elapsed-time trigger.
     /// Its selected narrative line remains unrelated to order scheduling.
     NeptuneProductionWave { number: u32 },
@@ -74,8 +82,16 @@ pub enum NativeMissionCue {
     UranusDefensiveBriefing,
     UranusDefensiveRetreatOpened,
     UranusDefensiveEnding,
+    UranusDefensiveEndingOutcome {
+        last_ship_retreated: bool,
+        player_victory: bool,
+    },
     UranusOffensiveBriefing,
     UranusOffensiveEnding,
+    UranusOffensiveEndingOutcome {
+        has_factory: bool,
+        player_victory: bool,
+    },
     UploadTen,
     UploadTwentyFour,
     UploadFifty,
@@ -94,6 +110,34 @@ impl NativeMissionCue {
                 CampaignCue::FireTankSpotted { object_id }) => expected == object_id,
             (Self::FireTankDestroyedObject { object_id: expected },
                 CampaignCue::FireTankDestroyed { object_id }) => expected == object_id,
+            (Self::NeptuneProductionEndingOutcome {
+                last_ship_retreated: expected_retreated,
+                player_victory: expected_victory,
+            }, CampaignCue::NeptuneProductionEnding {
+                last_ship_retreated, player_victory,
+            }) => expected_retreated == last_ship_retreated &&
+                expected_victory == player_victory,
+            (Self::UranusNewThreatEndingOutcome {
+                barges_survived: expected_barges,
+                has_cruiser: expected_cruiser,
+            }, CampaignCue::UranusNewThreatEnding {
+                barges_survived, has_cruiser,
+            }) => expected_barges == barges_survived &&
+                expected_cruiser == has_cruiser,
+            (Self::UranusDefensiveEndingOutcome {
+                last_ship_retreated: expected_retreated,
+                player_victory: expected_victory,
+            }, CampaignCue::UranusDefensiveEnding {
+                last_ship_retreated, player_victory,
+            }) => expected_retreated == last_ship_retreated &&
+                expected_victory == player_victory,
+            (Self::UranusOffensiveEndingOutcome {
+                has_factory: expected_factory,
+                player_victory: expected_victory,
+            }, CampaignCue::UranusOffensiveEnding {
+                has_factory, player_victory,
+            }) => expected_factory == has_factory &&
+                expected_victory == player_victory,
             pair => matches!(pair,
             (Self::PlutoAnomalyBriefing, CampaignCue::PlutoAnomalyBriefing) |
             (Self::PlutoHoneybeeSpotted,
@@ -182,16 +226,19 @@ impl NativeMissionCue {
                     Self::PlutoReinforcementsVictory | Self::PlutoReinforcementsDefeat),
             Some(CampaignDialogueSpec::NeptuneProduction { .. }) =>
                 matches!(self, Self::NeptuneProductionBriefing |
-                    Self::NeptuneProductionRetreatOpened | Self::NeptuneProductionEnding) ||
+                    Self::NeptuneProductionRetreatOpened | Self::NeptuneProductionEnding |
+                    Self::NeptuneProductionEndingOutcome { .. }) ||
                 matches!(self, Self::NeptuneProductionWave { number } if number > 0),
             Some(CampaignDialogueSpec::UranusDefensive { .. }) =>
                 matches!(self, Self::UranusDefensiveBriefing |
-                    Self::UranusDefensiveRetreatOpened | Self::UranusDefensiveEnding) ||
+                    Self::UranusDefensiveRetreatOpened | Self::UranusDefensiveEnding |
+                    Self::UranusDefensiveEndingOutcome { .. }) ||
                 matches!(self, Self::UranusDefensiveWave { number } if (1..=6).contains(&number)),
             Some(CampaignDialogueSpec::UranusOffensive { .. }) =>
                 matches!(self, Self::UranusBumblebeeSpotted |
                     Self::UranusBumblebeeHit | Self::UranusBumblebeeDestroyed |
-                    Self::UranusOffensiveBriefing | Self::UranusOffensiveEnding),
+                    Self::UranusOffensiveBriefing | Self::UranusOffensiveEnding |
+                    Self::UranusOffensiveEndingOutcome { .. }),
             Some(CampaignDialogueSpec::TitaniaMinesweeper { .. }) =>
                 matches!(self, Self::MinesweeperBriefing | Self::FireTankSpotted |
                     Self::FireTankDestroyed | Self::MinesweeperVictory |
@@ -207,7 +254,8 @@ impl NativeMissionCue {
             Some(CampaignDialogueSpec::UranusNewThreat { .. }) =>
                 matches!(self, Self::UranusNewThreatBriefing |
                     Self::UranusBargeLost | Self::UranusBargeCharged |
-                    Self::UranusReinforcements | Self::UranusNewThreatEnding),
+                    Self::UranusReinforcements | Self::UranusNewThreatEnding |
+                    Self::UranusNewThreatEndingOutcome { .. }),
             Some(CampaignDialogueSpec::PlutoPushback { .. }) =>
                 matches!(self, Self::PlutoPushbackBriefing |
                     Self::PlutoPushbackVictory | Self::PlutoPushbackDefeat),
