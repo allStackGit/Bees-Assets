@@ -2256,7 +2256,7 @@ impl NativePhysicalScene {
     fn pluto_anomaly_handoff_is_authored(
         &self, player_side: i32, scout_id: i64,
         honeybee_id: i64, gunship_id: i64, gunship_briefing_after_entry: bool,
-        gunship_contact_briefing: bool,
+        gunship_contact_briefing: bool, withdrawal_before_report: bool,
         waves: &[crate::reinforcements::NativeReinforcementPlan],
         queues: &[crate::policy_only_metadata::NativeScriptedQueuePlan],
     ) -> bool {
@@ -2298,14 +2298,21 @@ impl NativePhysicalScene {
             squad.members.contains(&scout_id)
         );
         let departure = scout_squad.is_some_and(|scout_squad| {
-            queues.iter().filter(|queue|
-                queue.squad_item_id == scout_squad.item_id &&
-                matches!(queue.activation,
-                    NativeScriptedActivation::OnCampaignCue(
-                        NativeMissionCue::PlutoHoneybeeSpotted)) &&
-                queue.orders.iter().any(|order|
-                    matches!(order, NativeScriptedOrder::MoveToPoint { .. }))
-            ).count() == 1
+            let authored = queues.iter().filter(|queue|
+                queue.squad_item_id == scout_squad.item_id
+            ).collect::<Vec<_>>();
+            if withdrawal_before_report && authored.is_empty() {
+                // NativePolicyOnlyMetadata installs the source south-edge
+                // exit sequence from the exact campaign identities.
+                true
+            } else {
+                authored.len() == 1 &&
+                    matches!(authored[0].activation,
+                        NativeScriptedActivation::OnCampaignCue(
+                            NativeMissionCue::PlutoHoneybeeSpotted)) &&
+                    authored[0].orders.iter().any(|order|
+                        matches!(order, NativeScriptedOrder::MoveToPoint { .. }))
+            }
         });
         let honeybee_squad = self.source_squads.iter().find(|squad|
             squad.side == 3 - player_side &&
@@ -5016,7 +5023,8 @@ impl NativePhysicalScene {
                 )) ||
                 !self.pluto_anomaly_handoff_is_authored(
                     player_side, scout_id, honeybee_id, gunship_id, gunship_briefing_after_entry,
-                    gunship_contact_briefing, &setup.reinforcements, &setup.scripted_queues,
+                    gunship_contact_briefing, withdrawal_before_report,
+                    &setup.reinforcements, &setup.scripted_queues,
                 ) ||
                 // This encounter is an ordinary source combat Level, not
                 // a fabricated reward or independently simulated mission.

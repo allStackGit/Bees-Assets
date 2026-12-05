@@ -418,6 +418,31 @@ impl NativePolicyOnlyMetadata {
             }
         }
         if let Some(CampaignDialogueSpec::PlutoAnomaly {
+            player_side, scout_id, withdrawal_before_report: true, ..
+        }) = campaign {
+            if let Some(scout) = squads.iter().find(|squad|
+                squad.side == player_side && squad.members.as_slice() == [scout_id]
+            ) {
+                if !plans.iter().any(|plan|
+                    plan.squad_item_id == scout.owner.squad_id
+                ) {
+                    // The campaign queue's point is resolved by the
+                    // existing live south-edge exit handler when this cue
+                    // fires; the placeholder is never sent to movement.
+                    plans.push(NativeScriptedQueuePlan {
+                        squad_item_id: scout.owner.squad_id,
+                        repeat: false,
+                        activation: NativeScriptedActivation::OnCampaignCue(
+                            NativeMissionCue::PlutoHoneybeeSpotted,
+                        ),
+                        orders: vec![NativeScriptedOrder::MoveToPoint {
+                            destination: Vec2::new(0.0, 0.0),
+                        }],
+                    });
+                }
+            }
+        }
+        if let Some(CampaignDialogueSpec::PlutoAnomaly {
             player_side, honeybee_id, gunship_id, gunship_contact_briefing, ..
         }) = campaign {
             let gunship = squads.iter().find(|squad|
