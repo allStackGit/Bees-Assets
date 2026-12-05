@@ -80,6 +80,9 @@ pub enum NativeMissionCue {
     UranusBumblebeeSpotted,
     UranusBumblebeeHit,
     UranusBumblebeeDestroyed,
+    UranusBumblebeeSpottedObject { object_id: i64 },
+    UranusBumblebeeHitObject { object_id: i64 },
+    UranusBumblebeeDestroyedObject { object_id: i64 },
     FireTankSpotted,
     /// A particular real discovered Fire Tank, not any member of a field.
     /// Scripts may begin point-fire only after this exact contact.
@@ -155,6 +158,15 @@ impl NativeMissionCue {
                 has_factory, player_victory,
             }) => expected_factory == has_factory &&
                 expected_victory == player_victory,
+            (Self::UranusBumblebeeSpottedObject { object_id: expected },
+                CampaignCue::UranusOffensiveBumblebeeSpottedObject { object_id }) =>
+                expected == object_id,
+            (Self::UranusBumblebeeHitObject { object_id: expected },
+                CampaignCue::UranusOffensiveBumblebeeHitObject { object_id }) =>
+                expected == object_id,
+            (Self::UranusBumblebeeDestroyedObject { object_id: expected },
+                CampaignCue::UranusOffensiveBumblebeeDestroyedObject { object_id }) =>
+                expected == object_id,
             (Self::BeenocularsBriefingFireStatus { under_heavy_fire: expected },
                 CampaignCue::BeenocularsBriefing { under_heavy_fire }) =>
                     expected == under_heavy_fire,
@@ -220,9 +232,15 @@ impl NativeMissionCue {
             (Self::PlutoEvacuationYellowJacketHit, CampaignCue::PlutoEvacuationYellowJacketHit) |
             (Self::PlutoEvacuationComplete, CampaignCue::PlutoEvacuationComplete { .. }) |
             (Self::UranusNewThreatBriefing, CampaignCue::UranusNewThreatBriefing) |
-            (Self::UranusBumblebeeSpotted, CampaignCue::UranusOffensiveBumblebeeSpotted) |
-            (Self::UranusBumblebeeHit, CampaignCue::UranusOffensiveBumblebeeHit) |
-            (Self::UranusBumblebeeDestroyed, CampaignCue::UranusOffensiveBumblebeeDestroyed) |
+            (Self::UranusBumblebeeSpotted,
+                CampaignCue::UranusOffensiveBumblebeeSpotted |
+                    CampaignCue::UranusOffensiveBumblebeeSpottedObject { .. }) |
+            (Self::UranusBumblebeeHit,
+                CampaignCue::UranusOffensiveBumblebeeHit |
+                    CampaignCue::UranusOffensiveBumblebeeHitObject { .. }) |
+            (Self::UranusBumblebeeDestroyed,
+                CampaignCue::UranusOffensiveBumblebeeDestroyed |
+                    CampaignCue::UranusOffensiveBumblebeeDestroyedObject { .. }) |
             (Self::FireTankSpotted, CampaignCue::FireTankSpotted { .. }) |
             (Self::FireTankDestroyed, CampaignCue::FireTankDestroyed { .. }) |
             (Self::UranusBargeLost, CampaignCue::UranusNewThreatBargeLost) |
@@ -273,11 +291,18 @@ impl NativeMissionCue {
                     Self::UranusDefensiveEndingOutcome { .. }) ||
                 matches!(self, Self::UranusDefensiveWave { number } |
                     Self::UranusDefensiveWaveLine { number, .. } if (1..=6).contains(&number)),
-            Some(CampaignDialogueSpec::UranusOffensive { .. }) =>
+            Some(CampaignDialogueSpec::UranusOffensive { bumblebee_id, .. }) =>
                 matches!(self, Self::UranusBumblebeeSpotted |
                     Self::UranusBumblebeeHit | Self::UranusBumblebeeDestroyed |
                     Self::UranusOffensiveBriefing | Self::UranusOffensiveEnding |
-                    Self::UranusOffensiveEndingOutcome { .. }),
+                    Self::UranusOffensiveEndingOutcome { .. }) ||
+                match self {
+                    Self::UranusBumblebeeSpottedObject { object_id } |
+                    Self::UranusBumblebeeHitObject { object_id } |
+                    Self::UranusBumblebeeDestroyedObject { object_id } =>
+                        object_id > 0 && object_id == bumblebee_id,
+                    _ => false,
+                },
             Some(CampaignDialogueSpec::TitaniaMinesweeper { .. }) =>
                 matches!(self, Self::MinesweeperBriefing | Self::FireTankSpotted |
                     Self::FireTankDestroyed | Self::MinesweeperVictory |

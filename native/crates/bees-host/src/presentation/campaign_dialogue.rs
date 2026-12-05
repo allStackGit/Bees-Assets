@@ -404,15 +404,18 @@ pub(crate) fn lines(cue: CampaignCue) -> &'static [(&'static str, &'static str)]
             ("Samuel", "We aren’t receiving any human signals, but it does look like there’s fighting ahead."),
             ("Yoshiko", "Let’s get in there! And fast!"),
         ],
-        CampaignCue::UranusOffensiveBumblebeeSpotted => &[
+        CampaignCue::UranusOffensiveBumblebeeSpotted |
+        CampaignCue::UranusOffensiveBumblebeeSpottedObject { .. } => &[
             ("Oviya", "Commander! This is a bee ship we haven’t seen before. Be careful; we don’t know what it can do."),
         ],
-        CampaignCue::UranusOffensiveBumblebeeHit => &[
+        CampaignCue::UranusOffensiveBumblebeeHit |
+        CampaignCue::UranusOffensiveBumblebeeHitObject { .. } => &[
             ("Samuel", "We just took massive damage from the unknown ship, commander!"),
             ("Yoshiko", "Find a way to take it out!"),
             ("Joey", "That’s not gonna be so easy. Its weapon has a huge range from what I can tell."),
         ],
-        CampaignCue::UranusOffensiveBumblebeeDestroyed => &[
+        CampaignCue::UranusOffensiveBumblebeeDestroyed |
+        CampaignCue::UranusOffensiveBumblebeeDestroyedObject { .. } => &[
             ("Samuel", "Good work, commander. That was scary."),
             ("Marco", "I’m sure there will be more later…"),
         ],

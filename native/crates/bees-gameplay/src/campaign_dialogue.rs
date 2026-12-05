@@ -231,6 +231,11 @@ pub enum CampaignCue {
     UranusOffensiveBumblebeeSpotted,
     UranusOffensiveBumblebeeHit,
     UranusOffensiveBumblebeeDestroyed,
+    /// Identity-bearing Uranus I encounter cues. The legacy unit variants
+    /// remain readable for existing checkpoints and older authored runs.
+    UranusOffensiveBumblebeeSpottedObject { object_id: i64 },
+    UranusOffensiveBumblebeeHitObject { object_id: i64 },
+    UranusOffensiveBumblebeeDestroyedObject { object_id: i64 },
     UranusOffensiveEnding { has_factory: bool, player_victory: bool },
 }
 
@@ -867,12 +872,26 @@ impl CampaignDialogue {
                 hit_reported: false, destroyed_reported: false, ..
             }, CampaignCue::UranusOffensiveBriefing) => sequence == 0,
             (DialogueMode::UranusOffensive { discovered: true, hit_reported: false,
+                destroyed_reported: false, bumblebee_id, .. },
+                CampaignCue::UranusOffensiveBumblebeeSpottedObject { object_id }) =>
+                object_id == *bumblebee_id && sequence == 1,
+            (DialogueMode::UranusOffensive { discovered: true, hit_reported: false,
                 destroyed_reported: false, .. },
                 CampaignCue::UranusOffensiveBumblebeeSpotted) => sequence == 1,
+            (DialogueMode::UranusOffensive { discovered: true, hit_seen: true,
+                hit_reported: true, destroyed_reported, bumblebee_id, .. },
+                CampaignCue::UranusOffensiveBumblebeeHitObject { object_id }) =>
+                object_id == *bumblebee_id &&
+                    sequence == 2 + u32::from(*destroyed_reported),
             (DialogueMode::UranusOffensive { discovered: true, hit_seen: true,
                 hit_reported: true, destroyed_reported, .. },
                 CampaignCue::UranusOffensiveBumblebeeHit) =>
                 sequence == 2 + u32::from(*destroyed_reported),
+            (DialogueMode::UranusOffensive { discovered: true, hit_reported,
+                destroyed_reported: true, bumblebee_id, .. },
+                CampaignCue::UranusOffensiveBumblebeeDestroyedObject { object_id }) =>
+                object_id == *bumblebee_id &&
+                    sequence == 2 + u32::from(*hit_reported),
             (DialogueMode::UranusOffensive { discovered: true, hit_reported,
                 destroyed_reported: true, .. },
                 CampaignCue::UranusOffensiveBumblebeeDestroyed) =>
@@ -1493,7 +1512,9 @@ impl CampaignDialogue {
             // must not count as the later "ShipsHit" callback.
             if !*discovered && source_bumblebee_spotted {
                 *discovered = true;
-                return Some(CampaignCue::UranusOffensiveBumblebeeSpotted);
+                return Some(CampaignCue::UranusOffensiveBumblebeeSpottedObject {
+                    object_id: *bumblebee_id,
+                });
             }
             let both_sides_fighting = [self.player_side, 3 - self.player_side]
                 .into_iter().all(|side|
@@ -1513,12 +1534,16 @@ impl CampaignDialogue {
             ));
             if *hit_seen && !*hit_reported {
                 *hit_reported = true;
-                return Some(CampaignCue::UranusOffensiveBumblebeeHit);
+                return Some(CampaignCue::UranusOffensiveBumblebeeHitObject {
+                    object_id: *bumblebee_id,
+                });
             }
             if !*destroyed_reported && world.ship(*bumblebee_id)
                 .is_some_and(|ship| ship.vitals.is_dead()) {
                 *destroyed_reported = true;
-                return Some(CampaignCue::UranusOffensiveBumblebeeDestroyed);
+                return Some(CampaignCue::UranusOffensiveBumblebeeDestroyedObject {
+                    object_id: *bumblebee_id,
+                });
             }
             return None;
         }
