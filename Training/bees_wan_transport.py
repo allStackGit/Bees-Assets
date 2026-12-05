@@ -319,17 +319,18 @@ def _restore_collector_observation(width, occupancy, values):
     # Preserve float32 bit patterns, including negative zero and NaNs.
     result = np.zeros(width, dtype=np.uint32)
     mask = np.unpackbits(np.frombuffer(occupancy, dtype=np.uint8),
-                         count=width, bitorder="little").astype(bool)
+                         count=width, bitorder="little").view(np.bool_)
     result[mask] = np.frombuffer(values, dtype=np.uint32)
     return result.view(np.float32)
 
 
 class CollectorObservation:
-    """Lossless sparse immutable row, decoded to a stock ndarray on receipt.
+    """Lossless sparse immutable row with explicit dense materialization.
 
     The pickle representation contains only the occupancy bitmap and nonzero
-    float bits. No collector-side dense materialization or learner API change
-    is needed. Pickle memoization preserves shared focal/group/next rows.
+    float bits. A prepared learner can keep rows compact and unpack them
+    directly into the destination batch; legacy decoders retain dense rows.
+    Pickle memoization preserves shared focal/group/next rows.
     """
     __slots__ = ("width", "occupancy", "values")
 
@@ -358,11 +359,29 @@ class CollectorObservation:
         return (self.width,)
 
     @property
+    def dtype(self):
+        import numpy as np
+        return np.dtype(np.float32)
+
+    @property
     def nbytes(self):
         return len(self.occupancy) + len(self.values)
 
+    def copy_into(self, destination):
+        """Restore exact float bits into an existing contiguous float32 row."""
+        import numpy as np
+        if destination.shape != self.shape or destination.dtype != self.dtype:
+            raise ValueError("Invalid compact observation destination.")
+        target = destination.view(np.uint32)
+        target.fill(0)
+        mask = np.unpackbits(np.frombuffer(self.occupancy, dtype=np.uint8),
+                             count=self.width, bitorder="little").view(np.bool_)
+        target[mask] = np.frombuffer(self.values, dtype=np.uint32)
+
     def __array__(self, dtype=None, copy=None):
-        row = _restore_collector_observation(self.width, self.occupancy, self.values)
+        import numpy as np
+        row = np.empty(self.width, dtype=np.float32)
+        self.copy_into(row)
         return row if dtype is None else row.astype(dtype, copy=False)
 
     def __reduce_ex__(self, protocol):
