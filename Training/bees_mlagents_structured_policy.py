@@ -1222,18 +1222,32 @@ class CompactLocalDecisions:
     @classmethod
     def merge(cls,steps,action_spec,*,require_savings=False):
         import numpy as np
-        parts=[]
-        for row in steps:
-            if isinstance(row,cls):
-                packed=row.observations
-            elif len(row.obs)==1:
-                packed=CompactInferenceObservations.pack(row.obs[0])
-            else:
+        # For a bounded all-dense collector wave, scan the families once
+        # rather than constructing six arrays per worker and then merging
+        # every family. The temporary dense copy is at most 64 rows.
+        if (len(steps)>1 and sum(map(len,steps))<=64
+                and all(not isinstance(row,cls) and len(row.obs)==1
+                        and isinstance(row.obs[0],np.ndarray)
+                        and row.obs[0].dtype==np.float32
+                        and row.obs[0].shape==(len(row),BEES_OBSERVATION_SIZE)
+                        for row in steps)):
+            observations=CompactInferenceObservations.pack(
+                np.concatenate([row.obs[0] for row in steps],axis=0))
+            if observations is None:
                 return None
-            if packed is None:
-                return None
-            parts.append(packed)
-        observations=CompactInferenceObservations.merge(parts)
+        else:
+            parts=[]
+            for row in steps:
+                if isinstance(row,cls):
+                    packed=row.observations
+                elif len(row.obs)==1:
+                    packed=CompactInferenceObservations.pack(row.obs[0])
+                else:
+                    return None
+                if packed is None:
+                    return None
+                parts.append(packed)
+            observations=CompactInferenceObservations.merge(parts)
         if require_savings and observations.nbytes>=observations.count*BEES_OBSERVATION_SIZE*4*0.8:
             return None
         masks=None
@@ -1332,7 +1346,9 @@ def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=F
             capacity = min(capacity,batch_size*count+1)
             padding = capacity-len(active)
         if padding:
-            active = np.pad(active,(0,padding),constant_values=-1)
+            padded_indices = np.full(capacity,-1,dtype=active.dtype)
+            padded_indices[:len(active)] = active
+            active = padded_indices
         arrays.append((name, active))
         scope[name] = {"batch_size":batch_size, "slot_count":count,
                        "single_occupied":bool(not graph_buckets and
@@ -1351,8 +1367,12 @@ def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=F
                 scope[name]["attention_padding"] = len(active)
             segments.append((name,offsets,maximum))
         if compact:
-            features[name] = (np.pad(selected,((0,padding),(0,0)))
-                              if padding else selected)
+            if padding:
+                padded_features = np.zeros((capacity,width),dtype=selected.dtype)
+                padded_features[:len(selected)] = selected
+                features[name] = padded_features
+            else:
+                features[name] = selected
         if name in ("parent","allies","enemies"):
             selected = features[name] if compact else selected
             weapons.append(selected[:,ENTITY_BASE_SIZE:ENEMY_SIZE:OBSERVED_WEAPON_SIZE])
@@ -1375,8 +1395,12 @@ def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=F
         if compact_observations is not None:
             for name in ("fixed","self_weapons","faction"):
                 feature=getattr(compact_observations,name)
-                features[name]=(np.pad(feature,((0,batch_size-real_count),)+
-                                    ((0,0),)*(feature.ndim-1)) if batch_size>real_count else feature)
+                if batch_size>real_count:
+                    padded_feature = np.zeros((batch_size,*feature.shape[1:]),dtype=feature.dtype)
+                    padded_feature[:real_count] = feature
+                    features[name] = padded_feature
+                else:
+                    features[name] = feature
         else:
             features["fixed"] = np.concatenate(
                 [values[:,start:start+size] for start,size in _NORMALIZED_FIXED_RANGES],axis=1)
