@@ -34,16 +34,26 @@ def load_manifest(path: Path) -> dict:
             not isinstance(manifest["missions"], list) or
             not 1 <= len(manifest["missions"]) <= 128):
         raise ValueError("Original campaign collection needs source manifest schema 1 and 1..128 missions")
-    required = {"source", "stage_palette", "seed", "max_rounds"}
-    optional = {"level_contract", "hivemind_config", "ai_tactics",
+    required = {"stage_palette", "seed", "max_rounds"}
+    optional = {"source", "source_capture", "level_contract", "hivemind_config", "ai_tactics",
                 "broadphase_cell_size", "physics_workers", "navigation_workers",
                 "deferred_hivemind"}
     for index, mission in enumerate(manifest["missions"], start=1):
         if (not isinstance(mission, dict) or
                 not required.issubset(mission) or
                 set(mission) - required - optional or
+                (("source" in mission) == ("source_capture" in mission)) or
                 any(not isinstance(mission[field], str) or not mission[field]
-                    for field in ("source", "stage_palette")) or
+                    for field in ("stage_palette",)) or
+                ("source" in mission and
+                    (not isinstance(mission["source"], str) or not mission["source"])) or
+                ("source_capture" in mission and
+                    (not isinstance(mission["source_capture"], dict) or
+                     set(mission["source_capture"]) != {"index", "source_level_options_id"} or
+                     not isinstance(mission["source_capture"]["index"], str) or
+                     not mission["source_capture"]["index"] or
+                     type(mission["source_capture"]["source_level_options_id"]) is not int or
+                     mission["source_capture"]["source_level_options_id"] < 0)) or
                 any(field in mission and
                     (not isinstance(mission[field], str) or not mission[field])
                     for field in ("level_contract", "hivemind_config")) or
@@ -57,6 +67,46 @@ def load_manifest(path: Path) -> dict:
                 any(not isinstance(value, str) or not value.strip() for value in stock.values())):
             raise ValueError("original stock FreePlay needs Unity configuration and starting-settings paths")
     return manifest
+
+
+def source_capture_path(base: Path, reference: dict) -> Path:
+    """Resolve one content-addressed Unity export through its batch index."""
+    index_path = (base / reference["index"]).resolve(strict=True)
+    if not index_path.is_file():
+        raise ValueError("native physical capture index must be a file")
+    index = json.loads(index_path.read_text(encoding="utf-8"))
+    if not isinstance(index, dict):
+        raise ValueError("native physical capture index must be a JSON object")
+    captures = index.get("captures")
+    if (index.get("schema_version") != 1 or
+            index.get("kind") != "bees_native_physical_capture_index" or
+            not isinstance(captures, list)):
+        raise ValueError("unsupported native physical capture index")
+    source_id = reference["source_level_options_id"]
+    matches = [entry for entry in captures
+        if isinstance(entry, dict) and
+        type(entry.get("source_level_options_id")) is int and
+        entry["source_level_options_id"] == source_id]
+    if len(matches) != 1:
+        raise ValueError(
+            f"capture index must contain exactly one source mission ID {source_id}")
+    entry = matches[0]
+    name, digest = entry.get("file"), entry.get("sha256")
+    if (not isinstance(name, str) or not name or Path(name).name != name or
+            not name.endswith(".json") or not isinstance(digest, str) or
+            re.fullmatch(r"[0-9a-f]{64}", digest) is None):
+        raise ValueError(f"invalid physical capture index entry for mission {source_id}")
+    source = (index_path.parent / name).resolve(strict=True)
+    if (not source.is_relative_to(index_path.parent.resolve(strict=True)) or
+            file_sha256(source) != digest):
+        raise ValueError(f"physical capture for mission {source_id} changed after export")
+    snapshot = json.loads(source.read_text(encoding="utf-8"))
+    if (not isinstance(snapshot, dict) or
+            snapshot.get("source_level_options_id") != source_id or
+            snapshot.get("source_level_map_index") != entry.get("source_level_map_index") or
+            snapshot.get("source_level_options_name") != entry.get("source_level_options_name")):
+        raise ValueError(f"physical capture index metadata disagrees for mission {source_id}")
+    return source
 
 
 def frozen_stock_freeplay(
@@ -167,7 +217,8 @@ def author_collection(source_manifest: Path, destination: Path,
             ):
                 raise ValueError(f"Original mission {index}: unknown native AI tactic")
             run_name = f"mission-{index:03d}"
-            original = absolute(mission["source"])
+            original = absolute(mission["source"]) if "source" in mission else \
+                source_capture_path(base, mission["source_capture"])
             result = author(
                 stage / run_name,
                 original,

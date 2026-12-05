@@ -394,6 +394,25 @@ internal static class NativePhysicalSceneExporter
         public List<SourceMapObject> map_objects = new List<SourceMapObject>();
     }
 
+    [Serializable]
+    private sealed class PhysicalCaptureIndex
+    {
+        public int schema_version = 1;
+        public string kind = "bees_native_physical_capture_index";
+        public List<PhysicalCaptureReference> captures = new List<PhysicalCaptureReference>();
+    }
+
+    [Serializable]
+    private sealed class PhysicalCaptureReference
+    {
+        public int source_level_options_id;
+        public int source_level_map_index;
+        public string source_level_options_name;
+        public string level_name;
+        public string file;
+        public string sha256;
+    }
+
     [MenuItem("Bees/Native/Export Selected Level Physical Scene")]
     private static void Export()
     {
@@ -416,14 +435,16 @@ internal static class NativePhysicalSceneExporter
             throw new InvalidOperationException("No active Level exists for native physical capture.");
         Array.Sort(levels, (left, right) =>
             StringComparer.Ordinal.Compare(left.gameObject.name, right.gameObject.name));
+        var captures = new List<PhysicalCaptureReference>(levels.Length);
         foreach (var level in levels)
-            ExportLevel(level, contentAddressed: true);
+            captures.Add(ExportLevel(level, contentAddressed: true));
+        WriteCaptureIndex(captures);
         AssetDatabase.Refresh();
         Debug.Log("Exported " + levels.Length +
-            " initialized native Level physical sources without overwriting previous captures.");
+            " initialized native Level physical sources and their capture index without overwriting previous captures.");
     }
 
-    private static void ExportLevel(Level level, bool contentAddressed)
+    private static PhysicalCaptureReference ExportLevel(Level level, bool contentAddressed)
     {
         if (level == null || level.Stage == null || level.State == null ||
             ConfigData.Configuration == null ||
@@ -940,11 +961,7 @@ internal static class NativePhysicalSceneExporter
         // squad lifetimes and pending server commands are still supplied
         // independently; this is not a resumable gameplay checkpoint.
         string safe = Sanitize(snapshot.level_name);
-        string exportDirectory = Environment.GetEnvironmentVariable(
-            "BEES_NATIVE_PHYSICAL_EXPORT_DIR");
-        string dir = string.IsNullOrWhiteSpace(exportDirectory)
-            ? Path.Combine(Application.dataPath, "native", "assets")
-            : Path.GetFullPath(exportDirectory);
+        string dir = PhysicalExportDirectory();
         Directory.CreateDirectory(dir);
         string json = JsonUtility.ToJson(snapshot, true);
         if (queenSpawns.Count != 0)
@@ -961,6 +978,7 @@ internal static class NativePhysicalSceneExporter
         }
         string bytes = json + "\n";
         byte[] encoded = new UTF8Encoding(false).GetBytes(bytes);
+        byte[] digest = null;
         string filename = "unity-physical-" + safe;
         if (contentAddressed)
         {
@@ -968,7 +986,6 @@ internal static class NativePhysicalSceneExporter
             // Content-address the *actual physical snapshot*, including
             // weapons, spawn geometry and source squad ownership, so a
             // later campaign capture can never replace another variant.
-            byte[] digest;
             using (var sha = SHA256.Create())
                 digest = sha.ComputeHash(encoded);
             filename += "-" + BitConverter.ToString(digest, 0, 12)
@@ -986,6 +1003,36 @@ internal static class NativePhysicalSceneExporter
             WriteSnapshotAtomically(path, encoded, File.Exists(path));
         }
         Debug.Log("Exported native physical Level source: " + path);
+        return new PhysicalCaptureReference {
+            source_level_options_id = snapshot.source_level_options_id,
+            source_level_map_index = snapshot.source_level_map_index,
+            source_level_options_name = snapshot.source_level_options_name,
+            level_name = snapshot.level_name,
+            file = Path.GetFileName(path),
+            sha256 = contentAddressed
+                ? BitConverter.ToString(digest).Replace("-", "").ToLowerInvariant()
+                : "",
+        };
+    }
+
+    private static string PhysicalExportDirectory()
+    {
+        string overrideDirectory = Environment.GetEnvironmentVariable(
+            "BEES_NATIVE_PHYSICAL_EXPORT_DIR");
+        return string.IsNullOrWhiteSpace(overrideDirectory)
+            ? Path.Combine(Application.dataPath, "native", "assets")
+            : Path.GetFullPath(overrideDirectory);
+    }
+
+    private static void WriteCaptureIndex(List<PhysicalCaptureReference> captures)
+    {
+        string directory = PhysicalExportDirectory();
+        Directory.CreateDirectory(directory);
+        string json = JsonUtility.ToJson(new PhysicalCaptureIndex { captures = captures }, true) + "\n";
+        byte[] encoded = new UTF8Encoding(false).GetBytes(json);
+        WriteSnapshotAtomically(
+            Path.Combine(directory, "native-physical-capture-index.json"), encoded,
+            File.Exists(Path.Combine(directory, "native-physical-capture-index.json")));
     }
 
     private static void WriteSnapshotAtomically(string path, byte[] bytes, bool replaceExisting)
