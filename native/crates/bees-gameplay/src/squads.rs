@@ -551,7 +551,7 @@ impl NativeSquadRoster {
             .ok_or(SquadRosterError::MissingQueen(queen_id))?;
         if !world.ship(queen_id).is_some_and(|ship|
                 ship.ship_type == 17 && ship.side == side && !ship.vitals.is_dead()) ||
-            members.is_empty() || members.len() > 16 || wave_sequence == 0 ||
+            members.is_empty() || wave_sequence == 0 ||
             members.iter().any(|id| !world.ship(*id).is_some_and(|ship|
                 ship.ship_type == 22 && ship.side == side && !ship.vitals.is_dead())) ||
             self.queen_wave_owner.contains_key(&(queen_id, wave_sequence))

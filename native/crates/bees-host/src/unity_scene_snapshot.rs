@@ -6976,7 +6976,7 @@ impl NativePhysicalScene {
                     if queen_id <= 0 || sequence == 0 ||
                         squad.mother_squad_item_id.is_some() ||
                         !squad.is_minion_squad || squad.members.is_empty() ||
-                        squad.members.len() > 16 || !queen_waves.insert((queen_id, sequence)) ||
+                        !queen_waves.insert((queen_id, sequence)) ||
                         !queen_sequences.get(&queen_id).is_some_and(|latest| sequence <= *latest) ||
                         squad.members.iter().any(|id| ship_types.get(id) != Some(&22)) ||
                         !source_squads.iter().any(|candidate|

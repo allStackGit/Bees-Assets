@@ -1573,7 +1573,7 @@ impl NativePhysicalScene {
             let queen_wave_sequence = squad.queen_wave_sequence;
             if queen_id.is_some() != queen_wave_sequence.is_some() ||
                 (queen_id.is_some() && (inert || !squad.is_minion_squad ||
-                    squad.members.is_empty() || squad.members.len() > 16 ||
+                    squad.members.is_empty() ||
                     squad.saved_squad_id.is_some() || squad.hotkey_number.is_some() ||
                     mother_squad_item_id.is_some()))
             {

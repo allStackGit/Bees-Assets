@@ -81,6 +81,7 @@ impl QueenSpawnSpec {
 /// A source coroutine's elapsed scaled time and next unattempted minion.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct QueenWaveProgress {
+    pub sequence: u64,
     pub elapsed_seconds: f32,
     pub next_index: u8,
 }
@@ -132,6 +133,10 @@ impl QueenSpawnMeasurements {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct QueenWave {
+    /// Coroutine identity, retained for exact imported/checkpointed state.
+    /// Source grouping still assigns every spawn to the latest current wave.
+    #[serde(default)]
+    sequence: u64,
     elapsed_seconds: f32,
     next_index: u8,
 }
@@ -180,7 +185,7 @@ impl QueenRuntime {
 
     pub(super) fn checkpoint(&self) -> QueenRuntimeCheckpoint {
         QueenRuntimeCheckpoint {
-            schema_version: 2,
+            schema_version: 3,
             spec: Arc::clone(&self.spec),
             minions_per_wave: self.spec.minions_per_wave,
             frequency_seconds: self.spec.spawn_frequency_seconds,
@@ -197,7 +202,7 @@ impl QueenRuntime {
     pub(super) fn prepare_restore(
         &self, saved: &QueenRuntimeCheckpoint,
     ) -> Option<Self> {
-        if saved.schema_version != 2 ||
+        if !matches!(saved.schema_version, 2 | 3) ||
             !saved.spec.valid() ||
             saved.spec.as_ref() != self.spec.as_ref() ||
             saved.minions_per_wave != self.spec.minions_per_wave ||
@@ -212,11 +217,28 @@ impl QueenRuntime {
             ) {
             return None;
         }
+        let mut waves = saved.waves.clone();
+        if saved.schema_version == 2 {
+            let first_sequence = saved.next_sequence
+                .checked_sub(waves.len() as u64)?.checked_add(1)?;
+            for (index, wave) in waves.iter_mut().enumerate() {
+                wave.sequence = first_sequence.checked_add(index as u64)?;
+            }
+        }
+        if waves.iter().any(|wave|
+            wave.sequence == 0 || wave.sequence > saved.next_sequence
+        ) { return None; }
+        let mut sequences = waves.iter().map(|wave| wave.sequence)
+            .collect::<Vec<_>>();
+        sequences.sort_unstable();
+        if sequences.windows(2).any(|pair| pair[0] == pair[1]) {
+            return None;
+        }
         Some(Self {
             spec: Arc::clone(&self.spec),
             until_next_wave: saved.until_next_wave,
             next_sequence: saved.next_sequence,
-            waves: saved.waves.clone(),
+            waves,
         })
     }
 }
@@ -240,13 +262,21 @@ impl CombatWorld {
             !initial.until_next_wave_seconds.is_finite() ||
             initial.waves.iter().any(|wave|
                 !wave.elapsed_seconds.is_finite() || wave.elapsed_seconds < 0.0 ||
-                wave.next_index >= spec.minions_per_wave) ||
+                wave.next_index >= spec.minions_per_wave || wave.sequence == 0 ||
+                wave.sequence > initial.next_sequence) ||
             initial.next_sequence < initial.waves.len() as u64 ||
             initial.max_concurrent_waves < initial.waves.len()
         {
             return Err(CombatWorldError::InvalidQueenConfiguration);
         }
+        let mut sequences = initial.waves.iter().map(|wave| wave.sequence)
+            .collect::<Vec<_>>();
+        sequences.sort_unstable();
+        if sequences.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(CombatWorldError::InvalidQueenConfiguration);
+        }
         let waves = initial.waves.iter().map(|wave| QueenWave {
+            sequence: wave.sequence,
             elapsed_seconds: wave.elapsed_seconds,
             next_index: wave.next_index,
         }).collect();
@@ -408,6 +438,7 @@ impl CombatWorld {
                 runtime.next_sequence = runtime.next_sequence.checked_add(1)
                     .ok_or(CombatWorldError::EntityIdExhausted)?;
                 runtime.waves.push(QueenWave {
+                    sequence: runtime.next_sequence,
                     elapsed_seconds: 0.0, next_index: 0,
                 });
                 runtime.until_next_wave += runtime.spec.spawn_frequency_seconds;

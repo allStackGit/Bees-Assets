@@ -1588,6 +1588,7 @@ internal static class NativePhysicalSceneExporter
             initial_minions_spawned = queen.MinionsSpawned,
             initial_max_concurrent_waves = queen.MaxConcurrentWaves,
             initial_active_waves = queen.ActiveWaveExportState.Select(wave => new {
+                sequence = wave.sequence,
                 elapsed_seconds = wave.elapsed_seconds,
                 next_index = wave.next_minion_index,
             }).ToArray(),
