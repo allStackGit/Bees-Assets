@@ -21,6 +21,7 @@ fn factory_available(
     has_reserve || world.ships().iter().any(|ship|
         ship.side == player_side &&
         ship.ship_type == bees_sim::combat_world::MINING_FACTORY_TYPE &&
+        world.ship_fleet_identity(ship.entity_id).is_some_and(|id| id > 0) &&
         !ship.vitals.is_dead()
     )
 }
