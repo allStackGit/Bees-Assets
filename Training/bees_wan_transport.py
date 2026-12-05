@@ -285,6 +285,63 @@ def decode_trajectory_frame(data, *, own_buffers=False):
     return value
 
 
+def _restore_collector_observation(width, occupancy, values):
+    import numpy as np
+
+    # Preserve float32 bit patterns, including negative zero and NaNs.
+    result = np.zeros(width, dtype=np.uint32)
+    mask = np.unpackbits(np.frombuffer(occupancy, dtype=np.uint8),
+                         count=width, bitorder="little").astype(bool)
+    result[mask] = np.frombuffer(values, dtype=np.uint32)
+    return result.view(np.float32)
+
+
+class CollectorObservation:
+    """Lossless sparse immutable row, decoded to a stock ndarray on receipt.
+
+    The pickle representation contains only the occupancy bitmap and nonzero
+    float bits. No collector-side dense materialization or learner API change
+    is needed. Pickle memoization preserves shared focal/group/next rows.
+    """
+    __slots__ = ("width", "occupancy", "values")
+
+    def __init__(self, width, occupancy, values):
+        self.width, self.occupancy, self.values = width, occupancy, values
+
+    @classmethod
+    def pack(cls, row):
+        import numpy as np
+
+        if (not isinstance(row, np.ndarray) or row.dtype != np.float32
+                or row.ndim != 1 or row.size < 256):
+            return row
+        bits = row.view(np.uint32)
+        mask = bits != 0
+        count = int(np.count_nonzero(mask))
+        if (row.size + 7)//8 + count*4 + 128 >= row.nbytes:
+            # A dense row must still own its storage instead of pinning
+            # the complete batched observation from the Unity step.
+            return row.copy()
+        return cls(row.size, np.packbits(mask, bitorder="little").tobytes(),
+                   bits[mask].tobytes())
+
+    @property
+    def shape(self):
+        return (self.width,)
+
+    @property
+    def nbytes(self):
+        return len(self.occupancy) + len(self.values)
+
+    def __array__(self, dtype=None, copy=None):
+        row = _restore_collector_observation(self.width, self.occupancy, self.values)
+        return row if dtype is None else row.astype(dtype, copy=False)
+
+    def __reduce_ex__(self, protocol):
+        return (_restore_collector_observation,
+                (self.width, self.occupancy, self.values))
+
+
 class TerminalExperience(NamedTuple):
     reward: float
     group_reward: float
