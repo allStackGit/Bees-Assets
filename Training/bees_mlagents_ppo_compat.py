@@ -6790,7 +6790,12 @@ def _poca_secondary_memory_admitted(optimizer, shape, input_bytes):
         torch.cuda.empty_cache()
     previous = getattr(optimizer, "_bees_secondary_budget", None)
     if previous != budget:
-        torch.cuda.set_per_process_memory_fraction(budget/total, 1)
+        # PyTorch 2.8's native caching allocator calls SetDevice(1)
+        # without restoring the caller's current device. The primary
+        # learner must remain on its authoritative device after admission,
+        # including rejected/retired secondary work and value-only calls.
+        with torch.cuda.device(1):
+            torch.cuda.set_per_process_memory_fraction(budget/total, 1)
         optimizer._bees_secondary_budget = budget
     optimizer._bees_secondary_inference_reserve = inference_reserve
     return True
@@ -9287,9 +9292,12 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         # implicit tensors. Do not call torch.set_default_device() here: in PyTorch
         # 2.1.x that function owns one global DeviceContext and attempts to exit the
         # trainer thread's context from this worker thread.
-        from mlagents.torch_utils import default_device, torch
+        from mlagents.torch_utils import torch
 
-        device = default_device()
+        # ML-Agents' preferred "cuda" device is unindexed. Bind the
+        # update thread to the actual authoritative actor parameters, not
+        # the thread's last selected accelerator.
+        device = next(trainer.policy.actor.parameters()).device
         _POCA_ASYNC_UPDATE_STATE.buffer = frozen_buffer
         try:
             if getattr(device, "type", None) == "cuda":
@@ -11988,6 +11996,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             transfer_started = time.perf_counter()
             cached = _select_poca_update_tensor_cache(
                 tensor_cache, indices,
+                device_override=next(self.policy.actor.parameters()).device,
                 defer_observations=bool(getattr(_POCA_UPDATE_CACHE_STATE, "admitted_dual_share", 0)),
                 forward_plan=getattr(_POCA_UPDATE_CACHE_STATE, "primary_prefetched_plan", None),
             )
