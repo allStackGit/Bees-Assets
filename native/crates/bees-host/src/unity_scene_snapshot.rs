@@ -2213,7 +2213,7 @@ impl NativePhysicalScene {
                 NativeMissionCue::PlutoReinforcementsCombatReady)
         ));
         let Some(wave) = combat_waves.next() else { return false };
-        if combat_waves.next().is_some() || wave.squad_item_ids.len() != 3 {
+        if combat_waves.next().is_some() || wave.squad_item_ids.len() > 3 {
             return false;
         }
         // The authored Pluto II enemy wave begins at the exact source
@@ -2231,21 +2231,22 @@ impl NativePhysicalScene {
         ) {
             return false;
         }
-        let mut bee_types = Vec::with_capacity(3);
-        for squad_id in &wave.squad_item_ids {
-            let Some(squad) = self.source_squads.iter().find(|squad|
-                squad.item_id == *squad_id && squad.side == 3 - player_side
-            ) else { return false };
-            let mut types = Vec::with_capacity(squad.members.len());
-            for member in &squad.members {
-                let Some(&(side, kind)) = hulls.get(member) else { return false };
-                if side != 3 - player_side { return false; }
-                types.push(kind);
-            }
-            bee_types.push(types);
+        let enemy_side = 3 - player_side;
+        if wave.squad_item_ids.is_empty() &&
+            hulls.values().any(|(side, _)| *side == enemy_side)
+        {
+            return false;
         }
-        bee_types.sort();
-        bee_types == [vec![14], vec![15, 15, 15], vec![15, 15, 15]]
+        let by_squad = self.source_squads.iter()
+            .map(|squad| (squad.item_id, squad)).collect::<HashMap<_, _>>();
+        let by_ship = self.entities.iter().filter_map(|entity| match entity {
+            NativeAuthoredEntity::Ship(ship) => Some((ship.entity_id, ship)),
+            _ => None,
+        }).collect::<HashMap<_, _>>();
+        let Some(actual) = authored_reinforcement_types(
+            wave, enemy_side, &by_squad, &by_ship,
+        ) else { return false };
+        authored_type_sequence_matches(&actual, &[14, 15, 15], false)
     }
 
     /// The original Pluto I story physically withdraws its first Scout

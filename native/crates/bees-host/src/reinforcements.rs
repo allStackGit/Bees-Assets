@@ -834,16 +834,21 @@ impl<A> NativeAuthoredLevel<NativePolicyOnlyMetadata, A> {
                      CampaignDialogueSpec::TitaniaMinesweeper { .. })
             ) && matches!(plan.activation,
                 NativeReinforcementActivation::AfterSeconds(_));
-            // Pluto I's counterattack cue remains part of the dialogue even
-            // when the authored Bee composition has been exhausted. Keep an
-            // explicitly empty cue wave so its source event still fires.
-            let empty_pluto_counterattack = matches!(self.campaign_dialogue,
-                Some(CampaignDialogueSpec::PlutoAnomaly { .. })) &&
-                matches!(plan.activation,
+            // Pluto I and II's combat-ready dialogue cues remain part of
+            // the story even when the authored Bee compositions are
+            // exhausted. Keep an explicitly empty cue wave so the source
+            // event still fires.
+            let empty_pluto_story_wave = match (self.campaign_dialogue, plan.activation) {
+                (Some(CampaignDialogueSpec::PlutoAnomaly { .. }),
                     NativeReinforcementActivation::OnCampaignCue(
-                        NativeMissionCue::PlutoGunshipBriefingComplete));
+                        NativeMissionCue::PlutoGunshipBriefingComplete)) |
+                (Some(CampaignDialogueSpec::PlutoReinforcements { .. }),
+                    NativeReinforcementActivation::OnCampaignCue(
+                        NativeMissionCue::PlutoReinforcementsCombatReady)) => true,
+                _ => false,
+            };
             if (plan.squad_item_ids.is_empty() &&
-                    !empty_campaign_timer && !empty_pluto_counterattack) ||
+                    !empty_campaign_timer && !empty_pluto_story_wave) ||
                 plan.spawn.is_some_and(|spawn| !spawn.is_finite()) ||
                 plan.entry.is_some_and(|entry| !entry.is_finite())
             {
@@ -861,11 +866,11 @@ impl<A> NativeAuthoredLevel<NativePolicyOnlyMetadata, A> {
             // composition. A campaign casualty or reserve transfer can
             // empty a source squad (including its Carrier descendants).
             // Drop those physical squads; only the explicitly supported
-            // story cues above retain an empty event wave. Unknown
-            // identities still fail the normal source validation.
+            // story cues above retain an empty event wave. Unknown identities
+            // still fail the normal source validation.
             plan.squad_item_ids.retain(|id| !vacant_squads.contains_key(id));
             if plan.squad_item_ids.is_empty() && !empty_campaign_timer &&
-                !empty_pluto_counterattack { continue; }
+                !empty_pluto_story_wave { continue; }
             for &id in &plan.squad_item_ids {
                 squad_waves.insert(id, waves.len());
             }
