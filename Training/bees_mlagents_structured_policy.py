@@ -1146,6 +1146,7 @@ def packed_gpu_inference(policy, observations):
     )
     scope = {}
     arrays = []
+    segments = []
     weapons = []
     for name, start, count, width in families:
         family = values[:, start:start+count*width].reshape(batch_size, count, width)
@@ -1158,6 +1159,12 @@ def packed_gpu_inference(policy, observations):
         arrays.append((name, active))
         scope[name] = {"batch_size":batch_size, "slot_count":count,
                        "single_occupied":bool(len(rows)<2 or np.all(rows[1:]!=rows[:-1]))}
+        if _PACKED_ATTENTION_TRITON and name != "parent" and len(rows):
+            counts = np.bincount(rows,minlength=batch_size)
+            offsets = np.empty(batch_size+1,dtype=np.int64)
+            offsets[0] = 0
+            np.cumsum(counts,out=offsets[1:])
+            segments.append((name,offsets,int(counts.max())))
         if name in ("parent","allies","enemies"):
             weapons.append(family[rows,slots,ENTITY_BASE_SIZE:ENEMY_SIZE:OBSERVED_WEAPON_SIZE])
     observed = np.concatenate(weapons, axis=0)
@@ -1171,11 +1178,15 @@ def packed_gpu_inference(policy, observations):
             arrays.append(("entity_weapon_sets",active))
     # One small host-to-device transfer for all occupied-index metadata.
     # No device scalar reads or data-dependent CUDA allocations are needed.
-    indices = torch.from_numpy(np.concatenate([a for _,a in arrays])).to(
+    indices = torch.from_numpy(np.concatenate(
+        [a for _,a in arrays]+[a for _,a,_ in segments])).to(
         device=device, non_blocking=True)
     offset = 0
     for name,array in arrays:
         scope[name]["active"] = indices[offset:offset+len(array)]
+        offset += len(array)
+    for name,array,maximum in segments:
+        scope[name]["attention_segments"] = (indices[offset:offset+len(array)],maximum)
         offset += len(array)
     token = set_training_packed_entity_plan({"full":scope,"gpu_inference":True})
     scope_token = set_training_packed_entity_scope("full")
@@ -1348,8 +1359,10 @@ def _learner_sequence(layers, values):
         if (_PACKED_ATTENTION_TRITON and type(layer) is nn.LayerNorm
                 and index+1<len(layers) and type(layers[index+1]) in (Swish,nn.SiLU)
                 and values.device.type=="cuda" and values.dtype==torch.float32
-                and torch.is_grad_enabled() and not torch.onnx.is_in_onnx_export()
-                and values.ndim==2 and values.is_contiguous() and values.shape[0]>=64
+                and (torch.is_grad_enabled() or _gpu_inference_plan_active())
+                and not torch.onnx.is_in_onnx_export()
+                and values.ndim==2 and values.is_contiguous()
+                and values.shape[0]>=(1 if _gpu_inference_plan_active() else 64)
                 and 32<=values.shape[1]<=512
                 and tuple(layer.normalized_shape)==(values.shape[1],)
                 and layer.weight is not None and layer.bias is not None
@@ -1570,7 +1583,8 @@ def _fixed_masked_pool(entities, scores, presence):
     # denominator normalization and the weighted reduction in one launch
     # (and one backward launch), preserving the dense reference semantics.
     if (_PACKED_ATTENTION_TRITON and entities.device.type == "cuda"
-            and torch.is_grad_enabled() and not torch.onnx.is_in_onnx_export()
+            and (torch.is_grad_enabled() or _gpu_inference_plan_active())
+            and not torch.onnx.is_in_onnx_export()
             and entities.dtype == scores.dtype == presence.dtype == torch.float32
             and entities.is_contiguous() and scores.is_contiguous()
             and not presence.requires_grad and entities.shape[0]>0
@@ -1938,7 +1952,8 @@ class BeesStructuredObservationEncoder(nn.Module):
         values = raw if compact is None else compact
         if (_PACKED_ATTENTION_TRITON and values.device.type == "cuda"
                 and values.dtype == torch.float32 and values.ndim == 2
-                and values.shape[0] >= 64 and not torch.onnx.is_in_onnx_export()
+                and values.shape[0] >= (1 if _gpu_inference_plan_active() else 64)
+                and not torch.onnx.is_in_onnx_export()
                 and not values.requires_grad
                 and all(t.device == values.device and t.is_contiguous() and not t.requires_grad
                         for t in (normalizer.running_mean,normalizer.running_variance,
@@ -3439,6 +3454,37 @@ class BeesStructuredActionModel(_OriginalActionModel):
             bias_init=Initialization.Zero,
         )
 
+    def _sample_action(self, dists):
+        # One independent categorical draw per binary branch, but only one
+        # batched sampling operation. Avoid ten small multinomial launches.
+        # Keep the vendor path for export, recurrent/unrelated policies and
+        # gradient-bearing callers.
+        if (not self._bees or torch.is_grad_enabled()
+                or torch.onnx.is_in_onnx_export() or dists.continuous is None
+                or dists.discrete is None
+                or len(dists.discrete)!=len(BEES_DISCRETE_BRANCHES)):
+            return super()._sample_action(dists)
+        probs = getattr(dists.discrete[0],"batched_probs",None)
+        if (probs is None or probs.device.type!="cuda"
+                or probs.shape[1:]!=(2*BEES_WEAPON_SLOTS,2)
+                or not all(getattr(dist,"batched_probs",None) is probs
+                           and getattr(dist,"slot",None)==slot
+                           for slot,dist in enumerate(dists.discrete[:-1]))):
+            return super()._sample_action(dists)
+        from mlagents.trainers.torch_entities.agent_action import AgentAction
+        if self._deterministic:
+            continuous = dists.continuous.deterministic_sample()
+            binary = probs.argmax(dim=-1)
+            special = dists.discrete[-1].deterministic_sample()
+        else:
+            continuous = dists.continuous.sample()
+            binary = torch.multinomial(probs.reshape(-1,2),1).reshape(
+                probs.shape[0],probs.shape[1])
+            special = dists.discrete[-1].sample()
+        discrete = [part.unsqueeze(1) for part in binary.unbind(dim=1)]
+        discrete.append(special)
+        return AgentAction(continuous,discrete)
+
     @staticmethod
     def _masked_logits(
         logits: torch.Tensor,
@@ -3504,7 +3550,8 @@ class BeesStructuredActionModel(_OriginalActionModel):
                 weapon_local + weapon_global.unsqueeze(1)
             ).split((2, 1, 2, 2), dim=2)
             concentration = concentration.squeeze(-1)
-            if (_PACKED_ATTENTION_TRITON and location.shape[0]>=64
+            if (_PACKED_ATTENTION_TRITON
+                    and location.shape[0]>=(1 if _gpu_inference_plan_active() else 64)
                     and location.dtype==concentration.dtype==torch.float32):
                 loc,rho = _CircularParameters.apply(location,concentration)
                 aim = CircularAimDistribution.from_parameters(loc,rho)
@@ -3536,7 +3583,7 @@ class BeesStructuredActionModel(_OriginalActionModel):
         if (_PACKED_ATTENTION_TRITON and weapon_logits.device.type=="cuda"
                 and weapon_logits.dtype==special_logits.dtype==masks.dtype==torch.float32
                 and weapon_logits.is_contiguous() and not masks.requires_grad
-                and weapon_logits.shape[0]>=64
+                and weapon_logits.shape[0]>=(1 if _gpu_inference_plan_active() else 64)
                 and not torch.onnx.is_in_onnx_export()):
             masked_logits,special_masked,probs,special_probs = _MaskedCategoricalSoftmax.apply(
                 weapon_logits,special_logits,masks)
