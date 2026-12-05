@@ -63,6 +63,8 @@ def _sum_metrics(values: list[Mapping[str, Any]], actor_count: int) -> dict[str,
     result: dict[str, Any] = {
         "pid": os.getpid(),
         "env_count": sum(int(value["env_count"]) for value in values),
+        "arenas_per_process": int(os.environ.get("BEES_LOCAL_ARENAS_PER_PROCESS", "1")),
+        "active_arenas": sum(int(value["env_count"]) for value in values) * int(os.environ.get("BEES_LOCAL_ARENAS_PER_PROCESS", "1")),
         "actor_count": actor_count,
         "worker_diagnostics_enabled": all(
             value.get("worker_diagnostics_enabled", True) for value in values
