@@ -57,7 +57,7 @@ use crate::fleet_inventory::{
 };
 use crate::scene_builder::{
     NativeAuthoredEntity, NativeAuthoredShip, NativeAuthoredPolicy, NativeAuthoredProjectile,
-    NativeAuthoredStrikerBomb,
+    NativeAuthoredStrikerBomb, NativeAuthoredProjectileRoot,
     NativeAuthoredTurret, NativeAuthoredSquad, NativeAuthoredLevel,
     NativeAuthoredGroups, NativeRuntimeBuildError,
     NativeAuthoredPolicyCapabilities, NativeHealingEligibility,
@@ -776,6 +776,8 @@ struct UnityProjectile {
     explosion_elapsed_seconds: f32,
     #[serde(default)]
     explosion_radius: f32,
+    #[serde(default)]
+    rl_root_active_count: i32,
     bomb_timer_elapsed_seconds: f32,
     bomb_local_rotation: f32,
     bomb_local_offset: UnityVec2,
@@ -784,6 +786,18 @@ struct UnityProjectile {
     shooter_is_fire_barge: bool,
     #[serde(default)]
     self_detonation: bool,
+    #[serde(default)]
+    rl_track_shot: bool,
+    #[serde(default)]
+    rl_root_shooter_id: i64,
+    #[serde(default)]
+    rl_root_shooter_side: i32,
+    #[serde(default)]
+    has_tracked_root: bool,
+    #[serde(default)]
+    rl_root_contact: bool,
+    #[serde(default)]
+    rl_root_near: bool,
     weapon_slot: i32,
     target_id: i64,
     root_shot_id: i64,
@@ -1587,6 +1601,7 @@ pub struct NativePhysicalScene {
     pub command_settings: bees_gameplay::commands::HiveMindCommandSettings,
     pub entities: Vec<NativeAuthoredEntity>,
     pub initial_projectiles: Vec<NativeAuthoredProjectile>,
+    pub initial_projectile_roots: Vec<NativeAuthoredProjectileRoot>,
     // Present only when a native-game scene explicitly owns its mission
     // behavior. Legacy snapshots have no implicit/guessed mission scripts.
     native_mission: Option<NativeSceneMission>,
@@ -5748,6 +5763,7 @@ impl NativePhysicalScene {
             constrain_map_borders: self.constrain_map_borders,
             entities: self.entities,
             initial_projectiles: self.initial_projectiles,
+            initial_projectile_roots: self.initial_projectile_roots,
             squads,
             initial_full_asteroids: setup.initial_full_asteroids,
             randomize_mining_asteroids: self.randomize_mining_asteroids,
@@ -6754,6 +6770,7 @@ impl NativePhysicalScene {
             entities.push(NativeAuthoredEntity::MapObject { object, body });
         }
         let mut initial_projectiles = Vec::with_capacity(raw.projectiles.len());
+        let mut tracked_root_states = HashMap::<i64, (i64, i32, usize, bool, bool, usize)>::new();
         for projectile in raw.projectiles {
             let id = projectile.entity_id;
             let supported_shot = matches!(projectile.projectile_type,
@@ -6792,6 +6809,18 @@ impl NativePhysicalScene {
                     (projectile.projectile_type != 14 || !projectile.shooter_is_fire_barge)) ||
                 (!is_explosion && projectile.has_explosion_state) ||
                 (!is_explosion && !projectile.hit_obstacle_ids.is_empty()) ||
+                (projectile.rl_track_shot && (!projectile.has_tracked_root ||
+                    projectile.rl_root_active_count <= 0 ||
+                    projectile.rl_root_active_count > 10_000 ||
+                    projectile.rl_root_shooter_id <= 0 ||
+                    projectile.rl_root_shooter_id >= projectile.root_shot_id ||
+                    !matches!(projectile.rl_root_shooter_side,
+                        side if side == raw.bee_side || side == raw.human_side))) ||
+                (!projectile.rl_track_shot && (projectile.has_tracked_root ||
+                    projectile.rl_root_active_count != 0 ||
+                    projectile.rl_root_shooter_id != 0 ||
+                    projectile.rl_root_shooter_side != 0 ||
+                    projectile.rl_root_contact || projectile.rl_root_near)) ||
                 (projectile.projectile_type == 12 && (!projectile.has_bomb_state ||
                     projectile.contacted_ship_id <= 0 ||
                     projectile.contacted_ship_id != projectile.target_id ||
@@ -6875,6 +6904,25 @@ impl NativePhysicalScene {
                 hit_ship_ids: projectile.hit_ship_ids.clone(),
                 hit_obstacle_ids: projectile.hit_obstacle_ids.clone(),
             });
+            if projectile.rl_track_shot {
+                let root = tracked_root_states.entry(projectile.root_shot_id).or_insert((
+                    projectile.rl_root_shooter_id,
+                    projectile.rl_root_shooter_side,
+                    projectile.rl_root_active_count as usize,
+                    projectile.rl_root_contact,
+                    projectile.rl_root_near,
+                    0,
+                ));
+                if root.0 != projectile.rl_root_shooter_id ||
+                    root.1 != projectile.rl_root_shooter_side ||
+                    root.2 != projectile.rl_root_active_count as usize ||
+                    root.3 != projectile.rl_root_contact ||
+                    root.4 != projectile.rl_root_near
+                {
+                    return Err(NativeSnapshotError::InvalidProjectile(id));
+                }
+                root.5 += 1;
+            }
             let ignored_ship_ids = projectile.ignored_ship_ids;
             let mut unique_ignored = HashSet::with_capacity(ignored_ship_ids.len());
             if ignored_ship_ids.iter().any(|ship_id| !unique_ignored.insert(*ship_id)) {
@@ -6930,6 +6978,19 @@ impl NativePhysicalScene {
                 explosion,
             });
         }
+        let mut initial_projectile_roots = Vec::with_capacity(tracked_root_states.len());
+        for (root_id, (shooter_id, shooter_side, expected_live, enemy_contact, near_enemy, live))
+            in tracked_root_states
+        {
+            if live != expected_live {
+                return Err(NativeSnapshotError::InvalidProjectile(root_id));
+            }
+            initial_projectile_roots.push(NativeAuthoredProjectileRoot {
+                root_id, shooter_id, shooter_side, live_projectiles: live,
+                enemy_contact, near_enemy,
+            });
+        }
+        initial_projectile_roots.sort_unstable_by_key(|root| root.root_id);
         // Fire Tanks may break only an actual imported static Obstacle.
         // Never quietly point a blast at a nonexistent/other-kind entity.
         let static_obstacle_ids: HashSet<i64> = entities.iter()
@@ -7313,6 +7374,7 @@ impl NativePhysicalScene {
             command_settings,
             entities,
             initial_projectiles,
+            initial_projectile_roots,
             fleet_templates: Vec::new(),
             fleet_template_squads: Vec::new(),
             source_episode,

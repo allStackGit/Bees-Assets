@@ -65,7 +65,7 @@ impl ExplosionTimeline {
         ) else {
             return false;
         };
-        if elapsed_seconds >= kill_time {
+        if elapsed_seconds > kill_time {
             return false;
         }
         self.elapsed_seconds = elapsed_seconds;

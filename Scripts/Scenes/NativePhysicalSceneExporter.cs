@@ -423,7 +423,10 @@ internal static class NativePhysicalSceneExporter
         public float beam_length_scale;
         public float bomb_timer_elapsed_seconds, bomb_local_rotation;
         public float explosion_elapsed_seconds, explosion_radius;
+        public int rl_root_active_count;
         public long shooter_id, target_id, root_shot_id, command_outcome_id;
+        public long rl_root_shooter_id;
+        public int rl_root_shooter_side;
         public long contacted_ship_id, shooter_fleet_ship_id;
         public int shooter_side, weapon_slot;
         public bool shooter_is_fire_barge, self_detonation;
@@ -432,6 +435,7 @@ internal static class NativePhysicalSceneExporter
         public bool has_bomb_state, bomb_pending_damage;
         public Vector2 bomb_local_offset;
         public bool has_explosion_state, explosion_harmless;
+        public bool rl_track_shot, has_tracked_root, rl_root_contact, rl_root_near;
         public List<long> ignored_ship_ids = new List<long>();
         public List<long> hit_ship_ids = new List<long>();
         public List<long> hit_obstacle_ids = new List<long>();
@@ -1051,7 +1055,6 @@ internal static class NativePhysicalSceneExporter
                 (isExplosion && (projectile.HasBody || !projectile.HasCollider ||
                     projectile.Body != null || projectile.Collider == null)) ||
                 (projectileType >= 13 && projectileType <= 15 && !isExplosion) ||
-                projectile.RlTrackShot ||
                 projectile.CommandOutcomeId != 0 || projectile.Shooter == null ||
                 (projectileType == 4 && !(projectile is PowerShot)) ||
                 (projectileType == 5 && !(projectile is Rocket)) ||
@@ -1178,6 +1181,29 @@ internal static class NativePhysicalSceneExporter
                 captured.target_id = reservationTargetId;
                 if (projectileType == 14 && projectile.Shooter is FireBarge fireBarge)
                     captured.self_detonation = fireBarge.RlSelfDetonationRequested;
+            }
+            if (projectile.RlTrackShot)
+            {
+                if (!global::RlProjectileNearMissTelemetry.TryCopyRootState(
+                    level, projectile.RlRootProjectileId, out long rootShooterId,
+                    out int rootShooterSide,
+                    out int active,
+                    out bool contact, out bool near, out int sideIndex) ||
+                    sideIndex != (rootShooterSide == snapshot.bee_side ? 0 : 1) ||
+                    (rootShooterSide != snapshot.bee_side &&
+                     rootShooterSide != snapshot.human_side))
+                {
+                    throw new InvalidOperationException(
+                        "Cannot export a tracked projectile without its live episode root: " +
+                        projectile.Id);
+                }
+                captured.rl_track_shot = true;
+                captured.has_tracked_root = true;
+                captured.rl_root_shooter_id = rootShooterId;
+                captured.rl_root_shooter_side = rootShooterSide;
+                captured.rl_root_active_count = active;
+                captured.rl_root_contact = contact;
+                captured.rl_root_near = near;
             }
             snapshot.projectiles.Add(captured);
         }

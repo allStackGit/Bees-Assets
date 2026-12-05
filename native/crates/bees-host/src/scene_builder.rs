@@ -270,6 +270,7 @@ pub struct NativeAuthoredLevel<M, A> {
     /// StrikerBombs and explosions captured from an initial Unity scene.
     /// Other lifecycles need more state.
     pub initial_projectiles: Vec<NativeAuthoredProjectile>,
+    pub initial_projectile_roots: Vec<NativeAuthoredProjectileRoot>,
     pub squads: Vec<NativeAuthoredSquad>,
     /// Exact scenario count, not a population estimate.
     pub initial_full_asteroids: usize,
@@ -331,6 +332,16 @@ pub struct NativeAuthoredExplosion {
     pub harmless: bool,
     pub hit_ship_ids: Vec<i64>,
     pub hit_obstacle_ids: Vec<i64>,
+}
+
+#[derive(Clone)]
+pub struct NativeAuthoredProjectileRoot {
+    pub root_id: i64,
+    pub shooter_id: i64,
+    pub shooter_side: i32,
+    pub live_projectiles: usize,
+    pub enemy_contact: bool,
+    pub near_enemy: bool,
 }
 
 #[derive(Debug)]
@@ -480,6 +491,7 @@ impl NativeSceneAssets {
         let mut initial_spawns = entities.drain(..).map(InitialSpawn::Entity)
             .chain(authored.initial_projectiles.into_iter().map(InitialSpawn::Projectile))
             .collect::<Vec<_>>();
+        let tracked_roots = authored.initial_projectile_roots;
         let mut reserved = authored.reserved_ship_ids;
         reserved.sort_unstable_by_key(|&(id, _)| id);
         let mut reserved = reserved.into_iter().peekable();
@@ -638,6 +650,12 @@ impl NativeSceneAssets {
                     }
                 }
             }
+        }
+        for root in tracked_roots {
+            combat.restore_tracked_projectile_root(
+                root.root_id, root.shooter_id, root.shooter_side,
+                root.live_projectiles, root.enemy_contact, root.near_enemy,
+            ).map_err(NativeSceneBuildError::Combat)?;
         }
         for (id, side) in reserved {
             combat.reserve_future_ship_id(id, side).map_err(NativeSceneBuildError::Combat)?;

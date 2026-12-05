@@ -15,6 +15,8 @@ internal static class RlProjectileNearMissTelemetry
     private sealed class Shot
     {
         internal int SideIndex;
+        internal long ShooterId;
+        internal int ShooterSide;
         internal int Active = 1;
         internal bool Contact;
         internal bool Near;
@@ -63,7 +65,10 @@ internal static class RlProjectileNearMissTelemetry
             projectile.Shooter.Side == arena.HumanSide ? 1 : -1;
         if (sideIndex >= 0 && !arena.Shots.ContainsKey(projectile.RlRootProjectileId))
         {
-            arena.Shots.Add(projectile.RlRootProjectileId, new Shot { SideIndex = sideIndex });
+            arena.Shots.Add(projectile.RlRootProjectileId, new Shot {
+                SideIndex = sideIndex, ShooterId = projectile.Shooter.Id,
+                ShooterSide = projectile.Shooter.Side,
+            });
             projectile.RlTrackShot = true;
         }
     }
@@ -76,6 +81,34 @@ internal static class RlProjectileNearMissTelemetry
             shot.Active++;
             projectile.RlTrackShot = true;
         }
+    }
+
+    internal static bool TryCopyRootState(
+        Level level, long rootShotId, out long shooterId, out int shooterSide,
+        out int active,
+        out bool contact, out bool near, out int sideIndex)
+    {
+        shooterId = 0;
+        shooterSide = 0;
+        active = 0;
+        contact = false;
+        near = false;
+        sideIndex = -1;
+        if (level == null || rootShotId <= 0 ||
+            !Arenas.TryGetValue(level, out Arena arena) ||
+            !arena.Shots.TryGetValue(rootShotId, out Shot shot))
+        {
+            return false;
+        }
+
+        active = shot.Active;
+        shooterId = shot.ShooterId;
+        shooterSide = shot.ShooterSide;
+        contact = shot.Contact;
+        near = shot.Near;
+        sideIndex = shot.SideIndex;
+        return shooterId > 0 && shooterSide > 0 && active > 0 &&
+            (sideIndex == 0 || sideIndex == 1);
     }
 
     internal static void EnemyContact(Projectile projectile, Ship enemy)

@@ -61,6 +61,24 @@ pub(super) struct ProjectileOutcomeTracker {
 }
 
 impl ProjectileOutcomeTracker {
+    pub(super) fn restore_live_root(
+        &mut self, root: i64, shooter_id: i64, shooter_side: i32,
+        live: usize, contact: bool, near: bool,
+    ) -> Result<(), &'static str> {
+        if root <= 0 || shooter_id <= 0 || shooter_side <= 0 || live == 0 ||
+            self.active.contains_key(&root)
+        {
+            return Err("invalid active projectile root");
+        }
+        self.active.insert(root, ActiveRoot {
+            shooter_id, shooter_side, live, contact, near,
+        });
+        self.totals.launched = self.totals.launched.saturating_add(1);
+        self.totals.continuations = self.totals.continuations
+            .saturating_add((live - 1) as u64);
+        Ok(())
+    }
+
     pub(super) fn checkpoint(&self) -> ProjectileOutcomeCheckpoint {
         ProjectileOutcomeCheckpoint {
             schema_version: 1,

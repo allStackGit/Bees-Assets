@@ -4957,6 +4957,23 @@ impl CombatWorld {
         Ok(())
     }
 
+    /// Restore one source-tracked projectile root after all authored shots
+    /// have been installed. Its continuation count must match live bodies.
+    pub fn restore_tracked_projectile_root(
+        &mut self, root_id: i64, shooter_id: i64, shooter_side: i32,
+        live: usize, contact: bool, near: bool,
+    ) -> Result<(), CombatWorldError> {
+        let observed = self.physics.projectiles().iter().filter(|body|
+            body.active && body.motion.attribution.root_shot_id == root_id
+        ).count();
+        if observed != live {
+            return Err(CombatWorldError::InvalidRecoveryCheckpoint);
+        }
+        self.shot_outcomes.restore_live_root(
+            root_id, shooter_id, shooter_side, live, contact, near,
+        ).map_err(|_| CombatWorldError::InvalidRecoveryCheckpoint)
+    }
+
     /// Root metrics are updated at actual launch/continuation/end.
     pub fn projectile_outcome_measurements(&self) -> ProjectileOutcomeMeasurements {
         self.shot_outcomes.measurements()
