@@ -174,21 +174,29 @@ class LocalInferencePool:
         self._refresh_route()
         if self.secondary is None or not self.overflow_fraction:
             return []
+        # Route in bounded bursts instead of fragmenting every small wave
+        # across the two owners. Accumulate fractional credit across waves;
+        # each admitted cohort still has one exact policy/version owner.
+        eligible = [i for i in range(start,stop)
+                    if requests[i][0][1] not in self.primary_only]
+        count = sum(len(requests[i][1]) for i in eligible)
+        if not count:
+            return []
+        self.routed_agents += count
+        self.route_credit += self.overflow_fraction*count
+        bound = max(16,count)
+        self.route_credit = min(bound,self.route_credit)
+        if self.route_credit < max(8,count)*0.5:
+            return []
         selected = []
-        # Route complete cohorts, charging their actual number of agents.
-        # Bound credit so a refused cohort cannot trigger a later burst.
-        for i in range(start,stop):
+        for i in eligible:
             key,steps,_ = requests[i]
-            if key[1] in self.primary_only:
+            if not self._secondary_ready(key):
                 continue
-            count = len(steps)
-            self.routed_agents += count
-            self.route_credit += self.overflow_fraction*count
-            if self.route_credit>=count*0.5 and self._secondary_ready(key):
-                selected.append(i)
-                self.route_credit -= count
-                self.overflow_agents += count
-            self.route_credit = max(-count,min(count,self.route_credit))
+            selected.append(i)
+            self.route_credit -= len(steps)
+            self.overflow_agents += len(steps)
+        self.route_credit = max(-bound,self.route_credit)
         return selected
 
     def request(self, *message):
@@ -1191,10 +1199,12 @@ def run_local_inference_owner(directory: Path) -> int:
             # remain latency-bounded so it cannot hold up PPO. Never wait
             # to fill a batch behind a queued control operation. The time
             # budget follows measured execution latency and is capped.
-            target_agents = 16 if overflow else 32
+            target_agents = 24 if overflow else 32
             gather = 0.0
             if first_key is not None and gathered_agents < target_agents:
-                gather = (min(0.002,max(0.0005,recent_forward_seconds*0.65))
+                # Gathering precedes the learner-priority lease, so the
+                # borrower can combine bursts without holding that lease idle.
+                gather = (min(0.004,max(0.001,recent_forward_seconds*1.25))
                           if overflow else
                           min(0.006,max(0.001,recent_forward_seconds*1.5)))
             deadline = time.monotonic()+gather
