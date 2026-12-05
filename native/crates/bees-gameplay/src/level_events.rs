@@ -863,14 +863,14 @@ impl NativeLevelEventProcessor {
         let selection = NativeCommandSelection::local(NativeLocalCommandIdentity {
             source, sequence: self.next_local_command_sequence,
         }, action.kind(), shooting).map_err(NativeLevelEventError::Commands)?;
-        let next_sequence = self.next_local_command_sequence.checked_add(1)
-            .ok_or(NativeLevelEventError::Commands(GameCommandError::LocalCommandIdExhausted))?;
-        self.next_local_command_sequence = next_sequence;
         // Source UI Hold ends chasing; it is not a request to install the
         // AI/scripted Hold command. Unsupported input has no side effects.
         if matches!(action, NativeLocalCommandAction::Hold) && source == NativeLocalCommandSource::Player {
             return Ok(Activation::Unsupported(selection));
         }
+        let next_sequence = self.next_local_command_sequence.checked_add(1)
+            .ok_or(NativeLevelEventError::Commands(GameCommandError::LocalCommandIdExhausted))?;
+        self.next_local_command_sequence = next_sequence;
         // MakeUserCommand finalizes first, including when the chosen target
         // has vanished and Execute cannot install a replacement. Unlike AI
         // strategy admission this must not retain the previous command.
