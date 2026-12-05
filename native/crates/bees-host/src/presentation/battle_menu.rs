@@ -288,7 +288,7 @@ fn draw_shipyard_review(
     let price = price.map_or_else(|| "price unavailable".to_owned(), |cost| format!("{cost} TSV"));
     text::draw_centered(pixels, WIDTH, 62,
         &format!("Balance {bank} TSV  |  {ships} ships  |  Total {price}"), 1, TEXT);
-    for (x, heading) in [(116, "Ship class"), (285, "Destination"), (467, "Qty"), (545, "Line total")] {
+    for (x, heading) in [(140, "Ship class"), (285, "Destination"), (467, "Qty"), (545, "Line total")] {
         text::draw_at(pixels, WIDTH, x, 101, heading, 1, MUTED);
     }
     for (index, line) in cart.iter().enumerate().skip(first).take(PAGE_SIZE) {
@@ -298,12 +298,16 @@ fn draw_shipyard_review(
                 if index == selected { 0x294a66 } else { 0x142235 });
         }
         let row = line.catalog_row.map(|index| &rows[index]);
+        draw_formation_hull(
+            pixels, WIDTH, HEIGHT, line.ship_type,
+            [106, top + 3, 134, top + ROW_HEIGHT - 3],
+        );
         let fallback_class = format!("Ship {}", line.ship_type);
         let fallback_destination = format!("Squad #{}", line.destination);
         let quantity = line.quantity.to_string();
         let cost = line.cost(rows).map_or_else(|| "Unavailable".to_owned(), |cost| format!("{cost} TSV"));
         for (x, width, label) in [
-            (116, 160, row.map_or(fallback_class.as_str(), |row| row.class_name.as_str())),
+            (140, 136, row.map_or(fallback_class.as_str(), |row| row.class_name.as_str())),
             (285, 173, row.map_or(fallback_destination.as_str(), |row| row.destination.as_str())),
             (467, 68, quantity.as_str()),
             (545, 145, cost.as_str()),
