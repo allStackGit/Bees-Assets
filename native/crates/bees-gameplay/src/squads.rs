@@ -535,6 +535,42 @@ impl NativeSquadRoster {
         Ok(())
     }
 
+    /// Register a Queen wave Squad already present in an imported scene.
+    /// Multiple coroutine waves may share Unity's current minion Squad, so
+    /// the latest source wave identity owns that formation at capture time.
+    pub fn register_authored_queen_minion(
+        &mut self,
+        world: &CombatWorld,
+        owner: SquadLifetime,
+        side: i32,
+        members: &[i64],
+        queen_id: i64,
+        wave_sequence: u64,
+    ) -> Result<(), SquadRosterError> {
+        let mother = self.owning_squad(queen_id)
+            .ok_or(SquadRosterError::MissingQueen(queen_id))?;
+        if !world.ship(queen_id).is_some_and(|ship|
+                ship.ship_type == 17 && ship.side == side && !ship.vitals.is_dead()) ||
+            members.is_empty() || members.len() > 16 || wave_sequence == 0 ||
+            members.iter().any(|id| !world.ship(*id).is_some_and(|ship|
+                ship.ship_type == 22 && ship.side == side && !ship.vitals.is_dead())) ||
+            self.queen_wave_owner.contains_key(&(queen_id, wave_sequence))
+        {
+            return Err(SquadRosterError::InvalidQueenEvent);
+        }
+        self.register_squad(world, owner, side, members)?;
+        let inherited_bans = self.active.get(&mother)
+            .and_then(|parent| parent.command_bans.clone());
+        let entry = self.active.get_mut(&owner)
+            .expect("registered authored Queen minion squad");
+        entry.mother_squad = Some(mother);
+        entry.queen_wave = Some((queen_id, wave_sequence));
+        entry.command_bans = inherited_bans;
+        self.queen_wave_owner.insert((queen_id, wave_sequence), owner);
+        self.measurements.minion_squads_registered += 1;
+        Ok(())
+    }
+
     /// Add an actual living ship to an existing Squad, matching the source
     /// Squad.AddShip. The Level caller must then refresh composition-specific
     /// command bans and mark its formation for recalculation. A ship already

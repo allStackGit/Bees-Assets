@@ -270,6 +270,10 @@ struct GameSquad {
     is_minion_squad: bool,
     #[serde(default)]
     mother_squad_item_id: Option<i64>,
+    #[serde(default)]
+    queen_id: Option<i64>,
+    #[serde(default)]
+    queen_wave_sequence: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -366,6 +370,16 @@ pub(super) struct GameQueenSpawn {
     spawn_frequency_seconds: f32,
     seconds_between_minions: f32,
     spawn_point: [f32; 2],
+    #[serde(default)]
+    initial_until_next_wave_seconds: Option<f32>,
+    #[serde(default)]
+    initial_next_wave_sequence: Option<u64>,
+    #[serde(default)]
+    initial_minions_spawned: Option<u64>,
+    #[serde(default)]
+    initial_max_concurrent_waves: Option<usize>,
+    #[serde(default)]
+    initial_active_waves: Vec<bees_sim::combat_world::QueenWaveProgress>,
     minion: GameQueenMinion,
 }
 
@@ -410,6 +424,14 @@ impl GameQueenSpawn {
             "Queen requires exact source YellowJacket spawn and Bomb inputs",
         );
         let minion = self.minion;
+        let initial = bees_sim::combat_world::QueenSpawnInitialState {
+            until_next_wave_seconds: self.initial_until_next_wave_seconds
+                .unwrap_or(self.spawn_frequency_seconds),
+            next_sequence: self.initial_next_wave_sequence.unwrap_or(0),
+            waves: self.initial_active_waves,
+            minions_spawned: self.initial_minions_spawned.unwrap_or(0),
+            max_concurrent_waves: self.initial_max_concurrent_waves.unwrap_or(0),
+        };
         let sprite = catalog.sprite_size(22).ok_or_else(invalid)?;
         let asset = catalog.by_type(22).ok_or_else(invalid)?.clone();
         let weapon = minion.special_weapon;
@@ -523,7 +545,7 @@ impl GameQueenSpawn {
                     fog_radius: sight.fog_radius,
                     registered: minion.vision_registered, enabled: sight.enabled,
                 },
-            }),
+            }), initial,
         })
     }
 }
@@ -1547,6 +1569,16 @@ impl NativePhysicalScene {
                 Some(0) | None => None,
                 Some(_) => return Err(invalid("invalid Beacon mother Squad.ItemId")),
             };
+            let queen_id = squad.queen_id;
+            let queen_wave_sequence = squad.queen_wave_sequence;
+            if queen_id.is_some() != queen_wave_sequence.is_some() ||
+                (queen_id.is_some() && (inert || !squad.is_minion_squad ||
+                    squad.members.is_empty() || squad.members.len() > 16 ||
+                    squad.saved_squad_id.is_some() || squad.hotkey_number.is_some() ||
+                    mother_squad_item_id.is_some()))
+            {
+                return Err(invalid("invalid authored Queen wave Squad identity"));
+            }
             if mother_squad_item_id.is_some() &&
                 (inert || !squad.is_minion_squad || squad.members.len() != 1 ||
                     squad.saved_squad_id.is_some() || squad.hotkey_number.is_some())
@@ -1594,6 +1626,8 @@ impl NativePhysicalScene {
                 is_minion_squad: squad.is_minion_squad,
                 hivemind,
                 mother_squad_item_id,
+                queen_id,
+                queen_wave_sequence,
                 player_permissions: bees_gameplay::player_inputs::NativePlayerPermissions {
                     user_controlled: squad.user_controlled,
                     can_accept_input: squad.can_accept_input,
@@ -1618,6 +1652,15 @@ impl NativePhysicalScene {
         }
         let squads_by_item_id: HashMap<_, _> = source_squads.iter()
             .map(|squad| (squad.item_id, squad)).collect();
+        let queen_sequences: HashMap<i64, u64> = entities.iter().filter_map(|entity| match entity {
+            NativeAuthoredEntity::Ship(ship) => match &ship.special {
+                Some(NativeAuthoredShipSpecial::Queen { initial, .. }) =>
+                    Some((ship.entity_id, initial.next_sequence)),
+                _ => None,
+            },
+            _ => None,
+        }).collect();
+        let mut queen_waves = HashSet::new();
         for squad in &source_squads {
             let beacon_members = squad.members.iter().filter(|&&id|
                 ship_types.get(&id) == Some(&BEACON_TYPE)
@@ -1634,6 +1677,22 @@ impl NativePhysicalScene {
                 {
                     return Err(invalid("Beacon must belong to its own one-ship minion Squad"));
                 }
+            }
+            match (squad.queen_id, squad.queen_wave_sequence) {
+                (Some(queen_id), Some(sequence)) => {
+                    if queen_id <= 0 || sequence == 0 ||
+                        !queen_waves.insert((queen_id, sequence)) ||
+                        !queen_sequences.get(&queen_id).is_some_and(|latest| sequence <= *latest) ||
+                        squad.members.iter().any(|id| ship_types.get(id) != Some(&22)) ||
+                        !source_squads.iter().any(|parent|
+                            parent.item_id < squad.item_id && parent.side == squad.side &&
+                            !parent.is_minion_squad && parent.members.contains(&queen_id))
+                    {
+                        return Err(invalid("Queen wave Squad must belong to a live same-side Queen"));
+                    }
+                }
+                (None, None) => {}
+                _ => return Err(invalid("incomplete Queen wave Squad identity")),
             }
         }
         // The complete native source parser above constructs the exact

@@ -186,13 +186,26 @@ pub struct NativeAuthoredSquad {
     pub members: Vec<i64>,
     /// Source Squad.ItemId of the mother for an already-live Beacon minion.
     pub mother_squad_item_id: Option<i64>,
+    pub queen_id: Option<i64>,
+    pub queen_wave_sequence: Option<u64>,
 }
 
 impl NativeAuthoredSquad {
     pub(crate) fn register(self, combat: &CombatWorld, roster: &mut bees_gameplay::squads::NativeSquadRoster)
         -> Result<(), SquadRosterError>
     {
-        if let Some(mother_id) = self.mother_squad_item_id {
+        if let Some(queen_id) = self.queen_id {
+            let sequence = self.queen_wave_sequence
+                .ok_or(SquadRosterError::InvalidQueenEvent)?;
+            if queen_id <= 0 || sequence == 0 || self.members.is_empty() {
+                return Err(SquadRosterError::InvalidQueenEvent);
+            }
+            roster.register_authored_queen_minion(
+                combat, self.owner, self.side, &self.members, queen_id, sequence,
+            )?;
+        } else if self.queen_wave_sequence.is_some() {
+            return Err(SquadRosterError::InvalidQueenEvent);
+        } else if let Some(mother_id) = self.mother_squad_item_id {
             if mother_id <= 0 || self.members.len() != 1 {
                 return Err(SquadRosterError::InvalidBeaconEvent);
             }

@@ -1,7 +1,7 @@
 //! Immutable source ship-special inputs shared by scene startup and the
 //! Level's spawned-ship metadata. All execution remains in CombatWorld.
 use std::sync::Arc;
-use bees_sim::combat_world::{CombatWorld, CombatWorldError, GameStrikerCarrier, ScoutBeaconSpec, QueenSpawnSpec};
+use bees_sim::combat_world::{CombatWorld, CombatWorldError, GameStrikerCarrier, ScoutBeaconSpec, QueenSpawnSpec, QueenSpawnInitialState};
 use bees_sim::combat_perception_bridge::AuthoredShipPerception;
 use bees_sim::perception_weapons::SelfWeapon;
 use crate::policy_only_metadata::NativeSourceVision;
@@ -33,7 +33,7 @@ pub enum NativeAuthoredShipSpecial {
         beacon: Arc<NativeBeaconTemplate>, enabled: bool,
         dropped: u8, remaining_cooldown_seconds: f32,
     },
-    Queen { minions: Arc<NativeQueenTemplate> },
+    Queen { minions: Arc<NativeQueenTemplate>, initial: QueenSpawnInitialState },
 }
 
 impl NativeAuthoredShipSpecial {
@@ -56,8 +56,10 @@ impl NativeAuthoredShipSpecial {
                 }
             }
             Self::YellowJacket { power } if policy => world.configure_policy_yellow_jacket(id, power)?,
-            Self::Queen { minions } => {
-                world.configure_queen_spawning(id, Arc::new(minions.physical.clone()))?;
+            Self::Queen { minions, initial } => {
+                world.configure_queen_spawning_from_source(
+                    id, Arc::new(minions.physical.clone()), initial,
+                )?;
             }
             Self::Scout { beacon, enabled, dropped, remaining_cooldown_seconds } => {
                 if policy {

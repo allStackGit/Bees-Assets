@@ -76,7 +76,7 @@ mod saved_squad_formation;
 mod native_squad_merge;
 pub use saved_squad_formation::{NativeSavedSquadFormation, NativeSquadFormationKind};
 
-const SNAPSHOT_VERSION: u32 = 37;
+const SNAPSHOT_VERSION: u32 = 38;
 
 /// Uranus II scripts six physical MiningAsteroids and then moves each
 /// source-owned collider to a particular location before play. Use the
@@ -1047,6 +1047,8 @@ struct UnitySquad {
     squad_number: Option<i32>,
     is_minion_squad: Option<bool>,
     mother_squad_item_id: Option<i64>,
+    queen_id: Option<i64>,
+    queen_wave_sequence: Option<u64>,
     is_hivemind_controlled: Option<bool>,
     is_immobile: Option<bool>,
     opponent_id_decimal: Option<String>,
@@ -1819,6 +1821,9 @@ pub struct NativeSourceSquad {
     pub item_id: i64,
     /// Source mother Squad.ItemId for a live Beacon minion.
     pub mother_squad_item_id: Option<i64>,
+    /// Source Queen and coroutine wave owning an already-live minion squad.
+    pub queen_id: Option<i64>,
+    pub queen_wave_sequence: Option<u64>,
     pub side: i32,
     pub members: Vec<i64>,
     pub player_permissions: bees_gameplay::player_inputs::NativePlayerPermissions,
@@ -5586,7 +5591,7 @@ impl NativePhysicalScene {
         } else { None };
         let queen_templates = self.entities.iter().filter_map(|entity| match entity {
             NativeAuthoredEntity::Ship(ship) => match &ship.special {
-                Some(NativeAuthoredShipSpecial::Queen { minions }) =>
+                Some(NativeAuthoredShipSpecial::Queen { minions, .. }) =>
                     Some((ship.entity_id, Arc::clone(minions))),
                 _ => None,
             },
@@ -5737,6 +5742,8 @@ impl NativePhysicalScene {
                 side: source.side,
                 members: source.members.clone(),
                 mother_squad_item_id: source.mother_squad_item_id,
+                queen_id: source.queen_id,
+                queen_wave_sequence: source.queen_wave_sequence,
             }
         ).collect())
     }
@@ -6910,6 +6917,8 @@ impl NativePhysicalScene {
                 },
                 item_id: squad.item_id,
                 mother_squad_item_id,
+                queen_id: squad.queen_id.filter(|id| *id != 0),
+                queen_wave_sequence: squad.queen_wave_sequence.filter(|sequence| *sequence != 0),
                 side: squad.side,
                 members: squad.member_ids,
                 player_permissions: bees_gameplay::player_inputs::NativePlayerPermissions {
@@ -6927,6 +6936,15 @@ impl NativePhysicalScene {
         }).collect();
         let squads_by_item_id: HashMap<_, _> = source_squads.iter()
             .map(|squad| (squad.item_id, squad)).collect();
+        let queen_sequences: HashMap<i64, u64> = entities.iter().filter_map(|entity| match entity {
+            NativeAuthoredEntity::Ship(ship) => match &ship.special {
+                Some(NativeAuthoredShipSpecial::Queen { initial, .. }) =>
+                    Some((ship.entity_id, initial.next_sequence)),
+                _ => None,
+            },
+            _ => None,
+        }).collect();
+        let mut queen_waves = HashSet::new();
         for squad in &source_squads {
             let beacon_members: Vec<_> = squad.members.iter().filter(|&&id|
                 ship_types.get(&id) == Some(&BEACON_TYPE)
@@ -6952,6 +6970,24 @@ impl NativePhysicalScene {
                 // Older exports did not capture MotherSquad ownership.
                 // Refuse to infer it from proximity, side or fleet identity.
                 return Err(NativeSnapshotError::InvalidSquad(squad.item_id));
+            }
+            match (squad.queen_id, squad.queen_wave_sequence) {
+                (Some(queen_id), Some(sequence)) if raw.schema_version >= 38 => {
+                    if queen_id <= 0 || sequence == 0 ||
+                        squad.mother_squad_item_id.is_some() ||
+                        !squad.is_minion_squad || squad.members.is_empty() ||
+                        squad.members.len() > 16 || !queen_waves.insert((queen_id, sequence)) ||
+                        !queen_sequences.get(&queen_id).is_some_and(|latest| sequence <= *latest) ||
+                        squad.members.iter().any(|id| ship_types.get(id) != Some(&22)) ||
+                        !source_squads.iter().any(|candidate|
+                            candidate.item_id < squad.item_id && candidate.side == squad.side &&
+                            !candidate.is_minion_squad && candidate.members.contains(&queen_id))
+                    {
+                        return Err(NativeSnapshotError::InvalidSquad(squad.item_id));
+                    }
+                }
+                (None, None) => {}
+                _ => return Err(NativeSnapshotError::InvalidSquad(squad.item_id)),
             }
         }
         // A carrier-child policy observes the original living parent as

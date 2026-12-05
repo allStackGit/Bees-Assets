@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using Assets.Scripts;
@@ -249,6 +250,7 @@ internal static class NativePhysicalSceneExporter
         public int squad_number;
         public bool is_minion_squad;
         public long mother_squad_item_id;
+        public long queen_id, queen_wave_sequence;
         public List<long> member_ids = new List<long>();
         public bool user_controlled, can_accept_input, locked_on, is_carrier_squad;
         // Source Squad.Setup sets this separately from any active command.
@@ -336,7 +338,7 @@ internal static class NativePhysicalSceneExporter
     [Serializable]
     private sealed class PhysicalScene
     {
-        public int schema_version = 37;
+        public int schema_version = 38;
         public SourceTargetingContext targeting_context;
         public int source_frame_count = Time.frameCount;
         // Stage.Pool.ItemCount is the source's shared next-identity
@@ -859,6 +861,20 @@ internal static class NativePhysicalSceneExporter
         foreach (var ship in snapshot.ships) liveIds.Add(ship.entity_id);
         var registered = new HashSet<long>();
         var liveSquadNumbers = new HashSet<long>();
+        var queenMinionOwners = new Dictionary<long, (long queenId, long waveSequence)>();
+        foreach (Ship ship in level.State.Ships)
+        {
+            if (ship is not Queen queen) continue;
+            foreach (var identity in queen.MinionSquadWaveIdentities)
+            {
+                if (identity.squadItemId <= 0 || identity.waveSequence <= 0 ||
+                    queenMinionOwners.ContainsKey(identity.squadItemId))
+                    throw new InvalidOperationException(
+                        "Invalid or duplicate Queen minion Squad identity: " + identity.squadItemId);
+                queenMinionOwners.Add(identity.squadItemId,
+                    (queen.Id, identity.waveSequence));
+            }
+        }
         foreach (Squad squad in level.State.Squads)
         {
             if (squad == null || squad.IsDead) continue;
@@ -900,6 +916,14 @@ internal static class NativePhysicalSceneExporter
                 opponent_id_decimal = squad.OpponentId.ToString(System.Globalization.CultureInfo.InvariantCulture),
                 shooting_strategy = Utilities.ConvertShootingStrategyTypeToName[squad.GetShootingStrategy()]
             };
+            if (queenMinionOwners.TryGetValue(squad.ItemId, out var queenOwner))
+            {
+                if (!squad.IsMinionSquad)
+                    throw new InvalidOperationException(
+                        "Queen wave identity points to a non-minion Squad: " + squad.ItemId);
+                sourceSquad.queen_id = queenOwner.queenId;
+                sourceSquad.queen_wave_sequence = queenOwner.waveSequence;
+            }
             if (squad.HasCommand || squad.HasCommandQueue || squad.CommandQueue.Count > 0)
                 throw new InvalidOperationException(
                     "Export a fresh scene before commands start; command history is not a checkpoint: " + squad.ItemId);
@@ -1493,13 +1517,17 @@ internal static class NativePhysicalSceneExporter
 
     private static JObject ExportQueenSpawn(Queen queen)
     {
-        // This is initial-world migration, not restoration of a running
-        // coroutine. Never silently restart a partially consumed wave.
-        if (queen.HasStartedMinionWave || queen.MinionSquadsCount != 0 ||
-            queen.CurrentMinionSquad != null ||
-            queen.MinionType != ConfigData.ShipTypes.YellowJacket ||
+        if (queen.MinionType != ConfigData.ShipTypes.YellowJacket ||
             queen.MinionCount < 0 || queen.MinionCount > 16 ||
-            queen.SpawnFrequency < 0 || queen.TimeBetweenMinions < 0)
+            queen.SpawnFrequency < 0 || queen.TimeBetweenMinions < 0 ||
+            queen.NextWaveSequence < queen.ActiveWaveExportState.Count ||
+            queen.MinionSquadsCount != queen.MinionSquadWaveIdentities.Count ||
+            queen.MinionsSpawned < 0 || queen.MaxConcurrentWaves < 0 ||
+            queen.ActiveWaveExportState.Any(wave =>
+                wave.sequence <= 0 || wave.sequence > queen.NextWaveSequence ||
+                wave.next_minion_index < 0 || wave.next_minion_index >= queen.MinionCount ||
+                !IsFinite(wave.elapsed_seconds) || wave.elapsed_seconds < 0f) ||
+            !IsFinite(queen.SecondsUntilNextWave))
             throw new InvalidOperationException("Cannot export active or invalid Queen waves: " + queen.Id);
 
         GameObject prefab = queen.Stage.Prefabs.YellowJacketPrefab;
@@ -1555,6 +1583,14 @@ internal static class NativePhysicalSceneExporter
             spawn_frequency_seconds = queen.SpawnFrequency,
             seconds_between_minions = queen.TimeBetweenMinions,
             spawn_point = new[] { queen.SpawnPoint.x, queen.SpawnPoint.y },
+            initial_until_next_wave_seconds = queen.SecondsUntilNextWave,
+            initial_next_wave_sequence = queen.NextWaveSequence,
+            initial_minions_spawned = queen.MinionsSpawned,
+            initial_max_concurrent_waves = queen.MaxConcurrentWaves,
+            initial_active_waves = queen.ActiveWaveExportState.Select(wave => new {
+                elapsed_seconds = wave.elapsed_seconds,
+                next_index = wave.next_minion_index,
+            }).ToArray(),
             minion = new {
                 health = training ? RlOneVsOneTrainingDurabilityGuard.CalculateTrainingHealth(stats.Health) : stats.Health,
                 original_health = stats.Health,

@@ -12,6 +12,13 @@ using UnityEngine.Assertions;
 
 namespace Assets.Scripts.Entities.Ships
 {
+    public sealed class QueenWaveExportState
+    {
+        public long sequence;
+        public int next_minion_index;
+        public float elapsed_seconds;
+    }
+
     public class Queen : Ship
     {
         public ConfigData.ShipTypes MinionType = ConfigData.ShipTypes.YellowJacket;
@@ -23,6 +30,17 @@ namespace Assets.Scripts.Entities.Ships
         public bool HasStartedMinionWave { get; private set; }
         public Squad CurrentMinionSquad;
         public List<Squad> MinionSquads = new List<Squad>();
+        // Source wave progress is captured only by the native-scene exporter;
+        // it does not participate in the coroutine's spawn decisions.
+        public readonly List<QueenWaveExportState> ActiveWaveExportState =
+            new List<QueenWaveExportState>();
+        public readonly List<(long squadItemId, long waveSequence)> MinionSquadWaveIdentities =
+            new List<(long, long)>();
+        public long NextWaveSequence { get; private set; }
+        public int MinionsSpawned { get; private set; }
+        public int MaxConcurrentWaves { get; private set; }
+        public float SecondsUntilNextWave => _spawnMinionsTimer.StartImmediate
+            ? 0f : _spawnMinionsTimer.Length - _spawnMinionsTimer.Elapsed;
         public QueenExplosionAnimation QueenExplosionAnimation;
 
         //private int _maxMinionsPerSquad = 16;
@@ -66,6 +84,11 @@ namespace Assets.Scripts.Entities.Ships
             HasStartedMinionWave = false;
             CurrentMinionSquad = null;
             MinionSquads.Clear();
+            ActiveWaveExportState.Clear();
+            MinionSquadWaveIdentities.Clear();
+            NextWaveSequence = 0;
+            MinionsSpawned = 0;
+            MaxConcurrentWaves = 0;
             _isDeathAnimationPending = false;
         }
 
@@ -109,24 +132,37 @@ namespace Assets.Scripts.Entities.Ships
             // minions receive no scripted movement orders; the RL policy owns them immediately.
             CurrentMinionSquad = null;
             HasStartedMinionWave = true;
+            NextWaveSequence = checked(NextWaveSequence + 1);
+            long sequence = NextWaveSequence;
             int waveMinionCount = MinionCount;
-            StartCoroutine(SpawnMinionWave(waveMinionCount));
+            StartCoroutine(SpawnMinionWave(waveMinionCount, sequence));
         }
 
-        private IEnumerator SpawnMinionWave(int waveMinionCount)
+        private IEnumerator SpawnMinionWave(int waveMinionCount, long sequence)
         {
             float elapsed = 0f;
-            for (int shipIndex = 0; shipIndex < waveMinionCount; shipIndex++)
+            var progress = new QueenWaveExportState {
+                sequence = sequence, next_minion_index = 0, elapsed_seconds = 0f,
+            };
+            ActiveWaveExportState.Add(progress);
+            MaxConcurrentWaves = Math.Max(MaxConcurrentWaves, ActiveWaveExportState.Count);
+            try
             {
-                float targetElapsed = shipIndex * TimeBetweenMinions;
-                while (elapsed < targetElapsed)
+                for (int shipIndex = 0; shipIndex < waveMinionCount; shipIndex++)
                 {
-                    yield return null;
-                    elapsed += Time.deltaTime;
-                }
+                    float targetElapsed = shipIndex * TimeBetweenMinions;
+                    while (elapsed < targetElapsed)
+                    {
+                        yield return null;
+                        elapsed += Time.deltaTime;
+                        progress.elapsed_seconds = elapsed;
+                    }
 
-                SpawnMinion(shipIndex);
+                    SpawnMinion(shipIndex);
+                    progress.next_minion_index = shipIndex + 1;
+                }
             }
+            finally { ActiveWaveExportState.Remove(progress); }
         }
 
         private Squad CreateMinionSquad()
@@ -151,6 +187,7 @@ namespace Assets.Scripts.Entities.Ships
             Level.State.AddSquad(squad);
             CurrentMinionSquad = squad;
             MinionSquads.Add(squad);
+            MinionSquadWaveIdentities.Add((squad.ItemId, NextWaveSequence));
             MinionSquadsCount++;
             squad.IsGrowingSquad = true;
             if (!Stage.IsTrainingNueralNetwork)
@@ -188,6 +225,7 @@ namespace Assets.Scripts.Entities.Ships
                 );
             squad.AddShip(ship);
             ship.FleetShip = FleetShip;
+            MinionsSpawned++;
 
             Vector2 position = GetPosition();
             ship.Transform.localPosition = Utilities.RotatePointAroundPoint(position, position + SpawnPoint, Rotation * Mathf.Deg2Rad);

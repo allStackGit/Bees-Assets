@@ -78,6 +78,36 @@ impl QueenSpawnSpec {
     }
 }
 
+/// A source coroutine's elapsed scaled time and next unattempted minion.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct QueenWaveProgress {
+    pub elapsed_seconds: f32,
+    pub next_index: u8,
+}
+
+/// Exact source timer and coroutine state used when a live Unity scene is
+/// migrated. A fresh authored Queen uses `QueenSpawnInitialState::fresh`.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct QueenSpawnInitialState {
+    pub until_next_wave_seconds: f32,
+    pub next_sequence: u64,
+    pub waves: Vec<QueenWaveProgress>,
+    pub minions_spawned: u64,
+    pub max_concurrent_waves: usize,
+}
+
+impl QueenSpawnInitialState {
+    pub fn fresh(spec: &QueenSpawnSpec) -> Self {
+        Self {
+            until_next_wave_seconds: spec.spawn_frequency_seconds,
+            next_sequence: 0,
+            waves: Vec::new(),
+            minions_spawned: 0,
+            max_concurrent_waves: 0,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct QueenSpawnMeasurements {
     pub waves_started: u64,
@@ -195,15 +225,42 @@ impl CombatWorld {
     pub fn configure_queen_spawning(
         &mut self, queen_id: i64, spec: Arc<QueenSpawnSpec>,
     ) -> Result<(), CombatWorldError> {
+        let initial = QueenSpawnInitialState::fresh(&spec);
+        self.configure_queen_spawning_from_source(queen_id, spec, initial)
+    }
+
+    pub fn configure_queen_spawning_from_source(
+        &mut self,
+        queen_id: i64,
+        spec: Arc<QueenSpawnSpec>,
+        initial: QueenSpawnInitialState,
+    ) -> Result<(), CombatWorldError> {
         if self.ship(queen_id).is_none_or(|ship| ship.ship_type != QUEEN_TYPE) ||
-            !spec.valid() || self.game_queens.contains_key(&queen_id) {
+            !spec.valid() || self.game_queens.contains_key(&queen_id) ||
+            !initial.until_next_wave_seconds.is_finite() ||
+            initial.waves.iter().any(|wave|
+                !wave.elapsed_seconds.is_finite() || wave.elapsed_seconds < 0.0 ||
+                wave.next_index >= spec.minions_per_wave) ||
+            initial.next_sequence < initial.waves.len() as u64 ||
+            initial.max_concurrent_waves < initial.waves.len()
+        {
             return Err(CombatWorldError::InvalidQueenConfiguration);
         }
+        let waves = initial.waves.iter().map(|wave| QueenWave {
+            elapsed_seconds: wave.elapsed_seconds,
+            next_index: wave.next_index,
+        }).collect();
         self.game_queens.insert(queen_id, QueenRuntime {
-            until_next_wave: spec.spawn_frequency_seconds,
-            next_sequence: 0,
-            waves: Vec::new(), spec,
+            until_next_wave: initial.until_next_wave_seconds,
+            next_sequence: initial.next_sequence,
+            waves, spec,
         });
+        self.queen_spawn_measurements.waves_started =
+            self.queen_spawn_measurements.waves_started.saturating_add(initial.next_sequence);
+        self.queen_spawn_measurements.minions_spawned =
+            self.queen_spawn_measurements.minions_spawned.saturating_add(initial.minions_spawned);
+        self.queen_spawn_measurements.max_concurrent_waves = self.queen_spawn_measurements
+            .max_concurrent_waves.max(initial.max_concurrent_waves);
         Ok(())
     }
 

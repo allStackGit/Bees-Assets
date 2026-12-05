@@ -100,7 +100,8 @@ mod yellow_jacket;
 mod barge;
 mod scout;
 mod queen;
-pub use self::queen::{QueenSpawnSpec, QueenMinionSpec, QueenSpawnMeasurements};
+pub use self::queen::{QueenSpawnSpec, QueenMinionSpec, QueenSpawnMeasurements,
+    QueenSpawnInitialState, QueenWaveProgress};
 use self::queen::QueenRuntime;
 mod healing;
 mod mining;
