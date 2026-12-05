@@ -1217,6 +1217,7 @@ fn make_setup(
     next_id: Arc<AtomicI64>,
     seed: u64,
     episode_offset: u32,
+    arena_index: usize,
     sides: [i32; 2],
     remapped_squads: &HashMap<i64, i64>,
 ) -> io::Result<NativeExportedPolicyLevelSetup<MinionAllocator>> {
@@ -1233,10 +1234,19 @@ fn make_setup(
         })
     }).transpose()?;
 
+    let arena_index = i32::try_from(arena_index)
+        .map_err(|_| invalid("native training arena index exceeds Unity seed range"))?;
+    // Port RlOneVsOneScenarioSeed.Derive(root, arenaIndex, EnvironmentStreamSalt)
+    // with explicit wrapping so Linux and Windows use the same 32-bit result.
+    let environment_seed = ((seed as u32 as i32).wrapping_mul(397) ^ arena_index)
+        .wrapping_mul(397) ^ 0x454E_5652;
+    let environment_seed = environment_seed & i32::MAX;
+
     Ok(NativeExportedPolicyLevelSetup {
         world_id: WorldId(level.world_id),
         level_id: level.level_id,
         seed,
+        environment_seed,
         entity_id_allocator: Arc::clone(&next_id),
         broadphase_cell_size: config.broadphase_cell_size,
         decision_period: period,
@@ -15736,7 +15746,7 @@ fn run_battle(
     {
         let mut setup = make_setup(
             &config, level, &assets, period,
-            Arc::clone(&next_id), level.episode_seed(0), 0,
+            Arc::clone(&next_id), level.episode_seed(0), 0, index,
             source_sides[index], &remapped_squads_by_level[index],
         )?;
         if let Some(mission) = mission {
@@ -17531,7 +17541,7 @@ fn run_battle(
                 }
                 let setup = make_setup(
                     &config, level, &assets, period, Arc::clone(&next_id), seed,
-                    completed_episodes[index], source_sides[index], &remapped,
+                    completed_episodes[index], index, source_sides[index], &remapped,
                 )?;
                 let authored = scene.into_exported_policy_only_level(setup)
                     .map_err(|error| contextual("replayed Level source", error))?;

@@ -1564,6 +1564,7 @@ pub struct NativePolicyOnlyLevelSetup<A> {
     pub world_id: WorldId,
     pub level_id: i64,
     pub seed: u64,
+    pub environment_seed: i32,
     pub broadphase_cell_size: f32,
     pub decision_period: NonZeroU32,
     pub initial_full_asteroids: usize,
@@ -1583,6 +1584,9 @@ pub struct NativeExportedPolicyLevelSetup<A> {
     pub world_id: WorldId,
     pub level_id: i64,
     pub seed: u64,
+    /// Unity-compatible per-Level environment stream seed, derived from the
+    /// run seed, arena index and EnvironmentStreamSalt.
+    pub environment_seed: i32,
     /// The run-owned Stage allocator also assigns transient native combat
     /// entities, preventing overlap with source and newly created squads.
     pub entity_id_allocator: Arc<std::sync::atomic::AtomicI64>,
@@ -5272,6 +5276,7 @@ impl NativePhysicalScene {
             world_id: setup.world_id,
             level_id: setup.level_id,
             seed: setup.seed,
+            environment_seed: setup.environment_seed,
             broadphase_cell_size: setup.broadphase_cell_size,
             decision_period: setup.decision_period,
             // Native initial worlds can author fresh random asteroids;
@@ -5603,6 +5608,8 @@ impl NativePhysicalScene {
             randomize_mining_asteroids: self.randomize_mining_asteroids,
             randomize_static_obstacles: self.randomize_static_obstacles,
             rl_training_obstacle_corridor_half_width,
+            rl_training_obstacle_seed: (self.source_episode.is_some() &&
+                self.randomize_static_obstacles).then_some(setup.environment_seed),
             collision_asteroid_timer: None,
             spawn_map_geometry: Some((
                 self.bounds,

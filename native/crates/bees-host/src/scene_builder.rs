@@ -241,6 +241,7 @@ pub struct NativeAuthoredLevel<M, A> {
     /// Source dedicated-RL corner-cell layout. None keeps the ordinary
     /// FreePlay random obstacle generator and its original RNG stream.
     pub rl_training_obstacle_corridor_half_width: Option<f32>,
+    pub rl_training_obstacle_seed: Option<i32>,
     pub collision_asteroid_timer:
         Option<bees_gameplay::level_rules::NativeCollisionAsteroidTimerSpec>,
     /// Map-local asteroid spawn bounds; imported Unity Levels must supply
@@ -527,9 +528,8 @@ impl NativeSceneAssets {
                 // EnvironmentStreamSalt. Keep terrain draws out of the
                 // CombatWorld stream so obstacle generation cannot shift
                 // asteroid or gameplay randomness.
-                const ENVIRONMENT_STREAM_SALT: u64 = 0x454E_5652;
-                let terrain_seed = ((authored.seed ^ ENVIRONMENT_STREAM_SALT) &
-                    i32::MAX as u64) as i32;
+                let terrain_seed = authored.rl_training_obstacle_seed
+                    .ok_or(NativeSceneBuildError::Combat(CombatWorldError::InvalidObstacle))?;
                 let mut terrain_random = DotNetRandom::new(terrain_seed);
                 freeplay_terrain::spawn_rl_training(
                     &mut world.state.combat, &mut terrain_random,
