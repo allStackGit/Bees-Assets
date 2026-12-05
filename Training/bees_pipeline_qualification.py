@@ -239,7 +239,7 @@ def transport(options, behavior, spec, policy, records, clients, repeats):
 
 
 def ppo(root, options, behavior, spec, policy, records, *, updates=1, snapshot=None,
-        numerical=False, after_update=None):
+        numerical=False, after_update=None, graph_eager=False, trace_gradients=False):
     """Run full frozen-config updates on private, disposable weights."""
     from mlagents.trainers.poca.trainer import POCATrainer
     from mlagents.trainers.behavior_id_utils import BehaviorIdentifiers
@@ -250,6 +250,7 @@ def ppo(root, options, behavior, spec, policy, records, *, updates=1, snapshot=N
 
     configure_poca_learner_optimizations(
         cuda_graphs=os.environ.get("BEES_LEARNER_CUDA_GRAPHS") == "1",
+        graph_eager_diagnostic=graph_eager,
     )
     install_value_estimate_key_fix()
     parsed = BehaviorIdentifiers.from_name_behavior_id(behavior)
@@ -282,21 +283,49 @@ def ppo(root, options, behavior, spec, policy, records, *, updates=1, snapshot=N
     if snapshot is not None:
         snapshot["initial"] = parameter_state()
     gradient_samples = []
+    step_trace = []
     if numerical:
         # The native fused Adam step is eager even with a captured backward.
         # Sample the first two actual reduced gradients, without changing
         # the backward, optimizer or RNG. Never copy to host during capture.
+        named = [(role+"."+name, parameter)
+                 for role, module in (("actor", trainer.optimizer.policy.actor),
+                                      ("critic", trainer.optimizer.critic))
+                 for name, parameter in module.named_parameters() if parameter.requires_grad]
+        def maxima(pairs):
+            if not pairs:
+                return (), None
+            names, tensors = zip(*pairs)
+            # Keep these detached scalar results on-device until the update
+            # boundary; no extra synchronization in the graph replay loop.
+            return names, torch.stack(torch._foreach_norm(list(tensors),float("inf")))
         def sample_gradient(adam, args, kwargs):
-            if len(gradient_samples) >= 2 or torch.cuda.is_current_stream_capturing():
+            if torch.cuda.is_current_stream_capturing():
                 return
-            gradient_samples.append({
-                role: {name: parameter.grad.detach().cpu().clone()
-                       for name, parameter in module.named_parameters()
-                       if parameter.requires_grad and parameter.grad is not None}
-                for role, module in (("actor", trainer.optimizer.policy.actor),
-                                     ("critic", trainer.optimizer.critic))
-            })
+            if len(gradient_samples)<2:
+                gradient_samples.append({
+                    role: {name: parameter.grad.detach().cpu().clone()
+                           for name, parameter in module.named_parameters()
+                           if parameter.requires_grad and parameter.grad is not None}
+                    for role, module in (("actor", trainer.optimizer.policy.actor),
+                                         ("critic", trainer.optimizer.critic))
+                })
+            if trace_gradients:
+                step_trace.append({"gradient":maxima([
+                    (name, parameter.grad.detach()) for name,parameter in named
+                    if parameter.grad is not None])})
+        def sample_moments(adam, args, kwargs):
+            if not trace_gradients or torch.cuda.is_current_stream_capturing():
+                return
+            if not step_trace:
+                return
+            step_trace[-1]["adam_second_moment"] = maxima([
+                (name, adam.state[parameter]["exp_avg_sq"].detach())
+                for name,parameter in named
+                if "exp_avg_sq" in adam.state.get(parameter,{})])
         trainer.optimizer.optimizer.register_step_pre_hook(sample_gradient)
+        if trace_gradients:
+            trainer.optimizer.optimizer.register_step_post_hook(sample_moments)
         snapshot["updates"] = []
     target = settings.hyperparameters.buffer_size
     distinct = sum(len(record.steps) for record in records)
@@ -327,8 +356,27 @@ def ppo(root, options, behavior, spec, policy, records, *, updates=1, snapshot=N
         before = torch.cuda.memory_allocated()
         torch.cuda.reset_peak_memory_stats()
         started = time.perf_counter()
-        if not trainer._update_policy():
-            raise RuntimeError("MA-POCA qualification update did not complete.")
+        try:
+            if not trainer._update_policy():
+                raise RuntimeError("MA-POCA qualification update did not complete.")
+        finally:
+            if trace_gradients:
+                try:
+                    import math
+                    def serialize(pair):
+                        names, values = pair
+                        return {} if values is None else {
+                            name: value if math.isfinite(value) else str(value)
+                            for name,value in zip(names,values.cpu().tolist())}
+                    with (root/"optimizer-trace.jsonl").open("a",encoding="utf-8") as stream:
+                        for index,row in enumerate(step_trace,1):
+                            stream.write(json.dumps({"update":update+1,"minibatch":index,
+                                **{key:serialize(pair) for key,pair in row.items()}},
+                                allow_nan=False)+"\n")
+                except (RuntimeError,OSError) as exc:
+                    print("[Bees numerical trace] "+str(exc),flush=True)
+                finally:
+                    step_trace.clear()
         torch.cuda.synchronize()
         elapsed = time.perf_counter()-started
         from bees_mlagents_ppo_compat import _POCA_TIMING_STATE
@@ -448,7 +496,9 @@ def _learner_comparison_worker(fixture, destination, selector, requests, updates
                                      spec, fixture_data[5], policy, numerical) as check:
             metrics = ppo(work, options, behavior, spec, policy, records,
                           updates=updates, snapshot=state, numerical=True,
-                          after_update=check)
+                          after_update=check,
+                          graph_eager=numerical.get("graph_eager",False),
+                          trace_gradients=numerical.get("trace_gradients",False))
     else:
         metrics = ppo(work, options, behavior, spec, policy, records,
                       updates=updates, snapshot=state)
@@ -675,7 +725,63 @@ def compare_learner_kernels(root, job, options, behavior, spec, policy, records,
     return reports
 
 
-def compare_numerical_modes(root, job, fixture, updates, buffer_minibatches, tolerance):
+def numerical_modes():
+    all_flags = dict.fromkeys(LEARNER_KERNEL_FLAGS,"1")
+    eager_flags = {key:value for key,value in all_flags.items()
+                   if key!="BEES_LEARNER_CUDA_GRAPHS"}
+    graph_flags = {"BEES_LEARNER_CUDA_GRAPHS":"1"}
+    modes = [("reference",{},False,0,False)]
+    modes.extend((flag.removeprefix("BEES_").lower(),{flag:"1"},False,0,False)
+                 for flag in LEARNER_KERNEL_FLAGS)
+    modes.extend([
+        ("dual_fp32",{},True,0,False),
+        ("combined_gpu0",all_flags,False,0,False),
+        ("combined_gpu1",all_flags,False,1,False),
+        ("combined_dual",all_flags,True,0,False),
+        ("graph_shaped_eager",graph_flags,False,0,True),
+        ("dual_graphs_fp32",graph_flags,True,0,False),
+        ("combined_eager_gpu0",eager_flags,False,0,False),
+        ("combined_eager_gpu1",eager_flags,False,1,False),
+        ("combined_eager_dual",eager_flags,True,0,False),
+        ("combined_graph_shaped_eager",all_flags,True,0,True),
+    ])
+    return modes
+
+
+def report_optimizer_trace(root, label, reference):
+    """Locate the first gross gradient/moment anomaly even if a worker failed."""
+    path = root/(label+"-work")/"optimizer-trace.jsonl"
+    if not path.is_file():
+        return reference
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    if label=="reference":
+        return {(row["update"],row["minibatch"]):row for row in rows}
+    first = None
+    maxima = {}
+    for row in rows:
+        baseline = reference.get((row["update"],row["minibatch"]),{}) if reference else {}
+        for kind in ("gradient","adam_second_moment"):
+            for name,value in row.get(kind,{}).items():
+                ref = baseline.get(kind,{}).get(name)
+                ratio = value/max(1.0,ref) if isinstance(value,(int,float)) and isinstance(ref,(int,float)) else None
+                anomaly = isinstance(value,str) or (ratio is not None and ratio>1000)
+                detail = {"update":row["update"],"minibatch":row["minibatch"],
+                          "kind":kind,"parameter":name,"maximum_absolute":value,
+                          "reference_maximum_absolute":ref,
+                          "ratio_with_unit_floor":ratio}
+                prior = maxima.get(kind)
+                if ratio is not None and (prior is None or ratio>prior["ratio_with_unit_floor"]):
+                    maxima[kind] = detail
+                if anomaly and first is None:
+                    first = detail
+    print(json.dumps({"component":"numerical_optimizer_trace","mode":label,
+                      "steps_observed":len(rows),"first_gross_anomaly":first,
+                      "largest_relative_maxima":maxima},allow_nan=False),flush=True)
+    return reference
+
+
+def compare_numerical_modes(root, job, fixture, updates, buffer_minibatches, tolerance,
+                            selected_modes=None, trace_gradients=False):
     """Run the actual PPO path in fresh processes, with isolated mode flags."""
     import multiprocessing as mp
     from mlagents.torch_utils import torch
@@ -685,23 +791,25 @@ def compare_numerical_modes(root, job, fixture, updates, buffer_minibatches, tol
         raise RuntimeError("Numerical lifecycle qualification requires both leased GPUs.")
     dual_selector = {"HIP_VISIBLE_DEVICES":",".join(
         selector["HIP_VISIBLE_DEVICES"] for selector in selectors)}
-    all_flags = dict.fromkeys(LEARNER_KERNEL_FLAGS,"1")
-    modes = [("reference",{},False,0)]
-    modes.extend((flag.removeprefix("BEES_").lower(),{flag:"1"},False,0)
-                 for flag in LEARNER_KERNEL_FLAGS)
-    modes.extend([("dual_fp32",{},True,0),("combined_gpu0",all_flags,False,0),
-                  ("combined_gpu1",all_flags,False,1),("combined_dual",all_flags,True,0)])
+    modes = numerical_modes()
+    # Preserve the original default comparison suite; additional modes are
+    # targeted controls for diagnosing the graph-specific divergence.
+    modes = modes[:10] if selected_modes is None else [
+        row for row in modes if row[0]=="reference" or row[0] in selected_modes]
     context = mp.get_context("spawn")
     reference = None
+    reference_trace = None
     failures = []
     inconclusive = []
-    for label,flags,dual,index in modes:
+    for label,flags,dual,index,graph_eager in modes:
         destination = root/(label+".pt")
         selector = dual_selector if dual else selectors[index]
         numerical = {"dual":dual,"owner_selector":selectors[1-index],
-                     "buffer_minibatches":buffer_minibatches}
+                     "buffer_minibatches":buffer_minibatches,
+                     "graph_eager":graph_eager,"trace_gradients":trace_gradients}
         print(json.dumps({"component":"numerical_mode_start","mode":label,
-                          "flags":flags,"dual":dual},allow_nan=False),flush=True)
+                          "flags":flags,"dual":dual,"graph_shaped_eager":graph_eager},
+                         allow_nan=False),flush=True)
         process = context.Process(target=_learner_comparison_worker,args=(
             str(fixture),str(destination),selector,flags,updates,numerical))
         process.start()
@@ -720,6 +828,8 @@ def compare_numerical_modes(root, job, fixture, updates, buffer_minibatches, tol
                 os.killpg(process.pid,signal.SIGKILL)
             except ProcessLookupError:
                 pass
+        if trace_gradients:
+            reference_trace = report_optimizer_trace(root,label,reference_trace)
         if process.exitcode!=0 or not destination.is_file():
             failures.append(label)
             print(json.dumps({"component":"numerical_mode_failed","mode":label,
@@ -764,7 +874,7 @@ def compare_numerical_modes(root, job, fixture, updates, buffer_minibatches, tol
                 "BEES_LEARNER_BF16":used("bf16_linear","bf16_batched_linear","bf16_mlp",
                     "bf16_fused_small_mlp","bf16_fused_grouped_mlp","bf16_split_weight_gradient"),
                 "BEES_LEARNER_SDPA":used("sdpa_api"),
-                "BEES_LEARNER_CUDA_GRAPHS":any(
+                "BEES_LEARNER_CUDA_GRAPHS":used("graph_shaped_eager") if graph_eager else any(
                     row.get("dual_graph_replays" if dual else "graph_full_replays",0)>0 for row in rows),
             }
             missing = [flag for flag in flags if not observed[flag]]
@@ -1803,6 +1913,11 @@ def main():
                         help="Compare the requested kernel modes against FP32 eager on identical disposable trajectory fixtures, on each leased GPU.")
     parser.add_argument("--numerical-qualification", action="store_true",
                         help="Isolate each native acceleration, compare repeated PPO updates and run updated policies through real shared inference.")
+    parser.add_argument("--numerical-modes",nargs="+",
+                        choices=[row[0] for row in numerical_modes()],
+                        help="Run selected diagnostic modes plus the FP32 reference.")
+    parser.add_argument("--trace-optimizer",action="store_true",
+                        help="Record named per-minibatch gradient and Adam second-moment maxima.")
     parser.add_argument("--numerical-fixture-dir",type=Path,
                         help="Private operator-owned directory for reusing locally captured numerical fixtures; never use untrusted pickle files.")
     parser.add_argument("--comparison-buffer-minibatches",type=int,default=8,
@@ -1817,8 +1932,8 @@ def main():
             args.adaptive_seconds or args.live_populations or args.disposable_ppo
             or not 2<=args.comparison_updates<=8 or not learner_kernel_requests()):
         parser.error("Kernel comparison is a separate mode, requires a requested kernel flag and 2–8 updates.")
-    if args.numerical_fixture_dir is not None and not args.numerical_qualification:
-        parser.error("--numerical-fixture-dir requires numerical qualification.")
+    if (args.numerical_fixture_dir is not None or args.numerical_modes or args.trace_optimizer) and not args.numerical_qualification:
+        parser.error("Numerical fixture, mode selection and optimizer tracing require numerical qualification.")
     if args.numerical_qualification and (
             os.name!="posix" or args.compare_learner_kernels or args.adaptive_seconds or args.live_populations
             or args.disposable_ppo or not 2<=args.comparison_updates<=8
@@ -1888,7 +2003,8 @@ def main():
             fixture = prepare_numerical_fixture(root,job,options,trainer_file,
                         args.capture_experiences,args.numerical_fixture_dir)
             compare_numerical_modes(root,job,fixture,args.comparison_updates,
-                                    args.comparison_buffer_minibatches,args.max_relative_update_error)
+                                    args.comparison_buffer_minibatches,args.max_relative_update_error,
+                                    args.numerical_modes,args.trace_optimizer)
             return 0
         behavior, specs, policies, records = capture(root, job, options, args.capture_experiences)
         if args.compare_learner_kernels:

@@ -101,6 +101,7 @@ class PocaLearnerOptimizationOptions:
     minibatch_prefetch: bool = False
     critic_baseline_overlap: bool = False
     cuda_graphs: bool = False
+    graph_eager_diagnostic: bool = False
     profile_once: bool = False
     detailed_diagnostics: bool = False
 
@@ -128,6 +129,7 @@ def configure_poca_learner_optimizations(
     minibatch_prefetch: bool = False,
     critic_baseline_overlap: bool = False,
     cuda_graphs: bool = False,
+    graph_eager_diagnostic: bool = False,
     profile_once: bool = False,
     detailed_diagnostics: bool = False,
 ) -> PocaLearnerOptimizationOptions:
@@ -143,6 +145,7 @@ def configure_poca_learner_optimizations(
         minibatch_prefetch=bool(minibatch_prefetch),
         critic_baseline_overlap=bool(critic_baseline_overlap),
         cuda_graphs=bool(cuda_graphs),
+        graph_eager_diagnostic=bool(cuda_graphs and graph_eager_diagnostic),
         profile_once=bool(profile_once),
         detailed_diagnostics=bool(detailed_diagnostics),
     )
@@ -6082,6 +6085,10 @@ def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, 
     """
     from mlagents.torch_utils import torch
 
+    if _POCA_OPTIMIZATIONS.graph_eager_diagnostic:
+        from bees_hub_live_metrics import record_kernel_dispatch
+        record_kernel_dispatch("graph_shaped_eager", device)
+        return execute(live)
     states = getattr(optimizer, "_bees_dual_graphs", None)
     if states is None:
         states = optimizer._bees_dual_graphs = {}
@@ -7922,6 +7929,7 @@ def _poca_full_cuda_graph_update(
     optimizer = poca_optimizer.optimizer
     if not opts.cuda_graphs:
         return None
+    graph_eager = opts.graph_eager_diagnostic
     existing_state = getattr(
         optimizer,
         "_bees_full_cuda_graph_state",
@@ -8131,42 +8139,43 @@ def _poca_full_cuda_graph_update(
             **_entropy_coefficient_stats(decay_bet),
         }
 
-    # Recurring layouts need not appear consecutively. Do not allocate
-    # private pools for every distinct packed layout or probe indefinitely.
-    ready, exhausted = _poca_graph_candidate_ready(state, signature)
-    if exhausted:
-        _poca_release_full_cuda_graph(optimizer)
-        optimizer._bees_full_cuda_graph_disabled = True
-        return None
-    if not ready:
-        return None
-    # Graphs pin private allocations. Account for the newly owned input
-    # buffers and a measured, comparable eager workspace, not just a
-    # fixed free-memory threshold. Unknown workspace stays eager.
-    device_index = current_obs[0].device.index
-    if device_index is None:
-        device_index = torch.cuda.current_device()
-    previous = getattr(poca_optimizer, "_bees_single_device_workspace", None)
-    shape = _poca_workspace_shape(cached, int(current_obs[0].shape[0]))
-    # Only one optimizer graph should own a private pool. Release the
-    # Adam-only graph before asking how much physical memory is available.
-    optimizer._bees_cuda_graph_state = None
-    if not getattr(optimizer, "_bees_graph_cache_trimmed", False):
-        torch.cuda.empty_cache()
-        optimizer._bees_graph_cache_trimmed = True
-    free_bytes, total_bytes = torch.cuda.mem_get_info(device_index)
-    reserve, comparable = _poca_workspace_reserve(previous, shape, total_bytes)
-    static_bytes = sum(t.numel() * t.element_size() for t in live_tensors)
-    if not comparable or int(free_bytes) < reserve + static_bytes:
-        _poca_release_full_cuda_graph(optimizer)
-        optimizer._bees_full_cuda_graph_disabled = True
-        _POCA_TIMING_STATE.graph_skips = int(
-            getattr(_POCA_TIMING_STATE, "graph_skips", 0)
-        ) + 1
-        _POCA_TIMING_STATE.graph_memory_skips = int(
-            getattr(_POCA_TIMING_STATE, "graph_memory_skips", 0)
-        ) + 1
-        return None
+    if not graph_eager:
+        # Recurring layouts need not appear consecutively. Do not allocate
+        # private pools for every distinct packed layout or probe indefinitely.
+        ready, exhausted = _poca_graph_candidate_ready(state, signature)
+        if exhausted:
+            _poca_release_full_cuda_graph(optimizer)
+            optimizer._bees_full_cuda_graph_disabled = True
+            return None
+        if not ready:
+            return None
+        # Graphs pin private allocations. Account for the newly owned input
+        # buffers and a measured, comparable eager workspace, not just a
+        # fixed free-memory threshold. Unknown workspace stays eager.
+        device_index = current_obs[0].device.index
+        if device_index is None:
+            device_index = torch.cuda.current_device()
+        previous = getattr(poca_optimizer, "_bees_single_device_workspace", None)
+        shape = _poca_workspace_shape(cached, int(current_obs[0].shape[0]))
+        # Only one optimizer graph should own a private pool. Release the
+        # Adam-only graph before asking how much physical memory is available.
+        optimizer._bees_cuda_graph_state = None
+        if not getattr(optimizer, "_bees_graph_cache_trimmed", False):
+            torch.cuda.empty_cache()
+            optimizer._bees_graph_cache_trimmed = True
+        free_bytes, total_bytes = torch.cuda.mem_get_info(device_index)
+        reserve, comparable = _poca_workspace_reserve(previous, shape, total_bytes)
+        static_bytes = sum(t.numel() * t.element_size() for t in live_tensors)
+        if not comparable or int(free_bytes) < reserve + static_bytes:
+            _poca_release_full_cuda_graph(optimizer)
+            optimizer._bees_full_cuda_graph_disabled = True
+            _POCA_TIMING_STATE.graph_skips = int(
+                getattr(_POCA_TIMING_STATE, "graph_skips", 0)
+            ) + 1
+            _POCA_TIMING_STATE.graph_memory_skips = int(
+                getattr(_POCA_TIMING_STATE, "graph_memory_skips", 0)
+            ) + 1
+            return None
 
     optimizer._bees_full_cuda_graph_managed = True
 
@@ -8176,7 +8185,7 @@ def _poca_full_cuda_graph_update(
 
     # Own the capture's buffers rather than overwriting a minibatch view
     # that might alias the frozen update cache. Warmup needs no private copy.
-    static = live if not state["capture_warmed"] else _poca_transform_selected_minibatch(
+    static = live if graph_eager or not state["capture_warmed"] else _poca_transform_selected_minibatch(
         live, lambda tensor: tensor.detach().clone()
     )
     previous_group_plan = getattr(
@@ -8257,6 +8266,23 @@ def _poca_full_cuda_graph_update(
         ]
 
         capture_stream = state["capture_stream"]
+        if graph_eager:
+            # Qualification only: run the identical padded graph body on
+            # the current stream without recording or replaying a graph.
+            from bees_hub_live_metrics import record_kernel_dispatch
+            optimizer.zero_grad(set_to_none=True)
+            policy_loss, value_loss, baseline_loss, *entropy_stats = graph_body()
+            _poca_optimizer_step(optimizer, graph_eligible=False)
+            record_kernel_dispatch("graph_shaped_eager", device)
+            return {
+                "Losses/Policy Loss": torch.abs(policy_loss).detach(),
+                "Losses/Value Loss": value_loss.detach(),
+                "Losses/Baseline Loss": baseline_loss.detach(),
+                **_poca_entropy_stat_dict(entropy_stats),
+                "Policy/Learning Rate": decay_lr,
+                "Policy/Epsilon": decay_eps,
+                **_entropy_coefficient_stats(decay_bet),
+            }
         if not state["capture_warmed"]:
             # Warm the exact graph-safe forward/backward on the capture
             # stream and use its gradients for this real optimizer step.
