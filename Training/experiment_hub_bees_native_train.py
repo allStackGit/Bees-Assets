@@ -1949,6 +1949,7 @@ def main():
                 if overflow_enabled:
                     actor_env.update({"BEES_LOCAL_INFERENCE_OVERFLOW":str(secondary),
                         "BEES_LOCAL_INFERENCE_ROUTE":str(overflow_route),
+                        "BEES_LOCAL_INFERENCE_PRIORITY_LOCK":str(gpu_lock),
                         "BEES_LOCAL_INFERENCE_COLLECTOR_INDEX":str(index),
                         "BEES_LOCAL_INFERENCE_COLLECTOR_COUNT":str(collectors)})
             for key in (ROOT_ENV,JOB_ENV,"BEES_HUB_CHECKPOINT_EVALUATION","BEES_LEARNER_GPU_LOCK",
