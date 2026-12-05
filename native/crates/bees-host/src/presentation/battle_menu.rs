@@ -336,12 +336,17 @@ fn draw_shipyard_details(
     text::draw_at(pixels, WIDTH, 450, 120,
         &text::fit(&ship.name, 300), 2, TEXT);
     draw_formation_hull(pixels, WIDTH, HEIGHT, ship.ship_type, [514, 154, 692, 226]);
+    let capacity = if matches!(ship.ship_type, 1 | 8 | 19) {
+        "N/A".to_owned()
+    } else {
+        format!("{} TSV", ship.tsv)
+    };
     let stats = [
         format!("Health {:>5}     Vision {:>3}", ship.health, ship.sight),
         format!("Speed {}", ship.speed),
         format!("Range {}     Power {}", ship.range, ship.power),
         format!("Rate of fire {}", ship.rate_of_fire),
-        format!("Cost {} TSV", ship.tsv),
+        format!("Capacity {capacity}"),
     ];
     for (index, line) in stats.iter().enumerate() {
         text::draw_at(pixels, WIDTH, 454, 232 + index * 15,
