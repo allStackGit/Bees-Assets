@@ -149,6 +149,7 @@ function normalize(parameters,context,approved) {
     if(historicalOpponents.length&&(!approved.historical_checkpoint_pool||!localCollectors))
         throw Error('Activate a current isolated Bees learner to use frozen historical checkpoints.');
     if(evaluationDefinition&&!approved.design_evaluation)throw Error('Rebuild the Unity worker to enable saved Design evaluations.');
+    if(evaluationDefinition?.faction_balanced&&!approved.faction_evaluation)throw Error('Activate a faction-balanced evaluation-capable worker release.');
     return {maxSteps,envs,seed,device,profile,matches,evaluationSeed,evaluationDefinition,batching,wanActors,wanActorSlots,wanActorCapacity,interval,
         localCollectors,inferenceDevice,maxPolicyLag,autoEnvs,historicalOpponents,
         environmentArgs:envArgs.slice(),curriculum,hyperparameters:{...overrides}};
@@ -350,6 +351,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
         pinnedWorkerRelease(releaseManifestPath,worker):null;
     const payload=release?.worker_payload_sha256??unityWorkerTreeSha256(worker);
     const designEvaluation=fs.readFileSync(runner,'utf8').includes('"design-v1"');
+    const factionEvaluation=designEvaluation&&fs.readFileSync(runner,'utf8').includes('"faction_balanced"')&&fs.readFileSync(evaluator,'utf8').includes('"faction_outcomes"');
     const localCollectorPipeline=Boolean(dockerImage)&&
         fs.readFileSync(runner,'utf8').includes('LOCAL_COLLECTOR_PIPELINE = True')&&
         ['bees_elastic_wan_mlagents_learn.py','bees_elastic_wan_actor_worker.py']
@@ -357,7 +359,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
     const historicalCheckpointPool=localCollectorPipeline&&
         fs.readFileSync(runner,'utf8').includes('HISTORICAL_CHECKPOINT_POOL = True');
     const curriculumSampling=localCollectorPipeline&&fs.readFileSync(runner,'utf8').includes('CURRICULUM_EXPERIENCE_SAMPLING = True');
-    const approved={protocol,trainer_defaults:Object.freeze(defaults),design_evaluation:designEvaluation,
+    const approved={protocol,trainer_defaults:Object.freeze(defaults),design_evaluation:designEvaluation,faction_evaluation:factionEvaluation,
         curriculum_experience_sampling:curriculumSampling,
         local_collector_pipeline:localCollectorPipeline,historical_checkpoint_pool:historicalCheckpointPool,
         ...(key?{wan_key_fingerprint:key.fingerprint}:{}),
@@ -543,6 +545,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             trainer_sha256:approved.trainer_sha256,
             worker_payload_sha256:approved.worker_payload_sha256,
             ...(historicalCheckpointPool?{historical_checkpoint_pool:true}:{}),
+            ...(factionEvaluation?{faction_balanced_evaluation:true}:{}),
             ...(curriculumSampling?{curriculum_experience_sampling:true}:{}),
             ...(key?{wan_key_fingerprint:key.fingerprint,
                 wan_release_sha256:approved.wan_release_sha256}:{}),
@@ -648,6 +651,9 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             if(fs.realpathSync(model)!==model||fileHash(model)!==chosen.sha)
                 throw Error('Bees evaluation model bytes differ from the selected checkpoint.');
             const cases=casesFor(job);
+            const balanced=job.evaluation_definition?.faction_balanced===true;
+            const multiplier=balanced?2:1;
+            const factionTotals=Object.fromEntries(['bee','human'].map(f=>[f,{matches:0,wins:0,draws:0,losses:0,timeouts:0}]));
             if(data.schema_version!==1||data.job_id!==job.job_id||
                 data.profile!==job.evaluation_profile||data.model_sha256!==chosen.sha||
                 (chosen.step!==undefined&&data.steps_completed!==chosen.step)||
@@ -657,7 +663,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
             const totals={matches:0,wins:0,draws:0,losses:0,timeouts:0};
             for(const [index,[label,opponent]] of cases.entries()) {
                 const item=data.cases[index];
-                if(item?.case!==label||item.opponent!==opponent||item.matches!==job.evaluation_matches)
+                if(item?.case!==label||item.opponent!==opponent||item.matches!==job.evaluation_matches*multiplier)
                     throw Error('Bees checkpoint evaluation case is not the frozen scenario.');
                 // New evaluators partition each case into a fixed number of seeded
                 // streams. Old immutable checkpoints retain their single report.
@@ -668,10 +674,11 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                 const groups=partitioned?item.groups:[item];
                 const caseTotals={matches:0,wins:0,draws:0,losses:0,timeouts:0};
                 const used=new Set();
+                const caseFactions=Object.fromEntries(['bee','human'].map(f=>[f,{matches:0,wins:0,draws:0,losses:0,timeouts:0}]));
                 for(const [shard,group] of groups.entries()) {
-                    const expectedMatches=partitioned?
+                    const expectedMatches=multiplier*(partitioned?
                         Math.floor(job.evaluation_matches/groupCount)+(shard<job.evaluation_matches%groupCount?1:0):
-                        job.evaluation_matches;
+                        job.evaluation_matches);
                     const expectedSeed=((job.evaluation_seed??job.seed)+131071+index*65537+
                         (partitioned?shard*104729:0))%2147483648;
                     if(group?.case!==label||group.opponent!==opponent||
@@ -704,12 +711,35 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                             throw Error('Bees checkpoint evaluation outcome is invalid.');
                         caseTotals[key]+=group[key];
                     }
+                    if(balanced) {
+                        if(proof.benchmark?.faction_balanced!==true)throw Error('Missing balanced faction benchmark proof.');
+                        for(const faction of ['bee','human']) {
+                            const row=proof.faction_outcomes?.[faction];
+                            const recorded=group.faction_outcomes?.[faction];
+                            if(!row||!recorded||row.matches!==expectedMatches/2||
+                                row.wins+row.losses+row.draws!==row.matches||row.timeouts>row.draws)
+                                throw Error('Invalid faction-specific benchmark proof.');
+                            for(const key of Object.keys(caseTotals)) {
+                                if(!Number.isSafeInteger(row[key])||row[key]<0||row[key]>row.matches||recorded[key]!==row[key])
+                                    throw Error('Faction outcome count differs from proof.');
+                                caseFactions[faction][key]+=row[key];
+                            }
+                        }
+                        for(const key of Object.keys(caseTotals))
+                            if(proof.faction_outcomes.bee[key]+proof.faction_outcomes.human[key]!==group[key])
+                                throw Error('Faction outcomes differ from benchmark group totals.');
+                    }
                     if(group.wins+group.draws+group.losses!==group.matches||group.timeouts>group.draws)
                         throw Error('Bees benchmark match group outcome totals differ.');
                 }
                 for(const key of Object.keys(totals)) {
                     if(item[key]!==caseTotals[key])throw Error('Bees benchmark groups do not match case totals.');
                     totals[key]+=item[key];
+                }
+                if(balanced)for(const faction of ['bee','human'])for(const key of Object.keys(totals)) {
+                    if(item.faction_outcomes?.[faction]?.[key]!==caseFactions[faction][key])
+                        throw Error('Faction benchmark groups do not match case totals.');
+                    factionTotals[faction][key]+=caseFactions[faction][key];
                 }
                 if(item.wins+item.draws+item.losses!==item.matches||item.timeouts>item.draws)
                     throw Error('Bees checkpoint evaluation outcome totals differ.');
@@ -729,7 +759,15 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                 evaluated_at:fs.statSync(summary).mtime.toISOString(),
                 ...(Number.isSafeInteger(data.steps_completed)?
                     {steps_completed:data.steps_completed}:{}),
-                metrics:job.evaluation_outcomes_only===true?{
+                metrics:{...(balanced?Object.fromEntries(Object.entries(factionTotals).flatMap(([f,row])=>[
+                    [f+'_match_count',{value:row.matches,unit:'count'}],
+                    [f+'_win_count',{value:row.wins,unit:'count'}],
+                    [f+'_loss_count',{value:row.losses,unit:'count'}],
+                    [f+'_draw_count',{value:row.draws-row.timeouts,unit:'count'}],
+                    [f+'_timeout_count',{value:row.timeouts,unit:'count'}],
+                    [f+'_win_rate',{value:row.wins/row.matches,unit:'ratio'}],
+                    [f+'_timeout_rate',{value:row.timeouts/row.matches,unit:'ratio'}],
+                ])):{}),...(job.evaluation_outcomes_only===true?{
                     loss_count:{value:totals.losses,unit:'count'},
                     draw_count:{value:totals.draws-totals.timeouts,unit:'count'},
                     timeout_count:{value:totals.timeouts,unit:'count'},
@@ -737,7 +775,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                     score_rate:{value:(totals.wins+0.5*(totals.draws-totals.timeouts))/totals.matches,unit:'ratio'},
                     timeout_rate:{value:totals.timeouts/totals.matches,unit:'ratio'},
                     draw_count:{value:totals.draws,unit:'count'},
-                },
+                })},
             };
         },
         readEvaluationFailure(context) {
@@ -963,7 +1001,7 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                             typeof item.case!=='string'||unique.has(item.case)||
                             !(data.profile==='design-v1'?/^(pursuit|strafe|stationary|frozen:[a-f0-9]{64})$/.test(item.opponent):['pursuit','strafe'].includes(item.opponent))||
                             !Number.isSafeInteger(item.matches)||
-                            item.matches<1||item.matches>100)
+                            item.matches<1||item.matches>(data.profile==='design-v1'?200:100))
                             throw Error('Malformed or duplicated Bees evaluation case.');
                         unique.add(item.case);
                         for(const key of Object.keys(totals)) {
