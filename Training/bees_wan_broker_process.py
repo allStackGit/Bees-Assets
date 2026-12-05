@@ -89,6 +89,8 @@ def _exit_with_parent() -> None:
 class _SharedMemoryWanBroker(ElasticWanBroker):
     """Own shared-memory buffers until the learner acknowledges consumption."""
 
+    preserve_compact_admission = True
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._shared_memory_transfers = {}
