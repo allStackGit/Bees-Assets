@@ -4117,7 +4117,16 @@ class ActorSession:
             if not isinstance(weights, Mapping) or not isinstance(step, int):
                 raise RuntimeError("Torch WAN policy payload is malformed")
             if self._local_inference is None:
+                graph_cache = getattr(self.manager, "_bees_remote_graph_cache", None)
+                previous_storage = (graph_cache.storage_signature(template)
+                    if graph_cache is not None and any(
+                        key[0] == id(template) for key in graph_cache.entries) else None)
                 template.load_weights(weights)
+                if previous_storage is not None:
+                    if previous_storage == graph_cache.storage_signature(template):
+                        graph_cache.snapshot_reuses += 1
+                    else:
+                        graph_cache.discard(template)
             else:
                 if template.use_recurrent:
                     raise RuntimeError("Shared local inference requires feed-forward policies.")
@@ -4136,6 +4145,9 @@ class ActorSession:
         elif kind == "frozen_onnx":
             from bees_continual_historical import _build_frozen_onnx_policy
 
+            graph_cache = getattr(self.manager, "_bees_remote_graph_cache", None)
+            if graph_cache is not None:
+                graph_cache.discard(template)
             path = self._write_onnx(behavior, payload)
             provider = payload.get("provider")
             if provider is not None and not isinstance(provider, str):
