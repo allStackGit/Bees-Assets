@@ -940,7 +940,11 @@ internal static class NativePhysicalSceneExporter
         // squad lifetimes and pending server commands are still supplied
         // independently; this is not a resumable gameplay checkpoint.
         string safe = Sanitize(snapshot.level_name);
-        string dir = Path.Combine(Application.dataPath, "native", "assets");
+        string exportDirectory = Environment.GetEnvironmentVariable(
+            "BEES_NATIVE_PHYSICAL_EXPORT_DIR");
+        string dir = string.IsNullOrWhiteSpace(exportDirectory)
+            ? Path.Combine(Application.dataPath, "native", "assets")
+            : Path.GetFullPath(exportDirectory);
         Directory.CreateDirectory(dir);
         string json = JsonUtility.ToJson(snapshot, true);
         if (queenSpawns.Count != 0)
@@ -956,6 +960,7 @@ internal static class NativePhysicalSceneExporter
             json = document.ToString(Newtonsoft.Json.Formatting.Indented);
         }
         string bytes = json + "\n";
+        byte[] encoded = new UTF8Encoding(false).GetBytes(bytes);
         string filename = "unity-physical-" + safe;
         if (contentAddressed)
         {
@@ -965,7 +970,7 @@ internal static class NativePhysicalSceneExporter
             // later campaign capture can never replace another variant.
             byte[] digest;
             using (var sha = SHA256.Create())
-                digest = sha.ComputeHash(Encoding.UTF8.GetBytes(bytes));
+                digest = sha.ComputeHash(encoded);
             filename += "-" + BitConverter.ToString(digest, 0, 12)
                 .Replace("-", "").ToLowerInvariant();
         }
@@ -978,9 +983,36 @@ internal static class NativePhysicalSceneExporter
         }
         else
         {
-            File.WriteAllText(path, bytes, new UTF8Encoding(false));
+            WriteSnapshotAtomically(path, encoded, File.Exists(path));
         }
         Debug.Log("Exported native physical Level source: " + path);
+    }
+
+    private static void WriteSnapshotAtomically(string path, byte[] bytes, bool replaceExisting)
+    {
+        string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            using (var output = new FileStream(
+                temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                output.Write(bytes, 0, bytes.Length);
+                output.Flush(true);
+            }
+            if (replaceExisting)
+                File.Replace(temporary, path, null);
+            else
+                File.Move(temporary, path);
+        }
+        finally
+        {
+            if (File.Exists(temporary))
+            {
+                try { File.Delete(temporary); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
     }
 
     private static SourceCollisionAsteroidTimer CaptureCollisionAsteroidTimer(Level level)
