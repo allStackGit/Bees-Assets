@@ -3236,7 +3236,7 @@ def _move_poca_packed_group_obs(value, device):
             identity = id(position.values)
             moved = moved_values.get(identity)
             if moved is None:
-                moved = position.values.to(device=device)
+                moved = _poca_move_cache_tensors(position.values, device)
                 moved_values[identity] = moved
             positions.append(
                 _PocaPackedGroupPosition(
@@ -3318,9 +3318,8 @@ def _select_poca_ragged_group_obs(
                         and not compact_tensor.is_pinned()
                     ):
                         compact_tensor = compact_tensor.pin_memory()
-                    compact_tensor = compact_tensor.to(
-                        device=device,
-                        non_blocking=non_blocking,
+                    compact_tensor = transfer_tensor(
+                        compact_tensor, device, non_blocking=non_blocking,
                     )
             else:
                 compact = np.stack(
@@ -3351,9 +3350,8 @@ def _select_poca_ragged_group_obs(
                     and not compact_tensor.is_pinned()
                 ):
                     compact_tensor = compact_tensor.pin_memory()
-                compact_tensor = compact_tensor.to(
-                    device=device,
-                    non_blocking=non_blocking,
+                compact_tensor = transfer_tensor(
+                    compact_tensor, device, non_blocking=non_blocking,
                 )
             if valid_rows.size == len(indices):
                 positions.append(compact_tensor)
@@ -6390,7 +6388,9 @@ def _poca_dual_device_forward(
         with torch.no_grad():
             if forward_source is None:
                 mask = body._get_masks_from_nans([current_obs] + groupmate_obs)
-                maximum = torch.sum(1 - mask, dim=1).max().to(body._current_max_agents)
+                maximum = transfer_tensor(torch.sum(1 - mask, dim=1).max(),
+                                          body._current_max_agents.device,
+                                          dtype=body._current_max_agents.dtype)
             else:
                 source, indices = forward_source
                 primary_stream = torch.cuda.current_stream(primary)
