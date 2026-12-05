@@ -884,6 +884,8 @@ class EventProgress:
                     ("request_messages","count"),("reply_encode_cpu_seconds","seconds"),
                     ("reply_send_wall_seconds","seconds"),("reply_wire_bytes","bytes"),
                     ("reply_messages","count"),("merge_cpu_seconds","seconds"),
+                    ("compact_requests","count"),("compact_agents","count"),
+                    ("compact_observation_bytes","bytes"),("compact_observation_dense_bytes","bytes"),
                     ("prepare_forward_cpu_seconds","seconds"),("output_wait_wall_seconds","seconds"),
                     ("output_wait_cpu_seconds","seconds"),("reply_split_cpu_seconds","seconds"),
                 ):
@@ -904,6 +906,12 @@ class EventProgress:
                         value=measured_metric(n/d,unit)
                         if value is not None:
                             metrics[prefix+"_"+name]=value
+                compact_bytes=inference.get("compact_observation_bytes")
+                dense_bytes=inference.get("compact_observation_dense_bytes")
+                if (type(compact_bytes) is int and type(dense_bytes) is int
+                        and 0<=compact_bytes<=dense_bytes and dense_bytes>0):
+                    metrics[prefix+"_compact_observation_saved_fraction"]={
+                        "value":1-compact_bytes/dense_bytes,"unit":"ratio"}
                 replay,capture,eager=(inference.get(key) for key in
                     ("graph_replays","graph_captures","graph_eager"))
                 if (all(type(x) is int and x>=0 for x in (replay,capture,eager))
