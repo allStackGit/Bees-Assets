@@ -3526,7 +3526,10 @@ def _poca_observation_slice(buffer, start, stop):
 def _take_prepared_poca_observations(policy, buffer, size, groupmate_counts):
     """Consume staged chunks, recovering missing coverage without a dense union."""
     import numpy as np
-    from bees_poca_compact_observations import PreparedObservationChunks, replace_completed_observation_rows
+    from bees_poca_compact_observations import (
+        PreparedObservationChunks, replace_completed_observation_rows,
+        rebase_completed_observation_rows,
+    )
 
     prepared = getattr(buffer,"_bees_observation_chunks",None)
     buffer._bees_observation_chunks = None
@@ -3567,6 +3570,12 @@ def _take_prepared_poca_observations(policy, buffer, size, groupmate_counts):
         return None
     if result is None or not np.array_equal((result["groups"]>=0).sum(axis=1),groupmate_counts):
         return None
+    try:
+        rebase_completed_observation_rows(buffer,result["pool"],result.pop("row_maps"))
+    except MemoryError:
+        # Partial rebasing is lossless. Keep the valid compact optimizer
+        # cache instead of allocating a wide fallback under memory pressure.
+        print("[Bees PPO compact] source pool release incomplete under memory pressure",flush=True)
     return result
 
 
