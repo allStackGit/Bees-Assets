@@ -69,19 +69,22 @@ def load_manifest(path: Path) -> dict:
     return manifest
 
 
-def source_capture_path(base: Path, reference: dict) -> Path:
+def source_capture_path(base: Path, reference: dict, indexes: dict[Path, dict]) -> Path:
     """Resolve one content-addressed Unity export through its batch index."""
     index_path = (base / reference["index"]).resolve(strict=True)
-    if not index_path.is_file():
-        raise ValueError("native physical capture index must be a file")
-    index = json.loads(index_path.read_text(encoding="utf-8"))
-    if not isinstance(index, dict):
-        raise ValueError("native physical capture index must be a JSON object")
-    captures = index.get("captures")
-    if (index.get("schema_version") != 1 or
-            index.get("kind") != "bees_native_physical_capture_index" or
-            not isinstance(captures, list)):
-        raise ValueError("unsupported native physical capture index")
+    index = indexes.get(index_path)
+    if index is None:
+        if not index_path.is_file():
+            raise ValueError("native physical capture index must be a file")
+        index = json.loads(index_path.read_text(encoding="utf-8"))
+        if not isinstance(index, dict):
+            raise ValueError("native physical capture index must be a JSON object")
+        if (index.get("schema_version") != 1 or
+                index.get("kind") != "bees_native_physical_capture_index" or
+                not isinstance(index.get("captures"), list)):
+            raise ValueError("unsupported native physical capture index")
+        indexes[index_path] = index
+    captures = index["captures"]
     source_id = reference["source_level_options_id"]
     matches = [entry for entry in captures
         if isinstance(entry, dict) and
@@ -97,10 +100,12 @@ def source_capture_path(base: Path, reference: dict) -> Path:
             re.fullmatch(r"[0-9a-f]{64}", digest) is None):
         raise ValueError(f"invalid physical capture index entry for mission {source_id}")
     source = (index_path.parent / name).resolve(strict=True)
-    if (not source.is_relative_to(index_path.parent.resolve(strict=True)) or
-            file_sha256(source) != digest):
+    if not source.is_relative_to(index_path.parent.resolve(strict=True)):
+        raise ValueError(f"physical capture for mission {source_id} escaped its index folder")
+    raw = source.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != digest:
         raise ValueError(f"physical capture for mission {source_id} changed after export")
-    snapshot = json.loads(source.read_text(encoding="utf-8"))
+    snapshot = json.loads(raw)
     if (not isinstance(snapshot, dict) or
             snapshot.get("source_level_options_id") != source_id or
             snapshot.get("source_level_map_index") != entry.get("source_level_map_index") or
@@ -109,7 +114,7 @@ def source_capture_path(base: Path, reference: dict) -> Path:
     return source
 
 
-def validate_original_campaign_sources(configuration: dict, base: Path) -> None:
+def validate_original_campaign_sources(configuration: dict, sources: list[Path]) -> None:
     """Reject wrong or reordered original missions before native authoring work."""
     catalog_path = Path(__file__).resolve().parents[2] / "Scripts/Levels/CampaignMissionCatalog.cs"
     definitions = [
@@ -123,9 +128,7 @@ def validate_original_campaign_sources(configuration: dict, base: Path) -> None:
             [index for index, _, _ in definitions] != list(range(12)) or
             len(configuration["missions"]) != len(definitions)):
         raise ValueError("original CampaignMissionCatalog no longer matches the twelve-mission authoring contract")
-    for mission, (mission_id, name, map_index) in zip(configuration["missions"], definitions):
-        source = (base / mission["source"]).resolve(strict=True) if "source" in mission else \
-            source_capture_path(base, mission["source_capture"])
+    for source, (mission_id, name, map_index) in zip(sources, definitions):
         snapshot = json.loads(source.read_text(encoding="utf-8"))
         context = snapshot.get("targeting_context") if isinstance(snapshot, dict) else None
         if (not isinstance(snapshot, dict) or
@@ -220,9 +223,15 @@ def author_collection(source_manifest: Path, destination: Path,
             "atomic original campaign requires all twelve persisted source missions"
         )
     base = source_manifest.parent
-    if original_campaign_options is not None:
-        validate_original_campaign_sources(configuration, base)
     absolute = lambda name: (base / name).resolve(strict=True)
+    capture_indexes: dict[Path, dict] = {}
+    sources = [
+        absolute(mission["source"]) if "source" in mission else
+        source_capture_path(base, mission["source_capture"], capture_indexes)
+        for mission in configuration["missions"]
+    ]
+    if original_campaign_options is not None:
+        validate_original_campaign_sources(configuration, sources)
     collision_matrix = absolute(configuration["physics_matrix"])
     collision_matrix_sha = file_sha256(collision_matrix)
     stock_assets, stock_sources = frozen_stock_freeplay(
@@ -250,8 +259,7 @@ def author_collection(source_manifest: Path, destination: Path,
             ):
                 raise ValueError(f"Original mission {index}: unknown native AI tactic")
             run_name = f"mission-{index:03d}"
-            original = absolute(mission["source"]) if "source" in mission else \
-                source_capture_path(base, mission["source_capture"])
+            original = sources[index - 1]
             result = author(
                 stage / run_name,
                 original,
