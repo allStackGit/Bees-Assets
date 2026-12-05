@@ -343,13 +343,20 @@ impl UnityHotkeys {
                 // Dispatch one key pressed this frame that completes the
                 // exact chord. Held-key ordering is platform-dependent and
                 // cannot stand in for key-down order.
-                let pressed_chord_keys = pressed.iter().copied().filter(|key|
-                    chord.keys.contains(&UnityInput::Key(*key))).collect::<Vec<_>>();
-                let action_key = pressed_chord_keys.iter().rev().find(|key|
+                let pressed_chord_keys = chord.keys.iter().filter_map(|input|
+                    match input {
+                        UnityInput::Key(key) if pressed.contains(key) => Some(*key),
+                        _ => None,
+                    }).collect::<Vec<_>>();
+                // When multiple non-modifier keys arrive in one frame,
+                // minifb's event list order is backend-dependent. Use the
+                // persisted Unity chord order so Windows and Linux dispatch
+                // the same action key for that exact chord.
+                let action_key = pressed_chord_keys.iter().find(|key|
                     !matches!(**key, Key::LeftShift | Key::RightShift |
                         Key::LeftCtrl | Key::RightCtrl | Key::LeftAlt |
                         Key::RightAlt | Key::LeftSuper | Key::RightSuper))
-                    .or_else(|| pressed_chord_keys.last()).copied();
+                    .or_else(|| pressed_chord_keys.first()).copied();
                 if let Some(key) = action_key {
                     chord.event_keys.push(key);
                 }
