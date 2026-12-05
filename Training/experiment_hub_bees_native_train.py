@@ -2301,17 +2301,22 @@ def main():
             upper=min(64*collectors,count+room)
             log(f"[Bees adaptive bootstrap] envs={count} delivered_training_rows_per_second={rate:.2f} "
                   f"peak_ram={peak:.1%} peak_vram={peak_vram:.1%}",flush=True)
-            # A near-flat first probe is not an upper bound. Explore at
-            # least three distinct populations with resource headroom,
-            # then stop only on two successive material regressions from
-            # the best measured rate. The optimizer objective still owns
-            # the final population decision.
+            # Bootstrap is only a supply screen, not the final optimizer
+            # search. Once a two-window measurement materially regresses
+            # beyond the best of at least three populations, do not spend
+            # another full trial escalating into the same contention.
+            # The optimizer objective subsequently explores around the
+            # retained population and can still grow if training improves.
             ordered=sorted(rates)
-            regressed=(len(ordered)>=3 and all(rates[n]<rates[best]*0.95
-                        for n in ordered[-2:]))
-            # Explore more quickly when memory has ample room. The
-            # measured marginal RAM ceiling remains authoritative.
+            regressed=(len(ordered)>=3 and count>best and rate<rates[best]*0.95)
+            previous_count=max((n for n in rates if n<count),default=None)
             growth=count if peak<0.50 and peak_vram<0.75 else count//2
+            if previous_count is not None:
+                # A flattening supply curve calls for smaller population
+                # increments even when physical RAM is still available.
+                gain=rate/rates[previous_count]-1
+                if gain<0.15:
+                    growth=min(growth,max(collectors,count//4))
             target=min(upper,count+max(collectors,growth))
             if (not regressed and target>count and target not in rates and
                     peak<0.75 and peak_vram<0.90):
@@ -2710,14 +2715,19 @@ def main():
                                 status=entry.joinpath("status").read_text()
                                 values=dict(line.split(":",1) for line in status.splitlines()
                                             if ":" in line)
+                                thread_name=values.get("Name","unknown").strip()[:64]
+                                groups=row.setdefault("thread_groups",{})
+                                group=groups.setdefault(thread_name,{"threads":0,
+                                    "voluntary_switch_delta":0,"involuntary_switch_delta":0})
+                                group["threads"]+=1
                                 switches[int(entry.name)]=(
                                     int(values["voluntary_ctxt_switches"]),
-                                    int(values["nonvoluntary_ctxt_switches"]))
+                                    int(values["nonvoluntary_ctxt_switches"]),thread_name)
                             except (OSError,KeyError,ValueError):
                                 continue
                     else:
                         ctx=proc.num_ctx_switches()
-                        switches[proc.pid]=(ctx.voluntary,ctx.involuntary)
+                        switches[proc.pid]=(ctx.voluntary,ctx.involuntary,None)
                     current_cpu[identity]=(times.user,times.system,switches)
                     previous=process_cpu_previous.get(identity)
                     if sample_elapsed and previous is not None:
@@ -2730,11 +2740,17 @@ def main():
                             row["cpu_delta_seconds"]+=user+system
                         if switches and previous[2]:
                             row["switch_sample_processes"]+=1
-                            for tid,(vol,inv) in switches.items():
+                            for tid,(vol,inv,thread_name) in switches.items():
                                 old=previous[2].get(tid)
                                 if old is not None:
-                                    row["voluntary_switch_delta"]+=max(0,vol-old[0])
-                                    row["involuntary_switch_delta"]+=max(0,inv-old[1])
+                                    voluntary=max(0,vol-old[0])
+                                    involuntary=max(0,inv-old[1])
+                                    row["voluntary_switch_delta"]+=voluntary
+                                    row["involuntary_switch_delta"]+=involuntary
+                                    if thread_name is not None and old[2]==thread_name:
+                                        group=row["thread_groups"][thread_name]
+                                        group["voluntary_switch_delta"]+=voluntary
+                                        group["involuntary_switch_delta"]+=involuntary
                 except (psutil.Error,OSError,ValueError):
                     pass
                 # Match a profile only to an owned, live process. Report
