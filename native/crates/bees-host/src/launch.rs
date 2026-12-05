@@ -2320,6 +2320,58 @@ fn validate_native_user_data_contents(contents: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Split the exact original seven-file campaign transaction into a new
+/// private directory. Validate every member before creating any local save
+/// so an incomplete or foreign DataFile cannot seed a native career.
+fn run_extract_unity_campaign_checkpoint(
+    source: &Path, output: &Path,
+) -> Result<(), Box<dyn Error>> {
+    const FILES: [&str; 7] = [
+        "user_progress",
+        "saved_squads_data",
+        "fleet_data",
+        "campaign_saved_squads_data",
+        "campaign_fleet_data",
+        "challenge_saved_squads_data",
+        "challenge_fleet_data",
+    ];
+    let bytes = unity_library_progress::read_json_bytes(source, 8 * 1024 * 1024)?;
+    let bundle: BTreeMap<String, String> = unity_library_progress::decode_json(&bytes)?;
+    if bundle.len() != FILES.len() || FILES.iter().any(|name| !bundle.contains_key(*name)) {
+        return Err(invalid("campaign checkpoint must contain exactly the seven profile, fleet and squad files").into());
+    }
+    for name in FILES {
+        validate_native_user_data_contents(&bundle[name])?;
+    }
+
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(output)?;
+    let result = (|| -> Result<(), Box<dyn Error>> {
+        let mut files = Vec::with_capacity(FILES.len());
+        for name in FILES {
+            let contents = bundle.get(name).ok_or_else(|| invalid("campaign checkpoint member disappeared"))?;
+            persist_new_private_bytes(&output.join(name), contents.as_bytes())
+                .map_err(|error| contextual("publish extracted Unity campaign file", error))?;
+            files.push(json!({ "name": name, "bytes": contents.len() }));
+        }
+        println!("{}", json!({
+            "kind": "native_unity_campaign_checkpoint_extracted",
+            "output_dir": output.display().to_string(),
+            "files": files,
+        }));
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(output);
+    }
+    result
+}
+
 /// Native one-file account access uses the same durable Hash allocator and
 /// authenticated socket as gameplay. Downloads are create-only private files,
 /// so an existing local save can never be silently overwritten by a remote row.
@@ -2436,6 +2488,7 @@ const USAGE: &str = "Usage: bees [play|run|serve] <run.json> [--output-dir <new-
        bees hivemind-reconcile <connection-checkpoint.json> --list
        bees hivemind-reconcile <connection-checkpoint.json> --review <review.json>
        bees hivemind-user-data <endpoint> <user-id|steam> <DataFile> (--get <new-file> | --store <source-file>) --checkpoint <connection.json> [--auth-ticket-env <name>] [--allow-insecure-loopback]
+       bees extract-unity-campaign-checkpoint <__campaign_checkpoint__> --output-dir <new-private-dir>
        bees menu <catalog.json> --output-dir <battle-runs>
        bees library <library.json> --output-dir <player-save-root>
        bees connect <host:port> --token-file <private-file> --side <1|2> [--spectate]
@@ -3167,6 +3220,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             endpoint, user_id, data_file, &checkpoint, operation,
             auth_ticket, allow_insecure_loopback,
         );
+    }
+    if first == "extract-unity-campaign-checkpoint" {
+        let source = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
+        if args.next().is_none_or(|flag| flag != "--output-dir") {
+            return Err(invalid(USAGE).into());
+        }
+        let output = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
+        if args.next().is_some() { return Err(invalid(USAGE).into()); }
+        return run_extract_unity_campaign_checkpoint(&source, &output);
     }
     #[cfg(feature = "client")]
     if first == "import-unity-controls" {
