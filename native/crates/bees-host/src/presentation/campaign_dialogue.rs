@@ -332,10 +332,12 @@ pub(crate) fn lines(cue: CampaignCue) -> &'static [(&'static str, &'static str)]
             ("Samuel", "Hello? Identify yourself."),
             ("Marge", "Oh, thank the stars! Are you UF? Come help us, quick! We’re surrounded over here!"),
         ],
-        CampaignCue::UranusNewThreatBargeLost => &[
+        CampaignCue::UranusNewThreatBargeLost |
+        CampaignCue::UranusNewThreatBargeLostObject { .. } => &[
             ("Marge", "No!!! They’re gonna pay for that!"),
         ],
-        CampaignCue::UranusNewThreatBargeCharged => &[
+        CampaignCue::UranusNewThreatBargeCharged |
+        CampaignCue::UranusNewThreatBargeChargedObject { .. } => &[
             ("Marge", "Just cuz I don’t have guns don't mean I can’t fight! Take this!"),
         ],
         CampaignCue::UranusNewThreatReinforcements => &[

@@ -220,6 +220,8 @@ pub enum CampaignCue {
     UranusNewThreatBriefing,
     UranusNewThreatBargeLost,
     UranusNewThreatBargeCharged,
+    UranusNewThreatBargeLostObject { object_id: i64 },
+    UranusNewThreatBargeChargedObject { object_id: i64 },
     UranusNewThreatReinforcements,
     UranusNewThreatEnding { barges_survived: bool, has_cruiser: bool },
     UranusDefensiveBriefing,
@@ -334,7 +336,12 @@ enum DialogueMode {
         barges: [i64; 3], has_cruiser: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         has_cruiser_reserve: Option<bool>,
-        loss_reported: bool, charge_observed: bool, charge_reported: bool,
+        loss_reported: bool, charge_observed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lost_barge_id: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        charge_object_id: Option<i64>,
+        charge_reported: bool,
         reinforcement_reported: bool,
     },
     UranusDefensive {
@@ -486,7 +493,9 @@ impl CampaignDialogue {
             } => (
                 DialogueMode::UranusNewThreat {
                     barges, has_cruiser, has_cruiser_reserve, loss_reported: false,
-                    charge_observed: false, charge_reported: false,
+                    charge_observed: false, lost_barge_id: None,
+                    charge_object_id: None,
+                    charge_reported: false,
                     reinforcement_reported: false,
                 },
                 CampaignCue::UranusNewThreatBriefing,
@@ -654,6 +663,17 @@ impl CampaignDialogue {
             })
         {
             return Err(CampaignDialogueRestoreError::InvalidProgress);
+        }
+        if let DialogueMode::UranusNewThreat {
+            barges, loss_reported, lost_barge_id, charge_observed,
+            charge_object_id, ..
+        } = &mode {
+            if lost_barge_id.is_some_and(|id| !barges.contains(&id)) ||
+                (lost_barge_id.is_some() && !loss_reported) ||
+                charge_object_id.is_some_and(|id| !barges.contains(&id)) ||
+                (charge_object_id.is_some() && !charge_observed) {
+                return Err(CampaignDialogueRestoreError::InvalidProgress);
+            }
         }
         let valid = match (&mode, cue) {
             (DialogueMode::PlutoAnomaly {
@@ -929,13 +949,26 @@ impl CampaignDialogue {
                 charge_reported: false, reinforcement_reported: false, ..
             }, CampaignCue::UranusNewThreatBriefing) => sequence == 0,
             (DialogueMode::UranusNewThreat {
+                lost_barge_id: Some(expected), loss_reported: true,
+                charge_reported, reinforcement_reported, ..
+            }, CampaignCue::UranusNewThreatBargeLostObject { object_id }) =>
+                object_id == *expected &&
+                    sequence == 1 + u32::from(*charge_reported) +
+                        u32::from(*reinforcement_reported),
+            (DialogueMode::UranusNewThreat {
                 loss_reported: true, charge_reported, reinforcement_reported, ..
             }, CampaignCue::UranusNewThreatBargeLost) =>
                 sequence == 1 + u32::from(*charge_reported) +
                     u32::from(*reinforcement_reported),
             (DialogueMode::UranusNewThreat {
-                loss_reported, charge_observed: true,
-                charge_reported: true, reinforcement_reported, ..
+                charge_observed: true, charge_object_id: Some(expected),
+                charge_reported: true, loss_reported, reinforcement_reported, ..
+            }, CampaignCue::UranusNewThreatBargeChargedObject { object_id }) =>
+                object_id == *expected && sequence == 1 + u32::from(*loss_reported) +
+                    u32::from(*reinforcement_reported),
+            (DialogueMode::UranusNewThreat {
+                loss_reported, charge_observed: true, charge_reported: true,
+                reinforcement_reported, ..
             }, CampaignCue::UranusNewThreatBargeCharged) =>
                 sequence == 1 + u32::from(*loss_reported) +
                     u32::from(*reinforcement_reported),
@@ -1548,28 +1581,40 @@ impl CampaignDialogue {
             return None;
         }
         if let DialogueMode::UranusNewThreat {
-            barges, loss_reported, charge_observed, charge_reported, ..
+            barges, loss_reported, lost_barge_id, charge_observed, charge_object_id,
+            charge_reported, ..
         } = &mut self.mode {
             // Observe simultaneous true physical loss and first charge.
             // Deliver one dialogue cue per fixed step without discarding
             // the other when both happen in the same physics tick.
-            *charge_observed |= world.events().iter().any(|event|
-                matches!(event, bees_sim::combat_world::CombatEvent::BargeChargeActivated {
-                    ship_id
-                } if barges.contains(ship_id)));
+            if !*charge_observed {
+                *charge_object_id = world.events().iter().find_map(|event|
+                    match event {
+                        bees_sim::combat_world::CombatEvent::BargeChargeActivated { ship_id }
+                            if barges.contains(ship_id) => Some(*ship_id),
+                        _ => None,
+                    });
+                *charge_observed = charge_object_id.is_some();
+            }
             let side_alive = |side| world.living_mobile_ships_on_side(side) > 0 ||
                 world.has_reserved_future_ships_on_side(side);
-            if !*loss_reported && barges.iter().any(|id|
-                world.ship(*id).is_some_and(|ship| ship.vitals.is_dead())) &&
-                side_alive(self.player_side) && side_alive(3 - self.player_side)
-            {
+            let lost_barge = barges.iter().copied().find(|id|
+                world.ship(*id).is_some_and(|ship| ship.vitals.is_dead()));
+            if !*loss_reported && lost_barge.is_some() &&
+                side_alive(self.player_side) && side_alive(3 - self.player_side) {
                 *loss_reported = true;
-                return Some(CampaignCue::UranusNewThreatBargeLost);
+                *lost_barge_id = lost_barge;
+                return Some(CampaignCue::UranusNewThreatBargeLostObject {
+                    object_id: lost_barge.expect("checked lost Barge"),
+                });
             }
             if *charge_observed && !*charge_reported &&
                 side_alive(self.player_side) && side_alive(3 - self.player_side) {
                 *charge_reported = true;
-                return Some(CampaignCue::UranusNewThreatBargeCharged);
+                return Some((*charge_object_id).map_or(
+                    CampaignCue::UranusNewThreatBargeCharged,
+                    |object_id| CampaignCue::UranusNewThreatBargeChargedObject { object_id },
+                ));
             }
             return None;
         }

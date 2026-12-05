@@ -91,6 +91,8 @@ pub enum NativeMissionCue {
     FireTankDestroyedObject { object_id: i64 },
     UranusBargeLost,
     UranusBargeCharged,
+    UranusBargeLostObject { object_id: i64 },
+    UranusBargeChargedObject { object_id: i64 },
     UranusReinforcements,
     UranusNewThreatEnding,
     UranusDefensiveBriefing,
@@ -166,6 +168,12 @@ impl NativeMissionCue {
                 expected == object_id,
             (Self::UranusBumblebeeDestroyedObject { object_id: expected },
                 CampaignCue::UranusOffensiveBumblebeeDestroyedObject { object_id }) =>
+                expected == object_id,
+            (Self::UranusBargeLostObject { object_id: expected },
+                CampaignCue::UranusNewThreatBargeLostObject { object_id }) =>
+                expected == object_id,
+            (Self::UranusBargeChargedObject { object_id: expected },
+                CampaignCue::UranusNewThreatBargeChargedObject { object_id }) =>
                 expected == object_id,
             (Self::BeenocularsBriefingFireStatus { under_heavy_fire: expected },
                 CampaignCue::BeenocularsBriefing { under_heavy_fire }) =>
@@ -243,8 +251,12 @@ impl NativeMissionCue {
                     CampaignCue::UranusOffensiveBumblebeeDestroyedObject { .. }) |
             (Self::FireTankSpotted, CampaignCue::FireTankSpotted { .. }) |
             (Self::FireTankDestroyed, CampaignCue::FireTankDestroyed { .. }) |
-            (Self::UranusBargeLost, CampaignCue::UranusNewThreatBargeLost) |
-            (Self::UranusBargeCharged, CampaignCue::UranusNewThreatBargeCharged) |
+            (Self::UranusBargeLost,
+                CampaignCue::UranusNewThreatBargeLost |
+                    CampaignCue::UranusNewThreatBargeLostObject { .. }) |
+            (Self::UranusBargeCharged,
+                CampaignCue::UranusNewThreatBargeCharged |
+                    CampaignCue::UranusNewThreatBargeChargedObject { .. }) |
             (Self::UranusReinforcements, CampaignCue::UranusNewThreatReinforcements) |
             (Self::UranusNewThreatEnding, CampaignCue::UranusNewThreatEnding { .. }) |
             (Self::UranusDefensiveBriefing, CampaignCue::UranusDefensiveBriefing) |
@@ -316,11 +328,17 @@ impl NativeMissionCue {
                     Self::UploadTwentyFour | Self::UploadFifty |
                     Self::UploadSeventyFive | Self::UploadNinety |
                     Self::BeenocularsVictory | Self::BeenocularsDefeat),
-            Some(CampaignDialogueSpec::UranusNewThreat { .. }) =>
+            Some(CampaignDialogueSpec::UranusNewThreat { barges, .. }) =>
                 matches!(self, Self::UranusNewThreatBriefing |
                     Self::UranusBargeLost | Self::UranusBargeCharged |
                     Self::UranusReinforcements | Self::UranusNewThreatEnding |
-                    Self::UranusNewThreatEndingOutcome { .. }),
+                    Self::UranusNewThreatEndingOutcome { .. }) ||
+                match self {
+                    Self::UranusBargeLostObject { object_id } |
+                    Self::UranusBargeChargedObject { object_id } =>
+                        object_id > 0 && barges.contains(&object_id),
+                    _ => false,
+                },
             Some(CampaignDialogueSpec::PlutoPushback { .. }) =>
                 matches!(self, Self::PlutoPushbackBriefing |
                     Self::PlutoPushbackBriefingSpeakerMask { .. } |
