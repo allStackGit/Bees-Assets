@@ -1,6 +1,6 @@
 //! Authored battle lists and progress derived from completed runs.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, TryLockError};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -542,19 +542,37 @@ fn is_false(value: &bool) -> bool { !*value }
 pub(super) fn inherit_refill_placements(
     side: i32, tactics: &mut [NativeSavedSquadTactics], refills: &[CampaignCasualtyRefill],
 ) {
+    // Tactics are append-only, so duplicate squad identities resolve to the
+    // first row just as `iter().find` did below. Index that row and each
+    // placement order once instead of rescanning the full career per hull.
+    let mut tactic_rows = HashMap::with_capacity(tactics.len());
+    let mut placements = HashMap::<(usize, i64), VecDeque<usize>>::new();
+    for (row_index, row) in tactics.iter().enumerate() {
+        tactic_rows.entry((row.side, row.saved_squad_id)).or_insert(row_index);
+        if let Some(row_placements) = &row.placements {
+            for (placement_index, placement) in row_placements.iter().enumerate() {
+                placements.entry((row_index, placement.fleet_ship_id))
+                    .or_default().push_back(placement_index);
+            }
+        }
+    }
     for refill in refills.iter().filter(|refill| refill.inherit_placement) {
-        let Some(placements) = tactics.iter_mut().find(|row|
-            row.side == side && row.saved_squad_id == refill.destination_saved_squad_id)
-            .and_then(|row| row.placements.as_mut())
+        let Some(&row_index) = tactic_rows.get(&(side, refill.destination_saved_squad_id))
         else { continue };
-        if placements.iter().any(|placement| placement.fleet_ship_id == refill.fleet_ship_id) {
+        let target_key = (row_index, refill.fleet_ship_id);
+        if placements.contains_key(&target_key) {
             continue;
         }
-        if let Some(placement) = placements.iter_mut().find(|placement|
-            placement.fleet_ship_id == refill.casualty_fleet_ship_id)
-        {
-            placement.fleet_ship_id = refill.fleet_ship_id;
+        let casualty_key = (row_index, refill.casualty_fleet_ship_id);
+        let Some(placement_index) = placements.get_mut(&casualty_key)
+            .and_then(VecDeque::pop_front) else { continue };
+        if placements.get(&casualty_key).is_some_and(VecDeque::is_empty) {
+            placements.remove(&casualty_key);
         }
+        let Some(placement) = tactics[row_index].placements.as_mut()
+            .and_then(|row| row.get_mut(placement_index)) else { continue };
+        placement.fleet_ship_id = refill.fleet_ship_id;
+        placements.entry(target_key).or_default().push_back(placement_index);
     }
 }
 
