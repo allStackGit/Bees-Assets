@@ -6098,6 +6098,10 @@ fn purchase_campaign_fleet(
     }
     let mut projected = progress.purchases_for_side(side);
     let existing_count = projected.len();
+    let mut projected_ids = HashSet::with_capacity(
+        projected.len().saturating_add(256),
+    );
+    projected_ids.extend(projected.iter().map(|ship| ship.fleet_ship_id));
     let mut total_hulls = 0u32;
     let mut total_price = 0u64;
     for &(kind, destination, count) in requisition {
@@ -6123,7 +6127,7 @@ fn purchase_campaign_fleet(
                 .ok_or_else(|| invalid("fleet requisition preview identity overflow"))?;
             let id = i64::MAX.checked_sub(offset)
                 .ok_or_else(|| invalid("fleet requisition preview identity exhausted"))?;
-            if projected.iter().any(|ship| ship.fleet_ship_id == id) {
+            if !projected_ids.insert(id) {
                 return Err(invalid("fleet requisition preview collides with a persistent FleetShip").into());
             }
             projected.push(NativePurchasedShip {
