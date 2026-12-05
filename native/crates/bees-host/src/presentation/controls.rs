@@ -1025,7 +1025,9 @@ impl NativeControls {
     }
 
     fn capture_chord(&mut self, window: &Window) {
-        if window.is_key_pressed(Key::Escape, KeyRepeat::No) {
+        if window.is_key_pressed(Key::Escape, KeyRepeat::No) &&
+            window.is_key_down(Key::F5)
+        {
             self.chord_capture.clear();
             self.mode = EditMode::Navigate;
             self.notice = "Key change cancelled".into();
@@ -1079,7 +1081,7 @@ impl NativeControls {
             .map_err(|err| io::Error::other(format!("{err:?}")))
     }
 
-    /// Up/Down select, Enter capture next letter, Esc cancel capture.
+    /// Up/Down select; Enter captures a key, and F5+Esc cancels chord capture.
     /// Each assignment is validated and persisted before it takes effect.
     /// A failed disk commit leaves the live layout unchanged.
     pub(crate) fn edit(&mut self,window:&Window) {
@@ -1230,7 +1232,7 @@ impl NativeControls {
             if use_chord {
                 self.chord_capture.clear();
                 self.mode = EditMode::CaptureChord;
-                self.notice = format!("{action}: press keys or mouse buttons together, then release");
+                self.notice = format!("{action}: press keys or mouse buttons, then release; F5+Esc cancels");
             } else {
                 self.mode = EditMode::Capture;
                 self.notice = format!("Choose a letter for {action}{}",
