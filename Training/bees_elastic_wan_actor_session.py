@@ -981,7 +981,10 @@ class ElasticActorSession(worker.ActorSession):
         ):
             raise RuntimeError("Elastic WAN central state has malformed topology metadata")
 
-        total_envs = local_envs + remote_envs
+        remote_arenas = state.get("remote_arenas", remote_envs)
+        if type(remote_arenas) is not int or not remote_envs <= remote_arenas <= 16 * remote_envs:
+            raise RuntimeError("Elastic WAN actor received invalid arena population.")
+        total_envs = local_envs + remote_arenas
         if total_envs <= 0:
             raise RuntimeError("Elastic WAN actor received a topology with no rollout environments")
         from mlagents.trainers.behavior_id_utils import BehaviorIdentifiers
