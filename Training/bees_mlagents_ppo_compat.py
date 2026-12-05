@@ -9481,21 +9481,27 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             trainer._bees_poca_staged_trajectories = deque()
             trainer._bees_poca_staged_experiences = 0
 
-    def _stage_compact_observations(trainer, buffer):
+    def _can_stage_compact_observations(trainer):
         from mlagents.torch_utils import default_device
         from mlagents.trainers.torch_entities.components.reward_providers.extrinsic_reward_provider import ExtrinsicRewardProvider
 
-        if (default_device().type!="cuda" or not _poca_dual_options_compatible()
-                or trainer.policy.sequence_length!=1
-                or not _is_bees_action_spec(trainer.policy.behavior_spec.action_spec)
-                or getattr(trainer.optimizer,"_bees_factorized_poca",False)
-                or any(not isinstance(provider,ExtrinsicRewardProvider)
-                       for provider in trainer.optimizer.reward_signals.values())):
-            return None
+        return (default_device().type == "cuda" and _poca_dual_options_compatible()
+                and trainer.policy.sequence_length == 1
+                and _is_bees_action_spec(trainer.policy.behavior_spec.action_spec)
+                and not getattr(trainer.optimizer, "_bees_factorized_poca", False)
+                and all(isinstance(provider, ExtrinsicRewardProvider)
+                        for provider in trainer.optimizer.reward_signals.values()))
+
+    def _prepare_staged_compact_observations(policy, buffer):
         try:
-            return _prepare_poca_observation_chunk(trainer.policy,buffer)
-        except (MemoryError,RuntimeError):
+            return _prepare_poca_observation_chunk(policy, buffer)
+        except (MemoryError, RuntimeError):
             return None
+
+    def _stage_compact_observations(trainer, buffer):
+        if not _can_stage_compact_observations(trainer):
+            return None
+        return _prepare_staged_compact_observations(trainer.policy, buffer)
 
     def _append_poca_rows(trainer, trajectory_buffer):
         from mlagents.trainers.trainer.rl_trainer import RLTrainer
@@ -9598,20 +9604,63 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                     if not removed:
                         break
                 remaining -= removed
-                for trajectory in trajectories:
-                    queried = True
-                    buffer = materialize_poca_trajectory(trajectory)
-                    if getattr(trainer.optimizer, "_bees_factorized_poca", False):
+                if not trajectories:
+                    continue
+                queried = True
+                factorized = bool(getattr(trainer.optimizer, "_bees_factorized_poca", False))
+                attach_sidecar = (
+                    not factorized
+                    and (trainer.update_buffer.num_experiences == 0
+                         or getattr(trainer.update_buffer, "_bees_observation_chunks", None) is not None)
+                )
+                # Resolve device/model eligibility on the owning learner thread;
+                # worker threads only read the frozen policy's observation ABI.
+                compact = attach_sidecar and _can_stage_compact_observations(trainer)
+                policy = trainer.policy
+
+                def prepare(buffer):
+                    if factorized:
                         _compact_factorized_poca_buffer_group_observations(buffer)
-                    else:
-                        # CPU-only preparation is safe while the previous
-                        # frozen update owns the model. Store the result with
-                        # this trajectory until policy-lag admission.
-                        if (trainer.update_buffer.num_experiences==0
-                                or getattr(trainer.update_buffer,"_bees_observation_chunks",None) is not None):
-                            buffer._bees_prepared_observations = _stage_compact_observations(trainer,buffer)
+                    elif attach_sidecar:
+                        buffer._bees_prepared_observations = (
+                            _prepare_staged_compact_observations(policy, buffer)
+                            if compact else None)
+                    return buffer
+
+                def append_prepared(trajectory, buffer):
+                    nonlocal staged_experiences
                     staged.append((trajectory, buffer))
                     staged_experiences += len(trajectory.steps)
+
+                parallel = False
+                if (factorized or compact) and len(trajectories) >= 2 and sum(
+                        len(trajectory.steps) for trajectory in trajectories) >= 512:
+                    cpu_capacity, available = _poca_cpu_resources()
+                    parallel = (cpu_capacity >= 8 and available is not None
+                                and available >= POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES + 1024**3)
+                if parallel:
+                    from concurrent.futures import ThreadPoolExecutor
+                    # Bound both transient dense allocations and queued results.
+                    # Preserve queue order and never hand broker/normalizer/state
+                    # ownership to preparation workers.
+                    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="bees-poca-trajectory") as executor:
+                        for start in range(0, len(trajectories), 2):
+                            pair = trajectories[start:start + 2]
+                            first = materialize_poca_trajectory(pair[0])
+                            if len(pair) == 1:
+                                append_prepared(pair[0], prepare(first))
+                                continue
+                            second = materialize_poca_trajectory(pair[1])
+                            if first is second:
+                                append_prepared(pair[0], prepare(first))
+                                append_prepared(pair[1], prepare(second))
+                                continue
+                            pending = executor.submit(prepare, second)
+                            append_prepared(pair[0], prepare(first))
+                            append_prepared(pair[1], pending.result())
+                else:
+                    for trajectory in trajectories:
+                        append_prepared(trajectory, prepare(materialize_poca_trajectory(trajectory)))
         trainer._bees_poca_staged_experiences = staged_experiences
         return queried
 
