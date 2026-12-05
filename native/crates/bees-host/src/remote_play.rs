@@ -749,6 +749,8 @@ pub struct NativeRemotePlay {
     // Each authenticated side has only presentation vision masks; no
     // second gameplay visibility or historical enemy positions are stored.
     fog_by_side: HashMap<i32, RemoteFogSight>,
+    /// Reused scratch storage for side-authorized Beacon proximity snapshots.
+    beacon_alert_workspace: crate::presentation::BeaconAlertWorkspace,
     music_location: Option<NativeMusicLocation>,
     /// Public source map identity shared by every authenticated spectator
     /// and player; never coupled to independently changing soundtrack.
@@ -905,6 +907,7 @@ impl NativeRemotePlay {
             last_published_briefing: None, local_briefing_ack: None,
             pending_audio: HashMap::new(), last_audio_tick: None,
             fog_by_side: HashMap::new(),
+            beacon_alert_workspace: crate::presentation::BeaconAlertWorkspace::default(),
             music_location: None, map_background: None, camera_zoom: None,
             camera_motion: None, camera_edge_scrolling: None,
             held_fire: HashMap::new(), pending_releases: Vec::new(),
@@ -2565,8 +2568,7 @@ impl NativeRemotePlay {
         // Cooperative commanders inspecting the same active hull share its
         // read-only ranking sample within this presentation boundary.
         let mut career_samples = HashMap::new();
-        let mut beacon_alert_workspace =
-            crate::presentation::BeaconAlertWorkspace::default();
+        let beacon_alert_workspace = &mut self.beacon_alert_workspace;
         let measurements = &mut self.measurements;
         for peer in &mut self.peers {
             let Some(side) = peer.side.filter(|_| !peer.closed) else { continue };
@@ -2650,7 +2652,7 @@ impl NativeRemotePlay {
                     !spectator && requires_briefing_ack &&
                         view.campaign_dialogue_side==Some(side),
                     if spectator { None } else { overlay_by_side.get(&side) },
-                    spectator, &mut beacon_alert_workspace, measurements,
+                    spectator, beacon_alert_workspace, measurements,
                 );
                 state["commander_paused"] = json!(commander_paused);
                 state["game_speed"] = json!(game_speed);
