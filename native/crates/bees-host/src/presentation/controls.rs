@@ -233,6 +233,8 @@ fn unity_key(code: u16) -> Option<UnityInput> {
         // names; minifb exposes the same physical keys as Super modifiers.
         309 | 312 => UnityInput::Key(Key::RightSuper),
         310 | 311 => UnityInput::Key(Key::LeftSuper),
+        313 => UnityInput::Key(Key::RightAlt),
+        319 => UnityInput::Key(Key::Menu),
         323 => UnityInput::Mouse(MouseButton::Left),
         324 => UnityInput::Mouse(MouseButton::Right),
         325 => UnityInput::Mouse(MouseButton::Middle),
