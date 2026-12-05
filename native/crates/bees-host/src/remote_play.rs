@@ -2565,6 +2565,8 @@ impl NativeRemotePlay {
         // Cooperative commanders inspecting the same active hull share its
         // read-only ranking sample within this presentation boundary.
         let mut career_samples = HashMap::new();
+        let mut beacon_alert_workspace =
+            crate::presentation::BeaconAlertWorkspace::default();
         let measurements = &mut self.measurements;
         for peer in &mut self.peers {
             let Some(side) = peer.side.filter(|_| !peer.closed) else { continue };
@@ -2648,7 +2650,7 @@ impl NativeRemotePlay {
                     !spectator && requires_briefing_ack &&
                         view.campaign_dialogue_side==Some(side),
                     if spectator { None } else { overlay_by_side.get(&side) },
-                    spectator, measurements,
+                    spectator, &mut beacon_alert_workspace, measurements,
                 );
                 state["commander_paused"] = json!(commander_paused);
                 state["game_speed"] = json!(game_speed);
@@ -3404,19 +3406,20 @@ fn current_state(
     camera_motion: Option<NativeCameraMotion>,
     camera_edge_scrolling: Option<bool>, audio_events: &[Value], sources: &RemoteFogSources, briefing_paused: bool,
     requires_briefing_ack: bool, overlay_squads: Option<&HashSet<SquadLifetime>>,
-    spectator: bool, measurements: &mut RemotePlayMeasurements,
+    spectator: bool, beacon_workspace: &mut crate::presentation::BeaconAlertWorkspace,
+    measurements: &mut RemotePlayMeasurements,
 ) -> Value {
     let viewer = Some(side);
     let source_fog = view.player_authority.player_fog_of_war_enabled();
     let finale_focus = (!spectator).then(|| view.pluto_finale_focus_for(side)).flatten();
     let fog = source_fog && finale_focus.is_none();
-    let (beacon_alerts, beacon_counts) = crate::presentation::beacon_alerts_for(view,
+    let beacon_counts = crate::presentation::beacon_alerts_for(view,
         view.combat.render_ships().filter_map(|(ship, _)| {
             (!spectator && ship.ship_type == bees_sim::ship_assets::BEACON_TYPE &&
                 view.roster.owning_squad(ship.entity_id)
                     .is_some_and(|owner| owns_player_side(view, owner, side)))
                 .then_some(ship.entity_id)
-        })
+        }), beacon_workspace,
     );
     measurements.beacon_alert_grid_candidates += beacon_counts.0 as u64;
     measurements.beacon_alert_hull_tests += beacon_counts.1 as u64;
@@ -3545,7 +3548,7 @@ fn current_state(
             // enemy trigger. Only its command-authorized local owner can
             // receive the warning; it never discloses hidden ship IDs.
             "beacon_alert": if owned && ship.ship_type == bees_sim::ship_assets::BEACON_TYPE {
-                Some(beacon_alerts.contains(&ship.entity_id))
+                Some(beacon_workspace.alerts.contains(&ship.entity_id))
             } else { None },
             "scout_beacon_charge_percent": if owned && ship.ship_type == bees_sim::combat_world::SCOUT_TYPE {
                 view.combat.game_scout_beacon_charge_percent(ship.entity_id)

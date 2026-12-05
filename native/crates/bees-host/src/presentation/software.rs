@@ -13,7 +13,7 @@ use bees_sim::geometry::Vec2;
 use bees_sim::physics::ShipShape;
 use bees_sim::simulation::{RandomStream, WorldId};
 use crate::unity_scene_snapshot::{NativeCameraMotion, NativeMapBackdrop};
-use super::{beacon_alerts_for, NativeRenderWorldView, NativeSquadSelection,
+use super::{beacon_alerts_for, BeaconAlertWorkspace, NativeRenderWorldView, NativeSquadSelection,
     battle_outcome_label, battle_outcome_reason, text};
 use super::minimap::MiniMapLayout;
 use super::fog_visibility::{player_fog_source_radius, FogSight, FogVisibility};
@@ -417,7 +417,7 @@ pub struct NativeSoftwareRenderer {
     /// A render-tick cache for local Beacon warning sprites. Candidate hulls
     /// come from source primary bounds; final alerts still use exact hulls.
     beacon_alert_frame: Option<(WorldId, u64, u64, usize, Option<i32>)>,
-    beacon_alerts: HashSet<i64>,
+    beacon_alert_workspace: BeaconAlertWorkspace,
     beacon_alert_measurements: (usize, usize, usize),
     /// Recolor variants of source clips, owned only by the visible UI.
     animated_ship_art: HashMap<(u8, u8, usize, [u8; 3]), Arc<NativeSprite>>,
@@ -1706,7 +1706,7 @@ impl NativeSoftwareRenderer {
             selected_squad_lookup: HashSet::new(),
             custom_ship_art: HashMap::new(), animated_ship_art: HashMap::new(),
             carrier_deck_match_cache: HashMap::new(),
-            beacon_alert_frame: None, beacon_alerts: HashSet::new(),
+            beacon_alert_frame: None, beacon_alert_workspace: BeaconAlertWorkspace::default(),
             beacon_alert_measurements: (0, 0, 0),
             colored_ship_remains: HashMap::new(),
             sprite_raster_candidate_pixels: 0,
@@ -3510,8 +3510,7 @@ impl NativeSoftwareRenderer {
                     .is_some_and(|owner| view.is_local_player_squad(owner)))
                 .then_some(ship.entity_id)
         });
-        let (alerts, measurements) = beacon_alerts_for(view, ids);
-        self.beacon_alerts = alerts;
+        let measurements = beacon_alerts_for(view, ids, &mut self.beacon_alert_workspace);
         self.beacon_alert_measurements = measurements;
         Some(measurements)
     }
@@ -3704,7 +3703,7 @@ impl NativeSoftwareRenderer {
                     counts.beacon_alert_hull_tests += hull_tests;
                     counts.beacon_alert_grid_cells_indexed += cells;
                 }
-                self.beacon_alerts.contains(&ship.entity_id)
+                self.beacon_alert_workspace.alerts.contains(&ship.entity_id)
             } else { false };
             let art = animated
                 .map(|(clip, _, frame)| &clip.frames[frame])

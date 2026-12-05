@@ -15,28 +15,39 @@ use bees_sim::geometry::Vec2;
 use bees_hivemind::session::SquadLifetime;
 use std::collections::{HashMap, HashSet};
 
+#[derive(Default)]
+pub(crate) struct BeaconAlertWorkspace {
+    pub alerts: HashSet<i64>,
+    beacon_ids: HashSet<i64>,
+    grid: HashMap<(i32, i32), Vec<usize>>,
+    overflow: Vec<usize>,
+    candidates: Vec<usize>,
+}
+
 /// Find Beacon alerts with a conservative bounds grid and exact source hull
 /// checks. Callers supply only the Beacons whose warning is authorized.
 pub(crate) fn beacon_alerts_for(
     view: &NativeRenderWorldView<'_>, beacon_ids: impl IntoIterator<Item = i64>,
-) -> (HashSet<i64>, (usize, usize, usize)) {
-    let beacon_ids: HashSet<_> = beacon_ids.into_iter().collect();
-    if beacon_ids.is_empty() { return (HashSet::new(), (0, 0, 0)); }
-    if beacon_ids.len() == 1 {
-        let id = *beacon_ids.iter().next().expect("one Beacon ID");
-        let mut alerts = HashSet::new();
+    workspace: &mut BeaconAlertWorkspace,
+) -> (usize, usize, usize) {
+    workspace.alerts.clear();
+    workspace.beacon_ids.clear();
+    workspace.beacon_ids.extend(beacon_ids);
+    if workspace.beacon_ids.is_empty() { return (0, 0, 0); }
+    if workspace.beacon_ids.len() == 1 {
+        let id = *workspace.beacon_ids.iter().next().expect("one Beacon ID");
         let mut candidates = 0;
         let mut hull_tests = 0;
         let Some(beacon) = view.combat.ship(id).filter(|ship|
             ship.ship_type == bees_sim::ship_assets::BEACON_TYPE && !ship.vitals.is_dead())
-        else { return (alerts, (0, 0, 0)); };
+        else { return (0, 0, 0); };
         let side = beacon.side;
         let Some(origin) = view.combat.ship_body(id)
             .filter(|body| body.active).map(|body| body.motion.position)
-        else { return (alerts, (0, 0, 0)); };
+        else { return (0, 0, 0); };
         let Some(radius) = view.player_authority.player_fog_vision_radius(id)
             .filter(|radius| radius.is_finite() && *radius > 0.0)
-        else { return (alerts, (0, 0, 0)); };
+        else { return (0, 0, 0); };
         let radius_squared = radius * radius;
         for (enemy, body) in view.combat.render_ships() {
             candidates += 1;
@@ -44,22 +55,22 @@ pub(crate) fn beacon_alerts_for(
             hull_tests += 1;
             if (body.primary_closest_point_readonly(origin) - origin)
                 .length_squared() <= radius_squared {
-                alerts.insert(id);
+                workspace.alerts.insert(id);
                 break;
             }
         }
-        return (alerts, (candidates, hull_tests, 0));
+        return (candidates, hull_tests, 0);
     }
     let ships: Vec<_> = view.combat.render_ships().collect();
     let beacons: Vec<_> = ships.iter().enumerate().filter_map(|(index, (ship, body))| {
         let id = ship.entity_id;
-        if !beacon_ids.contains(&id) ||
+        if !workspace.beacon_ids.contains(&id) ||
             ship.ship_type != bees_sim::ship_assets::BEACON_TYPE { return None; }
         let radius = view.player_authority.player_fog_vision_radius(id)?;
         (radius.is_finite() && radius > 0.0)
             .then_some((index, id, ship.side, body.motion.position, radius))
     }).collect();
-    if beacons.is_empty() { return (HashSet::new(), (0, 0, 0)); }
+    if beacons.is_empty() { return (0, 0, 0); }
 
     const CELL: f32 = 128.0;
     const MAX_BODY_CELLS: i64 = 64;
@@ -70,48 +81,47 @@ pub(crate) fn beacon_alerts_for(
         (value >= i32::MIN as f32 && value <= i32::MAX as f32)
             .then_some(value as i32)
     };
-    let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
-    let mut overflow = Vec::new();
-    let mut candidates = Vec::new();
+    workspace.grid.values_mut().for_each(Vec::clear);
+    workspace.overflow.clear();
+    workspace.candidates.clear();
     let mut indexed_cells = 0;
     if beacons.len() > 1 {
         for (index, (_, body)) in ships.iter().enumerate() {
             let Some(bounds) = body.primary_bounds() else {
-                overflow.push(index);
+                workspace.overflow.push(index);
                 continue;
             };
             let cells = (cell(bounds.min.x), cell(bounds.min.y),
                 cell(bounds.max.x), cell(bounds.max.y));
             let (Some(min_x), Some(min_y), Some(max_x), Some(max_y)) = cells else {
-                overflow.push(index);
+                workspace.overflow.push(index);
                 continue;
             };
             let width = i64::from(max_x) - i64::from(min_x) + 1;
             let height = i64::from(max_y) - i64::from(min_y) + 1;
             if width <= 0 || height <= 0 ||
                 width.checked_mul(height).unwrap_or(i64::MAX) > MAX_BODY_CELLS {
-                overflow.push(index);
+                workspace.overflow.push(index);
                 continue;
             }
             for x in min_x..=max_x {
                 for y in min_y..=max_y {
-                    grid.entry((x, y)).or_default().push(index);
+                    workspace.grid.entry((x, y)).or_default().push(index);
                     indexed_cells += 1;
                 }
             }
         }
     }
 
-    let mut alerts = HashSet::new();
     let mut candidate_count = 0;
     let mut hull_tests = 0;
     for &(beacon_index, beacon_id, side, origin, radius) in &beacons {
         let indices: &[usize] = if beacons.len() == 1 {
-            candidates.clear();
-            candidates.extend(0..ships.len());
-            &candidates
+            workspace.candidates.clear();
+            workspace.candidates.extend(0..ships.len());
+            &workspace.candidates
         } else {
-            candidates.clear();
+            workspace.candidates.clear();
             let cells = (cell(origin.x - radius), cell(origin.y - radius),
                 cell(origin.x + radius), cell(origin.y + radius));
             let query = if let (Some(min_x), Some(min_y), Some(max_x), Some(max_y)) = cells {
@@ -124,18 +134,18 @@ pub(crate) fn beacon_alerts_for(
             if let Some((min_x, min_y, max_x, max_y)) = query {
                 for x in min_x..=max_x {
                     for y in min_y..=max_y {
-                        if let Some(found) = grid.get(&(x, y)) {
-                            candidates.extend_from_slice(found);
+                        if let Some(found) = workspace.grid.get(&(x, y)) {
+                            workspace.candidates.extend_from_slice(found);
                         }
                     }
                 }
-                candidates.extend_from_slice(&overflow);
-                candidates.sort_unstable();
-                candidates.dedup();
+                workspace.candidates.extend_from_slice(&workspace.overflow);
+                workspace.candidates.sort_unstable();
+                workspace.candidates.dedup();
             } else {
-                candidates.extend(0..ships.len());
+                workspace.candidates.extend(0..ships.len());
             }
-            &candidates
+            &workspace.candidates
         };
         candidate_count += indices.len();
         let radius_squared = radius * radius;
@@ -146,12 +156,12 @@ pub(crate) fn beacon_alerts_for(
             hull_tests += 1;
             if (body.primary_closest_point_readonly(origin) - origin)
                 .length_squared() <= radius_squared {
-                alerts.insert(beacon_id);
+                workspace.alerts.insert(beacon_id);
                 break;
             }
         }
     }
-    (alerts, (candidate_count, hull_tests, indexed_cells))
+    (candidate_count, hull_tests, indexed_cells)
 }
 
 mod software;
