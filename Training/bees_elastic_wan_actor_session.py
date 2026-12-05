@@ -779,6 +779,16 @@ class ElasticActorSession(worker.ActorSession):
         if self.manager is None or self._env_target_path is None:
             return False
         desired = self._desired_env_count()
+        if (desired!=self.env_count or self._pending_scale_up is not None
+                or self._pending_retirement is not None
+                or self._downscale_registration_pending
+                or self._capacity_registration_pending):
+            # An unsent action is not a Unity step, so the stock waiting
+            # flag cannot protect a worker that still owns an inference wave.
+            # Drain before altering the worker range or reusing a worker ID.
+            finish = getattr(self.manager,"_bees_finish_inference",None)
+            if finish is not None:
+                finish()
         if self._pending_scale_up is not None and desired <= self.env_count:
             self._cancel_pending_scale_up()
         if not self._poll_retirement():
