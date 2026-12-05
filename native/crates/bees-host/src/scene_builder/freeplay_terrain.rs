@@ -8,16 +8,19 @@ use bees_sim::simulation::{DotNetRandom, RandomStream};
 // Unity Utilities.RandomCoordinate samples independent signed coordinates
 // and retries centers outside the map. The final attempt is kept on exhaustion.
 pub(super) fn random_coordinate(random: &mut RandomStream, bounds: Aabb, extent: Vec2) -> Vec2 {
-    let center = bounds.min + (bounds.max - bounds.min) * 0.5;
-    let mut position = center;
+    // Unity's random terrain and mining asteroid setup both pass
+    // Vector2.zero as RandomCoordinate's origin. The map bounds only decide
+    // whether a sampled point is accepted; they do not recenter the sample.
+    let origin = Vec2::ZERO;
+    let mut position = origin;
     for _ in 0..35 {
         let mut component = |distance: f32| {
             let value = random.unity_float(distance);
             let sign = if random.unity_next(2) > 0 { 1.0 } else { -1.0 };
             value * sign
         };
-        position = center + Vec2::new(component(extent.x), component(extent.y));
-        if position != center && position.x > bounds.min.x && position.x < bounds.max.x &&
+        position = origin + Vec2::new(component(extent.x), component(extent.y));
+        if position != origin && position.x > bounds.min.x && position.x < bounds.max.x &&
             position.y > bounds.min.y && position.y < bounds.max.y
         {
             break;
