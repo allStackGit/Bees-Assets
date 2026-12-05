@@ -549,11 +549,14 @@ impl NativeSquadRoster {
     ) -> Result<(), SquadRosterError> {
         let mother = self.owning_squad(queen_id)
             .ok_or(SquadRosterError::MissingQueen(queen_id))?;
+        let parent_fleet = world.ship_fleet_identity(queen_id);
         if !world.ship(queen_id).is_some_and(|ship|
                 ship.ship_type == 17 && ship.side == side && !ship.vitals.is_dead()) ||
+            parent_fleet.is_none() ||
             members.is_empty() || wave_sequence == 0 ||
             members.iter().any(|id| !world.ship(*id).is_some_and(|ship|
-                ship.ship_type == 22 && ship.side == side && !ship.vitals.is_dead())) ||
+                ship.ship_type == 22 && ship.side == side && !ship.vitals.is_dead()) ||
+                world.ship_fleet_identity(*id) != parent_fleet) ||
             self.queen_wave_owner.contains_key(&(queen_id, wave_sequence))
         {
             return Err(SquadRosterError::InvalidQueenEvent);
