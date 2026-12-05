@@ -2687,6 +2687,7 @@ def _complete_poca_trajectory(
         agent_buffer_trajectory[BufferKey.GROUP_REWARD]
     )
 
+    evaluated_rewards = {}
     for name, reward_signal in trainer.optimizer.reward_signals.items():
         evaluate_result = (
             reward_signal.evaluate(agent_buffer_trajectory)
@@ -2695,22 +2696,24 @@ def _complete_poca_trajectory(
         agent_buffer_trajectory[RewardSignalUtil.rewards_key(name)].extend(
             evaluate_result
         )
+        evaluated_rewards[name] = evaluate_result
         trainer.collected_rewards[name][agent_id] += np.sum(evaluate_result)
+
+    def reuse_array(key, values, dtype=None):
+        field = agent_buffer_trajectory[key]
+        # Sequence-one get_batch() returns a complete list slice. Fresh
+        # trajectory fields contain exactly these already-materialized rows.
+        # Preserve the full-field semantics if a custom buffer had prior rows.
+        return np.asarray(values if len(field) == len(values) else field, dtype=dtype)
 
     tmp_advantages = []
     for name in trainer.optimizer.reward_signals:
-        local_rewards = np.asarray(
-            agent_buffer_trajectory[
-                RewardSignalUtil.rewards_key(name)
-            ].get_batch(),
-            dtype=np.float32,
-        )
-        baseline_estimate = agent_buffer_trajectory[
-            RewardSignalUtil.baseline_estimates_key(name)
-        ].get_batch()
-        v_estimates = agent_buffer_trajectory[
-            RewardSignalUtil.value_estimates_key(name)
-        ].get_batch()
+        local_rewards = reuse_array(
+            RewardSignalUtil.rewards_key(name), evaluated_rewards[name], np.float32)
+        baseline_estimate = reuse_array(
+            RewardSignalUtil.baseline_estimates_key(name), baseline_estimates[name])
+        v_estimates = reuse_array(
+            RewardSignalUtil.value_estimates_key(name), value_estimates[name])
 
         observed_tail = getattr(trajectory, "observed_team_tail", None)
         continuation = value_next[name]
@@ -2822,9 +2825,11 @@ def _poca_normalize_staged_focal(parts, vectors):
     normalizers = [vector.normalizer for vector in vectors if vector.normalizer is not None]
     if not normalizers:
         return True
-    if any(type(n) is not Normalizer or n.running_mean.dtype != torch.float32
-           or n.running_mean.numel() != BEES_OBSERVATION_SIZE
-           for n in normalizers):
+    if (len({id(n) for n in normalizers}) != len(normalizers)
+            or any(type(n) is not Normalizer or n.running_mean.dtype != torch.float32
+                   or n.running_variance.dtype != torch.float32
+                   or n.running_mean.numel() != BEES_OBSERVATION_SIZE
+                   for n in normalizers)):
         return False
     size = sum(part["rows"] for part in parts)
     if not size:
