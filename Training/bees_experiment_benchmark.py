@@ -68,6 +68,8 @@ def read_benchmark(path: Path) -> tuple[dict, str]:
         raise ValueError("Only --rl-* scenario arguments may be set in a benchmark.")
     if len({arg.split("=", 1)[0] for arg in arguments}) != len(arguments):
         raise ValueError("Benchmark includes duplicate environment flags.")
+    if "faction_balanced" in value and (value["faction_balanced"] is not True or matches % 2):
+        raise ValueError("Balanced faction evaluation needs an even number of matches.")
     canonical = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return value, hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -112,7 +114,7 @@ def evaluate(recipe: Path, candidate: Path, opponent: str | Path, environment: P
 
     # The canonical evaluator is imported only for actual evaluation, so recipe
     # validation and --help do not need the ML-Agents/ONNX runtime installed.
-    from bees_continual_evaluate import EVALUATION_PROTOCOL_VERSION, run_match_group
+    from bees_continual_evaluate import EVALUATION_PROTOCOL_VERSION, run_match_group, summarize_results
 
     episodes = []
     result = run_match_group(
@@ -161,6 +163,17 @@ def evaluate(recipe: Path, candidate: Path, opponent: str | Path, environment: P
                      ("matches", "wins", "losses", "draws", "timeouts")}
                     if outcomes_only else result.to_dict()),
     }
+    if benchmark.get("faction_balanced") is True:
+        record["benchmark"]["faction_balanced"] = True
+        faction_outcomes = {}
+        for faction, attribute in (("bee", "bee_team_id"), ("human", "human_team_id")):
+            selected = [episode for episode in episodes if getattr(episode, attribute) == 0]
+            if len(selected) != benchmark["matches"] // 2:
+                raise ValueError("Unity did not provide equal candidate matches for each faction.")
+            summary = summarize_results(selected, candidate_team_id=0)
+            faction_outcomes[faction] = {key: getattr(summary, key)
+                for key in ("matches", "wins", "losses", "draws", "timeouts")}
+        record["faction_outcomes"] = faction_outcomes
     if scripted_name is not None:
         record["opponent_script_name"] = scripted_name
         record["opponent_script_version"] = opponent_version
@@ -180,7 +193,10 @@ def evaluate(recipe: Path, candidate: Path, opponent: str | Path, environment: P
         raise ValueError("Episode detail count does not match validated benchmark totals.")
     episode_fields = [field.name for field in fields(type(episodes[0]))] if episodes and not outcomes_only else []
     columns = ["episode_index", "candidate_outcome"] if outcomes_only else ["candidate_outcome"] + episode_fields
-    side = 0  # The benchmark runner always assigns the candidate to team 0.
+    side = 0  # Unity alternates the faction assigned to this team.
+    balanced = benchmark.get("faction_balanced") is True
+    if balanced and outcomes_only:
+        columns.append("candidate_faction")
     fd_detail, temporary_detail = tempfile.mkstemp(
         prefix=".benchmark-episodes-", suffix=".csv", dir=output_root)
     try:
@@ -191,9 +207,12 @@ def evaluate(recipe: Path, candidate: Path, opponent: str | Path, environment: P
                 outcome = ("timeout" if episode.timed_out else
                            "win" if episode.winning_team_id == side else
                            "draw" if episode.winning_team_id == -1 else "loss")
-                writer.writerow([index, outcome] if outcomes_only else [outcome] + [
+                row = [index, outcome] if outcomes_only else [outcome] + [
                     getattr(episode, field) for field in episode_fields
-                ])
+                ]
+                if balanced and outcomes_only:
+                    row.append("bee" if episode.bee_team_id == side else "human")
+                writer.writerow(row)
         os.replace(temporary_detail, detail_path)
     finally:
         if os.path.exists(temporary_detail):
