@@ -404,6 +404,8 @@ def main(argv=None) -> int:
                         ("compressed_upload_requests_total","actor_compressed_upload_requests","count"),
                         ("upload_serialized_bytes_total","actor_upload_serialized_bytes","count"),
                         ("upload_wire_bytes_total","actor_upload_wire_bytes","count"),
+                        ("upload_admission_checks_total","actor_upload_admission_checks","count"),
+                        ("upload_admission_deferrals_total","actor_upload_admission_deferrals","count"),
                         ("adaptive_local_accepted_steps_per_sec","actor_local_discovery_steps_per_second","rate"),
                     ):
                         value=report.get(source)
