@@ -116,7 +116,10 @@ pub use self::shot_outcomes::{ProjectileRootOutcome, ProjectileOutcomeMeasuremen
 use self::shot_outcomes::{
     ProjectileOutcomeCheckpoint, ProjectileOutcomeTracker, NEAR_MISS_DISTANCE,
 };
-pub use self::scout::{NativeBeaconTargetSource, ScoutBeaconSpec, ScoutBeaconStatus, SCOUT_TYPE};
+pub use self::scout::{
+    NativeBeaconTargetSource, ScoutBeaconSpec, ScoutBeaconStatus,
+    SCOUT_BEACON_COOLDOWN_SECONDS, SCOUT_TYPE,
+};
 use self::scout::PolicyScoutRuntime;
 use self::policy::{PolicyShipRuntime, PolicyShipSpecial};
 pub use self::policy::{

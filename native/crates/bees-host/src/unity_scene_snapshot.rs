@@ -838,7 +838,9 @@ impl UnityShipSpecial {
                     _ => return Err(invalid()),
                 };
                 let remaining_cooldown_seconds = match self.scout_remaining_cooldown_seconds {
-                    Some(value) if value.is_finite() && (0.0..=10.0).contains(&value) => value,
+                    Some(value) if value.is_finite() &&
+                        (0.0..=bees_sim::combat_world::SCOUT_BEACON_COOLDOWN_SECONDS)
+                            .contains(&value) => value,
                     None if schema < 37 => 0.0,
                     _ => return Err(invalid()),
                 };

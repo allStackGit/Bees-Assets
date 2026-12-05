@@ -10,7 +10,8 @@ use crate::combat::ShipVitals;
 
 /// ConfigData.Gameplay constants. These are source gameplay defaults,
 /// independent of rendering or Unity's wall clock.
-const COOLDOWN_SECONDS: f32 = 10.0;
+pub const SCOUT_BEACON_COOLDOWN_SECONDS: f32 = 10.0;
+const COOLDOWN_SECONDS: f32 = SCOUT_BEACON_COOLDOWN_SECONDS;
 const MAX_BEACONS: u8 = 5;
 pub const SCOUT_TYPE: u8 = 18;
 
