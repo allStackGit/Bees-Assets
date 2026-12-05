@@ -306,6 +306,31 @@ class CompactObservationPool:
             else:
                 target.reshape(len(target), full_blocks, BLOCK)[rows, positions] = values
 
+    def copy_selected_into(self, ids, destination):
+        """Restore selected rows directly to a bounded CPU destination."""
+        ids = np.asarray(ids, dtype=np.int64)
+        if (self.device.type != "cpu" or destination.ndim != 2
+                or destination.dtype != np.float32 or destination.shape[1] != self.width
+                or len(destination) != len(ids) or ids.ndim != 1
+                or np.any(ids < 0) or np.any(ids >= len(self))):
+            raise ValueError("Invalid compact PPO selected destination.")
+        destination.fill(0)
+        full_blocks, tail = divmod(self.width, BLOCK)
+        source = self.values.detach().numpy()
+        for start in range(0, len(ids), CHUNK_ROWS):
+            stop = min(len(ids), start + CHUNK_ROWS)
+            counts, _, packed_ids = self._selection(ids[start:stop])
+            rows = np.repeat(np.arange(stop-start, dtype=np.int64), counts)
+            positions = self.positions[packed_ids]
+            target = destination[start:stop]
+            if tail:
+                complete = positions < full_blocks
+                target[:, :full_blocks*BLOCK].reshape(len(target), full_blocks, BLOCK)[
+                    rows[complete], positions[complete]] = source[packed_ids[complete]]
+                target[rows[~complete], full_blocks*BLOCK:] = source[packed_ids[~complete], :tail]
+            else:
+                target.reshape(len(target), full_blocks, BLOCK)[rows, positions] = source[packed_ids]
+
     def materialize(self, device, *, non_blocking=False):
         counts = np.diff(self.offsets)
         flat_positions = (np.repeat(np.arange(len(self), dtype=np.int64), counts)
