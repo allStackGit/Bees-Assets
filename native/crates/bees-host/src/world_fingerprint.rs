@@ -200,7 +200,7 @@ pub fn gameplay_world_sha256(
     player: &dyn NativePlayerAuthority,
 ) -> String {
     let mut hash = Sha256::new();
-    hash.update(b"bees-native-gameplay-state-v1");
+    hash.update(b"bees-native-gameplay-state-v2");
     hash.update(id.0.to_le_bytes());
     hash.update(revision.to_le_bytes());
     hash.update(tick.to_le_bytes());
@@ -297,6 +297,12 @@ pub fn gameplay_world_sha256(
         hash.update([match player.player_carrier_squad(key) {
             None => 0_u8, Some(false) => 1, Some(true) => 2,
         }]);
+    }
+
+    hash.update(b"COMMAND_CONTROLLERS");
+    match serde_json::to_vec(&commands.trace_state()) {
+        Ok(state) => hash.update(state),
+        Err(_) => hash.update(b"INVALID_COMMAND_TRACE_STATE"),
     }
 
     // Even when a faction's last squad retires, its learned cache exists

@@ -629,6 +629,17 @@ pub struct NativeCommandDirectorCheckpoint {
     measurements: CommandMeasurements,
 }
 
+/// Deterministic trace state for command controllers without experiment
+/// counters. Active callback timers and controller state affect gameplay
+/// even when their selected command identity is unchanged.
+#[derive(serde::Serialize)]
+pub struct NativeCommandDirectorTraceState {
+    schema_version: u32,
+    active: Vec<ActiveCommandCheckpoint>,
+    deferred_warp_settlements: Vec<DeferredWarpSettlement>,
+    pending_squad_speeds: Vec<(SquadLifetime, f32)>,
+}
+
 impl ActiveCommandCheckpoint {
     fn capture(owner: SquadLifetime, command: &ActiveNativeCommand) -> Self {
         Self {
@@ -891,6 +902,20 @@ impl NativeSquadCommandDirector {
             pending_squad_speeds: self.pending_squad_speeds.iter()
                 .map(|(&owner, &speed)| (owner, speed)).collect(),
             measurements: self.measurements,
+        }
+    }
+
+    /// Capture gameplay-owned command state for trace hashing. Command
+    /// counters are omitted so telemetry cannot alter the authoritative hash.
+    pub fn trace_state(&self) -> NativeCommandDirectorTraceState {
+        NativeCommandDirectorTraceState {
+            schema_version: 1,
+            active: self.active.iter().map(|(&owner, command)|
+                ActiveCommandCheckpoint::capture(owner, command),
+            ).collect(),
+            deferred_warp_settlements: self.deferred_warp_settlements.clone(),
+            pending_squad_speeds: self.pending_squad_speeds.iter()
+                .map(|(&owner, &speed)| (owner, speed)).collect(),
         }
     }
 
