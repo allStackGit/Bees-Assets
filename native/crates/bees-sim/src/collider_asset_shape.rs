@@ -7,6 +7,8 @@ use serde::Deserialize;
 use crate::geometry::Vec2;
 use crate::physics::ShipShape;
 
+const MAX_COLLIDER_VERTICES: usize = 8192;
+
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub(crate) enum RawShape {
@@ -23,8 +25,11 @@ impl RawShape {
         match self {
             Self::Polygon { vertices, paths } => {
                 let paths = if paths.is_empty() { vec![vertices] } else { paths };
-                if paths.is_empty() || paths.iter().any(|path| path.len() < 3 ||
-                    path.iter().flatten().any(|value| !value.is_finite())) {
+                let vertex_count = paths.iter().try_fold(0usize, |count, path|
+                    count.checked_add(path.len()))?;
+                if paths.is_empty() || vertex_count > MAX_COLLIDER_VERTICES ||
+                    paths.iter().any(|path| path.len() < 3 ||
+                        path.iter().flatten().any(|value| !value.is_finite())) {
                     return None;
                 }
                 let mut paths = paths.into_iter().map(|path| path.into_iter()

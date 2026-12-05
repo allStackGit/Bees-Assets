@@ -123,7 +123,9 @@ function parsePrefab(name, text) {
             [...path.matchAll(/\{x:\s*([^,]+), y:\s*([^}]+)\}/g)]
                 .map(match => [Number(match[1]), Number(match[2])])
                 .map(point => point.map((value, i) => value * scale[i] + offset[i])));
-        if (!paths.length || paths.some(vertices => vertices.length < 3 ||
+        const totalVertices = paths.reduce((sum, vertices) => sum + vertices.length, 0);
+        if (!paths.length || totalVertices > 8192 ||
+            paths.some(vertices => vertices.length < 3 ||
             vertices.some(point => point.some(value => !Number.isFinite(value))))) {
             fail(source, 'invalid polygon paths');
         }
