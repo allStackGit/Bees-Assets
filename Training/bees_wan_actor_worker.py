@@ -384,6 +384,62 @@ def _slice_local_inference(value, start, end):
     return value
 
 
+def _evaluate_structured_inference(policy, decisions, ids):
+    """Keep the vendor action/statistics contract with one output transfer.
+
+    This path is limited to the exact feed-forward Bees Torch actor. Other
+    actors, including frozen ONNX opponents, retain their original evaluation.
+    """
+    from mlagents.torch_utils import torch
+    from mlagents.trainers.policy.torch_policy import TorchPolicy
+    from mlagents.trainers.torch_entities.networks import SimpleActor
+    from mlagents.trainers.torch_entities.action_log_probs import LogProbsTuple
+    from mlagents_envs.base_env import ActionTuple
+    from bees_mlagents_structured_policy import (
+        BeesStructuredActionModel, BeesStructuredNetworkBody, packed_gpu_inference,
+    )
+
+    actor = getattr(policy,"actor",None)
+    if (type(policy) is not TorchPolicy or type(actor) is not SimpleActor
+            or policy.use_recurrent
+            or type(actor.network_body) is not BeesStructuredNetworkBody
+            or type(actor.action_model) is not BeesStructuredActionModel
+            or not actor.action_model._bees):
+        with packed_gpu_inference(policy,decisions.obs):
+            return policy.evaluate(decisions,ids)
+
+    with packed_gpu_inference(policy,decisions.obs,compact=True) as packed:
+        if packed is None:
+            return policy.evaluate(decisions,ids)
+        # The vendor builds an allow-mask from Unity's blocked-mask flags.
+        # FP32 contains these binary values exactly and admits the fused
+        # categorical path without allocating an int64 GPU mask first.
+        width=sum(policy.behavior_spec.action_spec.discrete_branches)
+        allowed = (np.ones((len(decisions),width),dtype=np.float32)
+                   if decisions.action_mask is None else
+                   np.asarray(1-np.concatenate(decisions.action_mask,axis=1),dtype=np.float32))
+        masks=torch.from_numpy(allowed).to(device=packed.device,non_blocking=True)
+        encoded,_=actor.network_body([packed],memories=None,sequence_length=1)
+        action,log_probs,entropy=actor.action_model(encoded,masks)
+        continuous=action.continuous_tensor
+        discrete=action.discrete_tensor[:,0,:]
+        clipped=(continuous.clamp(-3,3)/3 if actor.action_model.clip_action else continuous)
+        # Discrete IDs are small exact integers. A single FP32 transport
+        # carries them alongside continuous actions, log probabilities and
+        # entropy; ActionTuple restores the required int32 dtype on CPU.
+        fields=(continuous,clipped,discrete.float(),log_probs.continuous_tensor,
+                log_probs.discrete_tensor,entropy.reshape(len(decisions),1))
+        sizes=[field.shape[1] for field in fields]
+        host=torch.cat(fields,dim=1).detach().cpu().numpy()
+        offsets=np.cumsum(sizes[:-1])
+        raw,env,discrete,continuous_log,discrete_log,entropy=np.split(host,offsets,axis=1)
+        action_tuple=ActionTuple(continuous=raw,discrete=discrete)
+        env_tuple=ActionTuple(continuous=env,discrete=action_tuple.discrete)
+        return {"action":action_tuple,"env_action":env_tuple,
+                "log_probs":LogProbsTuple(continuous=continuous_log,discrete=discrete_log),
+                "entropy":entropy[:,0]}
+
+
 def run_local_inference_owner(directory: Path) -> int:
     """One GPU model/cache/launch owner, batching only identical frozen policies.
 
@@ -393,8 +449,6 @@ def run_local_inference_owner(directory: Path) -> int:
     from multiprocessing.connection import Listener
     from mlagents.torch_utils import torch, set_torch_config
     from bees_hub_live_metrics import try_overflow_gpu
-    from bees_mlagents_structured_policy import packed_gpu_inference
-
     torch.set_num_threads(1)
     if torch.get_num_interop_threads() != 1:
         torch.set_num_interop_threads(1)
@@ -792,12 +846,12 @@ def run_local_inference_owner(directory: Path) -> int:
                         combined = _merge_local_decisions(group, policy.behavior_spec.action_spec)
                         ids = [agent for _, local_ids, _ in group for agent in local_ids]
                         started = time.perf_counter()
-                        with torch.inference_mode(), packed_gpu_inference(policy, combined.obs):
+                        with torch.inference_mode():
                             if getattr(policy, "bees_batch_inference_safe", False):
                                 info = policy.get_action(combined, 0)
                                 output = {**info.outputs, "action": info.action, "env_action": info.env_action}
                             else:
-                                output = policy.evaluate(combined, ids)
+                                output = _evaluate_structured_inference(policy,combined,ids)
                         duration = time.perf_counter() - started
                         inference_seconds += duration
                         total_inference_seconds += duration
