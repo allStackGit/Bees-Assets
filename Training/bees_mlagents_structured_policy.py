@@ -1111,7 +1111,7 @@ def _gpu_inference_plan_active():
 
 
 @contextmanager
-def packed_gpu_inference(policy, observations, *, compact=False):
+def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=False):
     """Use CPU decision presence to avoid GPU nonzero synchronization.
 
     Bind only for one feed-forward structured Torch actor evaluation. The
@@ -1144,7 +1144,12 @@ def packed_gpu_inference(policy, observations, *, compact=False):
         ("map_objects", MAP_OBJECT_START, MAP_OBJECT_COUNT, MAP_OBJECT_SIZE),
         ("collisions", COLLISION_START, COLLISION_COUNT, COLLISION_SIZE),
     )
-    scope = {}
+    # Use the learner's inert sentinel convention, but form the buckets on
+    # CPU before the two existing transfers. No per-family GPU padding or
+    # data-dependent device read is needed. Keep wholly absent families absent.
+    graph_buckets = bool(graph_buckets and compact)
+    quantum = 4 if batch_size <= 16 else 8
+    scope = {"graph_padded": True} if graph_buckets else {}
     arrays = []
     segments = []
     weapons = []
@@ -1157,17 +1162,29 @@ def packed_gpu_inference(policy, observations, *, compact=False):
             return
         rows, slots = np.nonzero(presence > 0.0)
         active = rows.astype(np.int64, copy=False)*count+slots
+        # One or more trailing sentinels keep the graph layout invariant
+        # within each occupied-row bucket. CSR offsets exclude sentinels.
+        padding = quantum-len(active)%quantum if graph_buckets and len(active) else 0
+        if padding:
+            active = np.pad(active,(0,padding),constant_values=-1)
         arrays.append((name, active))
         scope[name] = {"batch_size":batch_size, "slot_count":count,
-                       "single_occupied":bool(len(rows)<2 or np.all(rows[1:]!=rows[:-1]))}
+                       "single_occupied":bool(not graph_buckets and
+                                              (len(rows)<2 or np.all(rows[1:]!=rows[:-1])))}
         if _PACKED_ATTENTION_TRITON and name != "parent" and len(rows):
             counts = np.bincount(rows,minlength=batch_size)
             offsets = np.empty(batch_size+1,dtype=np.int64)
             offsets[0] = 0
             np.cumsum(counts,out=offsets[1:])
-            segments.append((name,offsets,int(counts.max())))
+            maximum = int(counts.max())
+            if graph_buckets:
+                maximum = 1 << (maximum-1).bit_length()
+                scope[name]["attention_padding"] = quantum
+            segments.append((name,offsets,maximum))
         if compact:
-            features[name] = family[rows,slots]
+            selected = family[rows,slots]
+            features[name] = (np.pad(selected,((0,padding),(0,0)))
+                              if padding else selected)
         if name in ("parent","allies","enemies"):
             selected = features[name] if compact else family[rows,slots]
             weapons.append(selected[:,ENTITY_BASE_SIZE:ENEMY_SIZE:OBSERVED_WEAPON_SIZE])
@@ -1179,6 +1196,10 @@ def packed_gpu_inference(policy, observations, *, compact=False):
         active = np.flatnonzero(observed.reshape(-1)>0.0)
         if len(active)*2 <= observed.size:
             scope["entity_weapon_sets"] = {"input_rows":len(observed)}
+            if graph_buckets and len(active):
+                padding = quantum-len(active)%quantum
+                active = np.pad(active,(0,padding),constant_values=-1)
+                scope["entity_weapon_sets"]["active_padded"] = True
             arrays.append(("entity_weapon_sets",active))
     # One small host-to-device transfer for all occupied-index metadata.
     # No device scalar reads or data-dependent CUDA allocations are needed.
@@ -1212,8 +1233,12 @@ def packed_gpu_inference(policy, observations, *, compact=False):
             scope["features"][name] = flat[offset:offset+value.size].view(value.shape)
             offset += value.size
         packed_input = scope["features"]["faction"]
-    token = set_training_packed_entity_plan(
-        {"full":scope,"gpu_inference":True},observation=packed_input)
+    plan = {"full":scope,"gpu_inference":True}
+    if graph_buckets:
+        # All GPU tensor views in the plan are backed by these two flat
+        # allocations. Replay updates them with two copies, not one per view.
+        plan["graph_inputs"] = (indices, flat)
+    token = set_training_packed_entity_plan(plan,observation=packed_input)
     scope_token = set_training_packed_entity_scope("full")
     limits_token = set_training_slot_limits(None)
     try:
@@ -3502,10 +3527,19 @@ class BeesStructuredActionModel(_OriginalActionModel):
             binary = probs.argmax(dim=-1)
             special = dists.discrete[-1].deterministic_sample()
         else:
-            continuous = dists.continuous.sample()
-            binary = torch.multinomial(probs.reshape(-1,2),1).reshape(
-                probs.shape[0],probs.shape[1])
-            special = dists.discrete[-1].sample()
+            # Independent inverse-CDF draws avoid multinomial's general
+            # sampling machinery and host-side distribution validation in
+            # a captured graph. Gaussian std is positive by construction.
+            mixed = dists.continuous
+            movement = mixed.movement.mean + mixed.movement.std*torch.randn_like(mixed.movement.mean)
+            communication = (mixed.communication.mean +
+                             mixed.communication.std*torch.randn_like(mixed.communication.mean))
+            continuous = torch.cat((movement,mixed.angle_scale*mixed.aim.sample(),communication),dim=-1)
+            binary = (torch.rand_like(probs[...,0]) >= probs[...,0]).long()
+            special_probs = dists.discrete[-1].probs
+            uniform = torch.rand_like(special_probs[:,:1])
+            special = (uniform >= special_probs.cumsum(dim=-1)).sum(dim=-1,keepdim=True)
+            special = special.clamp_max(special_probs.shape[-1]-1)
         discrete = [part.unsqueeze(1) for part in binary.unbind(dim=1)]
         discrete.append(special)
         return AgentAction(continuous,discrete)
