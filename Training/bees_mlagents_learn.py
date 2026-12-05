@@ -1161,11 +1161,19 @@ def _install_fast_env_manager(stage_profiler=None):
             inference_only = inference_pending and not any(worker.waiting for worker in self.env_workers)
             try:
                 with hierarchical_timer("BeesEnv.wait_first_worker"):
-                    # Keep progressing GPU replies even when every remaining
-                    # Unity worker is waiting for an action. A timed wait is
-                    # used only while a bounded asynchronous wave is active.
-                    first_step = (self.step_queue.get(timeout=0.001)
-                                  if inference_pending else self.step_queue.get())
+                    # Wait for either source of work, rather than repeatedly
+                    # sleeping 1 ms before noticing a completed GPU reply.
+                    # ML-Agents uses a multiprocessing queue with a reader
+                    # connection; retain the timed fallback for other queues.
+                    if inference_pending:
+                        client = self._bees_inference_client
+                        activity = client.wait_activity(self.step_queue,0.05)
+                        if activity is False:
+                            self._queue_steps()
+                            continue
+                        first_step = self.step_queue.get(timeout=0.001)
+                    else:
+                        first_step = self.step_queue.get()
             except EmptyQueueException:
                 self._queue_steps()
                 continue
@@ -1182,8 +1190,10 @@ def _install_fast_env_manager(stage_profiler=None):
             # Optional bounded microbatch gathering. The adaptive actor
             # measures whether waiting for additional ready responses pays
             # for itself; inline/fixed jobs retain immediate draining.
-            gather_seconds=(0.0 if getattr(self,"_bees_inference_waves",None)
-                            else float(getattr(self,"_bees_ready_gather_seconds",0.0)))
+            # Do not disable batching simply because a prior asynchronous
+            # wave exists. Gather more ready Unity workers, but yield early
+            # when another GPU result can unblock their next actions.
+            gather_seconds=float(getattr(self,"_bees_ready_gather_seconds",0.0))
             gather_deadline=time.monotonic()+gather_seconds if gather_seconds>0 else 0.0
             with hierarchical_timer("BeesEnv.drain_ready_workers"):
                 while True:
@@ -1194,7 +1204,14 @@ def _install_fast_env_manager(stage_profiler=None):
                         if remaining<=0 or not any(worker.waiting for worker in self.env_workers):
                             break
                         try:
-                            step=self.step_queue.get(timeout=remaining)
+                            if getattr(self,"_bees_inference_waves",None):
+                                activity = self._bees_inference_client.wait_activity(
+                                    self.step_queue,remaining)
+                                if activity is False:
+                                    break
+                                step = self.step_queue.get(timeout=max(0.0,gather_deadline-time.monotonic()))
+                            else:
+                                step=self.step_queue.get(timeout=remaining)
                         except EmptyQueueException:
                             break
                     if accept_response(step):
