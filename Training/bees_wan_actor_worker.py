@@ -64,8 +64,8 @@ LOCAL_INFERENCE_ENV = "BEES_LOCAL_INFERENCE_DIRECTORY"
 class LocalInferencePool:
     """Keep the dedicated GPU ready; borrow learner GPU only when admitted.
 
-    A collector owns one in-flight cohort wave. An overflow refusal happens before
-    execution, so fallback cannot duplicate or relabel a sampled action.
+    A collector owns a bounded set of in-flight cohort waves. An overflow
+    refusal cannot cause two actions to be applied to the same Unity decision.
     """
 
     def __init__(self, directory: Path):
@@ -90,8 +90,10 @@ class LocalInferencePool:
         self.secondary_keys = {}
         self.retry_secondary = {}
         self.next_read = 0.0
-        # The rollout thread owns this state and both sockets. At most two
-        # waves may be outstanding, and every cohort has an exact reply ID.
+        # One worker can own only one unsent action; the manager excludes
+        # workers already awaiting inference. Permit independent ready
+        # workers to submit while an older cohort is still outstanding.
+        self.max_pending_waves = 4
         self._async_waves = {}
         self._async_next = 0
 
@@ -267,7 +269,7 @@ class LocalInferencePool:
 
     def submit_async(self, requests):
         """Queue another exact-policy wave without waiting for earlier replies."""
-        if not 1<=len(requests)<=16 or self.pending_waves>=2:
+        if not 1<=len(requests)<=16 or self.pending_waves>=self.max_pending_waves:
             raise RuntimeError("Invalid outstanding inference wave.")
         requests = tuple(requests)
         selected = set(self._overflow_indices(requests,0,len(requests)))
@@ -1036,7 +1038,7 @@ def run_local_inference_owner(directory: Path) -> int:
                 policy = spares.pop(identity)
                 if graph_cache is not None:
                     graph_cache.discard(policy)
-        if overflow and removed and torch.cuda.memory_reserved()>graph_cache.max_reserved:
+        if overflow and removed and (not used or torch.cuda.memory_reserved()>graph_cache.max_reserved):
             # Keep useful graph pools warm, but promptly release unused
             # allocator blocks when the bounded borrowing budget is reached.
             torch.cuda.empty_cache()
