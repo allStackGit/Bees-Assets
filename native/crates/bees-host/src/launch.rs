@@ -2310,6 +2310,16 @@ enum NativeUserDataOperation {
     Store(PathBuf),
 }
 
+fn validate_native_user_data_contents(contents: &str) -> io::Result<()> {
+    if contents.len() > 6 * 1024 * 1024 {
+        return Err(invalid("user-data contents exceeded the 6 MiB limit"));
+    }
+    let json = contents.strip_prefix('\u{feff}').unwrap_or(contents);
+    serde_json::from_str::<Value>(json)
+        .map_err(|error| invalid(format!("user-data contents must contain valid JSON: {error}")))?;
+    Ok(())
+}
+
 /// Native one-file account access uses the same durable Hash allocator and
 /// authenticated socket as gameplay. Downloads are create-only private files,
 /// so an existing local save can never be silently overwritten by a remote row.
@@ -2331,9 +2341,7 @@ fn run_hivemind_user_data(
             }
             let contents = String::from_utf8(bytes)
                 .map_err(|_| invalid("user-data input must be UTF-8"))?;
-            let json = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
-            serde_json::from_str::<Value>(json)
-                .map_err(|error| invalid(format!("user-data input must contain valid JSON: {error}")))?;
+            validate_native_user_data_contents(&contents)?;
             Some(contents)
         }
         NativeUserDataOperation::Get(_) => None,
@@ -2399,6 +2407,7 @@ fn run_hivemind_user_data(
             {
                 return Err(invalid("HiveMind user-data response does not match the requested account file").into());
             }
+            validate_native_user_data_contents(contents)?;
             persist_new_private_bytes(&path, contents.as_bytes())?;
             contents.len()
         }
