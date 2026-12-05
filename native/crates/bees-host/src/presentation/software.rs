@@ -13,7 +13,7 @@ use bees_sim::geometry::Vec2;
 use bees_sim::physics::ShipShape;
 use bees_sim::simulation::{RandomStream, WorldId};
 use crate::unity_scene_snapshot::{NativeCameraMotion, NativeMapBackdrop};
-use super::{NativeRenderWorldView, NativeSquadSelection,
+use super::{beacon_alerts_for, NativeRenderWorldView, NativeSquadSelection,
     battle_outcome_label, battle_outcome_reason, text};
 use super::minimap::MiniMapLayout;
 use super::fog_visibility::{player_fog_source_radius, FogSight, FogVisibility};
@@ -419,9 +419,6 @@ pub struct NativeSoftwareRenderer {
     beacon_alert_frame: Option<(WorldId, u64, u64, usize, Option<i32>)>,
     beacon_alerts: HashSet<i64>,
     beacon_alert_measurements: (usize, usize, usize),
-    beacon_alert_grid: HashMap<(i32, i32), Vec<usize>>,
-    beacon_alert_overflow: Vec<usize>,
-    beacon_alert_candidates: Vec<usize>,
     /// Recolor variants of source clips, owned only by the visible UI.
     animated_ship_art: HashMap<(u8, u8, usize, [u8; 3]), Arc<NativeSprite>>,
     /// Frames and recolor of actual 20-frame source ShipRemains, never
@@ -1711,8 +1708,6 @@ impl NativeSoftwareRenderer {
             carrier_deck_match_cache: HashMap::new(),
             beacon_alert_frame: None, beacon_alerts: HashSet::new(),
             beacon_alert_measurements: (0, 0, 0),
-            beacon_alert_grid: HashMap::new(), beacon_alert_overflow: Vec::new(),
-            beacon_alert_candidates: Vec::new(),
             colored_ship_remains: HashMap::new(),
             sprite_raster_candidate_pixels: 0,
             sprite_raster_opaque_pixels: 0,
@@ -3508,121 +3503,17 @@ impl NativeSoftwareRenderer {
         let frame = (view.world_id, view.episode_revision, view.tick,
             view.combat.events().len(), view.player_authority.player_viewer_side());
         if self.beacon_alert_frame == Some(frame) { return None; }
-        let same_world = self.beacon_alert_frame.is_some_and(|cached|
-            cached.0 == frame.0 && cached.1 == frame.1);
         self.beacon_alert_frame = Some(frame);
-        self.beacon_alerts.clear();
-        self.beacon_alert_measurements = (0, 0, 0);
-
-        let ships: Vec<_> = view.combat.render_ships().collect();
-        let beacons = ships.iter().enumerate().filter_map(|(index, (ship, body))| {
-            if ship.ship_type != bees_sim::ship_assets::BEACON_TYPE ||
-                !view.roster.owning_squad(ship.entity_id)
-                    .is_some_and(|owner| view.is_local_player_squad(owner)) {
-                return None;
-            }
-            let radius = view.player_authority.player_fog_vision_radius(ship.entity_id)?;
-            if !radius.is_finite() || radius <= 0.0 { return None; }
-            Some((index, ship.entity_id, ship.side, body.motion.position, radius))
-        }).collect::<Vec<_>>();
-        if beacons.is_empty() { return Some((0, 0, 0)); }
-
-        const CELL: f32 = 128.0;
-        const MAX_BODY_CELLS: i64 = 64;
-        const MAX_QUERY_CELLS: i64 = 512;
-        let cell = |value: f32| -> Option<i32> {
-            if !value.is_finite() { return None; }
-            let value = (value / CELL).floor();
-            (value >= i32::MIN as f32 && value <= i32::MAX as f32)
-                .then_some(value as i32)
-        };
-        if beacons.len() > 1 {
-            if same_world {
-                self.beacon_alert_grid.values_mut().for_each(Vec::clear);
-            } else {
-                self.beacon_alert_grid.clear();
-            }
-            self.beacon_alert_overflow.clear();
-            let mut indexed_cells = 0usize;
-            for (index, (_, body)) in ships.iter().enumerate() {
-                let Some(bounds) = body.primary_bounds() else {
-                    self.beacon_alert_overflow.push(index);
-                    continue;
-                };
-                let cells = (cell(bounds.min.x), cell(bounds.min.y),
-                    cell(bounds.max.x), cell(bounds.max.y));
-                let (Some(min_x), Some(min_y), Some(max_x), Some(max_y)) = cells else {
-                    self.beacon_alert_overflow.push(index);
-                    continue;
-                };
-                let width = i64::from(max_x) - i64::from(min_x) + 1;
-                let height = i64::from(max_y) - i64::from(min_y) + 1;
-                if width <= 0 || height <= 0 ||
-                    width.checked_mul(height).unwrap_or(i64::MAX) > MAX_BODY_CELLS {
-                    self.beacon_alert_overflow.push(index);
-                    continue;
-                }
-                for x in min_x..=max_x {
-                    for y in min_y..=max_y {
-                        self.beacon_alert_grid.entry((x, y)).or_default().push(index);
-                        indexed_cells += 1;
-                    }
-                }
-            }
-            self.beacon_alert_measurements.2 = indexed_cells;
-        }
-
-        for &(beacon_index, beacon_id, side, origin, radius) in &beacons {
-            let radius_squared = radius * radius;
-            if beacons.len() > 1 {
-                self.beacon_alert_candidates.clear();
-                let cells = (
-                    cell(origin.x - radius), cell(origin.y - radius),
-                    cell(origin.x + radius), cell(origin.y + radius),
-                );
-                let query = if let (Some(min_x), Some(min_y), Some(max_x), Some(max_y)) = cells {
-                    let width = i64::from(max_x) - i64::from(min_x) + 1;
-                    let height = i64::from(max_y) - i64::from(min_y) + 1;
-                    (width > 0 && height > 0 &&
-                        width.checked_mul(height).unwrap_or(i64::MAX) <= MAX_QUERY_CELLS)
-                        .then_some((min_x, min_y, max_x, max_y))
-                } else { None };
-                if let Some((min_x, min_y, max_x, max_y)) = query {
-                    for x in min_x..=max_x {
-                        for y in min_y..=max_y {
-                            if let Some(indices) = self.beacon_alert_grid.get(&(x, y)) {
-                                self.beacon_alert_candidates.extend_from_slice(indices);
-                            }
-                        }
-                    }
-                    self.beacon_alert_candidates.extend_from_slice(&self.beacon_alert_overflow);
-                    self.beacon_alert_candidates.sort_unstable();
-                    self.beacon_alert_candidates.dedup();
-                } else {
-                    self.beacon_alert_candidates.extend(0..ships.len());
-                }
-                self.beacon_alert_measurements.0 += self.beacon_alert_candidates.len();
-            }
-
-            let candidate_count = if beacons.len() > 1 {
-                self.beacon_alert_candidates.len()
-            } else { ships.len() };
-            for candidate_index in 0..candidate_count {
-                let index = if beacons.len() > 1 {
-                    self.beacon_alert_candidates[candidate_index]
-                } else { candidate_index };
-                if index == beacon_index { continue; }
-                let (enemy, body) = ships[index];
-                if enemy.side == side { continue; }
-                self.beacon_alert_measurements.1 += 1;
-                if (body.primary_closest_point_readonly(origin) - origin)
-                    .length_squared() <= radius_squared {
-                    self.beacon_alerts.insert(beacon_id);
-                    break;
-                }
-            }
-        }
-        Some(self.beacon_alert_measurements)
+        let ids = view.combat.render_ships().filter_map(|(ship, _)| {
+            (ship.ship_type == bees_sim::ship_assets::BEACON_TYPE &&
+                view.roster.owning_squad(ship.entity_id)
+                    .is_some_and(|owner| view.is_local_player_squad(owner)))
+                .then_some(ship.entity_id)
+        });
+        let (alerts, measurements) = beacon_alerts_for(view, ids);
+        self.beacon_alerts = alerts;
+        self.beacon_alert_measurements = measurements;
+        Some(measurements)
     }
 
     pub fn render(&mut self, view: &NativeRenderWorldView<'_>, bounds: Aabb) -> NativeRenderCounts {

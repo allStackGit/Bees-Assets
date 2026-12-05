@@ -539,6 +539,12 @@ pub struct RemotePlayMeasurements {
     #[serde(default)]
     pub weapon_status_slots_projected: u64,
     #[serde(default)]
+    pub beacon_alert_grid_candidates: u64,
+    #[serde(default)]
+    pub beacon_alert_hull_tests: u64,
+    #[serde(default)]
+    pub beacon_alert_grid_cells_indexed: u64,
+    #[serde(default)]
     pub weapon_overlay_requests: u64,
     /// On-demand, authority-checked native FleetShip inspections, separate
     /// from full-frame projection and physical simulation throughput.
@@ -3404,6 +3410,17 @@ fn current_state(
     let source_fog = view.player_authority.player_fog_of_war_enabled();
     let finale_focus = (!spectator).then(|| view.pluto_finale_focus_for(side)).flatten();
     let fog = source_fog && finale_focus.is_none();
+    let (beacon_alerts, beacon_counts) = crate::presentation::beacon_alerts_for(view,
+        view.combat.render_ships().filter_map(|(ship, _)| {
+            (!spectator && ship.ship_type == bees_sim::ship_assets::BEACON_TYPE &&
+                view.roster.owning_squad(ship.entity_id)
+                    .is_some_and(|owner| owns_player_side(view, owner, side)))
+                .then_some(ship.entity_id)
+        })
+    );
+    measurements.beacon_alert_grid_candidates += beacon_counts.0 as u64;
+    measurements.beacon_alert_hull_tests += beacon_counts.1 as u64;
+    measurements.beacon_alert_grid_cells_indexed += beacon_counts.2 as u64;
     // Only fogged battles require a visibility index. In clear battles
     // every real ship is visible; avoid building and hashing an entire
     // ship roster on every network state projection. Fogged contacts still
@@ -3528,7 +3545,7 @@ fn current_state(
             // enemy trigger. Only its command-authorized local owner can
             // receive the warning; it never discloses hidden ship IDs.
             "beacon_alert": if owned && ship.ship_type == bees_sim::ship_assets::BEACON_TYPE {
-                Some(view.beacon_has_nearby_enemy(ship.entity_id))
+                Some(beacon_alerts.contains(&ship.entity_id))
             } else { None },
             "scout_beacon_charge_percent": if owned && ship.ship_type == bees_sim::combat_world::SCOUT_TYPE {
                 view.combat.game_scout_beacon_charge_percent(ship.entity_id)
