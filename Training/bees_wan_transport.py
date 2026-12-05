@@ -247,10 +247,26 @@ def encode_trajectory_frame(payload):
     ))
 
 
-def decode_trajectory_frame(data, *, own_buffers=False):
+def decode_trajectory_frame(data, *, own_buffers=False, preserve_compact=False):
+    # Admission needs trajectory metadata and terminal rewards, not a dense
+    # observation matrix. Only use this resolver for brokers that forward the
+    # original serialized frame to the learner.
+    import io
+
+    class AdmissionUnpickler(pickle.Unpickler):
+        def find_class(self, module, name):
+            if module == __name__ and name == "_restore_collector_observation":
+                return _validated_collector_observation
+            return super().find_class(module, name)
+
+    def loads(data, **kwargs):
+        if preserve_compact:
+            return AdmissionUnpickler(io.BytesIO(data), **kwargs).load()
+        return pickle.loads(data, **kwargs)
+
     view = memoryview(data)
     if len(view) < len(_FRAME_MAGIC) or view[:len(_FRAME_MAGIC)] != _FRAME_MAGIC:
-        return pickle.loads(view)
+        return loads(view)
     if len(view) < _FRAME_HEADER.size:
         raise ValueError("Truncated WAN trajectory frame.")
     _, metadata_bytes, count = _FRAME_HEADER.unpack_from(view)
@@ -279,10 +295,22 @@ def decode_trajectory_frame(data, *, own_buffers=False):
             offset += size
 
     external = buffers()
-    value = pickle.loads(view[table_end:data_start], buffers=external)
+    value = loads(view[table_end:data_start], buffers=external)
     if next(external, None) is not None:
         raise ValueError("Unused external buffers in WAN trajectory frame.")
     return value
+
+
+def _validated_collector_observation(width, occupancy, values):
+    # Validate the exact compressed shape without allocating the dense row.
+    if (type(width) is not int or not 0 < width <= 1_000_000
+            or type(occupancy) is not bytes or type(values) is not bytes
+            or len(occupancy) != (width + 7)//8
+            or len(values) % 4 or len(values) > width*4
+            or (width % 8 and occupancy[-1] >> (width % 8))
+            or int.from_bytes(occupancy, "little").bit_count()*4 != len(values)):
+        raise ValueError("Malformed compact collector observation.")
+    return CollectorObservation(width, occupancy, values)
 
 
 def _restore_collector_observation(width, occupancy, values):
