@@ -402,6 +402,10 @@ def _learner_comparison_worker(fixture, destination, selector, requests, updates
     import pickle
     import random
     limit_threads()
+    if numerical:
+        # Keep the private inference subprocess in this mode's process
+        # group, so a fatal native learner exit cannot orphan GPU work.
+        os.setsid()
     for key in LEARNER_KERNEL_FLAGS:
         os.environ.pop(key, None)
     os.environ.update(requests)
@@ -464,7 +468,6 @@ def qualification_inference(work, telemetry, job_id, options, behavior, spec,
     secondary-device lease. No fake memory admission or live Hub paths.
     """
     import pickle
-    import numpy as np
     from mlagents.torch_utils import torch
     from mlagents.trainers.behavior_id_utils import get_global_agent_id
     from bees_wan_actor_worker import LocalInferenceClient
@@ -719,6 +722,12 @@ def compare_numerical_modes(root, job, options, behavior, spec, policy, records,
                 if process.is_alive():
                     process.kill()
                     process.join()
+            # The worker created this private session before importing
+            # Torch. A native crash can bypass its inference-owner finally.
+            try:
+                os.killpg(process.pid,signal.SIGKILL)
+            except ProcessLookupError:
+                pass
         if process.exitcode!=0 or not destination.is_file():
             failures.append(label)
             print(json.dumps({"component":"numerical_mode_failed","mode":label,
@@ -730,55 +739,68 @@ def compare_numerical_modes(root, job, options, behavior, spec, policy, records,
         destination.unlink()
         if label=="reference":
             reference = candidate
-        state = candidate["state"]
-        metrics = candidate["metrics"]
-        checks = []
-        for ref, alt in zip(reference["state"]["updates"],state["updates"]):
-            checks.append(_compare_parameter_updates(ref,alt))
-        gradients = []
-        for ref,alt in zip(reference["state"]["gradients"],state["gradients"]):
-            check = {}
-            for role in ("actor","critic"):
-                if ref[role].keys()!=alt[role].keys() or not ref[role]:
-                    raise RuntimeError("Qualification gradient participation differs: "+role)
-                mass = delta = 0.0
-                for name,g in ref[role].items():
-                    a,b = g.double(),alt[role][name].double()
-                    if not torch.isfinite(a).all() or not torch.isfinite(b).all():
-                        raise RuntimeError("Nonfinite qualification gradient: "+role+"."+name)
-                    mass += float(a.square().sum())
-                    delta += float((b-a).square().sum())
-                check[role] = {"relative_l2":(delta/mass)**0.5 if mass else (0.0 if not delta else None)}
-            gradients.append(check)
-        dispatches = metrics["kernel_python_dispatches"]
-        def used(*names):
-            return any(count>0 and key.split(":")[0] in names for key,count in dispatches.items())
-        rows = metrics["update_measurements"]
-        observed = {
-            "BEES_LEARNER_FUSED_LOSSES":used("fused_policy") and used("fused_value")
-                and used("fused_categorical") and used("fused_gaussian","fused_mixed_continuous"),
-            "BEES_PACKED_ATTENTION_TRITON":used("packed_attention","paired_packed_attention",
-                "fused_dense_attention","fixed_masked_pool"),
-            "BEES_LEARNER_BF16":used("bf16_linear","bf16_batched_linear","bf16_mlp",
-                "bf16_fused_small_mlp","bf16_fused_grouped_mlp","bf16_split_weight_gradient"),
-            "BEES_LEARNER_SDPA":used("sdpa_api"),
-            "BEES_LEARNER_CUDA_GRAPHS":any(
-                row.get("dual_graph_replays" if dual else "graph_full_replays",0)>0 for row in rows),
-        }
-        missing = [flag for flag in flags if not observed[flag]]
-        if dual and not any(row["secondary_minibatches"]>0 for row in rows):
-            missing.append("dual_gpu_minibatches")
-        if missing:
-            inconclusive.append(label)
-        errors = [check[role]["relative_update_error"] for check in checks for role in ("actor","critic")]
-        errors.extend(check[role]["relative_l2"] for check in gradients for role in ("actor","critic"))
-        if tolerance is not None and any(value is None or value>tolerance for value in errors):
+        try:
+            state = candidate["state"]
+            metrics = candidate["metrics"]
+            checks = []
+            for ref, alt in zip(reference["state"]["updates"],state["updates"]):
+                checks.append(_compare_parameter_updates(ref,alt))
+            gradients = []
+            for ref,alt in zip(reference["state"]["gradients"],state["gradients"]):
+                check = {}
+                for role in ("actor","critic"):
+                    if ref[role].keys()!=alt[role].keys() or not ref[role]:
+                        raise RuntimeError("Qualification gradient participation differs: "+role)
+                    mass = delta = 0.0
+                    for name,g in ref[role].items():
+                        a,b = g.double(),alt[role][name].double()
+                        if not torch.isfinite(a).all() or not torch.isfinite(b).all():
+                            raise RuntimeError("Nonfinite qualification gradient: "+role+"."+name)
+                        mass += float(a.square().sum())
+                        delta += float((b-a).square().sum())
+                    check[role] = {"relative_l2":(delta/mass)**0.5 if mass else (0.0 if not delta else None)}
+                gradients.append(check)
+            dispatches = metrics["kernel_python_dispatches"]
+            def used(*names):
+                return any(count>0 and key.split(":")[0] in names for key,count in dispatches.items())
+            rows = metrics["update_measurements"]
+            observed = {
+                "BEES_LEARNER_FUSED_LOSSES":used("fused_policy") and used("fused_value")
+                    and used("fused_categorical") and used("fused_gaussian","fused_mixed_continuous"),
+                "BEES_PACKED_ATTENTION_TRITON":used("packed_attention","paired_packed_attention",
+                    "fused_dense_attention","fixed_masked_pool"),
+                "BEES_LEARNER_BF16":used("bf16_linear","bf16_batched_linear","bf16_mlp",
+                    "bf16_fused_small_mlp","bf16_fused_grouped_mlp","bf16_split_weight_gradient"),
+                "BEES_LEARNER_SDPA":used("sdpa_api"),
+                "BEES_LEARNER_CUDA_GRAPHS":any(
+                    row.get("dual_graph_replays" if dual else "graph_full_replays",0)>0 for row in rows),
+            }
+            missing = [flag for flag in flags if not observed[flag]]
+            if dual and not any(row["secondary_minibatches"]>0 for row in rows):
+                missing.append("dual_gpu_minibatches")
+            if missing:
+                inconclusive.append(label)
+            loss_differences = [
+                {name: row["learning_stats"][name]-baseline["learning_stats"][name]
+                 for name in row["learning_stats"]}
+                for baseline,row in zip(reference["metrics"]["update_measurements"],rows)
+            ]
+            errors = [check[role]["relative_update_error"] for check in checks for role in ("actor","critic")]
+            errors.extend(check[role]["relative_l2"] for check in gradients for role in ("actor","critic"))
+            if tolerance is not None and any(value is None or value>tolerance for value in errors):
+                failures.append(label)
+            print(json.dumps({"component":"numerical_mode_result","mode":label,
+                              "parameter_and_adam_comparison_by_update":checks,
+                              "first_two_gradient_comparisons":gradients,
+                              "learning_stat_differences_by_update":loss_differences,
+                              "metrics":metrics,"missing_execution_modes":missing,
+                              "max_relative_error_bound":tolerance},allow_nan=False),flush=True)
+        except (RuntimeError,ValueError,KeyError,TypeError) as exc:
             failures.append(label)
-        print(json.dumps({"component":"numerical_mode_result","mode":label,
-                          "parameter_and_adam_comparison_by_update":checks,
-                          "first_two_gradient_comparisons":gradients,
-                          "metrics":metrics,"missing_execution_modes":missing,
-                          "max_relative_error_bound":tolerance},allow_nan=False),flush=True)
+            print(json.dumps({"component":"numerical_comparison_failed","mode":label,
+                              "error":str(exc)},allow_nan=False),flush=True)
+            if label=="reference":
+                break
     print(json.dumps({"component":"numerical_qualification_summary","failed":failures,
                       "inconclusive":inconclusive,"scope":"disposable repeated trajectory fixture"}),
           flush=True)
@@ -1752,7 +1774,7 @@ def main():
             or not 2<=args.comparison_updates<=8 or not learner_kernel_requests()):
         parser.error("Kernel comparison is a separate mode, requires a requested kernel flag and 2–8 updates.")
     if args.numerical_qualification and (
-            args.compare_learner_kernels or args.adaptive_seconds or args.live_populations
+            os.name!="posix" or args.compare_learner_kernels or args.adaptive_seconds or args.live_populations
             or args.disposable_ppo or not 2<=args.comparison_updates<=8
             or not 4<=args.comparison_buffer_minibatches<=32):
         parser.error("Numerical qualification is separate; requires 2–8 updates and 4–32 buffer minibatches.")
