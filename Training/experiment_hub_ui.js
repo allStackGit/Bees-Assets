@@ -169,6 +169,7 @@ function hubEvaluationMetricPresentation(runs,metricKey) {
             success_rate:/^(tinybrains_|bees_)/.test(receipt.suite_id||'')?'Win rate':'Success rate',
             win_count:'Wins',loss_count:'Losses',draw_count:'Draws',
             timeout_count:'Timeouts',timeout_rate:'Timeout rate',match_count:'Matches',
+            ...Object.fromEntries(['bee','human'].flatMap(f=>['win_rate','win_count','loss_count','draw_count','timeout_count','match_count','timeout_rate'].map(m=>[f+'_'+m,(f==='bee'?'Bee':'Human')+' '+m.replaceAll('_',' ')]))),
             score_rate:'Draw-adjusted score rate',
             mean_placement:'Mean finishing placement',
             top_half_rate:'Top-half finish rate',
@@ -5862,7 +5863,8 @@ document.addEventListener('DOMContentLoaded', () => {
     // not receipt content, stopping, checkpoint selection or training.
     const evaluationChartOptions={
         bees_native:[['win_count','Wins'],['loss_count','Losses'],['draw_count','Draws'],
-            ['timeout_count','Timeouts'],['match_count','Matches'],['timeout_rate','Timeout rate']],
+            ['timeout_count','Timeouts'],['match_count','Matches'],['timeout_rate','Timeout rate'],
+            ...['bee','human'].flatMap(f=>['win_rate','win_count','loss_count','draw_count','timeout_count','match_count','timeout_rate'].map(m=>[f+'_'+m,(f==='bee'?'Bee':'Human')+' '+m.replaceAll('_',' ')]))],
         tinybrains:[
             ['score_rate','Draw-adjusted score'],
             ['win_count','Wins'],['loss_count','Losses'],['draw_count','Draws'],
@@ -7063,7 +7065,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const title=document.createElement('h3');
             title.textContent='Create or reuse a fixed evaluation';
             const note=document.createElement('p');
-            note.textContent='Choose the Design to attach this evaluation to and the saved environment to benchmark. Freeze one or more checkpoint models by their exact SHA-256. The candidate always plays the Bee side. Frozen opponents currently need to be on the same learner machine.';
+            note.textContent='Choose the Design to attach this evaluation to and the saved environment to benchmark. Freeze one or more checkpoint models by their exact SHA-256. Each opponent is evaluated against both candidate factions, with equal match counts per faction. Frozen opponents currently need to be on the same learner machine.';
             const field=(label,input)=>{
                 const row=document.createElement('label');
                 row.className='hub-controls';
@@ -7084,13 +7086,13 @@ document.addEventListener('DOMContentLoaded', () => {
             roster.multiple=true;roster.size=8;
             const matches=numeric('hub-bees-suite-matches',8,1,100);
             const seed=numeric('hub-bees-suite-seed',42,0,2147483647);
-            const frequency=numeric('hub-bees-suite-frequency',1,1,1000000);
+            const frequency=numeric('hub-bees-suite-frequency',5,1,1000000);
             const reuse=select('hub-bees-suite-reuse');
             field('Attach to saved Design',target);
             field('Use environment from saved Design',environment);
             field('Reuse a saved evaluation (optional)',reuse);
             field('Frozen or scripted opponents (select one or more)',roster);
-            field('Matches per opponent',matches);
+            field('Matches per opponent per faction',matches);
             field('Evaluation seed',seed);
             field('Evaluate every N checkpoints',frequency);
             const message=document.createElement('p');
@@ -7122,10 +7124,10 @@ document.addEventListener('DOMContentLoaded', () => {
                     const previous=latest.find(c=>c.id===reuse.value&&c.parameters?.evaluation_profile==='design-v1');
                     if(!config||(!source&&!previous))throw Error('Select a target and source Design.');
                     if(!advertisedEvaluationSuites().has('bees_design_v1'))throw Error('Activate a current Bees worker release first.');
-                    const definition=previous?previous.parameters.evaluation_definition:{
+                    const definition={...(previous?previous.parameters.evaluation_definition:{
                         environment_args:[...(source.parameters.environment_args||[])].filter(a=>!a.startsWith('--rl-scenario-seed')),
                         opponents:[...roster.selectedOptions].map(o=>o.value.startsWith('scripted:')?o.value.slice(9):JSON.parse(o.value)),
-                    };
+                    }),faction_balanced:true};
                     const n=previous?previous.parameters.evaluation_matches:Number(matches.value);
                     const evaluationSeed=previous?previous.parameters.evaluation_seed:Number(seed.value);
                     const every=Number(frequency.value);
@@ -7137,10 +7139,10 @@ document.addEventListener('DOMContentLoaded', () => {
                         evaluation_definition:definition,evaluation_matches:n,evaluation_seed:evaluationSeed};
                     const saved=await action('hub/configurations',{id:config.id,revision:config.revision,
                         project_id:'bees_native',name:config.name,parameters,evaluation_stop:null,
-                        evaluation_monitor:{suite_id:'bees_design_v1',min_trials:n*definition.opponents.length,
+                        evaluation_monitor:{suite_id:'bees_design_v1',min_trials:2*n*definition.opponents.length,
                             every_n_checkpoints:every,include_baseline:true,include_final:true,
-                            preferred_metrics:['win_count','loss_count','draw_count','timeout_count']}});
-                    message.textContent='Saved revision '+saved.revision+' with baseline and final checkpoint evaluation.';
+                            preferred_metrics:['bee_win_rate','human_win_rate','bee_win_count','human_win_count','bee_loss_count','human_loss_count','bee_draw_count','human_draw_count','bee_timeout_count','human_timeout_count']}});
+                    message.textContent='Saved revision '+saved.revision+' with balanced Bee/Human checkpoint evaluations, including baseline and final.';
                     await reload();
                 }catch(error){message.textContent=String(error.message||error);}
             }),message);
