@@ -5570,6 +5570,16 @@ impl NativePhysicalScene {
                     .filter(|source| !source.members.is_empty()).zip(&squads)
             .filter_map(|(source, squad)| source.hivemind.map(|inputs| (squad.owner, inputs)))
             .collect();
+        let rl_training_obstacle_corridor_half_width =
+            if self.source_episode.is_some() && self.randomize_static_obstacles {
+                self.entities.iter().filter_map(|entity| match entity {
+                    NativeAuthoredEntity::Ship(ship) if ship.policy.is_some() => Some(
+                        (ship.game_movement.half_width.powi(2) +
+                            ship.game_movement.half_height.powi(2)).sqrt() + 1.0,
+                    ),
+                    _ => None,
+                }).reduce(f32::max)
+            } else { None };
         Ok(NativeAuthoredLevel {
             entity_id_allocator: None,
             reserved_ship_ids: Vec::new(),
@@ -5592,6 +5602,7 @@ impl NativePhysicalScene {
             initial_full_asteroids: setup.initial_full_asteroids,
             randomize_mining_asteroids: self.randomize_mining_asteroids,
             randomize_static_obstacles: self.randomize_static_obstacles,
+            rl_training_obstacle_corridor_half_width,
             collision_asteroid_timer: None,
             spawn_map_geometry: Some((
                 self.bounds,

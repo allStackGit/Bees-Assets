@@ -238,6 +238,9 @@ pub struct NativeAuthoredLevel<M, A> {
     pub initial_full_asteroids: usize,
     pub randomize_mining_asteroids: bool,
     pub randomize_static_obstacles: bool,
+    /// Source dedicated-RL corner-cell layout. None keeps the ordinary
+    /// FreePlay random obstacle generator and its original RNG stream.
+    pub rl_training_obstacle_corridor_half_width: Option<f32>,
     pub collision_asteroid_timer:
         Option<bees_gameplay::level_rules::NativeCollisionAsteroidTimerSpec>,
     /// Map-local asteroid spawn bounds; imported Unity Levels must supply
@@ -517,9 +520,18 @@ impl NativeSceneAssets {
         let mut world = World::new(authored.world_id, authored.seed, state);
         let mut static_discovery = 0_i32;
         if authored.randomize_static_obstacles {
-            let values = freeplay_terrain::spawn(&mut world.state.combat, &mut world.random,
-                authored.broadphase_bounds, self.box_catalog(),
-            ).map_err(NativeSceneBuildError::Combat)?;
+            let values = if let Some(minimum_corridor_half_width) =
+                authored.rl_training_obstacle_corridor_half_width
+            {
+                freeplay_terrain::spawn_rl_training(
+                    &mut world.state.combat, &mut world.random,
+                    authored.broadphase_bounds, minimum_corridor_half_width,
+                    self.box_catalog(),
+                )
+            } else {
+                freeplay_terrain::spawn(&mut world.state.combat, &mut world.random,
+                    authored.broadphase_bounds, self.box_catalog())
+            }.map_err(NativeSceneBuildError::Combat)?;
             static_discovery = values.iter().try_fold(0_i32, |total, (_, value)|
                 total.checked_add(*value)).ok_or(
                     NativeSceneBuildError::Combat(CombatWorldError::InvalidObstacle),
