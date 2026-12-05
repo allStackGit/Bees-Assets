@@ -27,6 +27,25 @@ pub(super) struct MiningRun {
 }
 
 impl MiningRun {
+    pub(super) fn valid_recovery(&self, original_members: &[i64]) -> bool {
+        let mut eligible = std::collections::HashSet::with_capacity(self.eligible.len());
+        let mut mining = std::collections::HashSet::with_capacity(self.currently_mining.len());
+        self.target_id > 0 && self.destination_offset.is_finite() &&
+            self.formation.valid() && self.mined_tsv >= 0 &&
+            self.registered.len() == self.eligible.len() &&
+            self.eligible.iter().all(|&id|
+                id > 0 && original_members.contains(&id) &&
+                    eligible.insert(id)
+            ) && self.currently_mining.iter().all(|&id|
+                eligible.contains(&id) && mining.insert(id) &&
+                    self.eligible.iter().position(|&eligible_id| eligible_id == id)
+                        .is_some_and(|index| self.registered[index])
+            ) && (self.currently_mining.is_empty() || self.mining_timer.is_some()) &&
+            self.valid_animation_clock() &&
+            self.mining_timer.is_none_or(|timer| timer.valid_recovery()) &&
+            self.stop_moving_timer.is_none_or(|timer| timer.valid_recovery())
+    }
+
     pub(super) fn start(
         world: &CombatWorld, random: &mut RandomStream,
         squad: NativeSquadOrder<'_>,

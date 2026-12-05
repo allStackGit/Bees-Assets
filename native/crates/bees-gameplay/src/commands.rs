@@ -760,7 +760,7 @@ impl ActiveCommandCheckpoint {
             !following.formation.valid() ||
             !checkpoint_members_match(&following.members, &self.member_ids, true)
         );
-        let malformed_attack_members =
+        let malformed_controller_state =
             self.circle.as_ref().is_some_and(|run|
                 !run.valid_recovery() ||
                 !checkpoint_members_match(&run.members, &self.member_ids, true)) ||
@@ -780,8 +780,12 @@ impl ActiveCommandCheckpoint {
                 !run.valid_recovery() ||
                 !checkpoint_members_match(&run.members, &self.member_ids, false)) ||
             self.mining.as_ref().is_some_and(|run|
+                !run.valid_recovery(&self.member_ids) ||
                 !checkpoint_members_match(&run.members, &self.member_ids, false)) ||
+            self.heal.as_ref().is_some_and(|run|
+                !run.valid_recovery(&self.member_ids)) ||
             self.scouting.as_ref().is_some_and(|run|
+                !run.valid_recovery(&self.member_ids) ||
                 !checkpoint_members_match(&run.members, &self.member_ids, false)) ||
             self.full_retreat.as_ref().is_some_and(|run|
                 !checkpoint_members_match(&run.members, &self.member_ids, false));
@@ -792,7 +796,7 @@ impl ActiveCommandCheckpoint {
             controller_target_mismatch ||
             malformed_patrol ||
             malformed_following ||
-            malformed_attack_members ||
+            malformed_controller_state ||
             command_poll_required != self.command_poll.is_some() ||
             enemy_required != self.selected_enemy.is_some() ||
             (weapon_enemy_required &&
@@ -820,8 +824,7 @@ impl ActiveCommandCheckpoint {
             (self.aggressive.is_some() && kind != LocalCommandKind::Aggressive) ||
             (self.bombing.is_some() && kind != LocalCommandKind::BombingRun) ||
             (self.charge.is_some() && kind != LocalCommandKind::Charge) ||
-            self.mining.as_ref().is_some_and(|run|
-                kind != LocalCommandKind::Mining || !run.valid_animation_clock()) ||
+            (self.mining.is_some() && kind != LocalCommandKind::Mining) ||
             (self.heal.is_some() && kind != LocalCommandKind::Heal) ||
             (self.scouting.is_some() && kind != LocalCommandKind::Scouting) ||
             self.full_retreat.as_ref().is_some_and(|run|

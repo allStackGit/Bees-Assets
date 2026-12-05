@@ -34,6 +34,37 @@ pub(super) struct HealRun {
 }
 
 impl HealRun {
+    pub(super) fn valid_recovery(&self, original_members: &[i64]) -> bool {
+        let mut queued = HashSet::with_capacity(
+            self.pending.len().saturating_add(self.assigned.len()),
+        );
+        let mut active = HashSet::with_capacity(
+            self.waiting.len().saturating_add(self.healing.len()),
+        );
+        self.formation.valid() && !self.hives.is_empty() && {
+            let mut hives = HashSet::with_capacity(self.hives.len());
+            self.hives.iter().all(|&id| id > 0 && hives.insert(id)) &&
+                self.members.iter().all(|(&id, member)|
+                    id > 0 && id == member.ship_id && original_members.contains(&id) &&
+                        member.clearance >= 0 && member.offset_from_center.is_finite()
+                ) &&
+                self.pending.iter().all(|&id|
+                    self.members.contains_key(&id) && queued.insert(id)
+                ) && self.assigned.iter().all(|(&id, &hive)|
+                    self.members.contains_key(&id) && hives.contains(&hive) &&
+                        queued.insert(id)
+                ) && self.waiting.iter().chain(&self.healing).all(|id|
+                    self.assigned.contains_key(id) && active.insert(*id)
+                ) && active.len() == self.assigned.len() &&
+                self.blocked_hives.iter().all(|&(ship, hive)|
+                    self.members.contains_key(&ship) && hives.contains(&hive)
+                ) && self.borrowed_at_start.iter().all(|id|
+                    self.members.contains_key(id)
+                ) && self.healing_timer.is_none_or(|timer| timer.valid_recovery()) &&
+                (self.healing.is_empty() || self.healing_timer.is_some())
+        }
+    }
+
     pub(super) fn start(
         world: &mut CombatWorld, squad: NativeSquadOrder<'_>,
         chosen_hives: Option<&[i64]>, previous: Option<&HealRun>,

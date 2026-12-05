@@ -22,6 +22,17 @@ pub(super) struct ScoutingRun {
 }
 
 impl ScoutingRun {
+    pub(super) fn valid_recovery(&self, original_members: &[i64]) -> bool {
+        let mut scouts = std::collections::HashSet::with_capacity(self.scout_ids.len());
+        self.side > 0 && self.formation.valid() &&
+            self.max_random_distance.is_finite() && self.max_random_distance > 0.0 &&
+            self.scout_ids.iter().all(|&id|
+                id > 0 && original_members.contains(&id) &&
+                    scouts.insert(id)
+            ) && self.beacon_timer.is_none_or(|timer| timer.valid_recovery()) &&
+            self.after_sighting.is_none_or(|timer| timer.valid_recovery())
+    }
+
     pub(super) fn start(
         world: &mut CombatWorld, navigation: &NavigationRuntime,
         random: &mut RandomStream, squad: NativeSquadOrder<'_>,
