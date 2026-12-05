@@ -543,12 +543,17 @@ pub(super) fn inherit_refill_placements(
     side: i32, tactics: &mut [NativeSavedSquadTactics], refills: &[CampaignCasualtyRefill],
 ) {
     // Tactics are append-only, so duplicate squad identities resolve to the
-    // first row just as `iter().find` did below. Index that row and each
-    // placement order once instead of rescanning the full career per hull.
-    let mut tactic_rows = HashMap::with_capacity(tactics.len());
+    // first row just as `iter().find` did below. Index only rows targeted by
+    // this batch, avoiding placement-index allocations for unrelated history.
+    let mut requested_squads = refills.iter().filter(|refill| refill.inherit_placement)
+        .map(|refill| (side, refill.destination_saved_squad_id))
+        .collect::<HashSet<_>>();
+    let mut tactic_rows = HashMap::with_capacity(requested_squads.len());
     let mut placements = HashMap::<(usize, i64), VecDeque<usize>>::new();
     for (row_index, row) in tactics.iter().enumerate() {
-        tactic_rows.entry((row.side, row.saved_squad_id)).or_insert(row_index);
+        let key = (row.side, row.saved_squad_id);
+        if !requested_squads.remove(&key) { continue; }
+        tactic_rows.insert(key, row_index);
         if let Some(row_placements) = &row.placements {
             for (placement_index, placement) in row_placements.iter().enumerate() {
                 placements.entry((row_index, placement.fleet_ship_id))
