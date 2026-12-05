@@ -2205,10 +2205,14 @@ impl BattleCatalog {
         if !matches!(side, 1 | 2) || moves.is_empty() || moves.len() > 32768 {
             return Err(invalid("invalid fleet reorganization size or player side"));
         }
+        let mut purchased_by_id = HashMap::with_capacity(progress.purchases.len());
+        for &(owner, ship) in &progress.purchases {
+            purchased_by_id.entry(ship.fleet_ship_id).or_insert((owner, ship));
+        }
         let mut seen = HashSet::with_capacity(moves.len());
         let mut transfers = Vec::with_capacity(moves.len());
         for &(fleet_id, destination) in moves {
-            let (owner, ship) = progress.purchased_ship(fleet_id)
+            let (owner, ship) = purchased_by_id.get(&fleet_id).copied()
                 .ok_or_else(|| invalid("reorganized ship must be a purchased FleetShip"))?;
             if fleet_id <= 0 || !seen.insert(fleet_id) || owner != side ||
                 destination < 0 || ship.saved_squad_id == destination ||
