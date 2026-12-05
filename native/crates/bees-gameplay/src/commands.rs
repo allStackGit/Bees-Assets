@@ -719,10 +719,19 @@ impl ActiveCommandCheckpoint {
             NativeCommandOrigin::Local(identity)
                 if identity.source == NativeLocalCommandSource::Player
         );
+        let controller_target_mismatch = self.selected_enemy.is_some_and(|target|
+            self.circle.as_ref().is_some_and(|run| run.enemy_owner() != target) ||
+            self.swipe.as_ref().is_some_and(|run| run.enemy_owner() != target) ||
+            self.in_and_out.as_ref().is_some_and(|run| run.enemy_owner() != target) ||
+            self.aggressive.as_ref().is_some_and(|run| run.enemy_owner() != target) ||
+            self.bombing.as_ref().is_some_and(|run| run.enemy_owner() != target) ||
+            self.charge.as_ref().is_some_and(|run| run.enemy_owner() != target)
+        );
         // A restored command may retain historical dead ship identities,
         // but it cannot execute the controller for another command kind.
         if command_state_missing ||
             player_hold ||
+            controller_target_mismatch ||
             command_poll_required != self.command_poll.is_some() ||
             enemy_required != self.selected_enemy.is_some() ||
             (weapon_enemy_required &&
