@@ -14,12 +14,14 @@ use serde::{Deserialize, Serialize};
 pub enum NativeMissionCue {
     PlutoAnomalyBriefing,
     PlutoHoneybeeSpotted,
+    PlutoScoutWithdrawing,
     PlutoScoutReport,
     PlutoScoutReportComplete,
     PlutoGunshipBriefingComplete,
     PlutoGunshipContact,
     PlutoHoneybeeDestroyed,
     PlutoGunshipArrived,
+    PlutoGunshipApproaching,
     PlutoAnomalyVictory,
     PlutoAnomalyDefeat,
     PlutoReinforcementsBriefing,
@@ -94,6 +96,7 @@ impl NativeMissionCue {
             (Self::PlutoAnomalyBriefing, CampaignCue::PlutoAnomalyBriefing) |
             (Self::PlutoHoneybeeSpotted,
                 CampaignCue::PlutoAnomalyHoneybeeSpotted | CampaignCue::PlutoAnomalyScoutWithdrawing) |
+            (Self::PlutoScoutWithdrawing, CampaignCue::PlutoAnomalyScoutWithdrawing) |
             (Self::PlutoScoutReportComplete, CampaignCue::PlutoAnomalyScoutReportComplete) |
             (Self::PlutoScoutReport, CampaignCue::PlutoAnomalyScoutReport) |
             (Self::PlutoGunshipBriefingComplete, CampaignCue::PlutoAnomalyGunshipBriefingComplete) |
@@ -101,6 +104,7 @@ impl NativeMissionCue {
             (Self::PlutoHoneybeeDestroyed, CampaignCue::PlutoAnomalyHoneybeeDestroyed) |
             (Self::PlutoGunshipArrived,
                 CampaignCue::PlutoAnomalyGunshipArrived | CampaignCue::PlutoAnomalyGunshipApproaching) |
+            (Self::PlutoGunshipApproaching, CampaignCue::PlutoAnomalyGunshipApproaching) |
             (Self::PlutoAnomalyVictory, CampaignCue::PlutoAnomalyVictory) |
             (Self::PlutoAnomalyDefeat, CampaignCue::PlutoAnomalyDefeat) |
             (Self::PlutoReinforcementsBriefing, CampaignCue::PlutoReinforcementsBriefing) |
@@ -159,8 +163,9 @@ impl NativeMissionCue {
             Some(CampaignDialogueSpec::PlutoAnomaly { .. }) =>
                 matches!(self, Self::PlutoAnomalyBriefing |
                     Self::PlutoHoneybeeSpotted |
+                    Self::PlutoScoutWithdrawing |
                     Self::PlutoScoutReport | Self::PlutoScoutReportComplete |
-                    Self::PlutoGunshipArrived |
+                    Self::PlutoGunshipArrived | Self::PlutoGunshipApproaching |
                     Self::PlutoGunshipContact | Self::PlutoGunshipBriefingComplete |
                     Self::PlutoHoneybeeDestroyed | Self::PlutoAnomalyVictory |
                     Self::PlutoAnomalyDefeat),
