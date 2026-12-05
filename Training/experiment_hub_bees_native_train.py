@@ -19,6 +19,7 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -1295,12 +1296,51 @@ def leased_vram_ratio(pcis):
     return max(ratios, default=0.0)
 
 
+
+def _append_console(path, data):
+    """Bound each job-local console log without suppressing live Docker output."""
+    try:
+        with path.open("ab") as handle:
+            if handle.tell()+len(data)>16*1024**2:
+                handle.seek(0)
+                handle.truncate()
+            handle.write(data)
+    except OSError:
+        pass
+
+
+def _launch_logged(path, command, **kwargs):
+    process=subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,**kwargs)
+
+    def drain():
+        with process.stdout as stream:
+            while True:
+                data=stream.readline(65536)
+                if not data:
+                    break
+                _append_console(path,data)
+                try:
+                    sys.stdout.buffer.write(data)
+                    sys.stdout.buffer.flush()
+                except (AttributeError,OSError):
+                    pass
+    threading.Thread(target=drain,name="bees-console-"+path.stem,daemon=True).start()
+    return process
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--job",required=True)
     args=parser.parse_args()
     root=Path(args.job).absolute().parent
     job=inspect_job(Path(args.job).absolute())
+
+    def log(*args, **kwargs):
+        print(*args, **kwargs)
+        sep=kwargs.get("sep"," ")
+        end=kwargs.get("end","\n")
+        _append_console(root/"supervisor-live.log",
+                        (sep.join(map(str,args))+end).encode("utf-8",errors="replace"))
+
     kernel_environment = native_gpu_kernel_environment(job["device"],os.environ)
     # Docker's HOME and scratch tmpfs are not executable. Triton loads its
     # compiled HIP helpers from TRITON_CACHE_DIR, so keep that cache on the
@@ -1350,7 +1390,7 @@ def main():
             dual_learner_env = {"HIP_VISIBLE_DEVICES": ",".join(str(observed.index(pci)) for pci in ids)}
             if probe_gpu(ids, dual_learner_env) != ids:
                 raise RuntimeError("Two-device learner GPU order does not match its lease.")
-            print(f"[Bees GPU allocation] primary PPO={ids[0]}, primary inference={ids[1]}; both eligible for PPO",flush=True)
+            log(f"[Bees GPU allocation] primary PPO={ids[0]}, primary inference={ids[1]}; both eligible for PPO",flush=True)
     resume=stage_parent_checkpoint(root,job)
     initial_step=0
     if resume:
@@ -1429,7 +1469,7 @@ def main():
     ]
     child_env = os.environ.copy()
     child_env.update(kernel_environment)
-    print("[Bees native GPU execution] "+json.dumps(kernel_environment,sort_keys=True),flush=True)
+    log("[Bees native GPU execution] "+json.dumps(kernel_environment,sort_keys=True),flush=True)
     child_env.pop("BEES_ACTION_GROUP_ENTROPY", None)
     child_env.pop("BEES_HUB_HISTORICAL_MODELS", None)
     if job.get("historical_opponents"):
@@ -1442,7 +1482,7 @@ def main():
     group_entropy = action_group_entropy_json(job, fallback_beta)
     if group_entropy is not None:
         child_env["BEES_ACTION_GROUP_ENTROPY"] = group_entropy
-        print("[Bees native Hub] Action-group entropy coefficients: " +
+        log("[Bees native Hub] Action-group entropy coefficients: " +
               group_entropy, flush=True)
     if actor_pipeline:
         # Leave the bulk of the leased CPU population available for Unity
@@ -1528,7 +1568,7 @@ def main():
             raise RuntimeError("Invalid checkpoint evaluation output identity.")
         record_evaluation_failure(pending, sha, step, reason)
         pending.rename(checkpoint_root / "failed" / (sha + "-" + uuid.uuid4().hex))
-        print("[Bees Hub evaluation] Checkpoint evaluation failed; PPO continues: "
+        log("[Bees Hub evaluation] Checkpoint evaluation failed; PPO continues: "
               + " ".join(str(reason).split())[:160], file=sys.stderr, flush=True)
 
     def evaluator_failure_reason(reason, diagnostic):
@@ -1743,7 +1783,7 @@ def main():
                 if borrow:
                     owner_env["BEES_INFERENCE_GPU_LOCK"]=str(gpu_lock)
                     owner_env["BEES_INFERENCE_GPU_MEMORY_FRACTION"]="0.10"
-                owner=subprocess.Popen([sys.executable,"-B",
+                owner=_launch_logged(root/(metric_file.removesuffix(".json")+".log"),[sys.executable,"-B",
                     str(training_script.with_name("bees_wan_actor_worker.py")),
                     "--local-inference-owner",str(directory)],env=owner_env,
                     cwd=str(training_script.parent),start_new_session=True)
@@ -1815,10 +1855,10 @@ def main():
                 "--broker-port",str(broker_port),"--auth-token-file",key_file,
                 "--env",str(binary),"--local-base-port",str(actor_port),
                 "--torch-device",actor_device,"--torch-threads",str(threads)]
-            process=subprocess.Popen(actor_command,cwd=str(training_script.parent),
+            process=_launch_logged(root/f"collector-{index}-live.log",actor_command,cwd=str(training_script.parent),
                                      env=actor_env,start_new_session=True)
             local_workers[-1]=(process,staged,reservation)
-            print(f"[Bees Hub collector] {index+1}/{collectors} envs={envs} inference={'shared-gpu' if shared_gpu else actor_device} threads={threads}",flush=True)
+            log(f"[Bees Hub collector] {index+1}/{collectors} envs={envs} inference={'shared-gpu' if shared_gpu else actor_device} threads={threads}",flush=True)
 
     def set_gpu_route(index,reason):
         share,overflow_count=decode_gpu_route(index)
@@ -1828,7 +1868,7 @@ def main():
             os.replace(temp,path)
         now=time.monotonic()
         gpu_trial.update(count=index,sample=None,deadline=now+30,trial_started=now)
-        print(f"[Bees GPU placement] secondary_ppo_percent={share} overflow_request_slots={overflow_count}/{collectors}: {reason}",flush=True)
+        log(f"[Bees GPU placement] secondary_ppo_percent={share} overflow_request_slots={overflow_count}/{collectors}: {reason}",flush=True)
 
     def adapt_environments(safety_only=False):
         # Probe stable populations against learner-consumed experience.
@@ -1879,12 +1919,12 @@ def main():
         vram_ratio=leased_vram_ratio(leased_pcis)
         if vram_ratio is None:
             if not state["vram_warning"]:
-                print("[Bees adaptive collectors] GPU memory telemetry unavailable; "
+                log("[Bees adaptive collectors] GPU memory telemetry unavailable; "
                       "automatic environment expansion paused.",file=sys.stderr,flush=True)
                 state["vram_warning"]=True
         elif state["vram_warning"]:
             state["vram_warning"]=False
-            print("[Bees adaptive collectors] GPU memory telemetry restored.",flush=True)
+            log("[Bees adaptive collectors] GPU memory telemetry restored.",flush=True)
         stable=all(sample.get("env_count")==target and sample.get("local_env_count")==target
                    and sample.get("resize_in_progress") is False for sample,target in zip(samples,targets))
         def advance_transition(emergency=False):
@@ -1898,7 +1938,7 @@ def main():
                     transition_seconds=state["transition_seconds"]+duration,
                     deadline=now+30,baseline=None,peak_ratio=0.0,peak_vram=0.0,
                     bootstrap_sample=None)
-                print(f"[Bees adaptive collectors] topology ready: {sum(planned)} environments; "
+                log(f"[Bees adaptive collectors] topology ready: {sum(planned)} environments; "
                       f"transition_seconds={duration:.2f}",flush=True)
                 return
             if not stable and not emergency:
@@ -1926,7 +1966,7 @@ def main():
                          baseline=None,peak_ratio=0.0,peak_vram=0.0,trial_started=None,
                          bootstrap_sample=None,bootstrap_route_rates={},
                          bootstrap_route_finished=False)
-            print(f"[Bees adaptive collectors] {count}->{total} environments: {reason}",flush=True)
+            log(f"[Bees adaptive collectors] {count}->{total} environments: {reason}",flush=True)
             advance_transition(emergency=emergency)
         # Do not wait for a measurement window while nearing the hard RAM
         # limit. Reconcile the actual actor counts before further expansion.
@@ -2016,7 +2056,7 @@ def main():
                     state.update(bootstrap_done=True,bootstrap_sample=None,
                                  baseline=None,trial_started=None,deadline=now+30,
                                  peak_ratio=0.0,peak_vram=0.0)
-                    print("[Bees adaptive collectors] provisional supply search complete; switch to optimizer throughput objective.",flush=True)
+                    log("[Bees adaptive collectors] provisional supply search complete; switch to optimizer throughput objective.",flush=True)
                 return
             delivered=[sample.get("broker_ppo_delivered_steps_total") for sample in samples]
             pending=[sample.get("broker_pending_remote_experiences") for sample in samples]
@@ -2063,7 +2103,7 @@ def main():
                 ratios=gpu_route_memory()
                 following=next((index for index in candidates if index not in rates
                                 and gpu_route_memory_safe(index,ratios)),None)
-                print(f"[Bees adaptive bootstrap] envs={count} gpu_route={route} "
+                log(f"[Bees adaptive bootstrap] envs={count} gpu_route={route} "
                       f"delivered_training_rows_per_second={rate:.2f}",flush=True)
                 if following is None:
                     eligible={index:value for index,value in rates.items()
@@ -2089,7 +2129,7 @@ def main():
             marginal=max(slopes,default=memory_samples[count]/count)
             room=int(max(0,0.75*memory_limit-memory_samples[count])/max(marginal,1))
             upper=min(64*collectors,count+room)
-            print(f"[Bees adaptive bootstrap] envs={count} delivered_training_rows_per_second={rate:.2f} "
+            log(f"[Bees adaptive bootstrap] envs={count} delivered_training_rows_per_second={rate:.2f} "
                   f"peak_ram={peak:.1%} peak_vram={peak_vram:.1%}",flush=True)
             # Only a provisional upward supply search. Probe a materially
             # larger population while CPU/RAM/GPU headroom is available.
@@ -2114,7 +2154,7 @@ def main():
             if state["best_count"] is not None:
                 set_count(state["best_count"],"insufficient completed PPO evidence")
             else:
-                print("[Bees adaptive collectors] no measurable PPO baseline; defer population search.",flush=True)
+                log("[Bees adaptive collectors] no measurable PPO baseline; defer population search.",flush=True)
             return
         # A trainer step can be staged or discarded without ever reaching an
         # optimizer. Compare completed minibatches at the unchanged recipe
@@ -2150,7 +2190,7 @@ def main():
         marginal=max(slopes,default=memory_samples[count]/count)
         headroom=max(0,0.75*memory_limit-memory_samples[count])
         room=int(headroom/max(marginal,1))
-        print(f"[Bees adaptive sample] envs={count} completed_minibatches_per_second={rate:.2f} "
+        log(f"[Bees adaptive sample] envs={count} completed_minibatches_per_second={rate:.2f} "
               f"updates_per_hour={update_rate*3600:.2f} cpu={utilization:.1%} "
               f"optimizer_busy={optimizer_busy:.1%} peak_ram={peak:.1%} "
               f"peak_vram={peak_vram:.1%}",flush=True)
@@ -2277,7 +2317,7 @@ def main():
         dual_batches=sample[4]-previous[4]
         attempts=sample[5]-previous[5]
         dual_rows=sample[6]-previous[6]
-        print(f"[Bees GPU placement] secondary_ppo_percent={requested_share} "
+        log(f"[Bees GPU placement] secondary_ppo_percent={requested_share} "
               f"overflow_request_slots={overflow_count}/{collectors} completed_minibatches_per_second={rate:.2f} "
               f"ppo_seconds_per_minibatch={cost:.6f} leased_vram={ratio:.1%} "
               f"secondary_minibatches={dual_batches}/{minibatches}",flush=True)
@@ -2534,7 +2574,7 @@ def main():
             try:
                 target_stop_sha = evaluation_stop_identity()
             except (OSError, ValueError, RuntimeError) as error:
-                print("[Bees Hub evaluation] Stop proof unavailable: " + str(error),
+                log("[Bees Hub evaluation] Stop proof unavailable: " + str(error),
                       file=sys.stderr, flush=True)
                 target_stop_sha = None
             if target_stop_sha and progress.training_finished_at is not None:
@@ -2583,7 +2623,7 @@ def main():
                             # checkpoint/export cleanup can flood the log.
                             message = (f"Shared Bees GPU inference owner {role} "
                                        f"(pid={owner.pid}, returncode={status}) exited before the learner.")
-                            print("[Bees native Hub] " + message, file=sys.stderr, flush=True)
+                            log("[Bees native Hub] " + message, file=sys.stderr, flush=True)
                             raise RuntimeError(message)
                     for process, _, _ in local_workers:
                         if process is not None and process.poll() is not None:
@@ -2593,7 +2633,7 @@ def main():
                 progress.poll()
             except (OSError,ValueError,RuntimeError) as error:
                 if not telemetry_error:
-                    print("[Bees native Hub] Progress telemetry unavailable: "+str(error),
+                    log("[Bees native Hub] Progress telemetry unavailable: "+str(error),
                           file=sys.stderr,flush=True)
                     telemetry_error = True
             else:
@@ -2625,7 +2665,7 @@ def main():
             # immutable model and optimizer files exist; a missing or unchanged
             # checkpoint cannot authorize a continuation.
             if result not in (0,130):
-                print("[Bees native Hub] Learner failed during cooperative Stop (exit "+
+                log("[Bees native Hub] Learner failed during cooperative Stop (exit "+
                       str(result)+"); checkpoint cannot be certified.",
                       file=sys.stderr,flush=True)
                 return 1
@@ -2636,10 +2676,10 @@ def main():
                     progress.poll()
                 except (OSError,ValueError,RuntimeError):
                     pass
-                print("[Bees native Hub] Graceful Stop retained a verified resumable checkpoint.",
+                log("[Bees native Hub] Graceful Stop retained a verified resumable checkpoint.",
                       flush=True)
             except (OSError,ValueError,RuntimeError) as error:
-                print("[Bees native Hub] Stop has no verified resumable checkpoint: "+str(error),
+                log("[Bees native Hub] Stop has no verified resumable checkpoint: "+str(error),
                       file=sys.stderr,flush=True)
                 return 1
             # Manual Stops remain prompt. An authorized evaluation Stop
@@ -2649,7 +2689,7 @@ def main():
                 return 0
             ignore_stop_marker = True
             stopped = False
-            print("[Bees Hub evaluation] Evaluation Stop; verifying final saved checkpoint.",
+            log("[Bees Hub evaluation] Evaluation Stop; verifying final saved checkpoint.",
                   flush=True)
         else:
             if result!=0:
@@ -2662,7 +2702,7 @@ def main():
                 pass
         if external_evaluation and schedule["include_final"]:
             queue_final(checkpoint_root, final_receipt)
-            print("[Bees Hub evaluation] Final checkpoint queued for independent evaluation.", flush=True)
+            log("[Bees Hub evaluation] Final checkpoint queued for independent evaluation.", flush=True)
             return 0
         if job["evaluation_profile"] in ("scripted-maps-v1","scripted-coverage-v2","design-v1") and (
             schedule is None or schedule["include_final"]
@@ -2676,7 +2716,7 @@ def main():
                     # introduce a contradictory second receipt for the same suite.
                     shutil.copytree(cached, evaluation_root,
                                     ignore=shutil.ignore_patterns("model.onnx", "snapshot.json"))
-                    print("[Bees Hub evaluation] Reusing exact final checkpoint evaluation.",
+                    log("[Bees Hub evaluation] Reusing exact final checkpoint evaluation.",
                           flush=True)
                 else:
                     evaluation_root.mkdir(mode=0o700)
@@ -2776,7 +2816,7 @@ def main():
                 evaluation_root.mkdir(mode=0o700, exist_ok=True)
                 record_evaluation_failure(evaluation_root, model["sha256"],
                                           model["steps_completed"], error)
-                print("[Bees Hub evaluation] Final benchmark unavailable: " + str(error),
+                log("[Bees Hub evaluation] Final benchmark unavailable: " + str(error),
                       file=sys.stderr, flush=True)
                 return 0
         publish_policy_candidate(root,job)
