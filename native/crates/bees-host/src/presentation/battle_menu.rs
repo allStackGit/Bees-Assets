@@ -1500,6 +1500,12 @@ fn select_battle_inner(
     let mut show_shop = rejected_purchase.is_some();
     let mut shipyard_intro_seen = shipyard_intro_seen;
     let mut show_shipyard_intro = !shipyard_intro_seen;
+    if show_shop && !shipyard_intro_seen {
+        // A rejected order can reopen the Shipyard directly on its review
+        // screen; count that as the first visit just like keyboard or mouse.
+        mark_shipyard_intro_seen();
+        shipyard_intro_seen = true;
+    }
     let mut show_transfer = false;
     let mut show_create = false;
     let mut reserve_draft: Option<ReserveSquadDraft> = None;
