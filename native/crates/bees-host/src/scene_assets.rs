@@ -119,17 +119,41 @@ impl NativeSceneAssets {
         rows: [u32; 32], prefab_numbers: &[u8], expected_stage_name: &str,
         authored_map_settings: FragmentSpawnSettings,
     ) -> Result<Self, NativeSceneAssetError> {
+        Self::from_native_stage_with_fragments(
+            rows, prefab_numbers, expected_stage_name, authored_map_settings,
+            None, None,
+        )
+    }
+
+    /// Native Stage authoring can provide the ordered breakaway shard and
+    /// debris-piece prefab lists alongside its ordinary asteroid roster.
+    pub fn from_native_stage_with_fragments(
+        rows: [u32; 32], prefab_numbers: &[u8], expected_stage_name: &str,
+        authored_map_settings: FragmentSpawnSettings,
+        shard_prefab_numbers: Option<&[u8]>,
+        piece_prefab_numbers: Option<&[u8]>,
+    ) -> Result<Self, NativeSceneAssetError> {
+        if shard_prefab_numbers.is_some() != piece_prefab_numbers.is_some() {
+            return Err(NativeSceneAssetError::FragmentPalette(FragmentError::InvalidPalette));
+        }
         let matrix = serde_json::json!({
             "schema_version": 1,
             "rows": rows,
         }).to_string();
-        let palette = serde_json::json!({
+        let mut palette = serde_json::json!({
             "schema_version": 1,
             "stage_name": expected_stage_name,
             "asteroid_max_speed_exclusive":
                 authored_map_settings.asteroid_max_speed_exclusive,
             "prefab_numbers": prefab_numbers,
-        }).to_string();
+        });
+        if let (Some(shards), Some(pieces)) =
+            (shard_prefab_numbers, piece_prefab_numbers)
+        {
+            palette["shard_prefab_numbers"] = serde_json::json!(shards);
+            palette["piece_prefab_numbers"] = serde_json::json!(pieces);
+        }
+        let palette = palette.to_string();
         Self::from_asset_json(&matrix, &palette, expected_stage_name, authored_map_settings)
     }
 

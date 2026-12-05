@@ -331,6 +331,8 @@ pub(super) struct LegacyCollisionAsteroids {
     maximum_seconds: u32,
     pub(super) max_speed_exclusive: u32,
     pub(super) prefab_numbers: Vec<u8>,
+    pub(super) shard_prefab_numbers: Vec<u8>,
+    pub(super) piece_prefab_numbers: Vec<u8>,
 }
 
 impl LegacyCollisionAsteroids {
@@ -4655,6 +4657,8 @@ fn prepare_freeplay(
         document["fragment_spawn"]["training_health_ratio"] = Value::Null;
         if config.native_stage.is_some() {
             document["native_stage"]["asteroid_prefab_numbers"] = json!(source.prefab_numbers);
+            document["native_stage"]["shard_prefab_numbers"] = json!(source.shard_prefab_numbers);
+            document["native_stage"]["piece_prefab_numbers"] = json!(source.piece_prefab_numbers);
         }
     } else {
         document["levels"][0]["collision_asteroid_timer"] = Value::Null;

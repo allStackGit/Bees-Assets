@@ -834,6 +834,11 @@ struct NativeStageConfig {
     collision_matrix_rows: [u32; 32],
     /// Exact ordered prefab selection, including meaningful duplicates.
     asteroid_prefab_numbers: Vec<u8>,
+    /// Exact Stage.Prefabs lists used when full collision asteroids break.
+    #[serde(default)]
+    shard_prefab_numbers: Option<Vec<u8>>,
+    #[serde(default)]
+    piece_prefab_numbers: Option<Vec<u8>>,
 }
 
 #[derive(Deserialize)]
@@ -5883,10 +5888,12 @@ fn load_native_fleet_edit_source(run_path: &Path)
         run.collision_matrix.as_ref(),
         run.stage_palette.as_ref(),
     ) {
-        (Some(native), None, None) => NativeSceneAssets::from_native_stage(
+        (Some(native), None, None) => NativeSceneAssets::from_native_stage_with_fragments(
             native.collision_matrix_rows,
             &native.asteroid_prefab_numbers,
             &run.stage_name, fragments,
+            native.shard_prefab_numbers.as_deref(),
+            native.piece_prefab_numbers.as_deref(),
         ),
         (None, Some(matrix), Some(palette)) => NativeSceneAssets::load(
             &resolve(config_root, matrix), &resolve(config_root, palette),
@@ -14234,10 +14241,12 @@ fn load_run_stage_assets_with(
         config.collision_matrix.as_ref(),
         config.stage_palette.as_ref(),
     ) {
-        (Some(native), None, None) => NativeSceneAssets::from_native_stage(
+        (Some(native), None, None) => NativeSceneAssets::from_native_stage_with_fragments(
             native.collision_matrix_rows,
             &native.asteroid_prefab_numbers,
             &config.stage_name, fragment_settings,
+            native.shard_prefab_numbers.as_deref(),
+            native.piece_prefab_numbers.as_deref(),
         ).map_err(|error| contextual("stage assets", error)),
         (None, Some(matrix), Some(palette)) =>
             legacy(matrix, palette, &config.stage_name, fragment_settings),

@@ -83,15 +83,29 @@ for (const file of fs.readdirSync(collisionDirectory)) {
     if (!guid || collisionPrefabs.has(guid)) throw new Error('Invalid asteroid metadata: ' + file);
     collisionPrefabs.set(guid, Number(match[1]));
 }
+const fragmentPieces = new Map();
+for (const file of fs.readdirSync(path.join(collisionDirectory, 'Pieces'))) {
+    const match = /^Piece (\d+)\.prefab\.meta$/.exec(file);
+    if (!match) continue;
+    const metadata = fs.readFileSync(path.join(collisionDirectory, 'Pieces', file), 'utf8');
+    const guid = /^guid: ([0-9a-f]{32})\r?$/m.exec(metadata)?.[1];
+    if (!guid || fragmentPieces.has(guid)) throw new Error('Invalid asteroid piece metadata: ' + file);
+    fragmentPieces.set(guid, Number(match[1]));
+}
+function prefabNumbers(property, catalog, description) {
+    return listedGuids(property).map(guid => {
+        const number = catalog.get(guid);
+        if (!number) throw new Error('Unresolved ' + description + ' prefab: ' + guid);
+        return number;
+    });
+}
 const asteroidStage = {
     minimum_seconds: stageNumber('AsteroidMinimumSpawnRate'),
     maximum_seconds: stageNumber('AsteroidMaxSpawnRate'),
     max_speed_exclusive: stageNumber('AsteroidMaxSpeed'),
-    prefab_numbers: listedGuids('CollisionAsteroidPrefabs').map(guid => {
-        const number = collisionPrefabs.get(guid);
-        if (!number) throw new Error('Unresolved collision asteroid: ' + guid);
-        return number;
-    }),
+    prefab_numbers: prefabNumbers('CollisionAsteroidPrefabs', collisionPrefabs, 'collision asteroid'),
+    shard_prefab_numbers: prefabNumbers('BreakawayAsteroids', collisionPrefabs, 'breakaway asteroid'),
+    piece_prefab_numbers: prefabNumbers('AsteroidPieces', fragmentPieces, 'asteroid piece'),
 };
 
 const miningDirectory = path.join(prefabs, 'Mining Asteroids');

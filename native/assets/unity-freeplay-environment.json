@@ -1,5 +1,5 @@
 {
-  "collision_asteroids": {"minimum_seconds":5,"maximum_seconds":10,"max_speed_exclusive":12,"prefab_numbers":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28]},
+  "collision_asteroids": {"minimum_seconds":5,"maximum_seconds":10,"max_speed_exclusive":12,"prefab_numbers":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28],"shard_prefab_numbers":[1,2,3,4,5,12,13,14,15,16,17,18,19],"piece_prefab_numbers":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18]},
   "layouts": {
     "Maze": [
       {"position":[0,190],"rotation_degrees":0,"health":1000,"shape":{"kind":"box","corners":[[-200,-15],[200,-15],[200,15],[-200,15]]}},

@@ -3612,7 +3612,10 @@ pub(super) fn archive(
         // the same World RNG/Stage pool; no generated substitute hulls or
         // simplified collisions are introduced for the larger encounters.
         let palette = if selected.stock_physics.is_some() {
-            stock_collision_asteroids()?.prefab_numbers
+            let stock = stock_collision_asteroids()?;
+            run["native_stage"]["shard_prefab_numbers"] = json!(stock.shard_prefab_numbers);
+            run["native_stage"]["piece_prefab_numbers"] = json!(stock.piece_prefab_numbers);
+            stock.prefab_numbers
         } else {
             CollisionAsteroidCatalog::embedded().map_err(|_|
                 invalid("native moving asteroid terrain needs the source collider catalog")
