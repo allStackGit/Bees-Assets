@@ -294,6 +294,8 @@ class CompactObservationPool:
                     _gather_compact_features[(triton.cdiv(count*width, 256),)](
                         lookup, values, active, columns, output, count, width,
                         self.blocks, start, slots, fixed, 256, num_warps=4)
+                from bees_hub_live_metrics import record_kernel_dispatch
+                record_kernel_dispatch("fused_compact_feature_gather", device)
             return output
 
         if fused:
