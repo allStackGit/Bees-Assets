@@ -228,10 +228,9 @@ impl QueenRuntime {
         if waves.iter().any(|wave|
             wave.sequence == 0 || wave.sequence > saved.next_sequence
         ) { return None; }
-        let mut sequences = waves.iter().map(|wave| wave.sequence)
-            .collect::<Vec<_>>();
-        sequences.sort_unstable();
-        if sequences.windows(2).any(|pair| pair[0] == pair[1]) {
+        if waves.windows(2).any(|pair|
+            pair[0].sequence >= pair[1].sequence
+        ) {
             return None;
         }
         Some(Self {
@@ -269,10 +268,9 @@ impl CombatWorld {
         {
             return Err(CombatWorldError::InvalidQueenConfiguration);
         }
-        let mut sequences = initial.waves.iter().map(|wave| wave.sequence)
-            .collect::<Vec<_>>();
-        sequences.sort_unstable();
-        if sequences.windows(2).any(|pair| pair[0] == pair[1]) {
+        if initial.waves.windows(2).any(|pair|
+            pair[0].sequence >= pair[1].sequence
+        ) {
             return Err(CombatWorldError::InvalidQueenConfiguration);
         }
         let waves = initial.waves.iter().map(|wave| QueenWave {
