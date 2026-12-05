@@ -8,12 +8,42 @@ selected wide observations locally without transferring padded zeros.
 """
 from __future__ import annotations
 
+import os
 import numpy as np
 from mlagents.torch_utils import torch
 from bees_poca_device_exchange import transfer_tensor
 
 BLOCK = 32
 CHUNK_ROWS = 1024
+
+# Use the same opt-in backend as the structured encoder. The reference
+# Torch gather remains available for CPU, unsupported layouts and eager
+# qualification without a kernel compiler.
+_PACKED_FEATURE_TRITON = os.environ.get("BEES_PACKED_ATTENTION_TRITON") == "1"
+if _PACKED_FEATURE_TRITON:
+    import triton
+    import triton.language as tl
+
+    @triton.jit(do_not_specialize=["rows"])
+    def _gather_compact_features(lookup, values, indices, columns, output,
+                                 rows, width: tl.constexpr, blocks: tl.constexpr,
+                                 start: tl.constexpr, slots: tl.constexpr,
+                                 fixed: tl.constexpr, tile: tl.constexpr):
+        offset = tl.program_id(0) * tile + tl.arange(0, tile)
+        row = offset // width
+        col = offset % width
+        valid = offset < rows * width
+        if fixed:
+            source_row = row
+            source_col = tl.load(columns + col)
+        else:
+            active = tl.load(indices + row, mask=valid, other=0)
+            source_row = active // slots
+            source_col = start + (active % slots) * width + col
+        block = tl.load(lookup + source_row * blocks + source_col // 32,
+                        mask=valid, other=0)
+        value = tl.load(values + block * 32 + source_col % 32, mask=valid, other=0)
+        tl.store(output + offset, value, mask=valid)
 
 
 class CompactObservationPool:
@@ -248,14 +278,28 @@ class CompactObservationPool:
             index = blocks.long() * BLOCK + column.remainder(BLOCK)
             return values.index_select(0, index.reshape(-1)).reshape(index.shape)
 
-        all_rows = torch.arange(n, device=device).unsqueeze(1)
+        fused = (_PACKED_FEATURE_TRITON and device.type == "cuda"
+                 and values.dtype == torch.float32 and values.is_contiguous()
+                 and lookup.is_contiguous() and values.numel() < 2**31)
         fixed_columns = [col for start, size in _NORMALIZED_FIXED_RANGES
                          for col in range(start, start+size)]
         tail_columns = list(range(SELF_WEAPON_START,
                                   SELF_WEAPON_START + SELF_WEAPON_SIZE * BEES_WEAPON_SLOTS))
         columns = torch.tensor(fixed_columns + tail_columns + [FACTION_INDEX],
                                dtype=torch.long, device=device).unsqueeze(0)
-        fixed = gather(all_rows, columns)
+        def gather_fused(count, width, active, *, start=0, slots=1, fixed=False):
+            output = values.new_empty((count, width))
+            if count:
+                with torch.cuda.device(device):
+                    _gather_compact_features[(triton.cdiv(count*width, 256),)](
+                        lookup, values, active, columns, output, count, width,
+                        self.blocks, start, slots, fixed, 256, num_warps=4)
+            return output
+
+        if fused:
+            fixed = gather_fused(n, columns.numel(), columns, fixed=True)
+        else:
+            fixed = gather(torch.arange(n, device=device).unsqueeze(1), columns)
         fixed_width = len(fixed_columns)
         result = {
             "fixed": fixed[:, :fixed_width].contiguous(),
@@ -275,10 +319,14 @@ class CompactObservationPool:
             entry = scope[name]
             active = transfer_tensor(entry["active"], device, dtype=torch.long, non_blocking=True)
             slot_count = int(entry["slot_count"])
-            row = torch.div(active, slot_count, rounding_mode="floor").unsqueeze(1)
-            column = (start + active.remainder(slot_count).unsqueeze(1) * width
-                      + torch.arange(width, device=device).unsqueeze(0))
-            result[name] = gather(row, column)
+            if fused and active.is_contiguous():
+                result[name] = gather_fused(active.numel(), width, active,
+                                            start=start, slots=slot_count)
+            else:
+                row = torch.div(active, slot_count, rounding_mode="floor").unsqueeze(1)
+                column = (start + active.remainder(slot_count).unsqueeze(1) * width
+                          + torch.arange(width, device=device).unsqueeze(0))
+                result[name] = gather(row, column)
         return result
 
     def copy_prefix_into(self, destination):
