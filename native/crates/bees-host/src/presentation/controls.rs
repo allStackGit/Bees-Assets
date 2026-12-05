@@ -167,14 +167,16 @@ struct UnityChord {
 }
 
 fn unity_key(code: u16) -> Option<Key> {
-    const FUNCTION: [Key; 12] = [Key::F1, Key::F2, Key::F3, Key::F4, Key::F5, Key::F6,
-        Key::F7, Key::F8, Key::F9, Key::F10, Key::F11, Key::F12];
+    const FUNCTION: [Key; 15] = [Key::F1, Key::F2, Key::F3, Key::F4, Key::F5, Key::F6,
+        Key::F7, Key::F8, Key::F9, Key::F10, Key::F11, Key::F12, Key::F13, Key::F14,
+        Key::F15];
     Some(match code {
         97..=122 => LETTERS[usize::from(code - 97)],
         48..=57 => NUMBER_KEYS[usize::from(code - 48)],
         256..=265 => NUMPAD_KEYS[usize::from(code - 256)],
-        282..=293 => FUNCTION[usize::from(code - 282)],
+        282..=296 => FUNCTION[usize::from(code - 282)],
         8 => Key::Backspace, 9 => Key::Tab, 13 => Key::Enter, 27 => Key::Escape,
+        19 => Key::Pause,
         32 => Key::Space, 39 => Key::Apostrophe, 44 => Key::Comma,
         45 => Key::Minus, 46 => Key::Period, 47 => Key::Slash,
         59 => Key::Semicolon, 61 => Key::Equal,
