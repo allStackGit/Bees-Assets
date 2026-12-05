@@ -5347,6 +5347,23 @@ document.addEventListener('DOMContentLoaded', () => {
         const chosen=designDefinition(parameters);
         refreshEvaluationCheckpointNotice();
         const signature=designEditorSignature(parameters,chosen);
+        // Availability and rebinding depend on the current advertised
+        // release, even when the draft has no matching worker at all.
+        // Refresh these independently of the editable controls' cache.
+        const rebind=$('hub-design-bees-rebind');
+        const currentBees=project==='bees_native'?designDefinition():null;
+        rebind.hidden=!(currentBees&&(!chosen||!parameters.worker_payload_sha256));
+        rebind.textContent=currentBees
+            ?'Use current Unity build on '+currentBees.machine.id
+            :'Use current Unity build';
+        $('hub-design-availability').textContent=project==='bees'||chosen?'':(
+            currentBees
+                ?'This Design pins runtime '+String(parameters.runtime_version||'unassigned').slice(0,12)+
+                    '; '+currentBees.machine.id+' advertises '+currentBees.entry.runtime_version.slice(0,12)+
+                    '. Use the current Unity build to refresh its release pins without changing training settings.'
+                :['courier','tinybrains','bees_native'].includes(project)
+                    ?'Editable project defaults require a connected worker with a trusted, compatible Design-capable adapter. Existing drafts remain preserved; Advanced JSON can be viewed without a worker.'
+                    :'This project has no installed Design schema. Registering a project does not install its training adapter.');
         // Dynamic worker metadata is not a reason to reconstruct a user's
         // Design form, which could destroy an unfinished field edit.
         if(!force&&(
@@ -5354,17 +5371,6 @@ document.addEventListener('DOMContentLoaded', () => {
             $('hub-design-editor').contains(document.activeElement)))return;
         renderedDesignSignature=signature;
         const editor=$('hub-design-editor');
-        const rebind=$('hub-design-bees-rebind');
-        const currentBees=project==='bees_native'?designDefinition():null;
-        rebind.hidden=!(project==='bees_native'&&currentBees&&
-            (!chosen||!parameters.worker_payload_sha256));
-        rebind.textContent=currentBees
-            ?'Use current Unity build on '+currentBees.machine.id
-            :'Use current Unity build';
-        $('hub-design-availability').textContent=project==='bees'||chosen?'':(
-            ['courier','tinybrains','bees_native'].includes(project)
-                ?'Editable project defaults require a connected worker with a trusted, compatible Design-capable adapter. Existing drafts remain preserved; Advanced JSON can be viewed without a worker.'
-                :'This project has no installed Design schema. Registering a project does not install its training adapter.');
         editor.hidden=!chosen;
         $('hub-design-training').replaceChildren();
         $('hub-design-environment').replaceChildren();
