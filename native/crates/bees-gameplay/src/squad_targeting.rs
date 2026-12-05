@@ -1,5 +1,4 @@
 //! Source MatchupStrategy.SortSquads over the canonical Level roster/world.
-use std::collections::HashMap;
 use bees_hivemind::{protocol::ValidatedTargetingSelection, session::SquadLifetime};
 use bees_sim::{combat_world::CombatWorld, ship_assets::ShipAssetCatalog, simulation::RandomStream};
 use crate::{commands::NativeSquadCommandDirector, squads::NativeSquadRoster};
@@ -105,7 +104,7 @@ pub struct NativeSourceTargetingBatch<'a> {
     world: &'a CombatWorld,
     roster: &'a NativeSquadRoster,
     sides: [i32; 2],
-    enemy_types: HashMap<i32, [bool; bees_sim::ship_assets::SHIP_TYPE_COUNT]>,
+    enemy_types: [Option<[bool; bees_sim::ship_assets::SHIP_TYPE_COUNT]>; 2],
 }
 
 impl<'a> NativeSourceTargetingBatch<'a> {
@@ -121,12 +120,14 @@ impl<'a> NativeSourceTargetingBatch<'a> {
         {
             return Err(NativeTargetingSourceError::IncompleteRoster);
         }
-        Ok(Self { world, roster, sides, enemy_types: HashMap::new() })
+        Ok(Self { world, roster, sides, enemy_types: [None; 2] })
     }
 
     /// Number of complete enemy-roster scans this pulse. This is typically
     /// one in a two-side battle, independent of requesting squad count.
-    pub fn enemy_type_scans(&self) -> usize { self.enemy_types.len() }
+    pub fn enemy_type_scans(&self) -> usize {
+        self.enemy_types.iter().filter(|mask| mask.is_some()).count()
+    }
 
     pub fn build(&mut self, owner: SquadLifetime)
         -> Result<NativeTargetingRequestInputs, NativeTargetingSourceError>
@@ -136,6 +137,7 @@ impl<'a> NativeSourceTargetingBatch<'a> {
         let enemy_side = if squad.side == self.sides[0] { self.sides[1] }
             else if squad.side == self.sides[1] { self.sides[0] }
             else { return Err(Error::InvalidEnemySide); };
+        let enemy_index = if enemy_side == self.sides[1] { 1 } else { 0 };
         if squad.members.is_empty() {
             return Err(Error::EmptySquad);
         }
@@ -159,7 +161,7 @@ impl<'a> NativeSourceTargetingBatch<'a> {
         let ships = String::from_utf8(letters)
             .expect("validated ASCII Unity ShipTypeLetter values");
 
-        if !self.enemy_types.contains_key(&enemy_side) {
+        if self.enemy_types[enemy_index].is_none() {
             let mut live_types = [false; bees_sim::ship_assets::SHIP_TYPE_COUNT];
             // Source Level.State.Ships includes all current opposing ships,
             // not merely discovered or targetable enemies.
@@ -180,10 +182,11 @@ impl<'a> NativeSourceTargetingBatch<'a> {
                     live_types[kind] = true;
                 }
             }
-            self.enemy_types.insert(enemy_side, live_types);
+            self.enemy_types[enemy_index] = Some(live_types);
         }
 
-        let live_types = &self.enemy_types[&enemy_side];
+        let live_types = self.enemy_types[enemy_index]
+            .as_ref().expect("enemy faction scan was just initialized");
         let banned = SOURCE_TYPE_LETTERS.iter().enumerate()
             .filter(|(kind, _)| !live_types[*kind])
             .map(|(_, letter)| format!("Type {}", char::from(*letter)))
