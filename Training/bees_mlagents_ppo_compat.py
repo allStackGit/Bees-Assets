@@ -2317,7 +2317,8 @@ def _poca_group_obs_tensors_from_buffer(
 
 
 def _evaluate_poca_trajectory_batch(
-    trainer, merged, trajectories, current_observations_cpu, normalized_device_inputs=None
+    trainer, merged, trajectories, current_observations_cpu, normalized_device_inputs=None,
+    prepared_current_limits=None,
 ):
     """Evaluate feed-forward POCA value, baseline and bootstrap targets in batches."""
 
@@ -2340,17 +2341,6 @@ def _evaluate_poca_trajectory_batch(
     factorized_poca = bool(
         getattr(trainer.optimizer, "_bees_factorized_poca", False)
     )
-    slot_limits = _structured_training_slot_limits(
-        trainer.policy,
-        merged,
-        extra_observations=[
-            trajectory.next_obs if factorized_poca else
-            (trajectory.next_obs, trajectory.next_group_obs)
-            for trajectory in trajectories
-        ],
-        include_group_observations=not factorized_poca,
-        current_observations_cpu=current_observations_cpu,
-    )
     # CPU-only preparation must not hold the inference/optimizer GPU lock.
     current_counts = _poca_groupmate_counts(
         trainer.policy, merged, merged.num_experiences,
@@ -2362,6 +2352,25 @@ def _evaluate_poca_trajectory_batch(
             for field, spec in zip(ObsUtil.from_buffer(next_buffer, n_obs),
                                    trainer.policy.behavior_spec.observation_specs)
         ]
+    if prepared_current_limits is not None and not factorized_poca:
+        # The staged compact chunks already scanned every focal and real group
+        # row. Only the bootstrap rows can increase those exact prefix maxima.
+        next_limits = _structured_training_slot_limits(
+            trainer.policy, next_buffer, current_observations_cpu=next_cpu[0])
+        slot_limits = {name: max(limit, next_limits[name])
+                       for name, limit in prepared_current_limits.items()}
+    else:
+        slot_limits = _structured_training_slot_limits(
+            trainer.policy,
+            merged,
+            extra_observations=[
+                trajectory.next_obs if factorized_poca else
+                (trajectory.next_obs, trajectory.next_group_obs)
+                for trajectory in trajectories
+            ],
+            include_group_observations=not factorized_poca,
+            current_observations_cpu=current_observations_cpu,
+        )
     next_counts = _poca_groupmate_counts(
         trainer.policy, next_buffer, next_buffer.num_experiences,
     )
@@ -2422,10 +2431,13 @@ def _evaluate_poca_trajectory_batch(
             groupmate_actions = AgentAction.group_from_buffer(merged)
             _POCA_GROUP_BATCH_STATE.valid_rows = current_valid_rows
             _POCA_GROUP_BATCH_STATE.encoded_cache = {}
+            primary_device = next(trainer.optimizer.critic.parameters()).device
+            normalized_current = (normalized_device_inputs or {}).get((primary_device, torch.float32))
             with learner_stage("trajectory.dual_device_values"):
                 shared_values = _poca_try_dual_values(
                     trainer.optimizer, merged, [current_observations_cpu], groupmate_actions,
-                    current_counts, slot_limits, packed_groups=current_packed)
+                    current_counts, slot_limits, packed_groups=current_packed,
+                    primary_observations=normalized_current)
             if shared_values is not None:
                 value_estimates, baseline_estimates = shared_values
             else:
@@ -2433,7 +2445,7 @@ def _evaluate_poca_trajectory_batch(
                     device = default_device()
                     # The actor and critic normalizers read the same focal
                     # tensor. Reuse its existing device copy when available.
-                    current = (normalized_device_inputs or {}).get((device, torch.float32))
+                    current = normalized_current
                     if current is None:
                         current = current_observations_cpu.to(device=device)
                     current_obs = [current]
@@ -2666,6 +2678,15 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
     batch_started = time.perf_counter()
     prepare_started = batch_started
     normalization_inputs = {}
+    prepared_current_limits = None
+    parts = [getattr(buffer, "_bees_prepared_observations", None) for buffer in buffers]
+    if parts and all(part is not None and part["rows"] == buffer.num_experiences
+                     for part, buffer in zip(parts, buffers)):
+        prepared_current_limits = {
+            key: max(part["limits"][key] for part in parts)
+            for key in parts[0]["limits"]
+        }
+    del parts
     with learner_stage("trajectory.merge_and_normalize"):
         merged = _merge_agent_buffers(buffers)
         with learner_stage("trajectory.observations.copy"):
@@ -2715,6 +2736,7 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
             trajectories,
             current_observations_cpu,
             normalization_inputs,
+            prepared_current_limits,
         )
     normalization_inputs.clear()
     evaluate_seconds = time.perf_counter() - evaluate_started
@@ -6886,7 +6908,7 @@ def _poca_secondary_memory_admitted(optimizer, shape, input_bytes):
     return True
 
 def _poca_try_dual_values(optimizer, buffer, observations_cpu, group_actions, counts, slot_limits,
-                          *, packed_groups=None):
+                          *, packed_groups=None, primary_observations=None):
     """Gather and evaluate no-grad value/bootstrap shards on their own devices."""
     import numpy as np
     from mlagents.torch_utils import default_device, torch
@@ -6924,6 +6946,16 @@ def _poca_try_dual_values(optimizer, buffer, observations_cpu, group_actions, co
                 tuple(buffer[GroupObsUtil.get_name_at(i)] for i in range(len(observations_cpu)))),
             "groupmate_counts": counts,
         }
+        if (primary_observations is not None
+                and primary_observations.device == torch.device("cuda", 0)
+                and primary_observations.dtype == observations_cpu[0].dtype
+                and primary_observations.shape == observations_cpu[0].shape
+                and len(observations_cpu) == 1):
+            # The normalizer already uploaded the original raw focal rows.
+            # Reuse that device-local allocation for the primary shard, while
+            # retaining the CPU source for direct upload to GPU 1 (no peer copy).
+            source = {**source, "current_obs": [primary_observations],
+                      "_cpu_group_source": source}
         metadata = {"groupmate_counts": counts, "faction_rows": None, "slot_limits": slot_limits}
         try:
             _, _, values, baselines = _poca_dual_device_forward(
