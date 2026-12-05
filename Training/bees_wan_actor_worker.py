@@ -822,7 +822,9 @@ def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, 
             if host is None:
                 host = torch.empty(output.shape,dtype=output.dtype,device="cpu",pin_memory=True)
             host.copy_(output,non_blocking=True)
-            event = torch.cuda.Event()
+            # HIP/CUDA events can otherwise spin the waiting host thread.
+            # The completion is still ordered after the same async D2H copy.
+            event = torch.cuda.Event(blocking=True)
             event.record(torch.cuda.current_stream(output.device))
             def complete():
                 event.synchronize()
@@ -1177,7 +1179,14 @@ def run_local_inference_owner(directory: Path) -> int:
             # Never hold control RPCs to fill an inference batch. Cap the
             # extra delay; once 16 compatible decisions are queued execute
             # immediately. Drain already available work even after the cap.
-            gather = min(0.002,max(0.0005,recent_forward_seconds*0.65)) if first_key is not None else 0.0
+            gather = 0.0
+            if first_key is not None:
+                # Give the primary owner a bounded opportunity to combine
+                # asynchronous collector waves. Keep overflow latency short
+                # so opportunistic inference cannot delay the learner.
+                gather = (min(0.002,max(0.0005,recent_forward_seconds*0.65))
+                          if overflow else
+                          min(0.004,max(0.001,recent_forward_seconds*1.5)))
             deadline = time.monotonic()+gather
             while len(items)<64:
                 try:
@@ -2289,6 +2298,9 @@ class BrokerClient:
                 serialized = encode_trajectory_frame(wire)
             else:
                 serialized = pickle.dumps(wire,protocol=pickle.HIGHEST_PROTOCOL)
+            # Prepared arrays and their source cohort need not coexist with
+            # the immutable serialized request for the whole HTTP round trip.
+            del wire
             size = len(serialized)
             raw = size<=wan.MAX_COMPRESSED_PAYLOAD_BYTES and (
                 self._raw_trajectory_upload or (self._adaptive_trajectory_upload and
@@ -2469,13 +2481,65 @@ def _expand_hybrid_behavior_specs(specs, ratio):
     return {name: specs.get(name, spec) for name in sorted(expected)}
 
 
+class _ThreadRpcEndpoint:
+    """ML-Agents' gRPC handler and environment loop share one process.
+
+    Transfer protobuf object ownership directly between those threads instead
+    of pickling it through a multiprocessing Pipe and parsing it a second time.
+    The communicator's synchronous request/reply contract is unchanged.
+    """
+    def __init__(self, incoming, outgoing, condition, closed):
+        self._incoming = incoming
+        self._outgoing = outgoing
+        self._condition = condition
+        self._closed = closed
+
+    def send(self, message):
+        with self._condition:
+            if self._closed[0]:
+                raise BrokenPipeError("Unity RPC channel closed")
+            self._outgoing.append(message)
+            self._condition.notify_all()
+
+    def poll(self, timeout=0.0):
+        with self._condition:
+            return self._condition.wait_for(
+                lambda: bool(self._incoming) or self._closed[0], timeout=timeout)
+
+    def recv(self):
+        with self._condition:
+            self._condition.wait_for(lambda: bool(self._incoming) or self._closed[0])
+            # Drain the shutdown response before reporting EOF.
+            if self._incoming:
+                return self._incoming.popleft()
+            raise EOFError("Unity RPC channel closed")
+
+    def close(self):
+        with self._condition:
+            self._closed[0] = True
+            self._condition.notify_all()
+
+
+def _install_thread_rpc_channel():
+    from mlagents_envs.rpc_communicator import UnityToExternalServicerImplementation
+
+    def initialize_channel(self):
+        incoming, outgoing = collections.deque(), collections.deque()
+        condition, closed = threading.Condition(), [False]
+        self.parent_conn = _ThreadRpcEndpoint(incoming, outgoing, condition, closed)
+        self.child_conn = _ThreadRpcEndpoint(outgoing, incoming, condition, closed)
+
+    UnityToExternalServicerImplementation.__init__ = initialize_channel
+
+
 def _profile_environment_factory(factory):
     """Verify local arena count and measure communicator CPU versus wait."""
     directory=os.environ.get("BEES_RL_PROFILE_DIR")
     requested=os.environ.get("BEES_LOCAL_ARENAS_PER_PROCESS")
-    if not directory and requested is None:
-        return factory
     def create(worker_id, side_channels):
+        # The factory is executed inside the communicator subprocess, not
+        # the collector. Patch only that process's same-process gRPC channel.
+        _install_thread_rpc_channel()
         env=factory(worker_id,side_channels)
         if requested is not None:
             from mlagents_envs.side_channel.stats_side_channel import StatsSideChannel
@@ -4060,6 +4124,7 @@ class ActorSession:
                     except queue.Empty:
                         continue
 
+                candidate = additional = batch = None
                 batches = [first]
                 trajectories = list(first["trajectories"])
                 steps = _trajectory_step_count(trajectories)
@@ -4121,6 +4186,9 @@ class ActorSession:
                             self._upload_pending_workers.pop(id(batch), None)
                         if self._upload_pending == 0:
                             self._upload_idle.set()
+                    # Idle upload threads must not pin the last acknowledged
+                    # trajectory cohort (potentially tens of MiB per lane).
+                    first = batches = trajectories = payload = candidate = additional = batch = None
         except BaseException as exc:
             # An unexpected coalescing/queue failure must not silently kill an
             # uploader and leave rollout blocked on a permanently full queue.
