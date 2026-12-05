@@ -1270,6 +1270,16 @@ impl ObstacleBody {
             clearance.update(self.pose);
         }
     }
+
+    fn release_world_caches(&mut self) {
+        self.collider.release_world_cache();
+        if let Some(proximity) = &mut self.proximity_collider {
+            proximity.release_world_cache();
+        }
+        if let Some(clearance) = &mut self.clearance_collider {
+            clearance.release_world_cache();
+        }
+    }
 }
 
 /// Closest collider reached by a moving ship-sized rectangular cast.
@@ -1793,7 +1803,13 @@ impl KinematicPhysics {
                 body.release_world_cache();
             }
         }
-        for body in &mut obstacles { body.update_hull(); }
+        for body in &mut obstacles {
+            if body.active {
+                body.update_hull();
+            } else {
+                body.release_world_caches();
+            }
+        }
         self.ships = ships;
         self.active_ship_indices = snapshot.active_ship_indices;
         self.projectiles = projectiles;
@@ -2478,6 +2494,7 @@ impl KinematicPhysics {
         let position = self.active_obstacle_indices.binary_search(&index)
             .expect("active obstacle's slot is registered");
         self.active_obstacle_indices.remove(position);
+        self.obstacles[index].release_world_caches();
         self.obstacles[index].active = false;
         if matches!(self.grid_contents,
             GridContents::Obstacles | GridContents::VisionObstacles) {
