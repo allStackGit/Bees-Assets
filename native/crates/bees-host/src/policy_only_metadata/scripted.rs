@@ -374,6 +374,8 @@ impl NativePolicyOnlyMetadata {
         deferred: &HashSet<i64>,
         with_entry_order: &HashSet<i64>,
         known_ships: &HashSet<i64>,
+        known_yellow_jackets: &HashSet<i64>,
+        known_splitter_weapons: &HashSet<(i64, u8)>,
         known_map_objects: &HashSet<i64>,
         known_mining_asteroids: &HashSet<i64>,
         vacant_squads: &HashMap<i64, i32>,
@@ -480,7 +482,16 @@ impl NativePolicyOnlyMetadata {
             let required_event = match plan.activation {
                 NativeScriptedActivation::OnCampaignCue(cue) => {
                     let event = NativeMissionEvent::CampaignCue(cue);
-                    if !event.valid_for(campaign,
+                    let cue_source_is_authentic = match cue {
+                        NativeMissionCue::PlutoEvacuationYellowJacketHitBy {
+                            ship_id, ..
+                        } => known_yellow_jackets.contains(&ship_id),
+                        NativeMissionCue::PlutoEvacuationSplitterShotBy {
+                            ship_id, slot,
+                        } => known_splitter_weapons.contains(&(ship_id, slot)),
+                        _ => true,
+                    };
+                    if !cue_source_is_authentic || !event.valid_for(campaign,
                         |id| known_ships.contains(&id),
                         |id| authored_fire_tanks.contains(&id), |_| false) {
                         return Err("scripted campaign cue is not available in this Level");

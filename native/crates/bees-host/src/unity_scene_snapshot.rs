@@ -5338,6 +5338,30 @@ impl NativePhysicalScene {
                 Some(ship.entity_id),
             _ => None,
         }).collect::<std::collections::HashSet<_>>();
+        // Exact Pluto evacuation cues must name the physical source that
+        // can emit them: a live Yellow Jacket contact, or a live authored
+        // Split Shot mount at its real weapon slot.
+        let known_yellow_jackets = authored.entities.iter().filter_map(|entity|
+            match entity {
+                NativeAuthoredEntity::Ship(ship) if !ship.vitals.is_dead() &&
+                    matches!(&ship.special,
+                        Some(crate::ship_specials::NativeAuthoredShipSpecial::YellowJacket { .. })) =>
+                    Some(ship.entity_id),
+                _ => None,
+            }
+        ).collect::<std::collections::HashSet<_>>();
+        let known_splitter_weapons = authored.entities.iter().flat_map(|entity|
+            match entity {
+                NativeAuthoredEntity::Ship(ship) if !ship.vitals.is_dead() =>
+                    ship.turrets.iter().filter_map(|turret| {
+                        let slot = u8::try_from(turret.slot).ok()?;
+                        (turret.spec.weapon_type == 9 &&
+                            turret.spec.projectile_type == 9 && slot < 5)
+                            .then_some((ship.entity_id, slot))
+                    }).collect::<Vec<_>>(),
+                _ => Vec::new(),
+            }
+        ).collect::<std::collections::HashSet<_>>();
         let known_map_objects = authored.entities.iter().filter_map(|entity|
             match entity {
                 NativeAuthoredEntity::MapObject { object, body }
@@ -5367,7 +5391,8 @@ impl NativePhysicalScene {
         } else { std::collections::HashSet::new() };
         authored.metadata.stage_scripted_queues(
             &authored.squads, setup.scripted_queues, &deferred_squads,
-            &entry_squads, &known_ships, &known_map_objects,
+            &entry_squads, &known_ships, &known_yellow_jackets,
+            &known_splitter_weapons, &known_map_objects,
             &known_mining_asteroids, &vacant_squads,
             setup.demolition.map(|objective|
                 (objective.attacking_side, objective.target_map_object_id)),
