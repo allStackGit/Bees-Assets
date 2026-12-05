@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::game_audio::NativeGameAudio;
 
-use super::{text, NativeCampaignEndingAwards, codex::{native_codex, codex_lines}, software::draw_formation_hull};
+use super::{text, NativeCampaignEndingAwards, codex::{native_codex, codex_lines, NativeCodexShip}, software::draw_formation_hull};
 use crate::unity_scene_snapshot::{NativeSquadColorSetting, NativeSavedSquadFormation,
     NativeSavedShipPlacement, NativeSavedSquadTactics, NativeSquadFormationKind};
 use crate::fleet_inventory::NativePlayerMatchCounts;
@@ -325,6 +325,32 @@ fn draw_shipyard_review(
     SHIPYARD_MORE.draw(pixels, pointer, selected.is_some() && ships < 256);
     SHIPYARD_REMOVE.draw(pixels, pointer, selected.is_some());
     SHIPYARD_BUY.draw(pixels, pointer, can_purchase);
+}
+
+fn draw_shipyard_details(
+    pixels: &mut [u32], ship: &NativeCodexShip, description: &[String],
+) {
+    for row in 112..408 {
+        pixels[row * WIDTH + 440..row * WIDTH + 770].fill(0x101b2a);
+    }
+    text::draw_at(pixels, WIDTH, 450, 120,
+        &text::fit(&ship.name, 300), 2, TEXT);
+    draw_formation_hull(pixels, WIDTH, HEIGHT, ship.ship_type, [514, 154, 692, 226]);
+    let stats = [
+        format!("Health {:>5}     Vision {:>3}", ship.health, ship.sight),
+        format!("Speed {}", ship.speed),
+        format!("Range {}     Power {}", ship.range, ship.power),
+        format!("Rate of fire {}", ship.rate_of_fire),
+        format!("Cost {} TSV", ship.tsv),
+    ];
+    for (index, line) in stats.iter().enumerate() {
+        text::draw_at(pixels, WIDTH, 454, 232 + index * 15,
+            &text::fit(line, 300), 1, if index == 4 { [255, 211, 130] } else { MUTED });
+    }
+    for (index, line) in description.iter().take(6).enumerate() {
+        text::draw_at(pixels, WIDTH, 454, 313 + index * 13,
+            &text::fit(line, 300), 1, TEXT);
+    }
 }
 
 /// Read-only projection from the committed source campaign ledger. No
@@ -1502,6 +1528,9 @@ fn select_battle_inner(
     let mut cart_first = 0;
     let mut shop_quantity = 1u32;
     let mut purchase_pressed = false;
+    let ship_details = native_codex().ships.iter().map(|ship|
+        codex_lines(&ship.description, 300)
+    ).collect::<Vec<_>>();
     let mut fleet_selected = 0_usize;
     let mut fleet_first = 0_usize;
     if let (Some(index), Some((edit, _))) = (rejected_row, rejected_tactics) {
@@ -2440,7 +2469,7 @@ fn select_battle_inner(
                     &format!("Balance {banked_tsv} TSV   |   Quantity x{shop_quantity}   |   Cart {cart_ships} ships, {cart_total}"),
                     1, TEXT);
                 if !shop_rows.is_empty() {
-                    for (x, heading) in [(140, "Ship class"), (275, "Destination"), (453, "TSV / ship"), (545, "Availability")] {
+                    for (x, heading) in [(100, "Ship class"), (196, "Squad"), (288, "TSV"), (340, "Status")] {
                         text::draw_at(&mut pixels, WIDTH, x, 101, heading, 1, MUTED);
                     }
                 }
@@ -2458,13 +2487,14 @@ fn select_battle_inner(
                 let background = if shop_selected == index { 0x294a66 }
                     else { 0x142235 };
                 for y in top..top + ROW_HEIGHT - 4 {
-                    pixels[y * WIDTH + 100..y * WIDTH + 700].fill(background);
+                    let (left, right) = if show_shop { (55, 425) } else { (100, 700) };
+                    pixels[y * WIDTH + left..y * WIDTH + right].fill(background);
                 }
                 if show_shop {
                     let row = &shop_rows[index];
                     draw_formation_hull(
                         &mut pixels, WIDTH, HEIGHT, row.ship_type,
-                        [106, top + 3, 134, top + ROW_HEIGHT - 3],
+                        [62, top + 3, 94, top + ROW_HEIGHT - 3],
                     );
                     let status = match cart_tsv {
                         Some(cost) => row.cart_error(shop_quantity, banked_tsv,
@@ -2474,8 +2504,8 @@ fn select_battle_inner(
                     let color = if status.is_none() { TEXT } else { MUTED };
                     let price = row.unit_price_tsv.to_string();
                     for (x, width, label) in [
-                        (140, 125, row.class_name.as_str()), (275, 168, row.destination.as_str()),
-                        (453, 82, price.as_str()), (545, 145, status.unwrap_or("Available")),
+                        (100, 92, row.class_name.as_str()), (196, 88, row.destination.as_str()),
+                        (288, 45, price.as_str()), (340, 80, status.unwrap_or("Available")),
                     ] {
                         text::draw_at(&mut pixels, WIDTH, x, top + 8, text::fit(label, width), 1, color);
                     }
@@ -2524,6 +2554,14 @@ fn select_battle_inner(
                 } else { String::new() };
                 let title = text::fit(if show_tactics { &tactical_label } else { label }, 560);
                 text::draw_centered(&mut pixels, WIDTH, top + 8, &title, 1, TEXT);
+            }
+            if show_shop {
+                if let Some(row) = shop_rows.get(shop_selected) {
+                    if let Some(ship) = native_codex().ships.get(usize::from(row.ship_type)) {
+                        draw_shipyard_details(&mut pixels, ship,
+                            ship_details.get(usize::from(row.ship_type)).map_or(&[], Vec::as_slice));
+                    }
+                }
             }
             if let Some(error) = tactics_error.filter(|_| show_tactics) {
                 let message = format!("Formation draft: {}", error.lines().next().unwrap_or(error));
