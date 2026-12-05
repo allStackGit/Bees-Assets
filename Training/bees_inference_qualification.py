@@ -54,6 +54,8 @@ def configure_torch(options, device, *, gpu_count=1):
 
 
 def sample_player(job, root):
+    import numpy as np
+    from mlagents_envs.base_env import ActionTuple
     from mlagents_envs.environment import UnityEnvironment
     from mlagents_envs.side_channel.engine_configuration_channel import EngineConfigurationChannel
     from bees_unity_worker_runtime import StagedUnityPlayer
@@ -71,12 +73,31 @@ def sample_player(job, root):
             additional_args=[*job["environment_args"], "-job-worker-count", "1"])
         env.reset()
         samples = {}
-        for behavior, spec in env.behavior_specs.items():
-            decisions, _ = env.get_steps(behavior)
-            if len(decisions):
-                samples[behavior] = (spec, decisions)
+        random = np.random.default_rng(job["seed"])
+        for step in range(3):
+            for behavior,spec in env.behavior_specs.items():
+                decisions,_ = env.get_steps(behavior)
+                if not len(decisions):
+                    continue
+                if behavior not in samples:
+                    samples[behavior] = (spec,[])
+                samples[behavior][1].append(decisions)
+                if step<2:
+                    # Exercise different actual observations/masks, without
+                    # constructing a trainer or writing any training state.
+                    action_spec = spec.action_spec
+                    continuous = random.uniform(-1,1,(len(decisions),action_spec.continuous_size)).astype(np.float32)
+                    discrete = np.zeros((len(decisions),action_spec.discrete_size),dtype=np.int32)
+                    for branch,size in enumerate(action_spec.discrete_branches):
+                        scores = random.random((len(decisions),size))
+                        if decisions.action_mask is not None:
+                            scores[decisions.action_mask[branch]] = -1
+                        discrete[:,branch] = scores.argmax(axis=1)
+                    env.set_actions(behavior,ActionTuple(continuous,discrete))
+            if step<2:
+                env.step()
         if not samples:
-            raise RuntimeError("No actual Bees decision observations were available after Unity reset.")
+            raise RuntimeError("No actual Bees decision observations were available from Unity.")
         return samples
     finally:
         try:
@@ -114,32 +135,37 @@ def client_run(fixture_file, mode, owner_directory, index, count, iterations, ga
     connection = None
     try:
         fixture = pickle.loads(Path(fixture_file).read_bytes())
-        options, behavior, spec, original, weights, key = fixture
-        decisions = resized_sample(original, count)
-        ids = [get_global_agent_id(index, int(agent)) for agent in decisions.agent_id]
+        options, behavior, spec, originals, weights, key = fixture
+        decision_sets = [resized_sample(original,count) for original in originals]
+        ids = [get_global_agent_id(index,int(agent)) for agent in decision_sets[0].agent_id]
         if mode == "shared":
             connection = LocalInferenceClient(Path(owner_directory))
             connection.request("register", key, spec, options, 42,
                                {"weights": weights, "step": 0})
-            def evaluate():
-                return connection.request("infer", key, decisions, ids)
+            def evaluate(decisions):
+                return connection.request("infer",key,decisions,ids)
         else:
             torch = configure_torch(options, "cuda")
             policy = _build_template_policy(behavior, spec, options, 42)
             policy.load_weights(weights)
-            def evaluate():
+            def evaluate(decisions):
                 with torch.inference_mode():
-                    return policy.evaluate(decisions, ids)
-        for _ in range(4):
-            evaluate()
+                    return policy.evaluate(decisions,ids)
+        for i in range(4):
+            evaluate(decision_sets[i%len(decision_sets)])
         gate.wait(timeout=180)
         started = time.perf_counter()
-        sample = evaluate()
-        for _ in range(iterations - 1):
-            evaluate()
+        samples = []
+        for i in range(iterations):
+            output = evaluate(decision_sets[i%len(decision_sets)])
+            # Keep the first full input cycle and one repeated input.
+            # Deterministic parity must survive changes to captured buffers;
+            # a stochastic repeated input must still draw fresh actions.
+            if i<=len(decision_sets):
+                samples.append(output)
         ended = time.perf_counter()
         Path(output_file).write_bytes(pickle.dumps({
-            "sample": sample, "started": started, "ended": ended,
+            "samples": samples, "started": started, "ended": ended,
             "agents": iterations * count,
         }, protocol=5))
     except BaseException:
@@ -205,7 +231,7 @@ def group_run(root, fixture, mode, clients, count, iterations):
             "agents_per_second": sum(row["agents"] for row in records) / elapsed,
             "shared_owner_counters": counters,
         }
-        return result, [row["sample"] for row in records]
+        return result, [sample for row in records for sample in row["samples"]]
     finally:
         for process, _ in processes:
             if process.is_alive():
@@ -446,7 +472,17 @@ def main():
                     direct, direct_outputs = group_run(root, fixture, "direct", args.clients, count, iterations)
                     shared, shared_outputs = group_run(root, fixture, "shared", args.clients, count, iterations)
                     compare_outputs(direct_outputs, shared_outputs, deterministic)
+                    if not deterministic and iterations>len(sample):
+                        import numpy as np
+                        stride = len(sample)+1
+                        for outputs in (direct_outputs,shared_outputs):
+                            for i in range(0,len(outputs),stride):
+                                first = outputs[i]["action"].continuous
+                                repeated = outputs[i+len(sample)]["action"].continuous
+                                if first.size and np.array_equal(first,repeated):
+                                    raise RuntimeError("Repeated stochastic inference reused the same continuous action.")
                     print(json.dumps({"behavior": behavior, "deterministic": deterministic,
+                        "distinct_player_samples": len(sample),
                         "output_parity": "passed" if deterministic else "finite_shapes_passed",
                         "direct": direct, "shared": shared,
                         "shared_speedup": shared["agents_per_second"]/direct["agents_per_second"]}),
