@@ -1628,7 +1628,7 @@ impl NativePhysicalScene {
                 ).ok_or(invalid("Beacon mother Squad is not present in this Level"))?;
                 if !squad.is_minion_squad || squad.members.len() != 1 ||
                     beacon_members.as_slice() != squad.members.as_slice() ||
-                    mother.item_id == squad.item_id || mother.side != squad.side ||
+                    mother.item_id >= squad.item_id || mother.side != squad.side ||
                     mother.mother_squad_item_id.is_some()
                 {
                     return Err(invalid("Beacon must belong to its own one-ship minion Squad"));

@@ -6940,7 +6940,7 @@ impl NativePhysicalScene {
                     !squad.is_minion_squad ||
                     squad.members.len() != 1 ||
                     beacon_members.as_slice() != squad.members.as_slice() ||
-                    parent.item_id == squad.item_id || parent.side != squad.side ||
+                    parent.item_id >= squad.item_id || parent.side != squad.side ||
                     parent.mother_squad_item_id.is_some()
                 {
                     return Err(NativeSnapshotError::InvalidSquad(squad.item_id));
