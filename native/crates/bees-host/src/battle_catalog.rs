@@ -687,6 +687,7 @@ pub struct CampaignProgress<'a> {
     loss_type_history_complete: bool,
     spent_minerals: u64,
     purchases: Vec<(i32, NativePurchasedShip)>,
+    purchased_by_id: HashMap<i64, usize>,
     /// Awarded FleetShips share the ordinary deployment/transfer path
     /// with purchases, but never debit the source mineral account.
     awarded_fleet_ids: HashSet<i64>,
@@ -761,6 +762,16 @@ struct MissionProgress {
 }
 
 impl CampaignProgress<'_> {
+    fn append_purchase(&mut self, side: i32, ship: NativePurchasedShip) -> io::Result<()> {
+        if self.purchased_by_id.contains_key(&ship.fleet_ship_id) {
+            return Err(invalid("duplicate purchased FleetShip identity"));
+        }
+        let index = self.purchases.len();
+        self.purchases.push((side, ship));
+        self.purchased_by_id.insert(ship.fleet_ship_id, index);
+        Ok(())
+    }
+
     pub(super) fn fleet_inspection_history(
         &self, side: i32, source: Option<&[(i32, i64, i64, u8)]>,
     ) -> NativeFleetCareerHistory {
@@ -840,12 +851,12 @@ impl CampaignProgress<'_> {
         self.created_squads.extend(baseline.created_squad_ids.iter().map(|&saved_squad_id|
             NativeCreatedSquad { saved_squad_id, template_saved_squad_id: 0, side: baseline.side }));
         for hull in &baseline.owned_hulls {
-            self.purchases.push((baseline.side, NativePurchasedShip {
+            self.append_purchase(baseline.side, NativePurchasedShip {
                 fleet_ship_id: hull.fleet_id,
                 saved_squad_id: hull.saved_squad_id,
                 ship_type: hull.ship_type,
                 price_tsv: hull.price_tsv,
-            }));
+            })?;
             self.imported_fleet_ids.insert(hull.fleet_id);
         }
         for assignment in &baseline.assignments {
@@ -1013,8 +1024,8 @@ impl CampaignProgress<'_> {
     }
 
     pub fn purchased_ship(&self, fleet_ship_id: i64) -> Option<(i32, NativePurchasedShip)> {
-        self.purchases.iter().copied()
-            .find(|(_, ship)| ship.fleet_ship_id == fleet_ship_id)
+        self.purchases.get(*self.purchased_by_id.get(&fleet_ship_id)?)
+            .copied()
     }
 
     pub fn purchases_for_side(&self, side: i32) -> Vec<NativePurchasedShip> {
@@ -1509,8 +1520,6 @@ impl CampaignProgress<'_> {
     pub fn fleet_rows_with_source(&self, source: &[(i32, i64, i64, u8)]) -> Vec<String> {
         let source_by_id = source.iter().map(|&(side, id, squad, kind)|
             (id, (side, squad, kind))).collect::<HashMap<_, _>>();
-        let purchased_by_id = self.purchases.iter().map(|(side, ship)|
-            (ship.fleet_ship_id, (*side, *ship))).collect::<HashMap<_, _>>();
         let mut ids = self.fleet.keys().copied()
             .chain(self.purchases.iter().map(|(_, ship)| ship.fleet_ship_id))
             .chain(self.authored_roster.keys().copied())
@@ -1521,7 +1530,7 @@ impl CampaignProgress<'_> {
         ids.into_iter().filter_map(|id| {
             let name = self.fleet_ship_name(id)
                 .map_or(String::new(), |name| format!(" ({name})"));
-            let purchase = purchased_by_id.get(&id).copied();
+            let purchase = self.purchased_ship(id);
             let authored = self.authored_roster.get(&id);
             let scene = source_by_id.get(&id).copied();
             let assignment = purchase.map(|(_, ship)| ship.saved_squad_id)
@@ -2168,9 +2177,8 @@ impl BattleCatalog {
         let mut seen = HashSet::new();
         for &id in purchased_ids {
             if id <= 0 || !seen.insert(id) ||
-                !progress.purchases.iter().any(|(side, ship)|
-                    *side == squad.side && ship.fleet_ship_id == id &&
-                    ship.saved_squad_id == 0) ||
+                !progress.purchased_ship(id).is_some_and(|(side, ship)|
+                    side == squad.side && ship.saved_squad_id == 0) ||
                 progress.fleet.get(&id).is_some_and(|fleet| fleet.is_dead)
             {
                 return Err(invalid("duplicated purchased FleetShip must be live and in reserve"));
@@ -2205,14 +2213,10 @@ impl BattleCatalog {
         if !matches!(side, 1 | 2) || moves.is_empty() || moves.len() > 32768 {
             return Err(invalid("invalid fleet reorganization size or player side"));
         }
-        let mut purchased_by_id = HashMap::with_capacity(progress.purchases.len());
-        for &(owner, ship) in &progress.purchases {
-            purchased_by_id.entry(ship.fleet_ship_id).or_insert((owner, ship));
-        }
         let mut seen = HashSet::with_capacity(moves.len());
         let mut transfers = Vec::with_capacity(moves.len());
         for &(fleet_id, destination) in moves {
-            let (owner, ship) = purchased_by_id.get(&fleet_id).copied()
+            let (owner, ship) = progress.purchased_ship(fleet_id)
                 .ok_or_else(|| invalid("reorganized ship must be a purchased FleetShip"))?;
             if fleet_id <= 0 || !seen.insert(fleet_id) || owner != side ||
                 destination < 0 || ship.saved_squad_id == destination ||
@@ -2249,19 +2253,12 @@ impl BattleCatalog {
         if !matches!(side, 1 | 2) || count == 0 || count > 32768 {
             return Err(invalid("invalid original fleet batch size or faction"));
         }
-        let purchased_ids = (moves.len() > 1).then(|| progress.purchases.iter()
-            .map(|(_, ship)| ship.fleet_ship_id)
-            .collect::<HashSet<_>>());
         let mut seen = HashSet::with_capacity(moves.len());
         let mut assignments = Vec::with_capacity(moves.len());
         for &(id, from, to, kind) in moves {
             let owner = progress.authored_roster.get(&id);
-            let is_purchased = purchased_ids.as_ref().map_or_else(
-                || progress.purchased_ship(id).is_some(),
-                |ids| ids.contains(&id),
-            );
             if id <= 0 || !seen.insert(id) || from < 0 || to < 0 ||
-                from == to || is_purchased ||
+                from == to || progress.purchased_ship(id).is_some() ||
                 progress.is_retired_saved_squad(to) ||
                 owner.is_some_and(|row| row.side != side ||
                     row.current_saved_squad_id != from ||
@@ -2477,9 +2474,8 @@ impl BattleCatalog {
                 let mut seen = HashSet::new();
                 for &id in &purchased_ids {
                     if id <= 0 || !seen.insert(id) ||
-                        !progress.purchases.iter().any(|(side, ship)|
-                            *side == squad.side && ship.fleet_ship_id == id &&
-                            ship.saved_squad_id == 0) ||
+                        !progress.purchased_ship(id).is_some_and(|(side, ship)|
+                            side == squad.side && ship.saved_squad_id == 0) ||
                         progress.fleet.get(&id)
                             .is_some_and(|fleet| fleet.side != squad.side)
                     {
@@ -2526,8 +2522,7 @@ impl BattleCatalog {
             CampaignSequencedEdit::Purchase(receipt) => {
                 let ship = receipt.ship;
                 if ship.fleet_ship_id <= 0 ||
-                    progress.purchases.iter().any(|(_, existing)|
-                        existing.fleet_ship_id == ship.fleet_ship_id) ||
+                    progress.purchased_by_id.contains_key(&ship.fleet_ship_id) ||
                     progress.authored_roster.contains_key(&ship.fleet_ship_id) ||
                     ship.saved_squad_id < 0 ||
                     progress.is_retired_saved_squad(ship.saved_squad_id) ||
@@ -2556,7 +2551,7 @@ impl BattleCatalog {
                 {
                     return Err(invalid("sequenced purchase conflicts with recorded FleetShip"));
                 }
-                progress.purchases.push((receipt.player_side, ship));
+                progress.append_purchase(receipt.player_side, ship)?;
             }
             CampaignSequencedEdit::BatchPurchase { player_side, ships, refills } => {
                 if !matches!(player_side, 1 | 2) ||
@@ -2571,8 +2566,7 @@ impl BattleCatalog {
                     if ship.fleet_ship_id <= 0 || !ids.insert(ship.fleet_ship_id) ||
                         ship.saved_squad_id < 0 ||
                         progress.is_retired_saved_squad(ship.saved_squad_id) ||
-                        progress.purchases.iter().any(|(_, row)|
-                            row.fleet_ship_id == ship.fleet_ship_id) ||
+                        progress.purchased_by_id.contains_key(&ship.fleet_ship_id) ||
                         progress.authored_roster.contains_key(&ship.fleet_ship_id) ||
                         !self.buildable_ships.iter().any(|class|
                             class.player_side == player_side &&
@@ -2613,13 +2607,14 @@ impl BattleCatalog {
                             },
                             ..FleetProgress::default()
                         });
-                    progress.purchases.push((player_side, ship));
+                    progress.append_purchase(player_side, ship)?;
                 }
             }
             CampaignSequencedEdit::Transfer(transfer) => {
-                let member = progress.purchases.iter_mut().find(|(_, ship)|
-                    ship.fleet_ship_id == transfer.fleet_ship_id)
+                let index = *progress.purchased_by_id.get(&transfer.fleet_ship_id)
                     .ok_or_else(|| invalid("sequenced transfer has no purchased FleetShip"))?;
+                let member = progress.purchases.get_mut(index)
+                    .ok_or_else(|| invalid("sequenced transfer purchase index is invalid"))?;
                 if member.0 != transfer.player_side ||
                     member.1.saved_squad_id != transfer.from_saved_squad_id ||
                     transfer.to_saved_squad_id < 0 ||
@@ -3290,7 +3285,7 @@ impl BattleCatalog {
                             },
                             ..FleetProgress::default()
                         });
-                        progress.purchases.push((mission.player_side, *ship));
+                        progress.append_purchase(mission.player_side, *ship)?;
                         progress.awarded_fleet_ids.insert(ship.fleet_ship_id);
                     }
                     state.grants_claimed = true;
@@ -3345,7 +3340,7 @@ impl BattleCatalog {
                             },
                             ..FleetProgress::default()
                         });
-                        progress.purchases.push((3 - mission.player_side, *ship));
+                        progress.append_purchase(3 - mission.player_side, *ship)?;
                     }
                 } else if !outcome.defeat_salvage_ships.is_empty() {
                     return Err(invalid("campaign has unauthorized defeat salvage FleetShips"));
@@ -3619,8 +3614,7 @@ impl BattleCatalog {
             let purchase: CampaignPurchase = serde_json::from_slice(&bytes)
                 .map_err(|error| invalid(format!("invalid campaign purchase: {error}")))?;
             if purchase.campaign_id != *campaign ||
-                progress.purchases.iter().any(|(_, ship)|
-                    ship.fleet_ship_id == purchase.ship.fleet_ship_id) ||
+                progress.purchased_by_id.contains_key(&purchase.ship.fleet_ship_id) ||
                 purchase.ship.fleet_ship_id <= 0 ||
                 purchase.ship.saved_squad_id < 0 ||
                 !purchased_ids.insert(purchase.ship.fleet_ship_id) ||
@@ -3652,7 +3646,7 @@ impl BattleCatalog {
             {
                 return Err(invalid("purchased FleetShip changed its authoritative side or class"));
             }
-            progress.purchases.push((purchase.player_side, purchase.ship));
+            progress.append_purchase(purchase.player_side, purchase.ship)?;
         }
         for transfer_dir in numbered_directories(output, "transfer-")? {
             let bytes = match fs::read(transfer_dir.join("transfer.json")) {
@@ -3662,9 +3656,10 @@ impl BattleCatalog {
             };
             let transfer: CampaignTransfer = serde_json::from_slice(&bytes)
                 .map_err(|error| invalid(format!("invalid saved squad transfer: {error}")))?;
-            let member = progress.purchases.iter_mut().find(|(_, ship)|
-                ship.fleet_ship_id == transfer.fleet_ship_id
-            ).ok_or_else(|| invalid("transfer references an unpurchased FleetShip"))?;
+            let index = *progress.purchased_by_id.get(&transfer.fleet_ship_id)
+                .ok_or_else(|| invalid("transfer references an unpurchased FleetShip"))?;
+            let member = progress.purchases.get_mut(index)
+                .ok_or_else(|| invalid("transfer purchase index is invalid"))?;
             if transfer.campaign_id != *campaign ||
                 member.0 != transfer.player_side ||
                 transfer.to_saved_squad_id < 0 ||
@@ -3707,8 +3702,7 @@ impl BattleCatalog {
                 (edit.from_saved_squad_id == edit.to_saved_squad_id &&
                     (edit.from_saved_squad_id == 0 ||
                      progress.authored_roster.contains_key(&edit.fleet_ship_id))) ||
-                progress.purchases.iter().any(|(_, ship)|
-                    ship.fleet_ship_id == edit.fleet_ship_id) ||
+                progress.purchased_by_id.contains_key(&edit.fleet_ship_id) ||
                 progress.fleet.get(&edit.fleet_ship_id)
                     .is_some_and(|ship| ship.side != edit.player_side)
             {
@@ -4139,11 +4133,9 @@ impl BattleCatalog {
         let playable_sides = self.battles.iter()
             .filter_map(|entry| entry.mission.as_ref().map(|mission| mission.player_side))
             .collect::<HashSet<_>>();
-        let purchased_by_id = progress.purchases.iter().map(|(side, ship)|
-            (ship.fleet_ship_id, (*side, *ship))).collect::<HashMap<_, _>>();
         let fleet_roster = roster_ids.into_iter().filter_map(|id| {
             let history = progress.fleet.get(&id);
-            let purchased = purchased_by_id.get(&id).copied();
+            let purchased = progress.purchased_ship(id);
             let authored = progress.authored_roster.get(&id);
             let side = history.map(|record| record.side)
                 .or_else(|| purchased.map(|(side, _)| side))
