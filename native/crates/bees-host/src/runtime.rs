@@ -1695,8 +1695,8 @@ where
                 NativeLevelRoutingError::UnregisteredWorldCount,
             ));
         }
-        // Only the lifetime, opponent ID and configured opposing side cross
-        // preflight; faction bans are checked against the canonical roster.
+        // Only lifetime and opponent ID cross preflight. The canonical Level
+        // side pair and roster stay together while deriving faction bans.
         // Requests use their ORIGINAL connection allocator.
         let mut issue = Vec::with_capacity(max_new_requests.min(64));
         let mut home = Vec::new();
@@ -1762,10 +1762,10 @@ where
                 // Validate enemy routing only for requests admitted this
                 // pulse; exhausted-budget squads have no wire destination.
                 if issue.len() < max_new_requests {
-                    let enemy_side = if squad.side == bee_side { human_side }
-                        else if squad.side == human_side { bee_side }
-                        else { return Err(HostSourceCommandError::InvalidSquadSide(owner)); };
-                    issue.push((index, owner, source.opponent_id, enemy_side));
+                    if squad.side != bee_side && squad.side != human_side {
+                        return Err(HostSourceCommandError::InvalidSquadSide(owner));
+                    }
+                    issue.push((index, owner, source.opponent_id));
                 }
             }
         }
@@ -1794,11 +1794,12 @@ where
                     .expect("validated registered source World");
                 let mut batch = NativeSourceTargetingBatch::new(
                     &world.state.combat, world.state.events.roster(),
+                    world.state.events.sides(),
                 ).map_err(|error| HostSourceCommandError::TargetingSource {
                     owner: issue[cursor].1, error,
                 })?;
-                for &(_, owner, opponent_id, enemy_side) in &issue[cursor..end] {
-                    let inputs = batch.build(owner, enemy_side)
+                for &(_, owner, opponent_id) in &issue[cursor..end] {
+                    let inputs = batch.build(owner)
                         .map_err(|error| HostSourceCommandError::TargetingSource {
                             owner, error,
                         })?;

@@ -104,31 +104,38 @@ pub(crate) const SOURCE_TYPE_LETTERS: [u8; bees_sim::ship_assets::SHIP_TYPE_COUN
 pub struct NativeSourceTargetingBatch<'a> {
     world: &'a CombatWorld,
     roster: &'a NativeSquadRoster,
+    sides: [i32; 2],
     enemy_types: HashMap<i32, [bool; bees_sim::ship_assets::SHIP_TYPE_COUNT]>,
 }
 
 impl<'a> NativeSourceTargetingBatch<'a> {
-    pub fn new(world: &'a CombatWorld, roster: &'a NativeSquadRoster)
+    pub fn new(world: &'a CombatWorld, roster: &'a NativeSquadRoster, sides: [i32; 2])
         -> Result<Self, NativeTargetingSourceError>
     {
-        if !roster.covers_live_roster(world) {
+        if sides[0] <= 0 || sides[1] <= 0 || sides[0] == sides[1] {
+            return Err(NativeTargetingSourceError::InvalidEnemySide);
+        }
+        if !roster.covers_live_roster(world) || roster.source_order().iter().any(|owner|
+            roster.get(*owner).is_none_or(|squad|
+                squad.side != sides[0] && squad.side != sides[1]))
+        {
             return Err(NativeTargetingSourceError::IncompleteRoster);
         }
-        Ok(Self { world, roster, enemy_types: HashMap::new() })
+        Ok(Self { world, roster, sides, enemy_types: HashMap::new() })
     }
 
     /// Number of complete enemy-roster scans this pulse. This is typically
     /// one in a two-side battle, independent of requesting squad count.
     pub fn enemy_type_scans(&self) -> usize { self.enemy_types.len() }
 
-    pub fn build(&mut self, owner: SquadLifetime, enemy_side: i32)
+    pub fn build(&mut self, owner: SquadLifetime)
         -> Result<NativeTargetingRequestInputs, NativeTargetingSourceError>
     {
         use NativeTargetingSourceError as Error;
         let squad = self.roster.get(owner).ok_or(Error::MissingOwner)?;
-        if enemy_side <= 0 || enemy_side == squad.side {
-            return Err(Error::InvalidEnemySide);
-        }
+        let enemy_side = if squad.side == self.sides[0] { self.sides[1] }
+            else if squad.side == self.sides[1] { self.sides[0] }
+            else { return Err(Error::InvalidEnemySide); };
         if squad.members.is_empty() {
             return Err(Error::EmptySquad);
         }
@@ -191,7 +198,7 @@ pub fn build_source_targeting_request(
     world: &CombatWorld,
     roster: &NativeSquadRoster,
     owner: SquadLifetime,
-    enemy_side: i32,
+    sides: [i32; 2],
 ) -> Result<NativeTargetingRequestInputs, NativeTargetingSourceError> {
-    NativeSourceTargetingBatch::new(world, roster)?.build(owner, enemy_side)
+    NativeSourceTargetingBatch::new(world, roster, sides)?.build(owner)
 }
