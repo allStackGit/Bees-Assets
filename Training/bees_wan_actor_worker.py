@@ -1117,6 +1117,11 @@ def run_local_inference_owner(directory: Path) -> int:
             if key not in used:
                 policy = policies.pop(key)
                 kind = metadata.pop(key, {}).get("kind")
+                # Identical current roles can reference one immutable
+                # actor. Its captured storage remains live until the
+                # last alias (including queued action requests) retires.
+                if any(other is policy for other in policies.values()):
+                    continue
                 # Preserve captured addresses across snapshot generations.
                 # On the borrowed GPU retain at most two graph-backed spares,
                 # only below the same graph memory budget used for capture.
@@ -1353,6 +1358,22 @@ def run_local_inference_owner(directory: Path) -> int:
                                         total_refusals += 1
                                         respond(result, {"status": "retry"})
                                         continue
+                            if remote_group and digest is not None:
+                                alias = next((key for key, policy in policies.items()
+                                              if key[0] == session_id and key[3] == digest
+                                              and key[1].partition("?")[0] == behavior.partition("?")[0]
+                                              and _structured_graph_eligible(policy)
+                                              and wan._behavior_spec_signature(policy.behavior_spec)
+                                                  == wan._behavior_spec_signature(spec)), None)
+                                if alias is not None:
+                                    key = (*generation, digest)
+                                    policies[key] = policies[alias]
+                                    metadata[key] = dict(metadata[alias])
+                                    references.setdefault(owner, {})[behavior] = key
+                                    collect_unused()
+                                    total_snapshot_reuses += 1
+                                    respond(result, {"status": "ready", "key": key, **metadata[key]})
+                                    continue
                             if not fetched and remote_group:
                                 identity = (tuple(broker_address), session_id, behavior)
                                 prefetched = prefetched_snapshots.get(identity)
@@ -4005,7 +4026,7 @@ class ActorSession:
                 with self._prefetch_lock:
                     self._prefetched_policies[name]=payload
 
-    def _apply_policy(self, behavior: str, version: int) -> bool:
+    def _apply_policy(self, behavior: str, version: int, digest=None) -> bool:
         template = self.templates.get(behavior)
         if template is None:
             raise RuntimeError(f"Central WAN policy references unknown behavior {behavior!r}")
@@ -4016,7 +4037,7 @@ class ActorSession:
             bound = client.request("bind", (self.session_id, behavior, version),
                 template.behavior_spec, self._remote_run_options(),
                 int(getattr(template, "seed", 0)),
-                (self.client._host, self.client._port, self.client.token), None)
+                (self.client._host, self.client._port, self.client.token), digest)
             status = bound["status"]
             if status == "unavailable":
                 raise BrokerUnavailable("Local inference owner could not retrieve the policy.")
@@ -4225,9 +4246,16 @@ class ActorSession:
                 raise RuntimeError(f"Unsupported WAN central control kind {kind!r}")
             self.control_epoch = new_control
 
+        digests = state.get("policy_digests", {})
+        if not isinstance(digests, Mapping):
+            raise RuntimeError("Invalid central policy digest map.")
         for behavior, version in sorted(remote_versions.items()):
             if self.policy_versions.get(behavior) != version:
-                if not self._apply_policy(behavior, version):
+                digest = digests.get(behavior)
+                if digest is not None and (not isinstance(digest, str)
+                        or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest)):
+                    raise RuntimeError("Invalid central policy digest.")
+                if not self._apply_policy(behavior, version, digest):
                     return False
         missing = sorted(set(self.policy_versions) - set(remote_versions))
         if missing:
