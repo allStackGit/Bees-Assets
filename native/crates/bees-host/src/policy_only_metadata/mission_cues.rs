@@ -321,7 +321,11 @@ impl NativeMissionCue {
         }
     }
 
-    pub(crate) fn valid_for(self, spec: Option<CampaignDialogueSpec>) -> bool {
+    pub(crate) fn valid_for(
+        self, spec: Option<CampaignDialogueSpec>,
+        mut known_ship: impl FnMut(i64) -> bool,
+        mut known_map_object: impl FnMut(i64) -> bool,
+    ) -> bool {
         match spec {
             Some(CampaignDialogueSpec::PlutoAnomaly {
                 scout_id, honeybee_id, gunship_id, ..
@@ -338,18 +342,18 @@ impl NativeMissionCue {
                     Self::PlutoAnomalyDefeat) ||
                 match self {
                     Self::PlutoHoneybeeSpottedObject { object_id } |
-                        Self::PlutoAnomalyHoneybeeSpottedObject { object_id } |
-                        Self::PlutoHoneybeeDestroyedObject { object_id } =>
-                            object_id > 0 && object_id == honeybee_id,
+                    Self::PlutoAnomalyHoneybeeSpottedObject { object_id } |
+                    Self::PlutoHoneybeeDestroyedObject { object_id } =>
+                        object_id > 0 && object_id == honeybee_id && known_ship(object_id),
                     Self::PlutoScoutWithdrawingObject { object_id } |
-                        Self::PlutoScoutReportObject { object_id } |
-                        Self::PlutoScoutReportCompleteObject { object_id } =>
-                            object_id > 0 && object_id == scout_id,
+                    Self::PlutoScoutReportObject { object_id } |
+                    Self::PlutoScoutReportCompleteObject { object_id } =>
+                        object_id > 0 && object_id == scout_id && known_ship(object_id),
                     Self::PlutoGunshipBriefingCompleteObject { object_id } |
-                        Self::PlutoGunshipContactObject { object_id } |
-                        Self::PlutoGunshipArrivedObject { object_id } |
-                        Self::PlutoGunshipApproachingObject { object_id } =>
-                            object_id > 0 && object_id == gunship_id,
+                    Self::PlutoGunshipContactObject { object_id } |
+                    Self::PlutoGunshipArrivedObject { object_id } |
+                    Self::PlutoGunshipApproachingObject { object_id } =>
+                        object_id > 0 && object_id == gunship_id && known_ship(object_id),
                     _ => false,
                 },
             Some(CampaignDialogueSpec::PlutoReinforcements { scout_id, .. }) =>
@@ -358,7 +362,7 @@ impl NativeMissionCue {
                     Self::PlutoReinforcementsCombatReady |
                     Self::PlutoReinforcementsVictory | Self::PlutoReinforcementsDefeat) ||
                 matches!(self, Self::PlutoReinforcementsScoutSelectedObject { object_id }
-                    if object_id > 0 && object_id == scout_id),
+                    if object_id > 0 && object_id == scout_id && known_ship(object_id)),
             Some(CampaignDialogueSpec::NeptuneProduction { .. }) =>
                 matches!(self, Self::NeptuneProductionBriefing |
                     Self::NeptuneProductionRetreatOpened | Self::NeptuneProductionEnding |
@@ -380,7 +384,7 @@ impl NativeMissionCue {
                     Self::UranusBumblebeeSpottedObject { object_id } |
                     Self::UranusBumblebeeHitObject { object_id } |
                     Self::UranusBumblebeeDestroyedObject { object_id } =>
-                        object_id > 0 && object_id == bumblebee_id,
+                        object_id > 0 && object_id == bumblebee_id && known_ship(object_id),
                     _ => false,
                 },
             Some(CampaignDialogueSpec::TitaniaMinesweeper { .. }) =>
@@ -389,7 +393,8 @@ impl NativeMissionCue {
                     Self::MinesweeperDefeat) ||
                 matches!(self,
                     Self::FireTankSpottedObject { object_id } |
-                    Self::FireTankDestroyedObject { object_id } if object_id > 0),
+                    Self::FireTankDestroyedObject { object_id }
+                        if object_id > 0 && known_map_object(object_id)),
             Some(CampaignDialogueSpec::TitaniaBeenoculars { .. }) =>
                 matches!(self, Self::BeenocularsBriefing |
                     Self::BeenocularsBriefingFireStatus { .. } | Self::UploadTen |
@@ -404,7 +409,7 @@ impl NativeMissionCue {
                 match self {
                     Self::UranusBargeLostObject { object_id } |
                     Self::UranusBargeChargedObject { object_id } =>
-                        object_id > 0 && barges.contains(&object_id),
+                        object_id > 0 && barges.contains(&object_id) && known_ship(object_id),
                     _ => false,
                 },
             Some(CampaignDialogueSpec::PlutoPushback { .. }) =>
@@ -427,10 +432,11 @@ impl NativeMissionCue {
                     Self::PlutoEvacuationComplete |
                     Self::PlutoEvacuationCompleteOutcome { .. }) ||
                 matches!(self, Self::PlutoEvacuationYellowJacketHitBy { ship_id, target_id }
-                    if ship_id > 0 && target_id > 0 && ship_id != target_id) ||
+                    if ship_id > 0 && target_id > 0 && ship_id != target_id &&
+                        known_ship(ship_id) && known_ship(target_id)) ||
                 matches!(self, Self::PlutoEvacuationSplitterShotBy {
                     ship_id, slot,
-                } if ship_id > 0 && slot < 5),
+                } if ship_id > 0 && slot < 5 && known_ship(ship_id)),
             None => false,
         }
     }
@@ -458,12 +464,13 @@ pub(crate) enum NativeMissionEvent {
 impl NativeMissionEvent {
     pub(crate) fn valid_for(
         self, campaign: Option<CampaignDialogueSpec>,
-        known_ship: impl FnOnce(i64) -> bool,
-        known_map_object: impl FnOnce(i64) -> bool,
-        known_mining_asteroid: impl FnOnce(i64) -> bool,
+        mut known_ship: impl FnMut(i64) -> bool,
+        mut known_map_object: impl FnMut(i64) -> bool,
+        mut known_mining_asteroid: impl FnMut(i64) -> bool,
     ) -> bool {
         match self {
-            Self::CampaignCue(cue) => cue.valid_for(campaign),
+            Self::CampaignCue(cue) =>
+                cue.valid_for(campaign, known_ship, known_map_object),
             Self::ShipDestroyed(id) |
             Self::ShipDamaged(id) |
             Self::ShipExtracted(id) |

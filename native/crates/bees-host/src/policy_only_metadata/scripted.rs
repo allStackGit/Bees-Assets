@@ -481,7 +481,8 @@ impl NativePolicyOnlyMetadata {
                 NativeScriptedActivation::OnCampaignCue(cue) => {
                     let event = NativeMissionEvent::CampaignCue(cue);
                     if !event.valid_for(campaign,
-                        |_| false, |_| false, |_| false) {
+                        |id| known_ships.contains(&id),
+                        |id| known_map_objects.contains(&id), |_| false) {
                         return Err("scripted campaign cue is not available in this Level");
                     }
                     Some(event)

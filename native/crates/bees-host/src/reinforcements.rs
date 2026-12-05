@@ -739,7 +739,13 @@ impl<A> NativeAuthoredLevel<NativePolicyOnlyMetadata, A> {
                 NativeReinforcementActivation::OnCampaignCue(cue) => {
                     let event = NativeMissionEvent::CampaignCue(cue);
                     if !event.valid_for(self.campaign_dialogue,
-                        |_| false, |_| false, |_| false) {
+                        |id| self.entities.iter().any(|entity|
+                            matches!(entity, NativeAuthoredEntity::Ship(ship)
+                                if ship.entity_id == id)),
+                        |id| self.entities.iter().any(|entity|
+                            matches!(entity, NativeAuthoredEntity::MapObject { object, .. }
+                                if object.entity_id == id)),
+                        |_| false) {
                         return Err("Reinforcement campaign cue is unavailable in this Level");
                     }
                     ReinforcementDue::Event(event)
