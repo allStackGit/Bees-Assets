@@ -409,6 +409,7 @@ pub struct NativeClient {
     pub ship_color_cache_misses: u64,
     pub ship_color_cache_variants: usize,
     pub sprite_raster_candidate_pixels: u64,
+    pub sprite_axis_aligned_fast_draws: u64,
     pub ship_fallback_hulls: u64,
     pub ship_art_types_loaded: usize,
     pub asteroid_sprite_draws: u64,
@@ -566,6 +567,7 @@ impl NativeClient {
             custom_ship_color_draws: 0, ship_color_cache_misses: 0,
             ship_color_cache_variants: 0,
             sprite_raster_candidate_pixels: 0, ship_fallback_hulls: 0, ship_art_types_loaded: 0,
+            sprite_axis_aligned_fast_draws: 0,
             asteroid_sprite_draws: 0, asteroid_piece_sprite_draws: 0,
             asteroid_fallback_hulls: 0, asteroid_art_types_loaded: 0,
             projectile_sprite_draws: 0, tinted_beam_draws: 0, projectile_explosion_sprite_draws: 0,
@@ -3031,6 +3033,8 @@ impl NativeClient {
         self.ship_color_cache_variants = counts.ship_color_cache_variants;
         self.sprite_raster_candidate_pixels = self.sprite_raster_candidate_pixels
             .saturating_add(counts.sprite_raster_candidate_pixels);
+        self.sprite_axis_aligned_fast_draws = self.sprite_axis_aligned_fast_draws
+            .saturating_add(counts.sprite_axis_aligned_fast_draws);
         self.ship_fallback_hulls = self.ship_fallback_hulls.saturating_add(counts.ship_fallback_hulls as u64);
         self.ship_art_types_loaded = counts.ship_art_types_loaded;
         self.asteroid_sprite_draws = self.asteroid_sprite_draws

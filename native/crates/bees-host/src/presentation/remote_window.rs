@@ -238,6 +238,7 @@ struct WireCounts {
     obstacle_debris_culled: u64,
     map_object_health_bars: u64,
     sprite_candidate_pixels: u64,
+    sprite_axis_aligned_fast_draws: u64,
     sprite_opaque_pixels: u64,
     sprite_blended_pixels: u64,
     recolor_cache_peak: usize,
@@ -683,8 +684,9 @@ impl RemoteArtwork {
         for &(pose, age) in &self.attack_markers {
             stats.command_target_draws += u64::from(self.raster.draw_attack_target_marker(pose, age));
         }
-        let (candidates, opaque, blended) = self.raster.remote_raster_counts();
+        let (candidates, axis_aligned, opaque, blended) = self.raster.remote_raster_counts();
         stats.sprite_candidate_pixels += candidates;
+        stats.sprite_axis_aligned_fast_draws += axis_aligned;
         stats.sprite_opaque_pixels += opaque;
         stats.sprite_blended_pixels += blended;
         stats.recolor_cache_peak = stats.recolor_cache_peak
@@ -6894,6 +6896,7 @@ pub fn connect_remote_with_trust(
         "obstacle_debris_culled":peer.metrics.obstacle_debris_culled,
         "map_object_health_bars":peer.metrics.map_object_health_bars,
         "sprite_candidate_pixels":peer.metrics.sprite_candidate_pixels,
+        "sprite_axis_aligned_fast_draws":peer.metrics.sprite_axis_aligned_fast_draws,
         "sprite_opaque_pixels":peer.metrics.sprite_opaque_pixels,
         "sprite_blended_pixels":peer.metrics.sprite_blended_pixels,
         "recolor_cache_peak":peer.metrics.recolor_cache_peak,

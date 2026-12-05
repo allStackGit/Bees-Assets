@@ -278,6 +278,8 @@ pub struct NativeRenderCounts {
     /// Number of visible sprite-pixel candidates inspected by the software
     /// rasterizer, including ships, shots, debris and special effects.
     pub sprite_raster_candidate_pixels: u64,
+    /// Sprite draws using the zero-rotation sampler that resolves source rows once.
+    pub sprite_axis_aligned_fast_draws: u64,
     /// Actual fully opaque samples that skipped destination blending.
     pub sprite_raster_opaque_pixels: u64,
     /// Actual translucent samples that required destination blending.
@@ -424,6 +426,7 @@ pub struct NativeSoftwareRenderer {
     /// retained by the physical world or headless learner.
     colored_ship_remains: HashMap<(u8, usize, [u8; 3]), Arc<NativeSprite>>,
     sprite_raster_candidate_pixels: u64,
+    sprite_axis_aligned_fast_draws: u64,
     sprite_raster_opaque_pixels: u64,
     sprite_raster_blended_pixels: u64,
     pub selection_box: Option<Aabb>,
@@ -1708,6 +1711,7 @@ impl NativeSoftwareRenderer {
             beacon_alert_frame: None, beacon_alert_workspace: BeaconAlertWorkspace::default(),
             colored_ship_remains: HashMap::new(),
             sprite_raster_candidate_pixels: 0,
+            sprite_axis_aligned_fast_draws: 0,
             sprite_raster_opaque_pixels: 0,
             sprite_raster_blended_pixels: 0,
             selection_box: None, show_weapon_ranges: false,
@@ -2300,15 +2304,17 @@ impl NativeSoftwareRenderer {
     ) -> (usize, usize, usize, usize) {
         self.camera = camera;
         self.sprite_raster_candidate_pixels = 0;
+        self.sprite_axis_aligned_fast_draws = 0;
         self.sprite_raster_opaque_pixels = 0;
         self.sprite_raster_blended_pixels = 0;
         self.draw_map_background(clock)
     }
 
     #[cfg(feature = "client")]
-    pub(super) fn remote_raster_counts(&self) -> (u64, u64, u64) {
+    pub(super) fn remote_raster_counts(&self) -> (u64, u64, u64, u64) {
         (
             self.sprite_raster_candidate_pixels,
+            self.sprite_axis_aligned_fast_draws,
             self.sprite_raster_opaque_pixels,
             self.sprite_raster_blended_pixels,
         )
@@ -3549,6 +3555,7 @@ impl NativeSoftwareRenderer {
             ) + pad,
         };
         self.sprite_raster_candidate_pixels = 0;
+        self.sprite_axis_aligned_fast_draws = 0;
         self.sprite_raster_opaque_pixels = 0;
         self.sprite_raster_blended_pixels = 0;
         let (background_pixels, background_types, map_ring_layers, cached_pixels) =
@@ -4044,6 +4051,7 @@ impl NativeSoftwareRenderer {
             }
         }
         counts.sprite_raster_candidate_pixels = self.sprite_raster_candidate_pixels;
+        counts.sprite_axis_aligned_fast_draws = self.sprite_axis_aligned_fast_draws;
         counts.sprite_raster_opaque_pixels = self.sprite_raster_opaque_pixels;
         counts.sprite_raster_blended_pixels = self.sprite_raster_blended_pixels;
         counts.ship_color_cache_variants = self.custom_ship_art.len();
@@ -6090,7 +6098,10 @@ impl NativeSoftwareRenderer {
         scale_x: f32, scale_y: f32, alpha: f32,
     ) -> bool {
         let (center_x, center_y) = self.project(position);
-        let (sin, cos) = angle.sin_cos();
+        // Preserve negative zero's exact signed-zero transform. Only the
+        // canonical positive-zero pose takes the arithmetic-shortened path.
+        let axis_aligned = angle.to_bits() == 0;
+        let (sin, cos) = if axis_aligned { (0.0, 1.0) } else { angle.sin_cos() };
         let Some((px0, py0, px1, py1)) = sprite.painted_bounds else {
             return false;
         };
@@ -6125,6 +6136,37 @@ impl NativeSoftwareRenderer {
         let dv = sin / scale_y;
         let dy_u = sin / scale_x;
         let dy_v = cos / scale_y;
+        if axis_aligned {
+            self.sprite_axis_aligned_fast_draws =
+                self.sprite_axis_aligned_fast_draws.saturating_add(1);
+            for y in top..bottom {
+                let dy = y as f32 + 0.5 - center_y;
+                let v = (dy * dy_v + half_h).floor() as isize;
+                if v < 0 || v as usize >= sprite.height { continue; }
+                let source_row = v as usize * sprite.width;
+                let row = y * self.width;
+                for x in left..right {
+                    let delta = (x - left) as f32;
+                    let u = (dx_left * du + half_w + delta * du).floor() as isize;
+                    if u < 0 || u as usize >= sprite.width { continue; }
+                    let offset = (source_row + u as usize) * 4;
+                    let rgba = &sprite.pixels[offset..offset + 4];
+                    let opacity = (f32::from(rgba[3]) * alpha).round() as u32;
+                    if opacity == 0 { continue; }
+                    let pixel = &mut self.pixels[row + x];
+                    *pixel = if opacity == 255 {
+                        self.sprite_raster_opaque_pixels += 1;
+                        (u32::from(rgba[0]) << 16) |
+                        (u32::from(rgba[1]) << 8) |
+                        u32::from(rgba[2])
+                    } else {
+                        self.sprite_raster_blended_pixels += 1;
+                        text::blend(*pixel, [rgba[0], rgba[1], rgba[2]], opacity)
+                    };
+                }
+            }
+            return true;
+        }
         for y in top..bottom {
             let dy = y as f32 + 0.5 - center_y;
             let u_left = dx_left * du - dy * dy_u + half_w;

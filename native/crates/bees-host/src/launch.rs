@@ -18781,6 +18781,7 @@ fn run_battle(
             "ship_color_cache_misses": client.ship_color_cache_misses,
             "ship_color_cache_variants": client.ship_color_cache_variants,
             "sprite_raster_candidate_pixels": client.sprite_raster_candidate_pixels,
+            "sprite_axis_aligned_fast_draws": client.sprite_axis_aligned_fast_draws,
             "ship_fallback_hulls": client.ship_fallback_hulls,
             "ship_art_types_loaded": client.ship_art_types_loaded,
             "asteroid_sprite_draws": client.asteroid_sprite_draws,
