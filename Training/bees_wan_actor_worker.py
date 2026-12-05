@@ -402,6 +402,10 @@ class _InferenceGraphCache:
         self.stream = torch.cuda.Stream()
         self.entries = collections.OrderedDict()
         self.candidates = collections.OrderedDict()
+        # Two slots cover the two-cohort execution wave. Host storage must
+        # remain intact until its asynchronous DMA has finished.
+        self.staging = [{},{}]
+        self.next_slot = 0
         self.enabled = True
         self.captures = self.replays = self.eager = self.failures = 0
 
@@ -411,30 +415,46 @@ class _InferenceGraphCache:
                 if key[0] == id(policy):
                     del mapping[key]
 
-    def _layout(self, value):
-        if self.torch.is_tensor(value):
-            return (tuple(value.shape), tuple(value.stride()), str(value.dtype))
-        if isinstance(value, dict):
-            return tuple((k,self._layout(v)) for k,v in sorted(value.items()))
-        if isinstance(value, (tuple,list)):
-            return tuple(self._layout(v) for v in value)
-        return value
+    def stage(self, policy, layout, indices, features, device):
+        torch = self.torch
+        key = (id(policy),layout)
+        entry = self.entries.get(key)
+        targets = (entry[1] if entry is not None else
+                   (torch.empty(indices.shape,dtype=torch.int64,device=device),
+                    torch.empty(features.shape,dtype=torch.float32,device=device)))
+        slot = self.staging[self.next_slot]
+        self.next_slot = (self.next_slot+1)%len(self.staging)
+        event = slot.get("event")
+        if event is not None:
+            event.synchronize()
+        for name,array,target in zip(("indices","features"),(indices,features),targets):
+            host = slot.get(name)
+            if host is None or host.numel()<array.size:
+                capacity = 1 << max(0,(array.size-1).bit_length())
+                host = torch.empty(capacity,dtype=target.dtype,device="cpu",pin_memory=True)
+                slot[name] = host
+            view = host[:array.size]
+            np.copyto(view.numpy(),array.reshape(-1))
+            target.copy_(view.reshape(target.shape),non_blocking=True)
+        if event is None:
+            event = slot["event"] = torch.cuda.Event()
+        event.record(self.stream)
+        return *targets,key
 
     def execute(self, policy, packed, masks, forward):
         from bees_mlagents_structured_policy import _training_packed_entity_plan
         torch = self.torch
         plan = _training_packed_entity_plan(packed)
-        if not self.enabled or not plan or "graph_inputs" not in plan:
+        key = None if plan is None else plan.get("graph_key")
+        if not self.enabled or key is None:
             self.eager += 1
             return forward(packed,masks),None
-        key = (id(policy),self._layout(plan),self._layout(masks))
-        inputs = (*plan["graph_inputs"], masks)
+        inputs = plan["graph_inputs"]
         entry = self.entries.get(key)
         if entry is not None:
-            graph, static, output, host = entry
+            graph,static,output,host = entry
             self.entries.move_to_end(key)
-            for target,source in zip(static,inputs):
-                target.copy_(source,non_blocking=True)
+            # CPU staging already copied directly into the captured inputs.
             graph.replay()
             self.replays += 1
             return output,host
@@ -503,18 +523,30 @@ def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, 
         with packed_gpu_inference(policy,decisions.obs):
             return policy.evaluate(decisions,ids)
 
-    with packed_gpu_inference(policy,decisions.obs,compact=True,
-                              graph_buckets=graph_cache is not None and graph_cache.enabled) as packed:
+    # A bounded power-of-two batch dimension improves graph reuse across
+    # fluctuating readiness. Padding adds independent, discarded rows only.
+    count = len(decisions)
+    width = sum(policy.behavior_spec.action_spec.discrete_branches)
+    allowed = (np.ones((count,width),dtype=np.float32)
+               if decisions.action_mask is None else
+               np.asarray(1-np.concatenate(decisions.action_mask,axis=1),dtype=np.float32))
+    use_graph = graph_cache is not None and graph_cache.enabled
+    observations = decisions.obs
+    if use_graph and len(observations)==1 and count<=128:
+        bucket = 1 << (count-1).bit_length()
+        if bucket>count:
+            observations = [np.pad(observations[0],((0,bucket-count),(0,0)))]
+            allowed = np.pad(allowed,((0,bucket-count),(0,0)),constant_values=1)
+    with packed_gpu_inference(policy,observations,compact=True,graph_buckets=use_graph,
+                              graph_staging=graph_cache.stage if use_graph else None,
+                              action_mask=allowed if use_graph else None) as packed:
         if packed is None:
             return policy.evaluate(decisions,ids)
-        # The vendor builds an allow-mask from Unity's blocked-mask flags.
-        # FP32 contains these binary values exactly and admits the fused
-        # categorical path without allocating an int64 GPU mask first.
-        width=sum(policy.behavior_spec.action_spec.discrete_branches)
-        allowed = (np.ones((len(decisions),width),dtype=np.float32)
-                   if decisions.action_mask is None else
-                   np.asarray(1-np.concatenate(decisions.action_mask,axis=1),dtype=np.float32))
-        masks=torch.from_numpy(allowed).to(device=packed.device,non_blocking=True)
+        if use_graph:
+            from bees_mlagents_structured_policy import _training_packed_entity_plan
+            masks = _training_packed_entity_plan(packed)["full"]["features"]["action_mask"]
+        else:
+            masks=torch.from_numpy(allowed).to(device=packed.device,non_blocking=True)
         def forward(obs, allow):
             encoded,_=actor.network_body([obs],memories=None,sequence_length=1)
             action,log_probs,entropy=actor.action_model(encoded,allow)
@@ -522,7 +554,7 @@ def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, 
             discrete=action.discrete_tensor[:,0,:]
             clipped=(continuous.clamp(-3,3)/3 if actor.action_model.clip_action else continuous)
             fields=(continuous,clipped,discrete.float(),log_probs.continuous_tensor,
-                    log_probs.discrete_tensor,entropy.reshape(len(decisions),1))
+                    log_probs.discrete_tensor,entropy.reshape(obs.shape[0],1))
             return torch.cat(fields,dim=1)
 
         if graph_cache is None:
@@ -533,7 +565,7 @@ def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, 
         c,d = int(spec.continuous_size),int(spec.discrete_size)
         offsets = np.cumsum((c,c,d,c,d))
         def decode(host_array):
-            raw,env,discrete,continuous_log,discrete_log,entropy=np.split(host_array,offsets,axis=1)
+            raw,env,discrete,continuous_log,discrete_log,entropy=np.split(host_array[:count],offsets,axis=1)
             action_tuple=ActionTuple(continuous=raw,discrete=discrete)
             env_tuple=ActionTuple(continuous=env,discrete=action_tuple.discrete)
             return {"action":action_tuple,"env_action":env_tuple,
@@ -1006,6 +1038,9 @@ def run_local_inference_owner(directory: Path) -> int:
                                 respond(result,None)
                         continue
                     pending_outputs = []
+                    wave_started = time.perf_counter()
+                    completed_batches = 0
+                    failed_launch = False
                     for key,group in wave:
                         try:
                             policy = policies[key]
@@ -1025,22 +1060,21 @@ def run_local_inference_owner(directory: Path) -> int:
                                     output = _evaluate_structured_inference(policy,combined,ids)
                             pending_outputs.append((group,len(combined),started,output))
                         except torch.cuda.OutOfMemoryError as exc:
+                            failed_launch = True
                             if overflow:
                                 total_refusals += len(group)
                                 torch.cuda.empty_cache()
                             for _,_,result in group:
                                 respond(result,None,error=None if overflow else exc)
                         except Exception as exc:
+                            failed_launch = True
                             for _,_,result in group:
                                 respond(result,error=exc)
                     for group,count,started,output in pending_outputs:
                         try:
                             if callable(output):
                                 output = output()
-                            duration = time.perf_counter()-started
-                            inference_seconds += duration
-                            total_inference_seconds += duration
-                            recent_forward_seconds = 0.9*recent_forward_seconds+0.1*duration
+                            completed_batches += 1
                             batches += 1
                             total_batches += 1
                             requests += len(group)
@@ -1057,12 +1091,20 @@ def run_local_inference_owner(directory: Path) -> int:
                             for result,reply in replies:
                                 respond(result,reply)
                         except Exception as exc:
+                            failed_launch = True
                             for _,_,result in group:
                                 respond(result,error=exc)
-                    if graph_cache is not None:
-                        # Also covers an exception after a launch but before
-                        # the corresponding output event could be installed.
+                    if graph_cache is not None and failed_launch:
+                        # Successful deferred outputs have synchronized their
+                        # events already. Drain any incomplete launch on error.
                         graph_cache.stream.synchronize()
+                    if completed_batches:
+                        # Count overlapped owner wall time once, not once per
+                        # overlapping cohort. Gathering uses amortized latency.
+                        elapsed = time.perf_counter()-wave_started
+                        inference_seconds += elapsed
+                        total_inference_seconds += elapsed
+                        recent_forward_seconds = 0.9*recent_forward_seconds+0.1*elapsed/completed_batches
                     if shared_primary:
                         publish_statistics(time.monotonic(),memory_changed=True)
 
