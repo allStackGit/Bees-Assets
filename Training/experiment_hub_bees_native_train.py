@@ -1911,12 +1911,17 @@ def main():
         # recipes. An explicit trusted override can qualify other group sizes.
         requested=os.environ.get("BEES_LOCAL_ARENAS_PER_PROCESS")
         if requested is None:
-            # Denser arena groups amortize the Unity and Python process
-            # overhead and deliver more decisions together to the GPU.
-            # Preserve the configured starting arena budget when it is
-            # smaller than eight arenas per collector.
-            local_arenas_per_process=(min(8,max(1,job["num_envs"]//collectors))
-                                      if shared_gpu and job.get("auto_envs") else 1)
+            # Auto sizing is a provisional population, not a fixed arena
+            # count. On larger leases use eight arenas per player rather
+            # than permanently capping the density at the initial arenas
+            # per collector (often six). Round up only in auto mode and
+            # retain the conservative density on smaller CPU leases.
+            local_arenas_per_process=1
+            if shared_gpu and job.get("auto_envs"):
+                initial_density=max(1,job["num_envs"]//collectors)
+                local_arenas_per_process=min(8,initial_density)
+                if initial_density>=4 and cpu_budget>=4*collectors:
+                    local_arenas_per_process=8
         else:
             local_arenas_per_process=int(requested)
         if not 1<=local_arenas_per_process<=16:
