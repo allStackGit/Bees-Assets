@@ -510,7 +510,7 @@ def verified_optimizer_group(record):
         return
     if (type(workers) is not int or type(nodes) is not int or
             type(local) is not int or not 1 <= nodes <= 8 or
-            local not in (1, 2) or workers != nodes * local):
+            local not in (1, 2, 3, 4) or workers != nodes * local):
         raise ValueError("native optimizer GPU allocation disagrees with its nodes")
 
     if workers == 1:
@@ -1952,8 +1952,8 @@ def main():
     parser.add_argument("--seed-offset-stride", type=int, default=1)
     parser.add_argument("--torch-threads", type=int)
     parser.add_argument("--device", default="cpu")
-    parser.add_argument("--learner-gpus", type=int, choices=(1, 2), default=1,
-                        help="run coordinated native PPO learner updates on two allocated GPUs")
+    parser.add_argument("--learner-gpus", type=int, choices=(1, 2, 3, 4), default=1,
+                        help="run coordinated native PPO learner updates on allocated GPUs")
     parser.add_argument("--stage-diagnostics", action="store_true")
     parser.add_argument("--library-save-root", type=Path,
                         help="opt-in native player save directory for playable training publications")
@@ -2425,9 +2425,12 @@ def main():
             recipe.get("self_play"), recipe.get("curriculum"), run,
             recipe.get("continual_release"),
         )
+        expected_local_optimizer_gpus = (
+            args.learner_gpus if args.device.startswith("cuda") else 0
+        )
         if any(
-            (record["learner_metrics"].get("optimizer_gpu_workers") == 2) !=
-            (args.learner_gpus == 2)
+            record["learner_metrics"].get("optimizer_gpu_local_workers", 0) !=
+            expected_local_optimizer_gpus
             for _, record in completed
         ):
             raise ValueError(

@@ -830,19 +830,19 @@ fn append_training_arguments(
     let device = recipe["optimizer_device"].as_str()
         .filter(|value| valid_torch_device(value))
         .ok_or_else(|| invalid("invalid native optimizer device"))?;
-    // Native PPO already supports synchronized two-GPU gradient updates
+    // Native PPO supports synchronized local GPU gradient updates
     // through the same Python trainer and the same CombatWorld rollouts.
     // Pin the allocation in this job's immutable invocation so resuming
-    // cannot silently switch between one and two optimizer processes.
+    // cannot silently switch the optimizer's local process count.
     let learner_gpus = recipe["learner_gpus"].as_u64().unwrap_or(1);
-    if ![1, 2].contains(&learner_gpus) ||
-        (learner_gpus == 2 && device != "cuda:0") {
+    if !(1..=4).contains(&learner_gpus) ||
+        (learner_gpus > 1 && device != "cuda:0") {
         return Err(invalid(
-            "two-GPU native PPO requires the local CUDA/ROCm device group starting at cuda:0",
+            "multi-GPU native PPO requires the local CUDA/ROCm device group starting at cuda:0",
         ).into());
     }
-    if learner_gpus == 2 {
-        command.arg("--learner-gpus").arg("2");
+    if learner_gpus > 1 {
+        command.arg("--learner-gpus").arg(learner_gpus.to_string());
     }
     let inference = recipe["inference_device"].as_str().unwrap_or("cpu");
     if !valid_torch_device(inference) || inference == "cuda" ||
@@ -1274,24 +1274,28 @@ pub(super) fn choose_and_train(
         else { return Ok(()); };
     let optimizer_device = ["cpu", "cuda:0", "cuda:1", "cuda:2", "cuda:3"][device];
     let learner_gpus = if device == 1 {
-        // The learner's DDP worker already accepts two synchronized GPU
-        // ranks on one machine. Do not claim two GPUs for a single-device
-        // choice, or infer a second card just because the OS exposes CUDA.
-        let rows = [
-            BattleMenuRow {
-                title: "One GPU for PPO updates",
-                status: "  [One synchronized optimizer rank]", unlocked: true,
+        // The user explicitly chooses the local process count; never infer
+        // extra optimizer ranks from the number of visible devices.
+        let rows = [1, 2, 3, 4].map(|count| BattleMenuRow {
+            title: match count {
+                1 => "One GPU for PPO updates",
+                2 => "Two GPUs for PPO updates",
+                3 => "Three GPUs for PPO updates",
+                _ => "Four GPUs for PPO updates",
             },
-            BattleMenuRow {
-                title: "Two GPUs for PPO updates",
-                status: "  [Distributed gradients; CUDA/ROCm GPUs 0 and 1]", unlocked: true,
+            status: match count {
+                1 => "  [One synchronized optimizer rank]",
+                2 => "  [Distributed gradients; CUDA/ROCm GPUs 0–1]",
+                3 => "  [Distributed gradients; CUDA/ROCm GPUs 0–2]",
+                _ => "  [Distributed gradients; CUDA/ROCm GPUs 0–3]",
             },
-        ];
+            unlocked: true,
+        });
         let mut selected = 0;
         let Some(choice) = select_library(&rows, &mut selected, false)? else {
             return Ok(());
         };
-        if choice == 1 { 2_u32 } else { 1_u32 }
+        (choice + 1) as u32
     } else { 1_u32 };
     let inference_device = if !use_hub {
         let inference_choices = ["cpu", "cuda:0", "cuda:1", "cuda:2", "cuda:3"];
