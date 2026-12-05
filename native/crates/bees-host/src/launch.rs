@@ -7149,9 +7149,13 @@ fn plan_campaign_casualty_refills<'a>(
                 });
             }
         }
-        let recorded_for_squad = recorded.iter().filter(|(id, _, slot)|
-            slot.saved_squad_id == destination && !authored_casualties.contains(id));
-        let mut recorded_for_squad = recorded_for_squad.peekable();
+        let recorded_start = recorded.partition_point(|(_, _, slot)|
+            slot.saved_squad_id < destination);
+        let recorded_end = recorded.partition_point(|(_, _, slot)|
+            slot.saved_squad_id <= destination);
+        let mut recorded_for_squad = recorded[recorded_start..recorded_end].iter()
+            .filter(|(id, _, _)| !authored_casualties.contains(id))
+            .peekable();
         if recorded_for_squad.peek().is_some() {
             let (anchor, anchor_offset) = scene.campaign_squad_anchor(&archetypes, index, side)
                 .map_err(|error| contextual("recorded casualty SavedSquad anchor", error))?;
