@@ -171,7 +171,8 @@ impl UnityInput {
             Self::Mouse(MouseButton::Left) => 323,
             Self::Mouse(MouseButton::Right) => 324,
             Self::Mouse(MouseButton::Middle) => 325,
-            Self::Mouse(_) => unreachable!("unsupported mouse buttons are never decoded"),
+            Self::Mouse(MouseButton::Button4) => 326,
+            Self::Mouse(MouseButton::Button5) => 327,
         }
     }
 }
@@ -179,7 +180,8 @@ impl UnityInput {
 fn unity_inputs_down(window: &Window) -> Vec<UnityInput> {
     let mut down = window.get_keys().into_iter()
         .map(UnityInput::Key).collect::<Vec<_>>();
-    down.extend([MouseButton::Left, MouseButton::Right, MouseButton::Middle]
+    down.extend([MouseButton::Left, MouseButton::Right, MouseButton::Middle,
+        MouseButton::Button4, MouseButton::Button5]
         .into_iter().filter(|&button| window.get_mouse_down(button))
         .map(UnityInput::Mouse));
     down
@@ -230,6 +232,8 @@ fn unity_key(code: u16) -> Option<UnityInput> {
         323 => UnityInput::Mouse(MouseButton::Left),
         324 => UnityInput::Mouse(MouseButton::Right),
         325 => UnityInput::Mouse(MouseButton::Middle),
+        326 => UnityInput::Mouse(MouseButton::Button4),
+        327 => UnityInput::Mouse(MouseButton::Button5),
         _ => return None,
     })
 }
