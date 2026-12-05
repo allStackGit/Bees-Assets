@@ -439,6 +439,26 @@ struct FollowingFriendly {
     guard_slot: Option<usize>,
 }
 
+fn checkpoint_members_match(
+    members: &[SquadFormationMember], expected_ids: &[i64], exact_order: bool,
+) -> bool {
+    if members.is_empty() || (exact_order && members.len() != expected_ids.len()) {
+        return false;
+    }
+    let mut seen = HashSet::with_capacity(members.len());
+    members.iter().enumerate().all(|(index, member)| {
+        if member.ship_id <= 0 || member.clearance < 0 ||
+            !member.offset_from_center.is_finite() || !seen.insert(member.ship_id) {
+            return false;
+        }
+        if exact_order {
+            expected_ids.get(index) == Some(&member.ship_id)
+        } else {
+            expected_ids.contains(&member.ship_id)
+        }
+    })
+}
+
 /// One canonical command's source state. Physics and cargo belong
 /// exclusively to CombatWorld, not to this timer/movement controller.
 struct ActiveNativeCommand {
@@ -727,11 +747,46 @@ impl ActiveCommandCheckpoint {
             self.bombing.as_ref().is_some_and(|run| run.enemy_owner() != target) ||
             self.charge.as_ref().is_some_and(|run| run.enemy_owner() != target)
         );
+        let malformed_patrol = self.patrol.as_ref().is_some_and(|route|
+            route.current >= route.corners.len() ||
+            route.corners.iter().any(|point| !point.is_finite()) ||
+            !route.formation.valid() ||
+            !checkpoint_members_match(&route.members, &self.member_ids, true)
+        );
+        let malformed_following = self.following.as_ref().is_some_and(|following|
+            !following.target.valid() || following.target.level_id != owner.level_id ||
+            following.side != squad.side ||
+            following.guard_slot.is_some_and(|slot| slot >= 4) ||
+            !following.formation.valid() ||
+            !checkpoint_members_match(&following.members, &self.member_ids, true)
+        );
+        let malformed_attack_members =
+            self.circle.as_ref().is_some_and(|run|
+                !checkpoint_members_match(&run.members, &self.member_ids, true)) ||
+            self.swipe.as_ref().is_some_and(|run|
+                !checkpoint_members_match(&run.members, &self.member_ids, true)) ||
+            self.in_and_out.as_ref().is_some_and(|run|
+                !checkpoint_members_match(&run.members, &self.member_ids, true)) ||
+            self.bombing.as_ref().is_some_and(|run|
+                !checkpoint_members_match(&run.members, &self.member_ids, true)) ||
+            self.charge.as_ref().is_some_and(|run|
+                !checkpoint_members_match(&run.members, &self.member_ids, true)) ||
+            self.aggressive.as_ref().is_some_and(|run|
+                !checkpoint_members_match(&run.members, &self.member_ids, false)) ||
+            self.mining.as_ref().is_some_and(|run|
+                !checkpoint_members_match(&run.members, &self.member_ids, false)) ||
+            self.scouting.as_ref().is_some_and(|run|
+                !checkpoint_members_match(&run.members, &self.member_ids, false)) ||
+            self.full_retreat.as_ref().is_some_and(|run|
+                !checkpoint_members_match(&run.members, &self.member_ids, false));
         // A restored command may retain historical dead ship identities,
         // but it cannot execute the controller for another command kind.
         if command_state_missing ||
             player_hold ||
             controller_target_mismatch ||
+            malformed_patrol ||
+            malformed_following ||
+            malformed_attack_members ||
             command_poll_required != self.command_poll.is_some() ||
             enemy_required != self.selected_enemy.is_some() ||
             (weapon_enemy_required &&
