@@ -281,6 +281,31 @@ class CompactObservationPool:
             result[name] = gather(row, column)
         return result
 
+    def copy_prefix_into(self, destination):
+        """Restore focal rows into an existing CPU value-inference matrix."""
+        if (self.device.type != "cpu" or destination.ndim != 2
+                or destination.dtype != np.float32 or destination.shape[1] != self.width
+                or len(destination) > len(self)):
+            raise ValueError("Invalid compact PPO focal destination.")
+        destination.fill(0)
+        full_blocks, tail = divmod(self.width, BLOCK)
+        source = self.values.detach().numpy()
+        for start in range(0, len(destination), CHUNK_ROWS):
+            stop = min(len(destination), start + CHUNK_ROWS)
+            lo, hi = int(self.offsets[start]), int(self.offsets[stop])
+            positions = self.positions[lo:hi]
+            rows = np.repeat(np.arange(stop-start, dtype=np.int64),
+                             np.diff(self.offsets[start:stop+1]))
+            values = source[lo:hi]
+            target = destination[start:stop]
+            if tail:
+                complete = positions < full_blocks
+                target[:, :full_blocks*BLOCK].reshape(len(target), full_blocks, BLOCK)[
+                    rows[complete], positions[complete]] = values[complete]
+                target[rows[~complete], full_blocks*BLOCK:] = values[~complete, :tail]
+            else:
+                target.reshape(len(target), full_blocks, BLOCK)[rows, positions] = values
+
     def materialize(self, device, *, non_blocking=False):
         counts = np.diff(self.offsets)
         flat_positions = (np.repeat(np.arange(len(self), dtype=np.int64), counts)
