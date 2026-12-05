@@ -1147,9 +1147,11 @@ def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=F
     )
     # Use the learner's inert sentinel convention, but form the buckets on
     # CPU before the two existing transfers. No per-family GPU padding or
-    # data-dependent device read is needed. Keep wholly absent families absent.
+    # data-dependent device read is needed. Use the same bounded minimum
+    # capacity for absent and lightly occupied families; a zero-presence
+    # sentinel contributes nothing to an inference-only encoder.
     graph_buckets = bool(graph_buckets and compact)
-    quantum = 4 if batch_size <= 16 else 8
+    quantum = max(8, batch_size*2)
     scope = {"graph_padded": True} if graph_buckets else {}
     arrays = []
     segments = []
@@ -1163,24 +1165,35 @@ def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=F
             return
         rows, slots = np.nonzero(presence > 0.0)
         active = rows.astype(np.int64, copy=False)*count+slots
-        # One or more trailing sentinels keep the graph layout invariant
-        # within each occupied-row bucket. CSR offsets exclude sentinels.
-        padding = quantum-len(active)%quantum if graph_buckets and len(active) else 0
+        # Round capacity geometrically, rather than generating a different
+        # graph for every four entities in each of six independent families.
+        # The parent has at most one entity per observation.
+        padding = 0
+        if graph_buckets:
+            minimum = batch_size+1 if name=="parent" else min(batch_size*count+1,quantum)
+            capacity = minimum
+            while capacity <= len(active):
+                capacity *= 2
+            capacity = min(capacity,batch_size*count+1)
+            padding = capacity-len(active)
         if padding:
             active = np.pad(active,(0,padding),constant_values=-1)
         arrays.append((name, active))
         scope[name] = {"batch_size":batch_size, "slot_count":count,
                        "single_occupied":bool(not graph_buckets and
                                               (len(rows)<2 or np.all(rows[1:]!=rows[:-1])))}
-        if _PACKED_ATTENTION_TRITON and name != "parent" and len(rows):
+        if _PACKED_ATTENTION_TRITON and name != "parent" and (len(rows) or graph_buckets):
             counts = np.bincount(rows,minlength=batch_size)
             offsets = np.empty(batch_size+1,dtype=np.int64)
             offsets[0] = 0
             np.cumsum(counts,out=offsets[1:])
             maximum = int(counts.max())
             if graph_buckets:
-                maximum = 1 << (maximum-1).bit_length()
-                scope[name]["attention_padding"] = quantum
+                # The CSR kernel selects its actual tile from end-start
+                # at runtime. Fix the upper bound to the capacity, not to
+                # whichever observation happened to have the most entities.
+                maximum = 1 << (min(count,len(active))-1).bit_length()
+                scope[name]["attention_padding"] = len(active)
             segments.append((name,offsets,maximum))
         if compact:
             selected = family[rows,slots]
@@ -1193,14 +1206,13 @@ def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=F
     if not np.isfinite(observed).all():
         yield
         return
-    if len(observed):
+    # Five observed weapon slots have a fixed small dense encoder. For
+    # graph inference, keep it dense to remove a second independent sparse
+    # shape dimension and avoid recapture as weapons enter/leave observation.
+    if len(observed) and not graph_buckets:
         active = np.flatnonzero(observed.reshape(-1)>0.0)
         if len(active)*2 <= observed.size:
             scope["entity_weapon_sets"] = {"input_rows":len(observed)}
-            if graph_buckets and len(active):
-                padding = quantum-len(active)%quantum
-                active = np.pad(active,(0,padding),constant_values=-1)
-                scope["entity_weapon_sets"]["active_padded"] = True
             arrays.append(("entity_weapon_sets",active))
     # Construct the complete layout before allocating device buffers, so a
     # graph replay can copy directly into the captured flat input addresses.
