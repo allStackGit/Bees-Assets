@@ -14822,6 +14822,21 @@ fn run_battle(
                     !ship.vitals.is_dead(),
                 _ => false,
             };
+            let deployed_factory_ids = template.entities.iter().chain(&source.entities)
+                .filter_map(|entity| match entity {
+                    NativeAuthoredEntity::Ship(ship)
+                        if ship.side == player_side &&
+                            ship.ship_type == bees_sim::combat_world::MINING_FACTORY_TYPE =>
+                            ship.fleet_ship_id.filter(|id|
+                                lost.is_none_or(|lost| !lost.contains(id))),
+                    _ => None,
+                }).collect::<HashSet<_>>();
+            let has_factory_reserve = mission.and_then(|owner| owner.owned_purchases)
+                .is_some_and(|purchases| purchases.iter().any(|ship|
+                    ship.ship_type == bees_sim::combat_world::MINING_FACTORY_TYPE &&
+                    lost.is_none_or(|lost| !lost.contains(&ship.fleet_ship_id)) &&
+                    !deployed_factory_ids.contains(&ship.fleet_ship_id)
+                ));
             let has_factory = template.entities.iter().any(&owned_factory) ||
                 source.entities.iter().any(&owned_factory) ||
                 mission.and_then(|owner| owner.owned_purchases)
@@ -14832,10 +14847,12 @@ fn run_battle(
                 Some(CampaignDialogueSpec::NeptunePressingForward { .. }) =>
                     Some(CampaignDialogueSpec::NeptunePressingForward {
                         player_side, has_factory,
+                        has_factory_reserve: Some(has_factory_reserve),
                     }),
                 Some(CampaignDialogueSpec::UranusOffensive { bumblebee_id, .. }) =>
                     Some(CampaignDialogueSpec::UranusOffensive {
                         player_side, bumblebee_id, has_factory,
+                        has_factory_reserve: Some(has_factory_reserve),
                     }),
                 other => other,
             };

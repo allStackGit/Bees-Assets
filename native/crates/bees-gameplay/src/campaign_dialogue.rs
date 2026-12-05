@@ -13,6 +13,18 @@ pub const TITANIA_II_CENTER: Vec2 = Vec2::new(-32.0, 55.0);
 
 fn is_false(value: &bool) -> bool { !value }
 
+fn factory_available(
+    authored_at_start: bool, reserve: Option<bool>, player_side: i32,
+    world: &CombatWorld,
+) -> bool {
+    let Some(has_reserve) = reserve else { return authored_at_start };
+    has_reserve || world.ships().iter().any(|ship|
+        ship.side == player_side &&
+        ship.ship_type == bees_sim::combat_world::MINING_FACTORY_TYPE &&
+        !ship.vitals.is_dead()
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum CampaignDialogueSpec {
@@ -41,9 +53,15 @@ pub enum CampaignDialogueSpec {
     /// player-side ship classes are present after career fleet restoration.
     /// Bits: Scout, Frigate, Gunship, Dreadnought.
     PlutoPushback { player_side: i32, speaker_mask: u8 },
-    /// Source Neptune 3 ending branches on persistent Factory ownership,
-    /// not the presence of a surviving Factory in the deployed roster.
-    NeptunePressingForward { player_side: i32, has_factory: bool },
+    /// Source Neptune 3 ending branches on Factory ownership after combat,
+    /// including owned reserves outside the deployed roster.
+    NeptunePressingForward {
+        player_side: i32, has_factory: bool,
+        /// Whether an owned Factory is held in reserve outside this battle.
+        /// None preserves the source-ownership snapshot for older run files.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        has_factory_reserve: Option<bool>,
+    },
     /// Source Neptune I awards five unassigned Factory fleet hulls on a
     /// real military victory; the native career ledger owns those grants.
     NeptuneSeizeMeans { player_side: i32 },
@@ -71,7 +89,11 @@ pub enum CampaignDialogueSpec {
     },
     /// Uranus I source encounter: only the named Bumblebee can trigger
     /// discovery, damage warning and follow-up casualty dialogue.
-    UranusOffensive { player_side: i32, bumblebee_id: i64, has_factory: bool },
+    UranusOffensive {
+        player_side: i32, bumblebee_id: i64, has_factory: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        has_factory_reserve: Option<bool>,
+    },
 }
 
 impl CampaignDialogueSpec {
@@ -266,7 +288,11 @@ enum DialogueMode {
     Minesweeper { tracked_tank: Option<i64> },
     Beenoculars { under_heavy_fire: bool, next_milestone: usize },
     PlutoPushback { speaker_mask: u8 },
-    NeptunePressingForward { has_factory: bool },
+    NeptunePressingForward {
+        has_factory: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        has_factory_reserve: Option<bool>,
+    },
     NeptuneSeizeMeans,
     NeptuneProduction {
         waves_reported: u32,
@@ -292,6 +318,8 @@ enum DialogueMode {
     },
     UranusOffensive {
         bumblebee_id: i64, has_factory: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        has_factory_reserve: Option<bool>,
         discovered: bool, hit_seen: bool, hit_reported: bool, destroyed_reported: bool,
     },
 }
@@ -401,8 +429,10 @@ impl CampaignDialogue {
                 DialogueMode::PlutoPushback { speaker_mask },
                 CampaignCue::PlutoPushbackBriefing { speaker_mask },
             ),
-            CampaignDialogueSpec::NeptunePressingForward { has_factory, .. } => (
-                DialogueMode::NeptunePressingForward { has_factory },
+            CampaignDialogueSpec::NeptunePressingForward {
+                has_factory, has_factory_reserve, ..
+            } => (
+                DialogueMode::NeptunePressingForward { has_factory, has_factory_reserve },
                 CampaignCue::NeptunePressingForwardBriefing,
             ),
             CampaignDialogueSpec::NeptuneSeizeMeans { .. } => (
@@ -443,10 +473,10 @@ impl CampaignDialogue {
                 CampaignCue::UranusDefensiveBriefing,
             ),
             CampaignDialogueSpec::UranusOffensive {
-                bumblebee_id, has_factory, ..
+                bumblebee_id, has_factory, has_factory_reserve, ..
             } => (
                 DialogueMode::UranusOffensive {
-                    bumblebee_id, has_factory, discovered: false,
+                    bumblebee_id, has_factory, has_factory_reserve, discovered: false,
                     hit_seen: false, hit_reported: false, destroyed_reported: false,
                 },
                 CampaignCue::UranusOffensiveBriefing,
@@ -498,7 +528,7 @@ impl CampaignDialogue {
         &self, checkpoint: CampaignDialogueCheckpoint,
     ) -> Result<Self, CampaignDialogueRestoreError> {
         let CampaignDialogueCheckpoint {
-            schema_version, player_side, mode, cue, sequence,
+            schema_version, player_side, mut mode, cue, sequence,
         } = checkpoint;
         if schema_version != 1 {
             return Err(CampaignDialogueRestoreError::InvalidVersion);
@@ -523,9 +553,12 @@ impl CampaignDialogue {
             (DialogueMode::PlutoPushback { speaker_mask: saved },
                 DialogueMode::PlutoPushback { speaker_mask: authored }) =>
                 saved == authored,
-            (DialogueMode::NeptunePressingForward { has_factory: saved },
-                DialogueMode::NeptunePressingForward { has_factory: authored }) =>
-                saved == authored,
+            (DialogueMode::NeptunePressingForward {
+                has_factory: saved, has_factory_reserve: saved_reserve,
+            }, DialogueMode::NeptunePressingForward {
+                has_factory: authored, has_factory_reserve: authored_reserve,
+            }) => saved == authored &&
+                (saved_reserve.is_none() || saved_reserve == authored_reserve),
             (DialogueMode::NeptuneSeizeMeans, DialogueMode::NeptuneSeizeMeans) =>
                 true,
             (DialogueMode::NeptuneProduction { .. },
@@ -546,14 +579,28 @@ impl CampaignDialogue {
                 has_cruiser: new_cruiser, met_scientists: new_scientists, ..
             }) => old_cruiser == new_cruiser && old_scientists == new_scientists,
             (DialogueMode::UranusOffensive {
-                bumblebee_id: saved, has_factory: old, ..
+                bumblebee_id: saved, has_factory: old,
+                has_factory_reserve: old_reserve, ..
             }, DialogueMode::UranusOffensive {
-                bumblebee_id: authored, has_factory: new, ..
-            }) => saved == authored && old == new,
+                bumblebee_id: authored, has_factory: new,
+                has_factory_reserve: new_reserve, ..
+            }) => saved == authored && old == new &&
+                (old_reserve.is_none() || old_reserve == new_reserve),
             _ => false,
         };
         if player_side != self.player_side || !same_authored_story {
             return Err(CampaignDialogueRestoreError::WrongStory);
+        }
+        // Older live checkpoints stored only the pre-battle Factory flag.
+        // Upgrade them from the exact career projection already used to
+        // validate this restored mission, so a later ending sees casualties.
+        match (&mut mode, &self.mode) {
+            (DialogueMode::NeptunePressingForward { has_factory_reserve: saved, .. },
+                DialogueMode::NeptunePressingForward { has_factory_reserve: Some(current), .. })
+            | (DialogueMode::UranusOffensive { has_factory_reserve: saved, .. },
+                DialogueMode::UranusOffensive { has_factory_reserve: Some(current), .. })
+                if saved.is_none() => *saved = Some(*current),
+            _ => {},
         }
         if matches!(mode, DialogueMode::PlutoAnomaly {
             scout_withdrawal_arrived: true, ..
@@ -748,9 +795,15 @@ impl CampaignDialogue {
                 CampaignCue::NeptunePressingForwardBriefing) => sequence == 0,
             (DialogueMode::NeptunePressingForward { .. },
                 CampaignCue::NeptunePressingForwardVictory) => sequence == 1,
-            (DialogueMode::NeptunePressingForward { has_factory: authored },
+            (DialogueMode::NeptunePressingForward {
+                has_factory: authored, has_factory_reserve,
+            },
                 CampaignCue::NeptunePressingForwardDefeat { has_factory }) =>
-                sequence == 1 && *authored == has_factory,
+                sequence == 1 && match has_factory_reserve {
+                    Some(true) => has_factory,
+                    Some(false) => true,
+                    None => *authored == has_factory,
+                },
             (DialogueMode::PlutoEvacuation {
                 speaker_mask: authored,
                 splitter_reported: false, yellow_jacket_contact_reported: false,
@@ -796,9 +849,13 @@ impl CampaignDialogue {
                 CampaignCue::UranusOffensiveBumblebeeDestroyed) =>
                 sequence == 2 + u32::from(*hit_reported),
             (DialogueMode::UranusOffensive { discovered, hit_reported,
-                destroyed_reported, has_factory: original, .. },
+                destroyed_reported, has_factory: original, has_factory_reserve, .. },
                 CampaignCue::UranusOffensiveEnding { has_factory, .. }) =>
-                *original == has_factory && sequence ==
+                match has_factory_reserve {
+                    Some(true) => has_factory,
+                    Some(false) => true,
+                    None => *original == has_factory,
+                } && sequence ==
                     1 + u32::from(*discovered) + u32::from(*hit_reported) +
                         u32::from(*destroyed_reported),
             (DialogueMode::UranusDefensive {
@@ -1082,11 +1139,20 @@ impl CampaignDialogue {
                 CampaignCue::NeptuneSeizeDefeat,
             (DialogueMode::NeptunePressingForward { .. }, true) =>
                 CampaignCue::NeptunePressingForwardVictory,
-            (DialogueMode::NeptunePressingForward { has_factory }, false) =>
-                CampaignCue::NeptunePressingForwardDefeat { has_factory: *has_factory },
-            (DialogueMode::UranusOffensive { has_factory, .. }, player_victory) =>
+            (DialogueMode::NeptunePressingForward {
+                has_factory, has_factory_reserve,
+            }, false) =>
+                CampaignCue::NeptunePressingForwardDefeat {
+                    has_factory: factory_available(*has_factory, *has_factory_reserve,
+                        self.player_side, world),
+                },
+            (DialogueMode::UranusOffensive {
+                has_factory, has_factory_reserve, ..
+            }, player_victory) =>
                 CampaignCue::UranusOffensiveEnding {
-                    has_factory: *has_factory, player_victory,
+                    has_factory: factory_available(*has_factory, *has_factory_reserve,
+                        self.player_side, world),
+                    player_victory,
                 },
             (DialogueMode::UranusDefensive { .. }, player_victory) =>
                 CampaignCue::UranusDefensiveEnding {
