@@ -7123,6 +7123,8 @@ fn plan_campaign_casualty_refills<'a>(
     let occupied = hulls.values().filter(|ship| {
         !ship.vitals.is_dead() && ship.fleet_ship_id.is_none_or(|id| !dead.contains(&id))
     }).map(|ship| ship.motion.position).collect::<Vec<_>>();
+    let mut occupied = occupied;
+    occupied.sort_unstable_by(|left, right| left.x.total_cmp(&right.x));
     let mut recorded = progress.recorded_casualty_slots(side).collect::<Vec<_>>();
     recorded.sort_unstable_by_key(|&(id, _, slot)| (slot.saved_squad_id, id));
     let mut slots = Vec::new();
@@ -7170,8 +7172,14 @@ fn plan_campaign_casualty_refills<'a>(
             }
         }
     }
-    slots.retain(|slot| !occupied.iter().any(|&position|
-        (position - slot.position).length_squared() < 0.01));
+    slots.retain(|slot| {
+        let low_x = slot.position.x - 0.101;
+        let high_x = slot.position.x + 0.101;
+        let start = occupied.partition_point(|position| position.x < low_x);
+        !occupied[start..].iter()
+            .take_while(|position| position.x <= high_x)
+            .any(|position| (*position - slot.position).length_squared() < 0.01)
+    });
     if slots.is_empty() { return Ok(CampaignRefillPlan::default()); }
     let automatic_destinations = if replacements.iter().any(|&(_, _, squad)| squad.is_none()) {
         authored_menu_fleet(catalog, root, progress).destinations.into_iter()
