@@ -688,7 +688,10 @@ class WanActorBroker:
                 decoder_reserved = False
                 try:
                     if parsed.path == "/trajectories":
-                        rejection = broker.upload_admission_failure()
+                        incoming_steps = int(self.headers.get("X-Bees-Trajectory-Steps", "0"))
+                        if not 0 <= incoming_steps <= 100000000:
+                            raise ValueError("Invalid incoming experience count.")
+                        rejection = broker.upload_admission_failure(incoming_steps)
                         if rejection is not None:
                             broker.observe_upload_rejection(rejection)
                             self._error(429, "backpressure", f"Broker upload admission: {rejection}.", close=True)
@@ -704,7 +707,7 @@ class WanActorBroker:
                         # Recheck before decompression, including after waiting
                         # for a decoder, so stale congestion never expands a
                         # large batch merely to reject it.
-                        rejection = broker.upload_admission_failure()
+                        rejection = broker.upload_admission_failure(incoming_steps)
                         if rejection is not None:
                             broker.observe_upload_rejection(rejection)
                             self._error(429, "backpressure", f"Broker upload admission: {rejection}.")
@@ -714,7 +717,7 @@ class WanActorBroker:
                             broker.observe_upload_decoder_wait()
                             broker._upload_decode_slots.acquire()
                             decoder_reserved = True
-                        rejection = broker.upload_admission_failure()
+                        rejection = broker.upload_admission_failure(incoming_steps)
                         if rejection is not None:
                             broker.observe_upload_rejection(rejection)
                             self._error(429, "backpressure", f"Broker upload admission: {rejection}.")
