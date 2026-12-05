@@ -13460,7 +13460,7 @@ fn publish_fish_tank_unlock(path: &Path) -> io::Result<()> {
         .write(true).open(&temporary)?;
     file.write_all(FISH_TANK_UNLOCK_MARKER)?;
     file.sync_all()?;
-    fs::rename(&temporary, path)?;
+    bees_host::checkpoint_file::replace_file_atomically(&temporary, path)?;
     #[cfg(unix)]
     fs::File::open(parent)?.sync_all()?;
     Ok(())

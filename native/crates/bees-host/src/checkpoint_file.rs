@@ -438,7 +438,7 @@ fn persist_atomic(
             .map_err(|error| error.into_error())?;
         file.sync_all()?;
         drop(file);
-        replace_file(&temp_path, path)?;
+        replace_file_atomically(&temp_path, path)?;
         renamed = true;
         #[cfg(unix)]
         File::open(parent)?.sync_all()?;
@@ -451,12 +451,12 @@ fn persist_atomic(
 }
 
 #[cfg(not(windows))]
-fn replace_file(source: &Path, target: &Path) -> io::Result<()> {
+pub fn replace_file_atomically(source: &Path, target: &Path) -> io::Result<()> {
     fs::rename(source, target)
 }
 
 #[cfg(windows)]
-fn replace_file(source: &Path, target: &Path) -> io::Result<()> {
+pub fn replace_file_atomically(source: &Path, target: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
 
     let source: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();

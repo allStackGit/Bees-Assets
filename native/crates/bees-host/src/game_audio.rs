@@ -413,7 +413,7 @@ impl NativeGameAudio {
         }).map_err(io::Error::other)?;
         // A tiny write only on user interaction, never from the combat tick.
         // An exclusive temporary file avoids following an existing symlink;
-        // rename publishes a complete JSON record on both Windows and Linux.
+        // Atomic replacement publishes a complete JSON record on both Windows and Linux.
         for attempt in 0..8 {
             let temporary = path.with_extension(format!(
                 "tmp-{}-{attempt}", std::process::id()
@@ -427,7 +427,7 @@ impl NativeGameAudio {
             };
             let saved = file.write_all(&payload)
                 .and_then(|_| file.sync_all())
-                .and_then(|_| fs::rename(&temporary, path));
+                .and_then(|_| crate::checkpoint_file::replace_file_atomically(&temporary, path));
             if saved.is_err() {
                 let _ = fs::remove_file(&temporary);
             }

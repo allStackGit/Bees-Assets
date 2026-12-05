@@ -4254,7 +4254,7 @@ fn persist_remote_session(
     }))?;
     file.sync_all()?;
     drop(file);
-    fs::rename(&temporary, path)?;
+    crate::checkpoint_file::replace_file_atomically(&temporary, path)?;
     #[cfg(unix)]
     fs::File::open(parent)?.sync_all()?;
     Ok(())
