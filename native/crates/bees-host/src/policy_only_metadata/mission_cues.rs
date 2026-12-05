@@ -35,14 +35,17 @@ pub enum NativeMissionCue {
     MinesweeperVictory,
     MinesweeperDefeat,
     BeenocularsBriefing,
+    BeenocularsBriefingFireStatus { under_heavy_fire: bool },
     BeenocularsVictory,
     BeenocularsDefeat,
     PlutoPushbackBriefing,
+    PlutoPushbackBriefingSpeakerMask { speaker_mask: u8 },
     PlutoPushbackVictory,
     PlutoPushbackDefeat,
     NeptunePressingForwardBriefing,
     NeptunePressingForwardVictory,
     NeptunePressingForwardDefeat,
+    NeptunePressingForwardDefeatFactoryStatus { has_factory: bool },
     NeptuneSeizeBriefing,
     NeptuneSeizeVictory,
     NeptuneSeizeDefeat,
@@ -54,9 +57,15 @@ pub enum NativeMissionCue {
         player_victory: bool,
     },
     PlutoEvacuationBriefing,
+    PlutoEvacuationBriefingSpeakerMask { speaker_mask: u8 },
     PlutoEvacuationSplitterShot,
     PlutoEvacuationYellowJacketHit,
     PlutoEvacuationComplete,
+    PlutoEvacuationCompleteOutcome {
+        personnel_saved: u32,
+        shield_health: i32,
+        shield_max: i32,
+    },
     UranusNewThreatBriefing,
     UranusNewThreatEndingOutcome {
         barges_survived: bool,
@@ -65,7 +74,9 @@ pub enum NativeMissionCue {
     /// The actual wave arrival, not a guessed elapsed-time trigger.
     /// Its selected narrative line remains unrelated to order scheduling.
     NeptuneProductionWave { number: u32 },
+    NeptuneProductionWaveLine { number: u32, line: u8 },
     UranusDefensiveWave { number: u8 },
+    UranusDefensiveWaveLine { number: u8, line: u8 },
     UranusBumblebeeSpotted,
     UranusBumblebeeHit,
     UranusBumblebeeDestroyed,
@@ -104,8 +115,14 @@ impl NativeMissionCue {
         match (self, cue) {
             (Self::NeptuneProductionWave { number: expected },
                 CampaignCue::NeptuneProductionWave { number, .. }) => expected == number,
+            (Self::NeptuneProductionWaveLine { number: expected_number, line: expected_line },
+                CampaignCue::NeptuneProductionWave { number, line }) =>
+                    expected_number == number && expected_line == line,
             (Self::UranusDefensiveWave { number: expected },
                 CampaignCue::UranusDefensiveWave { number, .. }) => expected == number,
+            (Self::UranusDefensiveWaveLine { number: expected_number, line: expected_line },
+                CampaignCue::UranusDefensiveWave { number, line }) =>
+                    expected_number == number && expected_line == line,
             (Self::FireTankSpottedObject { object_id: expected },
                 CampaignCue::FireTankSpotted { object_id }) => expected == object_id,
             (Self::FireTankDestroyedObject { object_id: expected },
@@ -138,6 +155,26 @@ impl NativeMissionCue {
                 has_factory, player_victory,
             }) => expected_factory == has_factory &&
                 expected_victory == player_victory,
+            (Self::BeenocularsBriefingFireStatus { under_heavy_fire: expected },
+                CampaignCue::BeenocularsBriefing { under_heavy_fire }) =>
+                    expected == under_heavy_fire,
+            (Self::PlutoPushbackBriefingSpeakerMask { speaker_mask: expected },
+                CampaignCue::PlutoPushbackBriefing { speaker_mask }) =>
+                    expected == speaker_mask,
+            (Self::NeptunePressingForwardDefeatFactoryStatus { has_factory: expected },
+                CampaignCue::NeptunePressingForwardDefeat { has_factory }) =>
+                    expected == has_factory,
+            (Self::PlutoEvacuationBriefingSpeakerMask { speaker_mask: expected },
+                CampaignCue::PlutoEvacuationBriefing { speaker_mask }) =>
+                    expected == speaker_mask,
+            (Self::PlutoEvacuationCompleteOutcome {
+                personnel_saved: expected_personnel,
+                shield_health: expected_health,
+                shield_max: expected_max,
+            }, CampaignCue::PlutoEvacuationComplete {
+                personnel_saved, shield_health, shield_max,
+            }) => expected_personnel == personnel_saved &&
+                expected_health == shield_health && expected_max == shield_max,
             pair => matches!(pair,
             (Self::PlutoAnomalyBriefing, CampaignCue::PlutoAnomalyBriefing) |
             (Self::PlutoHoneybeeSpotted,
@@ -228,12 +265,14 @@ impl NativeMissionCue {
                 matches!(self, Self::NeptuneProductionBriefing |
                     Self::NeptuneProductionRetreatOpened | Self::NeptuneProductionEnding |
                     Self::NeptuneProductionEndingOutcome { .. }) ||
-                matches!(self, Self::NeptuneProductionWave { number } if number > 0),
+                matches!(self, Self::NeptuneProductionWave { number } |
+                    Self::NeptuneProductionWaveLine { number, .. } if number > 0),
             Some(CampaignDialogueSpec::UranusDefensive { .. }) =>
                 matches!(self, Self::UranusDefensiveBriefing |
                     Self::UranusDefensiveRetreatOpened | Self::UranusDefensiveEnding |
                     Self::UranusDefensiveEndingOutcome { .. }) ||
-                matches!(self, Self::UranusDefensiveWave { number } if (1..=6).contains(&number)),
+                matches!(self, Self::UranusDefensiveWave { number } |
+                    Self::UranusDefensiveWaveLine { number, .. } if (1..=6).contains(&number)),
             Some(CampaignDialogueSpec::UranusOffensive { .. }) =>
                 matches!(self, Self::UranusBumblebeeSpotted |
                     Self::UranusBumblebeeHit | Self::UranusBumblebeeDestroyed |
@@ -247,7 +286,8 @@ impl NativeMissionCue {
                     Self::FireTankSpottedObject { object_id } |
                     Self::FireTankDestroyedObject { object_id } if object_id > 0),
             Some(CampaignDialogueSpec::TitaniaBeenoculars { .. }) =>
-                matches!(self, Self::BeenocularsBriefing | Self::UploadTen |
+                matches!(self, Self::BeenocularsBriefing |
+                    Self::BeenocularsBriefingFireStatus { .. } | Self::UploadTen |
                     Self::UploadTwentyFour | Self::UploadFifty |
                     Self::UploadSeventyFive | Self::UploadNinety |
                     Self::BeenocularsVictory | Self::BeenocularsDefeat),
@@ -258,6 +298,7 @@ impl NativeMissionCue {
                     Self::UranusNewThreatEndingOutcome { .. }),
             Some(CampaignDialogueSpec::PlutoPushback { .. }) =>
                 matches!(self, Self::PlutoPushbackBriefing |
+                    Self::PlutoPushbackBriefingSpeakerMask { .. } |
                     Self::PlutoPushbackVictory | Self::PlutoPushbackDefeat),
             Some(CampaignDialogueSpec::NeptuneSeizeMeans { .. }) =>
                 matches!(self, Self::NeptuneSeizeBriefing |
@@ -265,12 +306,15 @@ impl NativeMissionCue {
             Some(CampaignDialogueSpec::NeptunePressingForward { .. }) =>
                 matches!(self, Self::NeptunePressingForwardBriefing |
                     Self::NeptunePressingForwardVictory |
-                    Self::NeptunePressingForwardDefeat),
+                    Self::NeptunePressingForwardDefeat |
+                    Self::NeptunePressingForwardDefeatFactoryStatus { .. }),
             Some(CampaignDialogueSpec::PlutoEvacuation { .. }) =>
                 matches!(self, Self::PlutoEvacuationBriefing |
+                    Self::PlutoEvacuationBriefingSpeakerMask { .. } |
                     Self::PlutoEvacuationSplitterShot |
                     Self::PlutoEvacuationYellowJacketHit |
-                    Self::PlutoEvacuationComplete),
+                    Self::PlutoEvacuationComplete |
+                    Self::PlutoEvacuationCompleteOutcome { .. }),
             None => false,
         }
     }
