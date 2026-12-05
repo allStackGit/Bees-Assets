@@ -343,6 +343,12 @@ class IsolatedElasticWanBroker:
         max_policy_lag: int,
     ) -> None:
         self.max_policy_lag = int(max_policy_lag)
+        from bees_wan_transport import supports_full_team_returns
+        # Only the prepared full-team POCA contract can consume immutable
+        # sparse rows directly. All other trainers retain stock ndarrays.
+        self._compact_learner_rows = bool(threaded_mode and run_options.behaviors
+            and all(supports_full_team_returns(settings)
+                    for settings in run_options.behaviors.values()))
         self._worker_diagnostics = bool(options.worker_diagnostics)
         self._drain_metrics = {
             "started": time.perf_counter(), "calls": 0, "batches": 0,
@@ -448,7 +454,8 @@ class IsolatedElasticWanBroker:
                 try:
                     if is_worker_payload:
                         from bees_wan_transport import decode_trajectory_frame
-                        decoded = decode_trajectory_frame(fragment, own_buffers=True)
+                        decoded = decode_trajectory_frame(
+                            fragment, own_buffers=True, preserve_compact=self._compact_learner_rows)
                     else:
                         decoded = pickle.loads(fragment)
                 finally:
