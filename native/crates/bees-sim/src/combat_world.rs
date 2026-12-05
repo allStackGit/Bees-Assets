@@ -119,7 +119,9 @@ use self::shot_outcomes::{
 pub use self::scout::{NativeBeaconTargetSource, ScoutBeaconSpec, ScoutBeaconStatus, SCOUT_TYPE};
 use self::scout::PolicyScoutRuntime;
 use self::policy::{PolicyShipRuntime, PolicyShipSpecial};
-pub use self::policy::{PolicyActionCapabilities, PolicySpecialObservations};
+pub use self::policy::{
+    PolicyActionCapabilities, PolicyObservationState, PolicySpecialObservations,
+};
 pub use self::policy::WARP_GATE_TYPE;
 pub use self::healing::BEEHIVE_TYPE;
 use self::weapons::{PendingTurretShot, ShipWeapons};

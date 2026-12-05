@@ -39,6 +39,14 @@ pub struct PolicyActionCapabilities {
     pub warp_possible: bool,
 }
 
+/// Per-agent observation state projected from one registered policy
+/// controller at a decision boundary.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PolicyObservationState {
+    pub capabilities: PolicyActionCapabilities,
+    pub special: PolicySpecialObservations,
+}
+
 impl PolicySpecialObservations {
     const NONE: Self = Self {
         has_special: false, ready: false,
@@ -123,16 +131,20 @@ impl CombatWorld {
         self.policy_ship_runtime.len()
     }
 
-    /// Source CanUseMiningAction/CanUseHealingAction/CanUseWarpAction
-    /// eligibility for one bound policy ship. None means unbound.
-    pub fn policy_action_capabilities(
+    /// Combine special state and action eligibility from the same policy
+    /// registration. Hot observation paths should use this projection
+    /// instead of independently looking up the controller for each group.
+    pub fn policy_observation_state(
         &self, ship_id: i64,
-    ) -> Option<PolicyActionCapabilities> {
+    ) -> Option<PolicyObservationState> {
         let runtime = self.policy_ship_runtime.get(&ship_id)?;
-        Some(PolicyActionCapabilities {
-            mining_possible: runtime.mining.is_some(),
-            healing_possible: runtime.healing.is_some(),
-            warp_possible: runtime.warp_enabled,
+        Some(PolicyObservationState {
+            capabilities: PolicyActionCapabilities {
+                mining_possible: runtime.mining.is_some(),
+                healing_possible: runtime.healing.is_some(),
+                warp_possible: runtime.warp_enabled,
+            },
+            special: self.policy_special_observations_for(ship_id, runtime)?,
         })
     }
 
@@ -238,6 +250,12 @@ impl CombatWorld {
         &self, ship_id: i64,
     ) -> Option<PolicySpecialObservations> {
         let runtime = self.policy_ship_runtime.get(&ship_id)?;
+        self.policy_special_observations_for(ship_id, runtime)
+    }
+
+    fn policy_special_observations_for(
+        &self, ship_id: i64, runtime: &PolicyShipRuntime,
+    ) -> Option<PolicySpecialObservations> {
         let result = match runtime.special {
             None => PolicySpecialObservations::NONE,
             Some(PolicyShipSpecial::Striker(striker)) =>

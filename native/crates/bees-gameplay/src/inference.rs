@@ -434,10 +434,10 @@ impl NativeLevelInferenceBatch {
             .ok_or(NativeInferenceError::SnapshotStateMismatch)?;
         let counts = live_ship_counts(combat, ship.side)
             .map_err(|_| NativeInferenceError::SnapshotStateMismatch)?;
-        let special = combat.policy_special_observations(ship_id)
+        let policy_state = combat.policy_observation_state(ship_id)
             .ok_or(NativeInferenceError::SnapshotStateMismatch)?;
-        let capabilities = combat.policy_action_capabilities(ship_id)
-            .ok_or(NativeInferenceError::SnapshotStateMismatch)?;
+        let special = policy_state.special;
+        let capabilities = policy_state.capabilities;
         let obs = snapshot.ship;
         if !body.active || ship.vitals.is_dead() ||
             obs.ship_type != ship.ship_type ||

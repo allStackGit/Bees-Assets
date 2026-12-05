@@ -291,15 +291,13 @@ pub fn capability_source_from_world(
     world: &CombatWorld, entity_id: i64,
     mut capability: CapabilitySource,
 ) -> CapabilitySource {
-    if let Some(native) = world.policy_action_capabilities(entity_id) {
-        capability.mining_possible = native.mining_possible;
-        capability.healing_possible = native.healing_possible;
-        capability.warp_possible = native.warp_possible;
-    }
-    if let Some(special) = world.policy_special_observations(entity_id) {
-        capability.special_resource_fraction = special.resource_fraction;
-        capability.special_cooldown_fraction = special.cooldown_fraction;
-        capability.special_phase = special.phase;
+    if let Some(native) = world.policy_observation_state(entity_id) {
+        capability.mining_possible = native.capabilities.mining_possible;
+        capability.healing_possible = native.capabilities.healing_possible;
+        capability.warp_possible = native.capabilities.warp_possible;
+        capability.special_resource_fraction = native.special.resource_fraction;
+        capability.special_cooldown_fraction = native.special.cooldown_fraction;
+        capability.special_phase = native.special.phase;
     }
     capability
 }
