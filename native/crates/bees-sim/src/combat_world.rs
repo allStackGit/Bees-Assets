@@ -536,6 +536,22 @@ pub struct CombatProjectile {
 }
 
 impl CombatProjectile {
+    /// Restore an authored PowerShot's contact set before it enters the
+    /// world. Reusing the source hits prevents a penetrating shot from
+    /// damaging the same ship twice after scene import.
+    pub fn restore_power_shot_contacts(
+        &mut self,
+        ship_ids: &[i64],
+    ) -> Result<(), CombatWorldError> {
+        let ImpactBehavior::Penetrating(piercing) = &mut self.behavior else {
+            return Err(CombatWorldError::InvalidRecoveryCheckpoint);
+        };
+        if self.projectile_type != 4 || !piercing.restore_contacts(ship_ids) {
+            return Err(CombatWorldError::InvalidRecoveryCheckpoint);
+        }
+        Ok(())
+    }
+
     /// Only a visible fuse inherits a live target's presentation pose.
     pub fn display_bomb_attachment(&self) -> Option<(i64, Vec2, Option<f32>)> {
         let ImpactBehavior::StrikerBomb(fuse) = &self.behavior else { return None };

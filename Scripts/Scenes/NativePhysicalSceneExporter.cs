@@ -421,6 +421,7 @@ internal static class NativePhysicalSceneExporter
         public long shooter_id, target_id, root_shot_id, command_outcome_id;
         public int shooter_side;
         public List<long> ignored_ship_ids = new List<long>();
+        public List<long> hit_ship_ids = new List<long>();
     }
 
     [Serializable]
@@ -1020,8 +1021,9 @@ internal static class NativePhysicalSceneExporter
             if (projectile == null || projectile.IsDead) continue;
             int projectileType = (int)projectile.Type;
             if (!(projectileType == 1 || projectileType == 2 ||
-                  projectileType == 3 || projectileType == 6 ||
-                  projectileType == 7 || projectileType == 10 ||
+                  projectileType == 3 || projectileType == 4 ||
+                  projectileType == 6 || projectileType == 7 ||
+                  projectileType == 9 || projectileType == 10 ||
                   projectileType == 11) || !projectile.HasBody ||
                 !projectile.HasCollider || projectile.RlTrackShot ||
                 projectile.CommandOutcomeId != 0 || projectile.Shooter == null ||
@@ -1065,6 +1067,8 @@ internal static class NativePhysicalSceneExporter
             };
             foreach (Ship ignored in projectile.ShipsToIgnore)
                 if (ignored != null) captured.ignored_ship_ids.Add(ignored.Id);
+            if (projectile is PowerShot powerShot)
+                powerShot.CopyHitShipIdsTo(captured.hit_ship_ids);
             snapshot.projectiles.Add(captured);
         }
 

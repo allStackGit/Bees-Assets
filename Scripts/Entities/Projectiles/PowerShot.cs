@@ -15,6 +15,14 @@ namespace Assets.Scripts.Entities.Projectiles
             _shipsHit.Clear();
         }
 
+        public void CopyHitShipIdsTo(List<long> destination)
+        {
+            foreach (Ship ship in _shipsHit)
+            {
+                if (ship != null) destination.Add(ship.Id);
+            }
+        }
+
         public override void ContactTarget(Ship target)
         {
             if (_shipsHit.Contains(target))

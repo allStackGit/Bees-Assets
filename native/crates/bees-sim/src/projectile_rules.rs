@@ -49,6 +49,18 @@ impl PiercingShot {
         self.remaining_power
     }
 
+    /// Restore the source PowerShot's already-contacted ships. The scene
+    /// importer supplies this only at initial construction; normal combat
+    /// continues to update the set through contact_ship.
+    pub fn restore_contacts(&mut self, contacts: &[i64]) -> bool {
+        let mut restored = HashSet::with_capacity(contacts.len());
+        if contacts.iter().any(|&ship| ship <= 0 || !restored.insert(ship)) {
+            return false;
+        }
+        self.ships_hit = restored;
+        true
+    }
+
     /// Returns None if this ship was already contacted by this projectile.
     /// The caller is responsible for invoking the full gameplay damage/TSV
     /// machinery exactly once when a new contact is accepted.

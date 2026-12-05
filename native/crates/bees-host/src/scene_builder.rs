@@ -266,8 +266,8 @@ pub struct NativeAuthoredLevel<M, A> {
     /// neural controllers. Mutually exclusive with lethal contact.
     pub constrain_map_borders: bool,
     pub entities: Vec<NativeAuthoredEntity>,
-    /// Active direct shots captured from an initial Unity physical scene.
-    /// Other projectile lifecycles require additional source-owned state.
+    /// Active basic, PowerShot and SplitterShot states captured from an
+    /// initial Unity physical scene. Other lifecycles need more source state.
     pub initial_projectiles: Vec<NativeAuthoredProjectile>,
     pub squads: Vec<NativeAuthoredSquad>,
     /// Exact scenario count, not a population estimate.
@@ -304,6 +304,7 @@ pub struct NativeAuthoredProjectile {
     pub rotation_degrees: f32,
     pub target_id: Option<i64>,
     pub ignored_ship_ids: Vec<i64>,
+    pub piercing_hit_ship_ids: Vec<i64>,
 }
 
 #[derive(Debug)]
@@ -477,6 +478,11 @@ impl NativeSceneAssets {
                         asset.explosion_events.clone(), asset.split_count,
                     ).map_err(NativeSceneBuildError::Combat)?;
                     metadata.ignored_ships.extend(projectile.ignored_ship_ids);
+                    if projectile.projectile_type == 4 {
+                        metadata.restore_power_shot_contacts(
+                            &projectile.piercing_hit_ship_ids,
+                        ).map_err(NativeSceneBuildError::Combat)?;
+                    }
                     let body = asset.spawn_physics_body(
                         projectile.entity_id, projectile.motion,
                         projectile.rotation_degrees,

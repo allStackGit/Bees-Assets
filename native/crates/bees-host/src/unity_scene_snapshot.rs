@@ -775,6 +775,7 @@ struct UnityProjectile {
     root_shot_id: i64,
     command_outcome_id: i64,
     ignored_ship_ids: Vec<i64>,
+    hit_ship_ids: Vec<i64>,
 }
 
 #[derive(Deserialize)]
@@ -6728,11 +6729,12 @@ impl NativePhysicalScene {
         let mut initial_projectiles = Vec::with_capacity(raw.projectiles.len());
         for projectile in raw.projectiles {
             let id = projectile.entity_id;
-            let direct_shot = matches!(projectile.projectile_type, 1 | 2 | 3 | 6 | 7 | 10 | 11);
+            let supported_shot = matches!(projectile.projectile_type,
+                1 | 2 | 3 | 4 | 6 | 7 | 9 | 10 | 11);
             let position = projectile.position.into_vec();
             let starting_position = projectile.starting_position.into_vec();
             let velocity = projectile.velocity.into_vec();
-            if id <= 0 || !seen.insert(id) || !direct_shot || projectile.power < 0 ||
+            if id <= 0 || !seen.insert(id) || !supported_shot || projectile.power < 0 ||
                 projectile.range <= 0 || projectile.shooter_id <= 0 ||
                 !matches!(projectile.shooter_side,
                     side if side == raw.bee_side || side == raw.human_side) ||
@@ -6767,6 +6769,12 @@ impl NativePhysicalScene {
             if ignored_ship_ids.iter().any(|ship_id| !unique_ignored.insert(*ship_id)) {
                 return Err(NativeSnapshotError::InvalidProjectile(id));
             }
+            let mut unique_hits = HashSet::with_capacity(projectile.hit_ship_ids.len());
+            if projectile.hit_ship_ids.iter().any(|&ship_id|
+                ship_id <= 0 || !unique_hits.insert(ship_id)
+            ) || (projectile.projectile_type != 4 && !projectile.hit_ship_ids.is_empty()) {
+                return Err(NativeSnapshotError::InvalidProjectile(id));
+            }
             initial_projectiles.push(NativeAuthoredProjectile {
                 entity_id: id,
                 projectile_type: projectile.projectile_type,
@@ -6791,6 +6799,7 @@ impl NativePhysicalScene {
                 rotation_degrees: projectile.rotation_degrees,
                 target_id,
                 ignored_ship_ids,
+                piercing_hit_ship_ids: projectile.hit_ship_ids,
             });
         }
         // Fire Tanks may break only an actual imported static Obstacle.
