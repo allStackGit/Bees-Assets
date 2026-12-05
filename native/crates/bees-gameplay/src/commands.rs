@@ -757,6 +757,7 @@ impl ActiveCommandCheckpoint {
             !following.target.valid() || following.target.level_id != owner.level_id ||
             following.side != squad.side ||
             following.guard_slot.is_some_and(|slot| slot >= 4) ||
+            following.guard_slot.is_some() != (kind == LocalCommandKind::Guard) ||
             !following.formation.valid() ||
             !checkpoint_members_match(&following.members, &self.member_ids, true)
         );
