@@ -929,7 +929,10 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                 client,key = binding
                 if not callable(getattr(client,"request_many",None)):
                     continue
-                steps = concatenate_decision_steps(entries,policy.behavior_spec.action_spec)
+                prepare = getattr(client,"prepare_decisions",None)
+                steps = prepare(entries,policy) if prepare is not None else None
+                if steps is None:
+                    steps = concatenate_decision_steps(entries,policy.behavior_spec.action_spec)
                 ids = []
                 ranges = []
                 start = 0
