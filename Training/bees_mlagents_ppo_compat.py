@@ -2404,8 +2404,16 @@ def _evaluate_poca_trajectory_batch(
     if (available is not None and estimated <=
             max(0, available - POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES) // 2):
         with learner_stage("trajectory.group_cpu_preparation"):
-            current_prepared, current_packed = prepare_group_inputs(merged, current_counts)
-            next_prepared, next_packed = prepare_group_inputs(next_buffer, next_counts)
+            if (merged.num_experiences >= 512 and next_counts.sum() >= 32
+                    and _poca_cpu_resources()[0] >= 8):
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max_workers=1, thread_name_prefix="bees-poca-bootstrap") as executor:
+                    future = executor.submit(prepare_group_inputs, next_buffer, next_counts)
+                    current_prepared, current_packed = prepare_group_inputs(merged, current_counts)
+                    next_prepared, next_packed = future.result()
+            else:
+                current_prepared, current_packed = prepare_group_inputs(merged, current_counts)
+                next_prepared, next_packed = prepare_group_inputs(next_buffer, next_counts)
     slot_token = set_training_slot_limits(slot_limits)
     try:
         with learner_gpu_priority(), torch.no_grad():
@@ -2458,9 +2466,14 @@ def _evaluate_poca_trajectory_batch(
             _POCA_GROUP_BATCH_STATE.valid_rows = next_valid_rows
             _POCA_GROUP_BATCH_STATE.encoded_cache = {}
             with learner_stage("trajectory.critic_bootstrap"):
-                shared_bootstrap = _poca_try_dual_values(
-                    trainer.optimizer, next_buffer, next_cpu, None, next_counts, slot_limits,
-                    packed_groups=next_packed)
+                # A tiny bootstrap batch does not amortize refreshing and
+                # transferring the secondary critic. Preserve its actual value
+                # pass (including the running group-size maximum) on the primary.
+                shared_bootstrap = None
+                if next_buffer.num_experiences >= 128:
+                    shared_bootstrap = _poca_try_dual_values(
+                        trainer.optimizer, next_buffer, next_cpu, None, next_counts, slot_limits,
+                        packed_groups=next_packed)
                 if shared_bootstrap is not None:
                     next_value_estimates = shared_bootstrap[0]
                 else:
@@ -2575,13 +2588,28 @@ def _complete_poca_trajectory(
             # after this ship's death or fabricated decisions.
             continuation = float(observed_tail) * signal.strength
 
-        lambd_returns = lambda_return(
-            r=local_rewards,
-            value_estimates=v_estimates,
-            gamma=trainer.optimizer.reward_signals[name].gamma,
-            lambd=trainer.hyperparameters.lambd,
-            value_next=continuation,
-        )
+        gamma = trainer.optimizer.reward_signals[name].gamma
+        lambd = trainer.hyperparameters.lambd
+        # The vendor recurrence stores float32 at each step. Seed its last
+        # element first, then accumulate in the same reverse order and dtype.
+        # Retain the stock path for other targets and nonfinite critic values.
+        if (gamma == 1.0 and lambd == 1.0 and local_rewards.ndim == 1
+                and local_rewards.size and np.isfinite(local_rewards).all()
+                and np.isfinite(v_estimates).all()
+                and np.asarray(continuation).size == 1
+                and np.isfinite(continuation).all()):
+            reversed_rewards = local_rewards[::-1].copy()
+            reversed_rewards[0] = local_rewards[-1] + gamma * np.asarray(continuation).reshape(-1)[0]
+            np.add.accumulate(reversed_rewards, dtype=local_rewards.dtype, out=reversed_rewards)
+            lambd_returns = reversed_rewards[::-1]
+        else:
+            lambd_returns = lambda_return(
+                r=local_rewards,
+                value_estimates=v_estimates,
+                gamma=gamma,
+                lambd=lambd,
+                value_next=continuation,
+            )
         local_advantage = (
             np.asarray(lambd_returns)
             - np.asarray(baseline_estimate)
@@ -2594,8 +2622,10 @@ def _complete_poca_trajectory(
         )
         tmp_advantages.append(local_advantage)
 
-    global_advantages = list(
-        np.mean(np.asarray(tmp_advantages, dtype=np.float32), axis=0)
+    global_advantages = (
+        np.asarray(tmp_advantages[0], dtype=np.float32)
+        if len(tmp_advantages) == 1
+        else np.mean(np.asarray(tmp_advantages, dtype=np.float32), axis=0)
     )
     agent_buffer_trajectory[BufferKey.ADVANTAGES].set(global_advantages)
     before = trainer.update_buffer.num_experiences
@@ -2748,12 +2778,76 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
     )
 
 
+def _materialize_poca_trajectory(trajectory):
+    """Bulk-build the stock one-vector, feed-forward AgentBuffer.
+
+    Preserve every field, including next observations/actions and mask padding.
+    Custom trajectory conversions and other observation/memory contracts retain
+    their existing implementation.
+    """
+    import numpy as np
+    from mlagents.trainers.buffer import AgentBuffer, BufferKey
+    from mlagents.trainers.trajectory import GroupObsUtil, ObsUtil, Trajectory
+
+    convert = trajectory.to_agentbuffer
+    if getattr(convert, "__func__", None) is not Trajectory.to_agentbuffer:
+        return convert()
+    source = convert.__self__
+    steps = source.steps
+    if (not steps or len(source.next_obs) != 1
+            or any(len(step.obs) != 1 or step.memory is not None for step in steps)):
+        return convert()
+    buffer = AgentBuffer()
+    obs = [step.obs[0] for step in steps]
+    groups = [[status.obs[0] for status in step.group_status] for step in steps]
+    cont = [step.action.continuous for step in steps]
+    disc = [step.action.discrete for step in steps]
+    group_cont = [[status.action.continuous for status in step.group_status]
+                  for step in steps]
+    group_disc = [[status.action.discrete for status in step.group_status]
+                  for step in steps]
+    fields = (
+        (ObsUtil.get_name_at(0), obs),
+        (ObsUtil.get_name_at_next(0), obs[1:] + [source.next_obs[0]]),
+        (BufferKey.GROUP_CONTINUOUS_ACTION, group_cont),
+        (BufferKey.GROUP_DISCRETE_ACTION, group_disc),
+        (BufferKey.GROUPMATE_REWARDS,
+         [[status.reward for status in step.group_status] for step in steps]),
+        (BufferKey.GROUP_REWARD, [step.group_reward for step in steps]),
+        (BufferKey.GROUP_NEXT_CONT_ACTION, [list(row) for row in group_cont[1:]] + [list(group_cont[-1])]),
+        (BufferKey.GROUP_NEXT_DISC_ACTION, [list(row) for row in group_disc[1:]] + [list(group_disc[-1])]),
+        (GroupObsUtil.get_name_at(0), groups),
+        (GroupObsUtil.get_name_at_next(0), [list(row) for row in groups[1:]]
+         + [[observation[0] for observation in source.next_group_obs]]),
+        (BufferKey.MASKS, [1.0] * len(steps)),
+        (BufferKey.DONE, [step.done for step in steps]),
+        (BufferKey.GROUP_DONES, [[status.done for status in step.group_status] for step in steps]),
+        (BufferKey.CONTINUOUS_ACTION, cont),
+        (BufferKey.DISCRETE_ACTION, disc),
+        (BufferKey.NEXT_CONT_ACTION, cont[1:] + [np.zeros_like(cont[-1])]),
+        (BufferKey.NEXT_DISC_ACTION, disc[1:] + [np.zeros_like(disc[-1])]),
+        (BufferKey.CONTINUOUS_LOG_PROBS, [step.action_probs.continuous for step in steps]),
+        (BufferKey.DISCRETE_LOG_PROBS, [step.action_probs.discrete for step in steps]),
+        (BufferKey.ACTION_MASK, [
+            1 - np.concatenate(step.action_mask) if step.action_mask is not None
+            else np.ones(step.action.discrete.shape, dtype=np.float32)
+            for step in steps
+        ]),
+        (BufferKey.PREV_ACTION, [step.prev_action for step in steps]),
+        (BufferKey.ENVIRONMENT_REWARDS, [step.reward for step in steps]),
+    )
+    for key, rows in fields:
+        buffer[key].extend(rows)
+    buffer[BufferKey.ACTION_MASK].padding_value = 1
+    return buffer
+
+
 def _process_poca_trajectory_batch(trainer, trajectories):
     """Process multiple short feed-forward trajectories with shared critic passes."""
 
     prepare_started = time.perf_counter()
     with learner_stage("trajectory.to_agentbuffer"):
-        buffers = [trajectory.to_agentbuffer() for trajectory in trajectories]
+        buffers = [_materialize_poca_trajectory(trajectory) for trajectory in trajectories]
     materialize_seconds = time.perf_counter() - prepare_started
     batch_started = time.perf_counter()
     _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers)
@@ -2801,31 +2895,40 @@ def _poca_bounded_observation_tensor(field, observation_shape):
     with learner_stage("ppo.observations.allocate"):
         observations = np.empty((rows, *shape), dtype=np.float32)
 
+    def copy_range(start, stop):
+        started = time.perf_counter()
+        for first in range(start, stop, POCA_OBSERVATION_COPY_CHUNK_ROWS):
+            last = min(stop, first + POCA_OBSERVATION_COPY_CHUNK_ROWS)
+            chunk = list.__getitem__(field, slice(first, last)) if isinstance(field, list) else field[first:last]
+            if all(isinstance(row, np.ndarray) and row.shape == shape
+                   and row.dtype == np.float32 for row in chunk):
+                # Bounded native copies directly into the final allocation.
+                np.stack(chunk, axis=0, out=observations[first:last])
+            else:
+                for index, row in enumerate(chunk, first):
+                    values = row if isinstance(row, np.ndarray) else np.asarray(row, dtype=np.float32)
+                    if values.shape != shape:
+                        raise ValueError(
+                            f"invalid PPO observation shape at row {index}: "
+                            f"expected {shape}, got {values.shape}"
+                        )
+                    observations[index] = values
+        seconds = time.perf_counter() - started
+        if seconds >= 1.0:
+            print(f"[Bees PPO observation copy] rows={start}:{stop} seconds={seconds:.3f}", flush=True)
+
     with learner_stage("ppo.observations.copy"):
-        for start in range(0, rows, POCA_OBSERVATION_COPY_CHUNK_ROWS):
-            stop = min(rows, start + POCA_OBSERVATION_COPY_CHUNK_ROWS)
-            started = time.perf_counter()
-            for row_index in range(start, stop):
-                row = field[row_index]
-                # AgentBufferField entries are already ndarrays. In particular,
-                # avoid np.asarray() over the list of multiple array entries.
-                if isinstance(row, np.ndarray):
-                    values = row
-                else:
-                    values = np.asarray(row, dtype=np.float32)
-                if values.shape != shape:
-                    raise ValueError(
-                        f"invalid PPO observation shape at row {row_index}: "
-                        f"expected {shape}, got {values.shape}"
-                    )
-                observations[row_index] = values
-            seconds = time.perf_counter() - started
-            if seconds >= 1.0:
-                print(
-                    "[Bees PPO observation copy] "
-                    f"rows={start}:{stop}/{rows} seconds={seconds:.3f}",
-                    flush=True,
-                )
+        # Avoid oversubscribing small leases. Two disjoint native copy ranges
+        # can release the GIL without multiplying temporary observation storage.
+        if rows >= 2048 and _poca_cpu_resources()[0] >= 8:
+            from concurrent.futures import ThreadPoolExecutor
+            split = rows // 2
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="bees-poca-observations") as executor:
+                future = executor.submit(copy_range, split, rows)
+                copy_range(0, split)
+                future.result()
+        else:
+            copy_range(0, rows)
 
     # The contiguous NumPy allocation is retained by the CPU tensor. No
     # additional full-buffer conversion/copy is needed here.
@@ -9425,6 +9528,20 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         except (MemoryError,RuntimeError):
             return None
 
+    def _append_poca_rows(trainer, trajectory_buffer):
+        from mlagents.trainers.trainer.rl_trainer import RLTrainer
+
+        # Sequence-one resequencing is exactly a checked full-field extend.
+        # Avoid copying every field through get_batch() on the hot path.
+        if (original_poca_append_update_buffer is RLTrainer._append_to_update_buffer
+                and trainer.trainer_settings.network_settings.memory is None
+                and trajectory_buffer.check_length(list(trajectory_buffer.keys()))):
+            if trainer.should_still_train:
+                for key, field in trajectory_buffer.items():
+                    trainer.update_buffer[key].extend(field)
+            return None
+        return original_poca_append_update_buffer(trainer, trajectory_buffer)
+
     def compact_poca_append_update_buffer(self, trajectory_buffer):
         # Stock bookkeeping remains authoritative. Only attach a compact
         # sidecar when sequence-1 append preserves every original row.
@@ -9433,7 +9550,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
 
         if getattr(self.optimizer, "_bees_factorized_poca", False):
             _compact_factorized_poca_buffer_group_observations(trajectory_buffer)
-            return original_poca_append_update_buffer(self, trajectory_buffer)
+            return _append_poca_rows(self, trajectory_buffer)
         before = self.update_buffer.num_experiences
         chunks = getattr(self.update_buffer,"_bees_observation_chunks",None)
         if before==0:
@@ -9442,7 +9559,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         if chunks is not None and not hasattr(trajectory_buffer,"_bees_prepared_observations"):
             part = _stage_compact_observations(self,trajectory_buffer)
         trajectory_buffer._bees_prepared_observations = None
-        result = original_poca_append_update_buffer(self, trajectory_buffer)
+        result = _append_poca_rows(self, trajectory_buffer)
         target = self.update_buffer
         after = target.num_experiences
         valid = (chunks is not None and part is not None and chunks.rows==before
@@ -9514,7 +9631,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 remaining -= removed
                 for trajectory in trajectories:
                     queried = True
-                    buffer = trajectory.to_agentbuffer()
+                    buffer = _materialize_poca_trajectory(trajectory)
                     if getattr(trainer.optimizer, "_bees_factorized_poca", False):
                         _compact_factorized_poca_buffer_group_observations(buffer)
                     else:
