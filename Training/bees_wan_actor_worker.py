@@ -4022,12 +4022,19 @@ class ActorSession:
             connection = None
             try:
                 connection = LocalInferenceClient(Path(os.environ[LOCAL_INFERENCE_ENV]))
-                for name, version in versions.items():
+                digests = state.get("policy_digests", {})
+                requested = set()
+                for name, version in sorted(versions.items()):
                     if self.stop.is_set() or self._upload_stop.is_set() or self._stale.is_set():
                         return
                     if version != self.policy_versions.get(name):
-                        connection.request("prefetch", (self.session_id, name, version),
-                                           (self.client._host, self.client._port, self.client.token))
+                        identity = (name.partition("?")[0], digests.get(name) or name)
+                        if identity in requested:
+                            continue
+                        reply = connection.request("prefetch", (self.session_id, name, version),
+                                                   (self.client._host, self.client._port, self.client.token))
+                        if reply.get("status") == "ready":
+                            requested.add(identity)
             except (OSError, EOFError, RuntimeError):
                 # Prefetch is advisory; the authoritative policy binding
                 # handles owner/network failures at the activation boundary.
