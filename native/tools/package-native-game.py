@@ -5,8 +5,8 @@ Build the graphical binary separately, then run:
     python3 native/tools/package-native-game.py \
       --binary native/target/release/bees --output dist/bees-native
 
-Pillow is required to convert the original tracked Unity PNGs; neither
-Python nor Unity is required to play the packaged Windows/Linux game.
+The pinned native artwork atlases are copied directly; Python and Unity
+are not required to play the packaged Windows/Linux game.
 """
 from __future__ import annotations
 
@@ -16,8 +16,6 @@ import json
 import os
 import re
 import shutil
-import subprocess
-import sys
 import tempfile
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
@@ -33,7 +31,6 @@ from package_policy_manifest import (
 
 ROOT = Path(__file__).resolve().parents[2]
 AUDIO_SOURCE = ROOT / "native/crates/bees-host/src/game_audio.rs"
-CONVERTER = ROOT / "native/tools/import-ship-sprites.py"
 EXAMPLES = (
     "native-duel", "native-skirmish", "native-two-player",
     "native-wave-defense", "native-escort-convoy", "native-fire-tank-defense",
@@ -41,7 +38,7 @@ EXAMPLES = (
 
 
 # These names and signatures are the native client's external atlas formats.
-# Keep invocation and verification driven by one release inventory.
+# Keep copying and verification driven by one release inventory.
 ARTWORK_ATLASES = (
     ("ship", "ship-sprites.rgba", b"BSS2"),
     ("beacon", "beacon-enemy.rgba", b"BSS2"),
@@ -1409,10 +1406,16 @@ def main() -> None:
                 (staging / server_name).chmod(0o755)
         assets = staging / "assets"
         assets.mkdir()
-        converter_args = [sys.executable, str(CONVERTER)]
-        for option, filename, _ in ARTWORK_ATLASES:
-            converter_args.extend((f"--{option}-output", str(assets / filename)))
-        subprocess.run(converter_args, cwd=ROOT, check=True)
+        for _, filename, signature in ARTWORK_ATLASES:
+            source = ROOT / "native/assets" / filename
+            if not source.is_file():
+                raise FileNotFoundError(f"pinned native artwork atlas is missing: {source}")
+            with source.open("rb") as atlas:
+                header = atlas.read(6)
+            if (len(header) != 6 or header[:4] != signature or
+                    int.from_bytes(header[4:], "little") == 0):
+                raise ValueError(f"pinned native artwork atlas is invalid: {source}")
+            shutil.copy2(source, assets / filename)
         for source, relative in audio:
             destination = staging / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
