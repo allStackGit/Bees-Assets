@@ -481,6 +481,7 @@ class ElasticBrokerClient(worker.BrokerClient):
     def register(self, payload: Mapping[str, Any]) -> None:
         enriched = self._owned_payload(payload)
         enriched["env_count"] = self.env_count
+        enriched["arenas_per_process"] = int(os.environ.get("BEES_LOCAL_ARENAS_PER_PROCESS", "1"))
         supply_group = os.environ.get("BEES_REMOTE_SUPPLY_GROUP") or self.actor_key
         if supply_group:
             enriched["supply_group"] = supply_group
