@@ -1130,13 +1130,14 @@ impl NativeLevelBatchDriver {
     /// World, roster, authored ShipTypeLetter and user-progress roster.
     /// Request creation remains outside the physics step and outside this
     /// driver: the host's durable connection owns the one hash namespace.
-    /// The caller supplies the configured enemy side; the full Type A-X
-    /// ban universe is fixed in source UserProgressData.SetShipTypes.
+    /// The canonical two-faction Level roster determines the opposing side;
+    /// callers cannot choose a different side and silently change source bans.
+    /// The full Type A-X ban universe is fixed in source
+    /// UserProgressData.SetShipTypes.
     pub fn targeting_request_inputs<M, A>(
         &self,
         simulation: &Simulation<NativeLevelState<M, A>, NativeLevelRules>,
         owner: SquadLifetime,
-        enemy_side: i32,
     ) -> Result<crate::squad_targeting::NativeTargetingRequestInputs, NativeTargetingRequestSourceError>
     where
         M: NativeLevelRewardMetadata + NativeLevelCommandContext,
@@ -1146,6 +1147,15 @@ impl NativeLevelBatchDriver {
             .map_err(NativeTargetingRequestSourceError::Routing)?
             .ok_or(NativeTargetingRequestSourceError::MissingOwner)?;
         let world = simulation.world(index).expect("located live world");
+        let side = world.state.events.roster().get(owner)
+            .ok_or(NativeTargetingRequestSourceError::MissingOwner)?.side;
+        let enemy_side = match side {
+            1 => 2,
+            2 => 1,
+            _ => return Err(NativeTargetingRequestSourceError::Source(
+                crate::squad_targeting::NativeTargetingSourceError::InvalidEnemySide,
+            )),
+        };
         crate::squad_targeting::build_source_targeting_request(
             &world.state.combat, world.state.events.roster(),
             owner, enemy_side,

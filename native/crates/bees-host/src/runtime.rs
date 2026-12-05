@@ -2021,17 +2021,16 @@ where
     /// determined that this squad is eligible and in bounds; preflight
     /// confirms its live lifecycle, complete roster, authored type letters
     /// and current enemy-side type bans BEFORE allocating/persisting a hash.
-    /// The opposite faction side comes from the actual Level configuration;
+    /// The opposite faction side comes from the canonical two-side roster;
     /// the banned type universe is the fixed source Type A-X registry.
     ///
     /// Send the returned persisted request using NativeSocketWorker::send_targeting.
     /// Transport retries must reuse the original request/hash.
     pub fn request_source_targeting(
         &mut self, owner: SquadLifetime, opponent: u64,
-        enemy_side: i32,
     ) -> Result<GetTargetingRequest, DurableConnectionError> {
         let inputs = self.driver.targeting_request_inputs(
-            &self.simulation, owner, enemy_side,
+            &self.simulation, owner,
         ).map_err(DurableConnectionError::GameplayTargetingRequest)?;
         self.connection.request_targeting(
             owner, inputs.ships, opponent, inputs.banned,
