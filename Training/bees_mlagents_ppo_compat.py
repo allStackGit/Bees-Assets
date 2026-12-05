@@ -6046,9 +6046,6 @@ def _poca_release_dual_graphs(optimizer, device=None, *, synchronized=False):
             if not synchronized:
                 torch.cuda.synchronize(key)
             released = True
-            for parameter, grad in state["gradients"]:
-                if parameter.grad is grad:
-                    parameter.grad = None
         states.pop(key)
     return released
 
@@ -6074,6 +6071,17 @@ def _poca_graph_candidate_ready(state, signature):
         return True, False
     seen.append(signature)
     return False, False
+
+
+def _poca_publish_graph_gradients(gradients):
+    """Expose fresh eager-owned gradients, never graph-private storage.
+
+    The captured backward returns explicit gradient tensors. Reduction,
+    Adam, and intervening eager minibatches must not mutate or take
+    ownership of the storage used by the next replay.
+    """
+    for parameter, grad in gradients:
+        parameter.grad = None if grad is None else grad.detach().clone()
 
 
 def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, execute, *, allow_capture=True):
@@ -6132,11 +6140,8 @@ def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, 
                     states[device.index] = {"disabled": True}
             return None
         _poca_copy_full_cuda_graph_inputs(state["inputs"], leaves)
-        # Both the ordinary zero_grad and replica refresh clear .grad
-        # between minibatches. Reattach only the captured active leaves.
-        for parameter, grad in state["gradients"]:
-            parameter.grad = grad
         state["graph"].replay()
+        _poca_publish_graph_gradients(state["gradients"])
         state["used_in_update"] = True
         _POCA_TIMING_STATE.graph_replays = int(
             getattr(_POCA_TIMING_STATE, "graph_replays", 0)
@@ -6219,21 +6224,26 @@ def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, 
     for parameter in parameters:
         parameter.grad = None
     graph = torch.cuda.CUDAGraph()
+    gradients = []
+
+    def captured_backward(objective):
+        gradients.extend(zip(parameters, torch.autograd.grad(
+            objective, parameters, allow_unused=True)))
+
     with torch.cuda.graph(graph, stream=state["stream"], capture_error_mode="thread_local"):
-        outputs = execute(static)
-    active = tuple(id(p) for p in parameters if p.grad is not None)
+        outputs = execute(static, backward=captured_backward)
+    active = tuple(id(p) for p, grad in gradients if grad is not None)
     if active != state["warm_active"]:
-        for parameter in parameters:
-            parameter.grad = None
         states[device.index] = {"disabled": True}
         return None
-    # Capture records work; replay is the first actual backward.
+    # Replay produces explicit outputs; eager consumers get separate storage.
     graph.replay()
+    _poca_publish_graph_gradients(gradients)
     static_leaves = []
     _poca_graph_inputs_layout(static, static_leaves)
     state.update(
         graph=graph, static=static, inputs=static_leaves, outputs=outputs,
-        gradients=tuple((p, p.grad) for p in parameters if p.grad is not None),
+        gradients=tuple(gradients),
         used_in_update=True,
     )
     _POCA_TIMING_STATE.graph_captures = int(
@@ -6518,13 +6528,14 @@ def _poca_dual_device_forward(
                             (*shard.named_parameters(), *shard.named_buffers())
                         )
 
-                        def execute(inputs):
+                        def execute(inputs, backward=None):
                             _POCA_GROUP_BATCH_STATE.graph_plan = inputs["group_plan"]
                             _POCA_GROUP_BATCH_STATE.dedup_plan = inputs["dedup_plan"]
                             _POCA_GROUP_BATCH_STATE.encoded_cache = {}
                             _POLICY_DIMENSION_MASK_STATE.mask = inputs["dimension_mask"]
                             try:
-                                return shard_loss(forward(inputs["args"]), inputs["targets"])
+                                return shard_loss(forward(inputs["args"]), inputs["targets"],
+                                                  backward=backward)
                             finally:
                                 _POCA_GROUP_BATCH_STATE.graph_plan = None
                                 _POCA_GROUP_BATCH_STATE.dedup_plan = dedup
@@ -7818,9 +7829,6 @@ def _poca_release_full_cuda_graph(optimizer, *, synchronized=False) -> None:
         # forward or clear gradients owned by an intervening eager batch.
         if not synchronized:
             torch.cuda.synchronize(state["device"])
-        for parameter, grad in state["grads"]:
-            if grad is not None and parameter.grad is grad:
-                parameter.grad = None
     optimizer._bees_full_cuda_graph_state = None
     optimizer._bees_full_cuda_graph_managed = False
 
@@ -8111,11 +8119,8 @@ def _poca_full_cuda_graph_update(
             time.perf_counter() - copy_started,
         )
         replay_started = time.perf_counter()
-        # An intervening eager minibatch may have replaced .grad. Restore
-        # exactly the captured active set, including None for unused leaves.
-        for parameter, grad in state["grads"]:
-            parameter.grad = grad
         state["graph"].replay()
+        _poca_publish_graph_gradients(state["grads"])
         state["used_in_update"] = True
         _poca_optimizer_step(optimizer, graph_eligible=False)
         _POCA_TIMING_STATE.graph_replays = int(
@@ -8206,7 +8211,7 @@ def _poca_full_cuda_graph_update(
     previous_dimension_mask = dimension_mask
     previous_sample_weights = sample_weights
 
-    def graph_body():
+    def graph_body(backward=None):
         run_out = _poca_actor_stats(poca_optimizer.policy.actor,
             static["current_obs"],
             static["actions"],
@@ -8245,7 +8250,10 @@ def _poca_full_cuda_graph_update(
             - static["coefficients"][3]
             * ModelUtils.masked_mean(entropy[:, 0], static["loss_masks"])
         )
-        loss.backward()
+        if backward is None:
+            loss.backward()
+        else:
+            backward(loss)
         entropy_stats = _poca_entropy_statistics(entropy, static["loss_masks"])
         return policy_loss, value_loss, baseline_loss, *entropy_stats
 
@@ -8256,6 +8264,12 @@ def _poca_full_cuda_graph_update(
         static["packed_plan"], static["current_obs"][0]
     )
     capture_started = time.perf_counter()
+    gradients = []
+
+    def captured_backward(loss):
+        gradients.extend(zip(trainable, torch.autograd.grad(
+            loss, trainable, allow_unused=True)))
+
     try:
         _POCA_GROUP_BATCH_STATE.graph_plan = static["group_plan"]
         _POCA_GROUP_BATCH_STATE.encoded_cache = {}
@@ -8326,7 +8340,7 @@ def _poca_full_cuda_graph_update(
             stream=capture_stream,
             capture_error_mode="thread_local",
         ):
-            policy_loss, value_loss, baseline_loss, *entropy_stats = graph_body()
+            policy_loss, value_loss, baseline_loss, *entropy_stats = graph_body(captured_backward)
     finally:
         reset_training_packed_entity_plan(packed_token)
         _POCA_GROUP_BATCH_STATE.graph_plan = previous_group_plan
@@ -8337,12 +8351,13 @@ def _poca_full_cuda_graph_update(
 
     # Capture records backward without running it. The active set must
     # match the warmed layout before the first real optimizer step.
-    if tuple(id(p) for p in trainable if p.grad is not None) != state["warm_active"]:
+    if tuple(id(p) for p, grad in gradients if grad is not None) != state["warm_active"]:
         optimizer.zero_grad(set_to_none=True)
         _poca_release_full_cuda_graph(optimizer)
         optimizer._bees_full_cuda_graph_disabled = True
         return None
     graph.replay()
+    _poca_publish_graph_gradients(gradients)
     _poca_optimizer_step(optimizer, graph_eligible=False)
     state["graph"] = graph
     state["used_in_update"] = True
@@ -8356,9 +8371,7 @@ def _poca_full_cuda_graph_update(
         baseline_loss,
         *entropy_stats,
     )
-    state["grads"] = tuple(
-        (parameter, parameter.grad) for parameter in trainable
-    )
+    state["grads"] = tuple(gradients)
     _POCA_TIMING_STATE.graph_captures = int(
         getattr(_POCA_TIMING_STATE, "graph_captures", 0)
     ) + 1
@@ -11638,7 +11651,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         "beta": decay_bet if graph_coefficients is None else None,
                     }
 
-                def shard_loss(output, targets):
+                def shard_loss(output, targets, backward=None):
                     probs, entropy, values, baselines = output
                     previous_weights = getattr(_POLICY_DIMENSION_MASK_STATE, "sample_weights", None)
                     previous_mean = getattr(_POLICY_DIMENSION_MASK_STATE, "global_mean_mass", None)
@@ -11661,7 +11674,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                             (epsilon[3] if torch.is_tensor(epsilon) else
                              _entropy_loss_scale(targets["beta"])) * ModelUtils.masked_mean(entropy[:, 0], masks)
                         )
-                        objective.backward()
+                        if backward is None:
+                            objective.backward()
+                        else:
+                            backward(objective)
                         return (policy.detach(), value.detach(), baseline.detach(),
                                 *_poca_entropy_statistics(entropy, masks))
                     finally:
