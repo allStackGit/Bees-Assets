@@ -618,6 +618,7 @@ class ElasticWanBroker(base.WanActorBroker):
             "adaptive_trajectory_upload": True,
             "idempotent_trajectory_upload": True,
             "parallel_supply_discovery": True,
+            "demand_upload_admission": True,
             "explicit_actor_retirement": True,
             "prepared_poca_trajectories": self.threaded_mode,
             "external_trajectory_buffers": self.threaded_mode,
@@ -1336,7 +1337,7 @@ class ElasticWanBroker(base.WanActorBroker):
                 int(batch.get("step_count", 0) or 0)
             )
 
-    def upload_admission_failure(self) -> Optional[str]:
+    def upload_admission_failure(self, incoming_steps=0) -> Optional[str]:
         # Authoritative admission still occurs in submit_trajectory_batch.
         with self._condition:
             if self._closed:
@@ -1345,7 +1346,9 @@ class ElasticWanBroker(base.WanActorBroker):
                 return "broker_queue"
             if (
                 self.threaded_mode and self.max_policy_lag > 0
-                and self._pending_experiences >= self._pending_experience_limit
+                and self._pending_experiences > 0
+                and (self._pending_experiences >= self._pending_experience_limit
+                     or self._pending_experiences + incoming_steps > self._pending_experience_limit)
             ):
                 return "pending_experiences"
             return None
