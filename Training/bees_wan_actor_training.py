@@ -246,7 +246,7 @@ def encode_trajectory_upload(value: Any, *, allow_raw: bool) -> Tuple[bytes, boo
     return _compress_payload(raw), False
 
 
-def decode_payload(data: bytes, *, return_serialized: bool = False) -> Any:
+def decode_payload(data: bytes, *, return_serialized: bool = False, preserve_compact: bool = False) -> Any:
     if not isinstance(data, (bytes, bytearray)) or len(data) > MAX_COMPRESSED_PAYLOAD_BYTES:
         raise ValueError("WAN actor payload exceeds compressed size limit")
     decompressor = zlib.decompressobj()
@@ -260,7 +260,7 @@ def decode_payload(data: bytes, *, return_serialized: bool = False) -> Any:
         raise ValueError("WAN actor payload exceeds decompressed size limit")
     if return_serialized:
         from bees_wan_transport import decode_trajectory_frame
-        return decode_trajectory_frame(raw), raw
+        return decode_trajectory_frame(raw, preserve_compact=preserve_compact), raw
     return pickle.loads(raw)
 
 
@@ -596,12 +596,16 @@ class WanActorBroker:
                 # Both wire formats use the same authenticated pickle contract
                 # and the same bounded Content-Length and decoder admission.
                 decode_started = time.perf_counter() if timings is not None else 0.0
+                compact_admission = (return_serialized
+                    and getattr(broker, "preserve_compact_admission", False)
+                    and getattr(broker, "threaded_mode", False))
                 if raw_trajectory:
                     from bees_wan_transport import decode_trajectory_frame
-                    value = decode_trajectory_frame(data)
+                    value = decode_trajectory_frame(data, preserve_compact=compact_admission)
                     payload = (value, data) if return_serialized else value
                 else:
-                    payload = decode_payload(data, return_serialized=return_serialized)
+                    payload = decode_payload(data, return_serialized=return_serialized,
+                                             preserve_compact=compact_admission)
                 if timings is not None:
                     timings["decode"] = time.perf_counter() - decode_started
                 return payload
