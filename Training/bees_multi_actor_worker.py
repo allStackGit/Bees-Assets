@@ -55,6 +55,7 @@ def _sum_metrics(values: list[Mapping[str, Any]], actor_count: int) -> dict[str,
         "inference_threads","prefetched_policy_activations_total",
         "raw_upload_requests_total","compressed_upload_requests_total",
         "upload_serialized_bytes_total","upload_wire_bytes_total",
+        "upload_admission_checks_total","upload_admission_deferrals_total",
     )
     floats = (
         "accepted_steps_per_sec", "staged_steps_per_sec",
@@ -183,6 +184,7 @@ def run_group(args: Any) -> int:
         "coalesced_upload_batches_total", "network_sent_bytes_total", "network_received_bytes_total",
         "prefetched_policy_activations_total", "raw_upload_requests_total",
         "compressed_upload_requests_total", "upload_serialized_bytes_total", "upload_wire_bytes_total",
+        "upload_admission_checks_total", "upload_admission_deferrals_total",
     )
 
     def observe_counters(child, value):
