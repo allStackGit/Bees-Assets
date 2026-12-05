@@ -290,6 +290,7 @@ def author_collection(source_manifest: Path, destination: Path,
                     if mission.get("hivemind_config") else None,
                 script,
                 deferred_hivemind=mission.get("deferred_hivemind", False),
+                source_identity_path=source_inputs[index - 1][0],
             )
             if file_sha256(collision_matrix) != collision_matrix_sha:
                 raise ValueError(

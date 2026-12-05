@@ -377,17 +377,26 @@ def author(output: Path, source_path: Path, matrix_path: Path,
            palette_path: Path, contract_path: Path | None, seed: int,
            max_rounds: int, cell: float, physics_workers: int | None,
            navigation_workers: int | None, hive_path: Path | None,
-           ai_tactics: str | None, deferred_hivemind: bool = False) -> dict:
+           ai_tactics: str | None, deferred_hivemind: bool = False,
+           source_identity_path: Path | None = None) -> dict:
     source_path, matrix_path, palette_path = (
         path.resolve(strict=True) for path in
         (source_path, matrix_path, palette_path)
     )
+    source_identity_path = (source_identity_path.resolve(strict=True)
+                            if source_identity_path else source_path)
     contract_path = contract_path.resolve(strict=True) if contract_path else None
     hive_path = hive_path.resolve(strict=True) if hive_path else None
     originals = [source_path, matrix_path, palette_path]
+    identities = [source_identity_path, matrix_path, palette_path]
     if contract_path: originals.append(contract_path)
+    if contract_path: identities.append(contract_path)
     if hive_path: originals.append(hive_path)
-    originals_sha = {str(path): file_sha256(path) for path in originals}
+    if hive_path: identities.append(hive_path)
+    originals_sha = {
+        str(identity): file_sha256(path)
+        for path, identity in zip(originals, identities)
+    }
     scene = read(source_path)
     matrix, palette = read(matrix_path), read(palette_path)
     mission = read(contract_path) if contract_path else {}
@@ -411,10 +420,10 @@ def author(output: Path, source_path: Path, matrix_path: Path,
         stage.mkdir()
         shutil.copyfile(source_path, stage / "source-level.json")
         atomic_json(stage / "run.json", run)
-        for path, digest in originals_sha.items():
-            if file_sha256(Path(path)) != digest:
+        for path, identity in zip(originals, identities):
+            if file_sha256(path) != originals_sha[str(identity)]:
                 raise ValueError("Native source Level, Stage or mission contract changed during authoring")
-        if file_sha256(stage / "source-level.json") != originals_sha[str(source_path)]:
+        if file_sha256(stage / "source-level.json") != originals_sha[str(source_identity_path)]:
             raise ValueError("Native physical scene changed during publication")
         receipt = {
             "schema_version": 1,
