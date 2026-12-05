@@ -125,6 +125,40 @@ internal static class RlOneVsOneTrainingBootstrap
         _curriculumOptions = null;
         _curriculumRootSeed = 0;
         ArenaCurricula.Clear();
+        ConfigureHeadlessRpcPoller();
+    }
+
+    private static void ConfigureHeadlessRpcPoller()
+    {
+        // ML-Agents owns one synchronous gRPC channel per Unity player.
+        // Grpc.Core normally creates a completion-polling pool proportional
+        // to host CPU count in every player, even with one Unity job worker.
+        // Configure it before Academy's first channel is initialized.
+        if (Application.isEditor || !HasCommandLineFlag("--bees-grpc-single-poller"))
+            return;
+        try
+        {
+            // The ML-Agents package owns this precompiled dependency; do
+            // not add a second direct assembly/package reference to Bees.
+            Type environment = Type.GetType("Grpc.Core.GrpcEnvironment, Grpc.Core", false);
+            var setThreads = environment?.GetMethod("SetThreadPoolSize", new[] { typeof(int) });
+            var setQueues = environment?.GetMethod("SetCompletionQueueCount", new[] { typeof(int) });
+            if (setThreads == null || setQueues == null)
+            {
+                Debug.LogWarning("Bees headless gRPC poller configuration unavailable.");
+                return;
+            }
+            setThreads.Invoke(null, new object[] { 1 });
+            setQueues.Invoke(null, new object[] { 1 });
+            Debug.Log("Bees headless gRPC completion pollers=1 queues=1.");
+        }
+        catch (Exception exception)
+        {
+            // Package or initialization-order differences must not prevent
+            // a player from connecting to its trainer.
+            Debug.LogWarning("Bees headless gRPC poller configuration failed: " +
+                exception.GetBaseException().Message);
+        }
     }
 
     private static void LoadCurriculum()
