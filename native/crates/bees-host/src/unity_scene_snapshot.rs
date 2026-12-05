@@ -2318,14 +2318,16 @@ impl NativePhysicalScene {
         };
         let gunship_attack = gunship_squad.zip(honeybee_squad)
             .is_some_and(|(gunship, enemy)| {
-                queues.iter().filter(|queue|
-                    queue.squad_item_id == gunship.item_id &&
-                    queue.activation == NativeScriptedActivation::OnCampaignCue(approach_cue) &&
-                    queue.orders.iter().any(|order|
+                let authored = queues.iter().filter(|queue|
+                    queue.squad_item_id == gunship.item_id
+                ).collect::<Vec<_>>();
+                authored.is_empty() || (authored.len() == 1 &&
+                    authored[0].activation ==
+                        NativeScriptedActivation::OnCampaignCue(approach_cue) &&
+                    authored[0].orders.iter().any(|order|
                         matches!(order, NativeScriptedOrder::Aggressive {
                             enemy_squad_item_id,
-                        } if *enemy_squad_item_id == enemy.item_id))
-                ).count() == 1
+                        } if *enemy_squad_item_id == enemy.item_id)))
             });
         // Original Pluto I's approaching counterattack consists of
         // genuinely owned Bee squads: one Honeybee, Hornet contingents,

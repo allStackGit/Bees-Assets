@@ -417,6 +417,40 @@ impl NativePolicyOnlyMetadata {
                 });
             }
         }
+        if let Some(CampaignDialogueSpec::PlutoAnomaly {
+            player_side, honeybee_id, gunship_id, gunship_contact_briefing, ..
+        }) = campaign {
+            let gunship = squads.iter().find(|squad|
+                squad.side == player_side && squad.members.contains(&gunship_id)
+            );
+            let honeybee = squads.iter().find(|squad|
+                squad.side != player_side && squad.members.contains(&honeybee_id)
+            );
+            if let (Some(gunship), Some(honeybee)) = (gunship, honeybee) {
+                if !plans.iter().any(|plan|
+                    plan.squad_item_id == gunship.owner.squad_id
+                ) {
+                    // The original Pluto I queues Aggressive after its
+                    // Gunship briefing (or approach cue in the contact
+                    // variant). The cue is the player's dialogue advance,
+                    // so this order must not start when the reinforcement
+                    // first enters the Level.
+                    let cue = if gunship_contact_briefing {
+                        NativeMissionCue::PlutoGunshipArrived
+                    } else {
+                        NativeMissionCue::PlutoGunshipBriefingComplete
+                    };
+                    plans.push(NativeScriptedQueuePlan {
+                        squad_item_id: gunship.owner.squad_id,
+                        repeat: false,
+                        activation: NativeScriptedActivation::OnCampaignCue(cue),
+                        orders: vec![NativeScriptedOrder::Aggressive {
+                            enemy_squad_item_id: honeybee.owner.squad_id,
+                        }],
+                    });
+                }
+            }
+        }
         let mut seen = HashSet::new();
         let mut staged = Vec::with_capacity(plans.len());
         for plan in plans {
