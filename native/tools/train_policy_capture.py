@@ -1371,7 +1371,7 @@ def main():
         help="optimizer device: cpu, cuda, or cuda:N (ROCm PyTorch also uses cuda)",
     )
     parser.add_argument(
-        "--learner-gpus", type=int, choices=(1, 2, 3, 4), default=1,
+        "--learner-gpus", type=int, choices=tuple(range(1, 9)), default=1,
         help="number of local CUDA/ROCm MA-POCA optimizer ranks",
     )
     parser.add_argument("--learner-nodes", type=int, default=1,

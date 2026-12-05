@@ -1442,7 +1442,7 @@ def main() -> None:
     parser.add_argument("--refresh-opponent-slot", type=int,
                         help="also publish this opponent slot using the successful learner checkpoint")
     parser.add_argument("--device", default="cpu")
-    parser.add_argument("--learner-gpus", type=int, choices=(1, 2, 3, 4), default=1,
+    parser.add_argument("--learner-gpus", type=int, choices=tuple(range(1, 9)), default=1,
                         help="synchronous MA-POCA optimizer GPU workers on this machine")
     parser.add_argument("--learner-nodes", type=int, default=1,
                         help="number of machines in the synchronous native learner")

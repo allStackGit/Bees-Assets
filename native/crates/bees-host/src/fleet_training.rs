@@ -835,7 +835,7 @@ fn append_training_arguments(
     // Pin the allocation in this job's immutable invocation so resuming
     // cannot silently switch the optimizer's local process count.
     let learner_gpus = recipe["learner_gpus"].as_u64().unwrap_or(1);
-    if !(1..=4).contains(&learner_gpus) ||
+    if !(1..=8).contains(&learner_gpus) ||
         (learner_gpus > 1 && device != "cuda:0") {
         return Err(invalid(
             "multi-GPU native PPO requires the local CUDA/ROCm device group starting at cuda:0",
@@ -1276,18 +1276,26 @@ pub(super) fn choose_and_train(
     let learner_gpus = if device == 1 {
         // The user explicitly chooses the local process count; never infer
         // extra optimizer ranks from the number of visible devices.
-        let rows = [1, 2, 3, 4].map(|count| BattleMenuRow {
+        let rows = [1, 2, 3, 4, 5, 6, 7, 8].map(|count| BattleMenuRow {
             title: match count {
                 1 => "One GPU for PPO updates",
                 2 => "Two GPUs for PPO updates",
                 3 => "Three GPUs for PPO updates",
-                _ => "Four GPUs for PPO updates",
+                4 => "Four GPUs for PPO updates",
+                5 => "Five GPUs for PPO updates",
+                6 => "Six GPUs for PPO updates",
+                7 => "Seven GPUs for PPO updates",
+                _ => "Eight GPUs for PPO updates",
             },
             status: match count {
                 1 => "  [One synchronized optimizer rank]",
                 2 => "  [Distributed gradients; CUDA/ROCm GPUs 0–1]",
                 3 => "  [Distributed gradients; CUDA/ROCm GPUs 0–2]",
-                _ => "  [Distributed gradients; CUDA/ROCm GPUs 0–3]",
+                4 => "  [Distributed gradients; CUDA/ROCm GPUs 0–3]",
+                5 => "  [Distributed gradients; CUDA/ROCm GPUs 0–4]",
+                6 => "  [Distributed gradients; CUDA/ROCm GPUs 0–5]",
+                7 => "  [Distributed gradients; CUDA/ROCm GPUs 0–6]",
+                _ => "  [Distributed gradients; CUDA/ROCm GPUs 0–7]",
             },
             unlocked: true,
         });
