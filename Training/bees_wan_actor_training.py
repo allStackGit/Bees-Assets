@@ -627,6 +627,16 @@ class WanActorBroker:
                         return
                     if not self._session_guard(query):
                         return
+                    if parsed.path == "/upload-ready":
+                        steps = int(query.get("steps", ["0"])[0])
+                        if not 0 <= steps <= 100000000:
+                            raise ValueError("Invalid requested experience count.")
+                        rejection = broker.upload_admission_failure(steps)
+                        if rejection is not None:
+                            self._error(429, "backpressure", f"Broker upload admission: {rejection}.")
+                        else:
+                            self._binary(b"", status=204)
+                        return
                     if parsed.path == "/state":
                         policy_epoch = int(query.get("policy_epoch", ["-1"])[0])
                         control_epoch = int(query.get("control_epoch", ["-1"])[0])
@@ -690,11 +700,25 @@ class WanActorBroker:
                             return
                         body_reservation = body_length
                         compressed = self._read_body(body_length, timings)
+                        # Network arrival does not reserve an experience slot.
+                        # Recheck before decompression, including after waiting
+                        # for a decoder, so stale congestion never expands a
+                        # large batch merely to reject it.
+                        rejection = broker.upload_admission_failure()
+                        if rejection is not None:
+                            broker.observe_upload_rejection(rejection)
+                            self._error(429, "backpressure", f"Broker upload admission: {rejection}.")
+                            return
                         decoder_reserved = broker._upload_decode_slots.acquire(blocking=False)
                         if not decoder_reserved:
                             broker.observe_upload_decoder_wait()
                             broker._upload_decode_slots.acquire()
                             decoder_reserved = True
+                        rejection = broker.upload_admission_failure()
+                        if rejection is not None:
+                            broker.observe_upload_rejection(rejection)
+                            self._error(429, "backpressure", f"Broker upload admission: {rejection}.")
+                            return
                         encoding = self.headers.get("X-Bees-Trajectory-Encoding", "zlib")
                         if encoding not in ("zlib", "raw"):
                             raise ValueError("Unknown trajectory upload encoding")
@@ -1065,7 +1089,7 @@ class WanActorBroker:
             if self._closed:
                 raise RuntimeError("WAN actor broker closed")
 
-    def upload_admission_failure(self) -> Optional[str]:
+    def upload_admission_failure(self, incoming_steps=0) -> Optional[str]:
         """Return a queue/closed admission reason before unpickling."""
         with self._condition:
             if self._closed:
