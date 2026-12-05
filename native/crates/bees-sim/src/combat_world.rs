@@ -260,6 +260,26 @@ pub struct GamePointOrder {
     pub newly_found_obstacle: bool,
 }
 
+/// Canonical movement controller state exposed only for trace hashing.
+/// It records both the installed route and any newer/deferred point order,
+/// since a path search can outlive the command that requested it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GameMovementTraceState {
+    pub final_destination: Option<Vec2>,
+    pub requested_order: Option<GamePointOrder>,
+    pub deferred_order: Option<GamePointOrder>,
+    pub deferred_direct_destination: Option<Vec2>,
+    pub target_direction: Option<f32>,
+    pub following_path: bool,
+    pub remaining_egress_waypoints: usize,
+    pub next_waypoints: Vec<Vec2>,
+    pub pathfinding: bool,
+    pub route_unavailable: bool,
+    pub path_failures: u8,
+    pub failed_path_retry_timer: Option<crate::timer::ScaledTimer>,
+    pub tracked_replan_wait_seconds: f32,
+}
+
 impl GamePointOrder {
     pub fn valid(self) -> bool {
         self.destination.is_finite() && self.ship_clearance >= 0 &&
@@ -3555,6 +3575,29 @@ impl CombatWorld {
     /// diagnostics; a pending search has not installed its new endpoint yet.
     pub fn ship_game_destination(&self, ship_id: i64) -> Option<Vec2> {
         self.game_ship_steering.get(&ship_id)?.final_destination
+    }
+
+    /// Snapshot the nonphysical game-order state that determines future
+    /// movement. This is called by trace checkpoints, never by fixed ticks.
+    pub fn ship_game_movement_trace_state(
+        &self, ship_id: i64,
+    ) -> Option<GameMovementTraceState> {
+        let steering = self.game_ship_steering.get(&ship_id)?;
+        Some(GameMovementTraceState {
+            final_destination: steering.final_destination,
+            requested_order: self.latest_game_point_orders.get(&ship_id).copied(),
+            deferred_order: self.pending_game_point_orders.get(&ship_id).copied(),
+            deferred_direct_destination: steering.trace_deferred_direct_destination(),
+            target_direction: steering.target_direction(),
+            following_path: steering.is_following_path,
+            remaining_egress_waypoints: steering.remaining_egress_waypoints,
+            next_waypoints: steering.trace_next_waypoints(),
+            pathfinding: self.navigation_requests.is_pathfinding(ship_id),
+            route_unavailable: steering.route_unavailable(),
+            path_failures: steering.trace_path_failures(),
+            failed_path_retry_timer: steering.trace_failed_path_retry_timer(),
+            tracked_replan_wait_seconds: steering.trace_tracked_replan_wait_seconds(),
+        })
     }
 
     /// Normal gameplay ship movement needs the live configuration's

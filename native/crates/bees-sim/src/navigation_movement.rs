@@ -206,6 +206,30 @@ impl GameShipSteering {
         self.target_direction.is_some()
     }
 
+    pub(crate) fn target_direction(&self) -> Option<f32> {
+        self.target_direction
+    }
+
+    pub(crate) fn trace_next_waypoints(&self) -> Vec<Vec2> {
+        self.next_waypoints.iter().copied().collect()
+    }
+
+    pub(crate) fn trace_failed_path_retry_timer(&self) -> Option<ScaledTimer> {
+        self.failed_path_retry_timer
+    }
+
+    pub(crate) fn trace_path_failures(&self) -> u8 {
+        self.path_failures
+    }
+
+    pub(crate) fn trace_deferred_direct_destination(&self) -> Option<Vec2> {
+        self.deferred_direct_destination
+    }
+
+    pub(crate) fn trace_tracked_replan_wait_seconds(&self) -> f32 {
+        self.tracked_replan_wait_seconds
+    }
+
     /// Used when the game's controller hands ownership back to the neural
     /// policy. Clear only orders issued through this gameplay route
     /// controller, not arbitrary RL movement/target state.

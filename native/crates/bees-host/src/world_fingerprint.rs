@@ -33,6 +33,25 @@ fn point(hash: &mut Sha256, value: Vec2) {
     scalar(hash, value.y);
 }
 
+fn optional_point(hash: &mut Sha256, value: Option<Vec2>) {
+    if let Some(value) = value {
+        hash.update([1_u8]);
+        point(hash, value);
+    } else { hash.update([0_u8]); }
+}
+
+fn point_order(hash: &mut Sha256, order: Option<bees_sim::combat_world::GamePointOrder>) {
+    let Some(order) = order else { hash.update([0_u8]); return };
+    hash.update([1_u8]);
+    point(hash, order.destination);
+    hash.update(order.ship_clearance.to_le_bytes());
+    point(hash, order.map_bounds.min);
+    point(hash, order.map_bounds.max);
+    hash.update([u8::from(order.has_obstacles),
+        u8::from(order.can_override_bounds),
+        u8::from(order.newly_found_obstacle)]);
+}
+
 /// Source array order is the physical simulation's existing deterministic
 /// registration order. No BTreeMap or entity snapshot is needed.
 pub fn physical_world_sha256(
@@ -40,7 +59,7 @@ pub fn physical_world_sha256(
     combat: &CombatWorld,
 ) -> String {
     let mut hash = Sha256::new();
-    hash.update(b"bees-native-physical-state-v1");
+    hash.update(b"bees-native-physical-state-v2");
     hash.update(id.0.to_le_bytes());
     hash.update(episode_revision.to_le_bytes());
     hash.update(tick.to_le_bytes());
@@ -56,11 +75,48 @@ pub fn physical_world_sha256(
         hash.update(ship.vitals.mined_cargo().to_le_bytes());
         point(&mut hash, body.motion.position);
         scalar(&mut hash, body.motion.rotation_degrees);
+        scalar(&mut hash, body.motion.rotation_speed_degrees_per_second);
+        scalar(&mut hash, body.motion.base_speed);
         point(&mut hash, body.motion.body_velocity);
         scalar(&mut hash, body.motion.current_speed);
+        scalar(&mut hash, body.motion.height);
+        hash.update([u8::from(body.motion.mobile),
+            u8::from(body.motion.cannot_change_movement_orders),
+            u8::from(body.motion.user_controlled),
+            u8::from(body.motion.is_policy_controlled)]);
         hash.update([u8::from(body.motion.has_target_coordinates)]);
         point(&mut hash, body.motion.target_coordinates);
         hash.update([u8::from(body.motion.is_moving)]);
+        hash.update(body.motion.movement_direction.to_le_bytes());
+        match combat.ship_game_movement_trace_state(ship.entity_id) {
+            Some(movement) => {
+                hash.update([1_u8]);
+                optional_point(&mut hash, movement.final_destination);
+                point_order(&mut hash, movement.requested_order);
+                point_order(&mut hash, movement.deferred_order);
+                optional_point(&mut hash, movement.deferred_direct_destination);
+                if let Some(direction) = movement.target_direction {
+                    hash.update([1_u8]);
+                    scalar(&mut hash, direction);
+                } else { hash.update([0_u8]); }
+                hash.update([u8::from(movement.following_path),
+                    u8::from(movement.pathfinding),
+                    u8::from(movement.route_unavailable)]);
+                hash.update((movement.remaining_egress_waypoints as u64).to_le_bytes());
+                hash.update(movement.path_failures.to_le_bytes());
+                scalar(&mut hash, movement.tracked_replan_wait_seconds);
+                hash.update((movement.next_waypoints.len() as u64).to_le_bytes());
+                for waypoint in movement.next_waypoints { point(&mut hash, waypoint); }
+                if let Some(timer) = movement.failed_path_retry_timer {
+                    hash.update([1_u8]);
+                    scalar(&mut hash, timer.length_seconds);
+                    scalar(&mut hash, timer.elapsed_seconds);
+                    hash.update([u8::from(timer.recurring), u8::from(timer.canceled),
+                        u8::from(timer.start_immediate)]);
+                } else { hash.update([0_u8]); }
+            }
+            None => hash.update([0_u8]),
+        }
     }
 
     for (shot, body) in combat.render_projectiles() {
