@@ -13751,8 +13751,11 @@ fn run_campaign_game_menu(
         let practice_missions = catalog.battles.iter().zip(&row_states)
             .map(|(entry, (unlocked, _))| practice.is_some() && *unlocked && entry.mission.is_some())
             .collect::<Vec<_>>();
+        // Unity opens its builder as soon as the player has any mined TSV
+        // and still owns a Factory. Affordability is enforced per order by
+        // the cart, so an expensive catalog must remain inspectable first.
         let shipyard_available = available > 0 && shop_rows.iter().any(|row|
-            row.unavailable_reason.is_none() && row.unit_price_tsv <= available);
+            factory_available[(row.side - 1) as usize]);
         let action = select_battle(&rows, &mut selected, launch_failed,
             &fleet_rows, &squad_rows, Some(&fleet_rankings),
             Some(&squad_rankings), &shop_rows, available, shipyard_available, &transfer_rows,
