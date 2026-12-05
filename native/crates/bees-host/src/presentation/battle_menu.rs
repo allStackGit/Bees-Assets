@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::game_audio::NativeGameAudio;
 
-use super::{text, NativeCampaignEndingAwards, codex::{native_codex, codex_lines}};
+use super::{text, NativeCampaignEndingAwards, codex::{native_codex, codex_lines}, software::draw_formation_hull};
 use crate::unity_scene_snapshot::{NativeSquadColorSetting, NativeSavedSquadFormation,
     NativeSavedShipPlacement, NativeSavedSquadTactics, NativeSquadFormationKind};
 use crate::fleet_inventory::NativePlayerMatchCounts;
@@ -2436,7 +2436,7 @@ fn select_battle_inner(
                     &format!("Balance {banked_tsv} TSV   |   Quantity x{shop_quantity}   |   Cart {cart_ships} ships, {cart_total}"),
                     1, TEXT);
                 if !shop_rows.is_empty() {
-                    for (x, heading) in [(116, "Ship class"), (275, "Destination"), (453, "TSV / ship"), (545, "Availability")] {
+                    for (x, heading) in [(140, "Ship class"), (275, "Destination"), (453, "TSV / ship"), (545, "Availability")] {
                         text::draw_at(&mut pixels, WIDTH, x, 101, heading, 1, MUTED);
                     }
                 }
@@ -2458,6 +2458,10 @@ fn select_battle_inner(
                 }
                 if show_shop {
                     let row = &shop_rows[index];
+                    draw_formation_hull(
+                        &mut pixels, WIDTH, HEIGHT, row.ship_type,
+                        [106, top + 3, 134, top + ROW_HEIGHT - 3],
+                    );
                     let status = match cart_tsv {
                         Some(cost) => row.cart_error(shop_quantity, banked_tsv,
                             shop_cart.first().map(|line| line.side), cart_ships, cost),
@@ -2466,7 +2470,7 @@ fn select_battle_inner(
                     let color = if status.is_none() { TEXT } else { MUTED };
                     let price = row.unit_price_tsv.to_string();
                     for (x, width, label) in [
-                        (116, 149, row.class_name.as_str()), (275, 168, row.destination.as_str()),
+                        (140, 125, row.class_name.as_str()), (275, 168, row.destination.as_str()),
                         (453, 82, price.as_str()), (545, 145, status.unwrap_or("Available")),
                     ] {
                         text::draw_at(&mut pixels, WIDTH, x, top + 8, text::fit(label, width), 1, color);
