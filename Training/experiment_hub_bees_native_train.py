@@ -1911,7 +1911,11 @@ def main():
         # recipes. An explicit trusted override can qualify other group sizes.
         requested=os.environ.get("BEES_LOCAL_ARENAS_PER_PROCESS")
         if requested is None:
-            local_arenas_per_process=(min(4,max(1,job["num_envs"]//collectors))
+            # Denser arena groups amortize the Unity and Python process
+            # overhead and deliver more decisions together to the GPU.
+            # Preserve the configured starting arena budget when it is
+            # smaller than eight arenas per collector.
+            local_arenas_per_process=(min(8,max(1,job["num_envs"]//collectors))
                                       if shared_gpu and job.get("auto_envs") else 1)
         else:
             local_arenas_per_process=int(requested)
