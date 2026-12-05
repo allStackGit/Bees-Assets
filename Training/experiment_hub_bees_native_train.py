@@ -49,8 +49,11 @@ NATIVE_GPU_KERNEL_FLAGS = (
 
 def native_gpu_kernel_environment(device, inherited):
     enabled = "1" if device == "cuda" else "0"
-    flags = {key: inherited.get(key,enabled) if device == "cuda" else "0"
-             for key in NATIVE_GPU_KERNEL_FLAGS}
+    # Halifax's numerical qualification reproduced corrupted Adam moments
+    # with graph replay alone and nonfinite combined single/dual updates.
+    # Keep capture explicitly opt-in until its numerical defect is resolved.
+    flags = {key: inherited.get(key, "0" if key == "BEES_LEARNER_CUDA_GRAPHS" else enabled)
+             if device == "cuda" else "0" for key in NATIVE_GPU_KERNEL_FLAGS}
     if any(value not in ("0","1") for value in flags.values()):
         raise ValueError("Native GPU execution flags must be 0 or 1.")
     return flags
