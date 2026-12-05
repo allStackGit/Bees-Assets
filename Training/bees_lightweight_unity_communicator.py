@@ -14,6 +14,54 @@ import sys
 import cloudpickle
 
 
+def _install_native_float_observations():
+    """Decode native packed protobuf float vectors without boxing every scalar."""
+    import math
+    import numpy as np
+    from google.protobuf.internal import api_implementation
+    from mlagents_envs import rpc_utils
+    from mlagents_envs.communicator_objects.observation_pb2 import ObservationProto
+    from mlagents_envs.timers import hierarchical_timer
+
+    if api_implementation.Type() not in ("upb", "cpp"):
+        return
+    field = ObservationProto.FloatData.DESCRIPTOR.fields_by_name.get("data")
+    if field is None or field.number != 1 or field.type != field.TYPE_FLOAT or field.label != field.LABEL_REPEATED:
+        return
+    original = rpc_utils._process_rank_one_or_two_observation
+
+    def decode(obs_index, observation_spec, agent_info_list):
+        shape = tuple(observation_spec.shape)
+        count = len(agent_info_list)
+        width = math.prod(shape)
+        # Small or empty fields have little to gain. Native serialization
+        # of FloatData uses one packed little-endian fixed32 field (tag 0x0a).
+        if not count or width < 256:
+            return original(obs_index, observation_spec, agent_info_list)
+        length = width * 4
+        prefix = bytearray(b"\x0a")
+        remaining = length
+        while remaining >= 128:
+            prefix.append((remaining & 127) | 128)
+            remaining >>= 7
+        prefix.append(remaining)
+        prefix = bytes(prefix)
+        with hierarchical_timer("_process_rank_one_or_two_observation"):
+            output = np.empty((count, width), dtype=np.float32)
+            for i, agent in enumerate(agent_info_list):
+                data = agent.observations[obs_index].float_data.SerializeToString()
+                if len(data) != len(prefix)+length or not data.startswith(prefix):
+                    # Different schemas, unknown fields or malformed rows
+                    # retain the original vendor shape/error handling.
+                    return original(obs_index, observation_spec, agent_info_list)
+                output[i] = np.frombuffer(data, dtype="<f4", count=width, offset=len(prefix))
+            output = output.reshape((count,)+shape)
+            rpc_utils._raise_on_nan_and_inf(output, "observations")
+            return output
+
+    rpc_utils._process_rank_one_or_two_observation = decode
+
+
 def communicator(conn, steps, factory_bytes, worker_id, engine_config,
                  analytics_messages, log_level, timer_interval):
     from mlagents_envs import logging_util
@@ -24,6 +72,7 @@ def communicator(conn, steps, factory_bytes, worker_id, engine_config,
     from mlagents_envs.timers import get_timer_root, reset_timers
 
     logging_util.set_log_level(log_level)
+    _install_native_float_observations()
     logger = logging_util.get_logger(__name__)
     env = None
     try:
