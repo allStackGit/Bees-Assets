@@ -20,6 +20,7 @@ import http.client
 import io
 import json
 import math
+import mmap
 import os
 import pickle
 import queue
@@ -484,18 +485,70 @@ def local_inference_endpoint(directory: Path):
     return str(directory / "inference.sock"), "AF_UNIX", key
 
 
+# Keep one bounded file-backed shared mapping per local client. The socket
+# carries control/shape metadata; protocol-5 array buffers travel through
+# disjoint slots. A slot is reusable only after all of its cohort replies.
+_INFERENCE_SLOT_BYTES = 2 * MIB_BYTES
+_INFERENCE_SLOT_COUNT = 8
+_INFERENCE_SHARED_MIN_BYTES = 16 * 1024
+
 class LocalInferenceClient:
-    """Private job-local IPC; each collector has one synchronous outstanding call."""
+    """Private job-local IPC with bounded asynchronous shared observation slots."""
 
     def __init__(self, directory: Path):
         from multiprocessing.connection import Client
 
         address, family, key = local_inference_endpoint(directory)
         self.connection = Client(address, family=family, authkey=key)
+        self._shared_path = None
+        self._shared_mapping = None
+        self._shared_waves = {}
+        self._shared_directory = directory if family == "AF_UNIX" else None
+
+    def _submit_shared(self, message):
+        if self._shared_directory is None or message[0] != "infer-async":
+            return False
+        wave, cohorts = message[1:]
+        used = {slot for slot, _ in self._shared_waves.values()}
+        slot = next((i for i in range(_INFERENCE_SLOT_COUNT) if i not in used), None)
+        if slot is None or wave in self._shared_waves:
+            return False
+        buffers = []
+        metadata = pickle.dumps(message, protocol=5, buffer_callback=buffers.append)
+        views = [buffer.raw() for buffer in buffers]
+        sizes = tuple(view.nbytes for view in views)
+        total = sum(sizes)
+        if not _INFERENCE_SHARED_MIN_BYTES <= total <= _INFERENCE_SLOT_BYTES:
+            return False
+        if self._shared_mapping is None:
+            fd = None
+            path = None
+            try:
+                fd, path = tempfile.mkstemp(prefix="infer-array-", dir=self._shared_directory)
+                os.ftruncate(fd, _INFERENCE_SLOT_COUNT * _INFERENCE_SLOT_BYTES)
+                self._shared_mapping = mmap.mmap(fd, 0, access=mmap.ACCESS_WRITE)
+                self._shared_path = Path(path)
+            except OSError:
+                if path is not None:
+                    Path(path).unlink(missing_ok=True)
+                self._shared_directory = None
+                return False
+            finally:
+                if fd is not None:
+                    os.close(fd)
+        cursor = slot * _INFERENCE_SLOT_BYTES
+        for view, size in zip(views, sizes):
+            self._shared_mapping[cursor:cursor+size] = view
+            cursor += size
+        descriptor = ("infer-shared", self._shared_path.name, slot, sizes, metadata)
+        self._shared_waves[wave] = (slot, {index for index, _ in cohorts})
+        self.connection.send_bytes(pickle.dumps(descriptor, protocol=5))
+        return True
 
     def submit(self, *message):
-        # Plain pickle over an authenticated private socket avoids CUDA tensor
-        # handles, multiprocessing resource-sharer FDs and network compression.
+        if self._submit_shared(message):
+            return
+        # Small requests and nonlocal platforms keep the single socket frame.
         self.connection.send_bytes(pickle.dumps(message, protocol=5))
 
     def receive(self):
@@ -504,6 +557,13 @@ class LocalInferenceClient:
         ok, result = pickle.loads(self.connection.recv_bytes(wan.MAX_DECOMPRESSED_PAYLOAD_BYTES))
         if not ok:
             raise RuntimeError("Local GPU inference: " + result)
+        if (isinstance(result, tuple) and len(result) == 4
+                and type(result[0]) is int and type(result[1]) is int):
+            pending = self._shared_waves.get(result[0])
+            if pending is not None:
+                pending[1].remove(result[1])
+                if not pending[1]:
+                    del self._shared_waves[result[0]]
         return result
 
     def request(self, *message):
@@ -511,7 +571,15 @@ class LocalInferenceClient:
         return self.receive()
 
     def close(self):
-        self.connection.close()
+        try:
+            self.connection.close()
+        finally:
+            if self._shared_mapping is not None:
+                self._shared_mapping.close()
+                self._shared_mapping = None
+            if self._shared_path is not None:
+                self._shared_path.unlink(missing_ok=True)
+                self._shared_path = None
 
 
 
@@ -983,6 +1051,49 @@ def run_local_inference_owner(directory: Path) -> int:
         # mode. A single writer serializes all reply frames, so a slow
         # collector cannot stall the execution owner or other collectors.
         replies = queue.Queue()
+        shared_mapping = None
+        shared_name = None
+
+        def read_shared(message):
+            nonlocal shared_mapping, shared_name
+            _, name, slot, sizes, metadata = message
+            if (family != "AF_UNIX" or not isinstance(name, str)
+                    or not name.startswith("infer-array-") or Path(name).name != name
+                    or type(slot) is not int or not 0 <= slot < _INFERENCE_SLOT_COUNT
+                    or not isinstance(sizes, tuple)
+                    or not sizes or len(sizes) > 4096
+                    or any(type(size) is not int or size < 0 for size in sizes)
+                    or not _INFERENCE_SHARED_MIN_BYTES <= sum(sizes) <= _INFERENCE_SLOT_BYTES
+                    or not isinstance(metadata, bytes)):
+                raise ValueError("Invalid shared inference descriptor.")
+            if shared_mapping is None:
+                import stat
+                fd = os.open(directory / name, os.O_RDONLY | os.O_NOFOLLOW)
+                try:
+                    info = os.fstat(fd)
+                    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                            or info.st_size != _INFERENCE_SLOT_COUNT * _INFERENCE_SLOT_BYTES):
+                        raise ValueError("Invalid shared inference mapping.")
+                    shared_mapping = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)
+                    shared_name = name
+                finally:
+                    os.close(fd)
+            if shared_name != name:
+                raise ValueError("Shared inference mapping changed.")
+            cursor = slot * _INFERENCE_SLOT_BYTES
+            buffers = []
+            # One native copy into owner-owned storage. No NumPy array or
+            # delayed GPU transfer may reference a slot after acknowledgment.
+            with memoryview(shared_mapping) as source:
+                for size in sizes:
+                    buffers.append(bytearray(source[cursor:cursor+size]))
+                    cursor += size
+            decoded = pickle.loads(metadata, buffers=buffers)
+            if not isinstance(decoded, tuple) or decoded[0] != "infer-async":
+                raise ValueError("Invalid shared inference message.")
+            add_stage(request_shared_bytes=sum(sizes), request_shared_messages=1)
+            return decoded
+
         def send_replies():
             try:
                 while True:
@@ -1007,6 +1118,8 @@ def run_local_inference_owner(directory: Path) -> int:
                 payload=connection.recv_bytes(wan.MAX_DECOMPRESSED_PAYLOAD_BYTES)
                 start=time.thread_time()
                 message=pickle.loads(payload)
+                if message[0] == "infer-shared":
+                    message = read_shared(message)
                 add_stage(request_decode_cpu_seconds=time.thread_time()-start,
                           request_wire_bytes=len(payload),request_messages=1)
                 if message[0] == "infer-async":
@@ -1058,6 +1171,8 @@ def run_local_inference_owner(directory: Path) -> int:
         finally:
             replies.put(None)
             connection.close()
+            if shared_mapping is not None:
+                shared_mapping.close()
             submit(owner, ("disconnect",))
 
     def accept():
