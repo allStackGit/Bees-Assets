@@ -4,7 +4,7 @@ using Assets.Scripts.Levels;
 using System;
 using System.Collections.Generic;
 using System.IO;
-using Unity.Profiling;
+using UnityEngine.LowLevel;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 
@@ -288,18 +288,88 @@ internal sealed class RlOneVsOneMultiArenaBootstrap : MonoBehaviour
 /// <summary>Bounded process-local stage accounting for native headless training.</summary>
 internal static class RlTrainingStageProfile
 {
-    internal enum Stage { Observations, ActionMask, Actions, AgentFixedUpdate, LevelUpdate, EpisodeUpdate }
-    private static readonly long[] Ticks = new long[6];
-    private static readonly long[] Calls = new long[6];
+    internal enum Stage
+    {
+        Observations, ActionMask, Actions, AgentFixedUpdate, LevelUpdate, EpisodeUpdate,
+        PhysicsStep, FixedScripts, UpdateScripts, LateScripts
+    }
     private static readonly string[] Names =
-        { "observations", "action_mask", "actions", "agent_fixed_update", "level_update", "episode_update" };
+    {
+        "observations", "action_mask", "actions", "agent_fixed_update", "level_update", "episode_update",
+        "physics_step", "fixed_scripts", "update_scripts", "late_scripts"
+    };
+    private const int FirstLoopStage = (int)Stage.PhysicsStep;
+    private static readonly long[] Ticks = new long[Names.Length];
+    private static readonly long[] Calls = new long[Names.Length];
+    private static readonly long[] LoopStarted = new long[Names.Length];
+    private static readonly bool[] LoopInstalled = new bool[Names.Length];
     private static readonly string Root = Environment.GetEnvironmentVariable("BEES_RL_PROFILE_DIR");
     private static double _nextWrite;
-    private static ProfilerRecorder _physics;
-    private static bool _initialized;
-    private static long _physicsNanoseconds;
-    private static long _physicsSamples;
     private static bool _warned;
+    private struct LoopBegin { }
+    private struct LoopEnd { }
+
+    // Measure the actual main-thread player-loop phases, even in non-development
+    // builds where named Unity profiler markers are unavailable. Preserve every
+    // original subsystem and its relative order.
+    [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
+    private static void InstallLoop()
+    {
+        if (string.IsNullOrEmpty(Root) || !RlOneVsOneTrainingBootstrap.IsDedicatedTrainingRuntime) return;
+        try
+        {
+            PlayerLoopSystem loop = PlayerLoop.GetCurrentPlayerLoop();
+            LoopInstalled[(int)Stage.PhysicsStep] = WrapLoop(ref loop,
+                typeof(UnityEngine.PlayerLoop.FixedUpdate.Physics2DFixedUpdate), Stage.PhysicsStep);
+            LoopInstalled[(int)Stage.FixedScripts] = WrapLoop(ref loop,
+                typeof(UnityEngine.PlayerLoop.FixedUpdate.ScriptRunBehaviourFixedUpdate), Stage.FixedScripts);
+            LoopInstalled[(int)Stage.UpdateScripts] = WrapLoop(ref loop,
+                typeof(UnityEngine.PlayerLoop.Update.ScriptRunBehaviourUpdate), Stage.UpdateScripts);
+            LoopInstalled[(int)Stage.LateScripts] = WrapLoop(ref loop,
+                typeof(UnityEngine.PlayerLoop.PreLateUpdate.ScriptRunBehaviourLateUpdate), Stage.LateScripts);
+            PlayerLoop.SetPlayerLoop(loop);
+        }
+        catch (Exception exception)
+        {
+            Array.Clear(LoopInstalled, 0, LoopInstalled.Length);
+            Debug.LogWarning("RL player-loop profiling unavailable: " + exception.Message);
+        }
+    }
+
+    private static bool WrapLoop(ref PlayerLoopSystem parent, Type target, Stage stage)
+    {
+        PlayerLoopSystem[] children = parent.subSystemList;
+        if (children == null) return false;
+        int index = (int)stage;
+        for (int i = 0; i < children.Length; i++)
+        {
+            if (children[i].type == target)
+            {
+                var list = new List<PlayerLoopSystem>(children);
+                list.Insert(i, new PlayerLoopSystem
+                {
+                    type = typeof(LoopBegin),
+                    updateDelegate = () => LoopStarted[index] = System.Diagnostics.Stopwatch.GetTimestamp()
+                });
+                list.Insert(i + 2, new PlayerLoopSystem
+                {
+                    type = typeof(LoopEnd),
+                    updateDelegate = () =>
+                    {
+                        long started = LoopStarted[index];
+                        if (started == 0) return;
+                        Ticks[index] += System.Diagnostics.Stopwatch.GetTimestamp() - started;
+                        Calls[index]++;
+                        LoopStarted[index] = 0;
+                    }
+                });
+                parent.subSystemList = list.ToArray();
+                return true;
+            }
+            if (WrapLoop(ref children[i], target, stage)) return true;
+        }
+        return false;
+    }
 
     internal readonly struct Scope : IDisposable
     {
@@ -323,25 +393,6 @@ internal static class RlTrainingStageProfile
     internal static void Tick()
     {
         if (string.IsNullOrEmpty(Root)) return;
-        if (!_initialized)
-        {
-            _initialized = true;
-            // Availability is build/backend dependent; do not report a
-            // fabricated zero when Unity does not expose this marker.
-            try
-            {
-                _physics = ProfilerRecorder.StartNew(ProfilerCategory.Any, "Physics2D.Simulate", 1,
-                    ProfilerRecorderOptions.SumAllSamplesInFrame |
-                    ProfilerRecorderOptions.WrapAroundWhenCapacityReached);
-            }
-            catch (Exception) { }
-            Application.quitting += Dispose;
-        }
-        if (_physics.Valid && _physics.Count > 0)
-        {
-            _physicsNanoseconds += Math.Max(0L, _physics.LastValue);
-            _physicsSamples++;
-        }
         double now = Time.realtimeSinceStartupAsDouble;
         if (now < _nextWrite) return;
         _nextWrite = now + 15;
@@ -351,13 +402,9 @@ internal static class RlTrainingStageProfile
             var values = new Dictionary<string, object>();
             for (int i = 0; i < Names.Length; i++)
             {
+                if (i >= FirstLoopStage && !LoopInstalled[i]) continue;
                 values[Names[i] + "_seconds"] = Ticks[i] / (double)System.Diagnostics.Stopwatch.Frequency;
                 values[Names[i] + "_calls"] = Calls[i];
-            }
-            if (_physics.Valid && _physicsSamples > 0)
-            {
-                values["physics_marker_seconds"] = _physicsNanoseconds / 1e9;
-                values["physics_marker_samples"] = _physicsSamples;
             }
             var record = new Dictionary<string, object>
             {
@@ -383,8 +430,4 @@ internal static class RlTrainingStageProfile
         }
     }
 
-    private static void Dispose()
-    {
-        if (_physics.Valid) _physics.Dispose();
-    }
 }
