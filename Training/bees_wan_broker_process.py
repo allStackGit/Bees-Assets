@@ -110,11 +110,11 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
             flush=True,
         )
 
-    def can_accept_upload_without_decoding(self):
+    def upload_admission_failure(self, incoming_steps=0):
         with self._condition:
             if self._shutdown_ingestion:
-                return False
-        return super().can_accept_upload_without_decoding()
+                return "broker_closed"
+        return super().upload_admission_failure(incoming_steps)
 
     def submit_trajectory_batch(self, payload, *, timings=None, serialized_payload=None):
         with self._condition:
