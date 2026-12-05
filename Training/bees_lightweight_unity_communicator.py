@@ -9,9 +9,17 @@ including live resize, restart, timer sampling and shutdown.
 from __future__ import annotations
 
 import multiprocessing as mp
+import pickle
+import secrets
 import sys
 
 import cloudpickle
+
+# Each environment permits only one outstanding STEP. Its next command is
+# dispatched by the collector after the previous step response is consumed.
+# The collector owns independent copies of the arrays retained for PPO.
+_STEP_SHARED_BYTES = 2 * 1024**2
+_STEP_SHARED_MIN_BYTES = 16 * 1024
 
 
 def _install_native_float_observations():
@@ -63,7 +71,7 @@ def _install_native_float_observations():
 
 
 def communicator(conn, steps, factory_bytes, worker_id, engine_config,
-                 analytics_messages, log_level, timer_interval):
+                 analytics_messages, log_level, timer_interval, shared, generation):
     from mlagents_envs import logging_util
     from mlagents_envs.side_channel import DefaultTrainingAnalyticsSideChannel
     from mlagents_envs.side_channel.engine_configuration_channel import EngineConfigurationChannel
@@ -109,7 +117,24 @@ def communicator(conn, steps, factory_bytes, worker_id, engine_config,
                 count += 1
                 sampled = count % timer_interval == 0
                 tree = get_timer_root() if sampled else None
-                steps.put(("STEP", worker_id, (result, tree, stats.get_and_reset_stats())))
+                payload = (result, tree, stats.get_and_reset_stats())
+                if sum(obs.nbytes for pair in result.values()
+                       for state in pair for obs in state.obs) >= _STEP_SHARED_MIN_BYTES:
+                    buffers = []
+                    metadata = pickle.dumps(payload, protocol=5, buffer_callback=buffers.append)
+                    views = [buffer.raw() for buffer in buffers]
+                    sizes = tuple(view.nbytes for view in views)
+                    if _STEP_SHARED_MIN_BYTES <= sum(sizes) <= _STEP_SHARED_BYTES:
+                        cursor = 0
+                        with memoryview(shared).cast("B") as destination:
+                            for view, size in zip(views, sizes):
+                                destination[cursor:cursor+size] = view
+                                cursor += size
+                        steps.put(("STEP_SHARED", worker_id, (generation, metadata, sizes)))
+                    else:
+                        steps.put(("STEP", worker_id, payload))
+                else:
+                    steps.put(("STEP", worker_id, payload))
                 if sampled:
                     reset_timers()
             elif command == "BEHAVIOR_SPECS":
@@ -139,7 +164,7 @@ def communicator(conn, steps, factory_bytes, worker_id, engine_config,
                 env.close()
         finally:
             conn.close()
-            steps.put(("CLOSED", worker_id, None))
+            steps.put(("CLOSED", worker_id, generation))
             steps.close()
 
 
@@ -171,13 +196,46 @@ def create_manager(factory, options, count, timer_interval):
     class StepQueue:
         def __init__(self):
             self.raw = ctx.Queue()
+            self.shared = {}
+
+        def allocate(self, worker_id):
+            generation = secrets.token_hex(8)
+            shared = ctx.RawArray("B", _STEP_SHARED_BYTES)
+            self.shared[worker_id] = (generation, shared)
+            return generation, shared
+
+        def release(self, worker_id, generation):
+            current = self.shared.get(worker_id)
+            if current is not None and current[0] == generation:
+                del self.shared[worker_id]
 
         @property
         def _reader(self):
             return self.raw._reader
 
         def get(self, *args, **kwargs):
-            return decode(self.raw.get(*args, **kwargs))
+            response = self.raw.get(*args, **kwargs)
+            name, worker_id, payload = response
+            if name == "STEP_SHARED":
+                generation, metadata, sizes = payload
+                current = self.shared.get(worker_id)
+                if (current is None or generation != current[0]
+                        or not _STEP_SHARED_MIN_BYTES <= sum(sizes) <= _STEP_SHARED_BYTES):
+                    raise UnityCommunicationException("Stale shared Unity step response.")
+                cursor = 0
+                buffers = []
+                # The shared slot is writable again as soon as the next
+                # STEP command reaches the child. Preserve the actual
+                # trajectory's lifetime using collector-owned bytearrays.
+                with memoryview(current[1]).cast("B") as source:
+                    for size in sizes:
+                        buffers.append(bytearray(source[cursor:cursor+size]))
+                        cursor += size
+                response = ("STEP", worker_id, pickle.loads(metadata, buffers=buffers))
+            elif name == "CLOSED" and payload is not None:
+                self.release(worker_id, payload)
+                response = ("CLOSED", worker_id, None)
+            return decode(response)
 
         def get_nowait(self):
             return self.get(False)
@@ -197,6 +255,7 @@ def create_manager(factory, options, count, timer_interval):
 
         def join_thread(self):
             self.raw.join_thread()
+            self.shared.clear()
 
     class Worker(UnityEnvWorker):
         def __init__(self, process, worker_id, conn, analytics):
@@ -268,7 +327,9 @@ def create_manager(factory, options, count, timer_interval):
         def create_worker(worker_id, step_queue, env_factory, run_options):
             parent, child = ctx.Pipe()
             process = None
+            generation = None
             try:
+                generation, shared = step_queue.allocate(worker_id)
                 settings = run_options.engine_settings
                 engine = EngineConfig(*(getattr(settings, name) for name in EngineConfig._fields))
                 analytics = TrainingAnalyticsSideChannel() if worker_id == 0 else None
@@ -281,12 +342,15 @@ def create_manager(factory, options, count, timer_interval):
                     target=communicator,
                     name=f"bees-unity-communicator-{worker_id}",
                     args=(child, step_queue.raw, cloudpickle.dumps(env_factory),
-                          worker_id, engine, messages, logger.level, timer_interval),
+                          worker_id, engine, messages, logger.level, timer_interval,
+                          shared, generation),
                 )
                 process.start()
                 return Worker(process, worker_id, parent, analytics)
             except BaseException:
                 parent.close()
+                if generation is not None:
+                    step_queue.release(worker_id, generation)
                 if process is not None and process.pid is not None and process.is_alive():
                     process.terminate()
                     process.join()
