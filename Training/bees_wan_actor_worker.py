@@ -2168,6 +2168,7 @@ class BrokerClient:
         payload: Any = None,
         encoded_upload: Optional[bytes] = None,
         raw_upload: bool = False,
+        upload_steps: Optional[int] = None,
         request_timeout: Optional[float] = None,
     ) -> Tuple[int, Mapping[str, str], bytes]:
         if raw_upload and encoded_upload is None:
@@ -2191,6 +2192,8 @@ class BrokerClient:
         }
         if raw_upload:
             headers["X-Bees-Trajectory-Encoding"] = "raw"
+        if upload_steps is not None:
+            headers["X-Bees-Trajectory-Steps"] = str(upload_steps)
         if profiler is not None:
             headers["X-Bees-Upload-Diagnostics"] = "1"
             profiler.observe_upload_payload(len(body) if body is not None else 0)
@@ -2472,7 +2475,9 @@ class BrokerClient:
             local.encoded_cohort = (payload,body,raw,size,encode_seconds)
         started = time.perf_counter()
         try:
-            self._request("POST","/trajectories",encoded_upload=body,raw_upload=raw)
+            self._request("POST","/trajectories",encoded_upload=body,raw_upload=raw,
+                          upload_steps=(_trajectory_step_count(payload["trajectories"])
+                                        if self._demand_admission else None))
         except BrokerBackpressure:
             if self._demand_admission:
                 self._admission_pressure = True
