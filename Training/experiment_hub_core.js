@@ -1552,10 +1552,11 @@ function beesWanGroupBlock(snapshot,job) {
     const children=members.filter(item=>item.project_id==='bees_rollout');
     const processSlots=children.reduce((sum,item)=>sum+(item.frozen_parameters?.actor_processes??1),0);
     if(members.length!==actors+1||children.length!==actors||
-        processSlots!==(learner.frozen_parameters.wan_actor_slots??actors)||
-        children.some(item=>item.status!=='waiting_adapter'||item.dispatch_id)||
-        learner.status!=='waiting_adapter'||learner.dispatch_id)
-        return 'All Bees WAN members must be reserved and unstarted before bundle authorization.';
+        processSlots!==(learner.frozen_parameters.wan_actor_slots??actors))
+        return 'Bees WAN bundle membership or reserved actor slots differ.';
+    if(!['waiting_adapter','start_requested','launch_requested','running'].includes(learner.status)||
+        learner.capacity_released_at)
+        return 'The frozen Bees learner is no longer available for actor Start.';
     const owners=new Set([learner.assigned_machine_id]);
     for(let slot=0;slot<actors;slot++) {
         const actor=children.find(child=>
@@ -1570,6 +1571,9 @@ function beesWanGroupBlock(snapshot,job) {
                     actor.frozen_parameters[key]!==learner.frozen_parameters[key]))
             return 'Bees WAN slot, machine, worker/runtime or broker key differs from the learner.';
         owners.add(actor.assigned_machine_id);
+        // An optional WAN member must not hold up another member's
+        // Start. Verify its live lease and runtime only when starting it.
+        if(actor.id!==job.id)continue;
         const host=snapshot.machines.find(m=>m.id===actor.assigned_machine_id);
         const lease=snapshot.reservations.find(item=>
             item.id===actor.lease_id&&
@@ -8080,7 +8084,23 @@ class ExperimentHub {
                 plan.reuse_wan_group===true&&plan.promoted_bundle_id===value.bundle_id&&
                 plan.promoted_job_id===members[0].id)))
             throw Error('Current native automation does not authorize this Bees WAN winner bundle.');
-        for(const job of members) {
+        const pending=(this.state.bundle_start_plans||[]).find(plan=>
+            plan.bundle_id===value.bundle_id&&
+            ['pending','needs_review'].includes(plan.status));
+        const bees=members[0].project_id==='bees_native'&&
+            members.slice(1).every(job=>job.project_id==='bees_rollout');
+        // Manual Bees launches are explicitly authorized against the
+        // complete frozen membership, but only ready members dispatch.
+        // Scheduled/automated and other project bundles keep their
+        // existing all-ready approval contract.
+        const elastic=bees&&origin==='operator'&&!pending;
+        const learner=members[0];
+        if(elastic&&!nativeStartReadiness(snapshot,learner).eligible&&
+            !(learner.dispatch_id&&['start_requested','launch_requested','running'].includes(learner.status)))
+            throw Error('The Bees learner must be ready or already active.');
+        const ready=elastic?members.filter(job=>nativeStartReadiness(snapshot,job).eligible):members;
+        if(!ready.length)throw Error('No remaining Bees bundle members are ready to Start.');
+        for(const job of ready) {
             const readiness=nativeStartReadiness(snapshot,job);
             if(!readiness.eligible)
                 throw Error('Bundle member '+job.resource_bundle.index+
@@ -8090,15 +8110,12 @@ class ExperimentHub {
                 ['tinybrains_rollout','courier_lineage'].includes(job.project_id))
                 throw Error('Distributed rollout groups use their own verified learner barrier.');
         }
-        const pending=(this.state.bundle_start_plans||[]).find(plan=>
-            plan.bundle_id===value.bundle_id&&
-            ['pending','needs_review'].includes(plan.status));
         if(pending?.status==='needs_review')
             throw Error('Cancel the review-required bundle launch plan before manually starting its members.');
         if(pending&&value.release_on_terminal!==true)
             throw Error('This preapproved bundle has frozen terminal release enabled; cancel the pending plan before changing the release policy.');
         const next=copy(this.state),startedAt=now(),dispatches=[];
-        for(const job of members) {
+        for(const job of ready) {
             const selected=next.jobs.find(item=>item.id===job.id);
             selected.status='start_requested';
             if(origin==='automation')
@@ -8120,6 +8137,7 @@ class ExperimentHub {
         }
         this.commit(next);
         return {bundle_id:value.bundle_id,starts_authorized:dispatches.length,
+            ...(elastic?{remaining_unstarted:members.filter(job=>!job.dispatch_id&&!ready.includes(job)&&job.status==='waiting_adapter').length}:{}),
             dispatches,simultaneous_start_guaranteed:false,
             release_on_terminal:value.release_on_terminal===true};
     }
