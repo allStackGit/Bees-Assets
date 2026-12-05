@@ -2249,12 +2249,19 @@ impl BattleCatalog {
         if !matches!(side, 1 | 2) || count == 0 || count > 32768 {
             return Err(invalid("invalid original fleet batch size or faction"));
         }
+        let purchased_ids = (moves.len() > 1).then(|| progress.purchases.iter()
+            .map(|(_, ship)| ship.fleet_ship_id)
+            .collect::<HashSet<_>>());
         let mut seen = HashSet::with_capacity(moves.len());
         let mut assignments = Vec::with_capacity(moves.len());
         for &(id, from, to, kind) in moves {
             let owner = progress.authored_roster.get(&id);
+            let is_purchased = purchased_ids.as_ref().map_or_else(
+                || progress.purchased_ship(id).is_some(),
+                |ids| ids.contains(&id),
+            );
             if id <= 0 || !seen.insert(id) || from < 0 || to < 0 ||
-                from == to || progress.purchased_ship(id).is_some() ||
+                from == to || is_purchased ||
                 progress.is_retired_saved_squad(to) ||
                 owner.is_some_and(|row| row.side != side ||
                     row.current_saved_squad_id != from ||
