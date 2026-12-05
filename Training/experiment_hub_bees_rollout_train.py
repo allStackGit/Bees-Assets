@@ -313,12 +313,23 @@ def main(argv=None) -> int:
     # Lock one machine-local communicator port block for the actor lifetime.
     root = Path(job["output_root"])
     adaptive = job.get("auto_envs") is True
+    # Auto starts describe a provisional arena population. Amortize the
+    # player/communicator cost before scaling the physical player count.
+    # Explicit fixed populations retain their existing one-arena contract.
+    density = 1
+    if adaptive and job["ram_quota_mb"] >= 4096:
+        density = min(8, max(1, job["cpu_quota"] // 2))
+    initial_envs = max(job.get("actor_processes", 1),
+                       (job["envs"] + density - 1) // density)
+    os.environ["BEES_LOCAL_ARENAS_PER_PROCESS"] = str(density)
+    print(f"[Bees WAN arenas] initial_players={initial_envs} "
+          f"arenas_per_player={density} arenas={initial_envs*density}", flush=True)
     env_capacity = MAX_NATIVE_REMOTE_ENVS if adaptive else job["envs"]
     base_port, port_lock = reserve_base_port(root, job["job_id"], env_capacity)
     if adaptive:
         target = root / "actor-env-target"
         with target.open("x", encoding="ascii") as stream:
-            stream.write(str(job["envs"]) + "\n")
+            stream.write(str(initial_envs) + "\n")
         process_target = root / "actor-process-target"
         with process_target.open("x", encoding="ascii") as stream:
             stream.write(str(job.get("actor_processes", 1)) + "\n")
@@ -380,6 +391,8 @@ def main(argv=None) -> int:
                         ("actor_count","actor_process_count","count"),
                         ("actor_count_trial_active","actor_process_trial_active","count"),
                         ("env_count","actor_active_environments","count"),
+                        ("arenas_per_process","actor_arenas_per_process","count"),
+                        ("active_arenas","actor_active_arenas","count"),
                         ("adaptive_target","actor_target_environments","count"),
                         ("adaptive_memory_bytes","actor_adaptive_memory_bytes","count"),
                         ("effective_actor_cpus","actor_effective_cpu_capacity","count"),
@@ -434,7 +447,7 @@ def main(argv=None) -> int:
         telemetry_thread.start()
         actor_argv = [
             "--actor-key", "hub-" + job["learner_job_id"] + "-" + str(job["slot"]),
-            "--envs", str(job["envs"]),
+            "--envs", str(initial_envs),
             "--env-capacity", str(env_capacity),
             "--actors", str(job.get("actor_processes", 1)),
             "--broker-host", "127.0.0.1",
