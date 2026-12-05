@@ -552,7 +552,11 @@ struct GameMiningAsteroid {
     health: i32,
     /// Exact collider path relative to the asteroid root. No guessed
     /// mining radius or duplicate training-only resource entity.
+    #[serde(default)]
     local_vertices: Vec<[f32; 2]>,
+    /// Separate source PolygonCollider2D paths for compound mine outlines.
+    #[serde(default)]
+    local_paths: Vec<Vec<[f32; 2]>>,
     #[serde(default)]
     velocity: [f32; 2],
     #[serde(default)]
@@ -632,7 +636,12 @@ struct GameBombObservation {
 enum GameCollider {
     Circle { offset: [f32; 2], radius: f32 },
     Box { offset: [f32; 2], half_extents: [f32; 2] },
-    Polygon { vertices: Vec<[f32; 2]> },
+    Polygon {
+        #[serde(default)]
+        vertices: Vec<[f32; 2]>,
+        #[serde(default)]
+        paths: Vec<Vec<[f32; 2]>>,
+    },
 }
 
 impl GameCollider {
@@ -650,18 +659,28 @@ impl GameCollider {
                     half_extents.x > 0.0 && half_extents.y > 0.0)
                     .then_some(ShipShape::Box { offset, half_extents })
             }
-            Self::Polygon { vertices } => {
-                if !(3..=8192).contains(&vertices.len()) {
-                    return None;
-                }
-                let points = vertices.into_iter()
-                    .map(|point| Vec2::new(point[0], point[1]))
-                    .collect::<Vec<_>>();
-                points.iter().all(|point| point.is_finite()).then(||
-                    ShipShape::Polygon(Arc::from(points.into_boxed_slice()))
-                )
-            }
+            Self::Polygon { vertices, paths } => polygon_paths_into_shape(
+                if paths.is_empty() { vec![vertices] } else { paths },
+            ),
         }
+    }
+}
+
+fn polygon_paths_into_shape(paths: Vec<Vec<[f32; 2]>>) -> Option<ShipShape> {
+    if paths.is_empty() || paths.iter().map(Vec::len).sum::<usize>() > 8192 ||
+        paths.iter().any(|path| path.len() < 3 ||
+            path.iter().flatten().any(|point| !point.is_finite()))
+    {
+        return None;
+    }
+    let mut paths = paths.into_iter().map(|path| path.into_iter()
+        .map(|point| Vec2::new(point[0], point[1])).collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    if paths.len() == 1 {
+        Some(ShipShape::Polygon(Arc::from(paths.pop().unwrap().into_boxed_slice())))
+    } else {
+        Some(ShipShape::CompoundPolygon(Arc::from(paths.into_iter().map(|path|
+            Arc::from(path.into_boxed_slice())).collect::<Vec<_>>().into_boxed_slice())))
     }
 }
 
@@ -1381,18 +1400,19 @@ impl NativePhysicalScene {
                 !resource.rotation_degrees.is_finite() ||
                 !resource.angular_velocity_degrees.is_finite() ||
                 resource.layer >= 32 || resource.health <= 0 ||
-                !(3..=8192).contains(&resource.local_vertices.len())
+                resource.local_paths.is_empty() &&
+                    !(3..=8192).contains(&resource.local_vertices.len())
             {
                 return Err(invalid("invalid native mining asteroid identity, health or pose"));
             }
-            let vertices = resource.local_vertices.into_iter()
-                .map(|p| Vec2::new(p[0], p[1])).collect::<Vec<_>>();
-            if vertices.iter().any(|p| !p.is_finite()) {
-                return Err(invalid("native mining asteroid has nonfinite collider vertices"));
-            }
+            let paths = if resource.local_paths.is_empty() {
+                vec![resource.local_vertices]
+            } else { resource.local_paths };
+            let shape = polygon_paths_into_shape(paths)
+                .ok_or(invalid("native mining asteroid has invalid collider paths"))?;
             let body = ObstacleBody::new(id,
                 Pose { position, rotation_degrees: resource.rotation_degrees },
-                resource.layer, ShipShape::Polygon(Arc::from(vertices.into_boxed_slice())),
+                resource.layer, shape,
                 velocity, resource.angular_velocity_degrees,
             ).map_err(|_| invalid("invalid native mining asteroid physical collider"))?;
             let vitals = ObstacleVitals::new(resource.health, resource.health)
