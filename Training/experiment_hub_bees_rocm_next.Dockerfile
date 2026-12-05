@@ -19,9 +19,13 @@ RUN python -m pip install --no-cache-dir --upgrade pip 'setuptools<81' wheel \
 # 1.23.5 (which has Python 3.11 wheels) and the normal dependency resolver.
 # cattrs 22.2 introduced Python 3.11 support; grpcio 1.53.2 has
 # CPython 3.11 Linux wheels and matches Unity's later dependency ceiling.
+# Retain PettingZoo's original API and relax only its Python metadata too.
+# TensorBoard 2.14.1 retains the protobuf 3.20 / gRPC 1.53 contract.
 RUN set -e; mkdir -p /tmp/mlagents-wheels/original /tmp/mlagents-wheels/unpacked /tmp/mlagents-wheels/compatible \
     && python -m pip download --ignore-requires-python --no-deps --only-binary=:all: \
         --dest /tmp/mlagents-wheels/original 'mlagents==1.1.0' 'mlagents-envs==1.1.0' \
+    && python -m pip wheel --ignore-requires-python --no-deps --no-build-isolation \
+        --wheel-dir /tmp/mlagents-wheels/original 'pettingzoo==1.15.0' \
     && for whl in /tmp/mlagents-wheels/original/*.whl; do \
         python -m wheel unpack "$whl" -d /tmp/mlagents-wheels/unpacked; \
     done \
@@ -37,7 +41,8 @@ RUN set -e; mkdir -p /tmp/mlagents-wheels/original /tmp/mlagents-wheels/unpacked
     done \
     && python -m pip install --no-cache-dir --only-binary=grpcio \
         /tmp/mlagents-wheels/compatible/*.whl 'numpy==1.23.5' 'grpcio==1.53.2' \
-        'onnxruntime==1.19.2' tensorboard psutil 'setuptools<81' \
+        'onnxruntime==1.19.2' 'tensorboard==2.14.1' 'protobuf==3.20.3' \
+        'h5py==3.11.0' 'huggingface-hub==0.23.5' psutil 'setuptools<81' \
         "torch==$BEES_TORCH_VERSION" \
     && python -m pip check \
     && python -c 'import sys, torch, triton, mlagents, mlagents_envs, yaml, tensorboard, onnxruntime; from mlagents.trainers.poca.trainer import POCATrainer; from mlagents.trainers.settings import RunOptions; assert sys.version_info[:2]==(3,11) and torch.version.hip; print(sys.version, torch.__version__, torch.version.hip, triton.__version__)' \
