@@ -48,6 +48,47 @@ function vector(source, raw) {
     return values;
 }
 
+function polygonShape(source, body, scale, offset) {
+    if (scale.some(value => value === 0)) {
+        fail(source, 'zero-scale polygon collider');
+    }
+    const raw = /m_Points:\r?\n    m_Paths:\r?\n([\s\S]*?)(?=\n  m_\w+:|$)/.exec(body)?.[1];
+    if (raw === undefined) fail(source, 'missing polygon paths');
+    const paths = [];
+    for (const line of raw.split(/\r?\n/)) {
+        if (/^    - - \{x: /.test(line)) {
+            paths.push([vector(source, line).map((value, axis) =>
+                value * scale[axis] + offset[axis])]);
+        } else if (/^      - \{x: /.test(line)) {
+            if (!paths.length) fail(source, 'polygon vertex before path');
+            paths[paths.length - 1].push(vector(source, line).map((value, axis) =>
+                value * scale[axis] + offset[axis]));
+        } else if (line.trim()) {
+            fail(source, 'unsupported polygon path encoding: ' + line.trim());
+        }
+    }
+    const totalVertices = paths.reduce((sum, path) => sum + path.length, 0);
+    if (!paths.length || paths.length > 64 || totalVertices > 8192 ||
+        paths.some(path => path.length < 3 ||
+            path.some(point => point.some(value => !Number.isFinite(value))))) {
+        fail(source, 'invalid polygon collider paths');
+    }
+    for (const path of paths) {
+        let twiceArea = 0;
+        for (let index = 0; index < path.length; index++) {
+            const [x, y] = path[index];
+            const [nextX, nextY] = path[(index + 1) % path.length];
+            twiceArea += x * nextY - y * nextX;
+        }
+        if (!Number.isFinite(twiceArea) || Math.abs(twiceArea) <= 1e-6) {
+            fail(source, 'degenerate polygon path');
+        }
+    }
+    return paths.length === 1
+        ? { kind: 'polygon', vertices: paths[0] }
+        : { kind: 'polygon', paths };
+}
+
 // These three projectiles use Animator events as GAMEPLAY callbacks.
 // The mapping is only the prefab -> controller -> clip asset path; the
 // actual event times and collider radii are always read from source clips.
@@ -164,6 +205,8 @@ function importProjectile(name, content) {
                 .map((v, i) => Math.abs(v * scale[i] * 0.5));
             if (half_extents.some(v => v <= 0)) fail(source, 'invalid box dimensions');
             shape = { kind: 'box', offset, half_extents };
+        } else if (collider.kind === 'PolygonCollider2D') {
+            shape = polygonShape(source, collider.body, scale, offset);
         } else {
             fail(source, `unsupported projectile collider: ${collider.kind}`);
         }
