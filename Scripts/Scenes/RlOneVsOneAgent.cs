@@ -538,6 +538,7 @@ internal sealed class RlOneVsOneAgent : Agent
 
     private void FixedUpdate()
     {
+        using var profile = global::RlTrainingStageProfile.Measure(global::RlTrainingStageProfile.Stage.AgentFixedUpdate);
         ProvisionAgentsForSpawnedShips(_stage);
         if (_stage == null || !_stage.IsTrainingNueralNetwork || IsEpisodeConcluding ||
             !IsCurrentController() || !TryBindShip())
@@ -556,6 +557,7 @@ internal sealed class RlOneVsOneAgent : Agent
 
     public override void CollectObservations(VectorSensor sensor)
     {
+        using var profile = global::RlTrainingStageProfile.Measure(global::RlTrainingStageProfile.Stage.Observations);
         if (_endingShipTrajectory || IsEpisodeConcluding || !IsCurrentController() || !TryBindShip())
         {
             AddInactivePolicyObservations(sensor);
@@ -583,6 +585,7 @@ internal sealed class RlOneVsOneAgent : Agent
 
     public override void WriteDiscreteActionMask(IDiscreteActionMask actionMask)
     {
+        using var profile = global::RlTrainingStageProfile.Measure(global::RlTrainingStageProfile.Stage.ActionMask);
         bool canControl = !IsEpisodeConcluding && IsCurrentController() && TryBindShip();
         for (int slot = 0; slot < MaxWeaponSlots; slot++)
         {
@@ -605,6 +608,7 @@ internal sealed class RlOneVsOneAgent : Agent
 
     public override void OnActionReceived(ActionBuffers actions)
     {
+        using var profile = global::RlTrainingStageProfile.Measure(global::RlTrainingStageProfile.Stage.Actions);
         if (IsEpisodeConcluding || !IsCurrentController() || !TryBindShip())
         {
             return;
