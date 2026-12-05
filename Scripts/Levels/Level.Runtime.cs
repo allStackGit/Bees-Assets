@@ -70,6 +70,7 @@ namespace Assets.Scripts.Levels
         private readonly List<ScaledTimer> _loopTimers = new List<ScaledTimer>();
         void Update()
         {
+            using var profile = global::RlTrainingStageProfile.Measure(global::RlTrainingStageProfile.Stage.LevelUpdate);
             if (State.GameOver && !State.LevelEnded)
             {
                 LevelOver();
