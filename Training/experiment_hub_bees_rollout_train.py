@@ -313,14 +313,14 @@ def main(argv=None) -> int:
     # Lock one machine-local communicator port block for the actor lifetime.
     root = Path(job["output_root"])
     adaptive = job.get("auto_envs") is True
-    # Auto starts describe a provisional arena population. Amortize the
-    # player/communicator cost before scaling the physical player count.
+    # The Hub's environment count remains a physical Unity player count.
+    # Automatic reservations choose a conservative initial population;
+    # measured historical player counts are not divided a second time.
     # Explicit fixed populations retain their existing one-arena contract.
     density = 1
     if adaptive and job["ram_quota_mb"] >= 4096:
         density = min(8, max(1, job["cpu_quota"] // 2))
-    initial_envs = max(job.get("actor_processes", 1),
-                       (job["envs"] + density - 1) // density)
+    initial_envs = job["envs"]
     os.environ["BEES_LOCAL_ARENAS_PER_PROCESS"] = str(density)
     print(f"[Bees WAN arenas] initial_players={initial_envs} "
           f"arenas_per_player={density} arenas={initial_envs*density}", flush=True)
@@ -419,6 +419,7 @@ def main(argv=None) -> int:
                         metrics["actor_capacity_sample_" + field] = {
                             "value": measured_supply[field], "unit": unit,
                         }
+                    metrics["actor_capacity_sample_arenas_per_process"] = {"value": density, "unit": "count"}
                 if metrics:
                     report = {
                         "schema_version": 1, "source": "hub-metrics-v1",
