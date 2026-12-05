@@ -479,6 +479,7 @@ function selectChartMetrics(reported,observed,preferred,stepsCompleted) {
             'pipeline_cpu_throttle_pressure','pipeline_ram_lease_pressure',
             'pipeline_gpu_host_busy_pressure',
             'pipeline_gpu_mixed_host_evidence','pipeline_gpu_host_busy_device_share',
+            'pipeline_gpu_host_mean_busy_fraction',
             'pipeline_cpu_underuse_evidence','pipeline_gpu_idle_evidence',
             'pipeline_remote_wait_dominant',
             'pipeline_remote_wait_owner','pipeline_remote_wait_competing_collectors',
@@ -606,12 +607,16 @@ class BottleneckEvidence {
         const gpuBusy=eligibleGpu
             ?Array.from({length:gpuCount},(_,i)=>percent(
                 'host_gpu_'+i+'_busy_pct')):[];
-        const allGpuKnown=gpuBusy.length>0&&gpuBusy.every(x=>x!==null);
-        if(allGpuKnown)
-            // Share of *assigned physical devices* observed at high host
-            // occupancy; not a per-job GPU utilization measurement.
+        const allGpuKnown=gpuBusy.length>0&&gpuBusy.every(x=>x!==null&&x<=100);
+        if(allGpuKnown) {
+            // Share of assigned physical devices observed at >=90% host
+            // occupancy, not their mean occupancy. Preserve this saturation
+            // signal and report mean occupancy under a distinct metric.
             add('pipeline_gpu_host_busy_device_share',
                 gpuBusy.filter(x=>x>=90).length/gpuBusy.length);
+            add('pipeline_gpu_host_mean_busy_fraction',
+                gpuBusy.reduce((sum,value)=>sum+value,0)/(100*gpuBusy.length));
+        }
         const resourceHints={
             cpuBusy:cpu!==null&&cpu>=90,
             cpuIdle:cpu!==null&&cpu<=40,
