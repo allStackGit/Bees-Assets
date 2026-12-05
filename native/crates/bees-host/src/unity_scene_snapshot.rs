@@ -5341,12 +5341,23 @@ impl NativePhysicalScene {
         // Exact Pluto evacuation cues must name the physical source that
         // can emit them: a live Yellow Jacket contact, or a live authored
         // Split Shot mount at its real weapon slot.
+        let campaign_player_side = authored.campaign_dialogue
+            .map(|story| story.player_side());
         let known_yellow_jackets = authored.entities.iter().filter_map(|entity|
             match entity {
                 NativeAuthoredEntity::Ship(ship) if !ship.vitals.is_dead() &&
+                    campaign_player_side.is_some_and(|side|
+                        ship.side > 0 && ship.side != side) &&
                     matches!(&ship.special,
                         Some(crate::ship_specials::NativeAuthoredShipSpecial::YellowJacket { .. })) =>
                     Some(ship.entity_id),
+                _ => None,
+            }
+        ).collect::<std::collections::HashSet<_>>();
+        let known_player_ships = authored.entities.iter().filter_map(|entity|
+            match entity {
+                NativeAuthoredEntity::Ship(ship) if !ship.vitals.is_dead() &&
+                    campaign_player_side == Some(ship.side) => Some(ship.entity_id),
                 _ => None,
             }
         ).collect::<std::collections::HashSet<_>>();
@@ -5392,7 +5403,7 @@ impl NativePhysicalScene {
         authored.metadata.stage_scripted_queues(
             &authored.squads, setup.scripted_queues, &deferred_squads,
             &entry_squads, &known_ships, &known_yellow_jackets,
-            &known_splitter_weapons, &known_map_objects,
+            &known_player_ships, &known_splitter_weapons, &known_map_objects,
             &known_mining_asteroids, &vacant_squads,
             setup.demolition.map(|objective|
                 (objective.attacking_side, objective.target_map_object_id)),

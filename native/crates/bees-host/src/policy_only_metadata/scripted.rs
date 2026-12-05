@@ -375,6 +375,7 @@ impl NativePolicyOnlyMetadata {
         with_entry_order: &HashSet<i64>,
         known_ships: &HashSet<i64>,
         known_yellow_jackets: &HashSet<i64>,
+        known_player_ships: &HashSet<i64>,
         known_splitter_weapons: &HashSet<(i64, u8)>,
         known_map_objects: &HashSet<i64>,
         known_mining_asteroids: &HashSet<i64>,
@@ -484,8 +485,9 @@ impl NativePolicyOnlyMetadata {
                     let event = NativeMissionEvent::CampaignCue(cue);
                     let cue_source_is_authentic = match cue {
                         NativeMissionCue::PlutoEvacuationYellowJacketHitBy {
-                            ship_id, ..
-                        } => known_yellow_jackets.contains(&ship_id),
+                            ship_id, target_id,
+                        } => known_yellow_jackets.contains(&ship_id) &&
+                            known_player_ships.contains(&target_id),
                         NativeMissionCue::PlutoEvacuationSplitterShotBy {
                             ship_id, slot,
                         } => known_splitter_weapons.contains(&(ship_id, slot)),
