@@ -1111,7 +1111,8 @@ def _gpu_inference_plan_active():
 
 
 @contextmanager
-def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=False):
+def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=False,
+                         graph_staging=None, action_mask=None):
     """Use CPU decision presence to avoid GPU nonzero synchronization.
 
     Bind only for one feed-forward structured Torch actor evaluation. The
@@ -1201,11 +1202,35 @@ def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=F
                 active = np.pad(active,(0,padding),constant_values=-1)
                 scope["entity_weapon_sets"]["active_padded"] = True
             arrays.append(("entity_weapon_sets",active))
-    # One small host-to-device transfer for all occupied-index metadata.
-    # No device scalar reads or data-dependent CUDA allocations are needed.
-    indices = torch.from_numpy(np.concatenate(
-        [a for _,a in arrays]+[a for _,a,_ in segments])).to(
-        device=device, non_blocking=True)
+    # Construct the complete layout before allocating device buffers, so a
+    # graph replay can copy directly into the captured flat input addresses.
+    index_values = np.concatenate([a for _,a in arrays]+[a for _,a,_ in segments])
+    if compact:
+        features["fixed"] = np.concatenate(
+            [values[:,start:start+size] for start,size in _NORMALIZED_FIXED_RANGES],axis=1)
+        features["self_weapons"] = values[:,SELF_WEAPON_START:
+            SELF_WEAPON_START+BEES_WEAPON_SLOTS*SELF_WEAPON_SIZE].reshape(
+                batch_size,BEES_WEAPON_SLOTS,SELF_WEAPON_SIZE)
+        features["faction"] = values[:,FACTION_INDEX:FACTION_INDEX+1]
+        if action_mask is not None:
+            features["action_mask"] = action_mask
+        flat_values = np.concatenate([value.reshape(-1) for value in features.values()])
+    graph_key = None
+    if graph_buckets and graph_staging is not None:
+        # Scalar metadata and all view shapes determine the captured code
+        # paths, offsets and launch dimensions. Never key by tensor values.
+        layout = (
+            tuple((name,tuple(sorted(meta.items())) if isinstance(meta,dict) else meta)
+                  for name,meta in scope.items()),
+            tuple((name,len(array)) for name,array in arrays),
+            tuple((name,len(array),maximum) for name,array,maximum in segments),
+            tuple((name,value.shape) for name,value in features.items()),
+        )
+        indices,flat,graph_key = graph_staging(policy,layout,index_values,flat_values,device)
+    else:
+        indices = torch.from_numpy(index_values).to(device=device,non_blocking=True)
+        if compact:
+            flat = torch.from_numpy(flat_values).to(device=device,non_blocking=True)
     offset = 0
     for name,array in arrays:
         scope[name]["active"] = indices[offset:offset+len(array)]
@@ -1215,18 +1240,6 @@ def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=F
         offset += len(array)
     packed_input = None
     if compact:
-        # The structured encoder already accepts compact feature views for
-        # learner minibatches. Gather the same features directly from the
-        # incoming CPU decisions, omitting padded slots before H2D.
-        features["fixed"] = np.concatenate(
-            [values[:,start:start+size] for start,size in _NORMALIZED_FIXED_RANGES],axis=1)
-        features["self_weapons"] = values[:,SELF_WEAPON_START:
-            SELF_WEAPON_START+BEES_WEAPON_SLOTS*SELF_WEAPON_SIZE].reshape(
-                batch_size,BEES_WEAPON_SLOTS,SELF_WEAPON_SIZE)
-        features["faction"] = values[:,FACTION_INDEX:FACTION_INDEX+1]
-        flat = torch.from_numpy(np.concatenate(
-            [value.reshape(-1) for value in features.values()])).to(
-                device=device,non_blocking=True)
         offset = 0
         scope["features"] = {}
         for name,value in features.items():
@@ -1235,9 +1248,9 @@ def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=F
         packed_input = scope["features"]["faction"]
     plan = {"full":scope,"gpu_inference":True}
     if graph_buckets:
-        # All GPU tensor views in the plan are backed by these two flat
-        # allocations. Replay updates them with two copies, not one per view.
-        plan["graph_inputs"] = (indices, flat)
+        plan["graph_inputs"] = (indices,flat)
+        if graph_key is not None:
+            plan["graph_key"] = graph_key
     token = set_training_packed_entity_plan(plan,observation=packed_input)
     scope_token = set_training_packed_entity_scope("full")
     limits_token = set_training_slot_limits(None)
