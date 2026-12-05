@@ -14,13 +14,14 @@ ARG BEES_TORCH_VERSION=2.15.0+rocm10.2.0
 RUN python -m pip install --no-cache-dir --upgrade pip 'setuptools<81' wheel \
     && python -m pip install --no-cache-dir --index-url "$BEES_TORCH_INDEX" \
         "torch[device-gfx1201]==$BEES_TORCH_VERSION"
-# Keep Unity's release-22 Python code and wire protocol. Repackage only
-# dependency metadata for this experimental environment, retaining NumPy
+# Keep Unity's release-22 wire protocol and trainer behavior. Repackage
+# dependency metadata and regenerate legacy Python protobuf bindings, retaining NumPy
 # 1.23.5 (which has Python 3.11 wheels) and the normal dependency resolver.
 # cattrs 22.2 introduced Python 3.11 support; grpcio 1.53.2 has
 # CPython 3.11 Linux wheels and matches Unity's later dependency ceiling.
 # Retain PettingZoo's original API and relax only its Python metadata too.
-# TensorBoard 2.14.1 retains the protobuf 3.20 / gRPC 1.53 contract.
+# Use native upb protobuf on Python 3.11; legacy direct descriptor constructors
+# require regeneration from the original serialized descriptors, not new schemas.
 RUN set -e; mkdir -p /tmp/mlagents-wheels/original /tmp/mlagents-wheels/unpacked /tmp/mlagents-wheels/compatible \
     && python -m pip download --ignore-requires-python --no-deps --only-binary=:all: \
         --dest /tmp/mlagents-wheels/original 'mlagents==1.1.0' 'mlagents-envs==1.1.0' \
@@ -30,23 +31,74 @@ RUN set -e; mkdir -p /tmp/mlagents-wheels/original /tmp/mlagents-wheels/unpacked
     && (cd /tmp/mlagents-wheels/pettingzoo-source && python setup.py bdist_wheel --dist-dir /tmp/mlagents-wheels/original) \
     && for whl in /tmp/mlagents-wheels/original/*.whl; do \
         python -m wheel unpack "$whl" -d /tmp/mlagents-wheels/unpacked; \
-    done \
-    && for package in /tmp/mlagents-wheels/unpacked/*; do \
+    done
+# Release 22's generated Python files construct descriptors directly. The
+# identical serialized FileDescriptorProto is already embedded in each file.
+# Rebuild the bindings using the modern generated-code API without changing
+# any field number, type, enum, service, dependency or Unity protocol.
+RUN python - <<'PY'
+import ast
+from pathlib import Path
+
+root = Path("/tmp/mlagents-wheels/unpacked")
+files = sorted(root.glob("*/mlagents_envs/communicator_objects/*_pb2.py"))
+assert files, "ML-Agents communicator bindings missing"
+for path in files:
+    source = path.read_text()
+    tree = ast.parse(source)
+    descriptor = next(
+        node.value for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "DESCRIPTOR" for t in node.targets)
+    )
+    value = next(k.value for k in descriptor.keywords if k.arg == "serialized_pb")
+    if isinstance(value, ast.Call):
+        assert isinstance(value.func, ast.Name) and value.func.id == "_b"
+        assert len(value.args) == 1
+        value = value.args[0]
+    serialized = ast.literal_eval(value)
+    if isinstance(serialized, str):
+        serialized = serialized.encode("latin1")
+    assert isinstance(serialized, bytes)
+    dependencies = [
+        ast.get_source_segment(source, node) for node in tree.body
+        if isinstance(node, ast.ImportFrom) and node.module
+        and (node.module.startswith("mlagents_envs.communicator_objects")
+             or (node.module.startswith("google.protobuf")
+                 and any(alias.name.endswith("_pb2") for alias in node.names)))
+    ]
+    generated = "\n".join([
+        "# Regenerated from the original Unity release-22 serialized descriptor.",
+        "from google.protobuf import descriptor_pool as _descriptor_pool",
+        "from google.protobuf.internal import builder as _builder",
+        *dependencies,
+        "DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(" + repr(serialized) + ")",
+        "_builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, globals())",
+        "_builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, __name__, globals())",
+        "",
+    ])
+    compile(generated, str(path), "exec")
+    path.write_text(generated)
+print("Regenerated", len(files), "Unity communicator protobuf modules")
+PY
+RUN set -e; for package in /tmp/mlagents-wheels/unpacked/*; do \
         sed -i -E \
           -e 's/^Requires-Python:.*/Requires-Python: >=3.11,<3.12/' \
           -e 's/^Requires-Dist: torch([[:space:]<>=!~;(].*)?$/Requires-Dist: torch>=2.1.1/' \
           -e 's/^Requires-Dist: cattrs([[:space:]<>=!~;(].*)?$/Requires-Dist: cattrs>=22.2,<23/' \
           -e 's/^Requires-Dist: grpcio([[:space:]<>=!~;(].*)?$/Requires-Dist: grpcio>=1.11.0,<=1.53.2/' \
+          -e 's/^Requires-Dist: protobuf([[:space:]<>=!~;(].*)?$/Requires-Dist: protobuf>=4.25.8,<5/' \
           "$package"/*.dist-info/METADATA; \
         grep -E '^Requires-(Python|Dist):' "$package"/*.dist-info/METADATA; \
         python -m wheel pack "$package" -d /tmp/mlagents-wheels/compatible; \
     done \
-    && python -m pip install --no-cache-dir --only-binary=grpcio \
+    && python -m pip install --no-cache-dir --only-binary=grpcio,protobuf \
         /tmp/mlagents-wheels/compatible/*.whl 'numpy==1.23.5' 'grpcio==1.53.2' \
-        'onnxruntime==1.19.2' 'tensorboard==2.14.1' 'protobuf==3.20.3' \
+        'onnxruntime==1.19.2' 'tensorboard==2.14.1' 'protobuf==4.25.8' \
         'h5py==3.11.0' 'huggingface-hub==0.23.5' psutil 'setuptools<81' \
         "torch==$BEES_TORCH_VERSION" \
     && python -m pip check \
+    && python -c 'import importlib, pkgutil; from google.protobuf.internal import api_implementation; from mlagents_envs import communicator_objects as co; from mlagents_envs.communicator_objects.observation_pb2 import ObservationProto; assert api_implementation.Type()=="upb"; [importlib.import_module(co.__name__+"."+m.name) for m in pkgutil.iter_modules(co.__path__) if m.name.endswith("_pb2")]; obs=ObservationProto(shape=[4]); obs.float_data.data.extend([1.,2.,3.,4.]); assert ObservationProto.FromString(obs.SerializeToString())==obs; print("Native Unity protobuf backend verified:",api_implementation.Type())' \
     && python -c 'import sys, torch, triton, mlagents, mlagents_envs, yaml, tensorboard, onnxruntime; from mlagents.trainers.poca.trainer import POCATrainer; from mlagents.trainers.settings import RunOptions; assert sys.version_info[:2]==(3,11) and torch.version.hip; print(sys.version, torch.__version__, torch.version.hip, triton.__version__)' \
     && rm -rf /tmp/mlagents-wheels
 # Release 22 uses the TorchScript exporter (opset and dynamic_axes contract).
