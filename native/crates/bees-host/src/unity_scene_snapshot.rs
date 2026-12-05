@@ -5253,7 +5253,7 @@ impl NativePhysicalScene {
                 return Err(NativePolicyOnlyLevelError::InvalidCampaignDialogue),
             Some(CampaignDialogueSpec::PlutoEvacuation {
                 player_side, protected_ship_id, speaker_mask,
-            }) if speaker_mask > 0b1111 ||
+            }) if player_side != human_side || speaker_mask > 0b1111 ||
                     !setup.survival.is_some_and(|objective|
                     objective.defending_side == player_side &&
                     objective.protected_ship_id == protected_ship_id &&
@@ -5262,7 +5262,8 @@ impl NativePhysicalScene {
                         NativeAuthoredEntity::Ship(ship)
                             if ship.entity_id == protected_ship_id &&
                             ship.side == player_side &&
-                            ship.ship_type == bees_sim::ship_assets::HUMAN_TARGET_TYPE)) ||
+                            ship.ship_type == bees_sim::ship_assets::HUMAN_TARGET_TYPE &&
+                            !ship.vitals.is_dead())) ||
                     setup.extraction.is_some() || setup.demolition.is_some() ||
                     setup.escort.is_some() =>
                 return Err(NativePolicyOnlyLevelError::InvalidCampaignDialogue),
