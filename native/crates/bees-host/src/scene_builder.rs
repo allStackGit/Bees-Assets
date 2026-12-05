@@ -29,7 +29,7 @@ use bees_sim::navigation_movement::GameMovementProfile;
 use bees_sim::map_object::CombatMapObject;
 use bees_sim::physics::{ObstacleBody, ShipShape};
 use bees_sim::obstacle::CombatObstacle;
-use bees_sim::simulation::{RandomStream, Simulation, World, WorldId};
+use bees_sim::simulation::{DotNetRandom, RandomStream, Simulation, World, WorldId};
 use crate::runtime::{NativeHostRuntime, HostInitError};
 use crate::durable_connection::DurableHiveMindConnection;
 use crate::ship_specials::NativeAuthoredShipSpecial;
@@ -528,9 +528,9 @@ impl NativeSceneAssets {
                 // CombatWorld stream so obstacle generation cannot shift
                 // asteroid or gameplay randomness.
                 const ENVIRONMENT_STREAM_SALT: u64 = 0x454E_5652;
-                let mut terrain_random = RandomStream::new(
-                    authored.seed ^ ENVIRONMENT_STREAM_SALT,
-                );
+                let terrain_seed = ((authored.seed ^ ENVIRONMENT_STREAM_SALT) &
+                    i32::MAX as u64) as i32;
+                let mut terrain_random = DotNetRandom::new(terrain_seed);
                 freeplay_terrain::spawn_rl_training(
                     &mut world.state.combat, &mut terrain_random,
                     authored.broadphase_bounds, minimum_corridor_half_width,

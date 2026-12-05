@@ -3,7 +3,7 @@ use bees_sim::collision::{Aabb, Pose};
 use bees_sim::combat_world::{CombatWorld, CombatWorldError};
 use bees_sim::geometry::Vec2;
 use bees_sim::physics::ShipShape;
-use bees_sim::simulation::RandomStream;
+use bees_sim::simulation::{DotNetRandom, RandomStream};
 
 // Unity Utilities.RandomCoordinate samples independent signed coordinates
 // and retries centers outside the map. The final attempt is kept on exhaustion.
@@ -65,7 +65,7 @@ pub(super) fn spawn(
 /// cross clear for ship movement. The per-world stream keeps native episode
 /// Level creation deterministic and independent across worlds.
 pub(super) fn spawn_rl_training(
-    world: &mut CombatWorld, random: &mut RandomStream, bounds: Aabb,
+    world: &mut CombatWorld, random: &mut DotNetRandom, bounds: Aabb,
     minimum_corridor_half_width: f32, catalog: &BoxObstacleCatalog,
 ) -> Result<Vec<(i64, i32)>, CombatWorldError> {
     const PREFAB: &str = "_Obstacle Prefab";
@@ -101,12 +101,12 @@ pub(super) fn spawn_rl_training(
     ];
     let mut order = [0usize, 1, 2, 3];
     for index in (1..order.len()).rev() {
-        order.swap(index, random.next_below((index + 1) as u64) as usize);
+        order.swap(index, random.next((index + 1) as u32) as usize);
     }
-    let desired = 1 + random.next_below((MAX_COUNT + 1) as u64) as usize;
+    let desired = 1 + random.next(MAX_COUNT as u32) as usize;
     let mut used_area = 0.0f32;
     let mut values = Vec::with_capacity(desired);
-    let mut random_unit = || (random.next_u64() >> 40) as f32 / 16_777_216.0;
+    let mut random_unit = || random.next_double() as f32;
 
     for index in order {
         if values.len() >= desired { break; }

@@ -57,6 +57,68 @@ impl RandomStream {
     }
 }
 
+/// The subtractive generator used by the Unity/Mono `System.Random`
+/// implementation that authored training obstacle layouts. Keep it
+/// separate from the faster native gameplay stream so importing legacy
+/// random contracts does not alter simulation RNG consumption.
+#[derive(Clone, Debug)]
+pub struct DotNetRandom {
+    seed_array: [i32; 56],
+    inext: usize,
+    inextp: usize,
+}
+
+impl DotNetRandom {
+    const BIG: i32 = i32::MAX;
+    const SEED: i32 = 161_803_398;
+
+    pub fn new(seed: i32) -> Self {
+        let subtraction = if seed == i32::MIN { i32::MAX } else { seed.abs() };
+        let mut seed_array = [0; 56];
+        let mut mj = Self::SEED - subtraction;
+        seed_array[55] = mj;
+        let mut mk = 1;
+        for i in 1..55 {
+            let index = (21 * i) % 55;
+            seed_array[index] = mk;
+            mk = mj - mk;
+            if mk < 0 { mk += Self::BIG; }
+            mj = seed_array[index];
+        }
+        for _ in 1..5 {
+            for i in 1..56 {
+                seed_array[i] -= seed_array[1 + (i + 30) % 55];
+                if seed_array[i] < 0 { seed_array[i] += Self::BIG; }
+            }
+        }
+        Self { seed_array, inext: 0, inextp: 21 }
+    }
+
+    fn internal_sample(&mut self) -> i32 {
+        self.inext += 1;
+        if self.inext >= 56 { self.inext = 1; }
+        self.inextp += 1;
+        if self.inextp >= 56 { self.inextp = 1; }
+        let mut value = self.seed_array[self.inext] - self.seed_array[self.inextp];
+        if value == Self::BIG { value -= 1; }
+        if value < 0 { value += Self::BIG; }
+        self.seed_array[self.inext] = value;
+        value
+    }
+
+    /// Equivalent to `System.Random.Next(maxValue)` for positive bounds.
+    pub fn next(&mut self, max_exclusive: u32) -> u32 {
+        assert!(max_exclusive > 0, "random upper bound must be positive");
+        (self.next_double() * f64::from(max_exclusive)) as u32
+    }
+
+    /// Equivalent to `System.Random.NextDouble()` in the legacy Mono/.NET
+    /// implementation (sample divided by `Int32.MaxValue`).
+    pub fn next_double(&mut self) -> f64 {
+        f64::from(self.internal_sample()) * (1.0 / f64::from(Self::BIG))
+    }
+}
+
 /// Complete fixed-step world state at a checkpoint boundary. The caller
 /// supplies the EXACT same authoritative gameplay state type S on restore:
 /// no physics-only snapshot, synthetic command layer or reinitialization of
