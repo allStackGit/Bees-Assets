@@ -1066,7 +1066,18 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                 if cpu_actor_cache is None:
                     # Action selection does not need autograd bookkeeping.
                     with torch.inference_mode():
-                        run_out = policy.evaluate(batched_steps, global_agent_ids)
+                        if os.environ.get("BEES_HUB_REMOTE_LEASE") == "1":
+                            # The compact structured path skips empty entity
+                            # rows on both devices and retains the exact
+                            # vendor ActionInfo contract for fallback policies.
+                            from bees_wan_actor_worker import _evaluate_structured_inference, _structured_graph_eligible
+                            if _structured_graph_eligible(policy):
+                                run_out = _evaluate_structured_inference(
+                                    policy, batched_steps, global_agent_ids, allow_cpu=True)
+                            else:
+                                run_out = policy.evaluate(batched_steps, global_agent_ids)
+                        else:
+                            run_out = policy.evaluate(batched_steps, global_agent_ids)
                 else:
                     cpu_actor = cpu_actor_cache.get(behavior_name, policy)
                     run_out = evaluate_on_cpu(
