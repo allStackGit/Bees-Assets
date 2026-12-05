@@ -340,12 +340,19 @@ impl UnityHotkeys {
             chord.pressed = chord.held_exactly && !chord.latched;
             if chord.pressed {
                 chord.latched = true;
-                // Dispatch the key or keys pressed this frame that complete
-                // this exact chord. Held-key ordering is platform-dependent
-                // and cannot stand in for key-down order.
+                // Dispatch one key pressed this frame that completes the
+                // exact chord. Held-key ordering is platform-dependent and
+                // cannot stand in for key-down order.
                 let pressed_chord_keys = pressed.iter().copied().filter(|key|
                     chord.keys.contains(&UnityInput::Key(*key))).collect::<Vec<_>>();
-                chord.event_keys.extend(pressed_chord_keys);
+                let action_key = pressed_chord_keys.iter().rev().find(|key|
+                    !matches!(**key, Key::LeftShift | Key::RightShift |
+                        Key::LeftCtrl | Key::RightCtrl | Key::LeftAlt |
+                        Key::RightAlt | Key::LeftSuper | Key::RightSuper))
+                    .or_else(|| pressed_chord_keys.last()).copied();
+                if let Some(key) = action_key {
+                    chord.event_keys.push(key);
+                }
             }
         }
     }
