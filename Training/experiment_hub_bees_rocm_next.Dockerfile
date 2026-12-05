@@ -28,10 +28,11 @@ RUN set -e; mkdir -p /tmp/mlagents-wheels/original /tmp/mlagents-wheels/unpacked
     && for package in /tmp/mlagents-wheels/unpacked/*; do \
         sed -i -E \
           -e 's/^Requires-Python:.*/Requires-Python: >=3.11,<3.12/' \
-          -e 's/^Requires-Dist: torch([ (;].*)?$/Requires-Dist: torch>=2.1.1/' \
-          -e 's/^Requires-Dist: cattrs([ (;].*)?$/Requires-Dist: cattrs>=22.2,<23/' \
-          -e 's/^Requires-Dist: grpcio([ (;].*)?$/Requires-Dist: grpcio>=1.11.0,<=1.53.2/' \
+          -e 's/^Requires-Dist: torch([[:space:]<>=!~;(].*)?$/Requires-Dist: torch>=2.1.1/' \
+          -e 's/^Requires-Dist: cattrs([[:space:]<>=!~;(].*)?$/Requires-Dist: cattrs>=22.2,<23/' \
+          -e 's/^Requires-Dist: grpcio([[:space:]<>=!~;(].*)?$/Requires-Dist: grpcio>=1.11.0,<=1.53.2/' \
           "$package"/*.dist-info/METADATA; \
+        grep -E '^Requires-(Python|Dist):' "$package"/*.dist-info/METADATA; \
         python -m wheel pack "$package" -d /tmp/mlagents-wheels/compatible; \
     done \
     && python -m pip install --no-cache-dir --only-binary=grpcio \
