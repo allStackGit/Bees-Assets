@@ -69,7 +69,7 @@ def load_manifest(path: Path) -> dict:
     return manifest
 
 
-def source_capture_path(base: Path, reference: dict, indexes: dict[Path, dict]) -> Path:
+def source_capture_path(base: Path, reference: dict, indexes: dict[Path, dict]) -> tuple[Path, str]:
     """Resolve one content-addressed Unity export through its batch index."""
     index_path = (base / reference["index"]).resolve(strict=True)
     index = indexes.get(index_path)
@@ -111,7 +111,7 @@ def source_capture_path(base: Path, reference: dict, indexes: dict[Path, dict]) 
             snapshot.get("source_level_map_index") != entry.get("source_level_map_index") or
             snapshot.get("source_level_options_name") != entry.get("source_level_options_name")):
         raise ValueError(f"physical capture index metadata disagrees for mission {source_id}")
-    return source
+    return source, digest
 
 
 def validate_original_campaign_sources(configuration: dict, sources: list[Path]) -> None:
@@ -225,13 +225,15 @@ def author_collection(source_manifest: Path, destination: Path,
     base = source_manifest.parent
     absolute = lambda name: (base / name).resolve(strict=True)
     capture_indexes: dict[Path, dict] = {}
-    sources = [
-        absolute(mission["source"]) if "source" in mission else
-        source_capture_path(base, mission["source_capture"], capture_indexes)
-        for mission in configuration["missions"]
-    ]
-    if original_campaign_options is not None:
-        validate_original_campaign_sources(configuration, sources)
+    source_inputs = []
+    for mission in configuration["missions"]:
+        if "source" in mission:
+            source = absolute(mission["source"])
+            source_inputs.append((source, file_sha256(source)))
+        else:
+            source_inputs.append(source_capture_path(
+                base, mission["source_capture"], capture_indexes,
+            ))
     collision_matrix = absolute(configuration["physics_matrix"])
     collision_matrix_sha = file_sha256(collision_matrix)
     stock_assets, stock_sources = frozen_stock_freeplay(
@@ -250,6 +252,18 @@ def author_collection(source_manifest: Path, destination: Path,
     ) as directory:
         stage = Path(directory) / "complete"
         stage.mkdir()
+        frozen_source_root = Path(directory) / "verified-sources"
+        frozen_source_root.mkdir()
+        sources = []
+        for index, (source, expected_sha256) in enumerate(source_inputs, start=1):
+            raw = source.read_bytes()
+            if hashlib.sha256(raw).hexdigest() != expected_sha256:
+                raise ValueError(f"original mission {index} changed before it could be frozen")
+            frozen = frozen_source_root / f"mission-{index:03d}.json"
+            frozen.write_bytes(raw)
+            sources.append(frozen)
+        if original_campaign_options is not None:
+            validate_original_campaign_sources(configuration, sources)
         stock_references, stock_digests = write_stock_freeplay(stage, stock_assets) if stock_assets else ({}, {})
         for index, mission in enumerate(configuration["missions"], start=1):
             script = mission.get("ai_tactics")
