@@ -418,7 +418,6 @@ pub struct NativeSoftwareRenderer {
     /// come from source primary bounds; final alerts still use exact hulls.
     beacon_alert_frame: Option<(WorldId, u64, u64, usize, Option<i32>)>,
     beacon_alert_workspace: BeaconAlertWorkspace,
-    beacon_alert_measurements: (usize, usize, usize),
     /// Recolor variants of source clips, owned only by the visible UI.
     animated_ship_art: HashMap<(u8, u8, usize, [u8; 3]), Arc<NativeSprite>>,
     /// Frames and recolor of actual 20-frame source ShipRemains, never
@@ -1707,7 +1706,6 @@ impl NativeSoftwareRenderer {
             custom_ship_art: HashMap::new(), animated_ship_art: HashMap::new(),
             carrier_deck_match_cache: HashMap::new(),
             beacon_alert_frame: None, beacon_alert_workspace: BeaconAlertWorkspace::default(),
-            beacon_alert_measurements: (0, 0, 0),
             colored_ship_remains: HashMap::new(),
             sprite_raster_candidate_pixels: 0,
             sprite_raster_opaque_pixels: 0,
@@ -3511,7 +3509,6 @@ impl NativeSoftwareRenderer {
                 .then_some(ship.entity_id)
         });
         let measurements = beacon_alerts_for(view, ids, &mut self.beacon_alert_workspace);
-        self.beacon_alert_measurements = measurements;
         Some(measurements)
     }
 
