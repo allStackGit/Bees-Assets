@@ -60,8 +60,8 @@ pub struct NativeAuthoredShip {
     /// Source Ship.CanOverrideBounds is a ship property, not inferred from
     /// a particular weapon or a currently active Barge special.
     pub can_override_bounds: bool,
-    /// Reissue the source point order after all authored obstacles load.
-    pub initial_move_order: Option<bees_sim::combat_world::GamePointOrder>,
+    /// Reissue the source movement order after all authored obstacles load.
+    pub initial_move_order: Option<NativeAuthoredGameMovementOrder>,
     pub original_health: i32,
     pub size_class: f32,
     /// Actual child trigger geometry, in the same body-local frame as the hull.
@@ -76,6 +76,12 @@ pub struct NativeAuthoredShip {
     pub cease_fire: bool,
     pub turrets: Vec<NativeAuthoredTurret>,
     pub special: Option<NativeAuthoredShipSpecial>,
+}
+
+#[derive(Clone, Copy)]
+pub enum NativeAuthoredGameMovementOrder {
+    Point(bees_sim::combat_world::GamePointOrder),
+    Direction(f32),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -670,8 +676,20 @@ impl NativeSceneAssets {
         }
         install_ship_attachments(&mut combat, attachments)?;
         for (ship_id, order) in initial_move_orders {
-            combat.move_ship_to_point(ship_id, order)
-                .map_err(NativeSceneBuildError::Combat)?;
+            match order {
+                NativeAuthoredGameMovementOrder::Point(order) => {
+                    combat.move_ship_to_point(ship_id, order)
+                        .map_err(NativeSceneBuildError::Combat)?;
+                }
+                NativeAuthoredGameMovementOrder::Direction(direction) => {
+                    if !combat.move_ship_in_direction(ship_id, direction)
+                        .map_err(NativeSceneBuildError::Combat)? {
+                        return Err(NativeSceneBuildError::Combat(
+                            CombatWorldError::InvalidGameMovementOrder,
+                        ));
+                    }
+                }
+            }
         }
         if let Some(allocator) = entity_id_allocator {
             combat.share_entity_id_allocator(allocator)

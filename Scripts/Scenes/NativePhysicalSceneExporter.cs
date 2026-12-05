@@ -53,6 +53,8 @@ internal static class NativePhysicalSceneExporter
         public bool has_target_coordinates, is_rl_policy_controlled, is_moving;
         public bool has_initial_move_destination;
         public Vector2 initial_move_destination;
+        public bool has_initial_move_direction;
+        public float initial_move_direction_degrees;
         public int movement_direction;
         public float longest_side, max_weapon_range, firepower;
         public bool is_bomber, is_carrier_ship, has_communication;
@@ -689,11 +691,23 @@ internal static class NativePhysicalSceneExporter
                     "Bound policy ship has no configured source episode TSV: " + ship.Id);
             }
             if ((!ship.IsRlPolicyControlled || ship.IsUserControlled) &&
-                ship.IsMoving && !ship.HasTargetCoordinates)
+                ship.IsMoving && !ship.HasTargetCoordinates &&
+                !ship.HasTargetDirection)
             {
                 throw new InvalidOperationException(
-                    "Cannot export an active directional movement order: " + ship.Id);
+                    "Cannot export an active movement order without a target: " + ship.Id);
             }
+            if (ship.HasTargetDirection && ship.CannotChangeMovementOrders)
+                throw new InvalidOperationException(
+                    "Cannot export a directional order held by a movement lock: " + ship.Id);
+            if ((!ship.IsRlPolicyControlled || ship.IsUserControlled) &&
+                ship.CannotChangeMovementOrders && ship.IsMoving)
+                throw new InvalidOperationException(
+                    "Cannot export an active route held by a movement lock: " + ship.Id);
+            if (ship.HasTargetDirection &&
+                (ship.HasTargetCoordinates || ship.HasWaitingTargetCoordinates))
+                throw new InvalidOperationException(
+                    "Source ship has conflicting movement orders: " + ship.Id);
             float turningRadius = ConfigData.ShipTurningRadius;
             float halfWidth = ship.GetHalfWidth();
             float halfHeight = ship.GetHalfHeight();
@@ -764,6 +778,9 @@ internal static class NativePhysicalSceneExporter
                     (ship.HasTargetCoordinates || ship.HasWaitingTargetCoordinates),
                 initial_move_destination = ship.HasWaitingTargetCoordinates
                     ? ship.WaitingTargetCoordinates : ship.FinalDestination,
+                has_initial_move_direction = !ship.IsRlPolicyControlled &&
+                    ship.HasTargetDirection,
+                initial_move_direction_degrees = ship.TargetDirection,
                 is_rl_policy_controlled = ship.IsRlPolicyControlled,
                 is_moving = ship.IsMoving,
                 movement_direction = ship.RlMovementDirection,

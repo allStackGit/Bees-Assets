@@ -720,6 +720,10 @@ struct UnityShip {
     has_initial_move_destination: bool,
     #[serde(default)]
     initial_move_destination: UnityVec2,
+    #[serde(default)]
+    has_initial_move_direction: bool,
+    #[serde(default)]
+    initial_move_direction_degrees: f32,
     is_rl_policy_controlled: bool,
     is_moving: bool,
     movement_direction: u16,
@@ -6221,10 +6225,15 @@ impl NativePhysicalScene {
                 offset, clearance: ship.path_clearance,
             });
             // Point orders carry their final endpoint separately and native
-            // pathfinding rebuilds them after scene installation. Directional
-            // game movement still has no equivalent snapshot field.
+            // pathfinding rebuilds them after scene installation. Direction
+            // orders carry the source heading; neither path cache is copied.
             if (!ship.is_rl_policy_controlled || ship.user_controlled) &&
-                    ship.is_moving && !ship.has_target_coordinates {
+                (ship.has_target_coordinates && !ship.has_initial_move_destination ||
+                    ship.is_moving && !ship.has_target_coordinates &&
+                    !ship.has_initial_move_direction) {
+                return Err(NativeSnapshotError::InvalidShip(ship.entity_id));
+            }
+            if ship.has_initial_move_destination && ship.has_initial_move_direction {
                 return Err(NativeSnapshotError::InvalidShip(ship.entity_id));
             }
             let initial_move_order = if ship.has_initial_move_destination {
@@ -6233,14 +6242,25 @@ impl NativePhysicalScene {
                     !ship.mobile {
                     return Err(NativeSnapshotError::InvalidShip(ship.entity_id));
                 }
-                Some(bees_sim::combat_world::GamePointOrder {
-                    destination,
-                    ship_clearance: ship.path_clearance,
-                    map_bounds: bounds,
-                    has_obstacles: raw.has_obstacles,
-                    can_override_bounds: ship.can_override_bounds,
-                    newly_found_obstacle: false,
-                })
+                Some(crate::scene_builder::NativeAuthoredGameMovementOrder::Point(
+                    bees_sim::combat_world::GamePointOrder {
+                        destination,
+                        ship_clearance: ship.path_clearance,
+                        map_bounds: bounds,
+                        has_obstacles: raw.has_obstacles,
+                        can_override_bounds: ship.can_override_bounds,
+                        newly_found_obstacle: false,
+                    },
+                ))
+            } else if ship.has_initial_move_direction {
+                if !ship.initial_move_direction_degrees.is_finite() ||
+                    ship.is_rl_policy_controlled || !ship.mobile ||
+                    ship.cannot_change_orders {
+                    return Err(NativeSnapshotError::InvalidShip(ship.entity_id));
+                }
+                Some(crate::scene_builder::NativeAuthoredGameMovementOrder::Direction(
+                    ship.initial_move_direction_degrees,
+                ))
             } else { None };
 
             let healing_zone = if ship.has_healing_zone {
