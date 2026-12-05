@@ -2440,12 +2440,29 @@ def _expand_hybrid_behavior_specs(specs, ratio):
 
 
 def _profile_environment_factory(factory):
-    """Measure Python communicator work separately from waiting for Unity."""
+    """Verify local arena count and measure communicator CPU versus wait."""
     directory=os.environ.get("BEES_RL_PROFILE_DIR")
-    if not directory:
+    requested=os.environ.get("BEES_LOCAL_ARENAS_PER_PROCESS")
+    if not directory and requested is None:
         return factory
     def create(worker_id, side_channels):
         env=factory(worker_id,side_channels)
+        if requested is not None:
+            from mlagents_envs.side_channel.stats_side_channel import StatsSideChannel
+            stats=next(channel for channel in side_channels if isinstance(channel,StatsSideChannel))
+            original_reset=env.reset
+            verified=False
+            def reset():
+                nonlocal verified
+                original_reset()
+                if not verified:
+                    marker=stats.stats.pop("Bees/Runtime/ArenasPerProcess",())
+                    if len(marker)!=1 or float(marker[0][0])!=int(requested):
+                        raise RuntimeError("Unity player did not verify requested arena population.")
+                    verified=True
+            env.reset=reset
+        if not directory:
+            return env
         path=Path(directory)/f"communicator-{os.getpid()}.json"
         counters={name+"_"+suffix:0 for name in ("step","get_steps")
                   for suffix in ("wall_seconds","cpu_seconds","calls")}
@@ -2882,6 +2899,9 @@ class ActorSession:
         self.graphics = graphics
         self.stop = stop
         self.session_id, self.env_count, self.central_run_options = _validate_session(session, actor_id)
+        self.arenas_per_process=int(os.environ.get("BEES_LOCAL_ARENAS_PER_PROCESS","1"))
+        if not 1<=self.arenas_per_process<=16:
+            raise ValueError("Invalid local Unity arena population.")
         self.max_envs = max(MAX_LOCAL_UNITY_ENVS, self.env_count) if max_envs is None else max_envs
         if type(self.max_envs) is not int or not self.env_count <= self.max_envs <= 65536 - local_base_port:
             raise ValueError("Actor environment capacity exceeds its communicator port range.")
@@ -3242,6 +3262,13 @@ class ActorSession:
             options.env_settings.env_args = curriculum_actor_args(
                 options, self.session.get("curriculum_stage"),
                 self.session.get("curriculum_replay_probability"))
+        if "BEES_LOCAL_ARENAS_PER_PROCESS" in os.environ:
+            args=list(options.env_settings.env_args or [])
+            if any(arg=="--bees-rl-arenas-per-env" or arg.startswith("--bees-rl-arenas-per-env=")
+                   for arg in args):
+                raise ValueError("Native local arena grouping must not conflict with frozen environment arguments.")
+            args.append("--bees-rl-arenas-per-env="+str(self.arenas_per_process))
+            options.env_settings.env_args=args
         options.env_settings.env_path = str(self.env_path)
         options.env_settings.base_port = self.local_base_port
         options.env_settings.num_envs = self.env_count
