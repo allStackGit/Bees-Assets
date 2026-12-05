@@ -5263,7 +5263,8 @@ impl NativePhysicalScene {
                             if ship.entity_id == protected_ship_id &&
                             ship.side == player_side &&
                             ship.ship_type == bees_sim::ship_assets::HUMAN_TARGET_TYPE &&
-                            !ship.vitals.is_dead())) ||
+                            !ship.vitals.is_dead() &&
+                            ship.vitals.health() == ship.vitals.max_health())) ||
                     setup.extraction.is_some() || setup.demolition.is_some() ||
                     setup.escort.is_some() =>
                 return Err(NativePolicyOnlyLevelError::InvalidCampaignDialogue),
