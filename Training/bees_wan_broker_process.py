@@ -116,7 +116,8 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
                 return "broker_closed"
         return super().upload_admission_failure(incoming_steps)
 
-    def submit_trajectory_batch(self, payload, *, timings=None, serialized_payload=None):
+    def submit_trajectory_batch(self, payload, *, timings=None, serialized_payload=None,
+                                decode_admission=None):
         with self._condition:
             if self._shutdown_ingestion:
                 # The HTTP handler maps queue.Full to transient backpressure.
@@ -124,7 +125,8 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
                 # broker session becomes available; no learner data is lost.
                 raise queue.Full
         return super().submit_trajectory_batch(
-            payload, timings=timings, serialized_payload=serialized_payload
+            payload, timings=timings, serialized_payload=serialized_payload,
+            decode_admission=decode_admission,
         )
 
     def _export_to_shared_memory(self, batches):
