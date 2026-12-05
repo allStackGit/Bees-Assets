@@ -64,8 +64,8 @@ const asteroidGuids = indexByGuid('', 'Asteroid ', 28);
 const pieceGuids = indexByGuid('Pieces', 'Piece ', 18);
 function palette(field, index, expectedCount) {
     const guids = readList(field);
-    if (guids.length !== expectedCount || new Set(guids).size !== guids.length) {
-        throw new Error('Unexpected palette length or duplicate in ' + field);
+    if (guids.length !== expectedCount) {
+        throw new Error('Unexpected palette length in ' + field);
     }
     return guids.map(guid => {
         const number = index.get(guid);

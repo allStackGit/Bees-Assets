@@ -68,17 +68,14 @@ impl AsteroidFragmentPalette {
         }
         let shards = raw.shard_prefab_numbers.ok_or(FragmentError::InvalidPalette)?;
         let pieces = raw.piece_prefab_numbers.ok_or(FragmentError::InvalidPalette)?;
-        let distinct = |numbers: &[u8], max: u8| {
+        // Unity chooses a prefab by drawing an index from the serialized
+        // list. Repeated entries are valid and intentionally weight the
+        // authored distribution, so validate identities without deduping.
+        let valid_list = |numbers: &[u8], max: u8| {
             !numbers.is_empty() &&
-                numbers.iter().all(|&number| number > 0 && number <= max) &&
-                {
-                    let mut sorted = numbers.to_vec();
-                    sorted.sort_unstable();
-                    sorted.dedup();
-                    sorted.len() == numbers.len()
-                }
+                numbers.iter().all(|&number| number > 0 && number <= max)
         };
-        if !distinct(&shards, 28) || !distinct(&pieces, 18) {
+        if !valid_list(&shards, 28) || !valid_list(&pieces, 18) {
             return Err(FragmentError::InvalidPalette);
         }
         Ok(Self {
