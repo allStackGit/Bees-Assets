@@ -132,7 +132,9 @@ impl NativeSourceCommandScheduler {
                 prior.clock.is_some_and(|clock|
                     clock.next_due_tick == 0 || clock.revision == u64::MAX ||
                     !clock.next_due_seconds.is_finite() ||
-                    clock.next_due_seconds < 0.25))
+                    clock.next_due_seconds < 0.25 ||
+                    source_command_ticks(clock.next_due_seconds, current.fixed_dt)
+                        .map_or(true, |tick| tick != clock.next_due_tick)))
         {
             return Err(invalid("source HiveMind scheduler recovery changed Level clocks"));
         }
