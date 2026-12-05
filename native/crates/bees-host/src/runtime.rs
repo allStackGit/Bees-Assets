@@ -1662,10 +1662,11 @@ where
     /// poll_network_and_continue_source_commands to transmit them and
     /// chain their exact matching strategy response.
     ///
-    /// Source out-of-bounds squads are not sent to the Hive Mind. Their
-    /// original move-to-start-position behavior still needs the actual
-    /// Stage starting-position/path adapter; this method does not invent
-    /// positions or silently count them as successful orders.
+    /// Source out-of-bounds squads are not sent to the Hive Mind. When
+    /// their members have no existing target coordinates, this host issues
+    /// the original move-to-start-position order using the imported Stage
+    /// position and the shared native formation/navigation path. Failed
+    /// routes remain visible in the pulse measurements.
     pub fn issue_due_source_targeting(
         &mut self,
         worker: &crate::socket_worker::NativeSocketWorker,
