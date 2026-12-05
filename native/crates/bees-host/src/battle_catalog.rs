@@ -585,13 +585,15 @@ impl CampaignSquadRetirementWithReserve {
         }
         let mut destinations = HashMap::with_capacity(self.refills.len());
         let mut slots = HashSet::with_capacity(self.refills.len());
+        let foreign_created_squads = progress.foreign_created_squads(self.side);
         for refill in &self.refills {
             let fleet_id = refill.fleet_ship_id;
             let destination = refill.destination_saved_squad_id;
             if !(purchased.contains(&fleet_id) || authored.contains(&fleet_id)) ||
                 progress.fleet.get(&fleet_id).is_some_and(|fleet| fleet.is_dead || fleet.side != self.side) ||
                 destination == self.saved_squad_id ||
-                !progress.valid_casualty_refill(self.side, progress.known_fleet_ship_type(fleet_id), refill) ||
+                !progress.valid_casualty_refill(self.side,
+                    progress.known_fleet_ship_type(fleet_id), refill, &foreign_created_squads) ||
                 !slots.insert(refill.casualty_fleet_ship_id) ||
                 destinations.insert(fleet_id, destination).is_some()
             {
@@ -1171,7 +1173,16 @@ impl CampaignProgress<'_> {
             .or_else(|| self.purchased_ship(id).map(|(_, ship)| ship.saved_squad_id))
     }
 
-    fn valid_casualty_refill(&self, side: i32, kind: Option<u8>, refill: &CampaignCasualtyRefill) -> bool {
+    fn foreign_created_squads(&self, side: i32) -> HashSet<i64> {
+        self.created_squads.iter().filter_map(|squad|
+            (squad.side != side).then_some(squad.saved_squad_id)
+        ).collect()
+    }
+
+    fn valid_casualty_refill(
+        &self, side: i32, kind: Option<u8>, refill: &CampaignCasualtyRefill,
+        foreign_created_squads: &HashSet<i64>,
+    ) -> bool {
         let id = refill.casualty_fleet_ship_id;
         let destination = refill.destination_saved_squad_id;
         let current_squad = self.casualty_current_squad(id);
@@ -1183,8 +1194,7 @@ impl CampaignProgress<'_> {
                     Some(CampaignCasualtySlot { saved_squad_id: destination, offset }))) &&
             current_squad.is_none_or(|squad| squad == destination) &&
             self.squads.get(&destination).is_none_or(|squad| squad.side == side) &&
-            !self.created_squads.iter().any(|squad|
-                squad.saved_squad_id == destination && squad.side != side)
+            !foreign_created_squads.contains(&destination)
     }
 
     fn validate_refills(
@@ -1195,12 +1205,13 @@ impl CampaignProgress<'_> {
         let mut replacements = replacements.map(|(id, squad, kind)| (id, (squad, kind)))
             .collect::<HashMap<_, _>>();
         let mut casualties = HashSet::new();
+        let foreign_created_squads = self.foreign_created_squads(side);
         for refill in refills {
             let kind = replacements.remove(&refill.fleet_ship_id)
                 .filter(|(squad, _)| *squad == refill.destination_saved_squad_id)
                 .and_then(|(_, kind)| kind);
             if !casualties.insert(refill.casualty_fleet_ship_id) ||
-                !self.valid_casualty_refill(side, kind, refill)
+                !self.valid_casualty_refill(side, kind, refill, &foreign_created_squads)
             {
                 return Err(invalid("fleet edit has an invalid campaign casualty replacement"));
             }
