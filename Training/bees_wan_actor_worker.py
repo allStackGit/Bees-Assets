@@ -1241,7 +1241,11 @@ def run_local_inference_owner(directory: Path) -> int:
             # remain latency-bounded so it cannot hold up PPO. Never wait
             # to fill a batch behind a queued control operation. The time
             # budget follows measured execution latency and is capped.
-            target_agents = 24 if overflow else 32
+            # Prefer the existing power-of-two graph buckets. A 32-row
+            # target left the dedicated GPU submitting many small waves;
+            # keep the original time cap so low-population actors do not
+            # have to wait for a full bucket.
+            target_agents = 32 if overflow else 64
             gather = 0.0
             if first_key is not None and gathered_agents < target_agents:
                 # Gathering precedes the learner-priority lease, so the
@@ -4446,11 +4450,24 @@ class ActorSession:
                 # Coalesce only queued cohorts of the exact same policy/control state.
                 # The broker caps requests at 256 trajectories; cap experiences too,
                 # keeping compression memory bounded and avoiding giant uploads.
+                # Tiny completed battles can reach an idle uploader one
+                # at a time. Give its exact cohort a short, bounded window
+                # to amortize serialization, TCP and broker admission. Do
+                # not delay an already substantial request or shutdown.
+                coalesce_deadline = time.monotonic() + 0.005
                 while len(batches) < MAX_COALESCED_UPLOAD_BATCHES:
                     try:
                         candidate = self._upload_queue.get_nowait()
                     except queue.Empty:
-                        break
+                        remaining = coalesce_deadline - time.monotonic()
+                        if (steps >= 512 or remaining <= 0 or self.stop.is_set()
+                                or self._upload_stop.is_set() or self._state_changed.is_set()
+                                or self._stale.is_set() or self._session_changed.is_set()):
+                            break
+                        try:
+                            candidate = self._upload_queue.get(timeout=remaining)
+                        except queue.Empty:
+                            break
                     additional = candidate["trajectories"]
                     additional_steps = _trajectory_step_count(additional)
                     if (
