@@ -2263,6 +2263,15 @@ def main():
         eligible=[n for n,row in state["rates"].items()
                   if gpu_route_memory_safe(n,ratios)
                   and (not row["secondary_share"] or row["secondary_minibatches"]>0)]
+        if not eligible:
+            # A provisional nonzero share may have been refused for every
+            # minibatch. Establish a measured single-device baseline first.
+            if 0 not in state["rates"]:
+                route(0,"establish executable optimizer baseline")
+            else:
+                state.update(settled=True,retry_at=now+1800,
+                             reason="no feasible measured GPU placement")
+            return
         best_count=max(eligible,key=lambda n:(state["rates"][n]["rate"],-n))
         best=state["rates"][best_count]
         state.update(best_count=best_count,best_rate=best["rate"],best_cost=best["cost"])
