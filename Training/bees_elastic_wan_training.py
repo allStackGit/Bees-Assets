@@ -1894,19 +1894,33 @@ class ElasticWanBroker(base.WanActorBroker):
         with self._condition:
             # Fair scheduling needs a bounded lookahead, not a full O(queue)
             # scan of hundreds of pending batches on every learner tick.
-            scan_count = min(
-                self._trajectory_batches.qsize(), max(32, maximum * 4)
-            )
-            if scan_count <= 0:
-                return ()
+            incoming = self._trajectory_batches
+            with incoming.not_full:
+                scan_count = min(len(incoming.queue), max(32, maximum * 4))
+                if not scan_count:
+                    return ()
+                prefix = [incoming.queue.popleft() for _ in range(scan_count)]
+                incoming.not_full.notify_all()
 
             candidates: List[Tuple[int, Mapping[str, Any]]] = []
-            for ordinal in range(scan_count):
-                try:
-                    batch = self._trajectory_batches.get_nowait()
-                except queue.Empty:
-                    break
-                if self._batch_is_current(batch):
+            generations = {}
+            for ordinal, batch in enumerate(prefix):
+                # All policy/control changes take the same outer condition.
+                # Validate a shared generation once for the whole fair scan.
+                versions = batch.get("policy_versions")
+                if (self.max_policy_lag > 0 and isinstance(versions, dict)
+                        and all(type(k) is str and type(v) is int for k,v in versions.items())
+                        and type(batch.get("control_epoch")) is int
+                        and (batch.get("learning_team_epoch") is None
+                             or type(batch.get("learning_team_epoch")) is int)):
+                    identity = (batch["control_epoch"], batch.get("learning_team_epoch"),
+                                frozenset(versions.items()))
+                    if identity not in generations:
+                        generations[identity] = self._batch_is_current(batch)
+                    current = generations[identity]
+                else:
+                    current = self._batch_is_current(batch)
+                if current:
                     candidates.append((ordinal, batch))
                 else:
                     self._discarded_stale_batches += 1
@@ -1983,7 +1997,15 @@ class ElasticWanBroker(base.WanActorBroker):
             selected = [batch for _ordinal, batch in chosen]
             retained = []
             for batch in selected:
-                if self.record_consumed_batch(batch):
+                # Threaded accounting happens at trainer dequeue. No
+                # policy/control state can have changed during this scan,
+                # so repeating generation validation adds no protection.
+                if self.max_policy_lag > 0:
+                    steps = batch.get("step_count")
+                    if type(steps) is not int or steps < 0:
+                        raise ValueError("consumed WAN batch has invalid step_count")
+                    retained.append(batch)
+                elif self.record_consumed_batch(batch):
                     retained.append(batch)
                 else:
                     self._discarded_stale_batches += 1
