@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use bees_hivemind::protocol::{
     GetStrategyRequest, GetTargetingRequest, StoreCommandsRequest,
+    GetUserDataRequest, StoreUserDataRequest,
     MAX_SAFE_REQUEST_HASH,
 };
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,8 @@ pub struct NativeSocketMeasurements {
     pub incoming_json_bytes: u64,
     pub setup_accepted: u64,
     pub store_transmissions: u64,
+    pub user_data_reads: u64,
+    pub user_data_writes: u64,
     pub transport_errors: u64,
     pub protocol_rejections: u64,
 }
@@ -167,6 +170,8 @@ pub(crate) enum PreparedSocketRequest {
     Strategy(GetStrategyRequest),
     Targeting(GetTargetingRequest),
     Store(StoreCommandsRequest),
+    UserDataGet(GetUserDataRequest),
+    UserDataStore(StoreUserDataRequest),
 }
 
 impl PreparedSocketRequest {
@@ -203,6 +208,34 @@ impl PreparedSocketRequest {
     {
         validate_store(connection, request)?;
         Ok(Self::Store(request.clone()))
+    }
+
+    pub(crate) fn user_data_get(
+        connection: &mut DurableHiveMindConnection, user_id: u64,
+        data_file: String, auth_ticket: Option<&str>,
+    ) -> Result<(i64, Self), HiveMindSocketError> {
+        let hash = connection.next_hash()?;
+        let request = GetUserDataRequest::new(
+            hash, user_id, data_file, auth_ticket.map(str::to_owned),
+        ).map_err(|_| HiveMindSocketError::InvalidRequestOwnership)?;
+        if serde_json::to_vec(&request)?.len() > MAX_SERVER_MESSAGE_BYTES {
+            return Err(HiveMindSocketError::ServerFrameTooLarge);
+        }
+        Ok((hash, Self::UserDataGet(request)))
+    }
+
+    pub(crate) fn user_data_store(
+        connection: &mut DurableHiveMindConnection, user_id: u64,
+        data_file: String, contents: String, auth_ticket: Option<&str>,
+    ) -> Result<(i64, Self), HiveMindSocketError> {
+        let hash = connection.next_hash()?;
+        let request = StoreUserDataRequest::new(
+            hash, user_id, data_file, contents, auth_ticket.map(str::to_owned),
+        ).map_err(|_| HiveMindSocketError::InvalidRequestOwnership)?;
+        if serde_json::to_vec(&request)?.len() > MAX_SERVER_MESSAGE_BYTES {
+            return Err(HiveMindSocketError::ServerFrameTooLarge);
+        }
+        Ok((hash, Self::UserDataStore(request)))
     }
 }
 
@@ -477,6 +510,24 @@ impl NativeHiveMindSocket {
             PreparedSocketRequest::Store(request) => {
                 self.require_ready()?; self.send(&request)?;
                 self.measurements.store_transmissions += 1; Ok(())
+            }
+            PreparedSocketRequest::UserDataGet(request) => {
+                self.check_available()?;
+                if self.secure && request.auth_ticket.as_deref().map_or(true, str::is_empty) {
+                    return Err(HiveMindSocketError::AuthenticationRequired);
+                }
+                self.send(&request)?;
+                self.measurements.user_data_reads += 1;
+                Ok(())
+            }
+            PreparedSocketRequest::UserDataStore(request) => {
+                self.check_available()?;
+                if self.secure && request.auth_ticket.as_deref().map_or(true, str::is_empty) {
+                    return Err(HiveMindSocketError::AuthenticationRequired);
+                }
+                self.send(&request)?;
+                self.measurements.user_data_writes += 1;
+                Ok(())
             }
         }
     }

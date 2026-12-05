@@ -154,6 +154,35 @@ impl NativeSocketWorker {
         self.enqueue_hivemind(request.hash, prepared)
     }
 
+    /// Request an original BeesServer user-data file on this authenticated
+    /// socket. The canonical connection persists the shared Hash allocation
+    /// before the bounded I/O queue can transmit it. The response returns
+    /// through poll_event as an unhandled ServerFrame for the profile owner.
+    pub fn get_user_data(
+        &mut self, connection: &mut DurableHiveMindConnection, user_id: u64,
+        data_file: &str, auth_ticket: Option<&str>,
+    ) -> Result<i64, NativeSocketWorkerError> {
+        let (hash, prepared) = PreparedSocketRequest::user_data_get(
+            connection, user_id, data_file.to_owned(), auth_ticket,
+        )?;
+        self.enqueue(prepared)?;
+        Ok(hash)
+    }
+
+    /// Store a complete original DataFile payload. Reissuing identical
+    /// contents is idempotent; each attempted send reserves a fresh durable
+    /// Hash through the same allocator used by setup and gameplay requests.
+    pub fn store_user_data(
+        &mut self, connection: &mut DurableHiveMindConnection, user_id: u64,
+        data_file: &str, contents: String, auth_ticket: Option<&str>,
+    ) -> Result<i64, NativeSocketWorkerError> {
+        let (hash, prepared) = PreparedSocketRequest::user_data_store(
+            connection, user_id, data_file.to_owned(), contents, auth_ticket,
+        )?;
+        self.enqueue(prepared)?;
+        Ok(hash)
+    }
+
     /// Drain eligible pending requests without allocating NEW request hashes.
     /// A full I/O channel stops this bounded pass; the original session
     /// retains unqueued requests for the next pump. This is not a game

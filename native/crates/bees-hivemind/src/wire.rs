@@ -8,6 +8,7 @@
 use crate::protocol::{
     GetStrategyRequest, GetStrategyResponse, GetTargetingRequest,
     GetTargetingResponse, StoreCommandsRequest, StoreCommandsResponse,
+    UserDataResponse, GET_USER_DATA_TYPE, STORE_USER_DATA_TYPE,
     MAX_SAFE_REQUEST_HASH, STORE_COMMANDS_TYPE, STRATEGY_REQUEST_TYPE,
     TARGETING_REQUEST_TYPE, LOCAL_MOVE_TO_POINT_NAME,
 };
@@ -66,6 +67,21 @@ pub fn decode_hivemind_response_frame(
         ))),
         _ => Ok(None),
     }
+}
+
+/// Decode one account-backed DataFile response delivered as an otherwise
+/// unhandled frame by the canonical native socket owner. Missing-row
+/// responses intentionally carry null Filename/Contents and may omit Status.
+pub fn decode_user_data_response_frame(
+    data: &[u8], expected_hash: i64,
+) -> Result<UserDataResponse, HiveMindWireError> {
+    within_limit(data)?;
+    let response: UserDataResponse = serde_json::from_slice(data)?;
+    if !matches!(response.message_type.as_str(), GET_USER_DATA_TYPE | STORE_USER_DATA_TYPE) ||
+        !valid_hash(response.hash) || response.hash != expected_hash {
+        return Err(HiveMindWireError::InvalidMessageType);
+    }
+    Ok(response)
 }
 
 fn within_limit(bytes: &[u8]) -> Result<(), HiveMindWireError> {

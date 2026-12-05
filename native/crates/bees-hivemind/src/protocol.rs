@@ -15,6 +15,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 pub const STRATEGY_REQUEST_TYPE: &str = "get-strategy";
 pub const TARGETING_REQUEST_TYPE: &str = "get-matchup-strategy";
 pub const STORE_COMMANDS_TYPE: &str = "store-commands";
+pub const GET_USER_DATA_TYPE: &str = "get-user-data";
+pub const STORE_USER_DATA_TYPE: &str = "store-user-data";
 /// Unity Utilities.Unique53Hash deliberately stays exactly representable
 /// in JavaScript Number, unlike generic 64-bit hash generators.
 pub const MAX_SAFE_REQUEST_HASH: i64 = (1_i64 << 53) - 1;
@@ -418,6 +420,96 @@ pub struct StoreCommandsResponse {
     pub status: i32,
     #[serde(rename = "StaleOutcomeIds", default)]
     pub stale_outcome_ids: Vec<i64>,
+}
+
+/// Original account-backed DataFile read request. User data shares the
+/// connection's canonical request-hash namespace and authenticated socket.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetUserDataRequest {
+    #[serde(rename = "Type")]
+    pub message_type: String,
+    #[serde(rename = "Hash")]
+    pub hash: i64,
+    #[serde(rename = "UserId")]
+    pub user_id: String,
+    #[serde(rename = "DataFile")]
+    pub data_file: String,
+    #[serde(rename = "AuthTicket")]
+    pub auth_ticket: Option<String>,
+}
+
+impl GetUserDataRequest {
+    pub fn new(
+        hash: i64, user_id: u64, data_file: String, auth_ticket: Option<String>,
+    ) -> Result<Self, HiveMindProtocolError> {
+        if !valid_user_data_request(hash, user_id, &data_file, auth_ticket.as_deref()) {
+            return Err(HiveMindProtocolError::InvalidRequest);
+        }
+        Ok(Self { message_type: GET_USER_DATA_TYPE.to_owned(), hash,
+            user_id: user_id.to_string(), data_file, auth_ticket })
+    }
+}
+
+/// Original account-backed DataFile write. Contents are a JSON string on
+/// the wire, matching Unity's StoreUserData. Repeating the same write is
+/// idempotent; the hash is nevertheless durably reserved before send.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreUserDataRequest {
+    #[serde(rename = "Type")]
+    pub message_type: String,
+    #[serde(rename = "Hash")]
+    pub hash: i64,
+    #[serde(rename = "UserId")]
+    pub user_id: String,
+    #[serde(rename = "DataFile")]
+    pub data_file: String,
+    #[serde(rename = "Contents")]
+    pub contents: String,
+    #[serde(rename = "AuthTicket")]
+    pub auth_ticket: Option<String>,
+}
+
+impl StoreUserDataRequest {
+    pub fn new(
+        hash: i64, user_id: u64, data_file: String, contents: String,
+        auth_ticket: Option<String>,
+    ) -> Result<Self, HiveMindProtocolError> {
+        if !valid_user_data_request(hash, user_id, &data_file, auth_ticket.as_deref()) ||
+            contents.len() > 6 * 1024 * 1024 {
+            return Err(HiveMindProtocolError::InvalidRequest);
+        }
+        Ok(Self { message_type: STORE_USER_DATA_TYPE.to_owned(), hash,
+            user_id: user_id.to_string(), data_file, contents, auth_ticket })
+    }
+}
+
+fn valid_user_data_request(
+    hash: i64, user_id: u64, data_file: &str, auth_ticket: Option<&str>,
+) -> bool {
+    hash > 0 && hash <= MAX_SAFE_REQUEST_HASH && user_id > 0 &&
+        !data_file.is_empty() && data_file.len() <= 128 &&
+        data_file.bytes().all(|byte| byte.is_ascii_alphanumeric() ||
+            matches!(byte, b'_' | b'-' | b'.')) &&
+        auth_ticket.map_or(true, |ticket| !ticket.is_empty() && ticket.len() <= 16 * 1024)
+}
+
+/// Exact response envelope for the original user-data read path. A missing
+/// row is represented by null Filename/Contents and may omit Status; callers
+/// decide which profile defaults to initialize.
+#[derive(Clone, Debug, Deserialize)]
+pub struct UserDataResponse {
+    #[serde(rename = "Type")]
+    pub message_type: String,
+    #[serde(rename = "Hash")]
+    pub hash: i64,
+    #[serde(rename = "Status", default)]
+    pub status: Option<i32>,
+    #[serde(rename = "UserId", default)]
+    pub user_id: Option<String>,
+    #[serde(rename = "Filename", default)]
+    pub filename: Option<String>,
+    #[serde(rename = "Contents", default)]
+    pub contents: Option<String>,
 }
 
 impl StoreCommandsResponse {
