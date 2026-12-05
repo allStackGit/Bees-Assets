@@ -2722,7 +2722,8 @@ def main():
                                     "observations_seconds","observations_calls","action_mask_seconds","action_mask_calls",
                                     "actions_seconds","actions_calls","agent_fixed_update_seconds","agent_fixed_update_calls",
                                     "level_update_seconds","level_update_calls","episode_update_seconds","episode_update_calls",
-                                    "physics_marker_seconds","physics_marker_samples",
+                                    "physics_step_seconds","physics_step_calls","fixed_scripts_seconds","fixed_scripts_calls",
+                                    "update_scripts_seconds","update_scripts_calls","late_scripts_seconds","late_scripts_calls",
                                     "step_wall_seconds","step_cpu_seconds","step_calls",
                                     "get_steps_wall_seconds","get_steps_cpu_seconds","get_steps_calls")
                                     or type(value) not in (int,float) or type(prior) not in (int,float)
