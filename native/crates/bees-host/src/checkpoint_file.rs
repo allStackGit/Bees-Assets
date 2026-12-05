@@ -438,7 +438,7 @@ fn persist_atomic(
             .map_err(|error| error.into_error())?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temp_path, path)?;
+        replace_file(&temp_path, path)?;
         renamed = true;
         #[cfg(unix)]
         File::open(parent)?.sync_all()?;
@@ -448,6 +448,34 @@ fn persist_atomic(
         let _ = fs::remove_file(&temp_path);
     }
     result
+}
+
+#[cfg(not(windows))]
+fn replace_file(source: &Path, target: &Path) -> io::Result<()> {
+    fs::rename(source, target)
+}
+
+#[cfg(windows)]
+fn replace_file(source: &Path, target: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let source: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
+    let target: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+    }
+
+    // SAFETY: both buffers are valid, null-terminated UTF-16 paths for the
+    // duration of the call; the flags request atomic replacement and flush.
+    let moved = unsafe {
+        MoveFileExW(source.as_ptr(), target.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+    };
+    if moved != 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
 fn create_unique_temporary_file(
