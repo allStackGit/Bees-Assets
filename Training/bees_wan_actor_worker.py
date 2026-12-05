@@ -3620,6 +3620,7 @@ class ActorSession:
             # do not create a host-sized Unity JobQueue in every process.
             options.env_settings.env_args = [
                 *(options.env_settings.env_args or []), "-job-worker-count", "1",
+                "--bees-grpc-single-poller",
             ]
         options.torch_settings.device = self.torch_device
         return options
