@@ -2027,11 +2027,10 @@ fn select_battle_inner(
             }
         }
         if !show_shop {
-            shop_cart.clear();
+            // Switching launcher panels suspends this unsent order. Keep the
+            // cart and its selection so browsing another panel cannot erase
+            // a draft before the player returns to checkout.
             shop_error = None;
-            shop_quantity = 1;
-            cart_selected = 0;
-            cart_first = 0;
         }
         if show_shop || show_transfer || show_create || show_tactics || show_delete {
             let pressed = window.get_mouse_down(MouseButton::Left);
