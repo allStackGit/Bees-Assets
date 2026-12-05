@@ -551,7 +551,15 @@ class _InferenceGraphCache:
         self.torch = torch
         self.overflow = overflow
         self.max_entries = 24 if overflow else 32
-        self.max_reserved = (768 if overflow else 1536)*1024**2
+        self.max_reserved = 1536*1024**2
+        if overflow:
+            # Private graph pools consume reserved VRAM even when their
+            # live tensor allocation is tiny. Use at most half of the
+            # already capped overflow allocator, up to 1.25 GiB, leaving
+            # the rest for model/input/workspace allocations.
+            _,total = torch.cuda.mem_get_info()
+            allocator_fraction = float(os.environ["BEES_INFERENCE_GPU_MEMORY_FRACTION"])
+            self.max_reserved = min(1280*1024**2,int(total*allocator_fraction/2))
         self.stream = torch.cuda.Stream()
         self.entries = collections.OrderedDict()
         self.candidates = collections.OrderedDict()
@@ -639,7 +647,12 @@ class _InferenceGraphCache:
         self.candidates[key] = visits
         while len(self.candidates)>128:
             self.candidates.popitem(last=False)
-        if visits<(8 if len(self.entries)>=self.max_entries else 4):
+        pressure = (len(self.entries)>=self.max_entries
+                    or torch.cuda.memory_reserved()>self.max_reserved)
+        # Cache pressure includes bytes as well as entry count. Requiring
+        # only four hits while byte-limited made layouts repeatedly evict
+        # one another even when the nominal entry limit was never reached.
+        if visits<(16 if pressure else 4):
             self.eager += 1
             return forward(packed,masks),None
         # Retain bounded private pools on the borrowed GPU; the owner's
@@ -651,6 +664,11 @@ class _InferenceGraphCache:
             self.memory_skips += 1
             self.eager += 1
             return forward(packed,masks),None
+        if torch.cuda.memory_reserved()>self.max_reserved:
+            # First release unused eager allocations; do not evict a
+            # useful capture merely to reclaim ordinary allocator cache.
+            self.stream.synchronize()
+            torch.cuda.empty_cache()
         if len(self.entries)>=self.max_entries or torch.cuda.memory_reserved()>self.max_reserved:
             if not self.entries:
                 self.memory_skips += 1
@@ -1303,20 +1321,27 @@ def run_local_inference_owner(directory: Path) -> int:
                 except Exception as exc:
                     respond(result, error=exc)
 
-            # Keep exact per-role/version authorization, but execute verified
-            # identical weight digests together when their ABI/settings agree.
+            # Keep exact per-role/version authorization. Use a stable
+            # installed representative for identical weights, even when
+            # request arrival order changes or only one role has decisions.
+            # Otherwise each role captures the same graph shapes separately.
             execution = {}
             identical = {}
+            for key in sorted(policies):
+                weight_identity = metadata[key].get("inference_identity")
+                policy = policies[key]
+                if weight_identity and _structured_graph_eligible(policy):
+                    identity = batch_identity(key)
+                    identical.setdefault(identity,[]).append(key)
             for key,group in grouped.items():
                 policy = policies[key]
                 representative = key
                 weight_identity = metadata[key].get("inference_identity")
                 if weight_identity and _structured_graph_eligible(policy):
-                    identity = (key[0],key[1].split("?")[0],weight_identity,
-                                wan._behavior_spec_signature(policy.behavior_spec))
-                    other = identical.setdefault(identity,key)
-                    if policies[other].network_settings == policy.network_settings:
-                        representative = other
+                    for other in identical.get(batch_identity(key),()):
+                        if policies[other].network_settings == policy.network_settings:
+                            representative = other
+                            break
                 execution.setdefault(representative,[]).extend(group)
 
             # Pipeline two cohorts at most under one inference-priority lease.
