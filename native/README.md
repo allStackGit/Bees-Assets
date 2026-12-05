@@ -1872,8 +1872,13 @@ Source-authored independent specials (Scout, Queen, Barge,
 FireBarge, YellowJacket, and unparented Striker, where authentic
 templates exist) retain their native special behavior. Purchased
 Bomb/Charge source weapon contacts receive distinct physical IDs;
-the original game templates remain unchanged. Carrier-linked
-dependencies are excluded until group ownership is supported.
+the original game templates remain unchanged. Carrier purchases recreate
+the route's source-authored free Drone and Striker squads with their carrier
+references, physical hulls, formations and player command ownership. A
+purchase is rejected during preflight if an upcoming mission route lacks a
+complete, stationary source Carrier complement to serve as its immutable
+template. The career receipt stores only the persistent Carrier FleetShip;
+each mission rebuilds its free child groups from that route's source.
 No fake purchased collider, special ability or extra training
 simulator is constructed. Each battle uses the same installer to
 create the bought ship's physics, turret mounts, sight, formation,
