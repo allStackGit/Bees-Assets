@@ -516,6 +516,8 @@ struct UnitySize { x: u32, y: u32 }
 struct UnitySupportCollider {
     kind: String,
     vertices: Vec<UnityVec2>,
+    #[serde(default)]
+    paths: Vec<UnityColliderPath>,
     offset: UnityVec2,
     radius: f32,
 }
@@ -529,10 +531,25 @@ impl UnitySupportCollider {
                     self.vertices[2].into_vec(), self.vertices[3].into_vec()];
                 live_box_shape(corners).map_err(|_| invalid())
             }
-            "polygon" if (3..=8192).contains(&self.vertices.len()) => {
-                let vertices: Vec<_> = self.vertices.into_iter().map(UnityVec2::into_vec).collect();
-                if vertices.iter().any(|v| !v.is_finite()) { return Err(invalid()); }
-                Ok(ShipShape::Polygon(Arc::from(vertices.into_boxed_slice())))
+            "polygon" => {
+                let paths = if self.paths.is_empty() {
+                    vec![self.vertices]
+                } else {
+                    self.paths.into_iter().map(|path| path.vertices).collect()
+                };
+                if paths.is_empty() || paths.iter().map(Vec::len).sum::<usize>() > 8192 ||
+                    paths.iter().any(|path| path.len() < 3 ||
+                        path.iter().any(|point| !point.into_vec().is_finite())) {
+                    return Err(invalid());
+                }
+                let mut paths = paths.into_iter().map(|path| path.into_iter()
+                    .map(UnityVec2::into_vec).collect::<Vec<_>>()).collect::<Vec<_>>();
+                if paths.len() == 1 {
+                    Ok(ShipShape::Polygon(Arc::from(paths.pop().unwrap().into_boxed_slice())))
+                } else {
+                    Ok(ShipShape::CompoundPolygon(Arc::from(paths.into_iter().map(|path|
+                        Arc::from(path.into_boxed_slice())).collect::<Vec<_>>().into_boxed_slice())))
+                }
             }
             "circle" if self.vertices.is_empty() && self.offset.into_vec().is_finite() &&
                 self.radius.is_finite() && self.radius > 0.0 =>
@@ -1065,6 +1082,8 @@ struct UnityMapObject {
     angular_velocity_degrees: f32,
     collider_kind: String,
     collider_vertices: Vec<UnityVec2>,
+    #[serde(default)]
+    collider_paths: Vec<UnityColliderPath>,
     circle_offset: UnityVec2,
     circle_radius: f32,
     explosion_power: i32,
@@ -6459,10 +6478,16 @@ impl NativePhysicalScene {
                     }
                 },
                 "mining" => {
-                    let verts: Vec<Vec2> = obstacle.collider_vertices.iter()
-                        .map(|p| p.into_vec()).collect();
-                    if verts.len() < 3 || verts.len() > 8192 ||
-                        verts.iter().any(|p| !p.is_finite()) ||
+                    let paths = if obstacle.collider_paths.is_empty() {
+                        vec![obstacle.collider_vertices.iter()
+                            .map(|p| p.into_vec()).collect()]
+                    } else {
+                        obstacle.collider_paths.iter().map(|path| path.vertices.iter()
+                            .map(|p| p.into_vec()).collect()).collect()
+                    };
+                    if paths.is_empty() || paths.iter().map(Vec::len).sum::<usize>() > 8192 ||
+                        paths.iter().any(|path: &Vec<Vec2>| path.len() < 3 ||
+                            path.iter().any(|p| !p.is_finite())) ||
                         obstacle.health <= 0 ||
                         obstacle.health != obstacle.effective_max_health ||
                         obstacle.layer >= 32
@@ -6475,7 +6500,12 @@ impl NativePhysicalScene {
                     ).ok_or(NativeSnapshotError::InvalidObstacle(obstacle.entity_id))?;
                     let body = ObstacleBody::new(
                         obstacle.entity_id, pose, obstacle.layer,
-                        ShipShape::Polygon(Arc::from(verts.into_boxed_slice())),
+                        if paths.len() == 1 {
+                            ShipShape::Polygon(Arc::from(paths.into_iter().next().unwrap().into_boxed_slice()))
+                        } else {
+                            ShipShape::CompoundPolygon(Arc::from(paths.into_iter().map(|path|
+                                Arc::from(path.into_boxed_slice())).collect::<Vec<_>>().into_boxed_slice()))
+                        },
                         velocity, obstacle.angular_velocity_degrees,
                     ).map_err(|_| NativeSnapshotError::InvalidObstacle(obstacle.entity_id))?;
                     NativeAuthoredEntity::MiningAsteroid {
@@ -6556,15 +6586,25 @@ impl NativePhysicalScene {
                     live_box_shape(vertices)
                         .map_err(|_| NativeSnapshotError::InvalidMapObject(id))?
                 }
-                "polygon" if entry.collider_vertices.len() >= 3 &&
-                    entry.collider_vertices.len() <= 8192 =>
+                "polygon" =>
                 {
-                    let vertices: Vec<Vec2> = entry.collider_vertices
-                        .iter().map(|v| v.into_vec()).collect();
-                    if vertices.iter().any(|v| !v.is_finite()) {
+                    let paths = if entry.collider_paths.is_empty() {
+                        vec![entry.collider_vertices.iter().map(|v| v.into_vec()).collect()]
+                    } else {
+                        entry.collider_paths.iter().map(|path| path.vertices.iter()
+                            .map(|v| v.into_vec()).collect()).collect()
+                    };
+                    if paths.is_empty() || paths.iter().map(Vec::len).sum::<usize>() > 8192 ||
+                        paths.iter().any(|path: &Vec<Vec2>| path.len() < 3 ||
+                            path.iter().any(|v| !v.is_finite())) {
                         return Err(NativeSnapshotError::InvalidMapObject(id));
                     }
-                    ShipShape::Polygon(Arc::from(vertices.into_boxed_slice()))
+                    if paths.len() == 1 {
+                        ShipShape::Polygon(Arc::from(paths.into_iter().next().unwrap().into_boxed_slice()))
+                    } else {
+                        ShipShape::CompoundPolygon(Arc::from(paths.into_iter().map(|path|
+                            Arc::from(path.into_boxed_slice())).collect::<Vec<_>>().into_boxed_slice()))
+                    }
                 }
                 "circle" if entry.collider_vertices.is_empty() => {
                     ShipShape::Circle {

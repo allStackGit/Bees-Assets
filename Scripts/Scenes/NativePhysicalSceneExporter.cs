@@ -81,6 +81,7 @@ internal static class NativePhysicalSceneExporter
     {
         public string kind = "";
         public List<Vector2> vertices = new List<Vector2>();
+        public List<SourceColliderPath> paths = new List<SourceColliderPath>();
         public Vector2 offset;
         public float radius;
     }
@@ -231,6 +232,7 @@ internal static class NativePhysicalSceneExporter
         public Vector2 position, linear_velocity, circle_offset;
         public float rotation_degrees, angular_velocity_degrees, circle_radius;
         public List<Vector2> collider_vertices = new List<Vector2>();
+        public List<SourceColliderPath> collider_paths = new List<SourceColliderPath>();
     }
 
     [Serializable]
@@ -1169,7 +1171,7 @@ internal static class NativePhysicalSceneExporter
             // represents an initial fully stocked mine, never a partially
             // extracted mid-episode resource.
             if (!(obstacle.Collider is PolygonCollider2D polygon) ||
-                polygon.pathCount != 1 ||
+                polygon.pathCount < 1 ||
                 obstacle.OriginalHealth <= 0 ||
                 obstacle.Health != obstacle.OriginalHealth)
             {
@@ -1178,11 +1180,19 @@ internal static class NativePhysicalSceneExporter
                     "can be imported: " + obstacle.name);
             }
             entity.kind = "mining";
-            Vector2[] points = polygon.GetPath(0);
-            for (int i = 0; i < points.Length; i++)
-                points[i] += polygon.offset;
-            ExportColliderVertices(map, polygon, entity.position,
-                entity.rotation_degrees, points, entity.collider_vertices);
+            for (int path = 0; path < polygon.pathCount; path++)
+            {
+                Vector2[] points = polygon.GetPath(path);
+                for (int i = 0; i < points.Length; i++)
+                    points[i] += polygon.offset;
+                var exported = new SourceColliderPath();
+                ExportColliderVertices(map, polygon, entity.position,
+                    entity.rotation_degrees, points, exported.vertices);
+                if (path == 0)
+                    entity.collider_vertices.AddRange(exported.vertices);
+                if (polygon.pathCount > 1)
+                    entity.collider_paths.Add(exported);
+            }
         }
         else if (obstacle is CollisionAsteroid full)
         {
@@ -1226,9 +1236,10 @@ internal static class NativePhysicalSceneExporter
                 var exported = new SourceColliderPath();
                 ExportColliderVertices(map, polygon, entity.position,
                     entity.rotation_degrees, points, exported.vertices);
-                entity.collider_paths.Add(exported);
                 if (path == 0)
                     entity.collider_vertices.AddRange(exported.vertices);
+                if (polygon.pathCount > 1)
+                    entity.collider_paths.Add(exported);
             }
         }
         else if (obstacle is StaticObstacle || obstacle is MapBorder)
@@ -1323,6 +1334,7 @@ internal static class NativePhysicalSceneExporter
         SourceCollider shape = ExportColliderShape(map, collider, entry.position, entry.rotation_degrees);
         entry.collider_kind = shape.kind;
         entry.collider_vertices = shape.vertices;
+        entry.collider_paths = shape.paths;
         entry.circle_offset = shape.offset;
         entry.circle_radius = shape.radius;
         snapshot.map_objects.Add(entry);
@@ -1622,15 +1634,23 @@ internal static class NativePhysicalSceneExporter
         }
         else if (collider is PolygonCollider2D polygon)
         {
-            if (polygon.pathCount != 1)
+            if (polygon.pathCount < 1)
                 throw new InvalidOperationException(
-                    "Collider requires a single authored polygon path: " + collider.name);
+                    "Collider requires an authored polygon path: " + collider.name);
             shape.kind = "polygon";
-            Vector2[] points = polygon.GetPath(0);
-            for (int i = 0; i < points.Length; i++)
-                points[i] += polygon.offset;
-            ExportColliderVertices(map, polygon, rootPosition,
-                rootRotation, points, shape.vertices);
+            for (int path = 0; path < polygon.pathCount; path++)
+            {
+                Vector2[] points = polygon.GetPath(path);
+                for (int i = 0; i < points.Length; i++)
+                    points[i] += polygon.offset;
+                var exported = new SourceColliderPath();
+                ExportColliderVertices(map, polygon, rootPosition,
+                    rootRotation, points, exported.vertices);
+                if (path == 0)
+                    shape.vertices.AddRange(exported.vertices);
+                if (polygon.pathCount > 1)
+                    shape.paths.Add(exported);
+            }
         }
         else if (collider is CircleCollider2D circle)
         {
