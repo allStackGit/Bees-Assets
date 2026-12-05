@@ -328,7 +328,7 @@ fn draw_shipyard_review(
 }
 
 fn draw_shipyard_details(
-    pixels: &mut [u32], ship: &NativeCodexShip, description: &[String],
+    pixels: &mut [u32], ship: &NativeCodexShip, description: &[String], scroll: usize,
 ) {
     for row in 112..408 {
         pixels[row * WIDTH + 440..row * WIDTH + 770].fill(0x101b2a);
@@ -352,7 +352,7 @@ fn draw_shipyard_details(
         text::draw_at(pixels, WIDTH, 454, 232 + index * 15,
             &text::fit(line, 300), 1, if index == 4 { [255, 211, 130] } else { MUTED });
     }
-    for (index, line) in description.iter().take(6).enumerate() {
+    for (index, line) in description.iter().skip(scroll).take(6).enumerate() {
         text::draw_at(pixels, WIDTH, 454, 313 + index * 13,
             &text::fit(line, 300), 1, TEXT);
     }
@@ -1533,6 +1533,8 @@ fn select_battle_inner(
     let mut cart_first = 0;
     let mut shop_quantity = 1u32;
     let mut purchase_pressed = false;
+    let mut shop_description_scroll = 0_usize;
+    let mut shop_description_type = None;
     let ship_details = native_codex().ships.iter().map(|ship|
         codex_lines(&ship.description, 300)
     ).collect::<Vec<_>>();
@@ -2161,7 +2163,16 @@ fn select_battle_inner(
                     None
                 }
             };
-            if !show_tactics || !placing_ship {
+            let shift = window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift);
+            let scroll_description_up = show_shop && shift &&
+                window.is_key_pressed(Key::PageUp, KeyRepeat::No);
+            let scroll_description_down = show_shop && shift &&
+                window.is_key_pressed(Key::PageDown, KeyRepeat::No);
+            if scroll_description_up {
+                shop_description_scroll = shop_description_scroll.saturating_sub(4);
+            } else if scroll_description_down {
+                shop_description_scroll = shop_description_scroll.saturating_add(4);
+            } else if !show_tactics || !placing_ship {
                 navigate_rows(&window, &mut shop_selected, &mut shop_first, count);
             }
             if show_tactics {
@@ -2563,8 +2574,15 @@ fn select_battle_inner(
             if show_shop {
                 if let Some(row) = shop_rows.get(shop_selected) {
                     if let Some(ship) = native_codex().ships.get(usize::from(row.ship_type)) {
+                        if shop_description_type != Some(row.ship_type) {
+                            shop_description_type = Some(row.ship_type);
+                            shop_description_scroll = 0;
+                        }
+                        let description = ship_details.get(usize::from(row.ship_type))
+                            .map_or(&[][..], Vec::as_slice);
+                        shop_description_scroll = shop_description_scroll.min(description.len().saturating_sub(6));
                         draw_shipyard_details(&mut pixels, ship,
-                            ship_details.get(usize::from(row.ship_type)).map_or(&[], Vec::as_slice));
+                            description, shop_description_scroll);
                     }
                 }
             }
@@ -2596,6 +2614,8 @@ fn select_battle_inner(
                 text::draw_centered(&mut pixels, WIDTH, 464,
                     "C cycle chase | V fire M speed | R color H RGB | Enter saves", 1, MUTED);
             } else if show_shop {
+                text::draw_centered(&mut pixels, WIDTH, 432,
+                    "Shift+PageUp/PageDown: scroll ship details", 1, MUTED);
                 let can_add = shop_rows.get(shop_selected).is_some_and(|row|
                     cart_tsv.is_some_and(|spent| row.cart_error(shop_quantity, banked_tsv,
                         shop_cart.first().map(|line| line.side), cart_ships, spent).is_none()));
