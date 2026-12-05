@@ -6773,8 +6773,9 @@ impl NativePhysicalScene {
                         .ok_or(NativeSnapshotError::InvalidSquad(squad.item_id))?;
                     let minion = squad.is_minion_squad
                         .ok_or(NativeSnapshotError::InvalidSquad(squad.item_id))?;
-                    if !used_numbers.insert((squad.side, number)) ||
-                        (!minion && number > counts[side]) {
+                    if !minion &&
+                        (!used_numbers.insert((squad.side, number)) || number > counts[side])
+                    {
                         return Err(NativeSnapshotError::InvalidSquad(squad.item_id));
                     }
                     ((!minion).then_some(number), Some(counts[side]))

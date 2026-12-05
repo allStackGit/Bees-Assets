@@ -868,8 +868,8 @@ internal static class NativePhysicalSceneExporter
             if (squad.Side > snapshot.original_squad_counts.Length ||
                 squad.SquadNumber <= 0 ||
                 (!squad.IsMinionSquad &&
-                 squad.SquadNumber > snapshot.original_squad_counts[squad.Side - 1]) ||
-                !liveSquadNumbers.Add(((long)squad.Side << 32) | (uint)squad.SquadNumber))
+                 (squad.SquadNumber > snapshot.original_squad_counts[squad.Side - 1] ||
+                  !liveSquadNumbers.Add(((long)squad.Side << 32) | (uint)squad.SquadNumber))))
             {
                 throw new InvalidOperationException(
                     "Invalid or repeated source squad number for side " + squad.Side);
