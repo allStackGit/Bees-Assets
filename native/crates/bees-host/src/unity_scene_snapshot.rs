@@ -2347,7 +2347,6 @@ impl NativePhysicalScene {
         ));
         let Some(counterattack) = counterattacks.next() else { return false };
         if counterattacks.next().is_some() ||
-            counterattack.squad_item_ids.is_empty() ||
             counterattack.squad_item_ids.len() > 9
         {
             return false;
@@ -2369,6 +2368,20 @@ impl NativePhysicalScene {
                 Some((ship.entity_id, (ship.side, ship.ship_type))),
             _ => None,
         }).collect::<HashMap<_, _>>();
+        let living_bee_hulls = self.entities.iter().filter_map(|entity| match entity {
+            NativeAuthoredEntity::Ship(ship)
+                if ship.side == enemy_side && !ship.vitals.is_dead() =>
+                    Some(ship.entity_id),
+            _ => None,
+        }).collect::<HashSet<_>>();
+        let no_additional_bee_squads = self.source_squads.iter().all(|squad|
+            squad.side != enemy_side || squad.members.iter().all(|member|
+                *member == honeybee_id || !living_bee_hulls.contains(member)
+            )
+        );
+        if counterattack.squad_item_ids.is_empty() && !no_additional_bee_squads {
+            return false;
+        }
         let mut order = [14_u8, 15, 15, 15, 14, 15, 15, 21, 21].into_iter();
         let mut seen_ids = HashSet::new();
         let source_wave = counterattack.squad_item_ids.iter().all(|squad_id| {

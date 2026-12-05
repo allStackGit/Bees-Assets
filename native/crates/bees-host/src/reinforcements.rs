@@ -834,7 +834,16 @@ impl<A> NativeAuthoredLevel<NativePolicyOnlyMetadata, A> {
                      CampaignDialogueSpec::TitaniaMinesweeper { .. })
             ) && matches!(plan.activation,
                 NativeReinforcementActivation::AfterSeconds(_));
-            if (plan.squad_item_ids.is_empty() && !empty_campaign_timer) ||
+            // Pluto I's counterattack cue remains part of the dialogue even
+            // when the authored Bee composition has been exhausted. Keep an
+            // explicitly empty cue wave so its source event still fires.
+            let empty_pluto_counterattack = matches!(self.campaign_dialogue,
+                Some(CampaignDialogueSpec::PlutoAnomaly { .. })) &&
+                matches!(plan.activation,
+                    NativeReinforcementActivation::OnCampaignCue(
+                        NativeMissionCue::PlutoGunshipBriefingComplete));
+            if (plan.squad_item_ids.is_empty() &&
+                    !empty_campaign_timer && !empty_pluto_counterattack) ||
                 plan.spawn.is_some_and(|spawn| !spawn.is_finite()) ||
                 plan.entry.is_some_and(|entry| !entry.is_finite())
             {
@@ -851,10 +860,12 @@ impl<A> NativeAuthoredLevel<NativePolicyOnlyMetadata, A> {
             // The original LevelConstructor skips an empty persistent
             // composition. A campaign casualty or reserve transfer can
             // empty a source squad (including its Carrier descendants).
-            // Never create an empty wave or a phantom pending faction.
-            // Unknown identities still fail the normal source validation.
+            // Drop those physical squads; only the explicitly supported
+            // story cues above retain an empty event wave. Unknown
+            // identities still fail the normal source validation.
             plan.squad_item_ids.retain(|id| !vacant_squads.contains_key(id));
-            if plan.squad_item_ids.is_empty() && !empty_campaign_timer { continue; }
+            if plan.squad_item_ids.is_empty() && !empty_campaign_timer &&
+                !empty_pluto_counterattack { continue; }
             for &id in &plan.squad_item_ids {
                 squad_waves.insert(id, waves.len());
             }
