@@ -870,11 +870,40 @@ class EventProgress:
                     ("active_policy_versions","count"),("clients","count"),("refusals","count"),
                     ("snapshot_fetches","count"),("snapshot_reuses","count"),
                     ("model_reuses","count"),("snapshot_fetch_seconds","seconds"),
-                    ("spare_models","count"),
+                    ("spare_models","count"),("graph_captures","count"),
+                    ("graph_replays","count"),("graph_eager","count"),
+                    ("graph_failures","count"),("graph_entries","count"),
+                    ("graph_snapshot_reuses","count"),("graph_evictions","count"),
+                    ("graph_memory_skips","count"),("graph_capture_seconds","seconds"),
+                    ("graph_replay_gpu_seconds_sampled","seconds"),
+                    ("graph_replay_samples","count"),("queue_depth","count"),
+                    ("gpu_allocator_allocated_bytes","count"),
+                    ("gpu_allocator_reserved_bytes","count"),
+                    ("gpu_allocator_peak_bytes","count"),
                 ):
                     value=inference.get(source)
                     if type(value) in (int,float) and 0<=value<=1e12 and (unit!="count" or type(value) is int):
                         metrics[prefix+"_"+source]={"value":value,"unit":unit}
+                for numerator,denominator,name,unit in (
+                    ("agents","requests","mean_agents_per_request","scalar"),
+                    ("agents","batches","mean_agents_per_batch","scalar"),
+                    ("forward_seconds","batches","mean_batch_service_seconds","seconds"),
+                    ("agents","forward_seconds","agents_per_service_second","rate"),
+                    ("graph_replay_gpu_seconds_sampled","graph_replay_samples",
+                     "mean_graph_replay_gpu_seconds","seconds"),
+                ):
+                    n,d=inference.get(numerator),inference.get(denominator)
+                    if (type(n) in (int,float) and type(d) in (int,float)
+                            and math.isfinite(n) and math.isfinite(d) and n>=0 and d>0):
+                        value=measured_metric(n/d,unit)
+                        if value is not None:
+                            metrics[prefix+"_"+name]=value
+                replay,capture,eager=(inference.get(key) for key in
+                    ("graph_replays","graph_captures","graph_eager"))
+                if (all(type(x) is int and x>=0 for x in (replay,capture,eager))
+                        and replay+capture+eager>0):
+                    metrics[prefix+"_graph_replay_fraction"]={
+                        "value":replay/(replay+capture+eager),"unit":"ratio"}
         route=self.root/"inference-route"
         if route.is_file():
             try:
@@ -917,6 +946,8 @@ class EventProgress:
                     ("inference_agents_total","count"),("inference_batch_max_agents","count"),
                     ("policy_inference_seconds","seconds"),("policy_forward_seconds","seconds"),
                     ("policy_inference_prepare_seconds","seconds"),
+                    ("policy_inference_async_latency_seconds","seconds"),
+                    ("policy_inference_async_latency_count","count"),
                     ("unity_wait_first_seconds","seconds"),("trajectory_processing_seconds","seconds"),
                     ("upload_queue_wait_seconds","seconds"),("upload_http_seconds","seconds"),
                     ("actor_threads","count"),
@@ -924,6 +955,12 @@ class EventProgress:
                     value=profile.get(source)
                     if type(value) in (int,float) and 0<=value<=1e12 and (unit!="count" or type(value) is int):
                         metrics[f"collector_{index}_profile_{source}"]={"value":value,"unit":unit}
+                duration=profile.get("policy_inference_async_latency_seconds")
+                count=profile.get("policy_inference_async_latency_count")
+                if (type(duration) in (int,float) and math.isfinite(duration)
+                        and duration>=0 and type(count) is int and count>0):
+                    metrics[f"collector_{index}_profile_mean_inference_wave_seconds"]={
+                        "value":duration/count,"unit":"seconds"}
             except (OSError,ValueError,TypeError,AttributeError):
                 continue
         # Only publish a job-wide episode mean when every registered actor
