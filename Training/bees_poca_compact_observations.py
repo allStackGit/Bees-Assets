@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import numpy as np
 from mlagents.torch_utils import torch
+from bees_poca_device_exchange import transfer_tensor
 
 BLOCK = 32
 CHUNK_ROWS = 1024
@@ -144,7 +145,7 @@ class CompactObservationPool:
     def to(self, device):
         if self.device == device:
             return self
-        result = type(self)(self.width, self.offsets, self.positions, self.values.to(device=device))
+        result = type(self)(self.width, self.offsets, self.positions, transfer_tensor(self.values, device))
         result.weapon_index = self.weapon_index
         result.feature_counts = self.feature_counts
         return result
@@ -173,7 +174,7 @@ class CompactObservationPool:
         if pin and values.device.type == "cpu" and not values.is_pinned():
             values = values.pin_memory()
         if device is not None:
-            values = values.to(device=device, non_blocking=pin)
+            values = transfer_tensor(values, device, non_blocking=pin)
         result = type(self)(self.width, offsets, positions, values)
         if keep_metadata:
             if self.weapon_index is not None:
@@ -239,7 +240,7 @@ class CompactObservationPool:
                 values = values.pin_memory()
             lookup = lookup.pin_memory()
         lookup = lookup.to(device=device, non_blocking=True)
-        values = values.to(device=device, non_blocking=True)
+        values = transfer_tensor(values, device, non_blocking=True)
         values = values.reshape(-1)
 
         def gather(row, column):
@@ -272,7 +273,7 @@ class CompactObservationPool:
         }
         for name, (start, width) in families.items():
             entry = scope[name]
-            active = entry["active"].to(device=device, dtype=torch.long, non_blocking=True)
+            active = transfer_tensor(entry["active"], device, dtype=torch.long, non_blocking=True)
             slot_count = int(entry["slot_count"])
             row = torch.div(active, slot_count, rounding_mode="floor").unsqueeze(1)
             column = (start + active.remainder(slot_count).unsqueeze(1) * width
@@ -284,7 +285,7 @@ class CompactObservationPool:
         counts = np.diff(self.offsets)
         flat_positions = (np.repeat(np.arange(len(self), dtype=np.int64), counts)
                           * self.blocks + self.positions.astype(np.int64))
-        values = self.values[:-1].to(device=device, non_blocking=non_blocking)
+        values = transfer_tensor(self.values[:-1], device, non_blocking=non_blocking)
         target = torch.zeros((len(self) * self.blocks, BLOCK),
                              dtype=values.dtype, device=device)
         if len(flat_positions):
