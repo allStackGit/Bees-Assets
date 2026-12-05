@@ -355,16 +355,16 @@ def replace_completed_observation_rows(target, source, start, part):
             by_identity[id(value)] = packed
         return packed
 
-    target[focal_key][start:start+count] = rows[:count]
-    target[group_key][start:start+count] = groups
+    replacements = {focal_key: rows[:count], group_key: groups}
     for key, grouped in ((ObsUtil.get_name_at_next(0), False),
                          (GroupObsUtil.get_name_at_next(0), True)):
-        if key not in source:
-            continue
-        target[key][start:start+count] = (
-            [[reference(row) for row in group] for group in source[key]]
-            if grouped else [reference(row) for row in source[key]])
+        if key in source:
+            replacements[key] = (
+                [[reference(row) for row in group] for group in source[key]]
+                if grouped else [reference(row) for row in source[key]])
     target._bees_compact_buffer_rows = True
+    for key, values in replacements.items():
+        target[key][start:start+count] = values
 
 
 def restore_completed_observation_rows(buffer):
@@ -373,11 +373,19 @@ def restore_completed_observation_rows(buffer):
         return
     from mlagents.trainers.trajectory import ObsUtil, GroupObsUtil
 
-    def restore(row):
-        return np.asarray(row) if isinstance(row, CompactObservationRow) else row
+    restored = {}
 
-    # Do not keep a full second dense representation alive in an identity
-    # cache; only the exceptional uncached path needs these fields.
+    def restore(row):
+        if not isinstance(row, CompactObservationRow):
+            return row
+        key = (id(row.pool), row.index)
+        value = restored.get(key)
+        if value is None:
+            value = restored[key] = np.asarray(row)
+        return value
+
+    # Restore each unique row once, preserving shared group/next references.
+    # The dictionary adds references, not a second copy of the dense arrays.
     for key, grouped in ((ObsUtil.get_name_at(0), False),
                          (GroupObsUtil.get_name_at(0), True),
                          (ObsUtil.get_name_at_next(0), False),
