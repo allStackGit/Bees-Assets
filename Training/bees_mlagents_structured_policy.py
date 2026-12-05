@@ -1391,7 +1391,11 @@ def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=F
             arrays.append(("entity_weapon_sets",active))
     # Construct the complete layout before allocating device buffers, so a
     # graph replay can copy directly into the captured flat input addresses.
-    index_values = np.concatenate([a for _,a in arrays]+[a for _,a,_ in segments])
+    # CPU inference can borrow the individual arrays directly. Flattening
+    # and copying every family only amortizes transfer overhead on a GPU.
+    cpu_direct = device.type == "cpu"
+    if not cpu_direct:
+        index_values = np.concatenate([a for _,a in arrays]+[a for _,a,_ in segments])
     if compact:
         if compact_observations is not None:
             for name in ("fixed","self_weapons","faction"):
@@ -1411,9 +1415,22 @@ def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=F
             features["faction"] = values[:,FACTION_INDEX:FACTION_INDEX+1]
         if action_mask is not None:
             features["action_mask"] = action_mask
-        flat_values = np.concatenate([value.reshape(-1) for value in features.values()])
+        if not cpu_direct:
+            flat_values = np.concatenate([value.reshape(-1) for value in features.values()])
     graph_key = None
-    if graph_buckets and graph_staging is not None:
+    if cpu_direct:
+        for name, array in arrays:
+            scope[name]["active"] = torch.from_numpy(np.ascontiguousarray(array))
+        for name, array, maximum in segments:
+            scope[name]["attention_segments"] = (torch.from_numpy(np.ascontiguousarray(array)), maximum)
+        packed_input = None
+        if compact:
+            scope["features"] = {
+                name: torch.from_numpy(np.ascontiguousarray(value))
+                for name, value in features.items()
+            }
+            packed_input = scope["features"]["faction"]
+    elif graph_buckets and graph_staging is not None:
         # Scalar metadata and all view shapes determine the captured code
         # paths, offsets and launch dimensions. Never key by tensor values.
         layout = (
@@ -1428,21 +1445,22 @@ def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=F
         indices = torch.from_numpy(index_values).to(device=device,non_blocking=True)
         if compact:
             flat = torch.from_numpy(flat_values).to(device=device,non_blocking=True)
-    offset = 0
-    for name,array in arrays:
-        scope[name]["active"] = indices[offset:offset+len(array)]
-        offset += len(array)
-    for name,array,maximum in segments:
-        scope[name]["attention_segments"] = (indices[offset:offset+len(array)],maximum)
-        offset += len(array)
-    packed_input = None
-    if compact:
+    if not cpu_direct:
         offset = 0
-        scope["features"] = {}
-        for name,value in features.items():
-            scope["features"][name] = flat[offset:offset+value.size].view(value.shape)
-            offset += value.size
-        packed_input = scope["features"]["faction"]
+        for name,array in arrays:
+            scope[name]["active"] = indices[offset:offset+len(array)]
+            offset += len(array)
+        for name,array,maximum in segments:
+            scope[name]["attention_segments"] = (indices[offset:offset+len(array)],maximum)
+            offset += len(array)
+        packed_input = None
+        if compact:
+            offset = 0
+            scope["features"] = {}
+            for name,value in features.items():
+                scope["features"][name] = flat[offset:offset+value.size].view(value.shape)
+                offset += value.size
+            packed_input = scope["features"]["faction"]
     plan = {"full":scope,"gpu_inference":device.type == "cuda"}
     if graph_buckets:
         plan["graph_inputs"] = (indices,flat)
