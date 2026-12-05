@@ -2358,6 +2358,8 @@ fn extract_unity_campaign_checkpoint(
             persist_new_private_bytes(&output.join(name), contents.as_bytes())
                 .map_err(|error| contextual("publish extracted Unity campaign file", error))?;
         }
+        UnityLibraryProgress::import(&output.join("user_progress"), output)
+            .map_err(|error| contextual("import native library progress from campaign checkpoint", error))?;
         Ok(())
     })();
     if result.is_err() {
@@ -2375,6 +2377,7 @@ fn run_extract_unity_campaign_checkpoint(
         "kind": "native_unity_campaign_checkpoint_extracted",
         "output_dir": output.display().to_string(),
         "extracted_bytes": extracted_bytes,
+        "library_progress_imported": true,
         "files": [
             "user_progress", "saved_squads_data", "fleet_data",
             "campaign_saved_squads_data", "campaign_fleet_data",
