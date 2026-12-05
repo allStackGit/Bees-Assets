@@ -3477,6 +3477,7 @@ class ActorSession:
             _install_batched_inference,
             _install_fast_env_manager,
             _install_sampled_worker_timers,
+            WORKER_TIMER_SAMPLE_STEPS,
         )
 
         if mlagents.trainers.__version__ != wan.EXPECTED_MLAGENTS_VERSION:
@@ -3569,7 +3570,14 @@ class ActorSession:
             curriculum = curriculum_from_options(options)
             factory = _hybrid_environment_factory(factory, hybrid_ratio, bool(curriculum and any(
                 "self_play" in stage for stage in curriculum["stages"])))
-        self.manager = SubprocessEnvManager(factory, options, self.env_count)
+        if (os.name == "posix" and self._local_inference is not None
+                and os.environ.get("BEES_LOCAL_TRAJECTORY_UPLOAD") == "1"):
+            from bees_lightweight_unity_communicator import create_manager
+            self.manager = create_manager(factory, options, self.env_count,
+                                          WORKER_TIMER_SAMPLE_STEPS)
+            print("[Bees WAN actor] Using lightweight spawned Unity communicators.", flush=True)
+        else:
+            self.manager = SubprocessEnvManager(factory, options, self.env_count)
         if self._local_inference is not None:
             self.manager._bees_async_inference_allowed = lambda: (
                 self._allow_early_dispatch() and not self.stop.is_set()
