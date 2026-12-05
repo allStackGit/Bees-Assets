@@ -69,14 +69,18 @@ def load_manifest(path: Path) -> dict:
     return manifest
 
 
-def source_capture_path(base: Path, reference: dict, indexes: dict[Path, dict]) -> tuple[Path, str]:
+def source_capture_path(
+    base: Path, reference: dict, indexes: dict[Path, dict],
+    index_digests: dict[Path, str],
+) -> tuple[Path, str]:
     """Resolve one content-addressed Unity export through its batch index."""
     index_path = (base / reference["index"]).resolve(strict=True)
     index = indexes.get(index_path)
     if index is None:
         if not index_path.is_file():
             raise ValueError("native physical capture index must be a file")
-        index = json.loads(index_path.read_text(encoding="utf-8"))
+        index_bytes = index_path.read_bytes()
+        index = json.loads(index_bytes)
         if not isinstance(index, dict):
             raise ValueError("native physical capture index must be a JSON object")
         if (index.get("schema_version") != 1 or
@@ -84,6 +88,7 @@ def source_capture_path(base: Path, reference: dict, indexes: dict[Path, dict]) 
                 not isinstance(index.get("captures"), list)):
             raise ValueError("unsupported native physical capture index")
         indexes[index_path] = index
+        index_digests[index_path] = hashlib.sha256(index_bytes).hexdigest()
     captures = index["captures"]
     source_id = reference["source_level_options_id"]
     matches = [entry for entry in captures
@@ -225,6 +230,7 @@ def author_collection(source_manifest: Path, destination: Path,
     base = source_manifest.parent
     absolute = lambda name: (base / name).resolve(strict=True)
     capture_indexes: dict[Path, dict] = {}
+    capture_index_digests: dict[Path, str] = {}
     source_inputs = []
     for mission in configuration["missions"]:
         if "source" in mission:
@@ -233,6 +239,7 @@ def author_collection(source_manifest: Path, destination: Path,
         else:
             source_inputs.append(source_capture_path(
                 base, mission["source_capture"], capture_indexes,
+                capture_index_digests,
             ))
     collision_matrix = absolute(configuration["physics_matrix"])
     collision_matrix_sha = file_sha256(collision_matrix)
@@ -354,6 +361,10 @@ def author_collection(source_manifest: Path, destination: Path,
             "source_manifest_sha256": manifest_sha,
             "source_manifest": str(source_manifest),
             "physics_matrix_sha256": collision_matrix_sha,
+            "source_capture_indexes": [
+                {"path": str(path), "sha256": digest}
+                for path, digest in sorted(capture_index_digests.items())
+            ],
             "missions": authored,
             "native_game_libraries": library_files,
             **({"stock_freeplay": {
@@ -400,6 +411,8 @@ def author_collection(source_manifest: Path, destination: Path,
                 )
         if (file_sha256(source_manifest) != manifest_sha or
                 file_sha256(collision_matrix) != collision_matrix_sha or
+                any(file_sha256(path) != digest
+                    for path, digest in capture_index_digests.items()) or
                 any(file_sha256(path) != digest for path, digest in stock_sources.items())):
             raise ValueError("original campaign or stock FreePlay source changed before publication")
         sync_directory(stage)
