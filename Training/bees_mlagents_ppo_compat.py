@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 from bees_learner_stall_diagnostics import learner_stage
+from bees_poca_device_exchange import transfer_tensor, copy_tensor
 from dataclasses import dataclass
 from typing import Callable, Optional
 
@@ -3674,7 +3675,7 @@ def _poca_select_observation_rows(pool, ids, device, *, non_blocking=False):
     if non_blocking and selected.device.type == "cpu" and device.type == "cuda":
         if not selected.is_pinned():
             selected = selected.pin_memory()
-    return selected.to(device=device, non_blocking=non_blocking)
+    return transfer_tensor(selected, device, non_blocking=non_blocking)
 
 
 def _poca_tensor_cache_nbytes(value) -> int:
@@ -3714,7 +3715,7 @@ def _poca_move_cache_tensors(value, device):
     if isinstance(value, CompactObservationPool):
         return value.to(device)
     if isinstance(value, torch.Tensor):
-        return value.to(device=device)
+        return transfer_tensor(value, device)
     if isinstance(value, dict):
         return {
             key: _poca_move_cache_tensors(child, device)
@@ -4833,7 +4834,7 @@ def _poca_materialize_forward_plan(source, local, device, plan):
             return _poca_select_observation_rows(tensor, ids, device, non_blocking=True)
         if isinstance(value, CompactObservationPool):
             return value.materialize(device, non_blocking=True)
-        return value.to(device=device, non_blocking=True)
+        return transfer_tensor(value, device, non_blocking=True)
     focal = [select(t,local,("focal",i)) for i,t in enumerate(source["current_obs"])]
     group = source.get("groupmate_obs")
     dedup = plan["dedup"]
@@ -5029,7 +5030,7 @@ def _select_poca_update_tensor_cache(
     def take(tensor):
         local_index = index_tensor
         if tensor.device != index_device:
-            local_index = index_tensor.to(device=tensor.device)
+            local_index = transfer_tensor(index_tensor, tensor.device)
         selected = tensor.index_select(0, local_index)
         if selected.device == device:
             return selected
@@ -5040,7 +5041,7 @@ def _select_poca_update_tensor_cache(
             and not selected.is_pinned()
         ):
             selected = selected.pin_memory()
-        return selected.to(device=device, non_blocking=non_blocking)
+        return transfer_tensor(selected, device, non_blocking=non_blocking)
 
     selected_groupmate_counts = cache["groupmate_counts"][indices]
     max_groupmates = (
@@ -5323,7 +5324,7 @@ def _poca_expand_prepared_group_obs(prepared, device):
                 continue
             values = prepared_position.values
             if values.device != device:
-                values = values.to(device=device, non_blocking=True)
+                values = transfer_tensor(values, device, non_blocking=True)
             if len(prepared_position.valid_rows) == prepared.batch_size:
                 positions.append(values)
                 continue
@@ -5919,7 +5920,7 @@ def _poca_move_selected_minibatch(cached, device):
     def move(tensor):
         if tensor.device == device:
             return tensor
-        return tensor.to(device=device, non_blocking=True)
+        return transfer_tensor(tensor, device, non_blocking=True)
 
     return _poca_transform_selected_minibatch(cached, move)
 
@@ -6425,7 +6426,11 @@ def _poca_dual_device_forward(
                             pass
                         raise
                     prepared[split], right_max = future.result()
-                maximum = torch.maximum(left_max.to(body._current_max_agents), right_max.to(body._current_max_agents))
+                maximum = torch.maximum(
+                    transfer_tensor(left_max, body._current_max_agents.device,
+                                    dtype=body._current_max_agents.dtype),
+                    transfer_tensor(right_max, body._current_max_agents.device,
+                                    dtype=body._current_max_agents.dtype))
             body._current_max_agents.copy_(torch.maximum(body._current_max_agents, maximum))
 
     try:
@@ -6437,7 +6442,7 @@ def _poca_dual_device_forward(
             # the overlapped bulk model copy; all other state is unchanged.
             with torch.no_grad():
                 maximum_replica = state["critic.network_body._current_max_agents"]
-                maximum_replica.copy_(body._current_max_agents, non_blocking=True)
+                copy_tensor(maximum_replica, body._current_max_agents, non_blocking=True)
                 exchange.transferred_bytes += maximum_replica.numel()*maximum_replica.element_size()
     except BaseException:
         if transfer_streams is not None:
@@ -6470,7 +6475,7 @@ def _poca_dual_device_forward(
         nonlocal packed_secondary_gradients, secondary_losses_on_primary
 
         def move(value):
-            return value[start:end].to(device=device, non_blocking=True)
+            return transfer_tensor(value[start:end], device, non_blocking=True)
 
         def move_action(value):
             return AgentAction(
@@ -6534,7 +6539,7 @@ def _poca_dual_device_forward(
                     )
                     if graph_plan is not None:
                         def place(tensor):
-                            return tensor.to(device=device, non_blocking=True)
+                            return transfer_tensor(tensor, device, non_blocking=True)
                         quantum = _poca_graph_entity_quantum(focal[0].shape[0])
                         graph_dedup = _poca_graph_bucket_dedup(dedup, quantum)
                         graph_args = (*args[:5], _poca_graph_bucket_packed_plan(args[5], quantum))
@@ -6597,11 +6602,11 @@ def _poca_dual_device_forward(
                         # copies with the producing secondary stream.
                         with torch.cuda.stream(exchange_stream):
                             packed_secondary_gradients = [
-                                (destination, source.to(destination, non_blocking=True), entries)
+                                (destination, transfer_tensor(source, destination, non_blocking=True), entries)
                                 for destination, source, entries in packed_secondary_gradients
                             ]
-                            secondary_losses_on_primary = torch.stack(output).to(
-                                primary, non_blocking=True
+                            secondary_losses_on_primary = transfer_tensor(
+                                torch.stack(output), primary, non_blocking=True
                             )
                 return output
             finally:
@@ -6709,14 +6714,15 @@ def _poca_dual_device_forward(
                 right = secondary_losses_on_primary.unbind(0)
             _POCA_UPDATE_CACHE_STATE.secondary_gradients = (pairs, packed_secondary_gradients)
             # Contributions to one objective, never independently normalized.
-            return tuple(a + b.to(primary, non_blocking=True) for a, b in zip(left, right))
+            return tuple(a + transfer_tensor(b, primary, non_blocking=True)
+                         for a, b in zip(left, right))
 
         def join(a, b):
             if a is None and b is None:
                 return None
             if a is None or b is None:
                 raise RuntimeError("POCA shard output schema differs.")
-            return torch.cat((a, b.to(primary, non_blocking=True)), dim=0)
+            return torch.cat((a, transfer_tensor(b, primary, non_blocking=True)), dim=0)
 
         def join_list(a, b):
             if a is None and b is None:
@@ -8026,7 +8032,7 @@ def _poca_full_cuda_graph_update(
     # Move only metadata that is not already on this device.
     device = current_obs[0].device
     def place(tensor):
-        return tensor.to(device=device, non_blocking=True)
+        return transfer_tensor(tensor, device, non_blocking=True)
 
     quantum = _poca_graph_entity_quantum(current_obs[0].shape[0])
     packed = _poca_transform_selected_minibatch(_poca_graph_bucket_packed_plan(packed, quantum), place)
@@ -11656,11 +11662,11 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
 
                 def shard_targets(start, end, device):
                     def select(tensor):
-                        return tensor[start:end].to(device=device, non_blocking=True)
+                        return transfer_tensor(tensor[start:end], device, non_blocking=True)
                     return {
                         "sample_weights": select(sample_weights),
-                        "mean_mass": mean_mass.to(device, non_blocking=True),
-                        "policy_mass": policy_mass.to(device, non_blocking=True),
+                        "mean_mass": transfer_tensor(mean_mass, device, non_blocking=True),
+                        "policy_mass": transfer_tensor(policy_mass, device, non_blocking=True),
                         "masks": select(loss_masks),
                         "advantages": select(advantages),
                         "old_log_probs": select(old_log_probs),
@@ -11668,7 +11674,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                         "old_values": {name: select(value) for name, value in old_values.items()},
                         "old_baselines": {name: select(value) for name, value in old_baseline_values.items()},
                         "epsilon": (decay_eps if graph_coefficients is None else
-                                    graph_coefficients.to(device, non_blocking=True)),
+                                    transfer_tensor(graph_coefficients, device, non_blocking=True)),
                         "beta": decay_bet if graph_coefficients is None else None,
                     }
 
