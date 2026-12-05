@@ -2729,6 +2729,43 @@ def _policy_versions_within_lag(current, supplied, max_lag):
     return True
 
 
+def _compact_observation_manager_type(base):
+    """Pack only the retained per-agent views, not live inference batches."""
+    from bees_wan_transport import CollectorObservation
+
+    class CompactObservationManager(base):
+        def __init__(self, *args, compact_observations=False, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._compact_observations = compact_observations
+            self._compact_step_rows = {}
+
+        def _compact_step(self, step):
+            if not self._compact_observations:
+                return step
+            # AgentProcessor visits each row twice, for group and focal
+            # state. Share exactly the same packed observations in both.
+            key = (type(step), int(step.agent_id))
+            obs = self._compact_step_rows.get(key)
+            if obs is None:
+                obs = [CollectorObservation.pack(row) for row in step.obs]
+                self._compact_step_rows[key] = obs
+            return step._replace(obs=obs)
+
+        def _add_group_status_and_obs(self, step, worker_id):
+            return super()._add_group_status_and_obs(self._compact_step(step), worker_id)
+
+        def _process_step(self, step, worker_id, index):
+            return super()._process_step(self._compact_step(step), worker_id, index)
+
+        def add_experiences(self, decision_steps, terminal_steps, worker_id, previous_action):
+            try:
+                return super().add_experiences(decision_steps, terminal_steps, worker_id, previous_action)
+            finally:
+                self._compact_step_rows.clear()
+
+    return CompactObservationManager
+
+
 def _full_team_agent_manager_type():
     """Collector-side owner of incomplete team returns, before WAN admission."""
     from mlagents.trainers.agent_processor import AgentManager
@@ -3636,7 +3673,8 @@ class ActorSession:
         from bees_wan_transport import supports_prepared_poca, is_current_self_play_behavior
 
         full_team_returns = "--bees-full-team-returns" in (options.env_settings.env_args or [])
-        manager_type = _full_team_agent_manager_type() if full_team_returns else AgentManager
+        manager_type = _compact_observation_manager_type(
+            _full_team_agent_manager_type() if full_team_returns else AgentManager)
         if full_team_returns:
             print("[Bees WAN actor] observed full-team Monte Carlo returns enabled.", flush=True)
 
@@ -3673,6 +3711,11 @@ class ActorSession:
                 _DiscardingActorStatsReporter(f"WANActor{self.actor_id}/{behavior_id}"),
                 horizon,
                 threaded=False,
+                compact_observations=(
+                    os.environ.get("BEES_LOCAL_TRAJECTORY_UPLOAD") == "1"
+                    and behavior_id in prepared_behaviors
+                    and len(spec.observation_specs) == 1
+                    and len(spec.observation_specs[0].shape) == 1),
                 **({
                     "versions": lambda: self.policy_versions,
                     "retain_training": hybrid_ratio is None or is_current_self_play_behavior(behavior_id),
