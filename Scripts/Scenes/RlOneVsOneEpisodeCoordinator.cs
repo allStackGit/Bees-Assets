@@ -269,6 +269,7 @@ internal sealed class RlOneVsOneEpisodeCoordinator : MonoBehaviour
 
     private void Update()
     {
+        using var profile = global::RlTrainingStageProfile.Measure(global::RlTrainingStageProfile.Stage.EpisodeUpdate);
         if (_stage == null || !_stage.IsTrainingNueralNetwork || _level == null || _level.State == null)
         {
             return;
