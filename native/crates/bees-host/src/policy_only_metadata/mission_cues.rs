@@ -12,13 +12,27 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NativeMissionCue {
+    PlutoAnomalyBriefing,
     PlutoHoneybeeSpotted,
+    PlutoScoutReport,
     PlutoScoutReportComplete,
     PlutoGunshipBriefingComplete,
+    PlutoGunshipContact,
     PlutoHoneybeeDestroyed,
     PlutoGunshipArrived,
+    PlutoAnomalyVictory,
+    PlutoAnomalyDefeat,
+    PlutoReinforcementsBriefing,
     PlutoReinforcementsScoutSelected,
     PlutoReinforcementsCombatReady,
+    PlutoReinforcementsVictory,
+    PlutoReinforcementsDefeat,
+    MinesweeperBriefing,
+    MinesweeperVictory,
+    MinesweeperDefeat,
+    BeenocularsBriefing,
+    BeenocularsVictory,
+    BeenocularsDefeat,
     PlutoPushbackBriefing,
     PlutoPushbackVictory,
     PlutoPushbackDefeat,
@@ -28,10 +42,14 @@ pub enum NativeMissionCue {
     NeptuneSeizeBriefing,
     NeptuneSeizeVictory,
     NeptuneSeizeDefeat,
+    NeptuneProductionBriefing,
+    NeptuneProductionRetreatOpened,
+    NeptuneProductionEnding,
     PlutoEvacuationBriefing,
     PlutoEvacuationSplitterShot,
     PlutoEvacuationYellowJacketHit,
     PlutoEvacuationComplete,
+    UranusNewThreatBriefing,
     /// The actual wave arrival, not a guessed elapsed-time trigger.
     /// Its selected narrative line remains unrelated to order scheduling.
     NeptuneProductionWave { number: u32 },
@@ -48,6 +66,12 @@ pub enum NativeMissionCue {
     UranusBargeLost,
     UranusBargeCharged,
     UranusReinforcements,
+    UranusNewThreatEnding,
+    UranusDefensiveBriefing,
+    UranusDefensiveRetreatOpened,
+    UranusDefensiveEnding,
+    UranusOffensiveBriefing,
+    UranusOffensiveEnding,
     UploadTen,
     UploadTwentyFour,
     UploadFifty,
@@ -67,15 +91,29 @@ impl NativeMissionCue {
             (Self::FireTankDestroyedObject { object_id: expected },
                 CampaignCue::FireTankDestroyed { object_id }) => expected == object_id,
             pair => matches!(pair,
+            (Self::PlutoAnomalyBriefing, CampaignCue::PlutoAnomalyBriefing) |
             (Self::PlutoHoneybeeSpotted,
                 CampaignCue::PlutoAnomalyHoneybeeSpotted | CampaignCue::PlutoAnomalyScoutWithdrawing) |
             (Self::PlutoScoutReportComplete, CampaignCue::PlutoAnomalyScoutReportComplete) |
+            (Self::PlutoScoutReport, CampaignCue::PlutoAnomalyScoutReport) |
             (Self::PlutoGunshipBriefingComplete, CampaignCue::PlutoAnomalyGunshipBriefingComplete) |
+            (Self::PlutoGunshipContact, CampaignCue::PlutoAnomalyGunshipContact) |
             (Self::PlutoHoneybeeDestroyed, CampaignCue::PlutoAnomalyHoneybeeDestroyed) |
             (Self::PlutoGunshipArrived,
                 CampaignCue::PlutoAnomalyGunshipArrived | CampaignCue::PlutoAnomalyGunshipApproaching) |
+            (Self::PlutoAnomalyVictory, CampaignCue::PlutoAnomalyVictory) |
+            (Self::PlutoAnomalyDefeat, CampaignCue::PlutoAnomalyDefeat) |
+            (Self::PlutoReinforcementsBriefing, CampaignCue::PlutoReinforcementsBriefing) |
             (Self::PlutoReinforcementsScoutSelected, CampaignCue::PlutoReinforcementsScoutSelected) |
             (Self::PlutoReinforcementsCombatReady, CampaignCue::PlutoReinforcementsCombatReady) |
+            (Self::PlutoReinforcementsVictory, CampaignCue::PlutoReinforcementsVictory) |
+            (Self::PlutoReinforcementsDefeat, CampaignCue::PlutoReinforcementsDefeat) |
+            (Self::MinesweeperBriefing, CampaignCue::MinesweeperBriefing) |
+            (Self::MinesweeperVictory, CampaignCue::MinesweeperVictory) |
+            (Self::MinesweeperDefeat, CampaignCue::MinesweeperDefeat) |
+            (Self::BeenocularsBriefing, CampaignCue::BeenocularsBriefing { .. }) |
+            (Self::BeenocularsVictory, CampaignCue::BeenocularsVictory) |
+            (Self::BeenocularsDefeat, CampaignCue::BeenocularsDefeat) |
             (Self::PlutoPushbackBriefing, CampaignCue::PlutoPushbackBriefing { .. }) |
             (Self::PlutoPushbackVictory, CampaignCue::PlutoPushbackVictory) |
             (Self::PlutoPushbackDefeat, CampaignCue::PlutoPushbackDefeat) |
@@ -85,10 +123,14 @@ impl NativeMissionCue {
             (Self::NeptuneSeizeBriefing, CampaignCue::NeptuneSeizeBriefing) |
             (Self::NeptuneSeizeVictory, CampaignCue::NeptuneSeizeVictory) |
             (Self::NeptuneSeizeDefeat, CampaignCue::NeptuneSeizeDefeat) |
+            (Self::NeptuneProductionBriefing, CampaignCue::NeptuneProductionBriefing) |
+            (Self::NeptuneProductionRetreatOpened, CampaignCue::NeptuneProductionRetreatOpened) |
+            (Self::NeptuneProductionEnding, CampaignCue::NeptuneProductionEnding { .. }) |
             (Self::PlutoEvacuationBriefing, CampaignCue::PlutoEvacuationBriefing { .. }) |
             (Self::PlutoEvacuationSplitterShot, CampaignCue::PlutoEvacuationSplitterShot) |
             (Self::PlutoEvacuationYellowJacketHit, CampaignCue::PlutoEvacuationYellowJacketHit) |
             (Self::PlutoEvacuationComplete, CampaignCue::PlutoEvacuationComplete { .. }) |
+            (Self::UranusNewThreatBriefing, CampaignCue::UranusNewThreatBriefing) |
             (Self::UranusBumblebeeSpotted, CampaignCue::UranusOffensiveBumblebeeSpotted) |
             (Self::UranusBumblebeeHit, CampaignCue::UranusOffensiveBumblebeeHit) |
             (Self::UranusBumblebeeDestroyed, CampaignCue::UranusOffensiveBumblebeeDestroyed) |
@@ -97,11 +139,17 @@ impl NativeMissionCue {
             (Self::UranusBargeLost, CampaignCue::UranusNewThreatBargeLost) |
             (Self::UranusBargeCharged, CampaignCue::UranusNewThreatBargeCharged) |
             (Self::UranusReinforcements, CampaignCue::UranusNewThreatReinforcements) |
+            (Self::UranusNewThreatEnding, CampaignCue::UranusNewThreatEnding { .. }) |
+            (Self::UranusDefensiveBriefing, CampaignCue::UranusDefensiveBriefing) |
+            (Self::UranusDefensiveRetreatOpened, CampaignCue::UranusDefensiveRetreatOpened) |
+            (Self::UranusDefensiveEnding, CampaignCue::UranusDefensiveEnding { .. }) |
+            (Self::UranusOffensiveBriefing, CampaignCue::UranusOffensiveBriefing) |
             (Self::UploadTen, CampaignCue::BeenocularsUpload(UploadMilestone::Ten)) |
             (Self::UploadTwentyFour, CampaignCue::BeenocularsUpload(UploadMilestone::TwentyFour)) |
             (Self::UploadFifty, CampaignCue::BeenocularsUpload(UploadMilestone::Fifty)) |
             (Self::UploadSeventyFive, CampaignCue::BeenocularsUpload(UploadMilestone::SeventyFive)) |
-            (Self::UploadNinety, CampaignCue::BeenocularsUpload(UploadMilestone::Ninety))
+            (Self::UploadNinety, CampaignCue::BeenocularsUpload(UploadMilestone::Ninety)) |
+            (Self::UranusOffensiveEnding, CampaignCue::UranusOffensiveEnding { .. })
             ),
         }
     }
@@ -109,30 +157,46 @@ impl NativeMissionCue {
     pub(crate) fn valid_for(self, spec: Option<CampaignDialogueSpec>) -> bool {
         match spec {
             Some(CampaignDialogueSpec::PlutoAnomaly { .. }) =>
-                matches!(self, Self::PlutoHoneybeeSpotted |
-                    Self::PlutoScoutReportComplete | Self::PlutoGunshipArrived |
-                    Self::PlutoGunshipBriefingComplete | Self::PlutoHoneybeeDestroyed),
+                matches!(self, Self::PlutoAnomalyBriefing |
+                    Self::PlutoHoneybeeSpotted |
+                    Self::PlutoScoutReport | Self::PlutoScoutReportComplete |
+                    Self::PlutoGunshipArrived |
+                    Self::PlutoGunshipContact | Self::PlutoGunshipBriefingComplete |
+                    Self::PlutoHoneybeeDestroyed | Self::PlutoAnomalyVictory |
+                    Self::PlutoAnomalyDefeat),
             Some(CampaignDialogueSpec::PlutoReinforcements { .. }) =>
-                matches!(self, Self::PlutoReinforcementsScoutSelected |
-                    Self::PlutoReinforcementsCombatReady),
+                matches!(self, Self::PlutoReinforcementsBriefing |
+                    Self::PlutoReinforcementsScoutSelected |
+                    Self::PlutoReinforcementsCombatReady |
+                    Self::PlutoReinforcementsVictory | Self::PlutoReinforcementsDefeat),
             Some(CampaignDialogueSpec::NeptuneProduction { .. }) =>
+                matches!(self, Self::NeptuneProductionBriefing |
+                    Self::NeptuneProductionRetreatOpened | Self::NeptuneProductionEnding) ||
                 matches!(self, Self::NeptuneProductionWave { number } if number > 0),
             Some(CampaignDialogueSpec::UranusDefensive { .. }) =>
+                matches!(self, Self::UranusDefensiveBriefing |
+                    Self::UranusDefensiveRetreatOpened | Self::UranusDefensiveEnding) ||
                 matches!(self, Self::UranusDefensiveWave { number } if (1..=6).contains(&number)),
             Some(CampaignDialogueSpec::UranusOffensive { .. }) =>
                 matches!(self, Self::UranusBumblebeeSpotted |
-                    Self::UranusBumblebeeHit | Self::UranusBumblebeeDestroyed),
+                    Self::UranusBumblebeeHit | Self::UranusBumblebeeDestroyed |
+                    Self::UranusOffensiveBriefing | Self::UranusOffensiveEnding),
             Some(CampaignDialogueSpec::TitaniaMinesweeper { .. }) =>
-                matches!(self, Self::FireTankSpotted | Self::FireTankDestroyed) ||
+                matches!(self, Self::MinesweeperBriefing | Self::FireTankSpotted |
+                    Self::FireTankDestroyed | Self::MinesweeperVictory |
+                    Self::MinesweeperDefeat) ||
                 matches!(self,
                     Self::FireTankSpottedObject { object_id } |
                     Self::FireTankDestroyedObject { object_id } if object_id > 0),
             Some(CampaignDialogueSpec::TitaniaBeenoculars { .. }) =>
-                matches!(self, Self::UploadTen | Self::UploadTwentyFour |
-                    Self::UploadFifty | Self::UploadSeventyFive | Self::UploadNinety),
+                matches!(self, Self::BeenocularsBriefing | Self::UploadTen |
+                    Self::UploadTwentyFour | Self::UploadFifty |
+                    Self::UploadSeventyFive | Self::UploadNinety |
+                    Self::BeenocularsVictory | Self::BeenocularsDefeat),
             Some(CampaignDialogueSpec::UranusNewThreat { .. }) =>
-                matches!(self, Self::UranusBargeLost | Self::UranusBargeCharged |
-                    Self::UranusReinforcements),
+                matches!(self, Self::UranusNewThreatBriefing |
+                    Self::UranusBargeLost | Self::UranusBargeCharged |
+                    Self::UranusReinforcements | Self::UranusNewThreatEnding),
             Some(CampaignDialogueSpec::PlutoPushback { .. }) =>
                 matches!(self, Self::PlutoPushbackBriefing |
                     Self::PlutoPushbackVictory | Self::PlutoPushbackDefeat),
