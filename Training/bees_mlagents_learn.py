@@ -1000,6 +1000,8 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                 self._bees_inference_workers = pending
                 self._bees_inference_client = client
                 self._bees_finish_inference = lambda: finish_inference(self,dispatch=False)
+                self._bees_dispatch_ready_inference = lambda: (
+                    poll_inference(self) if self._bees_async_inference_allowed() else None)
             if client is not self._bees_inference_client:
                 raise RuntimeError("Collector inference owner changed without a session boundary.")
             requests = [(key,steps,ids) for _,key,steps,ids in cohorts]
@@ -1254,6 +1256,15 @@ def _install_fast_env_manager(stage_profiler=None):
             gather_deadline=time.monotonic()+gather_seconds if gather_seconds>0 else 0.0
             with hierarchical_timer("BeesEnv.drain_ready_workers"):
                 while True:
+                    # Only poll already-issued inference waves here. New
+                    # submissions must wait until the freshly collected
+                    # worker's previous_step has been postprocessed.
+                    if (getattr(self,"_bees_inference_waves",None)
+                            and self._bees_inference_client.has_ready_reply()):
+                        dispatch = getattr(self,"_bees_dispatch_ready_inference",None)
+                        if dispatch is not None:
+                            dispatch()
+                        break
                     try:
                         step = self.step_queue.get_nowait()
                     except EmptyQueueException:
