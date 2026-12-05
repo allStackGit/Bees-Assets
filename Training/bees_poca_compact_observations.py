@@ -579,9 +579,54 @@ class PreparedObservationChunks:
             valid = local>=0
             dest[valid] = remap[part["canonical"][local[valid]]]
             start += part["rows"]
+        # The frozen buffer still owns references into each original pool.
+        # Preserve an exact row map so it can use the combined pool too,
+        # including its stock fallback and next-observation fields.
+        row_maps = {}
+        start = 0
+        for part in self.chunks:
+            mapping = remap[part["canonical"]].copy()
+            mapping[:part["rows"]] = np.arange(start,start+part["rows"],dtype=np.int64)
+            row_maps[id(part["pool"])] = mapping
+            start += part["rows"]
         return {"pool":pool,"presence":presence,"groups":groups,"limits":limits,
                 "movement":np.concatenate([part["movement"] for part in self.chunks]),
-                "faction":np.concatenate([part["faction"] for part in self.chunks])}
+                "faction":np.concatenate([part["faction"] for part in self.chunks]),
+                "row_maps":row_maps}
+
+
+def rebase_completed_observation_rows(buffer, pool, row_maps):
+    """Share one compact pool with the cache without expanding any rows.
+
+    Only references into known source pools are replaced. Unmatched bootstrap
+    tails and other fallback observations retain their exact original values.
+    """
+    from mlagents.trainers.trajectory import ObsUtil, GroupObsUtil
+
+    if not getattr(buffer,"_bees_compact_buffer_rows",False):
+        return
+    references = {}
+    def rebase(value):
+        if not isinstance(value,CompactObservationRow):
+            return value
+        mapping = row_maps.get(id(value.pool))
+        if mapping is None:
+            return value
+        index = int(mapping[value.index])
+        row = references.get(index)
+        if row is None:
+            row = references[index] = CompactObservationRow(pool,index)
+        return row
+
+    for key,grouped in ((ObsUtil.get_name_at(0),False),
+                        (GroupObsUtil.get_name_at(0),True),
+                        (ObsUtil.get_name_at_next(0),False),
+                        (GroupObsUtil.get_name_at_next(0),True)):
+        if key not in buffer:
+            continue
+        field = buffer[key]
+        for i,row in enumerate(field):
+            field[i] = [rebase(value) for value in row] if grouped else rebase(row)
 
 
 class WeaponSetIndex:
