@@ -14,20 +14,31 @@ use serde::{Deserialize, Serialize};
 pub enum NativeMissionCue {
     PlutoAnomalyBriefing,
     PlutoHoneybeeSpotted,
+    PlutoHoneybeeSpottedObject { object_id: i64 },
     PlutoAnomalyHoneybeeSpotted,
+    PlutoAnomalyHoneybeeSpottedObject { object_id: i64 },
     PlutoScoutWithdrawing,
+    PlutoScoutWithdrawingObject { object_id: i64 },
     PlutoScoutReport,
+    PlutoScoutReportObject { object_id: i64 },
     PlutoScoutReportComplete,
+    PlutoScoutReportCompleteObject { object_id: i64 },
     PlutoGunshipBriefingComplete,
+    PlutoGunshipBriefingCompleteObject { object_id: i64 },
     PlutoGunshipContact,
+    PlutoGunshipContactObject { object_id: i64 },
     PlutoHoneybeeDestroyed,
+    PlutoHoneybeeDestroyedObject { object_id: i64 },
     PlutoGunshipArrived,
+    PlutoGunshipArrivedObject { object_id: i64 },
     PlutoGunshipApproaching,
+    PlutoGunshipApproachingObject { object_id: i64 },
     PlutoGunshipArrivalConfirmed,
     PlutoAnomalyVictory,
     PlutoAnomalyDefeat,
     PlutoReinforcementsBriefing,
     PlutoReinforcementsScoutSelected,
+    PlutoReinforcementsScoutSelectedObject { object_id: i64 },
     PlutoReinforcementsCombatReady,
     PlutoReinforcementsVictory,
     PlutoReinforcementsDefeat,
@@ -132,6 +143,29 @@ impl NativeMissionCue {
                 CampaignCue::FireTankSpotted { object_id }) => expected == object_id,
             (Self::FireTankDestroyedObject { object_id: expected },
                 CampaignCue::FireTankDestroyed { object_id }) => expected == object_id,
+            (Self::PlutoHoneybeeSpottedObject { .. },
+                CampaignCue::PlutoAnomalyHoneybeeSpotted |
+                    CampaignCue::PlutoAnomalyScoutWithdrawing) => true,
+            (Self::PlutoAnomalyHoneybeeSpottedObject { .. },
+                CampaignCue::PlutoAnomalyHoneybeeSpotted) => true,
+            (Self::PlutoScoutWithdrawingObject { .. },
+                CampaignCue::PlutoAnomalyScoutWithdrawing) => true,
+            (Self::PlutoScoutReportObject { .. },
+                CampaignCue::PlutoAnomalyScoutReport) => true,
+            (Self::PlutoScoutReportCompleteObject { .. },
+                CampaignCue::PlutoAnomalyScoutReportComplete) => true,
+            (Self::PlutoGunshipBriefingCompleteObject { .. },
+                CampaignCue::PlutoAnomalyGunshipBriefingComplete) => true,
+            (Self::PlutoGunshipContactObject { .. },
+                CampaignCue::PlutoAnomalyGunshipContact) => true,
+            (Self::PlutoHoneybeeDestroyedObject { .. },
+                CampaignCue::PlutoAnomalyHoneybeeDestroyed) => true,
+            (Self::PlutoGunshipArrivedObject { .. },
+                CampaignCue::PlutoAnomalyGunshipArrived) => true,
+            (Self::PlutoGunshipApproachingObject { .. },
+                CampaignCue::PlutoAnomalyGunshipApproaching) => true,
+            (Self::PlutoReinforcementsScoutSelectedObject { .. },
+                CampaignCue::PlutoReinforcementsScoutSelected) => true,
             (Self::NeptuneProductionEndingOutcome {
                 last_ship_retreated: expected_retreated,
                 player_victory: expected_victory,
@@ -201,7 +235,6 @@ impl NativeMissionCue {
                 CampaignCue::PlutoAnomalyHoneybeeSpotted | CampaignCue::PlutoAnomalyScoutWithdrawing) |
             (Self::PlutoAnomalyHoneybeeSpotted, CampaignCue::PlutoAnomalyHoneybeeSpotted) |
             (Self::PlutoScoutWithdrawing, CampaignCue::PlutoAnomalyScoutWithdrawing) |
-            (Self::PlutoScoutReportComplete, CampaignCue::PlutoAnomalyScoutReportComplete) |
             (Self::PlutoScoutReport, CampaignCue::PlutoAnomalyScoutReport) |
             (Self::PlutoGunshipBriefingComplete, CampaignCue::PlutoAnomalyGunshipBriefingComplete) |
             (Self::PlutoGunshipContact, CampaignCue::PlutoAnomalyGunshipContact) |
@@ -275,7 +308,9 @@ impl NativeMissionCue {
 
     pub(crate) fn valid_for(self, spec: Option<CampaignDialogueSpec>) -> bool {
         match spec {
-            Some(CampaignDialogueSpec::PlutoAnomaly { .. }) =>
+            Some(CampaignDialogueSpec::PlutoAnomaly {
+                scout_id, honeybee_id, gunship_id, ..
+            }) =>
                 matches!(self, Self::PlutoAnomalyBriefing |
                     Self::PlutoHoneybeeSpotted |
                     Self::PlutoAnomalyHoneybeeSpotted |
@@ -285,12 +320,30 @@ impl NativeMissionCue {
                     Self::PlutoGunshipArrivalConfirmed |
                     Self::PlutoGunshipContact | Self::PlutoGunshipBriefingComplete |
                     Self::PlutoHoneybeeDestroyed | Self::PlutoAnomalyVictory |
-                    Self::PlutoAnomalyDefeat),
-            Some(CampaignDialogueSpec::PlutoReinforcements { .. }) =>
+                    Self::PlutoAnomalyDefeat) ||
+                match self {
+                    Self::PlutoHoneybeeSpottedObject { object_id } |
+                        Self::PlutoAnomalyHoneybeeSpottedObject { object_id } |
+                        Self::PlutoHoneybeeDestroyedObject { object_id } =>
+                            object_id > 0 && object_id == honeybee_id,
+                    Self::PlutoScoutWithdrawingObject { object_id } |
+                        Self::PlutoScoutReportObject { object_id } |
+                        Self::PlutoScoutReportCompleteObject { object_id } =>
+                            object_id > 0 && object_id == scout_id,
+                    Self::PlutoGunshipBriefingCompleteObject { object_id } |
+                        Self::PlutoGunshipContactObject { object_id } |
+                        Self::PlutoGunshipArrivedObject { object_id } |
+                        Self::PlutoGunshipApproachingObject { object_id } =>
+                            object_id > 0 && object_id == gunship_id,
+                    _ => false,
+                },
+            Some(CampaignDialogueSpec::PlutoReinforcements { scout_id, .. }) =>
                 matches!(self, Self::PlutoReinforcementsBriefing |
                     Self::PlutoReinforcementsScoutSelected |
                     Self::PlutoReinforcementsCombatReady |
-                    Self::PlutoReinforcementsVictory | Self::PlutoReinforcementsDefeat),
+                    Self::PlutoReinforcementsVictory | Self::PlutoReinforcementsDefeat) ||
+                matches!(self, Self::PlutoReinforcementsScoutSelectedObject { object_id }
+                    if object_id > 0 && object_id == scout_id),
             Some(CampaignDialogueSpec::NeptuneProduction { .. }) =>
                 matches!(self, Self::NeptuneProductionBriefing |
                     Self::NeptuneProductionRetreatOpened | Self::NeptuneProductionEnding |
