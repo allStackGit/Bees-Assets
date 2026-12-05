@@ -1034,6 +1034,21 @@ impl NativeControls {
             return;
         }
         let down = unity_inputs_down(window);
+        if down.len() == 1 && down[0] == UnityInput::Key(Key::Backspace) &&
+            window.is_key_pressed(Key::Backspace, KeyRepeat::No)
+        {
+            let action = Self::name(self.selected);
+            let mut codes = self.unity.codes.clone();
+            codes.insert(unity_action(action).to_owned(), Vec::new());
+            match UnityHotkeys::parse(codes) {
+                Ok(bindings) => self.save_chord(bindings,
+                    format!("Shortcut cleared for {action}; Backspace restores the native shortcut")),
+                Err(error) => self.notice = error.to_string(),
+            }
+            self.chord_capture.clear();
+            self.mode = EditMode::Navigate;
+            return;
+        }
         if !self.chord_capture.is_empty() &&
             self.chord_capture.iter().any(|key| !down.contains(key))
         {
@@ -1232,7 +1247,7 @@ impl NativeControls {
             if use_chord {
                 self.chord_capture.clear();
                 self.mode = EditMode::CaptureChord;
-                self.notice = format!("{action}: press keys or mouse buttons, then release; F5+Esc cancels");
+                self.notice = format!("{action}: press keys or mouse buttons, then release; Backspace alone clears; F5+Esc cancels");
             } else {
                 self.mode = EditMode::Capture;
                 self.notice = format!("Choose a letter for {action}{}",
@@ -1246,7 +1261,7 @@ impl NativeControls {
         let mut lines=vec![
             "NATIVE GAMEPLAY HOTKEY SETTINGS".to_owned(),
             "Up/Down: choose   Enter: rebind   Delete: defaults   F5: close".to_owned(),
-            "Space: set key combination   Backspace: use native shortcut".to_owned(),
+            "Space: set key combination   Backspace: restore native shortcut".to_owned(),
             format!("Insert: mouse-edge scrolling [{}]", match self.camera.edge_scrolling {
                 None if self.imported_view.mouse_edge_scrolling == Some(true) => "On (Unity profile)",
                 None => "Level default",
