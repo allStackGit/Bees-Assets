@@ -126,6 +126,9 @@ mod unity_freeplay;
 #[cfg(feature = "client")]
 #[path = "unity_freeplay_campaign_sources.rs"]
 mod unity_freeplay_campaign_sources;
+#[cfg(feature = "client")]
+#[path = "steam_auth.rs"]
+mod steam_auth;
 
 type MinionAllocator = Box<
     dyn FnMut(SquadLifetime, i64) -> Result<SquadLifetime, SquadRosterError> + Send,
@@ -1687,6 +1690,35 @@ struct RunNetwork {
     setup_requested: bool,
 }
 
+fn resolve_hivemind_credentials(config: &HiveMindConfig) -> io::Result<(u64, Option<String>)> {
+    if let Some(name) = config.auth_ticket_env.as_ref() {
+        if let Ok(ticket) = env::var(name) {
+            return Ok((config.user_id, Some(ticket)));
+        }
+    }
+    #[cfg(feature = "client")]
+    if config.endpoint.starts_with("wss://") {
+        if let Some(identity) = steam_auth::identity() {
+            return Ok((identity.user_id, Some(identity.ticket_hex.clone())));
+        }
+        return Err(invalid(
+            "secure HiveMind requires a configured auth ticket or an available Steam Web API ticket",
+        ));
+    }
+    if config.auth_ticket_env.is_some() {
+        return Err(invalid(
+            "configured HiveMind auth ticket environment variable is unavailable",
+        ));
+    }
+    #[cfg(not(feature = "client"))]
+    if config.endpoint.starts_with("wss://") {
+        return Err(invalid(
+            "headless secure HiveMind requires auth_ticket_env",
+        ));
+    }
+    Ok((config.user_id, None))
+}
+
 impl RunNetwork {
     fn start(config: &HiveMindConfig, levels: &[LevelConfig], fixed_dt_by_level: &[f32],
         connection: &mut DurableHiveMindConnection, recovered_game_id: Option<i64>,
@@ -1720,9 +1752,7 @@ impl RunNetwork {
                 "source": "original_connection_checkpoint",
             }));
         }
-        let auth_ticket = config.auth_ticket_env.as_ref().map(|name|
-            env::var(name).map_err(|_| invalid("configured HiveMind auth ticket environment variable is unavailable")))
-            .transpose()?;
+        let (user_id, auth_ticket) = resolve_hivemind_credentials(config)?;
         let levels = levels.iter().map(|level| i32::try_from(level.level_id)
             .map_err(|_| invalid("HiveMind server LevelId must fit int32"))).collect::<Result<Vec<_>,_>>()?;
         if fixed_dt_by_level.len() != levels.len() {
@@ -1733,7 +1763,7 @@ impl RunNetwork {
             worker: NativeSocketWorker::start(config.endpoint.clone(), config.allow_insecure_loopback)
                 .map_err(|error| contextual("HiveMind network startup", error))?,
             levels, next_level: 0, server_game_id: game_id,
-            user_id: config.user_id, version: config.version,
+            user_id, version: config.version,
             auth_ticket, flush_seconds: config.shutdown_flush_seconds,
             issue_source_commands: config.issue_source_commands,
             scheduler, recorded_network_events: 0,
