@@ -956,6 +956,7 @@ class EventProgress:
             except (OSError,ValueError):
                 pass
         episode_counts={}
+        local_arena_counts={}
         for index in range(8):
             filename=self.root/f"collector-{index}-throughput.json"
             try:
@@ -970,11 +971,15 @@ class EventProgress:
                         and type(steps) is int and 0<=steps<=10**12
                         and type(actor_id) in (str,int)):
                     episode_counts[str(actor_id)]=(episodes,steps)
+                arenas=collector.get("active_arenas")
+                if type(arenas) is int and 0<arenas<=1024:
+                    local_arena_counts[index]=arenas
                 profile=collector.get("rollout_profile",{})
                 if not isinstance(profile,dict):
                     continue
                 for source,unit in (
                     ("env_count","count"),("local_env_count","count"),("completed_unity_steps_total","count"),
+                    ("arenas_per_process","count"),("active_arenas","count"),
                     ("accepted_steps_total","count"),
                     ("learner_consumed_steps_total","count"),("upload_pending_batches","count"),
                     ("upload_inflight_requests","count"),
@@ -1008,6 +1013,8 @@ class EventProgress:
                 continue
         # Only publish a job-wide episode mean when every registered actor
         # is represented. A local subset must not masquerade as remote data.
+        if local_arena_counts:
+            metrics["local_reported_active_arenas"]={"value":sum(local_arena_counts.values()),"unit":"count"}
         if registered_actor_ids and set(episode_counts)==registered_actor_ids:
             episodes=sum(row[0] for row in episode_counts.values())
             steps=sum(row[1] for row in episode_counts.values())
@@ -1753,6 +1760,7 @@ def main():
                "rates":{},"reason":None,"population":None}
     local_workers=[]
     adaptive_targets=[]
+    local_arenas_per_process=1
     adaptive_state={"baseline":None,"best_rate":None,"best_count":None,
                     "settled":False,"deadline":0.0,"last_resize":0.0,
                     "memory_samples":{},"peak_ratio":0.0,"peak_vram":0.0,
@@ -1838,7 +1846,7 @@ def main():
         if not actor_script.is_file():
             raise ValueError("Frozen Bees runtime lacks the isolated actor.")
         cpu_budget=job["cpu_quota"]
-        nonlocal inference_directory, overflow_route
+        nonlocal inference_directory, overflow_route, local_arenas_per_process
         actor_device=job["device"] if job.get("inference_device") in ("learner","separate") else "cpu"
         shared_gpu = actor_device == "cuda" and (collectors > 1 or dual_enabled)
         threads=1 if actor_device=="cuda" else min(64,max(1,cpu_budget//(2*collectors)))
@@ -1888,7 +1896,25 @@ def main():
                 if not launch_owner(secondary,learner_gpu_env,"overflow-inference-live.json",borrow=True):
                     return
             actor_device="cpu"
-        per,remainder=divmod(job["num_envs"],collectors)
+        # Treat the configured starting environment count as independent
+        # arenas. Adaptive trials resize communicator/player processes; each
+        # process owns several independent Unity Levels and their agent groups.
+        # Preserve fixed-topology jobs and avoid changing remote actor/eval
+        # recipes. An explicit trusted override can qualify other group sizes.
+        requested=os.environ.get("BEES_LOCAL_ARENAS_PER_PROCESS")
+        if requested is None:
+            local_arenas_per_process=(min(4,max(1,job["num_envs"]//collectors))
+                                      if shared_gpu and job.get("auto_envs") else 1)
+        else:
+            local_arenas_per_process=int(requested)
+        if not 1<=local_arenas_per_process<=16:
+            raise ValueError("Local Unity arena group must be between 1 and 16.")
+        if not job.get("auto_envs") and job["num_envs"]%local_arenas_per_process:
+            raise ValueError("Fixed environment count must be divisible by arenas per player.")
+        initial_processes=max(collectors,math.ceil(job["num_envs"]/local_arenas_per_process))
+        per,remainder=divmod(initial_processes,collectors)
+        log(f"[Bees native arenas] processes={initial_processes} arenas_per_process={local_arenas_per_process} "
+            f"arenas={initial_processes*local_arenas_per_process}",flush=True)
         for index in range(collectors):
             envs=per+int(index<remainder)
             actor_port,reservation=reserve_base_port(root,job["job_id"]+f"-local-{index}",64 if job.get("auto_envs") else envs)
@@ -1924,6 +1950,7 @@ def main():
                 "BEES_TRAINING_STOP_FILE":str(stop_file),
                 "BEES_TRAINING_THROUGHPUT_FILE":str(root/f"collector-{index}-throughput.json"),
                 "BEES_LOCAL_TRAJECTORY_UPLOAD":"1",
+                "BEES_LOCAL_ARENAS_PER_PROCESS":str(local_arenas_per_process),
                 "OMP_NUM_THREADS":str(threads),"MKL_NUM_THREADS":str(threads),
                 "OPENBLAS_NUM_THREADS":str(threads),
                 "BEES_HUB_EVAL_THREADS":str(threads),
@@ -2761,6 +2788,10 @@ def main():
             environment={"settled":adaptive_state["settled"],
                 "transitioning":adaptive_state["planned_targets"] is not None,
                 "target":sum(targets),"best":adaptive_state["best_count"],
+                "arenas_per_process":local_arenas_per_process,
+                "target_arenas":sum(targets)*local_arenas_per_process,
+                "best_arenas":(None if adaptive_state["best_count"] is None else
+                               adaptive_state["best_count"]*local_arenas_per_process),
                 "rates":adaptive_state["rates"],"reason":adaptive_state["reason"],
                 "bootstrap_supply_rates":adaptive_state["bootstrap_rates"],
                 "bootstrap_gpu_supply_rates":adaptive_state["bootstrap_route_rates"],
