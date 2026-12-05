@@ -2473,6 +2473,76 @@ def main():
                 and now>=max(adaptive_state["deadline"],gpu_trial["deadline"])):
             release_capacity_trial()
 
+    next_memory_sample=0.0
+
+    def publish_memory_state():
+        nonlocal next_memory_sample
+        now=time.monotonic()
+        if now<next_memory_sample:
+            return
+        next_memory_sample=now+30
+        try:
+            import psutil
+            cg=Path("/sys/fs/cgroup")
+            relative=next(line.split(":",2)[2] for line in Path("/proc/self/cgroup").read_text().splitlines() if line.startswith("0::"))
+            candidate=cg/relative.lstrip("/")
+            if (candidate/"memory.current").is_file():
+                cg=candidate
+            memory=cgroup_memory_sample(cg)
+            roles={}
+            seen=set()
+            player_name=Path(job["game_binary"]).name
+            roots=[(os.getpid(),"supervisor")]
+            if child is not None:
+                roots.append((child.pid,"learner"))
+            roots.extend((owner.pid,"inference") for owner in inference_owners)
+            roots.extend((proc.pid,"collector") for proc,_,_ in local_workers if proc is not None)
+
+            def sample_process(proc, role):
+                if proc.pid in seen:
+                    return
+                seen.add(proc.pid)
+                try:
+                    info=proc.memory_full_info()
+                    row=roles.setdefault(role,{"processes":0,"rss_bytes":0,
+                                              "pss_bytes":0,"pss_processes":0})
+                    row["processes"]+=1
+                    row["rss_bytes"]+=int(info.rss)
+                    pss=getattr(info,"pss",None)
+                    if pss is not None:
+                        row["pss_bytes"]+=int(pss)
+                        row["pss_processes"]+=1
+                except (psutil.Error,OSError):
+                    pass
+
+            # Sample owned roots first; then group descendants by executable
+            # identity without recording command lines or credentials.
+            for pid,role in roots:
+                try:
+                    sample_process(psutil.Process(pid),role)
+                except psutil.Error:
+                    pass
+            for pid,role in reversed(roots):
+                try:
+                    descendants=psutil.Process(pid).children(recursive=True)
+                except psutil.Error:
+                    continue
+                for proc in descendants:
+                    if proc.pid in seen:
+                        continue
+                    try:
+                        is_player=Path(proc.exe()).name==player_name
+                    except (psutil.Error,OSError):
+                        is_player=False
+                    sample_process(proc,"unity_player" if is_player else role+"_child")
+            record={"schema_version":1,"job_id":job["job_id"],
+                    "sampled_monotonic":now,"cgroup":memory,"roles":roles}
+            temporary=root/"memory-live.tmp"
+            temporary.write_text(json.dumps(record,separators=(",",":"),allow_nan=False)+"\n")
+            os.replace(temporary,root/"memory-live.json")
+        except (ImportError,OSError,ValueError,StopIteration):
+            pass
+
     def publish_capacity_state():
         if not adaptive_targets:
             return
@@ -2641,6 +2711,7 @@ def main():
                 if not stopped:
                     tune_capacity()
                     publish_capacity_state()
+                    publish_memory_state()
             time.sleep(5)
         progress.training_finished_at=time.monotonic()
         close_local_workers()
