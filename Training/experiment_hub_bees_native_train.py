@@ -929,6 +929,16 @@ class EventProgress:
                     if data.get("sample_seconds"):
                         metrics["process_attributed_cpu_cores"]={"value":attributed,"unit":"scalar"}
                         metrics["process_sample_seconds"]={"value":data["sample_seconds"],"unit":"seconds"}
+                    for name,row in data.get("stage_profiles",{}).items():
+                        value=row["per_second"]
+                        coverage=row["processes"]
+                        if (type(value) in (int,float) and math.isfinite(value) and 0<=value<=1e12
+                                and type(coverage) is int and coverage>0):
+                            # Wall seconds summed across concurrent processes
+                            # are not CPU cores. Keep their units and names
+                            # distinct from process-role CPU attribution.
+                            metrics["runtime_"+name+"_per_second"]={"value":value,"unit":"rate"}
+                            metrics["runtime_"+name+"_processes"]={"value":coverage,"unit":"count"}
         except (OSError,ValueError,TypeError,KeyError,AttributeError):
             pass
         route=self.root/"inference-route"
@@ -1532,6 +1542,9 @@ def main():
         *(["--env-args",*environment_args] if environment_args else []),
     ]
     child_env = os.environ.copy()
+    profile_root=root/"runtime-stage-profiles"
+    profile_root.mkdir(mode=0o700,exist_ok=True)
+    child_env["BEES_RL_PROFILE_DIR"]=str(profile_root)
     child_env.update(kernel_environment)
     log("[Bees native GPU execution] "+json.dumps(kernel_environment,sort_keys=True),flush=True)
     child_env.pop("BEES_ACTION_GROUP_ENTROPY", None)
@@ -2550,10 +2563,11 @@ def main():
 
     next_memory_sample=0.0
     process_cpu_previous={}
+    process_profile_previous={}
     process_sample_at=None
 
     def publish_memory_state():
-        nonlocal next_memory_sample,process_cpu_previous,process_sample_at
+        nonlocal next_memory_sample,process_cpu_previous,process_profile_previous,process_sample_at
         now=time.monotonic()
         if now<next_memory_sample:
             return
@@ -2569,6 +2583,8 @@ def main():
             roles={}
             seen=set()
             current_cpu={}
+            current_profiles={}
+            stage_profiles={}
             sample_elapsed=(now-process_sample_at if process_sample_at is not None else None)
             player_name=Path(job["game_binary"]).name
             roots=[(os.getpid(),"supervisor")]
@@ -2634,6 +2650,50 @@ def main():
                                     row["involuntary_switch_delta"]+=max(0,inv-old[1])
                 except (psutil.Error,OSError,ValueError):
                     pass
+                # Match a profile only to an owned, live process. Report
+                # increments over each process's actual publication interval,
+                # excluding stale data and counter resets after PID reuse.
+                prefix=("unity" if role=="unity_player" else
+                        "communicator" if role=="collector_child" else None)
+                if prefix is not None:
+                    try:
+                        filename=profile_root/f"{prefix}-{proc.pid}.json"
+                        if (filename.is_symlink() or not filename.is_file()
+                                or filename.stat().st_size>8192):
+                            raise ValueError("unavailable profile")
+                        profile=json.loads(filename.read_text())
+                        stamp=profile["unix_seconds"]
+                        if (profile["pid"]!=proc.pid or type(stamp) not in (int,float)
+                                or not proc.create_time()<=stamp<=time.time()+1
+                                or time.time()-stamp>60):
+                            raise ValueError("stale process profile")
+                        identity=(proc.pid,proc.create_time())
+                        values=profile["values"]
+                        if not isinstance(values,dict) or len(values)>40:
+                            raise ValueError("invalid process profile")
+                        previous=process_profile_previous.get(identity)
+                        current_profiles[identity]=(stamp,values)
+                        if previous is not None and stamp>previous[0]:
+                            elapsed=stamp-previous[0]
+                            for name,value in values.items():
+                                prior=previous[1].get(name)
+                                if (name not in (
+                                    "observations_seconds","observations_calls","action_mask_seconds","action_mask_calls",
+                                    "actions_seconds","actions_calls","agent_fixed_update_seconds","agent_fixed_update_calls",
+                                    "level_update_seconds","level_update_calls","episode_update_seconds","episode_update_calls",
+                                    "physics_marker_seconds","physics_marker_samples",
+                                    "step_wall_seconds","step_cpu_seconds","step_calls",
+                                    "get_steps_wall_seconds","get_steps_cpu_seconds","get_steps_calls")
+                                    or type(value) not in (int,float) or type(prior) not in (int,float)
+                                    or not math.isfinite(value) or not math.isfinite(prior) or value<prior):
+                                    continue
+                                metric=stage_profiles.setdefault(prefix+"_"+name,{"per_second":0.0,"processes":0})
+                                metric["per_second"]+=(value-prior)/elapsed
+                                metric["processes"]+=1
+                        elif previous is not None:
+                            current_profiles[identity]=previous
+                    except (OSError,ValueError,TypeError,KeyError,psutil.Error):
+                        pass
                 try:
                     info=proc.memory_full_info()
                     row["rss_bytes"]+=int(info.rss)
@@ -2673,10 +2733,11 @@ def main():
                         for name in ("voluntary","involuntary"):
                             row[name+"_switches_per_second"]=row[name+"_switch_delta"]/sample_elapsed
             process_cpu_previous=current_cpu
+            process_profile_previous=current_profiles
             process_sample_at=now
             record={"schema_version":1,"job_id":job["job_id"],
                     "sampled_monotonic":now,"sample_seconds":sample_elapsed,
-                    "cgroup":memory,"roles":roles}
+                    "cgroup":memory,"roles":roles,"stage_profiles":stage_profiles}
             temporary=root/"memory-live.tmp"
             temporary.write_text(json.dumps(record,separators=(",",":"),allow_nan=False)+"\n")
             os.replace(temporary,root/"memory-live.json")
