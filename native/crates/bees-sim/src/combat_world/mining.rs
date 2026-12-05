@@ -60,13 +60,6 @@ impl CombatWorld {
         Ok(())
     }
 
-    /// Source CanUseMiningAction eligibility for a bound policy ship.
-    /// None means the ship has no native policy controller.
-    pub fn policy_mining_capability(&self, ship_id: i64) -> Option<bool> {
-        self.policy_ship_runtime.get(&ship_id)
-            .map(|runtime| runtime.mining.is_some())
-    }
-
     /// Source FindTouchingMiningAsteroid: lowest live obstacle ID wins.
     /// Every check uses the actual authored primary collider, not an
     /// approximating sphere or the separate proximity/navigation shapes.

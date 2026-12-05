@@ -29,6 +29,16 @@ pub struct PolicySpecialObservations {
     pub phase: f32,
 }
 
+/// Action eligibility installed on one live policy controller. This is a
+/// compact read-only projection of the same registrations used by the
+/// action mask, so observation assembly needs only one roster lookup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PolicyActionCapabilities {
+    pub mining_possible: bool,
+    pub healing_possible: bool,
+    pub warp_possible: bool,
+}
+
 impl PolicySpecialObservations {
     const NONE: Self = Self {
         has_special: false, ready: false,
@@ -111,6 +121,19 @@ impl CombatWorld {
     /// The inference host must submit one observation for each member.
     pub fn bound_policy_agent_count(&self) -> usize {
         self.policy_ship_runtime.len()
+    }
+
+    /// Source CanUseMiningAction/CanUseHealingAction/CanUseWarpAction
+    /// eligibility for one bound policy ship. None means unbound.
+    pub fn policy_action_capabilities(
+        &self, ship_id: i64,
+    ) -> Option<PolicyActionCapabilities> {
+        let runtime = self.policy_ship_runtime.get(&ship_id)?;
+        Some(PolicyActionCapabilities {
+            mining_possible: runtime.mining.is_some(),
+            healing_possible: runtime.healing.is_some(),
+            warp_possible: runtime.warp_enabled,
+        })
     }
 
     /// Monotonic per-world controller membership revision. Rebinding a
@@ -511,13 +534,6 @@ impl CombatWorld {
             .ok_or(CombatWorldError::UnknownShip)?;
         runtime.warp_enabled = true;
         Ok(())
-    }
-
-    /// Source CanUseWarpAction eligibility. Read the same registration
-    /// used by the action mask; None means this ship is not policy-bound.
-    pub fn policy_warp_capability(&self, ship_id: i64) -> Option<bool> {
-        self.policy_ship_runtime.get(&ship_id)
-            .map(|runtime| runtime.warp_enabled)
     }
 
     /// Source FindTouchingWarpGate. The index contains only live gates
