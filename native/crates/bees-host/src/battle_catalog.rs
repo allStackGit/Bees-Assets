@@ -2256,6 +2256,7 @@ impl BattleCatalog {
         }
         let mut seen = HashSet::with_capacity(moves.len());
         let mut transfers = Vec::with_capacity(moves.len());
+        let foreign_created_squads = progress.foreign_created_squads(side);
         for &(fleet_id, destination) in moves {
             let (owner, ship) = progress.purchased_ship(fleet_id)
                 .ok_or_else(|| invalid("reorganized ship must be a purchased FleetShip"))?;
@@ -2267,8 +2268,7 @@ impl BattleCatalog {
                 (destination > 0 && (
                     progress.squads.get(&destination).is_some_and(|squad|
                         squad.side != side) ||
-                    progress.created_squads.iter().any(|squad|
-                        squad.saved_squad_id == destination && squad.side != side)))
+                    foreign_created_squads.contains(&destination)))
             {
                 return Err(invalid("invalid or stale fleet batch assignment"));
             }
@@ -2296,6 +2296,7 @@ impl BattleCatalog {
         }
         let mut seen = HashSet::with_capacity(moves.len());
         let mut assignments = Vec::with_capacity(moves.len());
+        let foreign_created_squads = progress.foreign_created_squads(side);
         for &(id, from, to, kind) in moves {
             let owner = progress.authored_roster.get(&id);
             if id <= 0 || !seen.insert(id) || from < 0 || to < 0 ||
@@ -2312,8 +2313,7 @@ impl BattleCatalog {
                         fleet.ship_type.is_some_and(|recorded| recorded != value))) ||
                 (to > 0 && (
                     progress.squads.get(&to).is_some_and(|squad| squad.side != side) ||
-                    progress.created_squads.iter().any(|squad|
-                        squad.saved_squad_id == to && squad.side != side)))
+                    foreign_created_squads.contains(&to)))
             {
                 return Err(invalid("unowned or stale original FleetShip in batch"));
             }
