@@ -1,6 +1,6 @@
-//! Frozen v26 agent-facing shape from `RlPolicySchema.cs` and
-//! `RlOneVsOneAgent.cs` on the authoritative experiment branch.
-//! Numerical contents and action semantics are not ported yet.
+//! Frozen v26 agent-facing observation/action shape from `RlPolicySchema.cs`
+//! and `RlOneVsOneAgent.cs`. This module owns ABI identity and boundary
+//! validation; physical action execution lives in `combat_world::policy`.
 
 pub const BEHAVIOR_NAME: &str = "BeesRL1v1";
 pub const ABI_VERSION: u32 = 26;

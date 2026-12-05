@@ -43,9 +43,10 @@ impl CombatWorld {
     /// faction memory, not transient line-of-sight: newly observed targets
     /// remain learned after the observer moves or dies. Moving asteroids,
     /// static obstacles, and ordinary native MapObjects all use the same
-    /// faction cache with distinct discovery categories. MapObjects use
-    /// their primary collider; Fire Tank objects remain unsupported until
-    /// their attributed explosion gameplay is available.
+    /// faction cache with distinct discovery categories. MapObjects,
+    /// including Fire Tanks, use their primary collider. A Fire Tank's
+    /// attributed explosion is resolved by the same CombatWorld lifecycle
+    /// when its collider receives a lethal projectile contact.
     ///
     /// Validate roster and dense physics storage BEFORE any discovery
     /// mutations. Missing observer data is an error, not a silent no-op.
