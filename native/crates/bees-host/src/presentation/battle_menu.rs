@@ -187,7 +187,9 @@ impl NativeShopMenuRow {
     {
         self.purchase_error(quantity, bank.saturating_sub(spent)).or_else(|| {
             if cart_side.is_some_and(|side| side != self.side) { Some("Other faction in cart") }
-            else if ships + quantity > 256 { Some("Cart is full") }
+            else if ships.checked_add(quantity).is_none_or(|total| total > 256) {
+                Some("Cart is full")
+            }
             else { None }
         })
     }
@@ -209,7 +211,11 @@ struct ShipyardCartLine {
 
 impl ShipyardCartLine {
     fn cost(&self, rows: &[NativeShopMenuRow]) -> Option<u64> {
-        let row = &rows[self.catalog_row?];
+        let row = rows.get(self.catalog_row?)?;
+        if row.side != self.side || row.ship_type != self.ship_type ||
+            row.saved_squad_id != self.destination || self.quantity == 0 {
+            return None;
+        }
         row.unit_price_tsv.checked_mul(u64::from(self.quantity))
     }
 }
@@ -227,8 +233,14 @@ fn shipyard_checkout_error(
 ) -> Option<&'static str> {
     if cart.is_empty() { return Some("Cart is empty"); }
     for line in cart {
-        let Some(index) = line.catalog_row else { return Some("A cart item is no longer listed"); };
-        if let Some(reason) = rows[index].unavailable_reason { return Some(reason); }
+        let Some(row) = line.catalog_row.and_then(|index| rows.get(index)) else {
+            return Some("A cart item is no longer listed");
+        };
+        if row.side != line.side || row.ship_type != line.ship_type ||
+            row.saved_squad_id != line.destination || line.quantity == 0 {
+            return Some("A cart item is no longer listed");
+        }
+        if let Some(reason) = row.unavailable_reason { return Some(reason); }
     }
     if ships > 256 { return Some("An order can contain up to 256 ships"); }
     cost.is_none_or(|total| total > bank).then_some("Insufficient TSV for this order")
@@ -298,7 +310,7 @@ fn draw_shipyard_review(
             pixels[y * WIDTH + 100..y * WIDTH + 700].fill(
                 if index == selected { 0x294a66 } else { 0x142235 });
         }
-        let row = line.catalog_row.map(|index| &rows[index]);
+        let row = line.catalog_row.and_then(|index| rows.get(index));
         draw_formation_hull(
             pixels, WIDTH, HEIGHT, line.ship_type,
             [106, top + 3, 134, top + ROW_HEIGHT - 3],
@@ -2357,7 +2369,8 @@ fn select_battle_inner(
                         {
                             // Keep repeated additions readable and editable
                             // as one requisition line in the checkout review.
-                            line.quantity += shop_quantity;
+                            line.quantity = line.quantity.checked_add(shop_quantity)
+                                .expect("Shipyard cart limit was checked before adding a line");
                         } else {
                             shop_cart.push(ShipyardCartLine {
                                 side: row.side, ship_type: row.ship_type,
