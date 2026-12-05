@@ -1578,7 +1578,7 @@ def main():
         "--no-graphics","--resume" if resume else "--force",
         *(["--bees-batch-inference"] if job["batch_inference"] else []),
         *(["--bees-wan-actors",str(actor_slots),
-            "--bees-wan-min-actors",str(startup_actor_slots),
+            "--bees-wan-min-actors",str(collectors),
             "--bees-wan-broker-port",str(broker_port),
             "--bees-wan-auth-token-file",key_file] if broker_enabled else []),
         *(["--bees-wan-worker-stride",str(MAX_NATIVE_REMOTE_ENVS)] if native_wan else []),
