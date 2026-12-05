@@ -353,6 +353,16 @@ impl WorldCollider {
         Ok(())
     }
 
+    /// Drop transformed vertices when a body retires. The authored local
+    /// shape remains available for identity checks and checkpoint recovery.
+    fn release_world_cache(&mut self) {
+        self.polygon_world = Vec::new();
+        self.polygon_world_parts = Vec::new();
+        self.polygon_world_part_bounds = Vec::new();
+        self.bounds = None;
+        self.cached_pose = None;
+    }
+
     #[inline]
     fn update(&mut self, pose: Pose) {
         if self.cached_pose == Some(pose) {
@@ -900,6 +910,16 @@ impl ShipBody {
             zone.update(pose);
         }
     }
+
+    fn release_world_caches(&mut self) {
+        self.collider.release_world_cache();
+        if let Some(zone) = self.healing_zone.as_mut() {
+            zone.release_world_cache();
+        }
+        if let Some(zone) = self.warp_zone.as_mut() {
+            zone.release_world_cache();
+        }
+    }
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -981,6 +1001,12 @@ impl ProjectileBody {
                 position: self.motion.position,
                 rotation_degrees: self.rotation_degrees,
             });
+        }
+    }
+
+    fn release_world_cache(&mut self) {
+        if let Some(collider) = &mut self.collider {
+            collider.release_world_cache();
         }
     }
 }
@@ -1753,8 +1779,20 @@ impl KinematicPhysics {
         let mut ships = snapshot.ships;
         let mut projectiles = snapshot.projectiles;
         let mut obstacles = snapshot.obstacles;
-        for body in &mut ships { body.update_hull(); }
-        for body in &mut projectiles { body.update_hull(); }
+        for body in &mut ships {
+            if body.active {
+                body.update_hull();
+            } else {
+                body.release_world_caches();
+            }
+        }
+        for body in &mut projectiles {
+            if body.active {
+                body.update_hull();
+            } else {
+                body.release_world_cache();
+            }
+        }
         for body in &mut obstacles { body.update_hull(); }
         self.ships = ships;
         self.active_ship_indices = snapshot.active_ship_indices;
@@ -2483,6 +2521,7 @@ impl KinematicPhysics {
         let position = self.active_ship_indices.binary_search(&index)
             .expect("active ship's slot is registered");
         self.active_ship_indices.remove(position);
+        self.ships[index].release_world_caches();
         self.ships[index].active = false;
         if self.grid_contents == GridContents::Ships {
             self.grid_contents = GridContents::Stale;
@@ -2517,6 +2556,7 @@ impl KinematicPhysics {
         let position = self.active_projectile_indices.binary_search(&index)
             .expect("active projectile slot must be registered");
         self.active_projectile_indices.remove(position);
+        self.projectiles[index].release_world_cache();
         self.projectiles[index].active = false;
     }
 
