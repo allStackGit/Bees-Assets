@@ -95,6 +95,7 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
         super().__init__(*args, **kwargs)
         self._shared_memory_transfers = {}
         self._shared_memory_lock = threading.Lock()
+        self._idle_shared_memory = None
         self._shutdown_ingestion = False
 
     def begin_graceful_shutdown(self):
@@ -166,7 +167,23 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
         header = pickle.dumps((multiple, frames), protocol=pickle.HIGHEST_PROTOCOL)
         serialized_seconds = time.perf_counter() - started
         header_end = 8 + len(header)
-        shared = SharedMemory(create=True, size=header_end + total_payload_bytes)
+        required = header_end + total_payload_bytes
+        # Acknowledgment means the learner has closed its read-only mapping
+        # and copied every retained field. Reuse at most one idle segment
+        # rather than creating and unlinking a POSIX object for every drain.
+        # Exceptional oversized cohorts remain one-use allocations.
+        with self._shared_memory_lock:
+            shared = self._idle_shared_memory
+            self._idle_shared_memory = None
+        if shared is not None and shared.size < required:
+            shared.close()
+            shared.unlink()
+            shared = None
+        if shared is None:
+            capacity = required
+            if required <= 64 * 1024**2:
+                capacity = max(1024**2, 1 << (required-1).bit_length())
+            shared = SharedMemory(create=True, size=capacity)
         try:
             shared.buf[:8] = len(header).to_bytes(8, "big")
             shared.buf[8:header_end] = header
@@ -230,6 +247,10 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
     def release_shared_memory(self, token: str):
         with self._shared_memory_lock:
             shared = self._shared_memory_transfers.pop(token)
+            if (self._idle_shared_memory is None and not self._closed
+                    and shared.size <= 64 * 1024**2):
+                self._idle_shared_memory = shared
+                return
         try:
             shared.close()
         finally:
@@ -242,6 +263,9 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
             with self._shared_memory_lock:
                 remaining = list(self._shared_memory_transfers.values())
                 self._shared_memory_transfers.clear()
+                if self._idle_shared_memory is not None:
+                    remaining.append(self._idle_shared_memory)
+                    self._idle_shared_memory = None
             for shared in remaining:
                 try:
                     shared.close()
