@@ -16,6 +16,9 @@ pub struct ScaledTimer {
     pub recurring: bool,
     pub canceled: bool,
     pub start_immediate: bool,
+    /// A fresh Unity scene may import active timer phase without the
+    /// source-only reuse generation; subsequent native reuse owns it.
+    #[serde(default)]
     generation: u64,
 }
 

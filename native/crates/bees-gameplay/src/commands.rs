@@ -889,6 +889,68 @@ pub struct NativeSquadCommandDirector {
 impl NativeSquadCommandDirector {
     pub fn new() -> Self { Self::default() }
 
+    /// Attach a source player MoveToPoint controller to movement state
+    /// already imported into the same CombatWorld. This restores timers and
+    /// ownership without reissuing the physical order or firing callbacks.
+    pub fn restore_imported_player_move_to_point(
+        &mut self,
+        roster: &NativeSquadRoster,
+        world: &impl CombatRecoveryView,
+        owner: SquadLifetime,
+        sequence: u64,
+        command_poll: ScaledTimer,
+        timeout: ScaledTimer,
+    ) -> Result<(), GameCommandError> {
+        let squad = roster.get(owner).ok_or(GameCommandError::InvalidSquad)?;
+        if self.active.contains_key(&owner) || sequence == u64::MAX ||
+            squad.members.is_empty() ||
+            !command_poll.valid_recovery() || command_poll.canceled ||
+            !command_poll.recurring ||
+            !timeout.valid_recovery() || timeout.canceled ||
+            timeout.recurring ||
+            squad.members.iter().any(|&id|
+                id <= 0 || !world.ship(id).is_some_and(|ship|
+                    ship.side == squad.side && !ship.vitals.is_dead()
+                )
+            )
+        {
+            return Err(GameCommandError::InvalidCombatSnapshot);
+        }
+        let selection = NativeCommandSelection::local(
+            NativeLocalCommandIdentity {
+                source: NativeLocalCommandSource::Player, sequence,
+            },
+            LocalCommandKind::MoveToPoint,
+            StrategyIdentity { id: 1, name: bees_hivemind::protocol::SHOOTING_STRATEGIES[0] },
+        )?;
+        self.active.insert(owner, ActiveNativeCommand {
+            targeting: None,
+            selected_enemy: None,
+            preferred_weapon_enemy: None,
+            bombard_map_object: None,
+            selection,
+            timeout: Some(timeout),
+            command_poll: Some(command_poll),
+            patrol: None,
+            following: None,
+            circle: None,
+            swipe: None,
+            in_and_out: None,
+            aggressive: None,
+            bombing: None,
+            charge: None,
+            mining: None,
+            heal: None,
+            scouting: None,
+            full_retreat: None,
+            member_ids: squad.members.clone(),
+            movement_route_unavailable: false,
+        });
+        self.measurements.activated += 1;
+        self.measurements.peak_active = self.measurements.peak_active.max(self.active.len());
+        Ok(())
+    }
+
     /// Capture all active source command controllers at a fixed-step
     /// boundary. The world retains physical orders/leases; the director
     /// alone owns command issue state and exact callback timers.

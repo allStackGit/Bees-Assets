@@ -11,6 +11,7 @@ using Assets.Scripts.Entities.Ships;
 using Assets.Scripts.Entities.Ships.Weapons;
 using Assets.Scripts.Entities.Projectiles;
 using Assets.Scripts.Levels;
+using Assets.Scripts.Levels.Commands;
 using Newtonsoft.Json.Linq;
 using UnityEditor;
 using UnityEngine;
@@ -18,8 +19,9 @@ using UnityEngine;
 /// <summary>
 /// Export SOURCE-owned physical scene inputs from a live Unity Level.
 /// This is NOT a full episode checkpoint: learned visibility, unsupported
-/// projectile histories, existing commands, squad lifecycle tokens, trained-policy state,
-/// and reward progress are deliberately not synthesized here.
+/// projectile histories, campaign command queues, squad lifecycle tokens,
+/// trained-policy state, and reward progress are deliberately not synthesized here.
+/// A standalone player MoveToPoint command carries its two live timer phases.
 /// </summary>
 internal static class NativePhysicalSceneExporter
 {
@@ -274,6 +276,21 @@ internal static class NativePhysicalSceneExporter
         public string opponent_id_decimal;
         public List<string> banned_strategies = new List<string>();
         public string shooting_strategy;
+        public SourceActivePlayerMoveToPoint initial_player_move_to_point;
+    }
+
+    [Serializable]
+    private sealed class SourceActivePlayerMoveToPoint
+    {
+        public long command_id;
+        public SourceTimerState command_poll, timeout;
+    }
+
+    [Serializable]
+    private sealed class SourceTimerState
+    {
+        public float length_seconds, elapsed_seconds;
+        public bool recurring, canceled, start_immediate;
     }
 
     [Serializable]
@@ -978,9 +995,46 @@ internal static class NativePhysicalSceneExporter
                 sourceSquad.queen_id = queenOwner.queenId;
                 sourceSquad.queen_wave_sequence = queenOwner.waveSequence;
             }
-            if (squad.HasCommand || squad.HasCommandQueue || squad.CommandQueue.Count > 0)
-                throw new InvalidOperationException(
-                    "Export a fresh scene before commands start; command history is not a checkpoint: " + squad.ItemId);
+            if (squad.HasCommand || squad.GetCommand() != null ||
+                squad.HasCommandQueue || squad.CommandQueue.Count > 0)
+            {
+                Command active = squad.GetCommand();
+                if (!squad.HasCommand || active == null || active.IsDead || active.IsFinalized ||
+                    active is not MoveToPoint || active.IsHiveMindCommand ||
+                    active.ItemId <= 0 || active.OutcomeId != 0 || active.HasStoredOutcomeRecord ||
+                    active.HasShootingStrategy || active.HasEnemy ||
+                    !squad.IsUserControlled || !squad.CanAcceptUserInput ||
+                    squad.HasCommandQueue || squad.CommandQueue.Count != 0 ||
+                    squad.CommandQueueEmptyAction != null ||
+                    active.CommandTimer == null || active.TimeoutTimer == null ||
+                    active.CommandTimer.Action == null || active.TimeoutTimer.Action == null ||
+                    active.CommandTimer.IsCanceled || active.TimeoutTimer.IsCanceled ||
+                    !IsFinite(active.CommandTimer.Length) || active.CommandTimer.Length <= 0f ||
+                    !IsFinite(active.CommandTimer.Elapsed) || active.CommandTimer.Elapsed < 0f ||
+                    !active.CommandTimer.IsRecurring ||
+                    !IsFinite(active.TimeoutTimer.Length) || active.TimeoutTimer.Length <= 0f ||
+                    !IsFinite(active.TimeoutTimer.Elapsed) || active.TimeoutTimer.Elapsed < 0f ||
+                    active.TimeoutTimer.IsRecurring)
+                    throw new InvalidOperationException(
+                        "Only an unqueued player MoveToPoint command can be imported with its active timers: " + squad.ItemId);
+                sourceSquad.initial_player_move_to_point = new SourceActivePlayerMoveToPoint {
+                    command_id = active.ItemId,
+                    command_poll = new SourceTimerState {
+                        length_seconds = active.CommandTimer.Length,
+                        elapsed_seconds = active.CommandTimer.Elapsed,
+                        recurring = active.CommandTimer.IsRecurring,
+                        canceled = active.CommandTimer.IsCanceled,
+                        start_immediate = active.CommandTimer.StartImmediate,
+                    },
+                    timeout = new SourceTimerState {
+                        length_seconds = active.TimeoutTimer.Length,
+                        elapsed_seconds = active.TimeoutTimer.Elapsed,
+                        recurring = active.TimeoutTimer.IsRecurring,
+                        canceled = active.TimeoutTimer.IsCanceled,
+                        start_immediate = active.TimeoutTimer.StartImmediate,
+                    },
+                };
+            }
             long motherSquadItemId = 0;
             foreach (Ship ship in members)
             {

@@ -1137,6 +1137,15 @@ struct UnitySquad {
     has_custom_color: Option<bool>,
     custom_color: Option<UnityColor>,
     shooting_strategy: String,
+    #[serde(default)]
+    initial_player_move_to_point: Option<UnityInitialPlayerMoveToPoint>,
+}
+
+#[derive(Deserialize)]
+struct UnityInitialPlayerMoveToPoint {
+    command_id: i64,
+    command_poll: bees_sim::timer::ScaledTimer,
+    timeout: bees_sim::timer::ScaledTimer,
 }
 
 #[derive(Deserialize)]
@@ -1913,6 +1922,7 @@ pub struct NativeSourceSquad {
     /// per-ship cease-fire but not the squad action-box state.
     pub cease_fire: Option<bool>,
     pub shooting: bees_hivemind::protocol::StrategyIdentity,
+    pub initial_player_move_to_point: Option<crate::scene_builder::NativeAuthoredPlayerMoveToPoint>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5821,6 +5831,7 @@ impl NativePhysicalScene {
                 mother_squad_item_id: source.mother_squad_item_id,
                 queen_id: source.queen_id,
                 queen_wave_sequence: source.queen_wave_sequence,
+                initial_player_move_to_point: source.initial_player_move_to_point,
             }
         ).collect())
     }
@@ -7233,6 +7244,21 @@ impl NativePhysicalScene {
                 Some(0) | None => None,
                 Some(_) => return Err(NativeSnapshotError::InvalidSquad(squad.item_id)),
             };
+            let initial_player_move_to_point = match squad.initial_player_move_to_point {
+                Some(command) if command.command_id > 0 &&
+                    squad.user_controlled && squad.can_accept_input &&
+                    command.command_poll.valid_recovery() &&
+                    !command.command_poll.canceled && command.command_poll.recurring &&
+                    command.timeout.valid_recovery() && !command.timeout.canceled &&
+                    !command.timeout.recurring =>
+                Some(crate::scene_builder::NativeAuthoredPlayerMoveToPoint {
+                    sequence: command.command_id as u64,
+                    command_poll: command.command_poll,
+                    timeout: command.timeout,
+                }),
+                None => None,
+                _ => return Err(NativeSnapshotError::InvalidSquad(squad.item_id)),
+            };
             source_squads.push(NativeSourceSquad {
                 saved_squad_id,
                 custom_color_rgb,
@@ -7259,6 +7285,7 @@ impl NativePhysicalScene {
                     user_controlled: squad.user_controlled,
                     can_accept_input: squad.can_accept_input, locked_on: squad.locked_on,
                 },
+                initial_player_move_to_point,
             });
         }
         if registered_ships.len() != live_ships.len() {
