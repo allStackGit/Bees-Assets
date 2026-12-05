@@ -265,6 +265,11 @@ struct GameSquad {
     command_bans: Vec<u8>,
     #[serde(default)]
     is_carrier_squad: bool,
+    /// Unity's per-Beacon minion Squad and its exact mother Squad.ItemId.
+    #[serde(default)]
+    is_minion_squad: bool,
+    #[serde(default)]
+    mother_squad_item_id: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -895,6 +900,7 @@ impl NativePhysicalScene {
                 !ship.combat_window_seconds.is_finite() ||
                 ship.combat_window_seconds <= 0.0 ||
                 (ship.is_carrier_ship && !matches!(ship.ship_type, 8 | 19)) ||
+                (ship.ship_type == BEACON_TYPE && template_ids.contains(&id)) ||
                 ship.fleet_ship_id.is_some_and(|value| value <= 0) ||
                 (ship.persistent_fleet && (ship.is_carrier_ship ||
                     ship.fleet_ship_id.is_none() ||
@@ -902,12 +908,7 @@ impl NativePhysicalScene {
                 ship.policy.is_some() && (ship.user_controlled || ship.mined_cargo != 0) ||
                 ship.drone_carrier_id.is_some_and(|carrier|
                     ship.ship_type != 8 || carrier <= 0 || carrier == id
-                ) ||
-                // Beacon spawns through a configured Scout and needs the
-                // owning MotherSquad/vision/fleet identity, not an ordinary
-                // free-standing ship registration. Factory has no extra
-                // training physics beyond the shared mining implementation.
-                ship.ship_type == 1
+                )
             {
                 return Err(invalid("invalid native ordinary game ship or unsupported special hull"));
             }
@@ -1539,6 +1540,17 @@ impl NativePhysicalScene {
             {
                 return Err(invalid("invalid native squad identity, membership or authority"));
             }
+            let mother_squad_item_id = match squad.mother_squad_item_id {
+                Some(id) if id > 0 => Some(id),
+                Some(0) | None => None,
+                Some(_) => return Err(invalid("invalid Beacon mother Squad.ItemId")),
+            };
+            if mother_squad_item_id.is_some() &&
+                (inert || !squad.is_minion_squad || squad.members.len() != 1 ||
+                    squad.saved_squad_id.is_some() || squad.hotkey_number.is_some())
+            {
+                return Err(invalid("only a one-ship live minion Squad can name a mother"));
+            }
             if inert {
                 let first = squad.members[0];
                 let parent = reserved_children.get(&first)
@@ -1577,9 +1589,9 @@ impl NativePhysicalScene {
                 is_carrier_squad: Some(squad.is_carrier_squad),
                 hotkey_number: squad.hotkey_number,
                 original_squad_count: squad.original_squad_count,
-                is_minion_squad: false,
+                is_minion_squad: squad.is_minion_squad,
                 hivemind,
-                mother_squad_item_id: None,
+                mother_squad_item_id,
                 player_permissions: bees_gameplay::player_inputs::NativePlayerPermissions {
                     user_controlled: squad.user_controlled,
                     can_accept_input: squad.can_accept_input,
@@ -1601,6 +1613,25 @@ impl NativePhysicalScene {
             assigned_templates.len() != reserved_children.len()
         {
             return Err(invalid("live ships and inactive Carrier children each need exactly one appropriate source squad"));
+        }
+        for squad in &source_squads {
+            let beacon_members = squad.members.iter().filter(|&&id|
+                ship_types.get(&id) == Some(&BEACON_TYPE)
+            ).copied().collect::<Vec<_>>();
+            if !beacon_members.is_empty() || squad.mother_squad_item_id.is_some() {
+                let mother_id = squad.mother_squad_item_id
+                    .ok_or(invalid("live Beacon Squad needs its exact mother identity"))?;
+                let mother = source_squads.iter().find(|candidate|
+                    candidate.item_id == mother_id
+                ).ok_or(invalid("Beacon mother Squad is not present in this Level"))?;
+                if !squad.is_minion_squad || squad.members.len() != 1 ||
+                    beacon_members.as_slice() != squad.members.as_slice() ||
+                    mother.item_id == squad.item_id || mother.side != squad.side ||
+                    mother.mother_squad_item_id.is_some()
+                {
+                    return Err(invalid("Beacon must belong to its own one-ship minion Squad"));
+                }
+            }
         }
         // The complete native source parser above constructs the exact
         // same collision, ship, vision and weapon definitions for reserves.
