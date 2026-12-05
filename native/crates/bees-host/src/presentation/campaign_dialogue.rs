@@ -585,9 +585,9 @@ pub(crate) fn lines(cue: CampaignCue) -> &'static [(&'static str, &'static str)]
             ("Oviya", "I’ve got the Scouts mapping an escape route."),
             ("Yoshiko", "Let's take out as many as we can on our way out! That’ll show 'em!"),
             ("Marco", "Don’t be risky with our fleet’s lives, Yoshiko. Destroy enemy ships where we can safely. That’s the only way we’ll get through this."),
-            // The source's optional pre-battle tooltip sequence is
-            // delivered alongside its regular briefing until user-local
-            // tooltip preferences exist in the native game.
+            // The source's optional pre-battle tips stay in the same cue
+            // so the local campaign-tip preference can skip them without
+            // changing the story dialogue or host briefing sequence.
             ("Samuel", "Ships lost in a campaign battle are permanently lost. Your surviving fleet will carry on, but if your entire fleet is destroyed, the campaign will end."),
             ("Samuel", "The Bees have finite resources, too. Every enemy ship you destroy reduces the invasion forces available later, while ships left alive can return in a later mission."),
             ("Samuel", "For this evacuation, each group of personnel saved strengthens your future fleet. Preserve your ships, defend the surface, and thin the invasion as much as you can."),
@@ -858,6 +858,11 @@ pub(crate) fn campaign_tooltip_end(cue: CampaignCue, index: usize) -> Option<usi
     match cue {
         CampaignCue::PlutoReinforcementsBriefing if index == 1 => Some(2),
         CampaignCue::PlutoReinforcementsScoutSelected if index < 5 => Some(5),
+        // Pluto IV appends the three fleet/casualty tips after its story
+        // briefing. Keep them in the authored cue when tips are enabled,
+        // and skip their whole tail when the player's setting is off.
+        CampaignCue::PlutoEvacuationBriefing { .. }
+            if index >= line_count(cue).saturating_sub(3) => Some(line_count(cue)),
         _ => None,
     }
 }
