@@ -2265,16 +2265,8 @@ def _poca_group_obs_tensors_from_buffer(
             )
             if valid_rows.size == 0:
                 continue
-            compact = np.stack(
-                [
-                    np.asarray(
-                        field[int(row)][position],
-                        dtype=np.float32,
-                    )
-                    for row in valid_rows
-                ],
-                axis=0,
-            )
+            rows = [field[int(row)][position] for row in valid_rows]
+            compact = _poca_bounded_observation_tensor(rows, rows[0].shape).numpy()
             if factorized:
                 from bees_mlagents_factorized_poca import (
                     compact_group_observation_numpy,
@@ -3387,16 +3379,8 @@ def _select_poca_ragged_group_obs(
                         compact_tensor, device, non_blocking=non_blocking,
                     )
             else:
-                compact = np.stack(
-                    [
-                        np.asarray(
-                            field[int(indices[row])][position],
-                            dtype=np.float32,
-                        )
-                        for row in valid_rows
-                    ],
-                    axis=0,
-                )
+                rows = [field[int(indices[row])][position] for row in valid_rows]
+                compact = _poca_bounded_observation_tensor(rows, rows[0].shape).numpy()
                 if factorized:
                     from bees_mlagents_factorized_poca import (
                         compact_group_observation_numpy,
@@ -5347,16 +5331,8 @@ def _poca_prepare_compact_group_obs(
                         "POCA CPU group preparation received a non-CPU packed cache."
                     )
             else:
-                compact = np.stack(
-                    [
-                        np.asarray(
-                            field[int(indices[row])][position],
-                            dtype=np.float32,
-                        )
-                        for row in valid_rows
-                    ],
-                    axis=0,
-                )
+                rows = [field[int(indices[row])][position] for row in valid_rows]
+                compact = _poca_bounded_observation_tensor(rows, rows[0].shape).numpy()
                 if factorized:
                     from bees_mlagents_factorized_poca import (
                         compact_group_observation_numpy,
