@@ -13309,6 +13309,7 @@ fn run_campaign_game_menu(
     // a different physical Level after the preceding result.
     let mut supply_caps =
         HashMap::<(PathBuf, i32), Option<SourceSupplyCapacity>>::new();
+    let mut shipyard_visible_for_preparation = false;
     loop {
         // The interrupted physical World owns the original HiveMind
         // requests, fleet inventory and frozen victory rewards. Offer one
@@ -13754,8 +13755,10 @@ fn run_campaign_game_menu(
         // Unity opens its builder as soon as the player has any mined TSV
         // and still owns a Factory. Affordability is enforced per order by
         // the cart, so an expensive catalog must remain inspectable first.
-        let shipyard_available = available > 0 && shop_rows.iter().any(|row|
-            factory_available[(row.side - 1) as usize]);
+        let shipyard_available = shipyard_visible_for_preparation ||
+            (available > 0 && shop_rows.iter().any(|row|
+                factory_available[(row.side - 1) as usize]));
+        shipyard_visible_for_preparation = shipyard_available;
         let action = select_battle(&rows, &mut selected, launch_failed,
             &fleet_rows, &squad_rows, Some(&fleet_rankings),
             Some(&squad_rankings), &shop_rows, available, shipyard_available, &transfer_rows,
@@ -13998,6 +14001,12 @@ fn run_campaign_game_menu(
         let result = launch_catalog_battle(
             &catalog, entry, root, output_root, &mut number, CatalogBattleMode::Local, fish_tank_target,
         );
+        if entry.mission.is_some() && result.is_ok() {
+            // Unity's Build button stays available while the player remains
+            // in fleet preparation, even if an order spent the final TSV.
+            // Returning from a mission begins a fresh preparation screen.
+            shipyard_visible_for_preparation = false;
+        }
         let previous = if entry.mission.is_some() {
             Some(std::mem::replace(&mut progress, catalog.load_progress(output_root)?))
         } else { None };
