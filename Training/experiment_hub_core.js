@@ -7710,6 +7710,8 @@ class ExperimentHub {
                         return null;
                     const metrics=job.final_progress?.metrics||{};
                     const read=key=>metrics['actor_capacity_sample_'+key]?.value;
+                    const density=ram>=4096?Math.min(8,Math.max(1,Math.floor(capacity.cpus/2))):1;
+                    if(read('arenas_per_process')!==density)return null;
                     const processes=read('processes'),envs=read('environments'),
                         seconds=read('seconds'),rate=read('consumed_steps_per_second'),
                         memory=read('peak_memory_bytes');
@@ -7754,7 +7756,9 @@ class ExperimentHub {
                     const safeStart=Math.min(MAX_NATIVE_REMOTE_ENVS,cpus,Math.floor((ram-2048)/perEnv));
                     if(safeStart<1)continue;
                     const measured=layouts.find(layout=>layout.processes<=safeStart);
-                    const envs=measured?Math.max(measured.processes,Math.min(safeStart,measured.envs)):safeStart;
+                    const density=ram>=4096?Math.min(8,Math.max(1,Math.floor(cpus/2))):1;
+                    const envs=measured?Math.max(measured.processes,Math.min(safeStart,measured.envs)):
+                        Math.max(1,Math.ceil(safeStart/density));
                     // Auto actors own the remaining CPU lease. Give their live
                     // population search the actual remaining memory budget too,
                     // rather than stopping growth at an estimated two envs/core.
