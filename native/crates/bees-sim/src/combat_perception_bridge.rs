@@ -291,8 +291,14 @@ pub fn capability_source_from_world(
     world: &CombatWorld, entity_id: i64,
     mut capability: CapabilitySource,
 ) -> CapabilitySource {
+    if let Some(can_mine) = world.policy_mining_capability(entity_id) {
+        capability.mining_possible = can_mine;
+    }
     if let Some(can_heal) = world.policy_healing_capability(entity_id) {
         capability.healing_possible = can_heal;
+    }
+    if let Some(can_warp) = world.policy_warp_capability(entity_id) {
+        capability.warp_possible = can_warp;
     }
     if let Some(special) = world.policy_special_observations(entity_id) {
         capability.special_resource_fraction = special.resource_fraction;

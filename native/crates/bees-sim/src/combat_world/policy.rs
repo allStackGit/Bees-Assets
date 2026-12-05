@@ -513,6 +513,13 @@ impl CombatWorld {
         Ok(())
     }
 
+    /// Source CanUseWarpAction eligibility. Read the same registration
+    /// used by the action mask; None means this ship is not policy-bound.
+    pub fn policy_warp_capability(&self, ship_id: i64) -> Option<bool> {
+        self.policy_ship_runtime.get(&ship_id)
+            .map(|runtime| runtime.warp_enabled)
+    }
+
     /// Source FindTouchingWarpGate. The index contains only live gates
     /// with authored child colliders, sorted by ID. Most battles have no
     /// registered gate, making the mask check a single failed map lookup.
