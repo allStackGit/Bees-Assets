@@ -2665,6 +2665,7 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
     import numpy as np
     from mlagents.trainers.trainer.rl_trainer import RLTrainer
     from mlagents.trainers.trajectory import ObsUtil
+    from mlagents.torch_utils import torch
     from bees_hub_live_metrics import learner_gpu_priority
 
     batch_started = time.perf_counter()
@@ -2678,17 +2679,27 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
             key: max(part["limits"][key] for part in parts)
             for key in parts[0]["limits"]
         }
-    del parts
     with learner_stage("trajectory.merge_and_normalize"):
         merged = _merge_agent_buffers(buffers)
         with learner_stage("trajectory.observations.copy"):
-            # Both structured actor and stock POCA critic normalize the same
-            # observations. Reuse one bounded CPU copy instead of repeatedly
-            # materializing this ~2,048 x 7,743 field with to_ndarray().
-            current_observations_cpu = _poca_bounded_observation_tensor(
-                ObsUtil.from_buffer(merged, 1)[0],
-                (BEES_OBSERVATION_SIZE,),
-            )
+            # Staging has already built exact compact block pools. Reuse
+            # those for one bulk focal matrix rather than unpacking each
+            # individual wire bitmap a second time.
+            if prepared_current_limits is not None:
+                dense = np.empty((merged.num_experiences, BEES_OBSERVATION_SIZE), dtype=np.float32)
+                offset = 0
+                for part in parts:
+                    end = offset + part["rows"]
+                    part["pool"].copy_prefix_into(dense[offset:end])
+                    offset = end
+                current_observations_cpu = _poca_cpu_tensor(dense, torch.float32)
+                del dense
+            else:
+                current_observations_cpu = _poca_bounded_observation_tensor(
+                    ObsUtil.from_buffer(merged, 1)[0],
+                    (BEES_OBSERVATION_SIZE,),
+                )
+            del parts
         # The batched preparation path bypasses the stock optimizer's
         # get_trajectory_and_baseline_value_estimates wrapper. Take the
         # same learner-priority lock around its actual GPU work.
