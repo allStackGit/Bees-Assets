@@ -6519,6 +6519,7 @@ def _poca_device_shard_graph(optimizer, device, live, tensors, modules, counts, 
 def _poca_dual_device_forward(
     optimizer, current_obs, actions, act_masks, groupmate_obs, groupmate_actions, cached, share,
     *, forward_source=None, secondary_rows=None, shard_loss=None, shard_targets=None,
+    value_executor=None,
 ):
     """Two device-local shards of one logical minibatch.
 
@@ -6588,7 +6589,8 @@ def _poca_dual_device_forward(
     # exactly once before either shard evaluates it.
     body = optimizer.critic.network_body
     prepared = {}
-    executor = getattr(_POCA_UPDATE_CACHE_STATE, "dual_executor", None)
+    executor = value_executor if value_executor is not None else getattr(
+        _POCA_UPDATE_CACHE_STATE, "dual_executor", None)
     prefetched_plans = getattr(_POCA_UPDATE_CACHE_STATE, "dual_prefetched_plans", None)
     from bees_poca_device_exchange import DeviceExchange
     # Functional-call replicas have separate Python structures but stable
@@ -7139,9 +7141,22 @@ def _poca_try_dual_values(optimizer, buffer, observations_cpu, group_actions, co
                       "_cpu_group_source": source}
         metadata = {"groupmate_counts": counts, "faction_rows": None, "slot_limits": slot_limits}
         try:
-            _, _, values, baselines = _poca_dual_device_forward(
-                optimizer,[],None,None,[],group_actions,metadata,share,
-                forward_source=(source,np.arange(size,dtype=np.int64)),secondary_rows=rows)
+            def evaluate(executor=None):
+                return _poca_dual_device_forward(
+                    optimizer, [], None, None, [], group_actions, metadata, share,
+                    forward_source=(source, np.arange(size, dtype=np.int64)),
+                    secondary_rows=rows, value_executor=executor)
+            # PPO owns its executor only for the optimizer loop. Large
+            # trajectory value batches also benefit from independent device
+            # submissions, but must join both threads before releasing the
+            # borrowed GPU slot or attempting the single-device fallback.
+            if (rows >= 128 and size-rows >= 128 and _poca_cpu_resources()[0] >= 4
+                    and getattr(_POCA_UPDATE_CACHE_STATE, "dual_executor", None) is None):
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max_workers=1, thread_name_prefix="bees-poca-value") as executor:
+                    _, _, values, baselines = evaluate(executor)
+            else:
+                _, _, values, baselines = evaluate()
         except torch.cuda.OutOfMemoryError:
             pass
         else:
