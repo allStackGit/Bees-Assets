@@ -162,6 +162,7 @@ function initialToolMetadata() {
             !/^Training\/[^/]+\.(?:js|py|md|svg|html|json|sh|cmd|ps1)$/i.test(name)&&
             !['Training/Dockerfile.tinybrains-rocm-node',
                 'Training/experiment_hub_bees_rocm.Dockerfile',
+                'Training/experiment_hub_bees_rocm_next.Dockerfile',
                 'Training/experiment_hub_tinybrains_gpu_evaluator.Dockerfile'].includes(name))
             continue;
         if(name.endsWith('.meta'))continue;
