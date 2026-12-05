@@ -2185,9 +2185,15 @@ document.addEventListener('DOMContentLoaded', () => {
             const complete=members.length===members[0].resource_bundle.size&&
                 members.every((job,index)=>job.resource_bundle.index===index+1);
             const ids=members.map(job=>job.id);
-            const canStart=complete&&!unresolvedLaunch&&members.every(job=>
-                job.status==='waiting_adapter'&&!job.dispatch_id&&
+            const elasticBees=members[0].project_id==='bees_native'&&
+                members.slice(1).every(job=>job.project_id==='bees_rollout');
+            const ready=members.filter(job=>job.status==='waiting_adapter'&&!job.dispatch_id&&
                 job.native_start_readiness?.eligible===true);
+            const learner=members[0];
+            const canStart=complete&&!unresolvedLaunch&&(elasticBees
+                ?ready.length>0&&(ready.includes(learner)||Boolean(learner.dispatch_id)&&
+                    ['start_requested','launch_requested','running'].includes(learner.status))
+                :ready.length===members.length);
             const reserved=complete&&members.every(job=>
                 job.status==='waiting_adapter'&&!job.dispatch_id&&
                 Boolean(job.lease_id)&&Boolean(job.assigned_machine_id));
@@ -2254,13 +2260,15 @@ document.addEventListener('DOMContentLoaded', () => {
                         feedback('hub-resource-bundle-message',String(error.message||error));
                     }
                 }));
-            if(canStart)row.append(button('Start entire bundle',async()=>{
+            if(canStart)row.append(button(elasticBees?'Start ready Bees bundle members':'Start entire bundle',async()=>{
                 const autoRelease=$('hub-native-release-on-terminal').checked;
-                if(!confirm('Authorize '+members.length+
+                if(!confirm((elasticBees
+                    ?'Authorize the '+ready.length+' currently ready Bees bundle members? The learner can train while other frozen workers become ready. Use this control again to add those workers. '
+                    :'Authorize '+members.length+
                     ' independent native Starts across the selected Windows/Linux machines in one durable operation? '+
                     'All members must retain their original leases, fresh native readiness and any GPU access qualification. '+
                     'The machines enforce each Start independently; this does not guarantee simultaneous execution or link the jobs into distributed training. '+
-                    'CUDA/ROCm GPU compute sharing is not an enforced quota. '+
+                    'CUDA/ROCm GPU compute sharing is not an enforced quota. ')+
                     (autoRelease
                         ?'Verified native finished/stopped reports will release each member’s claimed capacity. '
                         :'Members keep their capacity claims after completion until released separately. ')))return;
@@ -2272,7 +2280,9 @@ document.addEventListener('DOMContentLoaded', () => {
                     $('hub-native-release-on-terminal').checked=false;
                     feedback('hub-resource-bundle-message',
                         'Authorized '+result.starts_authorized+
-                        ' native Starts together. Each worker must still verify its own process.');
+                        ' native Starts together. Each worker must still verify its own process.'+
+                        (result.remaining_unstarted?' '+result.remaining_unstarted+
+                            ' reserved Bees workers remain unstarted; use Start again when ready.':''));
                     await reload();
                 }catch(error){
                     feedback('hub-resource-bundle-message',String(error.message||error));
