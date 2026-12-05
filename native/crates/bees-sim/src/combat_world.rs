@@ -3453,6 +3453,63 @@ impl CombatWorld {
         self.add_projectile(metadata, body)
     }
 
+    /// Attach an imported live LaserBeam to the real authored BeamCannon
+    /// mount that owns its rotation, growth and single-beam firing lock.
+    pub fn restore_authored_beam(
+        &mut self,
+        projectile_id: i64,
+        turret_slot: u8,
+        length_scale: f32,
+        hit_ship_ids: &[i64],
+    ) -> Result<(), CombatWorldError> {
+        let &projectile_index = self.projectile_by_id.get(&projectile_id)
+            .ok_or(CombatWorldError::UnknownProjectile)?;
+        let shot = &self.projectiles[projectile_index];
+        if !self.physics.projectiles()[projectile_index].active ||
+            shot.projectile_type != 8 || !length_scale.is_finite() ||
+            length_scale < 1.0 || turret_slot >= 5
+        {
+            return Err(CombatWorldError::InvalidRecoveryCheckpoint);
+        }
+        let owner = shot.owner;
+        let &ship_index = self.ship_by_id.get(&owner.shooter_id)
+            .ok_or(CombatWorldError::UnknownShip)?;
+        if !self.physics.ships()[ship_index].active || self.ships[ship_index].vitals.is_dead() {
+            return Err(CombatWorldError::InvalidRecoveryCheckpoint);
+        }
+        let runtime = self.ship_weapons.get(&owner.shooter_id)
+            .ok_or(CombatWorldError::InvalidPolicyTurret)?;
+        let mount = runtime.turrets[usize::from(turret_slot)].as_ref()
+            .ok_or(CombatWorldError::InvalidPolicyTurret)?;
+        if !matches!(mount.spec.fire_pattern, NativeFirePattern::BeamCannon) ||
+            mount.active_beam_projectile_id.is_some() ||
+            (mount.spec.range - self.physics.projectiles()[projectile_index].motion.range).abs() > 0.001
+        {
+            return Err(CombatWorldError::InvalidPolicyTurret);
+        }
+        let ImpactBehavior::Beam { piercing, length_scale: current_scale, just_spawned } =
+            &mut self.projectiles[projectile_index].behavior else {
+                return Err(CombatWorldError::InvalidRecoveryCheckpoint);
+            };
+        if !piercing.restore_contacts(hit_ship_ids) {
+            return Err(CombatWorldError::InvalidRecoveryCheckpoint);
+        }
+        *current_scale = length_scale;
+        // The captured scale already reflects every source FixedUpdate up
+        // to the snapshot. The next native step must continue its growth.
+        *just_spawned = false;
+        self.projectiles[projectile_index].source_turret_slot = Some(turret_slot);
+        self.physics.projectiles_mut()[projectile_index].replace_shape(Some(ShipShape::Box {
+            offset: Vec2::ZERO,
+            half_extents: Vec2::new(length_scale, 0.5),
+        }))?;
+        self.ship_weapons.get_mut(&owner.shooter_id)
+            .and_then(|runtime| runtime.turrets[usize::from(turret_slot)].as_mut())
+            .expect("validated authored beam mount")
+            .active_beam_projectile_id = Some(projectile_id);
+        Ok(())
+    }
+
     /// Read the installed final route/direct-order endpoint for UI and
     /// diagnostics; a pending search has not installed its new endpoint yet.
     pub fn ship_game_destination(&self, ship_id: i64) -> Option<Vec2> {

@@ -193,6 +193,7 @@ internal static class NativePhysicalSceneExporter
         public int range_layer;
         public bool range_enabled;
         public int slot;
+        public long weapon_id;
         public int weapon_type, projectile_type, weapon_sound_type, power;
         public Vector2 mount_offset, left_offset, right_offset;
         public float initial_rotation_degrees, rotation_rate, range;
@@ -419,9 +420,11 @@ internal static class NativePhysicalSceneExporter
         public Vector2 position, starting_position, velocity;
         public float angle_radians, rotation_degrees;
         public float rocket_timer_elapsed_seconds;
+        public float beam_length_scale;
         public long shooter_id, target_id, root_shot_id, command_outcome_id;
-        public int shooter_side;
+        public int shooter_side, weapon_slot;
         public bool shooter_is_fire_barge, has_rocket_timer, rocket_timer_start_immediate;
+        public bool has_beam_state;
         public List<long> ignored_ship_ids = new List<long>();
         public List<long> hit_ship_ids = new List<long>();
     }
@@ -1025,12 +1028,15 @@ internal static class NativePhysicalSceneExporter
             if (!(projectileType == 1 || projectileType == 2 ||
                   projectileType == 3 || projectileType == 4 ||
                   projectileType == 5 || projectileType == 6 || projectileType == 7 ||
+                  projectileType == 8 ||
                   projectileType == 9 || projectileType == 10 ||
                   projectileType == 11) || !projectile.HasBody ||
                 !projectile.HasCollider || projectile.RlTrackShot ||
                 projectile.CommandOutcomeId != 0 || projectile.Shooter == null ||
                 (projectileType == 4 && !(projectile is PowerShot)) ||
                 (projectileType == 5 && !(projectile is Rocket)) ||
+                (projectileType == 8 && (!(projectile is LaserBeam) ||
+                    !(projectile.Weapon is BeamCannon) || projectile.Shooter.IsDead)) ||
                 (projectileType == 9 && !(projectile is SplitterShot)) ||
                 projectile.Body == null || projectile.Collider == null ||
                 projectile.Id <= 0 || projectile.Shooter.Id <= 0 ||
@@ -1038,7 +1044,7 @@ internal static class NativePhysicalSceneExporter
                 projectile.Range <= 0 || projectile.RlRootProjectileId <= 0)
             {
                 throw new InvalidOperationException(
-                    "Cannot export an active projectile without its supported direct-shot state: " +
+                    "Cannot export an active projectile without its supported lifecycle state: " +
                     projectile.Id);
             }
             Vector2 position = projectile.GetPosition();
@@ -1070,7 +1076,16 @@ internal static class NativePhysicalSceneExporter
                     ? projectile.Target.Id : 0,
                 root_shot_id = projectile.RlRootProjectileId,
                 command_outcome_id = projectile.CommandOutcomeId,
+                weapon_slot = -1,
             };
+            if (projectile.Weapon != null)
+            {
+                SourceShip shooter = snapshot.ships.Find(ship =>
+                    ship.entity_id == projectile.Shooter.Id);
+                SourceTurret mount = shooter == null ? null : shooter.turrets.Find(turret =>
+                    turret.weapon_id == projectile.Weapon.Id);
+                if (mount != null) captured.weapon_slot = mount.slot;
+            }
             if (projectile is Rocket rocket)
             {
                 if (!rocket.TryCopySpeedTimerForNativeSnapshot(
@@ -1087,6 +1102,19 @@ internal static class NativePhysicalSceneExporter
                 if (ignored != null) captured.ignored_ship_ids.Add(ignored.Id);
             if (projectile is PowerShot powerShot)
                 powerShot.CopyHitShipIdsTo(captured.hit_ship_ids);
+            if (projectile is LaserBeam beam)
+            {
+                if (captured.weapon_slot < 0 ||
+                    !beam.TryCopyNativeSnapshotState(out float lengthScale))
+                {
+                    throw new InvalidOperationException(
+                        "Cannot export an active Laser Beam without its real cannon state: " +
+                        projectile.Id);
+                }
+                captured.has_beam_state = true;
+                captured.beam_length_scale = lengthScale;
+                beam.CopyHitShipIdsTo(captured.hit_ship_ids);
+            }
             snapshot.projectiles.Add(captured);
         }
 
@@ -1949,6 +1977,7 @@ internal static class NativePhysicalSceneExporter
             entries.Add(new SourceTurret {
                 range_collider = rangeShape,
                 aim_at_front_of_ship = turret.ShouldFireAtFrontOfShip,
+                weapon_id = turret.Id,
                 range_layer = range.gameObject.layer,
                 range_enabled = range.enabled && range.gameObject.activeInHierarchy,
                 slot = slot,

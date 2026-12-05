@@ -15,6 +15,23 @@ namespace Assets.Scripts.Entities.Projectiles
         private HashSet<Ship> _shipsHit = new HashSet<Ship>(ReferenceIdentityComparer<Ship>.Instance);
         private Vector2 _oneAndHalf = new Vector2(1, .5f);
         private BeamCannon BeamCannon;
+
+        public bool TryCopyNativeSnapshotState(out float lengthScale)
+        {
+            lengthScale = Transform.localScale.x;
+            return BeamCannon != null && BeamCannon.IsFiringLaserBeam &&
+                !float.IsNaN(lengthScale) && !float.IsInfinity(lengthScale) &&
+                lengthScale >= 1f;
+        }
+
+        public void CopyHitShipIdsTo(List<long> destination)
+        {
+            foreach (Ship ship in _shipsHit)
+            {
+                if (ship != null) destination.Add(ship.Id);
+            }
+        }
+
         public void Setup(Level level, BeamCannon beamCannon, Ship shooter, Ship target, Vector2 startingPosition, float angle, int range, int power)
         {
             base.Setup(level, beamCannon, shooter, target, startingPosition, angle, range, power);

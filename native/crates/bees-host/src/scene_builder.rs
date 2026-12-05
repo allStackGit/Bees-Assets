@@ -266,8 +266,8 @@ pub struct NativeAuthoredLevel<M, A> {
     /// neural controllers. Mutually exclusive with lethal contact.
     pub constrain_map_borders: bool,
     pub entities: Vec<NativeAuthoredEntity>,
-    /// Active basic, PowerShot, Rocket and SplitterShot states captured from an
-    /// initial Unity physical scene. Other lifecycles need more source state.
+    /// Active basic shots, PowerShots, Rockets, SplitterShots and LaserBeams
+    /// captured from an initial Unity scene. Other lifecycles need more state.
     pub initial_projectiles: Vec<NativeAuthoredProjectile>,
     pub squads: Vec<NativeAuthoredSquad>,
     /// Exact scenario count, not a population estimate.
@@ -304,6 +304,8 @@ pub struct NativeAuthoredProjectile {
     pub rotation_degrees: f32,
     pub rocket_timer_elapsed_seconds: Option<f32>,
     pub rocket_timer_start_immediate: bool,
+    pub beam_length_scale: Option<f32>,
+    pub beam_weapon_slot: Option<u8>,
     pub target_id: Option<i64>,
     pub ignored_ship_ids: Vec<i64>,
     pub piercing_hit_ship_ids: Vec<i64>,
@@ -498,6 +500,22 @@ impl NativeSceneAssets {
                     ))?;
                     combat.add_projectile(metadata, body)
                         .map_err(NativeSceneBuildError::Combat)?;
+                    if projectile.projectile_type == 8 {
+                        let slot = projectile.beam_weapon_slot.ok_or(
+                            NativeSceneBuildError::Combat(
+                                CombatWorldError::InvalidRecoveryCheckpoint,
+                            ),
+                        )?;
+                        let length_scale = projectile.beam_length_scale.ok_or(
+                            NativeSceneBuildError::Combat(
+                                CombatWorldError::InvalidRecoveryCheckpoint,
+                            ),
+                        )?;
+                        combat.restore_authored_beam(
+                            projectile.entity_id, slot, length_scale,
+                            &projectile.piercing_hit_ship_ids,
+                        ).map_err(NativeSceneBuildError::Combat)?;
+                    }
                     if let Some(target_id) = projectile.target_id {
                         combat.reserve_projectile_damage(projectile.entity_id, target_id)
                             .map_err(NativeSceneBuildError::Combat)?;

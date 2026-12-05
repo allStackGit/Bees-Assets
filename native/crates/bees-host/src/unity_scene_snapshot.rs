@@ -1,7 +1,7 @@
 //! Strict source-owned Unity physical scene snapshot importer.
 //!
 //! The Unity Editor captures active ships, physical obstacles and supported
-//! direct projectile state. This importer converts them to authored native
+//! active projectile state. This importer converts them to authored native
 //! scene data and NativeFleetInventory without guessing the remaining SquadLifetime,
 //! episode policy frame, model weights, weapon mounts or command metadata.
 //! Those must be supplied independently to NativeAuthoredLevel.
@@ -770,14 +770,17 @@ struct UnityProjectile {
     angle_radians: f32,
     rotation_degrees: f32,
     rocket_timer_elapsed_seconds: f32,
+    beam_length_scale: f32,
     shooter_id: i64,
     shooter_side: i32,
     shooter_is_fire_barge: bool,
+    weapon_slot: i32,
     target_id: i64,
     root_shot_id: i64,
     command_outcome_id: i64,
     has_rocket_timer: bool,
     rocket_timer_start_immediate: bool,
+    has_beam_state: bool,
     ignored_ship_ids: Vec<i64>,
     hit_ship_ids: Vec<i64>,
 }
@@ -6734,7 +6737,7 @@ impl NativePhysicalScene {
         for projectile in raw.projectiles {
             let id = projectile.entity_id;
             let supported_shot = matches!(projectile.projectile_type,
-                1 | 2 | 3 | 4 | 5 | 6 | 7 | 9 | 10 | 11);
+                1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11);
             let position = projectile.position.into_vec();
             let starting_position = projectile.starting_position.into_vec();
             let velocity = projectile.velocity.into_vec();
@@ -6752,14 +6755,20 @@ impl NativePhysicalScene {
                     !projectile.rocket_timer_elapsed_seconds.is_finite() ||
                     projectile.rocket_timer_elapsed_seconds < 0.0)) ||
                 (projectile.projectile_type != 5 && projectile.has_rocket_timer) ||
+                (projectile.projectile_type == 8 && (!projectile.has_beam_state ||
+                    projectile.weapon_slot < 0 || projectile.weapon_slot >= 5 ||
+                    !projectile.beam_length_scale.is_finite() ||
+                    projectile.beam_length_scale < 1.0)) ||
+                (projectile.projectile_type != 8 && projectile.has_beam_state) ||
                 projectile.ignored_ship_ids.iter().any(|&ship_id| ship_id <= 0)
             {
                 return Err(NativeSnapshotError::InvalidProjectile(id));
             }
-            if let Some(shooter) = entities.iter().find_map(|entity| match entity {
+            let shooter = entities.iter().find_map(|entity| match entity {
                 NativeAuthoredEntity::Ship(ship) if ship.entity_id == projectile.shooter_id => Some(ship),
                 _ => None,
-            }) {
+            });
+            if let Some(shooter) = shooter {
                 if shooter.side != projectile.shooter_side ||
                     projectile.shooter_is_fire_barge != (shooter.ship_type == 10) ||
                     id <= projectile.shooter_id
@@ -6769,6 +6778,23 @@ impl NativePhysicalScene {
             } else if id <= projectile.shooter_id {
                 return Err(NativeSnapshotError::InvalidProjectile(id));
             }
+            let beam_weapon_slot = if projectile.projectile_type == 8 {
+                let slot = projectile.weapon_slot as usize;
+                let Some(ship) = shooter else {
+                    return Err(NativeSnapshotError::InvalidProjectile(id));
+                };
+                if !ship.turrets.iter().any(|turret|
+                    turret.slot == slot &&
+                    matches!(turret.spec.fire_pattern,
+                        bees_sim::combat_world::NativeFirePattern::BeamCannon) &&
+                    (turret.spec.range - projectile.range as f32).abs() <= 0.001
+                ) {
+                    return Err(NativeSnapshotError::InvalidProjectile(id));
+                }
+                Some(slot as u8)
+            } else {
+                None
+            };
             let target_id = (projectile.target_id > 0).then_some(projectile.target_id);
             if target_id.is_some_and(|target_id| !entities.iter().any(|entity|
                 matches!(entity, NativeAuthoredEntity::Ship(ship) if ship.entity_id == target_id)
@@ -6783,7 +6809,8 @@ impl NativePhysicalScene {
             let mut unique_hits = HashSet::with_capacity(projectile.hit_ship_ids.len());
             if projectile.hit_ship_ids.iter().any(|&ship_id|
                 ship_id <= 0 || !unique_hits.insert(ship_id)
-            ) || (projectile.projectile_type != 4 && !projectile.hit_ship_ids.is_empty()) {
+            ) || (!matches!(projectile.projectile_type, 4 | 8) &&
+                !projectile.hit_ship_ids.is_empty()) {
                 return Err(NativeSnapshotError::InvalidProjectile(id));
             }
             initial_projectiles.push(NativeAuthoredProjectile {
@@ -6812,6 +6839,10 @@ impl NativePhysicalScene {
                     projectile.rocket_timer_elapsed_seconds,
                 ),
                 rocket_timer_start_immediate: projectile.rocket_timer_start_immediate,
+                beam_length_scale: projectile.has_beam_state.then_some(
+                    projectile.beam_length_scale,
+                ),
+                beam_weapon_slot,
                 target_id,
                 ignored_ship_ids,
                 piercing_hit_ship_ids: projectile.hit_ship_ids,
