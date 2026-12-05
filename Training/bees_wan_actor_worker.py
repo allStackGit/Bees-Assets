@@ -858,7 +858,10 @@ def run_local_inference_owner(directory: Path) -> int:
             expected = ({owner for owner,mapping in references.items()
                          if first_key in mapping.values()} if first_key is not None else set())
             gathered = {first[0]} if first_key is not None else set()
-            gather = min(0.005, max(0.001, recent_forward_seconds * 0.8)) if len(expected) > 1 else 0.0
+            # Graph replay can be faster than the old 1 ms minimum wait.
+            # Scale the window down with actual service time rather than
+            # replacing dispatch latency with artificial queue latency.
+            gather = min(0.005, max(0.00005, recent_forward_seconds * 0.8)) if len(expected) > 1 else 0.0
             deadline = time.monotonic() + gather
             while len(items) < 64:
                 try:
@@ -1151,7 +1154,11 @@ def run_local_inference_owner(directory: Path) -> int:
                       f"batches={batches} requests={requests} agents={agents} "
                       f"mean_batch={agents/max(1,batches):.2f} "
                       f"requests_per_batch={requests/max(1,batches):.2f} "
-                      f"forward_seconds={inference_seconds:.3f}", flush=True)
+                      f"forward_seconds={inference_seconds:.3f} "
+                      f"graph_captures={graph_cache.captures if graph_cache else 0} "
+                      f"graph_replays={graph_cache.replays if graph_cache else 0} "
+                      f"graph_eager={graph_cache.eager if graph_cache else 0} "
+                      f"graph_failures={graph_cache.failures if graph_cache else 0}", flush=True)
                 window_start = now
                 batches = requests = agents = 0
                 inference_seconds = 0.0
