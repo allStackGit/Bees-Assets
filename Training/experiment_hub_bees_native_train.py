@@ -800,6 +800,7 @@ class EventProgress:
                         metrics["ppo_"+source.removeprefix("total_")+"_per_wall_second"]={
                             "value":value/elapsed,"unit":"rate"}
         status=self.root/"wan-status.json"
+        registered_actor_ids=None
         if status.exists() or status.is_symlink():
             if status.is_symlink() or not status.is_file() or status.stat().st_size>8192:
                 raise ValueError("Native WAN broker progress file is not a bounded regular file.")
@@ -811,6 +812,9 @@ class EventProgress:
             if snapshot.get("schema_version")==1 and (
                 snapshot.get("job_id")==self.job_id and 0<=age<=90000
             ):
+                registered=snapshot.get("registered_env_counts")
+                if isinstance(registered,dict):
+                    registered_actor_ids=set(registered)
                 for source,name,unit in (
                     ("active_actors","wan_active_actors","count"),
                     ("active_environments","wan_active_environments","count"),
@@ -878,6 +882,7 @@ class EventProgress:
                     metrics["overflow_inference_collectors"]={"value":count,"unit":"count"}
             except (OSError,ValueError):
                 pass
+        episode_counts={}
         for index in range(8):
             filename=self.root/f"collector-{index}-throughput.json"
             try:
@@ -885,6 +890,13 @@ class EventProgress:
                         filename.stat().st_size>262144 or time.time()-filename.stat().st_mtime>30):
                     continue
                 collector=json.loads(filename.read_text(encoding="utf-8"))
+                episodes=collector.get("completed_agent_episodes_total")
+                steps=collector.get("completed_episode_steps_total")
+                actor_id=collector.get("actor_id")
+                if (type(episodes) is int and 0<=episodes<=10**12
+                        and type(steps) is int and 0<=steps<=10**12
+                        and type(actor_id) in (str,int)):
+                    episode_counts[str(actor_id)]=(episodes,steps)
                 profile=collector.get("rollout_profile",{})
                 if not isinstance(profile,dict):
                     continue
@@ -913,6 +925,13 @@ class EventProgress:
                         metrics[f"collector_{index}_profile_{source}"]={"value":value,"unit":unit}
             except (OSError,ValueError,TypeError,AttributeError):
                 continue
+        # Only publish a job-wide episode mean when every registered actor
+        # is represented. A local subset must not masquerade as remote data.
+        if registered_actor_ids and set(episode_counts)==registered_actor_ids:
+            episodes=sum(row[0] for row in episode_counts.values())
+            steps=sum(row[1] for row in episode_counts.values())
+            if episodes:
+                metrics["mean_episode_steps"]={"value":steps/episodes,"unit":"scalar"}
         metrics["elapsed_training_seconds"]={"value":elapsed,"unit":"seconds"}
         metrics["training_steps"]={"value":self.steps,"unit":"count"}
         metrics["training_steps_this_job"]={"value":max(0,self.steps-self.initial_step),"unit":"count"}
