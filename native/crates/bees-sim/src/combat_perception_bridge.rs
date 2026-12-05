@@ -61,7 +61,6 @@ impl From<ShipIdentityError> for CombatPerceptionError {
 /// separately tracked current cargo.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct AuthoredShipPerception {
-    pub max_weapon_range: f32,
     pub firepower: f32,
     pub is_carrier_ship: bool,
     pub minerals_mined_this_level: i32,
@@ -71,7 +70,6 @@ pub struct AuthoredShipPerception {
 
 impl AuthoredShipPerception {
     pub fn valid(&self) -> bool {
-        self.max_weapon_range.is_finite() && self.max_weapon_range >= 0.0 &&
         self.firepower.is_finite() && self.firepower >= 0.0 &&
         self.minerals_mined_this_level >= 0 &&
         self.allied_communication.map_or(true, |values|
@@ -88,6 +86,26 @@ fn authored_longest_side(ship_type: u8) -> Result<f32, CombatPerceptionError> {
     let size = crate::ship_assets::authored_sprite_size(ship_type)
         .ok_or(CombatPerceptionError::InvalidAuthoredMetadata)?;
     Ok(size.x.max(size.y))
+}
+
+fn live_weapon_slots(
+    world: &CombatWorld, entity_id: i64,
+    authored: [Option<ObservedWeapon>; 5],
+) -> [Option<ObservedWeapon>; 5] {
+    let mut weapons = authored;
+    if let Some(registered) = world.policy_observed_weapons(entity_id) {
+        for slot in 0..weapons.len() {
+            if let Some(weapon) = registered[slot] {
+                weapons[slot] = Some(weapon);
+            }
+        }
+    }
+    weapons
+}
+
+fn maximum_weapon_range(weapons: &[Option<ObservedWeapon>; 5]) -> f32 {
+    weapons.iter().flatten().fold(0.0_f32, |range, weapon|
+        range.max(weapon.range))
 }
 
 /// Additional authoritative data for the observing ship, which must come
@@ -170,17 +188,12 @@ pub fn observed_ship_from_world(
         return Err(CombatPerceptionError::InvalidAuthoredMetadata);
     }
     let identity = identities.get_or_assign(entity_id)?;
-    // Bound turret mounts belong to live gameplay. Their measured weapon
-    // stats override stale external snapshots, while unrelated non-turret
-    // slots remain sourced by the authored Level adapter.
-    let mut observed_weapons = metadata.observed_weapons;
-    if let Some(registered) = world.policy_observed_weapons(entity_id) {
-        for slot in 0..observed_weapons.len() {
-            if let Some(weapon) = registered[slot] {
-                observed_weapons[slot] = Some(weapon);
-            }
-        }
-    }
+    // Live turret mounts override stale external data; non-turret weapons
+    // retain their authored Level slots. Source Ship.MaxRange is the
+    // maximum Range across this same complete weapon list.
+    let observed_weapons = live_weapon_slots(
+        world, entity_id, metadata.observed_weapons,
+    );
     Ok(ObservedShip {
         entity_id,
         fleet_ship_id: world.ship_fleet_identity(entity_id),
@@ -195,7 +208,7 @@ pub fn observed_ship_from_world(
         current_speed: body.motion.current_speed,
         linear_velocity: body.motion.body_velocity,
         longest_side: authored_longest_side(ship.ship_type)?,
-        max_range: metadata.max_weapon_range,
+        max_range: maximum_weapon_range(&observed_weapons),
         firepower: metadata.firepower,
         is_mobile: body.motion.mobile,
         is_bomber: matches!(ship.ship_type, 10 | 19 | 22),
@@ -230,6 +243,9 @@ pub fn self_source_from_world(
         (world.ship_has_turrets(entity_id) && !has_weapons) {
         return Err(CombatPerceptionError::InvalidAuthoredMetadata);
     }
+    let observed_weapons = live_weapon_slots(
+        world, entity_id, metadata.observed_weapons,
+    );
     if !level_bounds.min.is_finite() || !level_bounds.max.is_finite() ||
         level_bounds.max.x <= level_bounds.min.x ||
         level_bounds.max.y <= level_bounds.min.y {
@@ -252,7 +268,7 @@ pub fn self_source_from_world(
         rotation_speed: body.motion.rotation_speed_degrees_per_second,
         longest_side: authored_longest_side(ship.ship_type)?,
         effective_vision_range: controller.effective_vision_range,
-        max_range: metadata.max_weapon_range,
+        max_range: maximum_weapon_range(&observed_weapons),
         firepower: metadata.firepower,
         can_move: body.motion.mobile && !controller.movement_disabled_for_team,
         is_bomber: matches!(ship.ship_type, 10 | 19 | 22),
@@ -1098,7 +1114,6 @@ mod tests {
                 100.0, 8.0, 3.0),
         ).unwrap();
         let metadata = AuthoredShipPerception {
-            max_weapon_range: 80.0,
             firepower: 45.0,
             is_carrier_ship: false,
             minerals_mined_this_level: 75,

@@ -482,7 +482,6 @@ impl GameQueenSpawn {
             }),
         };
         let perception = AuthoredShipPerception {
-            max_weapon_range: minion.max_weapon_range,
             firepower: minion.firepower,
             is_carrier_ship: false,
             minerals_mined_this_level: 0, observed_weapons,
@@ -959,7 +958,6 @@ impl NativePhysicalScene {
                     let template = NativeBeaconTemplate {
                         physical,
                         perception: AuthoredShipPerception {
-                            max_weapon_range: 0.0,
                             firepower: beacon.firepower,
                             is_carrier_ship: false,
                             minerals_mined_this_level: 0,
@@ -1196,7 +1194,6 @@ impl NativePhysicalScene {
                 });
             }
             let perception = AuthoredShipPerception {
-                max_weapon_range: ship.max_weapon_range,
                 firepower: ship.firepower,
                 is_carrier_ship: ship.is_carrier_ship,
                 minerals_mined_this_level: ship.mined_cargo,

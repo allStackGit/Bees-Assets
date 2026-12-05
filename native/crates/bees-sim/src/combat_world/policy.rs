@@ -634,7 +634,6 @@ mod tests {
         let observed = observed_ship_from_world(
             &world.state, 1,
             AuthoredShipPerception {
-                max_weapon_range: 0.0,
                 firepower: 0.0,
                 is_carrier_ship: false,
                 minerals_mined_this_level: 0,
