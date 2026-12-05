@@ -9444,8 +9444,17 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             else None
         )
 
+        # The value pass sees focal then groupmates; the baseline sees the
+        # same immutable tensors in separate lists. Reuse the exact vendor
+        # NaN mask rather than launching two more stack/isnan/float chains.
+        mask_key = ("value-attention-mask", id(self))
+        cached_mask = cache.get(mask_key)
+        mask_members = tuple(id(member[0]) for member in (*obs_only, *obs))
+        shared_mask = (cached_mask[1] if cached_mask is not None
+                       and cached_mask[0] == mask_members else None)
         if obs:
-            obs_attn_mask = self._get_masks_from_nans(obs)
+            obs_attn_mask = (shared_mask[:, len(obs_only):] if shared_mask is not None
+                             else self._get_masks_from_nans(obs))
             encoded_obs = encode_members(
                 obs,
                 valid_rows[: len(obs)],
@@ -9503,7 +9512,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
             ))
 
         if obs_only:
-            obs_only_attn_mask = self._get_masks_from_nans(obs_only)
+            obs_only_attn_mask = (shared_mask[:, :len(obs_only)] if shared_mask is not None
+                                  else self._get_masks_from_nans(obs_only))
+            if not obs:
+                cache[mask_key] = (mask_members, obs_only_attn_mask)
             obs_only_valid_rows = [None]
             if len(obs_only) > 1:
                 obs_only_valid_rows.extend(valid_rows[: len(obs_only) - 1])
@@ -9539,8 +9551,10 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 sequence_length=sequence_length,
             )
 
-        encoded_entity = torch.cat(self_attn_inputs, dim=1)
-        combined_mask = torch.cat(self_attn_masks, dim=1)
+        encoded_entity = (self_attn_inputs[0].contiguous() if len(self_attn_inputs) == 1
+                          else torch.cat(self_attn_inputs, dim=1))
+        combined_mask = (self_attn_masks[0].contiguous() if len(self_attn_masks) == 1
+                         else torch.cat(self_attn_masks, dim=1))
 
         # The vendor ResidualSelfAttention computes Q/K/V for every padded group slot,
         # even though padded keys are forced to -1e6 and padded queries are discarded
