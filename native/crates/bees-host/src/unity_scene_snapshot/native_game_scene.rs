@@ -482,7 +482,6 @@ impl GameQueenSpawn {
             }),
         };
         let perception = AuthoredShipPerception {
-            longest_side: sprite.x.max(sprite.y),
             max_weapon_range: minion.max_weapon_range,
             firepower: minion.firepower,
             is_bomber: true, is_carrier_ship: false,
@@ -960,7 +959,6 @@ impl NativePhysicalScene {
                     let template = NativeBeaconTemplate {
                         physical,
                         perception: AuthoredShipPerception {
-                            longest_side: beacon.longest_side,
                             max_weapon_range: 0.0,
                             firepower: beacon.firepower,
                             is_bomber: false, is_carrier_ship: false,
@@ -1198,7 +1196,6 @@ impl NativePhysicalScene {
                 });
             }
             let perception = AuthoredShipPerception {
-                longest_side: sprite.x.max(sprite.y),
                 max_weapon_range: ship.max_weapon_range,
                 firepower: ship.firepower,
                 is_bomber: ship.is_bomber,

@@ -634,7 +634,6 @@ mod tests {
         let observed = observed_ship_from_world(
             &world.state, 1,
             AuthoredShipPerception {
-                longest_side: 5.0,
                 max_weapon_range: 0.0,
                 firepower: 0.0,
                 is_bomber: false,

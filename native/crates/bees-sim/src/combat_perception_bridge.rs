@@ -61,7 +61,6 @@ impl From<ShipIdentityError> for CombatPerceptionError {
 /// separately tracked current cargo.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct AuthoredShipPerception {
-    pub longest_side: f32,
     pub max_weapon_range: f32,
     pub firepower: f32,
     pub is_bomber: bool,
@@ -73,7 +72,6 @@ pub struct AuthoredShipPerception {
 
 impl AuthoredShipPerception {
     pub fn valid(&self) -> bool {
-        self.longest_side.is_finite() && self.longest_side >= 0.0 &&
         self.max_weapon_range.is_finite() && self.max_weapon_range >= 0.0 &&
         self.firepower.is_finite() && self.firepower >= 0.0 &&
         self.minerals_mined_this_level >= 0 &&
@@ -85,6 +83,12 @@ impl AuthoredShipPerception {
                 .iter().all(|v| v.is_finite() && *v >= 0.0)
         })
     }
+}
+
+fn authored_longest_side(ship_type: u8) -> Result<f32, CombatPerceptionError> {
+    let size = crate::ship_assets::authored_sprite_size(ship_type)
+        .ok_or(CombatPerceptionError::InvalidAuthoredMetadata)?;
+    Ok(size.x.max(size.y))
 }
 
 /// Additional authoritative data for the observing ship, which must come
@@ -193,7 +197,7 @@ pub fn observed_ship_from_world(
         speed: body.motion.base_speed,
         current_speed: body.motion.current_speed,
         linear_velocity: body.motion.body_velocity,
-        longest_side: metadata.longest_side,
+        longest_side: authored_longest_side(ship.ship_type)?,
         max_range: metadata.max_weapon_range,
         firepower: metadata.firepower,
         is_mobile: body.motion.mobile,
@@ -247,7 +251,7 @@ pub fn self_source_from_world(
         current_speed: body.motion.current_speed,
         linear_velocity: body.motion.body_velocity,
         rotation_speed: body.motion.rotation_speed_degrees_per_second,
-        longest_side: metadata.longest_side,
+        longest_side: authored_longest_side(ship.ship_type)?,
         effective_vision_range: controller.effective_vision_range,
         max_range: metadata.max_weapon_range,
         firepower: metadata.firepower,
@@ -1095,7 +1099,7 @@ mod tests {
                 100.0, 8.0, 3.0),
         ).unwrap();
         let metadata = AuthoredShipPerception {
-            longest_side: 7.0, max_weapon_range: 80.0,
+            max_weapon_range: 80.0,
             firepower: 45.0, is_bomber: false,
             is_carrier_ship: false,
             minerals_mined_this_level: 75,

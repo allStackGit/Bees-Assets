@@ -837,7 +837,7 @@ impl UnityShipSpecial {
                             .then_some(source.max_living_ships_per_side as usize),
                     },
                     perception: AuthoredShipPerception {
-                        longest_side: source.longest_side, max_weapon_range: 0.0,
+                        max_weapon_range: 0.0,
                         firepower: targeting.map_or(0.0, |value| value.firepower),
                         is_bomber: false, is_carrier_ship: false, minerals_mined_this_level: 0,
                         observed_weapons: [None; 5], allied_communication: None,
@@ -6096,7 +6096,6 @@ impl NativePhysicalScene {
             }
             let comm = ship.communication;
             let metadata = AuthoredShipPerception {
-                longest_side: ship.longest_side,
                 max_weapon_range: ship.max_weapon_range,
                 firepower: ship.firepower,
                 is_bomber: ship.is_bomber,
