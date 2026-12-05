@@ -31,8 +31,10 @@ pub enum FragmentError {
 #[derive(Deserialize)]
 struct RawPalette {
     schema_version: u32,
-    shard_prefab_numbers: Vec<u8>,
-    piece_prefab_numbers: Vec<u8>,
+    #[serde(default)]
+    shard_prefab_numbers: Option<Vec<u8>>,
+    #[serde(default)]
+    piece_prefab_numbers: Option<Vec<u8>>,
 }
 
 impl AsteroidFragmentPalette {
@@ -43,9 +45,29 @@ impl AsteroidFragmentPalette {
     pub fn parse(text: &str) -> Result<Self, FragmentError> {
         let raw: RawPalette = serde_json::from_str(text)
             .map_err(|error| FragmentError::Malformed(error.to_string()))?;
+        Self::from_raw(raw)
+    }
+
+    /// Read a Stage asset document that may also carry its exact ordered
+    /// breakaway shard and debris-piece prefabs. Older Stage exports omit
+    /// both fields and return `None`; a half-present or invalid palette is
+    /// rejected rather than silently replaced by another Stage's palette.
+    pub fn from_stage_json(text: &str) -> Result<Option<Self>, FragmentError> {
+        let raw: RawPalette = serde_json::from_str(text)
+            .map_err(|error| FragmentError::Malformed(error.to_string()))?;
+        match (&raw.shard_prefab_numbers, &raw.piece_prefab_numbers) {
+            (None, None) => Ok(None),
+            (Some(_), Some(_)) => Self::from_raw(raw).map(Some),
+            _ => Err(FragmentError::InvalidPalette),
+        }
+    }
+
+    fn from_raw(raw: RawPalette) -> Result<Self, FragmentError> {
         if raw.schema_version != 1 {
             return Err(FragmentError::InvalidSchema(raw.schema_version));
         }
+        let shards = raw.shard_prefab_numbers.ok_or(FragmentError::InvalidPalette)?;
+        let pieces = raw.piece_prefab_numbers.ok_or(FragmentError::InvalidPalette)?;
         let distinct = |numbers: &[u8], max: u8| {
             !numbers.is_empty() &&
                 numbers.iter().all(|&number| number > 0 && number <= max) &&
@@ -56,13 +78,12 @@ impl AsteroidFragmentPalette {
                     sorted.len() == numbers.len()
                 }
         };
-        if !distinct(&raw.shard_prefab_numbers, 28) ||
-            !distinct(&raw.piece_prefab_numbers, 18) {
+        if !distinct(&shards, 28) || !distinct(&pieces, 18) {
             return Err(FragmentError::InvalidPalette);
         }
         Ok(Self {
-            shards: raw.shard_prefab_numbers,
-            pieces: raw.piece_prefab_numbers,
+            shards,
+            pieces,
         })
     }
 

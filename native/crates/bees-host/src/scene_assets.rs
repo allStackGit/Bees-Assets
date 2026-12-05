@@ -39,7 +39,6 @@ static PROJECTILE_CATALOG: OnceLock<Arc<ProjectileAssetCatalog>> = OnceLock::new
 static ASTEROID_CATALOG: OnceLock<Arc<CollisionAsteroidCatalog>> = OnceLock::new();
 static BOX_CATALOG: OnceLock<Arc<BoxObstacleCatalog>> = OnceLock::new();
 static POLYGON_CATALOG: OnceLock<Arc<PolygonObstacleCatalog>> = OnceLock::new();
-static FRAGMENT_PALETTE: OnceLock<AsteroidFragmentPalette> = OnceLock::new();
 
 /// Real setup work, distinct from in-game simulation steps per second.
 /// Cold parses include racing initializations; warm reuse is allocation-free.
@@ -148,14 +147,18 @@ impl NativeSceneAssets {
         let asteroid_stage = FullAsteroidStage::from_unity_export(
             stage_json, expected_stage_name, catalog, authored_map_settings,
         ).map_err(NativeSceneAssetError::StagePalette)?;
-        let fragment_palette = if let Some(palette) = FRAGMENT_PALETTE.get() {
-            load_measurements.embedded_catalog_reuses += 1;
-            palette.clone()
-        } else {
-            let loaded = AsteroidFragmentPalette::embedded()
-                .map_err(NativeSceneAssetError::FragmentPalette)?;
-            load_measurements.embedded_catalog_parses += 1;
-            FRAGMENT_PALETTE.get_or_init(|| loaded).clone()
+        // BreakawayAsteroids/AsteroidPieces belong to Stage.Prefabs, just
+        // like CollisionAsteroidPrefabs. Prefer those exact ordered lists
+        // from this Stage export; retain the embedded palette only for old
+        // exports that predate the two optional fields.
+        let fragment_palette = match AsteroidFragmentPalette::from_stage_json(stage_json)
+            .map_err(NativeSceneAssetError::FragmentPalette)? {
+            Some(palette) => palette,
+            None => {
+                load_measurements.embedded_catalog_parses += 1;
+                AsteroidFragmentPalette::embedded()
+                    .map_err(NativeSceneAssetError::FragmentPalette)?
+            }
         };
         let ship_catalog = shared_catalog(&SHIP_CATALOG, || {
             ShipAssetCatalog::embedded().map_err(NativeSceneAssetError::ShipCatalog)
