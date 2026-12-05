@@ -93,7 +93,9 @@ class LocalInferencePool:
         # One worker can own only one unsent action; the manager excludes
         # workers already awaiting inference. Permit independent ready
         # workers to submit while an older cohort is still outstanding.
-        self.max_pending_waves = 4
+        # Small per-worker waves must not exhaust the collector's credits
+        # before its other independent Unity players can submit decisions.
+        self.max_pending_waves = 8
         self._async_waves = {}
         self._async_next = 0
 
@@ -484,6 +486,7 @@ def _shared_frozen_policy(template, client, key):
             super().__init__(int(getattr(template, "seed", 0)),
                              template.behavior_spec, template.network_settings)
             self._step = 0
+            self._bees_shared_inference = (client,key)
 
         def get_action(self, decision_requests, worker_id=0):
             if not len(decision_requests):
@@ -563,6 +566,14 @@ def _slice_local_inference(value, start, end):
     return value
 
 
+def _wait_inference_event(event):
+    # On ROCm, even a blocking HIP event can busy-spin in synchronize().
+    # The asynchronous DMA completion is still mandatory; poll without
+    # monopolizing a logical CPU. Completed events take the fast path.
+    while not event.query():
+        time.sleep(0.0001)
+
+
 class _InferenceGraphCache:
     """Bounded replay cache for immutable feed-forward actors on the inference GPU."""
     def __init__(self, torch, *, overflow=False):
@@ -619,7 +630,7 @@ class _InferenceGraphCache:
         self.next_slot = (self.next_slot+1)%len(self.staging)
         event = slot.get("event")
         if event is not None:
-            event.synchronize()
+            _wait_inference_event(event)
         for name,array,target in zip(("indices","features"),(indices,features),targets):
             host = slot.get(name)
             if host is None or host.numel()<array.size:
@@ -827,7 +838,7 @@ def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, 
             event = torch.cuda.Event(blocking=True)
             event.record(torch.cuda.current_stream(output.device))
             def complete():
-                event.synchronize()
+                _wait_inference_event(event)
                 # Socket serialization can outlive the graph's staging buffer.
                 return decode(host.numpy().copy())
             if defer:
@@ -1176,21 +1187,20 @@ def run_local_inference_owner(directory: Path) -> int:
             first_key = first[1][1] if first[1][0]=="infer" else None
             first_identity = batch_identity(first_key) if first_key is not None else None
             gathered_agents = len(first[1][2]) if first_key is not None else 0
-            # Never hold control RPCs to fill an inference batch. Cap the
-            # extra delay; once 16 compatible decisions are queued execute
-            # immediately. Drain already available work even after the cap.
+            # Use a larger target on the dedicated GPU; the borrower must
+            # remain latency-bounded so it cannot hold up PPO. Never wait
+            # to fill a batch behind a queued control operation. The time
+            # budget follows measured execution latency and is capped.
+            target_agents = 16 if overflow else 32
             gather = 0.0
-            if first_key is not None:
-                # Give the primary owner a bounded opportunity to combine
-                # asynchronous collector waves. Keep overflow latency short
-                # so opportunistic inference cannot delay the learner.
+            if first_key is not None and gathered_agents < target_agents:
                 gather = (min(0.002,max(0.0005,recent_forward_seconds*0.65))
                           if overflow else
-                          min(0.004,max(0.001,recent_forward_seconds*1.5)))
+                          min(0.006,max(0.001,recent_forward_seconds*1.5)))
             deadline = time.monotonic()+gather
             while len(items)<64:
                 try:
-                    remaining = deadline-time.monotonic() if gathered_agents<16 else 0.0
+                    remaining = deadline-time.monotonic() if gathered_agents<target_agents else 0.0
                     item = pending.get(timeout=remaining) if remaining>0 else pending.get_nowait()
                     items.append(item)
                     if item[1][0]=="infer" and first_identity is not None:
