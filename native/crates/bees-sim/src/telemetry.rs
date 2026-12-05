@@ -29,6 +29,8 @@ pub struct StepCounts {
     /// Physics already computes these counts during each fixed step.
     /// Export them without extra collision queries or clock reads.
     pub integrated_bodies: u64,
+    /// Cached transformed vertices released from retired physical bodies.
+    pub retired_collider_cache_vertices_released: u64,
     /// Exact lookup operations omitted during this physical tick.
     pub navigation_lookups_skipped: u64,
     pub steering_lookups_skipped: u64,
@@ -117,6 +119,9 @@ pub struct Measurements {
     pub policy_roots_contacted: u64,
     pub policy_roots_near_missed: u64,
     pub integrated_bodies: u64,
+    /// Cumulative physical collider-cache vertex capacity released.
+    #[serde(default)]
+    pub retired_collider_cache_vertices_released: u64,
     /// Saved per-ship path/steering hash lookups during the actual game
     /// tick. No speculative utilization model or extra query is involved.
     #[serde(default)]
@@ -236,6 +241,7 @@ impl Default for Measurements {
             policy_roots_contacted: 0,
             policy_roots_near_missed: 0,
             integrated_bodies: 0,
+            retired_collider_cache_vertices_released: 0,
             navigation_lookups_skipped: 0,
             steering_lookups_skipped: 0,
             game_velocity_preserved_steps: 0,
@@ -335,6 +341,8 @@ impl Measurements {
         self.policy_roots_contacted += counts.policy_roots_contacted;
         self.policy_roots_near_missed += counts.policy_roots_near_missed;
         self.integrated_bodies += counts.integrated_bodies;
+        self.retired_collider_cache_vertices_released +=
+            counts.retired_collider_cache_vertices_released;
         self.navigation_lookups_skipped += counts.navigation_lookups_skipped;
         self.steering_lookups_skipped += counts.steering_lookups_skipped;
         self.game_velocity_preserved_steps += counts.game_velocity_preserved_steps;
@@ -429,6 +437,8 @@ impl Measurements {
         self.policy_roots_contacted += other.policy_roots_contacted;
         self.policy_roots_near_missed += other.policy_roots_near_missed;
         self.integrated_bodies += other.integrated_bodies;
+        self.retired_collider_cache_vertices_released +=
+            other.retired_collider_cache_vertices_released;
         self.navigation_lookups_skipped += other.navigation_lookups_skipped;
         self.steering_lookups_skipped += other.steering_lookups_skipped;
         self.game_velocity_preserved_steps += other.game_velocity_preserved_steps;

@@ -355,12 +355,17 @@ impl WorldCollider {
 
     /// Drop transformed vertices when a body retires. The authored local
     /// shape remains available for identity checks and checkpoint recovery.
-    fn release_world_cache(&mut self) {
+    fn release_world_cache(&mut self) -> u64 {
+        let vertices = self.polygon_world.capacity().saturating_add(
+            self.polygon_world_parts.iter().fold(0usize, |total, path|
+                total.saturating_add(path.capacity())),
+        );
         self.polygon_world = Vec::new();
         self.polygon_world_parts = Vec::new();
         self.polygon_world_part_bounds = Vec::new();
         self.bounds = None;
         self.cached_pose = None;
+        vertices.min(u64::MAX as usize) as u64
     }
 
     #[inline]
@@ -911,14 +916,15 @@ impl ShipBody {
         }
     }
 
-    fn release_world_caches(&mut self) {
-        self.collider.release_world_cache();
+    fn release_world_caches(&mut self) -> u64 {
+        let mut vertices = self.collider.release_world_cache();
         if let Some(zone) = self.healing_zone.as_mut() {
-            zone.release_world_cache();
+            vertices = vertices.saturating_add(zone.release_world_cache());
         }
         if let Some(zone) = self.warp_zone.as_mut() {
-            zone.release_world_cache();
+            vertices = vertices.saturating_add(zone.release_world_cache());
         }
+        vertices
     }
 }
 
@@ -1004,9 +1010,11 @@ impl ProjectileBody {
         }
     }
 
-    fn release_world_cache(&mut self) {
+    fn release_world_cache(&mut self) -> u64 {
         if let Some(collider) = &mut self.collider {
-            collider.release_world_cache();
+            collider.release_world_cache()
+        } else {
+            0
         }
     }
 }
@@ -1271,14 +1279,15 @@ impl ObstacleBody {
         }
     }
 
-    fn release_world_caches(&mut self) {
-        self.collider.release_world_cache();
+    fn release_world_caches(&mut self) -> u64 {
+        let mut vertices = self.collider.release_world_cache();
         if let Some(proximity) = &mut self.proximity_collider {
-            proximity.release_world_cache();
+            vertices = vertices.saturating_add(proximity.release_world_cache());
         }
         if let Some(clearance) = &mut self.clearance_collider {
-            clearance.release_world_cache();
+            vertices = vertices.saturating_add(clearance.release_world_cache());
         }
+        vertices
     }
 }
 
@@ -1292,6 +1301,9 @@ pub struct MovementObstacleHit {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PhysicsStepCounts {
     pub integrated_bodies: u64,
+    /// Transformed collider vertex capacity released from retired bodies.
+    #[serde(default)]
+    pub retired_collider_cache_vertices_released: u64,
     /// Historical dead hull slots bypassed by the active-only integration.
     pub inactive_ship_slots_skipped: u64,
     /// Retired pooled shots skipped during physics integration and both
@@ -1578,6 +1590,8 @@ pub struct KinematicPhysicsCheckpoint {
     active_projectile_indices: Vec<usize>,
     obstacles: Vec<ObstacleBody>,
     active_obstacle_indices: Vec<usize>,
+    #[serde(default)]
+    pending_retired_collider_cache_vertices: u64,
     ship_hulls_dirty: bool,
     obstacle_hulls_dirty: bool,
     overlaps_previous: Vec<TriggerEnter>,
@@ -1623,6 +1637,7 @@ pub struct KinematicPhysics {
     /// Sorted physical obstacle slots, including reused pooled asteroids.
     /// Never holds a second copy of any collider or source entity.
     active_obstacle_indices: Vec<usize>,
+    pending_retired_collider_cache_vertices: u64,
     grid: SpatialGrid,
     /// One spatial grid, rebound lazily between ship and obstacle indices.
     /// Explicit ownership prevents treating an invalidated grid as obstacles.
@@ -1674,6 +1689,8 @@ impl KinematicPhysics {
             active_projectile_indices: self.active_projectile_indices.clone(),
             obstacles: self.obstacles.clone(),
             active_obstacle_indices: self.active_obstacle_indices.clone(),
+            pending_retired_collider_cache_vertices:
+                self.pending_retired_collider_cache_vertices,
             ship_hulls_dirty: self.ship_hulls_dirty,
             obstacle_hulls_dirty: self.obstacle_hulls_dirty,
             overlaps_previous: self.overlaps_previous.clone(),
@@ -1816,6 +1833,8 @@ impl KinematicPhysics {
         self.active_projectile_indices = snapshot.active_projectile_indices;
         self.obstacles = obstacles;
         self.active_obstacle_indices = snapshot.active_obstacle_indices;
+        self.pending_retired_collider_cache_vertices =
+            snapshot.pending_retired_collider_cache_vertices;
         self.ship_hulls_dirty = snapshot.ship_hulls_dirty;
         self.obstacle_hulls_dirty = snapshot.obstacle_hulls_dirty;
         self.overlaps_previous = snapshot.overlaps_previous;
@@ -1881,6 +1900,7 @@ impl KinematicPhysics {
             active_projectile_indices: Vec::new(),
             obstacles: Vec::new(),
             active_obstacle_indices: Vec::new(),
+            pending_retired_collider_cache_vertices: 0,
             grid: SpatialGrid::new(area, cell_size)?,
             grid_contents: GridContents::Stale,
             ship_hulls_dirty: false,
@@ -2494,7 +2514,9 @@ impl KinematicPhysics {
         let position = self.active_obstacle_indices.binary_search(&index)
             .expect("active obstacle's slot is registered");
         self.active_obstacle_indices.remove(position);
-        self.obstacles[index].release_world_caches();
+        self.pending_retired_collider_cache_vertices = self
+            .pending_retired_collider_cache_vertices
+            .saturating_add(self.obstacles[index].release_world_caches());
         self.obstacles[index].active = false;
         if matches!(self.grid_contents,
             GridContents::Obstacles | GridContents::VisionObstacles) {
@@ -2538,7 +2560,9 @@ impl KinematicPhysics {
         let position = self.active_ship_indices.binary_search(&index)
             .expect("active ship's slot is registered");
         self.active_ship_indices.remove(position);
-        self.ships[index].release_world_caches();
+        self.pending_retired_collider_cache_vertices = self
+            .pending_retired_collider_cache_vertices
+            .saturating_add(self.ships[index].release_world_caches());
         self.ships[index].active = false;
         if self.grid_contents == GridContents::Ships {
             self.grid_contents = GridContents::Stale;
@@ -2573,7 +2597,9 @@ impl KinematicPhysics {
         let position = self.active_projectile_indices.binary_search(&index)
             .expect("active projectile slot must be registered");
         self.active_projectile_indices.remove(position);
-        self.projectiles[index].release_world_cache();
+        self.pending_retired_collider_cache_vertices = self
+            .pending_retired_collider_cache_vertices
+            .saturating_add(self.projectiles[index].release_world_cache());
         self.projectiles[index].active = false;
     }
 
@@ -2634,6 +2660,8 @@ impl KinematicPhysics {
             return Err(PhysicsError::InvalidStep);
         }
         self.counts = PhysicsStepCounts::default();
+        self.counts.retired_collider_cache_vertices_released =
+            std::mem::take(&mut self.pending_retired_collider_cache_vertices);
         self.counts.inactive_ship_slots_skipped =
             (self.ships.len() - self.active_ship_indices.len()) as u64;
         self.counts.inactive_obstacle_slots_skipped =
@@ -3006,6 +3034,8 @@ impl crate::simulation::GameRules<KinematicPhysics> for KinematicPhysicsRules {
             active_projectiles: world.state.active_projectile_indices().len() as u32,
             inactive_projectile_slots_skipped: counts.inactive_projectile_slots_skipped,
             integrated_bodies: counts.integrated_bodies,
+            retired_collider_cache_vertices_released:
+                counts.retired_collider_cache_vertices_released,
             broadphase_candidates: counts.broadphase_candidates,
             ship_grid_overflow_bodies: counts.ship_grid_overflow_bodies,
             obstacle_grid_overflow_bodies: counts.obstacle_grid_overflow_bodies,

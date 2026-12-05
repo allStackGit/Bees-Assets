@@ -18545,6 +18545,8 @@ fn run_battle(
             "capability_cooldown_owners_skipped":
                 status.simulation.capability_cooldown_owners_skipped,
             "inactive_ship_slots_skipped": status.simulation.inactive_ship_slots_skipped,
+            "retired_collider_cache_vertices_released":
+                status.simulation.retired_collider_cache_vertices_released,
             "inactive_projectile_slots_skipped":
                 status.simulation.inactive_projectile_slots_skipped,
             "inactive_ship_grid_slots_skipped":

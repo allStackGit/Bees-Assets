@@ -6658,6 +6658,8 @@ impl CombatWorld {
             automatic_weapon_shots: self.automatic_weapon_measurements.shots - automatic_before.shots,
             beam_target_restores: self.automatic_weapon_measurements.beam_target_restores - automatic_before.beam_target_restores,
             integrated_bodies: physics_counts.integrated_bodies,
+            retired_collider_cache_vertices_released:
+                physics_counts.retired_collider_cache_vertices_released,
             navigation_lookups_skipped,
             steering_lookups_skipped,
             game_velocity_preserved_steps,
