@@ -780,9 +780,52 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
             agent_ids=info.agent_ids,
         )
 
+    def poll_inference(self, *, wait=False, dispatch=True):
+        waves = getattr(self,"_bees_inference_waves",None)
+        if not waves:
+            return
+        client = self._bees_inference_client
+        for wave_id,index,output in client.poll_async(timeout=0.01 if wait else 0.0):
+            wave = waves.get(wave_id)
+            if (wave is None or not 0<=index<len(wave["cohorts"])
+                    or index in wave["received"]):
+                raise RuntimeError("Invalid collector inference wave response.")
+            wave["received"].add(index)
+            if dispatch:
+                wave["finish"](wave["cohorts"][index][0],output)
+            if len(wave["received"])==len(wave["cohorts"]):
+                if dispatch:
+                    wave["send"](force=True)
+                else:
+                    # Only unsent workers still belong to this wave. A
+                    # previously dispatched worker may already own a newer one.
+                    self._bees_inference_workers.difference_update(
+                        wave["workers"]-wave["sent"])
+                profiler = batched_queue_steps._bees_stage_profiler
+                if profiler is not None:
+                    profiler.observe("policy_inference_async_latency",
+                                     time.perf_counter()-wave["started"])
+                del waves[wave_id]
+
+    def finish_inference(self, *, dispatch=False):
+        while getattr(self,"_bees_inference_waves",None):
+            poll_inference(self,wait=True,dispatch=dispatch)
+
     def batched_queue_steps(self) -> None:
         profiler = batched_queue_steps._bees_stage_profiler
-        idle_workers = [worker for worker in self.env_workers if not worker.waiting]
+        allowed = getattr(self,"_bees_async_inference_allowed",None)
+        async_enabled = callable(allowed) and allowed()
+        if not async_enabled:
+            # At a control/resize boundary, do not issue any additional
+            # actions from the old wave. Existing Unity steps drain normally.
+            finish_inference(self,dispatch=False)
+        else:
+            poll_inference(self)
+            if len(getattr(self,"_bees_inference_waves",{}))>=2:
+                return
+        pending = getattr(self,"_bees_inference_workers",set())
+        idle_workers = [worker for worker in self.env_workers
+                        if not worker.waiting and worker.worker_id not in pending]
         if not idle_workers:
             return
 
@@ -818,6 +861,7 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
             if force and len(sent)+len(ready)!=len(idle_workers):
                 raise RuntimeError("Incomplete actions for a ready Unity worker.")
             sent.update(worker.worker_id for worker in ready)
+            pending.difference_update(worker.worker_id for worker in ready)
             with hierarchical_timer("BeesBatch.send"):
                 for worker in ready:
                     all_action_info = worker_actions[worker.worker_id]
@@ -900,6 +944,38 @@ def _install_batched_inference(cpu_inference: bool = False, stage_profiler=None)
                 profiler.observe("policy_inference_prepare",time.perf_counter()-prepare_started)
         streaming = bool(shared_clients)
         send_ready()
+        async_possible = (async_enabled and len(shared_clients)==1
+                          and len(shared_batches)==len(behavior_entries))
+        if async_possible:
+            client,cohorts = next(iter(shared_clients.items()))
+            async_possible = (callable(getattr(client,"submit_async",None))
+                              and len(cohorts)<=16)
+        if async_possible:
+            waves = getattr(self,"_bees_inference_waves",None)
+            if waves is None:
+                self._bees_inference_waves = waves = {}
+                self._bees_inference_workers = pending
+                self._bees_inference_client = client
+                self._bees_finish_inference = lambda: finish_inference(self,dispatch=False)
+            if client is not self._bees_inference_client:
+                raise RuntimeError("Collector inference owner changed without a session boundary.")
+            requests = [(key,steps,ids) for _,key,steps,ids in cohorts]
+            started = time.perf_counter()
+            wave_id = client.submit_async(requests)
+            workers = set(remaining)-sent
+            pending.update(workers)
+            waves[wave_id] = {"cohorts":cohorts,"received":set(),"finish":finish_shared,
+                              "send":send_ready,"workers":workers,"sent":sent,"started":started}
+            if profiler is not None:
+                profiler.observe("policy_inference_prepare",time.perf_counter()-started)
+                for _,_,steps,_ in cohorts:
+                    profiler.observe_inference_batch(len(steps))
+            return
+        if behavior_entries:
+            # Unsupported/mixed policy configurations retain the original
+            # synchronous path. Never interleave a control/sync reply with
+            # an async action response on the same connection.
+            finish_inference(self,dispatch=True)
         for client,cohorts in shared_clients.items():
             started = time.perf_counter()
             requests = [(key,steps,ids) for _,key,steps,ids in cohorts]
@@ -1062,6 +1138,9 @@ def _install_fast_env_manager(stage_profiler=None):
                 # by the elastic actor, never normal manager restart logic.
                 return False
             if step.cmd == EnvironmentCommand.ENV_EXITED:
+                finish = getattr(self,"_bees_finish_inference",None)
+                if finish is not None:
+                    finish()
                 reconcile = getattr(self, "_bees_before_worker_restart", None)
                 if reconcile is not None:
                     reconcile()
@@ -1078,13 +1157,23 @@ def _install_fast_env_manager(stage_profiler=None):
 
         while not worker_steps:
             wait_started = time.perf_counter() if profiler is not None else 0.0
+            inference_pending = bool(getattr(self,"_bees_inference_waves",None))
+            inference_only = inference_pending and not any(worker.waiting for worker in self.env_workers)
             try:
                 with hierarchical_timer("BeesEnv.wait_first_worker"):
-                    first_step = self.step_queue.get()
+                    # Keep progressing GPU replies even when every remaining
+                    # Unity worker is waiting for an action. A timed wait is
+                    # used only while a bounded asynchronous wave is active.
+                    first_step = (self.step_queue.get(timeout=0.001)
+                                  if inference_pending else self.step_queue.get())
+            except EmptyQueueException:
+                self._queue_steps()
+                continue
             finally:
                 if profiler is not None:
                     profiler.observe(
-                        "unity_wait_first", time.perf_counter() - wait_started
+                        "policy_inference" if inference_only else "unity_wait_first",
+                        time.perf_counter() - wait_started
                     )
             if accept_response(first_step):
                 continue
@@ -1093,7 +1182,8 @@ def _install_fast_env_manager(stage_profiler=None):
             # Optional bounded microbatch gathering. The adaptive actor
             # measures whether waiting for additional ready responses pays
             # for itself; inline/fixed jobs retain immediate draining.
-            gather_seconds=float(getattr(self,"_bees_ready_gather_seconds",0.0))
+            gather_seconds=(0.0 if getattr(self,"_bees_inference_waves",None)
+                            else float(getattr(self,"_bees_ready_gather_seconds",0.0)))
             gather_deadline=time.monotonic()+gather_seconds if gather_seconds>0 else 0.0
             with hierarchical_timer("BeesEnv.drain_ready_workers"):
                 while True:
