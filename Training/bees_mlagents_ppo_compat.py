@@ -13,6 +13,7 @@ import threading
 import time
 from bees_learner_stall_diagnostics import learner_stage
 from bees_poca_device_exchange import transfer_tensor, copy_tensor
+from bees_wan_transport import materialize_poca_trajectory
 from dataclasses import dataclass
 from typing import Callable, Optional
 
@@ -2778,76 +2779,12 @@ def _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers):
     )
 
 
-def _materialize_poca_trajectory(trajectory):
-    """Bulk-build the stock one-vector, feed-forward AgentBuffer.
-
-    Preserve every field, including next observations/actions and mask padding.
-    Custom trajectory conversions and other observation/memory contracts retain
-    their existing implementation.
-    """
-    import numpy as np
-    from mlagents.trainers.buffer import AgentBuffer, BufferKey
-    from mlagents.trainers.trajectory import GroupObsUtil, ObsUtil, Trajectory
-
-    convert = trajectory.to_agentbuffer
-    if getattr(convert, "__func__", None) is not Trajectory.to_agentbuffer:
-        return convert()
-    source = convert.__self__
-    steps = source.steps
-    if (not steps or len(source.next_obs) != 1
-            or any(len(step.obs) != 1 or step.memory is not None for step in steps)):
-        return convert()
-    buffer = AgentBuffer()
-    obs = [step.obs[0] for step in steps]
-    groups = [[status.obs[0] for status in step.group_status] for step in steps]
-    cont = [step.action.continuous for step in steps]
-    disc = [step.action.discrete for step in steps]
-    group_cont = [[status.action.continuous for status in step.group_status]
-                  for step in steps]
-    group_disc = [[status.action.discrete for status in step.group_status]
-                  for step in steps]
-    fields = (
-        (ObsUtil.get_name_at(0), obs),
-        (ObsUtil.get_name_at_next(0), obs[1:] + [source.next_obs[0]]),
-        (BufferKey.GROUP_CONTINUOUS_ACTION, group_cont),
-        (BufferKey.GROUP_DISCRETE_ACTION, group_disc),
-        (BufferKey.GROUPMATE_REWARDS,
-         [[status.reward for status in step.group_status] for step in steps]),
-        (BufferKey.GROUP_REWARD, [step.group_reward for step in steps]),
-        (BufferKey.GROUP_NEXT_CONT_ACTION, [list(row) for row in group_cont[1:]] + [list(group_cont[-1])]),
-        (BufferKey.GROUP_NEXT_DISC_ACTION, [list(row) for row in group_disc[1:]] + [list(group_disc[-1])]),
-        (GroupObsUtil.get_name_at(0), groups),
-        (GroupObsUtil.get_name_at_next(0), [list(row) for row in groups[1:]]
-         + [[observation[0] for observation in source.next_group_obs]]),
-        (BufferKey.MASKS, [1.0] * len(steps)),
-        (BufferKey.DONE, [step.done for step in steps]),
-        (BufferKey.GROUP_DONES, [[status.done for status in step.group_status] for step in steps]),
-        (BufferKey.CONTINUOUS_ACTION, cont),
-        (BufferKey.DISCRETE_ACTION, disc),
-        (BufferKey.NEXT_CONT_ACTION, cont[1:] + [np.zeros_like(cont[-1])]),
-        (BufferKey.NEXT_DISC_ACTION, disc[1:] + [np.zeros_like(disc[-1])]),
-        (BufferKey.CONTINUOUS_LOG_PROBS, [step.action_probs.continuous for step in steps]),
-        (BufferKey.DISCRETE_LOG_PROBS, [step.action_probs.discrete for step in steps]),
-        (BufferKey.ACTION_MASK, [
-            1 - np.concatenate(step.action_mask) if step.action_mask is not None
-            else np.ones(step.action.discrete.shape, dtype=np.float32)
-            for step in steps
-        ]),
-        (BufferKey.PREV_ACTION, [step.prev_action for step in steps]),
-        (BufferKey.ENVIRONMENT_REWARDS, [step.reward for step in steps]),
-    )
-    for key, rows in fields:
-        buffer[key].extend(rows)
-    buffer[BufferKey.ACTION_MASK].padding_value = 1
-    return buffer
-
-
 def _process_poca_trajectory_batch(trainer, trajectories):
     """Process multiple short feed-forward trajectories with shared critic passes."""
 
     prepare_started = time.perf_counter()
     with learner_stage("trajectory.to_agentbuffer"):
-        buffers = [_materialize_poca_trajectory(trajectory) for trajectory in trajectories]
+        buffers = [materialize_poca_trajectory(trajectory) for trajectory in trajectories]
     materialize_seconds = time.perf_counter() - prepare_started
     batch_started = time.perf_counter()
     _process_prepared_poca_trajectory_batch(trainer, trajectories, buffers)
@@ -9631,7 +9568,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 remaining -= removed
                 for trajectory in trajectories:
                     queried = True
-                    buffer = _materialize_poca_trajectory(trajectory)
+                    buffer = materialize_poca_trajectory(trajectory)
                     if getattr(trainer.optimizer, "_bees_factorized_poca", False):
                         _compact_factorized_poca_buffer_group_observations(buffer)
                     else:
