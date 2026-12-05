@@ -2326,6 +2326,7 @@ fn validate_native_user_data_contents(contents: &str) -> io::Result<()> {
 /// so an incomplete or foreign DataFile cannot seed a native career.
 fn extract_unity_campaign_checkpoint(
     bytes: &[u8], output: &Path,
+    campaign_catalog: Option<&Path>, challenge_catalog: Option<&Path>,
 ) -> Result<usize, Box<dyn Error>> {
     const FILES: [&str; 7] = [
         "user_progress",
@@ -2360,6 +2361,41 @@ fn extract_unity_campaign_checkpoint(
         }
         UnityLibraryProgress::import(&output.join("user_progress"), output)
             .map_err(|error| contextual("import native library progress from campaign checkpoint", error))?;
+        #[cfg(feature = "client")]
+        unity_freeplay::OwnedFreeplayFleet::import(unity_freeplay::FleetFiles {
+            fleet: &output.join("fleet_data"),
+            squads: &output.join("saved_squads_data"),
+        }, output)?;
+        for (path, expected_mode) in [
+            (campaign_catalog, battle_catalog::UnityCareerMode::Campaign),
+            (challenge_catalog, battle_catalog::UnityCareerMode::Challenge),
+        ] {
+            let Some(path) = path else { continue };
+            let catalog_path = path.canonicalize()?;
+            let catalog: battle_catalog::BattleCatalog = serde_json::from_slice(&fs::read(&catalog_path)?)?;
+            catalog.validate()?;
+            if catalog.unity_career_mode(2) != Some(expected_mode) {
+                return Err(invalid("campaign checkpoint catalog does not match the requested original career mode").into());
+            }
+            let campaign_id = catalog.campaign_id.as_deref()
+                .ok_or_else(|| invalid("original career catalog has no campaign identity"))?;
+            let kind = if expected_mode == battle_catalog::UnityCareerMode::Challenge {
+                "challenge"
+            } else {
+                "campaign"
+            };
+            let career_output = career_saves::library_base(output, kind, campaign_id);
+            let (fleet_name, squads_name) = if expected_mode == battle_catalog::UnityCareerMode::Challenge {
+                ("challenge_fleet_data", "challenge_saved_squads_data")
+            } else {
+                ("campaign_fleet_data", "campaign_saved_squads_data")
+            };
+            run_import_unity_fleet_history(
+                &catalog_path, &career_output, 2,
+                &output.join(fleet_name), &output.join(squads_name),
+                Some(&output.join("user_progress")), None, false,
+            )?;
+        }
         Ok(())
     })();
     if result.is_err() {
@@ -2370,9 +2406,12 @@ fn extract_unity_campaign_checkpoint(
 
 fn run_extract_unity_campaign_checkpoint(
     source: &Path, output: &Path,
+    campaign_catalog: Option<&Path>, challenge_catalog: Option<&Path>,
 ) -> Result<(), Box<dyn Error>> {
     let bytes = unity_library_progress::read_json_bytes(source, 8 * 1024 * 1024)?;
-    let extracted_bytes = extract_unity_campaign_checkpoint(&bytes, output)?;
+    let extracted_bytes = extract_unity_campaign_checkpoint(
+        &bytes, output, campaign_catalog, challenge_catalog,
+    )?;
     println!("{}", json!({
         "kind": "native_unity_campaign_checkpoint_extracted",
         "output_dir": output.display().to_string(),
@@ -2394,6 +2433,7 @@ fn run_hivemind_user_data(
     endpoint: String, user_id: u64, data_file: String,
     checkpoint: &Path, operation: NativeUserDataOperation,
     auth_ticket: Option<String>, allow_insecure_loopback: bool,
+    campaign_catalog: Option<&Path>, challenge_catalog: Option<&Path>,
 ) -> Result<(), Box<dyn Error>> {
     if matches!(&operation, NativeUserDataOperation::GetCampaignCheckpoint(_)) &&
         data_file != "__campaign_checkpoint__"
@@ -2497,7 +2537,9 @@ fn run_hivemind_user_data(
                 return Err(invalid("HiveMind user-data response does not match the requested account file").into());
             }
             validate_native_user_data_contents(contents)?;
-            extract_unity_campaign_checkpoint(contents.as_bytes(), &output)?
+            extract_unity_campaign_checkpoint(
+                contents.as_bytes(), &output, campaign_catalog, challenge_catalog,
+            )?
         }
         NativeUserDataOperation::Store(_) => {
             if response.status != Some(200) {
@@ -2523,8 +2565,8 @@ fn run_hivemind_user_data(
 const USAGE: &str = "Usage: bees [play|run|serve] <run.json> [--output-dir <new-dir>] [--capture <frame.ppm>]
        bees hivemind-reconcile <connection-checkpoint.json> --list
        bees hivemind-reconcile <connection-checkpoint.json> --review <review.json>
-       bees hivemind-user-data <endpoint> <user-id|steam> <DataFile> (--get <new-file> | --get-campaign-checkpoint <new-private-dir> | --store <source-file>) --checkpoint <connection.json> [--auth-ticket-env <name>] [--allow-insecure-loopback]
-       bees extract-unity-campaign-checkpoint <__campaign_checkpoint__> --output-dir <new-private-dir>
+       bees hivemind-user-data <endpoint> <user-id|steam> <DataFile> (--get <new-file> | --get-campaign-checkpoint <new-private-dir> | --store <source-file>) --checkpoint <connection.json> [--campaign-catalog <catalog.json>] [--challenge-catalog <catalog.json>] [--auth-ticket-env <name>] [--allow-insecure-loopback]
+       bees extract-unity-campaign-checkpoint <__campaign_checkpoint__> --output-dir <new-private-dir> [--campaign-catalog <catalog.json>] [--challenge-catalog <catalog.json>]
        bees menu <catalog.json> --output-dir <battle-runs>
        bees library <library.json> --output-dir <player-save-root>
        bees connect <host:port> --token-file <private-file> --side <1|2> [--spectate]
@@ -3208,6 +3250,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         let mut operation = None;
         let mut checkpoint = None;
         let mut auth_ticket_env = None;
+        let mut campaign_catalog = None;
+        let mut challenge_catalog = None;
         let mut allow_insecure_loopback = false;
         while let Some(flag) = args.next() {
             match flag.to_str() {
@@ -3225,6 +3269,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     ))),
                 Some("--checkpoint") if checkpoint.is_none() =>
                     checkpoint = Some(PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?)),
+                Some("--campaign-catalog") if campaign_catalog.is_none() =>
+                    campaign_catalog = Some(PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?)),
+                Some("--challenge-catalog") if challenge_catalog.is_none() =>
+                    challenge_catalog = Some(PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?)),
                 Some("--auth-ticket-env") if auth_ticket_env.is_none() =>
                     auth_ticket_env = Some(args.next().and_then(|value| value.into_string().ok())
                         .ok_or_else(|| invalid(USAGE))?),
@@ -3235,6 +3283,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         }
         let operation = operation.ok_or_else(|| invalid(USAGE))?;
         let checkpoint = checkpoint.ok_or_else(|| invalid(USAGE))?;
+        if (campaign_catalog.is_some() || challenge_catalog.is_some()) &&
+            !matches!(&operation, NativeUserDataOperation::GetCampaignCheckpoint(_))
+        {
+            return Err(invalid("career catalogs require --get-campaign-checkpoint").into());
+        }
         let (user_id, auth_ticket) = if user_identity == "steam" {
             if auth_ticket_env.is_some() {
                 return Err(invalid("Steam identity cannot be combined with --auth-ticket-env").into());
@@ -3259,6 +3312,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         return run_hivemind_user_data(
             endpoint, user_id, data_file, &checkpoint, operation,
             auth_ticket, allow_insecure_loopback,
+            campaign_catalog.as_deref(), challenge_catalog.as_deref(),
         );
     }
     if first == "extract-unity-campaign-checkpoint" {
@@ -3267,8 +3321,20 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             return Err(invalid(USAGE).into());
         }
         let output = PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?);
-        if args.next().is_some() { return Err(invalid(USAGE).into()); }
-        return run_extract_unity_campaign_checkpoint(&source, &output);
+        let mut campaign_catalog = None;
+        let mut challenge_catalog = None;
+        while let Some(flag) = args.next() {
+            match flag.to_str() {
+                Some("--campaign-catalog") if campaign_catalog.is_none() =>
+                    campaign_catalog = Some(PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?)),
+                Some("--challenge-catalog") if challenge_catalog.is_none() =>
+                    challenge_catalog = Some(PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?)),
+                _ => return Err(invalid(USAGE).into()),
+            }
+        }
+        return run_extract_unity_campaign_checkpoint(
+            &source, &output, campaign_catalog.as_deref(), challenge_catalog.as_deref(),
+        );
     }
     #[cfg(feature = "client")]
     if first == "import-unity-controls" {
