@@ -24,8 +24,10 @@ RUN python -m pip install --no-cache-dir --upgrade pip 'setuptools<81' wheel \
 RUN set -e; mkdir -p /tmp/mlagents-wheels/original /tmp/mlagents-wheels/unpacked /tmp/mlagents-wheels/compatible \
     && python -m pip download --ignore-requires-python --no-deps --only-binary=:all: \
         --dest /tmp/mlagents-wheels/original 'mlagents==1.1.0' 'mlagents-envs==1.1.0' \
-    && python -m pip wheel --ignore-requires-python --no-deps --no-build-isolation \
-        --wheel-dir /tmp/mlagents-wheels/original 'pettingzoo==1.15.0' \
+    && python -c 'import hashlib, json, pathlib, urllib.request; data=json.load(urllib.request.urlopen("https://pypi.org/pypi/PettingZoo/1.15.0/json", timeout=60)); source=next(f for f in data["urls"] if f["filename"]=="PettingZoo-1.15.0.tar.gz"); payload=urllib.request.urlopen(source["url"], timeout=60).read(); assert hashlib.sha256(payload).hexdigest()=="cded4074aa94bad9733d5c55c73ed27e50c6bfd525e07f0e6f7c4d0a379bb249"; pathlib.Path("/tmp/mlagents-wheels/PettingZoo-1.15.0.tar.gz").write_bytes(payload)' \
+    && mkdir /tmp/mlagents-wheels/pettingzoo-source \
+    && tar -xzf /tmp/mlagents-wheels/PettingZoo-1.15.0.tar.gz --strip-components=1 -C /tmp/mlagents-wheels/pettingzoo-source \
+    && (cd /tmp/mlagents-wheels/pettingzoo-source && python setup.py bdist_wheel --dist-dir /tmp/mlagents-wheels/original) \
     && for whl in /tmp/mlagents-wheels/original/*.whl; do \
         python -m wheel unpack "$whl" -d /tmp/mlagents-wheels/unpacked; \
     done \
