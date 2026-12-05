@@ -9518,10 +9518,13 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         return original_poca_append_update_buffer(trainer, trajectory_buffer)
 
     def compact_poca_append_update_buffer(self, trajectory_buffer):
-        # Stock bookkeeping remains authoritative. Only attach a compact
-        # sidecar when sequence-1 append preserves every original row.
+        # Stock bookkeeping remains authoritative. Transfer observation
+        # ownership to lossless compact storage only after value/return
+        # evaluation and an exact sequence-one append.
         from mlagents.trainers.trajectory import ObsUtil, GroupObsUtil
-        from bees_poca_compact_observations import PreparedObservationChunks
+        from bees_poca_compact_observations import (
+            PreparedObservationChunks, replace_completed_observation_rows,
+        )
 
         if getattr(self.optimizer, "_bees_factorized_poca", False):
             _compact_factorized_poca_buffer_group_observations(trajectory_buffer)
@@ -9563,6 +9566,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
         if valid:
             try:
                 chunks.append(part)
+                replace_completed_observation_rows(target, trajectory_buffer, before, part)
             except (MemoryError,RuntimeError):
                 valid = False
         target._bees_observation_chunks = chunks if valid else None
@@ -10095,6 +10099,12 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                 self.optimizer,
                 update_buffer,
             )
+        if tensor_cache is None:
+            # The legacy optimizer expects actual vendor ndarray fields.
+            # The packed and ragged cache paths can reconstruct bounded rows
+            # from compact references without restoring a second full buffer.
+            from bees_poca_compact_observations import restore_completed_observation_rows
+            restore_completed_observation_rows(update_buffer)
         if factorized_poca and tensor_cache is None:
             raise RuntimeError(
                 "Bees factorized POCA requires the cached feed-forward "
