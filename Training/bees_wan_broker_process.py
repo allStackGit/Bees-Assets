@@ -199,6 +199,27 @@ class _SharedMemoryWanBroker(ElasticWanBroker):
                 incoming.not_empty.wait_for(
                     lambda: bool(incoming.queue), timeout=min(1.0, wait_seconds),
                 )
+                if self.threaded_mode and self.max_policy_lag > 0 and incoming.queue:
+                    # Amortize the shared-memory allocation, manager RPC,
+                    # decode and handoff validation across a useful cohort.
+                    # Flush immediately under queue/byte pressure; otherwise
+                    # allow at most 50 ms after the first available batch.
+                    deadline = time.monotonic() + min(0.05, wait_seconds)
+                    batch_target = max(1, min(int(maximum), incoming.maxsize, 16))
+                    while True:
+                        pending = len(incoming.queue)
+                        if pending >= batch_target:
+                            break
+                        experiences = sum(int(batch.get("step_count", 0))
+                                          for batch in incoming.queue)
+                        volume = sum(int(batch.get("estimated_bytes", 1024))
+                                     for batch in incoming.queue)
+                        if experiences >= 512 or volume >= 16 * 1024**2:
+                            break
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        incoming.not_empty.wait(remaining)
         return self._export_to_shared_memory(self.drain_current_batches(maximum))
 
     def next_to_shared_memory(self, timeout_seconds: float):
