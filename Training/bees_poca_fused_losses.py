@@ -482,10 +482,12 @@ def mixed_continuous_stats(distribution, actions, activity, entropy_activity, ep
                distribution.communication.mean, distribution.communication.std,
                actions, activity, entropy_activity)
     widths = (2, 2, 5, 5, 4, 4, 11, 11, 11)
+    inference = torch.is_inference_mode_enabled()
     if (triton is None or actions.device.type != "cuda"
-            or not torch.is_grad_enabled() or torch.onnx.is_in_onnx_export()
+            or (not inference and not torch.is_grad_enabled())
+            or torch.onnx.is_in_onnx_export()
             or actions.ndim != 2 or actions.shape[0] == 0
-            or not any(t.requires_grad for t in tensors[:6])
+            or (not inference and not any(t.requires_grad for t in tensors[:6]))
             or actions.requires_grad or activity.requires_grad
             or any(t.device != actions.device or t.dtype != torch.float32
                    or t.shape != (actions.shape[0], width) or t.stride(1) != 1
@@ -552,11 +554,16 @@ def paired_value_losses(values, baselines, old_values, old_baselines, returns,
 
 def categorical_stats(fire, special, epsilon):
     """All branch logs and entropies, without concatenating probability inputs."""
-    if (not _eligible(fire, (fire, special))
+    inference = (torch.is_inference_mode_enabled() and triton is not None
+                 and fire.device.type == "cuda" and fire.dtype == torch.float32
+                 and fire.numel() > 0 and not torch.onnx.is_in_onnx_export()
+                 and all(t.device == fire.device and t.is_contiguous()
+                         for t in (fire,special)))
+    if (not (_eligible(fire, (fire, special)) or inference)
             or fire.ndim != 3 or fire.shape[1] not in (5, 10) or fire.shape[2] != 2
             or special.shape != (fire.shape[0], 5)
             or special.dtype != torch.float32
-            or not (fire.requires_grad or special.requires_grad)):
+            or (not inference and not (fire.requires_grad or special.requires_grad))):
         return None
     result = _CategoricalStats.apply(fire, special, float(epsilon))
     record_kernel_dispatch("fused_categorical", fire.device)
