@@ -166,7 +166,7 @@ enum UnityInput {
 impl UnityInput {
     fn source_code(self) -> u16 {
         match self {
-            Self::Key(_) => (0..=308).find(|&code| unity_key(code) == Some(self))
+            Self::Key(_) => (0..=319).find(|&code| unity_key(code) == Some(self))
                 .expect("supported Unity key must have a source key code"),
             Self::Mouse(MouseButton::Left) => 323,
             Self::Mouse(MouseButton::Right) => 324,
