@@ -1177,14 +1177,16 @@ def _install_fast_env_manager(stage_profiler=None):
                     else:
                         first_step = self.step_queue.get()
             except EmptyQueueException:
-                self._queue_steps()
-                continue
+                first_step = None
             finally:
                 if profiler is not None:
                     profiler.observe(
                         "policy_inference" if inference_only else "unity_wait_first",
                         time.perf_counter() - wait_started
                     )
+            if first_step is None:
+                self._queue_steps()
+                continue
             if accept_response(first_step):
                 continue
 
