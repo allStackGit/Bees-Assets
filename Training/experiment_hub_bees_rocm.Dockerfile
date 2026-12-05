@@ -7,10 +7,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libglib2.0-0 libgl1 libvulkan1 libx11-6 libxext6 libxrandr2 libxcursor1 \
     libxi6 libxinerama1 libxrender1 libasound2 libnss3 libfontconfig1 libdbus-1-3 \
     libudev1 && rm -rf /var/lib/apt/lists/*
+ARG BEES_TORCH_INDEX=https://download.pytorch.org/whl/rocm6.4
+ARG BEES_TORCH_VERSION=2.8.0+rocm6.4
 RUN python3.10 -m venv /opt/bees-venv \
     && /opt/bees-venv/bin/python -m pip install --no-cache-dir --upgrade pip 'setuptools<82' \
     && /opt/bees-venv/bin/python -m pip install --no-cache-dir \
-        --index-url https://download.pytorch.org/whl/rocm6.4 'torch==2.8.0+rocm6.4' \
+        --index-url "$BEES_TORCH_INDEX" "torch==$BEES_TORCH_VERSION" \
     && /opt/bees-venv/bin/python -m pip install --no-cache-dir \
         'numpy==1.23.5' 'mlagents==1.1.0' 'mlagents-envs==1.1.0' \
         'onnxruntime==1.19.2' tensorboard psutil 'setuptools<82' \
