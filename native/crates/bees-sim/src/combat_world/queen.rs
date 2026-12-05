@@ -218,9 +218,9 @@ impl QueenRuntime {
             return None;
         }
         let mut waves = saved.waves.clone();
-        if saved.schema_version == 2 {
+        if saved.schema_version == 2 && !waves.is_empty() {
             let first_sequence = saved.next_sequence
-                .checked_sub(waves.len() as u64)?.checked_add(1)?;
+                .checked_sub((waves.len() - 1) as u64)?;
             for (index, wave) in waves.iter_mut().enumerate() {
                 wave.sequence = first_sequence.checked_add(index as u64)?;
             }
