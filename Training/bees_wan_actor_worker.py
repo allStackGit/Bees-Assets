@@ -567,7 +567,13 @@ class LocalInferenceClient:
         if (isinstance(result, tuple) and len(result) == 4
                 and type(result[0]) is int and type(result[1]) is int):
             pending = self._shared_waves.get(result[0])
-            if pending is not None:
+            # The primary may receive a socket-only retry of a cohort
+            # refused by the overflow owner while its original shared
+            # cohorts for the same wave are still outstanding. Only replies
+            # belonging to the shared submission release its slot.
+            # LocalInferencePool independently validates every cohort's
+            # exact wave, index and owner before accepting its actions.
+            if pending is not None and result[1] in pending[1]:
                 pending[1].remove(result[1])
                 if not pending[1]:
                     del self._shared_waves[result[0]]
