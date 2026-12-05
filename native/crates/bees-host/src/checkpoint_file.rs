@@ -354,7 +354,6 @@ pub fn persist_new_bytes(path:&Path,bytes:&[u8])
     persist_new_bytes_with_permissions(path, bytes, false)
 }
 
-#[cfg(feature = "client")]
 pub fn persist_new_private_bytes(path: &Path, bytes: &[u8]) -> Result<(), CheckpointFileError> {
     persist_new_bytes_with_permissions(path, bytes, true)
 }

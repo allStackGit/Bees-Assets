@@ -8,7 +8,7 @@ use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, atomic::{AtomicI64, Ordering}};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bees_gameplay::inference::{NativePolicyInference, NativePolicyRoute};
 use bees_gameplay::group_rewards::{team_id_for_side, NativeGroupRewardDelivery};
@@ -17,9 +17,11 @@ use bees_gameplay::squads::SquadRosterError;
 use bees_hivemind::session::SquadLifetime;
 use bees_host::durable_connection::DurableHiveMindConnection;
 use bees_host::socket_worker::{NativeSocketWorker, NativeSocketWorkerError};
-use bees_host::socket::{HiveMindSocketError, SetupKind, SetupLevelIdentity};
+use bees_host::socket::{HiveMindSocketError, HiveMindSocketEvent, SetupKind, SetupLevelIdentity};
 use bees_host::runtime::{HostNetworkError, NativeHostRuntime, NativeHostSocketEvent};
-use bees_host::checkpoint_file::{NativeHostCheckpointFile, persist_new_json};
+use bees_host::checkpoint_file::{
+    NativeHostCheckpointFile, persist_new_json, persist_new_private_bytes,
+};
 use bees_host::source_command_scheduler::{NativeSourceCommandScheduler, NativeSourceCommandSchedulerCheckpoint};
 use bees_host::policy_only_metadata::NativePolicyOnlyMetadata;
 use bees_host::fleet_inventory::{
@@ -2303,9 +2305,128 @@ fn apply_remote_side_input(
     result
 }
 
+enum NativeUserDataOperation {
+    Get(PathBuf),
+    Store(PathBuf),
+}
+
+/// Native one-file account access uses the same durable Hash allocator and
+/// authenticated socket as gameplay. Downloads are create-only private files,
+/// so an existing local save can never be silently overwritten by a remote row.
+fn run_hivemind_user_data(
+    endpoint: String, user_id: u64, data_file: String,
+    checkpoint: &Path, operation: NativeUserDataOperation,
+    auth_ticket: Option<String>, allow_insecure_loopback: bool,
+) -> Result<(), Box<dyn Error>> {
+    let store_contents = match &operation {
+        NativeUserDataOperation::Store(path) => {
+            let metadata = fs::symlink_metadata(path)?;
+            if !metadata.file_type().is_file() || metadata.len() > 6 * 1024 * 1024 {
+                return Err(invalid("user-data input must be a bounded regular file").into());
+            }
+            let mut bytes = Vec::new();
+            fs::File::open(path)?.take(6 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+            if bytes.len() > 6 * 1024 * 1024 {
+                return Err(invalid("user-data input exceeded the 6 MiB limit").into());
+            }
+            let contents = String::from_utf8(bytes)
+                .map_err(|_| invalid("user-data input must be UTF-8"))?;
+            let json = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
+            serde_json::from_str::<Value>(json)
+                .map_err(|error| invalid(format!("user-data input must contain valid JSON: {error}")))?;
+            Some(contents)
+        }
+        NativeUserDataOperation::Get(_) => None,
+    };
+
+    let mut connection = DurableHiveMindConnection::open(checkpoint)?;
+    let mut worker = NativeSocketWorker::start(endpoint, allow_insecure_loopback)
+        .map_err(|error| contextual("HiveMind user-data socket", format!("{error:?}")))?;
+    let store_bytes = store_contents.as_ref().map_or(0, String::len);
+    let request_hash = match (&operation, store_contents) {
+        (NativeUserDataOperation::Get(_), None) => worker.get_user_data(
+            &mut connection, user_id, &data_file, auth_ticket.as_deref(),
+        ),
+        (NativeUserDataOperation::Store(_), Some(contents)) => worker.store_user_data(
+            &mut connection, user_id, &data_file, contents, auth_ticket.as_deref(),
+        ),
+        _ => return Err(invalid("invalid native user-data operation").into()),
+    }.map_err(|error| contextual("queue HiveMind user-data request", format!("{error:?}")))?;
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let response = loop {
+        if let Some(event) = worker.poll_event()
+            .map_err(|error| contextual("HiveMind user-data response", format!("{error:?}")))?
+        {
+            let HiveMindSocketEvent::ServerFrame {
+                request_hash: response_hash, message_type, frame,
+            } = event else {
+                return Err(invalid("unexpected HiveMind setup response to user-data request").into());
+            };
+            if response_hash != request_hash {
+                return Err(invalid("HiveMind returned a different user-data request hash").into());
+            }
+            let response = bees_hivemind::wire::decode_user_data_response_frame(
+                &frame, request_hash,
+            ).map_err(|error| contextual("decode HiveMind user-data response", format!("{error:?}")))?;
+            if response.message_type != message_type {
+                return Err(invalid("HiveMind user-data response type changed during decoding").into());
+            }
+            break response;
+        }
+        if worker.closed() {
+            return Err(invalid("HiveMind user-data socket closed before its response").into());
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(ErrorKind::TimedOut,
+                "HiveMind user-data request timed out after 30 seconds").into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    let expected_user_id = user_id.to_string();
+    let transferred_bytes = match operation {
+        NativeUserDataOperation::Get(path) => {
+            if let Some(status) = response.status.filter(|&status| status != 200) {
+                return Err(invalid(format!("HiveMind rejected user-data read with status {status}")).into());
+            }
+            let Some(contents) = response.contents.as_deref() else {
+                return Err(io::Error::new(ErrorKind::NotFound,
+                    "HiveMind has no stored contents for this DataFile").into());
+            };
+            if response.filename.as_deref() != Some(data_file.as_str()) ||
+                response.user_id.as_deref() != Some(expected_user_id.as_str())
+            {
+                return Err(invalid("HiveMind user-data response does not match the requested account file").into());
+            }
+            persist_new_private_bytes(&path, contents.as_bytes())?;
+            contents.len()
+        }
+        NativeUserDataOperation::Store(_) => {
+            if response.status != Some(200) {
+                return Err(invalid(format!("HiveMind rejected user-data write with status {:?}",
+                    response.status)).into());
+            }
+            store_bytes
+        }
+    };
+    println!("{}", json!({
+        "kind": "native_hivemind_user_data",
+        "operation": if response.message_type == bees_hivemind::protocol::GET_USER_DATA_TYPE { "get" } else { "store" },
+        "user_id": user_id,
+        "data_file": data_file,
+        "request_hash": request_hash,
+        "status": response.status,
+        "transferred_bytes": transferred_bytes,
+        "socket_measurements": worker.measurements(),
+    }));
+    Ok(())
+}
+
 const USAGE: &str = "Usage: bees [play|run|serve] <run.json> [--output-dir <new-dir>] [--capture <frame.ppm>]
        bees hivemind-reconcile <connection-checkpoint.json> --list
        bees hivemind-reconcile <connection-checkpoint.json> --review <review.json>
+       bees hivemind-user-data <endpoint> <user-id> <DataFile> (--get <new-file> | --store <source-file>) --checkpoint <connection.json> [--auth-ticket-env <name>] [--allow-insecure-loopback]
        bees menu <catalog.json> --output-dir <battle-runs>
        bees library <library.json> --output-dir <player-save-root>
        bees connect <host:port> --token-file <private-file> --side <1|2> [--spectate]
@@ -2978,6 +3099,47 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     if first == "--help" || first == "-h" {
         println!("{USAGE}");
         return Ok(());
+    }
+    if first == "hivemind-user-data" {
+        let endpoint = args.next().and_then(|value| value.into_string().ok())
+            .ok_or_else(|| invalid(USAGE))?;
+        let user_id = args.next().and_then(|value| value.to_str().and_then(|text|
+            text.parse::<u64>().ok())).ok_or_else(|| invalid(USAGE))?;
+        let data_file = args.next().and_then(|value| value.into_string().ok())
+            .ok_or_else(|| invalid(USAGE))?;
+        let mut operation = None;
+        let mut checkpoint = None;
+        let mut auth_ticket_env = None;
+        let mut allow_insecure_loopback = false;
+        while let Some(flag) = args.next() {
+            match flag.to_str() {
+                Some("--get") if operation.is_none() =>
+                    operation = Some(NativeUserDataOperation::Get(PathBuf::from(
+                        args.next().ok_or_else(|| invalid(USAGE))?,
+                    ))),
+                Some("--store") if operation.is_none() =>
+                    operation = Some(NativeUserDataOperation::Store(PathBuf::from(
+                        args.next().ok_or_else(|| invalid(USAGE))?,
+                    ))),
+                Some("--checkpoint") if checkpoint.is_none() =>
+                    checkpoint = Some(PathBuf::from(args.next().ok_or_else(|| invalid(USAGE))?)),
+                Some("--auth-ticket-env") if auth_ticket_env.is_none() =>
+                    auth_ticket_env = Some(args.next().and_then(|value| value.into_string().ok())
+                        .ok_or_else(|| invalid(USAGE))?),
+                Some("--allow-insecure-loopback") if !allow_insecure_loopback =>
+                    allow_insecure_loopback = true,
+                _ => return Err(invalid(USAGE).into()),
+            }
+        }
+        let operation = operation.ok_or_else(|| invalid(USAGE))?;
+        let checkpoint = checkpoint.ok_or_else(|| invalid(USAGE))?;
+        let auth_ticket = auth_ticket_env.map(|name| env::var(&name)
+            .map_err(|error| contextual("HiveMind authentication ticket environment variable", error)))
+            .transpose()?;
+        return run_hivemind_user_data(
+            endpoint, user_id, data_file, &checkpoint, operation,
+            auth_ticket, allow_insecure_loopback,
+        );
     }
     #[cfg(feature = "client")]
     if first == "import-unity-controls" {
