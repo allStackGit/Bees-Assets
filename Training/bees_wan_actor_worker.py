@@ -859,6 +859,13 @@ def run_local_inference_owner(directory: Path) -> int:
     total_model_reuses = 0
     total_snapshot_fetch_seconds = 0.0
     total_inference_seconds = 0.0
+    # IPC threads and the GPU execution thread have different ownership.
+    # Thread CPU clocks exclude socket blocking and GPU synchronization.
+    stage_lock=threading.Lock()
+    stage_totals=collections.Counter()
+    def add_stage(**values):
+        with stage_lock:
+            stage_totals.update(values)
     recent_forward_seconds = 0.004
     metrics_path = os.environ.get("BEES_LOCAL_INFERENCE_METRICS_PATH")
     metrics_job = os.environ.get("BEES_HUB_WAN_JOB_ID")
@@ -901,7 +908,14 @@ def run_local_inference_owner(directory: Path) -> int:
                     reply = replies.get()
                     if reply is None:
                         return
-                    connection.send_bytes(pickle.dumps(reply,protocol=5))
+                    start=time.thread_time()
+                    payload=pickle.dumps(reply,protocol=5)
+                    encode=time.thread_time()-start
+                    wall=time.perf_counter()
+                    connection.send_bytes(payload)
+                    add_stage(reply_encode_cpu_seconds=encode,
+                              reply_send_wall_seconds=time.perf_counter()-wall,
+                              reply_wire_bytes=len(payload),reply_messages=1)
             except (EOFError,OSError):
                 connection.close()
         writer = threading.Thread(target=send_replies,daemon=True,
@@ -909,7 +923,11 @@ def run_local_inference_owner(directory: Path) -> int:
         writer.start()
         try:
             while True:
-                message = pickle.loads(connection.recv_bytes(wan.MAX_DECOMPRESSED_PAYLOAD_BYTES))
+                payload=connection.recv_bytes(wan.MAX_DECOMPRESSED_PAYLOAD_BYTES)
+                start=time.thread_time()
+                message=pickle.loads(payload)
+                add_stage(request_decode_cpu_seconds=time.thread_time()-start,
+                          request_wire_bytes=len(payload),request_messages=1)
                 if message[0] == "infer-async":
                     _,wave_id,cohorts = message
                     if (type(wave_id) is not int or not isinstance(cohorts,tuple)
@@ -1053,8 +1071,10 @@ def run_local_inference_owner(directory: Path) -> int:
             if not 0 <= free <= total or total <= 0:
                 raise RuntimeError("Invalid remote inference GPU memory sample.")
             gpu_capacity["gpu_memory_used_fraction"] = (total-free)/total
+        with stage_lock:
+            stages=dict(stage_totals)
         return {
-            **gpu_capacity,
+            **gpu_capacity,**stages,
             "schema_version": 1, "job_id": metrics_job, "sampled_monotonic": now,
             "batches": total_batches, "requests": total_requests, "agents": total_agents,
             "forward_seconds": total_inference_seconds, "policy_loads": total_loads,
@@ -1366,8 +1386,11 @@ def run_local_inference_owner(directory: Path) -> int:
                     for key,group in wave:
                         try:
                             policy = policies[key]
+                            stage_cpu=time.thread_time()
                             combined = _merge_local_decisions(group,policy.behavior_spec.action_spec)
                             ids = [agent for _,local_ids,_ in group for agent in local_ids]
+                            add_stage(merge_cpu_seconds=time.thread_time()-stage_cpu)
+                            stage_cpu=time.thread_time()
                             with torch.inference_mode():
                                 if getattr(policy,"bees_batch_inference_safe",False):
                                     info = policy.get_action(combined,0)
@@ -1379,6 +1402,7 @@ def run_local_inference_owner(directory: Path) -> int:
                                             policy,combined,ids,graph_cache,defer=True)
                                 else:
                                     output = _evaluate_structured_inference(policy,combined,ids)
+                            add_stage(prepare_forward_cpu_seconds=time.thread_time()-stage_cpu)
                             pending_outputs.append((group,len(combined),output))
                         except torch.cuda.OutOfMemoryError as exc:
                             failed_launch = True
@@ -1394,7 +1418,10 @@ def run_local_inference_owner(directory: Path) -> int:
                     for group,count,output in pending_outputs:
                         try:
                             if callable(output):
+                                stage_wall,stage_cpu=time.perf_counter(),time.thread_time()
                                 output = output()
+                                add_stage(output_wait_wall_seconds=time.perf_counter()-stage_wall,
+                                          output_wait_cpu_seconds=time.thread_time()-stage_cpu)
                             completed_batches += 1
                             batches += 1
                             total_batches += 1
@@ -1402,6 +1429,7 @@ def run_local_inference_owner(directory: Path) -> int:
                             total_requests += len(group)
                             agents += count
                             total_agents += count
+                            stage_cpu=time.thread_time()
                             offset = 0
                             replies = []
                             for steps,_,result in group:
@@ -1411,6 +1439,7 @@ def run_local_inference_owner(directory: Path) -> int:
                                 offset = end
                             for result,reply in replies:
                                 respond(result,reply)
+                            add_stage(reply_split_cpu_seconds=time.thread_time()-stage_cpu)
                         except Exception as exc:
                             failed_launch = True
                             for _,_,result in group:
@@ -2410,6 +2439,43 @@ def _expand_hybrid_behavior_specs(specs, ratio):
     return {name: specs.get(name, spec) for name in sorted(expected)}
 
 
+def _profile_environment_factory(factory):
+    """Measure Python communicator work separately from waiting for Unity."""
+    directory=os.environ.get("BEES_RL_PROFILE_DIR")
+    if not directory:
+        return factory
+    def create(worker_id, side_channels):
+        env=factory(worker_id,side_channels)
+        path=Path(directory)/f"communicator-{os.getpid()}.json"
+        counters={name+"_"+suffix:0 for name in ("step","get_steps")
+                  for suffix in ("wall_seconds","cpu_seconds","calls")}
+        next_write=time.monotonic()+15
+        def instrument(name,original):
+            def call(*args,**kwargs):
+                nonlocal next_write
+                wall,cpu=time.perf_counter(),time.process_time()
+                try:
+                    return original(*args,**kwargs)
+                finally:
+                    counters[name+"_wall_seconds"]+=time.perf_counter()-wall
+                    counters[name+"_cpu_seconds"]+=time.process_time()-cpu
+                    counters[name+"_calls"]+=1
+                    now=time.monotonic()
+                    if now>=next_write:
+                        next_write=now+15
+                        try:
+                            atomic_write_text(path,json.dumps({"pid":os.getpid(),
+                                "unix_seconds":time.time(),"values":counters})+"\n",
+                                encoding="utf-8")
+                        except OSError:
+                            pass
+            return call
+        env.step=instrument("step",env.step)
+        env.get_steps=instrument("get_steps",env.get_steps)
+        return env
+    return create
+
+
 def _hybrid_environment_factory(factory, ratio, curriculum_self_play=False):
     """Verify each player build on reset, and any newly discovered real role."""
     def create(worker_id, side_channels):
@@ -3365,6 +3431,7 @@ class ActorSession:
             options.env_settings.env_args,
             run_logs_dir,
         )
+        factory = _profile_environment_factory(factory)
         from bees_wan_transport import hybrid_self_play_ratio, curriculum_from_options
         hybrid_ratio = hybrid_self_play_ratio(options)
         if hybrid_ratio is not None:
