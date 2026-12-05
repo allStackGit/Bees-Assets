@@ -2308,6 +2308,76 @@ def _poca_group_obs_tensors_from_buffer(
     ]
 
 
+def _poca_staged_value_source(parts, counts, limits):
+    """Join already-packed trajectory chunks without a dense group matrix."""
+    import numpy as np
+    from mlagents.torch_utils import torch
+    from bees_poca_compact_observations import CompactObservationPool, BLOCK
+
+    if not parts or limits is None:
+        return None
+    size = len(counts)
+    maximum = int(counts.max()) if size else 0
+    # The normalizer still needs the dense focal rows. Bound only the extra
+    # packed union, and leave the original chunks untouched for PPO ingestion.
+    _, available = _poca_cpu_resources()
+    budget = sum(part["pool"].nbytes for part in parts)
+    if available is None or budget * 3 > max(0, available - 512*1024**2):
+        return None
+    if sum(part["rows"] for part in parts) != size:
+        return None
+    selections = [(part, 0, part["rows"]) for part in parts]
+    selections += [(part, part["rows"], len(part["pool"])) for part in parts
+                   if len(part["pool"]) > part["rows"]]
+    try:
+        lengths = np.concatenate([np.diff(part["pool"].offsets)[lo:hi]
+                                  for part, lo, hi in selections])
+        offsets = np.empty(len(lengths)+1, dtype=np.int64)
+        offsets[0] = 0
+        np.cumsum(lengths, out=offsets[1:])
+        positions = np.empty(int(offsets[-1]), dtype=np.uint16)
+        values = np.empty((len(positions)+1, BLOCK), dtype=np.float32)
+        values[-1].fill(0)
+        masks = {name: [] for name in parts[0]["presence"]}
+        cursor = 0
+        for part, lo, hi in selections:
+            pool = part["pool"]
+            start, stop = pool.offsets[lo], pool.offsets[hi]
+            end = cursor + stop - start
+            positions[cursor:end] = pool.positions[start:stop]
+            values[cursor:end] = pool.values.detach().numpy()[start:stop]
+            cursor = end
+            for name, mask in part["presence"].items():
+                masks[name].append(mask[lo:hi, :limits.get(name, mask.shape[1])])
+        presence = {name: np.concatenate(chunks, axis=0)
+                    for name, chunks in masks.items()}
+        pool = CompactObservationPool(BEES_OBSERVATION_SIZE, offsets, positions,
+                                      torch.from_numpy(values))
+        groups = np.full((size, maximum), -1, dtype=np.int32)
+        focal_offset, extra_offset = 0, size
+        for part in parts:
+            rows = part["rows"]
+            lookup = part["groups"]
+            destination = groups[focal_offset:focal_offset+rows, :lookup.shape[1]]
+            valid = lookup >= 0
+            ids = lookup[valid]
+            destination[valid] = np.where(ids < rows, ids + focal_offset,
+                                          ids - rows + extra_offset)
+            focal_offset += rows
+            extra_offset += len(part["pool"]) - rows
+        if not np.array_equal((groups >= 0).sum(axis=1), counts):
+            return None
+        fields = tuple(_PocaPackedGroupPosition(
+            np.ascontiguousarray(groups[:, i]), pool, presence)
+            for i in range(maximum))
+        return {"current_obs": [pool], "groupmate_counts": counts,
+                "_dual_focal_presence": presence,
+                "groupmate_obs": _PocaPackedGroupObs(
+                    (fields,), groups.nbytes, focal_ids=np.arange(size, dtype=np.int32))}
+    except (MemoryError, RuntimeError):
+        return None
+
+
 def _evaluate_poca_trajectory_batch(
     trainer, merged, trajectories, current_observations_cpu, normalized_device_inputs=None,
     prepared_current_limits=None, prepared_current_parts=None,
@@ -2322,6 +2392,8 @@ def _evaluate_poca_trajectory_batch(
     from bees_mlagents_structured_policy import (
         reset_training_slot_limits,
         set_training_slot_limits,
+        reset_training_packed_entity_plan,
+        set_training_packed_entity_plan,
     )
     if trainer.policy.use_recurrent:
         raise RuntimeError(
@@ -2421,17 +2493,28 @@ def _evaluate_poca_trajectory_batch(
 
     import numpy as np
     current_prepared = current_packed = next_prepared = next_packed = None
+    compact_source = None
+    body = trainer.optimizer.critic.network_body
+    if (prepared_current_parts is not None and not factorized_poca
+            and next(trainer.optimizer.critic.parameters()).device.type == "cuda"
+            and getattr(body.observation_encoder, "_bees", False)
+            and len(getattr(body.observation_encoder, "processors", ())) == 1):
+        with learner_stage("trajectory.group_cpu_preparation"):
+            compact_source = _poca_staged_value_source(
+                prepared_current_parts, current_counts, slot_limits)
     # Packed preparation holds all real group rows until both value passes
     # finish. On a small RAM lease retain the previous streaming gather path.
     group_bytes = sum(int(np.prod(spec.shape)) * 4
                       for spec in trainer.policy.behavior_spec.observation_specs)
-    estimated = (int(current_counts.sum(dtype=np.int64)) +
+    estimated = ((0 if compact_source is not None else int(current_counts.sum(dtype=np.int64))) +
                  int(next_counts.sum(dtype=np.int64))) * group_bytes
     _, available = _poca_cpu_resources()
     if (available is not None and estimated <=
             max(0, available - POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES) // 2):
         with learner_stage("trajectory.group_cpu_preparation"):
-            if (merged.num_experiences >= 512 and next_counts.sum() >= 32
+            if compact_source is not None:
+                next_prepared, next_packed = prepare_group_inputs(next_buffer, next_counts)
+            elif (merged.num_experiences >= 512 and next_counts.sum() >= 32
                     and _poca_cpu_resources()[0] >= 8):
                 from concurrent.futures import ThreadPoolExecutor
                 with ThreadPoolExecutor(max_workers=1, thread_name_prefix="bees-poca-bootstrap") as executor:
@@ -2454,9 +2537,29 @@ def _evaluate_poca_trajectory_batch(
                 shared_values = _poca_try_dual_values(
                     trainer.optimizer, merged, [current_observations_cpu], groupmate_actions,
                     current_counts, slot_limits, packed_groups=current_packed,
-                    primary_observations=normalized_current)
+                    primary_observations=normalized_current, compact_source=compact_source)
             if shared_values is not None:
                 value_estimates, baseline_estimates = shared_values
+            elif compact_source is not None:
+                with learner_stage("trajectory.current_observations"):
+                    current_obs, groupmate_obs, plan, dedup = _poca_dual_forward_inputs(
+                        compact_source, np.arange(merged.num_experiences, dtype=np.int64),
+                        primary_device)
+                prior_dedup = getattr(_POCA_GROUP_BATCH_STATE, "dedup_plan", None)
+                token = set_training_packed_entity_plan(plan, current_obs[0])
+                _POCA_GROUP_BATCH_STATE.dedup_plan = dedup
+                try:
+                    with learner_stage("trajectory.critic_current"):
+                        value_estimates, _ = trainer.optimizer.critic.critic_pass(
+                            [current_obs] + groupmate_obs, memories=None,
+                            sequence_length=merged.num_experiences)
+                    with learner_stage("trajectory.critic_baseline"):
+                        baseline_estimates, _ = trainer.optimizer.critic.baseline(
+                            current_obs, (groupmate_obs, groupmate_actions),
+                            memories=None, sequence_length=merged.num_experiences)
+                finally:
+                    _POCA_GROUP_BATCH_STATE.dedup_plan = prior_dedup
+                    reset_training_packed_entity_plan(token)
             else:
                 with learner_stage("trajectory.current_observations"):
                     device = default_device()
@@ -2492,7 +2595,7 @@ def _evaluate_poca_trajectory_batch(
 
             # The current group inputs have served both critic passes.
             # Drop CPU staging before the bootstrap pass.
-            current_prepared = current_packed = None
+            current_prepared = current_packed = compact_source = None
             _POCA_GROUP_BATCH_STATE.valid_rows = next_valid_rows
             _POCA_GROUP_BATCH_STATE.encoded_cache = {}
             with learner_stage("trajectory.critic_bootstrap"):
@@ -6536,7 +6639,7 @@ def _poca_dual_device_forward(
 
                 def prepare(start, end, device, stream):
                     with torch.no_grad(), torch.cuda.stream(stream), torch.cuda.device(device), torch.device(device):
-                        if actions is not None:
+                        if actions is not None or source.get("_dual_focal_presence") is not None:
                             plans = prefetched_plans
                             result = _poca_dual_forward_inputs(source, indices[start:end], device,
                                                               None if plans is None else plans[int(start != 0)])
@@ -6984,7 +7087,7 @@ def _poca_secondary_memory_admitted(optimizer, shape, input_bytes):
     return True
 
 def _poca_try_dual_values(optimizer, buffer, observations_cpu, group_actions, counts, slot_limits,
-                          *, packed_groups=None, primary_observations=None):
+                          *, packed_groups=None, primary_observations=None, compact_source=None):
     """Gather and evaluate no-grad value/bootstrap shards on their own devices."""
     import numpy as np
     from mlagents.torch_utils import default_device, torch
@@ -7022,7 +7125,9 @@ def _poca_try_dual_values(optimizer, buffer, observations_cpu, group_actions, co
                 tuple(buffer[GroupObsUtil.get_name_at(i)] for i in range(len(observations_cpu)))),
             "groupmate_counts": counts,
         }
-        if (primary_observations is not None
+        if compact_source is not None:
+            source = compact_source
+        elif (primary_observations is not None
                 and primary_observations.device == torch.device("cuda", 0)
                 and primary_observations.dtype == observations_cpu[0].dtype
                 and primary_observations.shape == observations_cpu[0].shape
