@@ -24,8 +24,10 @@ pub(crate) struct BeaconAlertWorkspace {
     candidates: Vec<usize>,
 }
 
-/// Find Beacon alerts with a conservative bounds grid and exact source hull
-/// checks. Callers supply only the Beacons whose warning is authorized.
+/// Source Beacon.SetBeaconStatus reads ProximityCollider.NearbyEnemyShips:
+/// a circle with this Level's authored vision radius against current primary
+/// hulls. Use a bounds grid for multiple Beacons, with exact hull narrowphase.
+/// Callers supply only the Beacons whose warning is authorized.
 pub(crate) fn beacon_alerts_for(
     view: &NativeRenderWorldView<'_>, beacon_ids: impl IntoIterator<Item = i64>,
     workspace: &mut BeaconAlertWorkspace,
@@ -735,27 +737,9 @@ impl<'a> NativeRenderWorldView<'a> {
     /// against actual current primary hulls, never a separate unit map
     /// or the viewer's possibly hidden ship projection.
     pub fn beacon_has_nearby_enemy(&self, beacon_id: i64) -> bool {
-        let Some(beacon) = self.combat.ship(beacon_id) else { return false };
-        if beacon.ship_type != bees_sim::ship_assets::BEACON_TYPE ||
-            beacon.vitals.is_dead() {
-            return false;
-        }
-        let Some(origin) = self.combat.ship_body(beacon_id)
-            .filter(|body| body.active).map(|body| body.motion.position)
-        else { return false };
-        let Some(radius) = self.player_authority.player_fog_vision_radius(beacon_id)
-            .filter(|radius| radius.is_finite() && *radius > 0.0)
-        else { return false };
-        let radius_squared = radius * radius;
-        self.combat.render_ships().any(|(ship, body)| {
-            if ship.side == beacon.side { return false; }
-            // The existing immutable primary-hull query handles circles,
-            // boxes and concave source colliders, including changed poses
-            // before the next physics step. Do not inspect a private
-            // physics cache or substitute a point-center approximation.
-            (body.primary_closest_point_readonly(origin) - origin)
-                .length_squared() <= radius_squared
-        })
+        let mut workspace = BeaconAlertWorkspace::default();
+        beacon_alerts_for(self, [beacon_id], &mut workspace);
+        workspace.alerts.contains(&beacon_id)
     }
 
     /// Read only the scoreboard authorized for the requested faction.
