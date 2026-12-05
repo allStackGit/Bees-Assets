@@ -1287,7 +1287,10 @@ def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=F
     # capacity for absent and lightly occupied families; a zero-presence
     # sentinel contributes nothing to an inference-only encoder.
     graph_buckets = bool(graph_buckets and compact)
-    quantum = max(8, batch_size*2)
+    # Sparse family encoders otherwise evaluate at least two padded rows
+    # per observation even when a family is empty. Retain geometric graph
+    # buckets and the inert sentinel, but halve the minimum padded work.
+    quantum = max(4, batch_size)
     scope = {"graph_padded": True} if graph_buckets else {}
     arrays = []
     segments = []
