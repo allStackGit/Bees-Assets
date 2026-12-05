@@ -25,7 +25,7 @@ import uuid
 import yaml
 from tensorboard.backend.event_processing.event_file_loader import EventFileLoader
 from bees_unity_port_reservation import reserve_base_port
-from bees_runtime_capacity import MAX_NATIVE_REMOTE_ENVS
+from bees_runtime_capacity import MAX_NATIVE_REMOTE_ENVS, cgroup_memory_sample
 from bees_unity_worker_runtime import StagedUnityPlayer, clone_or_copy
 from bees_hub_episode_metrics import EpisodeMetrics
 
@@ -1825,9 +1825,12 @@ def main():
             candidate=cg/relative.lstrip("/")
             if (candidate/"cpu.stat").is_file():
                 cg=candidate
-            memory_limit=int((cg/"memory.max").read_text().strip())
-            memory_current=int((cg/"memory.current").read_text().strip())
-            memory_ratio=memory_current/memory_limit
+            memory=cgroup_memory_sample(cg)
+            memory_limit=memory["limit_bytes"]
+            if memory_limit is None or memory_limit<=0:
+                raise ValueError("No finite job memory limit.")
+            memory_ratio=memory["working_set_bytes"]/memory_limit
+            state["memory"]=memory
             usage=int(dict(line.split() for line in (cg/"cpu.stat").read_text().splitlines())["usage_usec"])
             targets=[int(path.read_text()) for path in adaptive_targets]
             samples=[]
@@ -1912,8 +1915,8 @@ def main():
             set_count(max(collectors,count*3//4),"memory headroom",emergency=True)
             state.update(best_rate=None,best_count=None,settled=False,
                          direction=1,start_count=None,rates={},reason="RAM headroom",
-                         bootstrap_sample=None,bootstrap_rates={},bootstrap_finished=True,
-                         bootstrap_route_rates={},bootstrap_route_finished=False)
+                         bootstrap_sample=None,bootstrap_rates={},bootstrap_finished=False,
+                         bootstrap_done=False,bootstrap_route_rates={},bootstrap_route_finished=False)
             return
         # Roll back a GPU-memory-heavy trial before waiting for its full
         # throughput window. Do not repeatedly shrink a known baseline:
@@ -1985,13 +1988,9 @@ def main():
         # a fixed population before waiting for multiple large PPO buffers.
         # These provisional rates never enter the optimizer objective.
         if not state["bootstrap_done"]:
-            if ppo is not None and ppo["updates"]>0 and not state["bootstrap_finished"]:
-                state.update(bootstrap_finished=True,bootstrap_sample=None)
-                if state["bootstrap_rates"]:
-                    best=best_population(state["bootstrap_rates"])
-                    if best!=count:
-                        set_count(best,"retain provisional best experience supply")
-                        return
+            # The first update does not prove that experience supply is
+            # sufficient. Continue screening while the learner drains the
+            # broker without backlog, even after training has begun.
             if state["bootstrap_finished"] and (overflow_route is None or
                     state["bootstrap_route_finished"]):
                 if ppo is not None and ppo["updates"]>0:
@@ -2008,14 +2007,19 @@ def main():
                     any(type(x) is not int or x<=0 for x in limits)):
                 state["bootstrap_sample"]=None
                 return
-            if any(inflight) or any(n>=limit/4 for n,limit in zip(pending,limits)):
-                # Once supply competes with optimization, do not infer a
-                # GPU preference from the supply-only objective.
+            if any(n>=limit/4 for n,limit in zip(pending,limits)):
+                # A sustained backlog means collection alone is no longer
+                # the objective. Retain the present route and measure PPO.
                 state["bootstrap_sample"]=None
                 if ppo is not None and ppo["updates"]>0:
                     state.update(bootstrap_finished=True,bootstrap_route_finished=True,
                                  measured_route=gpu_trial["count"])
                     gpu_trial.update(best_count=gpu_trial["count"],settled=True,population=None)
+                return
+            if any(inflight):
+                # Exclude optimizer-active time from the supply-only sample.
+                # A single short update must not terminate the entire search.
+                state["bootstrap_sample"]=None
                 return
             current=(now,max(delivered))
             previous=state["bootstrap_sample"]
@@ -2103,10 +2107,11 @@ def main():
                 ppo["total_minibatches"],ppo["total_seconds"])
         if state["baseline"] is None:
             state["baseline"]=(sample,now,usage)
+            state["trial_started"]=now
             return
         previous,wall_start,cpu=state["baseline"]
         elapsed=sample[0]-previous[0]
-        if elapsed<120 or sample[1]-previous[1]<2:
+        if elapsed<120 or sample[1]-previous[1]<1:
             return
         rate=(sample[2]-previous[2])/elapsed
         utilization=(usage-cpu)/(max(now-wall_start,1e-9)*1e6*job["cpu_quota"])
@@ -2233,11 +2238,14 @@ def main():
                 ppo.get("total_secondary_rows",0))
         if state["sample"] is None:
             state["sample"]=sample
+            state["trial_started"]=now
             return
         previous=state["sample"]
         elapsed=sample[0]-previous[0]
-        # Use the same completed optimizer work objective as population search.
-        if elapsed<120 or sample[1]-previous[1]<2:
+        # Exclude the first completion after placement changed. One full
+        # subsequent interval is sufficient for screening; qualification
+        # independently requires its longer confirmation window.
+        if elapsed<120 or sample[1]-previous[1]<1:
             return
         minibatches=sample[2]-previous[2]
         busy=sample[3]-previous[3]
@@ -2422,7 +2430,8 @@ def main():
                 "bootstrap_gpu_supply_rates":adaptive_state["bootstrap_route_rates"],
                 "bootstrap_complete":adaptive_state["bootstrap_done"],
                 "measured_route":adaptive_state["measured_route"],
-                "transition_seconds":adaptive_state["transition_seconds"]}
+                "transition_seconds":adaptive_state["transition_seconds"],
+                "memory":adaptive_state.get("memory")}
             share,overflow_count=decode_gpu_route(gpu_trial["count"])
             gpu={"enabled":overflow_route is not None,
                  "settled":gpu_trial["settled"],"route":gpu_trial["count"],
