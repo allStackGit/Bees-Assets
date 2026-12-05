@@ -1230,6 +1230,7 @@ fn make_setup(
         world_id: WorldId(level.world_id),
         level_id: level.level_id,
         seed,
+        entity_id_allocator: Arc::clone(&next_id),
         broadphase_cell_size: config.broadphase_cell_size,
         decision_period: period,
         initial_full_asteroids: usize::from(level.initial_full_asteroids),

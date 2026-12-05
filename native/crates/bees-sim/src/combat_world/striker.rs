@@ -305,10 +305,7 @@ impl CombatWorld {
         }
         let fleet_id = *self.fleet_id_by_ship.get(&striker_id)
             .ok_or(CombatWorldError::InvalidFleetIdentity)?;
-        let shot_id = self.next_entity_id;
-        if shot_id == i64::MAX {
-            return Err(CombatWorldError::EntityIdExhausted);
-        }
+        let shot_id = self.reserve_entity_ids(1)?;
         // Unique projectile ownership must be available before the spawn.
         // No reservation changes between this check and the transfer.
         if self.reservations.held_by(shot_id).is_some() {
@@ -418,10 +415,7 @@ impl CombatWorld {
         };
         let fleet_id = *self.fleet_id_by_ship.get(&striker_id)
             .ok_or(CombatWorldError::InvalidFleetIdentity)?;
-        let shot_id = self.next_entity_id;
-        if shot_id >= i64::MAX {
-            return Err(CombatWorldError::EntityIdExhausted);
-        }
+        let shot_id = self.reserve_entity_ids(1)?;
         // Unity RL training resolves this as a Level-owned two-second
         // timer. The native game world uses the already-authored equivalent
         // StrikerBombFuse (1.5s attachment + 0.5s damage). Projectile #12

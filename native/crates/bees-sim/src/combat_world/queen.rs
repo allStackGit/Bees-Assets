@@ -260,11 +260,8 @@ impl CombatWorld {
         // ownership. Do not leave a player Queen's offspring as
         // automated-only physical ships in the shared world.
         let user_controlled = motion.user_controlled;
-        let id = self.next_entity_id;
-        let weapon_id = id.checked_add(1).ok_or(CombatWorldError::EntityIdExhausted)?;
-        if weapon_id == i64::MAX {
-            return Err(CombatWorldError::EntityIdExhausted);
-        }
+        let id = self.reserve_entity_ids(2)?;
+        let weapon_id = id + 1;
         // New YellowJacket Setup starts at the prefab's original rotation,
         // not the Queen's current rotation; only SpawnPoint is rotated.
         let minion_motion = ShipMotion::new(

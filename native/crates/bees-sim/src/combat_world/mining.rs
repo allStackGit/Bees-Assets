@@ -26,7 +26,7 @@ impl CombatWorld {
     pub fn spawn_mining_asteroid(
         &mut self, pose: Pose, layer: u8, health: i32, outline: Arc<[Vec2]>,
     ) -> Result<(), CombatWorldError> {
-        let id = self.next_entity_id;
+        let id = self.reserve_entity_ids(1)?;
         let vitals = ObstacleVitals::new(health, health)
             .ok_or(CombatWorldError::InvalidObstacle)?;
         let body = ObstacleBody::new(id, pose, layer, ShipShape::Polygon(outline), Vec2::ZERO, 0.0)?;

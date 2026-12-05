@@ -164,12 +164,12 @@ impl CombatWorld {
         tank_position: Vec2,
         shot_index: usize,
         config: FireTankConfig,
+        explosion_id: i64,
     ) -> Result<(), CombatWorldError> {
         let source = &self.projectiles[shot_index];
         let source_id = source.entity_id;
         let owner = source.owner;
         let attribution = self.physics.projectiles()[shot_index].motion.attribution;
-        let explosion_id = self.next_entity_id;
         let asset = self.projectile_assets.by_type(FIRE_TANK_EXPLOSION_TYPE)
             .ok_or(CombatWorldError::InvalidProjectileType(
                 FIRE_TANK_EXPLOSION_TYPE,
@@ -255,15 +255,18 @@ impl CombatWorld {
                     FIRE_TANK_EXPLOSION_TYPE,
                 ));
             }
-            if self.next_entity_id == i64::MAX {
-                return Err(CombatWorldError::EntityIdExhausted);
-            }
             if config.explosion_power < 0 {
                 return Err(CombatWorldError::MapObject(
                     MapObjectError::InvalidFireTankPower,
                 ));
             }
         }
+
+        let fire_tank_explosion_id = if fatal && fire_tank.is_some() {
+            Some(self.reserve_entity_ids(1)?)
+        } else {
+            None
+        };
 
         // Unity subtracts Health and invokes OnHealthChanged before
         // CanisterBomb.Kill creates the explosion and breaks its obstacle.
@@ -278,7 +281,8 @@ impl CombatWorld {
         if damage.destroyed {
             if let Some(config) = fire_tank {
                 let origin = self.physics.obstacles()[obstacle_index].pose.position;
-                self.spawn_fire_tank_explosion(object_id, origin, shot_index, config)?;
+                self.spawn_fire_tank_explosion(object_id, origin, shot_index, config,
+                    fire_tank_explosion_id.expect("validated Fire Tank identity"))?;
                 if let Some(linked_id) = config.target_obstacle_id {
                     self.break_fire_tank_obstacle(object_id, linked_id, origin)?;
                 }

@@ -108,7 +108,8 @@ impl CombatWorld {
             return Err(CombatWorldError::InvalidBombTarget);
         }
         let next = spec.weapon_id.checked_add(1).ok_or(CombatWorldError::EntityIdExhausted)?;
-        self.next_entity_id = self.next_entity_id.max(next);
+        self.reserved_entity_ids.remove(&spec.weapon_id);
+        self.observe_entity_frontier(next);
         self.special_weapons.insert(ship_id, SpecialWeaponContacts { spec,
             charge: WeaponRangeContacts::default(), proximity: WeaponRangeContacts::default(),
             body: HashSet::new(), next_body: HashSet::new() });

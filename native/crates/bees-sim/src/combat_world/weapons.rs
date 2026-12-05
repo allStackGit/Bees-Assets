@@ -762,19 +762,6 @@ impl CombatWorld {
         self.ship_weapons = weapons;
         result?;
 
-        // Reserve enough monotonic entity IDs for complete volleys before
-        // creating any projectiles. DualCannon must not spawn only its first
-        // barrel if the shared ID space is exhausted.
-        let shot_count: usize = self.pending_turret_shots.iter()
-            .map(|shot| match shot.spec.fire_pattern {
-                NativeFirePattern::DualCannon { .. } => 2,
-                _ => 1,
-            }).sum();
-        let count_i64 = i64::try_from(shot_count)
-            .map_err(|_| CombatWorldError::EntityIdExhausted)?;
-        self.next_entity_id.checked_add(count_i64)
-            .ok_or(CombatWorldError::EntityIdExhausted)?;
-
         // Every projectile uses the SAME catalog, entity allocator and
         // collision/damage path as ordinary native gameplay.
         let catalog = Arc::clone(&self.projectile_assets);
@@ -821,9 +808,8 @@ impl CombatWorld {
                 };
             let angle = (origin.x - shot.target_world.x)
                 .atan2(origin.y - shot.target_world.y);
-            debug_assert_eq!(self.next_entity_id, shot.projectile_base_id);
-            for &position in positions[..barrels].iter() {
-                let projectile_id = self.next_entity_id;
+            for (barrel, &position) in positions[..barrels].iter().enumerate() {
+                let projectile_id = shot.projectile_base_id + barrel as i64;
                 let motion = ProjectileMotion::new(
                     position,
                     shot.spec.projectile_speed,
@@ -880,7 +866,6 @@ impl CombatWorld {
         dt: f32, command: Option<&dyn Fn(i64) -> Option<i64>>, mut random: Option<&mut RandomStream>,
         context: Option<&dyn NativeAutomaticWeaponContext>,
     ) -> Result<(), CombatWorldError> {
-        let mut next_scheduled_id = self.next_entity_id;
         // The exact live mounted index is maintained at registration and
         // death; it is not a second weapon state. Keep source ship-ID order
         // while avoiding all empty policy weapon holders on every tick.
@@ -1142,9 +1127,7 @@ impl CombatWorld {
                     }
                     let target_ship = if manual_point.is_some() { None } else { target_ship_at_launch };
                     let barrels = if matches!(mount.spec.fire_pattern, NativeFirePattern::DualCannon { .. }) { 2 } else { 1 };
-                    let base = next_scheduled_id;
-                    next_scheduled_id = next_scheduled_id.checked_add(barrels)
-                        .ok_or(CombatWorldError::EntityIdExhausted)?;
+                    let base = self.reserve_entity_ids(barrels as i64)?;
                     if let Some(target) = target_ship {
                         let health = self.ship(target).ok_or(CombatWorldError::UnknownShip)?.vitals.health();
                         for barrel in 0..barrels {

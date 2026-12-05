@@ -13,6 +13,7 @@
 //! guaranteed to match until checked with a live reference build.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
 use crate::collision::{Aabb, Pose};
@@ -1080,6 +1081,9 @@ pub struct CombatWorld {
     physics: KinematicPhysics,
     projectile_assets: Arc<ProjectileAssetCatalog>,
     next_entity_id: i64,
+    reserved_entity_id_frontier: i64,
+    shared_entity_ids: Option<Arc<AtomicI64>>,
+    reserved_entity_ids: HashSet<i64>,
     // Key by authentic side; an unspawned enemy reinforcement must not
     // suppress elimination when the *other* faction lost its last squad.
     // Side-indexed sets keep terminal checks O(1) even for large waves.
@@ -1397,6 +1401,9 @@ impl CombatWorld {
             physics: KinematicPhysics::new(area, cell_size)?,
             projectile_assets,
             next_entity_id: 1,
+            reserved_entity_id_frontier: 1,
+            shared_entity_ids: None,
+            reserved_entity_ids: HashSet::new(),
             reserved_ship_ids: HashMap::new(),
             ships: Vec::new(),
             authored_ship_recovery: None,
@@ -1530,6 +1537,68 @@ impl CombatWorld {
             frozen_after_elimination: false,
             surrendered_side: None,
         })
+    }
+
+    /// Share Unity's monotonic Stage item-ID stream with native squad
+    /// creation. Bind only after all authored source objects are installed;
+    /// the supplied frontier is the first ID not present in the source pool.
+    pub fn share_entity_id_allocator(
+        &mut self, allocator: Arc<AtomicI64>,
+    ) -> Result<(), CombatWorldError> {
+        let frontier = allocator.load(Ordering::Relaxed);
+        if frontier <= 0 || frontier < self.next_entity_id {
+            return Err(CombatWorldError::EntityIdExhausted);
+        }
+        self.next_entity_id = frontier;
+        self.reserved_entity_id_frontier = frontier;
+        self.shared_entity_ids = Some(allocator);
+        Ok(())
+    }
+
+    /// Reserve a contiguous range from the Stage stream. Most gameplay
+    /// objects need one identity; volleys reserve their complete range once
+    /// so parallel Levels cannot interleave IDs inside an authored volley.
+    pub(crate) fn reserve_entity_ids(
+        &mut self, count: i64,
+    ) -> Result<i64, CombatWorldError> {
+        if count <= 0 { return Err(CombatWorldError::EntityIdExhausted); }
+        let start = if let Some(allocator) = &self.shared_entity_ids {
+            let start = allocator.fetch_update(
+                Ordering::Relaxed, Ordering::Relaxed,
+                |current| current.checked_add(count),
+            ).map_err(|_| CombatWorldError::EntityIdExhausted)?;
+            let end = start.checked_add(count)
+                .ok_or(CombatWorldError::EntityIdExhausted)?;
+            self.reserved_entity_id_frontier = self.reserved_entity_id_frontier.max(end);
+            start
+        } else {
+            let start = self.next_entity_id.max(self.reserved_entity_id_frontier);
+            self.reserved_entity_id_frontier = start.checked_add(count)
+                .ok_or(CombatWorldError::EntityIdExhausted)?;
+            start
+        };
+        let amount = usize::try_from(count).map_err(|_| CombatWorldError::EntityIdExhausted)?;
+        self.reserved_entity_ids.try_reserve(amount)
+            .map_err(|_| CombatWorldError::EntityIdExhausted)?;
+        for offset in 0..count {
+            self.reserved_entity_ids.insert(start + offset);
+        }
+        Ok(start)
+    }
+
+    fn reconcile_shared_entity_frontier(&mut self, frontier: i64) {
+        if let Some(allocator) = &self.shared_entity_ids {
+            allocator.fetch_max(frontier, Ordering::Relaxed);
+            self.reserved_entity_id_frontier = self.reserved_entity_id_frontier.max(frontier);
+        }
+    }
+
+    fn observe_entity_frontier(&mut self, frontier: i64) {
+        self.next_entity_id = self.next_entity_id.max(frontier);
+        self.reserved_entity_id_frontier = self.reserved_entity_id_frontier.max(frontier);
+        if let Some(allocator) = &self.shared_entity_ids {
+            allocator.fetch_max(frontier, Ordering::Relaxed);
+        }
     }
 
     /// One source-defined contact query for both Striker and Yellow Jacket.
@@ -2669,8 +2738,10 @@ impl CombatWorld {
             live_ship_total, projectile_by_id, obstacle_by_id,
             ship_by_id,
         } = prepared;
+        self.reserved_entity_ids.clear();
         self.physics = physics;
         self.next_entity_id = snapshot.next_entity_id;
+        self.reconcile_shared_entity_frontier(snapshot.next_entity_id);
         self.ships = snapshot.ships;
         self.ship_by_id = ship_by_id;
         self.scout_beacon_specs = snapshot.source_spawn_configuration.scout_beacon_specs;
@@ -3199,8 +3270,7 @@ impl CombatWorld {
         // Preflight ID exhaustion before RNG, pool ownership or collider
         // mutation. A failure during setup is returned, not recorded as
         // a fabricated successful asteroid in episode measurements.
-        let id = self.next_entity_id;
-        id.checked_add(1).ok_or(CombatWorldError::EntityIdExhausted)?;
+        let id = self.reserve_entity_ids(1)?;
         let reused = self.pooled_full_asteroid_profiles.last().copied();
         let profile = if let Some(profile) = reused {
             profile
@@ -3293,7 +3363,9 @@ impl CombatWorld {
         if id < self.next_entity_id || side <= 0 {
             return Err(CombatWorldError::DuplicateEntity);
         }
-        self.next_entity_id = id.checked_add(1).ok_or(CombatWorldError::EntityIdExhausted)?;
+        self.observe_entity_frontier(
+            id.checked_add(1).ok_or(CombatWorldError::EntityIdExhausted)?,
+        );
         self.reserved_ship_ids.entry(side).or_default().insert(id);
         Ok(())
     }
@@ -4362,7 +4434,9 @@ impl CombatWorld {
         if ship.vitals.is_dead() || !body.active {
             return Err(CombatWorldError::InvalidLiveShipSpawn);
         }
-        if body.id != ship.entity_id || (!reserved && body.id < self.next_entity_id) ||
+        let preallocated = self.reserved_entity_ids.contains(&ship.entity_id);
+        if body.id != ship.entity_id ||
+            (!reserved && !preallocated && body.id < self.next_entity_id) ||
             self.ship_by_id.contains_key(&ship.entity_id) ||
             self.projectile_by_id.contains_key(&ship.entity_id) ||
             self.obstacle_by_id.contains_key(&ship.entity_id)
@@ -4377,7 +4451,8 @@ impl CombatWorld {
         // dead or pooled ship cannot write into a new movement order.
         self.navigation_requests.register_ship(ship.entity_id)?;
         let index = self.physics.insert_prevalidated_ship(body);
-        self.next_entity_id = self.next_entity_id.max(next_id);
+        self.reserved_entity_ids.remove(&ship.entity_id);
+        self.observe_entity_frontier(next_id);
         debug_assert_eq!(index, self.ships.len());
         self.ship_by_id.insert(ship.entity_id, index);
         *self.live_ships_by_side.entry(ship.side).or_insert(0) += 1;
@@ -4542,7 +4617,7 @@ impl CombatWorld {
         &mut self, catalog: &BoxObstacleCatalog, prefab_name: &str,
         pose: Pose, corners: [Vec2; 4],
     ) -> Result<i64, CombatWorldError> {
-        let id = self.next_entity_id;
+        let id = self.reserve_entity_ids(1)?;
         self.spawn_authored_box_obstacle(catalog, prefab_name, id, pose, corners)?;
         Ok(id)
     }
@@ -4582,7 +4657,9 @@ impl CombatWorld {
         obstacle: CombatObstacle,
         mut body: ObstacleBody,
     ) -> Result<(), CombatWorldError> {
-        if body.id != obstacle.entity_id || body.id < self.next_entity_id ||
+        let preallocated = self.reserved_entity_ids.contains(&obstacle.entity_id);
+        if body.id != obstacle.entity_id ||
+            (body.id < self.next_entity_id && !preallocated) ||
             self.ship_by_id.contains_key(&body.id) ||
             self.projectile_by_id.contains_key(&body.id) ||
             self.obstacle_by_id.contains_key(&body.id)
@@ -4638,7 +4715,8 @@ impl CombatWorld {
         if let Some(authored) = authored {
             self.authored_obstacle_recovery.insert(entity_id, authored);
         }
-        self.next_entity_id = next_id;
+        self.reserved_entity_ids.remove(&entity_id);
+        self.observe_entity_frontier(next_id);
         if is_asteroid || obstacle_kind == ObstacleKind::StaticObstacle {
             self.navigation_geometry_epoch = self.navigation_geometry_epoch.wrapping_add(1);
         }
@@ -4670,7 +4748,9 @@ impl CombatWorld {
         if !body.active {
             return Err(CombatWorldError::InvalidLiveProjectileSpawn);
         }
-        if body.id != projectile.entity_id || body.id < self.next_entity_id ||
+        let preallocated = self.reserved_entity_ids.contains(&projectile.entity_id);
+        if body.id != projectile.entity_id ||
+            (body.id < self.next_entity_id && !preallocated) ||
             self.ship_by_id.contains_key(&projectile.entity_id) ||
             self.projectile_by_id.contains_key(&projectile.entity_id) ||
             self.obstacle_by_id.contains_key(&projectile.entity_id)
@@ -4696,7 +4776,8 @@ impl CombatWorld {
             self.projectile_by_id.insert(projectile.entity_id, index);
             self.projectiles.push(projectile);
         }
-        self.next_entity_id = next_id;
+        self.reserved_entity_ids.remove(&projectile_id);
+        self.observe_entity_frontier(next_id);
         // Continuations join an existing tracked policy turret root before
         // the parent ends. An ordinary game shot creates no RL root.
         if body_root != projectile_id {
@@ -4991,12 +5072,9 @@ impl CombatWorld {
         let owner = rocket.owner;
         let source_turret_slot = rocket.source_turret_slot;
         let power = rocket.power;
-        let continuation_id = self.next_entity_id;
-        if continuation_id == i64::MAX {
-            return Err(CombatWorldError::EntityIdExhausted);
-        }
         let asset = self.projectile_assets.by_type(13)
             .ok_or(CombatWorldError::InvalidProjectileType(13))?.clone();
+        let continuation_id = self.reserve_entity_ids(1)?;
         // RocketExplosion.Setup is untargeted and stationary: its 0 range
         // is valid because RocketExplosion.FixedUpdate skips range expiry.
         let motion = ProjectileMotion::new(
@@ -5041,10 +5119,13 @@ impl CombatWorld {
             .ok_or(CombatWorldError::InvalidProjectileType(1))?.clone();
         let speed = child_asset.shot_speed
             .ok_or(CombatWorldError::InvalidProjectileType(1))?;
-        for fragment in split_fragments(
+        let first_child_id = self.reserve_entity_ids(
+            i64::try_from(count).map_err(|_| CombatWorldError::EntityIdExhausted)?,
+        )?;
+        for (index, fragment) in split_fragments(
             count, angle, distance, range, power, contacted_ship_id,
-        ) {
-            let child_id = self.next_entity_id;
+        ).into_iter().enumerate() {
+            let child_id = first_child_id + index as i64;
             let motion = ProjectileMotion::new(
                 origin, speed, fragment.angle_radians, range,
                 attribution.root_shot_id, attribution.command_outcome_id,
@@ -6099,8 +6180,9 @@ impl CombatWorld {
         ).ok_or(CombatWorldError::EntityIdExhausted)?;
         let id_count = i64::try_from(needed)
             .map_err(|_| CombatWorldError::EntityIdExhausted)?;
-        self.next_entity_id.checked_add(id_count)
-            .ok_or(CombatWorldError::EntityIdExhausted)?;
+        let first_fragment_id = if id_count == 0 { self.next_entity_id }
+            else { self.reserve_entity_ids(id_count)? };
+        let mut next_fragment_id = first_fragment_id;
 
         let pending = std::mem::take(&mut self.pending_asteroid_breakups);
         for parent in pending {
@@ -6117,7 +6199,8 @@ impl CombatWorld {
                     rng, settings, parent.position,
                     parent.angular_velocity_degrees, profile.speed,
                 );
-                let shard_id = self.next_entity_id;
+                let shard_id = next_fragment_id;
+                next_fragment_id += 1;
                 let effective_health = self.fragmentation.as_ref()
                     .expect("validated fragmentation config")
                     .effective_shard_health(profile.prefab_number)?;
@@ -6152,12 +6235,12 @@ impl CombatWorld {
                     rng, settings, parent.position,
                     parent.angular_velocity_degrees, profile.speed,
                 );
-                let piece_id = self.next_entity_id;
-                self.next_entity_id = piece_id.checked_add(1)
-                    .ok_or(CombatWorldError::EntityIdExhausted)?;
+                let piece_id = next_fragment_id;
+                next_fragment_id += 1;
                 let piece = AsteroidPieceState::new(
                     piece_id, profile, pose, velocity, angular_velocity,
                 );
+                self.reserved_entity_ids.remove(&piece_id);
                 if let Some(slot) = self.free_piece_slots.pop() {
                     self.pieces[slot] = piece;
                 } else {

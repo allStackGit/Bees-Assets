@@ -408,10 +408,7 @@ impl CombatWorld {
         let spec = spec.clone(); // Arc-backed hull; only copied on actual drop.
         let parent_fleet_id = self.fleet_id_by_ship.get(&scout_id).copied()
             .ok_or(CombatWorldError::InvalidFleetIdentity)?;
-        let beacon_id = self.next_entity_id;
-        if beacon_id == i64::MAX {
-            return Err(CombatWorldError::EntityIdExhausted);
-        }
+        let beacon_id = self.reserve_entity_ids(1)?;
         // Preflight before physical creation: source23 cannot introduce an
         // enemy with missing rank/aim inputs into another weapon's range.
         let targeting = if self.weapon_rank_history.frame.is_some() {

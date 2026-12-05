@@ -1571,6 +1571,9 @@ pub struct NativeExportedPolicyLevelSetup<A> {
     pub world_id: WorldId,
     pub level_id: i64,
     pub seed: u64,
+    /// The run-owned Stage allocator also assigns transient native combat
+    /// entities, preventing overlap with source and newly created squads.
+    pub entity_id_allocator: Arc<std::sync::atomic::AtomicI64>,
     pub broadphase_cell_size: f32,
     pub decision_period: NonZeroU32,
     pub initial_full_asteroids: usize,
@@ -5261,6 +5264,7 @@ impl NativePhysicalScene {
             sides,
             allocate_minion: setup.allocate_minion,
         })?;
+        authored.entity_id_allocator = Some(Arc::clone(&setup.entity_id_allocator));
         authored.extraction = setup.extraction;
         authored.campaign_dialogue = setup.campaign_dialogue;
         authored.collision_asteroid_timer = setup.collision_asteroid_timer;
@@ -5546,6 +5550,7 @@ impl NativePhysicalScene {
             .filter_map(|(source, squad)| source.hivemind.map(|inputs| (squad.owner, inputs)))
             .collect();
         Ok(NativeAuthoredLevel {
+            entity_id_allocator: None,
             reserved_ship_ids: Vec::new(),
             extraction: None,
             campaign_dialogue: None,

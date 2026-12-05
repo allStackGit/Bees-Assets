@@ -4,6 +4,7 @@
 //! owning Level. No training-only combat state or guesswork is introduced.
 
 use std::num::NonZeroU32;
+use std::sync::Arc;
 use bees_gameplay::episode::{NativeEpisodeRewardCoordinator, NativeEpisodeRewardError};
 use bees_gameplay::level_events::{NativeLevelEventProcessor, NativeLevelEventError};
 use bees_gameplay::group_rewards::{NativeGroupRewardDelivery, GroupRewardError};
@@ -207,6 +208,9 @@ pub struct NativeAuthoredGroups {
 }
 
 pub struct NativeAuthoredLevel<M, A> {
+    /// Present for imported Unity runs, where combat objects and generated
+    /// squads consume the same authoritative Stage identity stream.
+    pub entity_id_allocator: Option<Arc<std::sync::atomic::AtomicI64>>,
     /// Preserve both unique Stage entity ID and true owning faction for
     /// every future-authored reinforcement hull.
     pub reserved_ship_ids: Vec<(i64, i32)>,
@@ -354,6 +358,7 @@ impl NativeSceneAssets {
         if authored.entities.is_empty() {
             return Err(NativeSceneBuildError::EmptyScene);
         }
+        let entity_id_allocator = authored.entity_id_allocator;
         let mut combat = CombatWorld::new(
             authored.broadphase_bounds,
             authored.broadphase_cell_size,
@@ -461,6 +466,10 @@ impl NativeSceneAssets {
             combat.reserve_future_ship_id(id, side).map_err(NativeSceneBuildError::Combat)?;
         }
         install_ship_attachments(&mut combat, attachments)?;
+        if let Some(allocator) = entity_id_allocator {
+            combat.share_entity_id_allocator(allocator)
+                .map_err(NativeSceneBuildError::Combat)?;
+        }
         combat.seal_authored_ship_recovery();
         if let Some(escort) = authored.episode.escort_status() {
             // The physics trigger and episode terminal share one target.

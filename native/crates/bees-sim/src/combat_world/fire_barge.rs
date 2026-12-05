@@ -66,10 +66,7 @@ impl CombatWorld {
         let Some(&power) = self.fire_barge_bomb_powers.get(&ship_id) else {
             return Ok(false);
         };
-        let shot_id = self.next_entity_id;
-        if shot_id == i64::MAX {
-            return Err(CombatWorldError::EntityIdExhausted);
-        }
+        let shot_id = self.reserve_entity_ids(1)?;
         let asset = self.projectile_assets.by_type(14)
             .ok_or(CombatWorldError::InvalidProjectileType(14))?.clone();
         let position = self.physics.ships()[index].motion.position;
