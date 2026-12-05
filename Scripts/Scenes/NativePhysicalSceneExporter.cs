@@ -421,10 +421,14 @@ internal static class NativePhysicalSceneExporter
         public float angle_radians, rotation_degrees;
         public float rocket_timer_elapsed_seconds;
         public float beam_length_scale;
+        public float bomb_timer_elapsed_seconds, bomb_local_rotation;
         public long shooter_id, target_id, root_shot_id, command_outcome_id;
+        public long contacted_ship_id, shooter_fleet_ship_id;
         public int shooter_side, weapon_slot;
         public bool shooter_is_fire_barge, has_rocket_timer, rocket_timer_start_immediate;
         public bool has_beam_state;
+        public bool has_bomb_state, bomb_pending_damage;
+        public Vector2 bomb_local_offset;
         public List<long> ignored_ship_ids = new List<long>();
         public List<long> hit_ship_ids = new List<long>();
     }
@@ -1025,30 +1029,38 @@ internal static class NativePhysicalSceneExporter
         {
             if (projectile == null || projectile.IsDead) continue;
             int projectileType = (int)projectile.Type;
+            bool isStrikerBomb = projectileType == 12 && projectile is StrikerBomb;
             if (!(projectileType == 1 || projectileType == 2 ||
                   projectileType == 3 || projectileType == 4 ||
                   projectileType == 5 || projectileType == 6 || projectileType == 7 ||
-                  projectileType == 8 ||
+                  projectileType == 8 || projectileType == 12 ||
                   projectileType == 9 || projectileType == 10 ||
-                  projectileType == 11) || !projectile.HasBody ||
-                !projectile.HasCollider || projectile.RlTrackShot ||
+                  projectileType == 11) ||
+                (projectileType == 12 && !isStrikerBomb) ||
+                (projectileType != 12 && (!projectile.HasBody || !projectile.HasCollider ||
+                    projectile.Body == null || projectile.Collider == null)) ||
+                (projectileType == 12 && (projectile.HasBody || projectile.HasCollider)) ||
+                projectile.RlTrackShot ||
                 projectile.CommandOutcomeId != 0 || projectile.Shooter == null ||
                 (projectileType == 4 && !(projectile is PowerShot)) ||
                 (projectileType == 5 && !(projectile is Rocket)) ||
                 (projectileType == 8 && (!(projectile is LaserBeam) ||
                     !(projectile.Weapon is BeamCannon) || projectile.Shooter.IsDead)) ||
                 (projectileType == 9 && !(projectile is SplitterShot)) ||
-                projectile.Body == null || projectile.Collider == null ||
                 projectile.Id <= 0 || projectile.Shooter.Id <= 0 ||
                 projectile.Shooter.Side <= 0 || projectile.Power < 0 ||
-                projectile.Range <= 0 || projectile.RlRootProjectileId <= 0)
+                (projectileType != 12 && projectile.Range <= 0) ||
+                projectile.RlRootProjectileId <= 0)
             {
                 throw new InvalidOperationException(
                     "Cannot export an active projectile without its supported lifecycle state: " +
                     projectile.Id);
             }
-            Vector2 position = projectile.GetPosition();
-            Vector2 velocity = projectile.Body.linearVelocity;
+            Vector2 position = isStrikerBomb
+                ? (Vector2)level.Map.Transform.InverseTransformPoint(projectile.Transform.position)
+                : projectile.GetPosition();
+            Vector2 velocity = projectile.Body != null
+                ? projectile.Body.linearVelocity : Vector2.zero;
             if (!IsFinite(position.x) || !IsFinite(position.y) ||
                 !IsFinite(projectile.StartingPosition.x) ||
                 !IsFinite(projectile.StartingPosition.y) ||
@@ -1114,6 +1126,27 @@ internal static class NativePhysicalSceneExporter
                 captured.has_beam_state = true;
                 captured.beam_length_scale = lengthScale;
                 beam.CopyHitShipIdsTo(captured.hit_ship_ids);
+            }
+            if (isStrikerBomb)
+            {
+                var bomb = (StrikerBomb)projectile;
+                if (!bomb.TryCopyNativeSnapshotState(
+                    out bool pendingDamage, out float elapsed,
+                    out long targetId, out long shooterFleetId,
+                    out Vector2 localOffset, out float localRotation))
+                {
+                    throw new InvalidOperationException(
+                        "Cannot export an active Striker Bomb without its live fuse state: " +
+                        projectile.Id);
+                }
+                captured.has_bomb_state = true;
+                captured.bomb_pending_damage = pendingDamage;
+                captured.bomb_timer_elapsed_seconds = elapsed;
+                captured.contacted_ship_id = targetId;
+                captured.shooter_fleet_ship_id = shooterFleetId;
+                captured.bomb_local_offset = localOffset;
+                captured.bomb_local_rotation = localRotation;
+                captured.target_id = targetId;
             }
             snapshot.projectiles.Add(captured);
         }

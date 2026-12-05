@@ -266,8 +266,9 @@ pub struct NativeAuthoredLevel<M, A> {
     /// neural controllers. Mutually exclusive with lethal contact.
     pub constrain_map_borders: bool,
     pub entities: Vec<NativeAuthoredEntity>,
-    /// Active basic shots, PowerShots, Rockets, SplitterShots and LaserBeams
-    /// captured from an initial Unity scene. Other lifecycles need more state.
+    /// Active basic shots, PowerShots, Rockets, SplitterShots, LaserBeams and
+    /// StrikerBombs captured from an initial Unity scene. Other lifecycles need
+    /// more state.
     pub initial_projectiles: Vec<NativeAuthoredProjectile>,
     pub squads: Vec<NativeAuthoredSquad>,
     /// Exact scenario count, not a population estimate.
@@ -309,6 +310,17 @@ pub struct NativeAuthoredProjectile {
     pub target_id: Option<i64>,
     pub ignored_ship_ids: Vec<i64>,
     pub piercing_hit_ship_ids: Vec<i64>,
+    pub striker_bomb: Option<NativeAuthoredStrikerBomb>,
+}
+
+#[derive(Clone)]
+pub struct NativeAuthoredStrikerBomb {
+    pub contacted_ship_id: i64,
+    pub shooter_fleet_ship_id: i64,
+    pub pending_damage: bool,
+    pub timer_elapsed_seconds: f32,
+    pub local_offset: Vec2,
+    pub local_rotation: f32,
 }
 
 #[derive(Debug)]
@@ -476,11 +488,28 @@ impl NativeSceneAssets {
                         .ok_or(NativeSceneBuildError::Combat(
                             CombatWorldError::InvalidProjectileType(projectile.projectile_type),
                         ))?;
-                    let mut metadata = CombatProjectile::new(
-                        projectile.entity_id, projectile.projectile_type,
-                        projectile.owner, projectile.power, asset.rocket_max_speed,
-                        asset.explosion_events.clone(), asset.split_count,
-                    ).map_err(NativeSceneBuildError::Combat)?;
+                    let mut metadata = if let Some(bomb) = projectile.striker_bomb.as_ref() {
+                        let target_id = projectile.target_id.ok_or(
+                            NativeSceneBuildError::Combat(
+                                CombatWorldError::InvalidRecoveryCheckpoint,
+                            ),
+                        )?;
+                        let mut metadata = CombatProjectile::new_striker_bomb(
+                            projectile.entity_id, projectile.owner, projectile.power,
+                            target_id, bomb.shooter_fleet_ship_id,
+                        ).map_err(NativeSceneBuildError::Combat)?;
+                        metadata.restore_striker_bomb_state(
+                            bomb.pending_damage, bomb.timer_elapsed_seconds,
+                            bomb.local_offset, bomb.local_rotation,
+                        ).map_err(NativeSceneBuildError::Combat)?;
+                        metadata
+                    } else {
+                        CombatProjectile::new(
+                            projectile.entity_id, projectile.projectile_type,
+                            projectile.owner, projectile.power, asset.rocket_max_speed,
+                            asset.explosion_events.clone(), asset.split_count,
+                        ).map_err(NativeSceneBuildError::Combat)?
+                    };
                     if let Some(elapsed) = projectile.rocket_timer_elapsed_seconds {
                         metadata.restore_rocket_timer(
                             elapsed, projectile.rocket_timer_start_immediate,

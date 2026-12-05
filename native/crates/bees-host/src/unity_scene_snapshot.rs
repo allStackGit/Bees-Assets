@@ -57,6 +57,7 @@ use crate::fleet_inventory::{
 };
 use crate::scene_builder::{
     NativeAuthoredEntity, NativeAuthoredShip, NativeAuthoredPolicy, NativeAuthoredProjectile,
+    NativeAuthoredStrikerBomb,
     NativeAuthoredTurret, NativeAuthoredSquad, NativeAuthoredLevel,
     NativeAuthoredGroups, NativeRuntimeBuildError,
     NativeAuthoredPolicyCapabilities, NativeHealingEligibility,
@@ -771,6 +772,9 @@ struct UnityProjectile {
     rotation_degrees: f32,
     rocket_timer_elapsed_seconds: f32,
     beam_length_scale: f32,
+    bomb_timer_elapsed_seconds: f32,
+    bomb_local_rotation: f32,
+    bomb_local_offset: UnityVec2,
     shooter_id: i64,
     shooter_side: i32,
     shooter_is_fire_barge: bool,
@@ -781,6 +785,10 @@ struct UnityProjectile {
     has_rocket_timer: bool,
     rocket_timer_start_immediate: bool,
     has_beam_state: bool,
+    has_bomb_state: bool,
+    bomb_pending_damage: bool,
+    contacted_ship_id: i64,
+    shooter_fleet_ship_id: i64,
     ignored_ship_ids: Vec<i64>,
     hit_ship_ids: Vec<i64>,
 }
@@ -6737,12 +6745,14 @@ impl NativePhysicalScene {
         for projectile in raw.projectiles {
             let id = projectile.entity_id;
             let supported_shot = matches!(projectile.projectile_type,
-                1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11);
+                1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12);
             let position = projectile.position.into_vec();
             let starting_position = projectile.starting_position.into_vec();
             let velocity = projectile.velocity.into_vec();
             if id <= 0 || !seen.insert(id) || !supported_shot || projectile.power < 0 ||
-                projectile.range <= 0 || projectile.shooter_id <= 0 ||
+                (projectile.projectile_type != 12 && projectile.range <= 0) ||
+                (projectile.projectile_type == 12 && projectile.range < 0) ||
+                projectile.shooter_id <= 0 ||
                 !matches!(projectile.shooter_side,
                     side if side == raw.bee_side || side == raw.human_side) ||
                 projectile.root_shot_id <= 0 || projectile.root_shot_id > id ||
@@ -6760,6 +6770,15 @@ impl NativePhysicalScene {
                     !projectile.beam_length_scale.is_finite() ||
                     projectile.beam_length_scale < 1.0)) ||
                 (projectile.projectile_type != 8 && projectile.has_beam_state) ||
+                (projectile.projectile_type == 12 && (!projectile.has_bomb_state ||
+                    projectile.contacted_ship_id <= 0 ||
+                    projectile.contacted_ship_id != projectile.target_id ||
+                    projectile.shooter_fleet_ship_id == 0 ||
+                    !projectile.bomb_timer_elapsed_seconds.is_finite() ||
+                    projectile.bomb_timer_elapsed_seconds < 0.0 ||
+                    !projectile.bomb_local_offset.into_vec().is_finite() ||
+                    !projectile.bomb_local_rotation.is_finite())) ||
+                (projectile.projectile_type != 12 && projectile.has_bomb_state) ||
                 projectile.ignored_ship_ids.iter().any(|&ship_id| ship_id <= 0)
             {
                 return Err(NativeSnapshotError::InvalidProjectile(id));
@@ -6801,6 +6820,32 @@ impl NativePhysicalScene {
             )) {
                 return Err(NativeSnapshotError::InvalidProjectile(id));
             }
+            let striker_bomb = if projectile.projectile_type == 12 {
+                let Some(target_id) = target_id else {
+                    return Err(NativeSnapshotError::InvalidProjectile(id));
+                };
+                if entities.iter().find_map(|entity| match entity {
+                    NativeAuthoredEntity::Ship(ship) if ship.entity_id == target_id => Some(ship.side),
+                    _ => None,
+                }) == Some(projectile.shooter_side) {
+                    return Err(NativeSnapshotError::InvalidProjectile(id));
+                }
+                if shooter.is_some_and(|ship|
+                    ship.fleet_ship_id != Some(projectile.shooter_fleet_ship_id)
+                ) {
+                    return Err(NativeSnapshotError::InvalidProjectile(id));
+                }
+                Some(NativeAuthoredStrikerBomb {
+                    contacted_ship_id: projectile.contacted_ship_id,
+                    shooter_fleet_ship_id: projectile.shooter_fleet_ship_id,
+                    pending_damage: projectile.bomb_pending_damage,
+                    timer_elapsed_seconds: projectile.bomb_timer_elapsed_seconds,
+                    local_offset: projectile.bomb_local_offset.into_vec(),
+                    local_rotation: projectile.bomb_local_rotation,
+                })
+            } else {
+                None
+            };
             let ignored_ship_ids = projectile.ignored_ship_ids;
             let mut unique_ignored = HashSet::with_capacity(ignored_ship_ids.len());
             if ignored_ship_ids.iter().any(|ship_id| !unique_ignored.insert(*ship_id)) {
@@ -6846,6 +6891,7 @@ impl NativePhysicalScene {
                 target_id,
                 ignored_ship_ids,
                 piercing_hit_ship_ids: projectile.hit_ship_ids,
+                striker_bomb,
             });
         }
         // Fire Tanks may break only an actual imported static Obstacle.

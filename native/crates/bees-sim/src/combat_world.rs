@@ -536,6 +536,26 @@ pub struct CombatProjectile {
 }
 
 impl CombatProjectile {
+    /// Restore an attached StrikerBomb's target-local pose and exact timer
+    /// stage before it enters the scene's live projectile collection.
+    pub fn restore_striker_bomb_state(
+        &mut self,
+        pending_damage: bool,
+        timer_elapsed_seconds: f32,
+        local_offset: Vec2,
+        local_rotation: f32,
+    ) -> Result<(), CombatWorldError> {
+        let ImpactBehavior::StrikerBomb(fuse) = &mut self.behavior else {
+            return Err(CombatWorldError::InvalidRecoveryCheckpoint);
+        };
+        if self.projectile_type != 12 || !fuse.restore_active_state(
+            pending_damage, timer_elapsed_seconds, local_offset, local_rotation,
+        ) {
+            return Err(CombatWorldError::InvalidRecoveryCheckpoint);
+        }
+        Ok(())
+    }
+
     /// Restore the source Rocket's repeating acceleration timer at the same
     /// point in its 0.1 second cycle before the shot enters the world.
     pub fn restore_rocket_timer(
@@ -4511,7 +4531,11 @@ impl CombatWorld {
             fuse.set_attachment_offset(local_offset);
             fuse.set_attachment_rotation(body.rotation_degrees - target_pose.rotation_degrees);
         }
-        self.add_projectile(shot, body)
+        self.add_projectile(shot, body)?;
+        // Projectile.Setup captures the targeted StrikerBomb's ordinary
+        // outgoing-damage lease, retained through its delayed damage timer.
+        self.reserve_projectile_damage(entity_id, target_id)?;
+        Ok(())
     }
 
     pub fn add_ship(

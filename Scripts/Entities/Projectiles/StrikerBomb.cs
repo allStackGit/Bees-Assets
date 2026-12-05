@@ -17,6 +17,26 @@ namespace Assets.Scripts.Entities.Projectiles
         private long _shooterFleetShipId;
         private long _contactedShipRuntimeId;
 
+        public bool TryCopyNativeSnapshotState(
+            out bool pendingDamage, out float timerElapsed,
+            out long contactedShipId, out long shooterFleetShipId,
+            out Vector2 localOffset, out float localRotation)
+        {
+            pendingDamage = _killSequenceTimer.IsCanceled;
+            ScaledTimer timer = pendingDamage ? _damageTimer : _killSequenceTimer;
+            timerElapsed = timer.Elapsed;
+            contactedShipId = ContactedShip != null ? ContactedShip.Id : 0;
+            shooterFleetShipId = _shooterFleetShipId;
+            localOffset = Transform.localPosition;
+            localRotation = Transform.localEulerAngles.z;
+            return ContactedShip != null && !ContactedShip.IsDead &&
+                contactedShipId == _contactedShipRuntimeId && shooterFleetShipId != 0 &&
+                !timer.IsCanceled && !float.IsNaN(timerElapsed) &&
+                !float.IsInfinity(timerElapsed) && timerElapsed >= 0f &&
+                Mathf.Abs(timer.Length - (pendingDamage ? 0.5f : 1.5f)) <= 0.0001f &&
+                !float.IsNaN(localRotation) && !float.IsInfinity(localRotation);
+        }
+
         public void Setup(Level level, Weapon weapon, Ship shooter, Ship target, Vector2 startingPosition, float angle, int range, int power, Ship contactedShip)
         {
             base.Setup(level, weapon, shooter, target, startingPosition, angle, range, power);

@@ -61,6 +61,36 @@ impl StrikerBombFuse {
         }
     }
 
+    /// Restore either active source timer phase before the fuse enters the
+    /// world. Finished bombs are retired from GameState and cannot be seeded.
+    pub fn restore_active_state(
+        &mut self,
+        pending_damage: bool,
+        elapsed_seconds: f32,
+        local_attachment_offset: Vec2,
+        local_attachment_rotation: f32,
+    ) -> bool {
+        if !elapsed_seconds.is_finite() || elapsed_seconds < 0.0 ||
+            !local_attachment_offset.is_finite() ||
+            !local_attachment_rotation.is_finite()
+        {
+            return false;
+        }
+        self.stage = if pending_damage {
+            BombStage::PendingDamage
+        } else {
+            BombStage::Fuse
+        };
+        self.timer.length_seconds = if pending_damage { 0.5 } else { 1.5 };
+        self.timer.elapsed_seconds = elapsed_seconds;
+        self.timer.recurring = false;
+        self.timer.canceled = false;
+        self.timer.start_immediate = false;
+        self.local_attachment_offset = local_attachment_offset;
+        self.local_attachment_rotation = Some(local_attachment_rotation);
+        true
+    }
+
     pub fn contacted_ship_id(&self) -> i64 {
         self.contacted_ship_id
     }
