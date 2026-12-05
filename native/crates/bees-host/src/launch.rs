@@ -2426,7 +2426,7 @@ fn run_hivemind_user_data(
 const USAGE: &str = "Usage: bees [play|run|serve] <run.json> [--output-dir <new-dir>] [--capture <frame.ppm>]
        bees hivemind-reconcile <connection-checkpoint.json> --list
        bees hivemind-reconcile <connection-checkpoint.json> --review <review.json>
-       bees hivemind-user-data <endpoint> <user-id> <DataFile> (--get <new-file> | --store <source-file>) --checkpoint <connection.json> [--auth-ticket-env <name>] [--allow-insecure-loopback]
+       bees hivemind-user-data <endpoint> <user-id|steam> <DataFile> (--get <new-file> | --store <source-file>) --checkpoint <connection.json> [--auth-ticket-env <name>] [--allow-insecure-loopback]
        bees menu <catalog.json> --output-dir <battle-runs>
        bees library <library.json> --output-dir <player-save-root>
        bees connect <host:port> --token-file <private-file> --side <1|2> [--spectate]
@@ -3103,8 +3103,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     if first == "hivemind-user-data" {
         let endpoint = args.next().and_then(|value| value.into_string().ok())
             .ok_or_else(|| invalid(USAGE))?;
-        let user_id = args.next().and_then(|value| value.to_str().and_then(|text|
-            text.parse::<u64>().ok())).ok_or_else(|| invalid(USAGE))?;
+        let user_identity = args.next().and_then(|value| value.into_string().ok())
+            .ok_or_else(|| invalid(USAGE))?;
         let data_file = args.next().and_then(|value| value.into_string().ok())
             .ok_or_else(|| invalid(USAGE))?;
         let mut operation = None;
@@ -3133,9 +3133,27 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         }
         let operation = operation.ok_or_else(|| invalid(USAGE))?;
         let checkpoint = checkpoint.ok_or_else(|| invalid(USAGE))?;
-        let auth_ticket = auth_ticket_env.map(|name| env::var(&name)
-            .map_err(|error| contextual("HiveMind authentication ticket environment variable", error)))
-            .transpose()?;
+        let (user_id, auth_ticket) = if user_identity == "steam" {
+            if auth_ticket_env.is_some() {
+                return Err(invalid("Steam identity cannot be combined with --auth-ticket-env").into());
+            }
+            #[cfg(feature = "client")]
+            {
+                let identity = steam_auth::identity().ok_or_else(|| invalid(
+                    "Steam identity or HiveMind Web API ticket is unavailable",
+                ))?;
+                (identity.user_id, Some(identity.ticket_hex))
+            }
+            #[cfg(not(feature = "client"))]
+            return Err(invalid("Steam identity requires a client-enabled build").into());
+        } else {
+            let user_id = user_identity.parse::<u64>()
+                .map_err(|_| invalid("user-id must be a positive integer or 'steam'"))?;
+            let auth_ticket = auth_ticket_env.map(|name| env::var(&name)
+                .map_err(|error| contextual("HiveMind authentication ticket environment variable", error)))
+                .transpose()?;
+            (user_id, auth_ticket)
+        };
         return run_hivemind_user_data(
             endpoint, user_id, data_file, &checkpoint, operation,
             auth_ticket, allow_insecure_loopback,
