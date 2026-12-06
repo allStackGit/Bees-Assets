@@ -821,8 +821,10 @@ def _wait_inference_event(event):
     # On ROCm, even a blocking HIP event can busy-spin in synchronize().
     # The asynchronous DMA completion is still mandatory; poll without
     # monopolizing a logical CPU. Completed events take the fast path.
+    delay = 0.000025
     while not event.query():
-        time.sleep(0.0001)
+        time.sleep(delay)
+        delay = min(0.0001,delay*2)
 
 
 class _InferenceGraphCache:
@@ -893,7 +895,11 @@ class _InferenceGraphCache:
         if len(self.streams) == 1:
             return self.stream
         host_plan = None if prepared is None else prepared[2]
-        layout = None if host_plan is None else host_plan[-1]
+        if host_plan is None:
+            self.lane = 0
+            self.stream = self.streams[0]
+            return self.stream
+        layout = host_plan[-1]
         order = [(self.next_lane+i)%len(self.streams) for i in range(len(self.streams))]
         idle = [i for i in order if self.streams[i].query()]
         # Reuse a ready captured layout first. If busy, use another
@@ -1656,7 +1662,7 @@ def run_local_inference_owner(directory: Path) -> int:
     execution_device = torch.cuda.current_device()
     execution_lane = ThreadPoolExecutor(max_workers=1,
         thread_name_prefix="bees-inference-execute")
-    completion_lane = ThreadPoolExecutor(max_workers=len(graph_cache.streams),
+    completion_lane = ThreadPoolExecutor(max_workers=2*len(graph_cache.streams),
         thread_name_prefix="bees-inference-complete")
     wave_futures = collections.deque()
     primary_lease = PrimaryInferenceLease()
@@ -1722,8 +1728,11 @@ def run_local_inference_owner(directory: Path) -> int:
         # A retained lease permits overlapping graph replays on all lanes.
         # Actual GPU ownership handoffs still fence every stream.
         graph_cache.finish_timings()
-        return completion_lane.submit(
-            complete_wave, pending_outputs, refusals, assembly_started), None
+        # A slow cohort on one stream must not delay replies for a
+        # different stream in the same submission wave.
+        completions = tuple(completion_lane.submit(
+            complete_wave,[item],0,assembly_started) for item in pending_outputs)
+        return completions,(0,0,0,refusals,assembly_started,time.perf_counter())
 
     def complete_wave(pending_outputs, refusals, assembly_started):
         completed_batches = request_count = agent_count = 0
@@ -1769,13 +1778,20 @@ def run_local_inference_owner(directory: Path) -> int:
                 if not launch.done():
                     waiters.append(launch)
                     continue
-                completion,immediate = launch.result()
-                if completion is not None and not completion.done():
-                    waiters.append(completion)
+                completions,immediate = launch.result()
+                outstanding = [future for future in (completions or ()) if not future.done()]
+                if outstanding:
+                    waiters.extend(outstanding)
                     continue
                 ready = (launch,started_at)
-                completed,count,rows,refused,started,finished = (
-                    immediate if completion is None else completion.result())
+                completed,count,rows,refused,started,finished = immediate
+                for future in completions or ():
+                    cb,cr,ca,cf,cs,ce = future.result()
+                    completed += cb
+                    count += cr
+                    rows += ca
+                    refused += cf
+                    started,finished = min(started,cs),max(finished,ce)
                 break
             if ready is not None:
                 wave_futures.remove(ready)
@@ -1897,7 +1913,11 @@ def run_local_inference_owner(directory: Path) -> int:
             # wave and latency, not the number of agents in the simulation.
             target_agents = 32 if overflow else 128
             wave_target = target_agents if overflow else target_agents*len(graph_cache.streams)
-            gather = (min(0.004, recent_forward_seconds) if wave_futures else 0.0)
+            # Do not delay a few agents just because one other lane has
+            # work in flight. Only coalesce briefly while the device has
+            # at least one outstanding wave per lane.
+            gather = (min(0.0005,recent_forward_seconds*0.25)
+                      if len(wave_futures)>=len(graph_cache.streams) else 0.0)
             deadline = time.monotonic()+gather
             while (first_key is not None and len(items)<64
                     and wave_agents<wave_target
