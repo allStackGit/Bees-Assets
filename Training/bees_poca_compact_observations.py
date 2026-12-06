@@ -257,9 +257,31 @@ class CompactObservationPool:
         blocks = (width + BLOCK - 1) // BLOCK
         if not rows or blocks > np.iinfo(np.uint16).max:
             return None
+        # A byte-level OR gives the exact occupied-block count for
+        # canonical wire rows, without expanding any scalar bitmaps.
+        # Explicit positive zeros can only reduce that count.
+        bitmap_bytes = (width+7)//8
+        block_bytes = BLOCK//8
+        reserved = 0
+        for start in range(0,len(rows),128):
+            chunk = rows[start:start+128]
+            bitmap = np.frombuffer(b"".join(row.occupancy for row in chunk),
+                                   dtype=np.uint8).reshape(len(chunk),bitmap_bytes)
+            complete,tail = divmod(bitmap_bytes,block_bytes)
+            if complete:
+                reserved += int(np.count_nonzero(np.bitwise_or.reduce(
+                    bitmap[:,:complete*block_bytes].reshape(len(chunk),complete,block_bytes),
+                    axis=2)))
+            if tail:
+                reserved += int(np.count_nonzero(np.bitwise_or.reduce(
+                    bitmap[:,complete*block_bytes:],axis=1)))
+        size = (len(rows)+1)*8 + reserved*(BLOCK*4+2)+BLOCK*4
+        if size>max_bytes or size*4>len(rows)*width*4*3:
+            return None
         offsets = np.empty(len(rows)+1,dtype=np.int64)
         offsets[0] = 0
-        positions, values = [], []
+        positions = np.empty(reserved,dtype=np.uint16)
+        values = np.empty((reserved+1,BLOCK),dtype=np.float32)
         count = 0
         for start in range(0,len(rows),128):
             chunk = rows[start:start+128]
@@ -285,25 +307,23 @@ class CompactObservationPool:
                 boundary[1:] = block_ids[1:]!=block_ids[:-1]
             unique = block_ids[boundary]
             inverse = np.cumsum(boundary,dtype=np.int64)-1
-            packed = np.zeros((len(unique),BLOCK),dtype=np.uint32)
+            end = count+len(unique)
+            packed = values[count:end].view(np.uint32)
+            packed.fill(0)
             packed[inverse,column%BLOCK] = bits
+            positions[count:end] = unique%blocks
             row_counts = np.bincount(unique//blocks,minlength=len(chunk))
             stop = start+len(chunk)
             np.cumsum(row_counts,dtype=np.int64,out=offsets[start+1:stop+1])
             offsets[start+1:stop+1] += count
-            count += len(unique)
-            size = offsets.nbytes + count*(BLOCK*4+2)+BLOCK*4
-            if size > max_bytes or size*4 > len(rows)*width*4*3:
-                return None
-            positions.append((unique%blocks).astype(np.uint16))
-            values.append(packed.view(np.float32))
-        packed = np.empty((count+1,BLOCK),dtype=np.float32)
-        cursor = 0
-        for part in values:
-            packed[cursor:cursor+len(part)] = part
-            cursor += len(part)
-        packed[-1].fill(0)
-        return cls(width,offsets,np.concatenate(positions),torch.from_numpy(packed))
+            count = end
+        values[count].fill(0)
+        if count != reserved:
+            # Malformed-but-representable explicit zeros do not pin
+            # overallocated backing arrays or alter canonical identity.
+            positions = positions[:count].copy()
+            values = values[:count+1].copy()
+        return cls(width,offsets,positions,torch.from_numpy(values))
 
     def cpu_lookup(self):
         if self.device.type != "cpu":
@@ -798,8 +818,8 @@ class PreparedObservationChunks:
         result = []
         for lo, hi in zip(pool.offsets[:-1], pool.offsets[1:]):
             digest = hashlib.blake2b(digest_size=16)
-            digest.update(pool.positions[lo:hi].tobytes())
-            digest.update(values[lo:hi].tobytes())
+            digest.update(pool.positions[lo:hi].view(np.uint8))
+            digest.update(values[lo:hi].view(np.uint8).reshape(-1))
             result.append(digest.digest())
         return result
 
