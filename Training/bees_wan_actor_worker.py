@@ -1137,6 +1137,7 @@ def run_local_inference_owner(directory: Path) -> int:
     Independent collectors keep CPU Unity IPC and trajectory ownership. The
     service is private to the container and never accepts WAN traffic.
     """
+    from concurrent.futures import ThreadPoolExecutor
     from multiprocessing.connection import Listener
     from mlagents.torch_utils import torch, set_torch_config
     from bees_hub_live_metrics import try_overflow_gpu
@@ -1548,6 +1549,119 @@ def run_local_inference_owner(directory: Path) -> int:
         last_memory_signature = signature
         last_metric_at = now
 
+    # The dispatcher owns authorization and immutable host assembly. A
+    # single execution lane owns the GPU stream, captures and device lease.
+    # Two outstanding waves are sufficient to prepare the next host batch
+    # while the previous one executes, without an unbounded policy queue.
+    execution_device = torch.cuda.current_device()
+    def initialize_execution_lane():
+        torch.cuda.set_device(execution_device)
+        torch.set_default_device("cuda")
+
+    execution_lane = ThreadPoolExecutor(max_workers=1,
+        thread_name_prefix="bees-inference-execute",
+        initializer=initialize_execution_lane)
+    wave_futures = collections.deque()
+
+    def execute_wave(prepared, assembly_seconds):
+        refusals = request_count = agent_count = 0
+        with try_overflow_gpu() as admitted:
+            if not admitted:
+                for _,group,_,_,_ in prepared:
+                    refusals += len(group)
+                    for _,_,result in group:
+                        respond(result,None)
+                return (0, 0, 0, refusals, 0.0)
+            pending_outputs = []
+            wave_started = time.perf_counter()
+            completed_batches = 0
+            failed_launch = False
+            for key,group,combined,ids,host_plan in prepared:
+                try:
+                    policy = policies[key]
+                    stage_cpu=time.thread_time()
+                    with torch.inference_mode():
+                        if getattr(policy,"bees_batch_inference_safe",False):
+                            info = policy.get_action(combined.dense() if isinstance(combined,CompactLocalDecisions) else combined,0)
+                            output = {**info.outputs,"action":info.action,"env_action":info.env_action}
+                        elif graph_cache is not None:
+                            graph_cache.stream.wait_stream(torch.cuda.current_stream())
+                            with torch.cuda.stream(graph_cache.stream):
+                                output = _evaluate_structured_inference(
+                                    policy,combined,ids,graph_cache,defer=True,
+                                    prepared=host_plan)
+                        else:
+                            output = _evaluate_structured_inference(
+                                policy,combined,ids,prepared=host_plan)
+                    add_stage(prepare_forward_cpu_seconds=time.thread_time()-stage_cpu)
+                    pending_outputs.append((group,len(combined),output))
+                except torch.cuda.OutOfMemoryError as exc:
+                    failed_launch = True
+                    if overflow:
+                        refusals += len(group)
+                        torch.cuda.empty_cache()
+                    for _,_,result in group:
+                        respond(result,None,error=None if overflow else exc)
+                except Exception as exc:
+                    failed_launch = True
+                    for _,_,result in group:
+                        respond(result,error=exc)
+            for group,count,output in pending_outputs:
+                try:
+                    if callable(output):
+                        stage_wall,stage_cpu=time.perf_counter(),time.thread_time()
+                        output = output()
+                        add_stage(output_wait_wall_seconds=time.perf_counter()-stage_wall,
+                                  output_wait_cpu_seconds=time.thread_time()-stage_cpu)
+                    completed_batches += 1
+                    request_count += len(group)
+                    agent_count += count
+                    stage_cpu=time.thread_time()
+                    offset = 0
+                    replies = []
+                    for steps,_,result in group:
+                        end = offset+len(steps)
+                        replies.append((result,{name:_slice_local_inference(value,offset,end)
+                                                for name,value in output.items()}))
+                        offset = end
+                    respond_completed(replies)
+                    add_stage(reply_split_cpu_seconds=time.thread_time()-stage_cpu)
+                except Exception as exc:
+                    failed_launch = True
+                    for _,_,result in group:
+                        respond(result,error=exc)
+            if graph_cache is not None and failed_launch:
+                # Successful deferred outputs have synchronized their
+                # events already. Drain any incomplete launch on error.
+                graph_cache.stream.synchronize()
+            graph_cache.finish_timings()
+            if shared_primary or overflow:
+                # Publish memory growth before releasing the device lease.
+                publish_statistics(time.monotonic(),memory_changed=True)
+            elapsed = (assembly_seconds+time.perf_counter()-wave_started
+                       if completed_batches else 0.0)
+        return (completed_batches, request_count, agent_count, refusals, elapsed)
+
+    def retire_wave(*, wait=False):
+        nonlocal batches, requests, agents, inference_seconds
+        nonlocal total_batches, total_requests, total_agents, total_refusals
+        nonlocal total_inference_seconds, recent_forward_seconds
+        if not wave_futures or (not wait and not wave_futures[0].done()):
+            return False
+        completed, count, rows, refused, elapsed = wave_futures.popleft().result()
+        batches += completed
+        requests += count
+        agents += rows
+        total_batches += completed
+        total_requests += count
+        total_agents += rows
+        total_refusals += refused
+        if completed:
+            inference_seconds += elapsed
+            total_inference_seconds += elapsed
+            recent_forward_seconds = 0.9*recent_forward_seconds+0.1*elapsed/completed
+        return True
+
     for index in range(2):
         threading.Thread(target=fetch_snapshots, daemon=True,
                          name=f"bees-inference-snapshot-{index}").start()
@@ -1557,14 +1671,24 @@ def run_local_inference_owner(directory: Path) -> int:
     carried_item = None
     try:
         while True:
+            while retire_wave():
+                pass
             try:
                 if carried_item is None:
                     first = pending.get(timeout=5)
                 else:
                     first,carried_item = carried_item,None
             except queue.Empty:
-                publish_statistics(time.monotonic())
+                while retire_wave():
+                    pass
+                if not wave_futures:
+                    publish_statistics(time.monotonic())
                 continue
+            # A policy bind, retirement or snapshot replacement cannot
+            # change model storage until all earlier actions are delivered.
+            if first[1][0] != "infer":
+                while retire_wave(wait=True):
+                    pass
             items = [first]
             # Batch by verified model identity, not merely the number of
             # clients that have sent a message. With asynchronous collectors
@@ -1914,89 +2038,10 @@ def run_local_inference_owner(directory: Path) -> int:
                 assembly_seconds = time.perf_counter()-assembly_started
                 if not prepared:
                     continue
-                with try_overflow_gpu() as admitted:
-                    if not admitted:
-                        for _,group,_,_,_ in prepared:
-                            total_refusals += len(group)
-                            for _,_,result in group:
-                                respond(result,None)
-                        continue
-                    pending_outputs = []
-                    wave_started = time.perf_counter()
-                    completed_batches = 0
-                    failed_launch = False
-                    for key,group,combined,ids,host_plan in prepared:
-                        try:
-                            policy = policies[key]
-                            stage_cpu=time.thread_time()
-                            with torch.inference_mode():
-                                if getattr(policy,"bees_batch_inference_safe",False):
-                                    info = policy.get_action(combined.dense() if isinstance(combined,CompactLocalDecisions) else combined,0)
-                                    output = {**info.outputs,"action":info.action,"env_action":info.env_action}
-                                elif graph_cache is not None:
-                                    graph_cache.stream.wait_stream(torch.cuda.current_stream())
-                                    with torch.cuda.stream(graph_cache.stream):
-                                        output = _evaluate_structured_inference(
-                                            policy,combined,ids,graph_cache,defer=True,
-                                            prepared=host_plan)
-                                else:
-                                    output = _evaluate_structured_inference(
-                                        policy,combined,ids,prepared=host_plan)
-                            add_stage(prepare_forward_cpu_seconds=time.thread_time()-stage_cpu)
-                            pending_outputs.append((group,len(combined),output))
-                        except torch.cuda.OutOfMemoryError as exc:
-                            failed_launch = True
-                            if overflow:
-                                total_refusals += len(group)
-                                torch.cuda.empty_cache()
-                            for _,_,result in group:
-                                respond(result,None,error=None if overflow else exc)
-                        except Exception as exc:
-                            failed_launch = True
-                            for _,_,result in group:
-                                respond(result,error=exc)
-                    for group,count,output in pending_outputs:
-                        try:
-                            if callable(output):
-                                stage_wall,stage_cpu=time.perf_counter(),time.thread_time()
-                                output = output()
-                                add_stage(output_wait_wall_seconds=time.perf_counter()-stage_wall,
-                                          output_wait_cpu_seconds=time.thread_time()-stage_cpu)
-                            completed_batches += 1
-                            batches += 1
-                            total_batches += 1
-                            requests += len(group)
-                            total_requests += len(group)
-                            agents += count
-                            total_agents += count
-                            stage_cpu=time.thread_time()
-                            offset = 0
-                            replies = []
-                            for steps,_,result in group:
-                                end = offset+len(steps)
-                                replies.append((result,{name:_slice_local_inference(value,offset,end)
-                                                        for name,value in output.items()}))
-                                offset = end
-                            respond_completed(replies)
-                            add_stage(reply_split_cpu_seconds=time.thread_time()-stage_cpu)
-                        except Exception as exc:
-                            failed_launch = True
-                            for _,_,result in group:
-                                respond(result,error=exc)
-                    if graph_cache is not None and failed_launch:
-                        # Successful deferred outputs have synchronized their
-                        # events already. Drain any incomplete launch on error.
-                        graph_cache.stream.synchronize()
-                    graph_cache.finish_timings()
-                    if completed_batches:
-                        # Count overlapped owner wall time once, not once per
-                        # overlapping cohort. Gathering uses amortized latency.
-                        elapsed = assembly_seconds+time.perf_counter()-wave_started
-                        inference_seconds += elapsed
-                        total_inference_seconds += elapsed
-                        recent_forward_seconds = 0.9*recent_forward_seconds+0.1*elapsed/completed_batches
-                    if shared_primary or overflow:
-                        publish_statistics(time.monotonic(),memory_changed=True)
+                while len(wave_futures) >= 2:
+                    retire_wave(wait=True)
+                wave_futures.append(execution_lane.submit(
+                    execute_wave, prepared, assembly_seconds))
 
             if grouped_keys:
                 used = {key for mapping in references.values() for key in mapping.values()}
@@ -2005,7 +2050,8 @@ def run_local_inference_owner(directory: Path) -> int:
                 if retire:
                     collect_unused()
             now = time.monotonic()
-            publish_statistics(now)
+            if not wave_futures:
+                publish_statistics(now)
             if now - window_start >= 30:
                 print(f"[Bees local inference] window={now-window_start:.2f}s "
                       f"batches={batches} requests={requests} agents={agents} "
@@ -2020,6 +2066,7 @@ def run_local_inference_owner(directory: Path) -> int:
                 batches = requests = agents = 0
                 inference_seconds = 0.0
     finally:
+        execution_lane.shutdown(wait=True)
         listener.close()
     return 0
 
