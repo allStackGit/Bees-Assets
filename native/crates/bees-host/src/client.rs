@@ -995,6 +995,9 @@ impl NativeClient {
         fixed_dt: Duration, cursor_drawn: &mut bool,
     ) -> Result<NativeClientAction, Box<dyn std::error::Error>> {
         self.rendered_frame_delta_seconds = 0.0;
+        // Time.deltaTime for this frame uses the scale active before its
+        // input events; a speed-button press applies to the next frame.
+        let frame_time_scale = self.battle_speed();
         self.audio.set_gameplay_enabled(
             self.game_audio_enabled.get(self.selected_world).copied().unwrap_or(true),
         );
@@ -3194,7 +3197,7 @@ impl NativeClient {
         } else if !self.paused && !self.show_controls_help && !briefing &&
             view.terminal_result.is_none()
         {
-            self.rendered_frame_delta_seconds = elapsed * self.battle_speed();
+            self.rendered_frame_delta_seconds = elapsed * frame_time_scale;
         }
         self.pending_steps = due;
         let step = due > 0;
