@@ -2804,11 +2804,11 @@ def _evaluate_poca_trajectory_batch(
                 # This helper adds the focal member; subtract one from
                 # the authoritative total (which can include a masked focal).
                 _poca_prepare_parallel_max_agents(trainer.optimizer, bootstrap_members-1)
-                return (
-                    {name: ModelUtils.to_numpy(value) for name, value in value_estimates.items()},
-                    {name: ModelUtils.to_numpy(value) for name, value in baseline_estimates.items()},
-                    {"extrinsic": np.zeros(len(trajectories), dtype=np.float32)},
-                )
+                value_numpy = {name: ModelUtils.to_numpy(value) for name,value in value_estimates.items()}
+                baseline_numpy = (value_numpy if baseline_estimates is value_estimates else
+                                  {name: ModelUtils.to_numpy(value) for name,value in baseline_estimates.items()})
+                return (value_numpy,baseline_numpy,
+                        {"extrinsic": np.zeros(len(trajectories), dtype=np.float32)})
             _POCA_GROUP_BATCH_STATE.valid_rows = next_valid_rows
             _POCA_GROUP_BATCH_STATE.encoded_cache = {}
             with learner_stage("trajectory.critic_bootstrap"):
@@ -2841,11 +2841,11 @@ def _evaluate_poca_trajectory_batch(
                     )
             # Keep the device priority through the final synchronization and
             # device-to-host copies, not only through kernel submission.
-            return (
-                {name: ModelUtils.to_numpy(value) for name, value in value_estimates.items()},
-                {name: ModelUtils.to_numpy(value) for name, value in baseline_estimates.items()},
-                {name: ModelUtils.to_numpy(value) for name, value in next_value_estimates.items()},
-            )
+            value_numpy = {name: ModelUtils.to_numpy(value) for name,value in value_estimates.items()}
+            baseline_numpy = (value_numpy if baseline_estimates is value_estimates else
+                              {name: ModelUtils.to_numpy(value) for name,value in baseline_estimates.items()})
+            return (value_numpy,baseline_numpy,
+                    {name: ModelUtils.to_numpy(value) for name,value in next_value_estimates.items()})
     finally:
         reset_training_slot_limits(slot_token)
         _POCA_GROUP_BATCH_STATE.valid_rows = None
@@ -5113,26 +5113,32 @@ def _poca_residual_attention(module, inp, mask):
     layers = (module.fc_q, module.fc_k, module.fc_v)
     if any(type(layer) is not torch.nn.Linear or layer.bias is None for layer in layers):
         return module(inp, [mask])
-    cache = getattr(_POCA_GROUP_BATCH_STATE, "encoded_cache", None)
-    key = ("qkv-parameters", id(module))
-    packed = None if cache is None else cache.get(key)
-    if packed is None:
-        packed = (torch.cat([layer.weight for layer in layers], dim=0),
-                  torch.cat([layer.bias for layer in layers], dim=0))
-        if cache is not None:
-            cache[key] = packed
     batch, width, embedding = inp.shape
     heads = module.attention.n_heads
     head_size = module.attention.head_size
     norm = F.layer_norm(inp, (embedding,), eps=1e-5)
     from bees_mlagents_structured_policy import learner_linear
-    qkv = learner_linear(norm, *packed).reshape(batch, width, 3, heads, head_size)
-    if width == 1:
+    if width == 1 and not torch.is_grad_enabled():
+        # In the no-grad critic, singleton attention does not consume Q/K.
+        # There is no optimizer participation to preserve, so perform
+        # only the value projection rather than a three-times-wide GEMM.
+        output = learner_linear(norm,module.fc_v.weight,module.fc_v.bias)
+    else:
+        cache = getattr(_POCA_GROUP_BATCH_STATE, "encoded_cache", None)
+        key = ("qkv-parameters", id(module))
+        packed = None if cache is None else cache.get(key)
+        if packed is None:
+            packed = (torch.cat([layer.weight for layer in layers], dim=0),
+                      torch.cat([layer.bias for layer in layers], dim=0))
+            if cache is not None:
+                cache[key] = packed
+        qkv = learner_linear(norm, *packed).reshape(batch, width, 3, heads, head_size)
+    if width == 1 and torch.is_grad_enabled():
         # Softmax over one finite score is exactly one. Still project Q/K:
         # the combined linear backward writes zero gradients to their
         # parameter slices, preserving Adam momentum/participation.
         output = qkv[:, :, 2].reshape(batch, width, embedding)
-    else:
+    elif width != 1:
         q, k, v = qkv.permute(2, 0, 3, 1, 4).contiguous().unbind(0)
         # Retain the pinned vendor's numerical key transform. Its in-place
         # export workaround cannot operate on an unbound projection view.
@@ -7626,12 +7632,15 @@ def _poca_dual_device_forward(
             # Contributions to one objective, never independently normalized.
             return tuple(a+b for a,b in zip(left,right))
 
+        shared_duel_outputs = (actions is None and not torch.is_grad_enabled()
+                               and left[3] is left[2] and right[3] is right[2])
         if actions is None and not torch.is_grad_enabled():
             # Value-only shards return immutable reward-head outputs. Pack
             # them before crossing devices to amortize non-peer D2H fences.
             from bees_poca_device_exchange import transfer_readonly_tensors
             heads = [(index, name, value)
-                     for index in (2, 3) if right[index] is not None
+                     for index in ((2,) if shared_duel_outputs else (2,3))
+                     if right[index] is not None
                      for name, value in right[index].items()]
             received = transfer_readonly_tensors(
                 [value for _, _, value in heads], primary)
@@ -7659,10 +7668,10 @@ def _poca_dual_device_forward(
             join_list(left[0].discrete_list, right[0].discrete_list),
             join_list(left[0].all_discrete_list, right[0].all_discrete_list),
         )
-        return (probs, join(left[1], right[1]),
-                {name: join(value, right[2][name]) for name, value in left[2].items()},
-                None if left[3] is None else
-                {name: join(value, right[3][name]) for name, value in left[3].items()})
+        values = {name: join(value, right[2][name]) for name, value in left[2].items()}
+        baselines = (values if shared_duel_outputs else None if left[3] is None else
+                     {name: join(value, right[3][name]) for name, value in left[3].items()})
+        return probs, join(left[1], right[1]), values, baselines
     except BaseException:
         # OOM fallback must not race an in-flight peer copy or release a
         # device lease while the exchange stream still has outstanding work.
