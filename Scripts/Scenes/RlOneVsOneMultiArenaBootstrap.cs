@@ -305,6 +305,44 @@ internal static class RlTrainingStageProfile
     private static readonly long[] Ticks = new long[Names.Length];
     private static readonly long[] Calls = new long[Names.Length];
     private static readonly long[] LoopStarted = new long[Names.Length];
+    private static readonly long[] LoopCpuStarted = new long[Names.Length];
+    private static readonly long[] LoopCpuNanoseconds = new long[Names.Length];
+    private static bool _threadCpuAvailable;
+
+#if UNITY_STANDALONE_LINUX || UNITY_EDITOR_LINUX
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct NativeTimespec
+    {
+        public long Seconds;
+        public long Nanoseconds;
+    }
+
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "clock_gettime")]
+    private static extern int ClockGetTime(int clock, out NativeTimespec value);
+#elif UNITY_STANDALONE_WIN || UNITY_EDITOR_WIN
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    private static extern bool GetThreadTimes(IntPtr thread, out long creation, out long exit,
+        out long kernel, out long user);
+#endif
+
+    // Unlike Stopwatch, this clock advances only while the calling main
+    // thread executes. Keep it at the coarse player-loop boundary, not
+    // inside the much more frequently called per-agent instrumentation.
+    private static long ThreadCpuNanoseconds()
+    {
+#if UNITY_STANDALONE_LINUX || UNITY_EDITOR_LINUX
+        const int ThreadCpuTimeId = 3;
+        return ClockGetTime(ThreadCpuTimeId, out NativeTimespec value) == 0
+            ? value.Seconds * 1000000000L + value.Nanoseconds : -1L;
+#elif UNITY_STANDALONE_WIN || UNITY_EDITOR_WIN
+        // GetCurrentThread returns the calling thread's pseudo-handle (-2).
+        return GetThreadTimes(new IntPtr(-2), out _, out _, out long kernel, out long user)
+            ? (kernel + user) * 100L : -1L;
+#else
+        return -1L;
+#endif
+    }
     private static readonly bool[] LoopInstalled = new bool[Names.Length];
     private static readonly string Root = Environment.GetEnvironmentVariable("BEES_RL_PROFILE_DIR");
     private static double _nextWrite;
@@ -319,6 +357,15 @@ internal static class RlTrainingStageProfile
     private static void InstallLoop()
     {
         if (string.IsNullOrEmpty(Root) || !RlOneVsOneTrainingBootstrap.IsDedicatedTrainingRuntime) return;
+        try
+        {
+            _threadCpuAvailable = ThreadCpuNanoseconds() >= 0;
+        }
+        catch (Exception exception)
+        {
+            _threadCpuAvailable = false;
+            Debug.LogWarning("RL thread CPU profiling unavailable: " + exception.Message);
+        }
         try
         {
             PlayerLoopSystem loop = PlayerLoop.GetCurrentPlayerLoop();
@@ -352,7 +399,15 @@ internal static class RlTrainingStageProfile
                 list.Insert(i, new PlayerLoopSystem
                 {
                     type = typeof(LoopBegin),
-                    updateDelegate = () => LoopStarted[index] = System.Diagnostics.Stopwatch.GetTimestamp()
+                    updateDelegate = () =>
+                    {
+                        if (_threadCpuAvailable)
+                        {
+                            LoopCpuStarted[index] = ThreadCpuNanoseconds();
+                            if (LoopCpuStarted[index] < 0) _threadCpuAvailable = false;
+                        }
+                        LoopStarted[index] = System.Diagnostics.Stopwatch.GetTimestamp();
+                    }
                 });
                 list.Insert(i + 2, new PlayerLoopSystem
                 {
@@ -362,6 +417,14 @@ internal static class RlTrainingStageProfile
                         long started = LoopStarted[index];
                         if (started == 0) return;
                         Ticks[index] += System.Diagnostics.Stopwatch.GetTimestamp() - started;
+                        if (_threadCpuAvailable)
+                        {
+                            long ended = ThreadCpuNanoseconds();
+                            if (ended >= LoopCpuStarted[index])
+                                LoopCpuNanoseconds[index] += ended - LoopCpuStarted[index];
+                            else
+                                _threadCpuAvailable = false;
+                        }
                         Calls[index]++;
                         LoopStarted[index] = 0;
                     }
@@ -408,6 +471,8 @@ internal static class RlTrainingStageProfile
                 if (i >= FirstLoopStage && !LoopInstalled[i]) continue;
                 values[Names[i] + "_seconds"] = Ticks[i] / (double)System.Diagnostics.Stopwatch.Frequency;
                 values[Names[i] + "_calls"] = Calls[i];
+                if (i >= FirstLoopStage && _threadCpuAvailable)
+                    values[Names[i] + "_main_thread_cpu_seconds"] = LoopCpuNanoseconds[i] / 1000000000d;
             }
             var record = new Dictionary<string, object>
             {
