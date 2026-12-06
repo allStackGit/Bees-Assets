@@ -1406,9 +1406,20 @@ def prepare_packed_inference(policy, observations, *, compact=False, graph_bucke
             features["action_mask"] = action_mask
         if not cpu_direct:
             flat_values = np.concatenate([value.reshape(-1) for value in features.values()])
+    # The immutable layout is a CPU-only property of the packed plan. Build
+    # it on the dispatcher, not inside the GPU launch lane on every replay.
+    layout = None
+    if graph_buckets:
+        layout = (
+            tuple((name,tuple(sorted(meta.items())) if isinstance(meta,dict) else meta)
+                  for name,meta in scope.items()),
+            tuple((name,len(array)) for name,array in arrays),
+            tuple((name,len(array),maximum) for name,array,maximum in segments),
+            tuple((name,value.shape) for name,value in features.items()),
+        )
     return (device, scope, arrays, segments, features, graph_buckets, cpu_direct,
             None if cpu_direct else index_values,
-            flat_values if compact and not cpu_direct else None)
+            flat_values if compact and not cpu_direct else None, layout)
 
 
 _UNPREPARED_INFERENCE = object()
@@ -1430,7 +1441,7 @@ def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=F
         yield
         return
     (device, scope, arrays, segments, features, graph_buckets, cpu_direct,
-     index_values, flat_values) = prepared
+     index_values, flat_values, layout) = prepared
     graph_key = None
     if cpu_direct:
         for name, array in arrays:
@@ -1447,13 +1458,6 @@ def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=F
     elif graph_buckets and graph_staging is not None:
         # Scalar metadata and all view shapes determine the captured code
         # paths, offsets and launch dimensions. Never key by tensor values.
-        layout = (
-            tuple((name,tuple(sorted(meta.items())) if isinstance(meta,dict) else meta)
-                  for name,meta in scope.items()),
-            tuple((name,len(array)) for name,array in arrays),
-            tuple((name,len(array),maximum) for name,array,maximum in segments),
-            tuple((name,value.shape) for name,value in features.items()),
-        )
         indices,flat,graph_key = graph_staging(policy,layout,index_values,flat_values,device)
     else:
         indices = torch.from_numpy(index_values).to(device=device,non_blocking=True)
