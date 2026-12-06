@@ -5407,19 +5407,22 @@ def _poca_dual_input_plan(snapshot):
     # Exact group IDs already interned against focal rows need not be
     # encoded again. Retain actor row order and map the critic references
     # directly to the first matching focal row in this minibatch.
-    focal_map = {}
+    shared_ids = first_rows = None
     if focal_ids is not None and len(pools) == 1:
-        for row, identity in enumerate(focal_ids[local]):
-            if identity >= 0:
-                focal_map.setdefault(int(identity), row)
+        identities = focal_ids[local]
+        shared_ids, first_rows = np.unique(identities, return_index=True)
+        valid = shared_ids >= 0
+        shared_ids, first_rows = shared_ids[valid], first_rows[valid]
     for pool in pools.values():
-        ids = np.unique(np.concatenate(pool.pop("parts"))).astype(np.int64, copy=False)
-        if focal_map:
-            shared_ids = np.fromiter(focal_map, dtype=np.int64)
-            extra = ids[~np.isin(ids, shared_ids)]
+        parts = pool.pop("parts")
+        ids = np.unique(parts[0] if len(parts) == 1 else np.concatenate(parts)).astype(np.int64, copy=False)
+        if shared_ids is not None and len(shared_ids):
+            locations = np.searchsorted(shared_ids, ids)
+            locations = np.minimum(locations, len(shared_ids)-1)
+            in_focal = shared_ids[locations] == ids
+            extra = ids[~in_focal]
             lookup = np.empty(len(ids), dtype=np.int64)
-            in_focal = np.isin(ids, shared_ids)
-            lookup[in_focal] = [focal_map[int(i)] for i in ids[in_focal]]
+            lookup[in_focal] = first_rows[locations[in_focal]]
             lookup[~in_focal] = offset + np.arange(len(extra), dtype=np.int64)
         else:
             extra = ids
@@ -5429,20 +5432,28 @@ def _poca_dual_input_plan(snapshot):
     input_rows = len(local) + int(counts.sum())
     if not common_backing and input_rows-offset < POCA_DEDUP_MIN_SAVED_ROWS:
         return plan
-    masks = ({name:[mask[local]] for name,mask in presence.items()} if presence is not None else None)
-    for pool in pools.values():
-        group_presence = pool.pop("presence")
-        if masks is not None:
-            if group_presence is None:
-                masks = None
-            else:
-                for name,parts in masks.items():
-                    parts.append(group_presence[name][pool["ids"]])
     packed_plan = None
-    if masks is not None:
-        packed_plan = _poca_plan_from_presence(
-            {name:np.concatenate(parts, axis=0) for name,parts in masks.items()},
-            np.arange(offset, dtype=np.int64))
+    if actor_plan is not None and all(p["presence"] is not None for p in pools.values()):
+        # Reuse the actor's already sorted focal indices. Append only
+        # occupied extra-group slots, without constructing a dense union of
+        # masks and gathering/scanning the focal masks a second time.
+        scope = {}
+        for name in presence:
+            entry = actor_plan["full"][name]
+            slots = entry["slot_count"]
+            active = [entry["active"].numpy()]
+            row_offset = len(local)
+            for pool in pools.values():
+                ids = pool["ids"]
+                if len(ids):
+                    mask = pool["presence"][name]
+                    if mask.shape[1] != slots:
+                        raise RuntimeError("Inconsistent POCA packed slot width.")
+                    active.append(np.flatnonzero(mask[ids].reshape(-1))+row_offset*slots)
+                row_offset += len(ids)
+            scope[name] = _poca_packed_slot_entry(
+                active[0] if len(active)==1 else np.concatenate(active), offset, slots)
+        packed_plan = {"full": scope}
         if weapon_index is not None and common_backing:
             union_rows = np.concatenate([local, *(p["ids"] for p in pools.values())])
             weapon_index.add_plan(packed_plan, union_rows)
