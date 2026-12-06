@@ -3924,11 +3924,22 @@ impl NativeSoftwareRenderer {
                 // Fill their actual collider outline so Maze, Three Paths,
                 // Forest blocks and The Wall retain the authored terrain
                 // color and solid appearance in both native clients.
-                let color = if obstacle.kind == bees_sim::obstacle::ObstacleKind::StaticObstacle {
-                    0xb48080
-                } else if visible { 0x9bd2ae } else { 0x758496 };
-                if obstacle.kind == bees_sim::obstacle::ObstacleKind::StaticObstacle {
-                    self.fill_shape(body.shape(), body.pose, color);
+                let source_tint = match obstacle.kind {
+                    bees_sim::obstacle::ObstacleKind::StaticObstacle =>
+                        Some((super::SOURCE_STATIC_OBSTACLE_TINT, 255)),
+                    // Top Border.prefab uses the same white square with its
+                    // authored coral tint and 0.823529 alpha.
+                    bees_sim::obstacle::ObstacleKind::MapBorder => Some((
+                        super::SOURCE_MAP_BORDER_TINT,
+                        super::SOURCE_MAP_BORDER_ALPHA,
+                    )),
+                    _ => None,
+                };
+                let color = source_tint.map_or_else(
+                    || if visible { 0x9bd2ae } else { 0x758496 }, |(color, _)| color,
+                );
+                if let Some((_, alpha)) = source_tint {
+                    self.fill_shape(body.shape(), body.pose, color, alpha);
                     counts.terrain_sprite_draws += 1;
                 }
                 self.shape(body.shape(), body.pose, color);
@@ -6628,7 +6639,7 @@ impl NativeSoftwareRenderer {
         }
     }
 
-    fn fill_shape(&mut self, shape: &ShipShape, pose: Pose, color: u32) {
+    fn fill_shape(&mut self, shape: &ShipShape, pose: Pose, color: u32, alpha: u8) {
         let to_screen = |point: Vec2| {
             let point = pose.transform_point(point);
             let (x, y) = self.project(point);
@@ -6641,23 +6652,23 @@ impl NativeSoftwareRenderer {
                     *offset + Vec2::new(half_extents.x, half_extents.y),
                     *offset + Vec2::new(-half_extents.x, half_extents.y)];
                 let screen = corners.map(to_screen);
-                self.fill_screen_polygon(&screen, color);
+                self.fill_screen_polygon(&screen, color, alpha);
             }
             ShipShape::Polygon(vertices) => {
                 let screen = vertices.iter().copied().map(to_screen).collect::<Vec<_>>();
-                self.fill_screen_polygon(&screen, color);
+                self.fill_screen_polygon(&screen, color, alpha);
             }
             ShipShape::CompoundPolygon(paths) => {
                 for vertices in paths.iter() {
                     let screen = vertices.iter().copied().map(to_screen).collect::<Vec<_>>();
-                    self.fill_screen_polygon(&screen, color);
+                    self.fill_screen_polygon(&screen, color, alpha);
                 }
             }
             ShipShape::Circle { .. } => {}
         }
     }
 
-    fn fill_screen_polygon(&mut self, vertices: &[Vec2], color: u32) {
+    fn fill_screen_polygon(&mut self, vertices: &[Vec2], color: u32, alpha: u8) {
         if vertices.len() < 3 || vertices.len() > 64 ||
             vertices.iter().any(|point| !point.is_finite()) { return; }
         let min_y = vertices.iter().map(|point| point.y).fold(f32::INFINITY, f32::min)
@@ -6687,7 +6698,20 @@ impl NativeSoftwareRenderer {
                 let start = (pair[0] - 0.5).ceil().max(0.0) as usize;
                 let end = (pair[1] - 0.5).ceil().min(self.width as f32) as usize;
                 if start < end {
-                    self.pixels[y * self.width + start..y * self.width + end].fill(color);
+                    let pixels = &mut self.pixels[y * self.width + start..y * self.width + end];
+                    if alpha == u8::MAX {
+                        pixels.fill(color);
+                    } else {
+                        let source = [(color >> 16) & 255, (color >> 8) & 255, color & 255];
+                        let foreground = u32::from(alpha);
+                        let background = 255 - foreground;
+                        for pixel in pixels {
+                            let red = (source[0] * foreground + ((*pixel >> 16) & 255) * background + 127) / 255;
+                            let green = (source[1] * foreground + ((*pixel >> 8) & 255) * background + 127) / 255;
+                            let blue = (source[2] * foreground + (*pixel & 255) * background + 127) / 255;
+                            *pixel = (red << 16) | (green << 8) | blue;
+                        }
+                    }
                 }
             }
         }

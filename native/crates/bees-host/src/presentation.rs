@@ -16,6 +16,10 @@ use bees_sim::geometry::Vec2;
 use bees_hivemind::session::SquadLifetime;
 use std::collections::{HashMap, HashSet};
 
+const SOURCE_STATIC_OBSTACLE_TINT: u32 = 0xb48080;
+const SOURCE_MAP_BORDER_TINT: u32 = 0xff8d75;
+const SOURCE_MAP_BORDER_ALPHA: u8 = 210;
+
 #[derive(Default)]
 pub(crate) struct BeaconAlertWorkspace {
     pub alerts: HashSet<i64>,

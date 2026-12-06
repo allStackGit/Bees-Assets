@@ -2600,20 +2600,22 @@ impl RemotePrimaryHull {
         }
     }
 
-    fn fill_source_obstacle(&self, pixels: &mut [u32], camera: NativeCamera, color: u32) {
+    fn fill_source_obstacle(&self, pixels: &mut [u32], camera: NativeCamera,
+        color: u32, alpha: u8)
+    {
         match self {
             Self::Polygon { vertices, len } =>
-                fill_remote_polygon(pixels, &vertices[..*len], camera, color),
+                fill_remote_polygon(pixels, &vertices[..*len], camera, color, alpha),
             Self::LargePolygon { vertices } =>
-                fill_remote_polygon(pixels, vertices, camera, color),
+                fill_remote_polygon(pixels, vertices, camera, color, alpha),
             Self::CompoundPolygon { vertices, ranges, path_count } => {
                 for &(start, len) in &ranges[..*path_count] {
-                    fill_remote_polygon(pixels, &vertices[start..start + len], camera, color);
+                    fill_remote_polygon(pixels, &vertices[start..start + len], camera, color, alpha);
                 }
             }
             Self::LargeCompoundPolygon { vertices, ranges } => {
                 for &(start, len) in ranges.iter() {
-                    fill_remote_polygon(pixels, &vertices[start..start + len], camera, color);
+                    fill_remote_polygon(pixels, &vertices[start..start + len], camera, color, alpha);
                 }
             }
             Self::Circle { .. } => {}
@@ -2622,7 +2624,7 @@ impl RemotePrimaryHull {
 }
 
 fn fill_remote_polygon(pixels: &mut [u32], vertices: &[Vec2],
-    camera: NativeCamera, color: u32)
+    camera: NativeCamera, color: u32, alpha: u8)
 {
     if vertices.len() < 3 || vertices.len() > 64 { return; }
     let mut screen_vertices = [Vec2::ZERO; 64];
@@ -2655,7 +2657,20 @@ fn fill_remote_polygon(pixels: &mut [u32], vertices: &[Vec2],
             let start = (pair[0] - 0.5).ceil().max(0.0) as usize;
             let end = (pair[1] - 0.5).ceil().min(FIELD as f32) as usize;
             if start < end {
-                pixels[y * WIDTH + start..y * WIDTH + end].fill(color);
+                let row = &mut pixels[y * WIDTH + start..y * WIDTH + end];
+                if alpha == u8::MAX {
+                    row.fill(color);
+                } else {
+                    let source = [(color >> 16) & 255, (color >> 8) & 255, color & 255];
+                    let foreground = u32::from(alpha);
+                    let background = 255 - foreground;
+                    for pixel in row {
+                        let red = (source[0] * foreground + ((*pixel >> 16) & 255) * background + 127) / 255;
+                        let green = (source[1] * foreground + ((*pixel >> 8) & 255) * background + 127) / 255;
+                        let blue = (source[2] * foreground + (*pixel & 255) * background + 127) / 255;
+                        *pixel = (red << 16) | (green << 8) | blue;
+                    }
+                }
             }
         }
     }
@@ -3476,13 +3491,21 @@ fn draw(pixels: &mut [u32], state: Option<&Value>, camera: Option<NativeCamera>,
             if let Some(point)=visual.position(obj, 2, fraction) {
                 let id = obj["id"].as_i64().unwrap_or(-1);
                 if !artwork.asteroids.contains(&id) && !artwork.fire_tanks.contains(&id) {
-                    let terrain = obj["kind"].as_u64() ==
-                        Some(bees_sim::obstacle::ObstacleKind::StaticObstacle as u64);
+                    let source_tint = match obj["kind"].as_u64() {
+                        Some(kind) if kind == bees_sim::obstacle::ObstacleKind::StaticObstacle as u64 =>
+                            Some((super::SOURCE_STATIC_OBSTACLE_TINT, 255)),
+                        Some(kind) if kind == bees_sim::obstacle::ObstacleKind::MapBorder as u64 =>
+                            Some((super::SOURCE_MAP_BORDER_TINT, super::SOURCE_MAP_BORDER_ALPHA)),
+                        _ => None,
+                    };
                     let rotation = visual.heading_for(obj, 2, fraction);
-                    let drawn = if terrain {
+                    let drawn = if let Some((color, alpha)) = source_tint {
                         remote_primary_hull(obj, point, rotation).map(|hull| {
-                            hull.fill_source_obstacle(pixels, camera, 0xb48080);
-                            hull.draw(pixels, camera, 0xb48080);
+                            if remote_hull_outside_view(hull.bounds(), camera) {
+                                return false;
+                            }
+                            hull.fill_source_obstacle(pixels, camera, color, alpha);
+                            hull.draw(pixels, camera, color);
                             true
                         })
                     } else {
@@ -3491,7 +3514,7 @@ fn draw(pixels: &mut [u32], state: Option<&Value>, camera: Option<NativeCamera>,
                     match drawn {
                         Some(true) => {
                             *obstacle_hull_draws += 1;
-                            if terrain { stats.terrain_sprite_draws += 1; }
+                            if source_tint.is_some() { stats.terrain_sprite_draws += 1; }
                         }
                         Some(false) => {},
                         None => {
