@@ -649,6 +649,10 @@ pub struct RemotePlayMeasurements {
     /// Presentation-only physical hits admitted and discarded by LAN cue budget.
     pub combat_impacts_queued: u64,
     pub combat_impacts_dropped: u64,
+    #[serde(default)]
+    pub asteroid_plumes_queued: u64,
+    #[serde(default)]
+    pub asteroid_plumes_dropped: u64,
 }
 
 /// Transport ownership carried in the SAME durable host transaction as
@@ -3260,17 +3264,19 @@ fn collect_remote_audio(
                 continue;
             }
         }
-        // Impact flashes are lower priority than original sound cues; an
+        // Silent collision plumes and impact flashes are lower priority than sound cues; an
         // active large battle must not lose a death or launch sound simply
         // because thirty-two physical hits filled the cosmetic buffer.
         let displaced = if pending.len() == MAX_PENDING_AUDIO_EVENTS {
             if matches!(event, CombatEvent::ShipDied { .. }) {
-                pending.iter().position(|cue| cue["effect"] == "impact")
+                pending.iter().position(|cue| cue["effect"] == "asteroid_plume")
+                    .or_else(|| pending.iter().position(|cue| cue["effect"] == "impact"))
                     .or_else(|| pending.iter().position(|cue|
                         cue["effect"] == "projectile"))
-            } else if effect != "impact" && effect != "healing_cross" &&
+            } else if effect != "asteroid_plume" && effect != "impact" && effect != "healing_cross" &&
                 effect != "healing_cross_retired" {
-                pending.iter().position(|cue| cue["effect"] == "impact")
+                pending.iter().position(|cue| cue["effect"] == "asteroid_plume")
+                    .or_else(|| pending.iter().position(|cue| cue["effect"] == "impact"))
             } else { None }
         } else { None };
         if pending.len() < MAX_PENDING_AUDIO_EVENTS || displaced.is_some() {
@@ -3364,6 +3370,9 @@ fn collect_remote_audio(
                 if removed["combat_impact"].is_object() {
                     measurements.combat_impacts_dropped += 1;
                 }
+                if removed["asteroid_plume"].is_object() {
+                    measurements.asteroid_plumes_dropped += 1;
+                }
                 if matches!(event, CombatEvent::ShipDied { .. }) {
                     measurements.ship_deaths_prioritized += 1;
                 }
@@ -3377,9 +3386,11 @@ fn collect_remote_audio(
             measurements.audio_events_queued += 1;
             measurements.retired_weapon_launch_cues += u64::from(retired_launch);
             if impact.is_some() { measurements.combat_impacts_queued += 1; }
+            if effect == "asteroid_plume" { measurements.asteroid_plumes_queued += 1; }
         } else {
             measurements.audio_events_dropped += 1;
             if impact.is_some() { measurements.combat_impacts_dropped += 1; }
+            if effect == "asteroid_plume" { measurements.asteroid_plumes_dropped += 1; }
         }
     }
 }
