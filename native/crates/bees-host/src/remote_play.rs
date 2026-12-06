@@ -2289,12 +2289,16 @@ impl NativeRemotePlay {
                 (Some(&input.action), None)
             }
             NativePlayerInput::Fire(input) if input.target_map_object_id.is_some() => {
-                let Some(objective) = view.demolition.filter(|objective|
-                    input.target_map_object_id == Some(objective.target_map_object_id) &&
-                    input.target.is_none() && side == objective.attacking_side)
-                else { return false };
-                let Some(body) = view.combat.obstacle_body(objective.target_map_object_id)
-                    .filter(|body| body.active) else { return false };
+                let Some(target) = input.target_map_object_id.filter(|_| input.target.is_none())
+                    else { return false };
+                if view.demolition.is_some_and(|objective|
+                    target == objective.target_map_object_id && side != objective.attacking_side) {
+                    return false;
+                }
+                let Some(body) = view.combat.obstacle_body(target)
+                    .filter(|body| body.active &&
+                        view.combat.map_object(target).is_some_and(|object| object.health > 0))
+                    else { return false };
                 (None, Some(body.pose.position))
             }
             _ => return true,
@@ -3932,6 +3936,7 @@ fn current_state(
         "can_surrender": !spectator && view.can_surrender(side),
         "can_activate_retreat":
             !spectator && view.can_activate_retreat(side),
+        "targeted_map_object_fire": true,
         "targeted_demolition_fire": true,
         // Only authenticated side-owned vision and its authored fading
         // masks are sent. The remote window reuses the native pixel stencil

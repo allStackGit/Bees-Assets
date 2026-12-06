@@ -2708,7 +2708,7 @@ impl NativeClient {
                             support_command = self.renderer.selection.support_command(&view, action);
                             return None;
                         }
-                        if let Some(target) = self.renderer.pick_demolition_fire_target(&view, point) {
+                        if let Some(target) = self.renderer.pick_map_object_fire_target(&view, point) {
                             manual_fire = Some(NativePlayerSquadFire {
                                 world_id: view.world_id,
                                 episode_revision: view.episode_revision,
@@ -2717,7 +2717,7 @@ impl NativeClient {
                                 target: None,
                                 target_map_object_id: Some(target),
                             });
-                            self.input_feedback = "Bombardment: target selected";
+                            self.input_feedback = "MapObject target selected";
                             return None;
                         }
                     } else {

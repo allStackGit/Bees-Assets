@@ -3288,35 +3288,45 @@ impl NativeSoftwareRenderer {
     }
 
     /// A demolition objective is a real, destructible MapObject. Interpret
-    /// a right-click on its collider as an order against that object,
-    /// instead of ordering selected attackers to drive into its hitbox.
-    /// Other objects and ground retain existing context-click behavior.
-    pub fn pick_demolition_fire_target(
+    /// a right-click on its collider as a direct-fire order instead of
+    /// ordering selected attackers to drive into its hitbox. Mission
+    /// demolition authorization remains tied to its authored attacker.
+    pub fn pick_map_object_fire_target(
         &self, view: &NativeRenderWorldView<'_>, point: Vec2,
     ) -> Option<i64> {
-        let objective = view.demolition?;
         if !point.is_finite() || self.camera.pixels_per_unit <= 0.0 ||
-            self.selection.squads().is_empty() ||
-            self.selection.squads().iter().any(|&owner|
-                view.roster.get(owner).is_none_or(|squad|
-                    squad.side != objective.attacking_side))
+            self.selection.squads().is_empty()
         {
             return None;
         }
-        let id = objective.target_map_object_id;
-        let target = view.combat.map_object(id)?;
-        if target.health <= 0 { return None; }
-        let body = view.combat.obstacle_body(id).filter(|body| body.active)?;
-        // Match the LAN client's visible primary-hull interaction, not an
-        // omniscient objective lookup or a collider's empty AABB corners.
-        if !self.fog_visible_at(view, point) ||
-            !self.fog_visible_at(view, body.pose.position) ||
-            !body.primary_overlaps_circle(point,
-                tactical_hud::OBSTACLE_TARGET_TOLERANCE_PIXELS / self.camera.pixels_per_unit)
-        {
+        let selected_side = view.roster.get(*self.selection.squads().first()?)?.side;
+        if self.selection.squads().iter().any(|&owner|
+            view.roster.get(owner).is_none_or(|squad| squad.side != selected_side)) {
             return None;
         }
-        Some(id)
+        if !self.fog_visible_at(view, point) { return None; }
+        let tolerance = tactical_hud::OBSTACLE_TARGET_TOLERANCE_PIXELS /
+            self.camera.pixels_per_unit;
+        let mut nearest = None;
+        for (obstacle, body) in view.combat.render_obstacles() {
+            if obstacle.kind != bees_sim::obstacle::ObstacleKind::MapObject ||
+                !body.active || !body.primary_overlaps_circle(point, tolerance) ||
+                !self.fog_visible_at(view, body.pose.position) {
+                continue;
+            }
+            let Some(object) = view.combat.map_object(obstacle.entity_id)
+                .filter(|object| object.health > 0) else { continue; };
+            // Keep mission-object fire exclusive to its authored attacker;
+            // other live objects remain selectable by either commander.
+            if view.demolition.is_some_and(|objective|
+                objective.target_map_object_id == object.entity_id &&
+                objective.attacking_side != selected_side) {
+                continue;
+            }
+            let candidate = ((body.pose.position - point).length_squared(), object.entity_id);
+            if nearest.is_none_or(|best| candidate < best) { nearest = Some(candidate); }
+        }
+        nearest.map(|(_, entity_id)| entity_id)
     }
 
     /// Source context clicks resolve the physical ship first. A miss can

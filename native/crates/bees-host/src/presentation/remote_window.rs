@@ -4213,16 +4213,18 @@ fn order_at(peer: &mut PeerClient, selected: &[i64], camera: NativeCamera,
             },
             |object| match target_mode {
                 Some(TargetMode::Mine) => object["mining"] == true,
-                None => state["campaign_objective"]["kind"] == "demolition" &&
-                    state["campaign_objective"]["attacking_side"].as_i64() == Some(i64::from(peer.side)) &&
-                    object["id"] == state["campaign_objective"]["target_map_object_id"],
+                Some(TargetMode::Fire) | None => object["map_object_kind"].is_number() &&
+                    (object["id"] != state["campaign_objective"]["target_map_object_id"] ||
+                        state["campaign_objective"]["attacking_side"].as_i64() ==
+                            Some(i64::from(peer.side))),
                 _ => false,
             })
     };
-    let (mode, hit) = if mode == Some(TargetMode::Fire) ||
-        !peer.visual.pointer_visible(state, cursor, false)
+    let (mode, hit) = if !peer.visual.pointer_visible(state, cursor, false)
     {
         (mode, None)
+    } else if mode == Some(TargetMode::Fire) {
+        (mode, pick(mode, HitTolerance::Exact))
     } else if mode.is_none() {
         let direct = hit_with_tolerance(state, cursor, pixels_per_unit, &peer.visual, fraction,
             HitTolerance::Exact, |_| true, |_| false);
@@ -4278,23 +4280,24 @@ fn order_at(peer: &mut PeerClient, selected: &[i64], camera: NativeCamera,
         (None,Some(("obstacle",target))) if target["mining"]==true => {
             ("support",json!({"action":{"Mining":{"asteroid_id":target["id"]}}}))
         }
-        (None,Some(("obstacle",target))) if
-            state["campaign_objective"]["kind"] == "demolition" &&
-            state["campaign_objective"]["attacking_side"].as_i64() ==
-                Some(i64::from(peer.side)) &&
-            target["id"] == state["campaign_objective"]["target_map_object_id"] => {
-            if state["targeted_demolition_fire"] == true {
+        (Some(TargetMode::Fire),Some(("obstacle",target))) |
+        (None,Some(("obstacle",target))) if target["map_object_kind"].is_number() &&
+            (target["id"] != state["campaign_objective"]["target_map_object_id"] ||
+                state["campaign_objective"]["attacking_side"].as_i64() ==
+                    Some(i64::from(peer.side))) => {
+            if state["targeted_map_object_fire"] == true ||
+                state["targeted_demolition_fire"] == true {
                 ("fire", json!({"target_map_object_id": target["id"]}))
             } else {
-                // Older hosts only accept coordinates. Use the bounds
-                // they supplied for this visible collider.
+                // Older hosts only accept coordinates. Use the collider
+                // bounds supplied with this visible MapObject.
                 let points=target["collider_bounds"].as_array()
                     .filter(|points|points.len()==2)
-                    .ok_or_else(||invalid("demolition target lacks verified collider bounds"))?;
+                    .ok_or_else(||invalid("MapObject target lacks verified collider bounds"))?;
                 let min=point_from_wire(&points[0])
-                    .ok_or_else(||invalid("demolition target bounds are invalid"))?;
+                    .ok_or_else(||invalid("MapObject target bounds are invalid"))?;
                 let max=point_from_wire(&points[1])
-                    .ok_or_else(||invalid("demolition target bounds are invalid"))?;
+                    .ok_or_else(||invalid("MapObject target bounds are invalid"))?;
                 let point=(min+max)*0.5;
                 ("fire",json!({"target":{"x":point.x,"y":point.y}}))
             }

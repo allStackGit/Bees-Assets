@@ -1220,11 +1220,13 @@ where
             return Err(HostPlayerInputError::Gameplay(NativePlayerInputError::InvalidAction));
         }
         let attacking_side = if let Some(target) = input.target_map_object_id {
-            let objective = world.state.events.demolition_status().filter(|objective|
-                !held && input.target.is_none() && objective.target_map_object_id == target &&
-                world.state.combat.map_object_aim_point(target).is_some())
-                .ok_or(HostPlayerInputError::Gameplay(NativePlayerInputError::InvalidAction))?;
-            Some(objective.attacking_side)
+            if held || input.target.is_some() ||
+                world.state.combat.map_object_aim_point(target).is_none() {
+                return Err(HostPlayerInputError::Gameplay(NativePlayerInputError::InvalidAction));
+            }
+            world.state.events.demolition_status()
+                .filter(|objective| objective.target_map_object_id == target)
+                .map(|objective| objective.attacking_side)
         } else { None };
         let mut counts = NativePlayerCommandCounts::default();
         let mut plans = Vec::with_capacity(input.squads.len());
