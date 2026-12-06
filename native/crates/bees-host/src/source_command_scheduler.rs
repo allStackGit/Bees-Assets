@@ -132,7 +132,7 @@ impl NativeSourceCommandScheduler {
                 prior.clock.is_some_and(|clock|
                     clock.next_due_tick == 0 || clock.revision == u64::MAX ||
                     !clock.next_due_seconds.is_finite() ||
-                    clock.next_due_seconds < 0.25 ||
+                    clock.next_due_seconds < 0.0 ||
                     source_command_ticks(clock.next_due_seconds, current.fixed_dt)
                         .map_or(true, |tick| tick != clock.next_due_tick)))
         {
@@ -204,7 +204,7 @@ impl NativeSourceCommandScheduler {
             // Unity SetupHivemind's initial one-shot timer is
             // (InitialDelay - 0.25) followed by recurring quarter seconds.
             // Even a zero initial delay starts at the first timer callback.
-            let initial = f64::from(first_delay.max(0)).max(0.25);
+            let initial = (f64::from(first_delay.max(0)) - 0.25).max(0.0);
             let fixed_dt = self.worlds[index].fixed_dt;
             let next_due_tick = source_command_ticks(initial, fixed_dt)?;
             self.worlds[index].clock = Some(SourceCommandClock {
