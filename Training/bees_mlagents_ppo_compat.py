@@ -2280,6 +2280,11 @@ def _poca_observed_bootstrap_members(trajectories):
 
     counts = np.empty(len(trajectories), dtype=np.int32)
     for index, trajectory in enumerate(trajectories):
+        if not trajectory.next_group_obs:
+            # The running maximum starts at one and cannot decrease.
+            # Even a masked focal-only tail cannot change it.
+            counts[index] = 1
+            continue
         focal = visible(trajectory.next_obs)
         if focal is None:
             return None
