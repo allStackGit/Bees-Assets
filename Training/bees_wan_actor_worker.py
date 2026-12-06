@@ -1020,7 +1020,39 @@ def _structured_graph_eligible(policy):
             and actor.action_model._bees)
 
 
-def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, defer=False, allow_cpu=False):
+def _prepare_structured_inference(policy, decisions, graph_cache=None, *, allow_cpu=False):
+    """Build the immutable host inputs before the inference-priority lock."""
+    from bees_mlagents_structured_policy import prepare_packed_inference, CompactLocalDecisions
+    if not _structured_graph_eligible(policy):
+        return None
+    compact_rows = isinstance(decisions,CompactLocalDecisions)
+    # A bounded power-of-two batch dimension improves graph reuse across
+    # fluctuating readiness. Padding adds independent, discarded rows only.
+    count = len(decisions)
+    width = sum(policy.behavior_spec.action_spec.discrete_branches)
+    allowed = (np.ones((count,width),dtype=np.float32)
+               if decisions.action_mask is None else
+               np.asarray(1-np.concatenate(decisions.action_mask,axis=1),dtype=np.float32))
+    use_graph = graph_cache is not None and graph_cache.enabled
+    observations = None if compact_rows else decisions.obs
+    bucket=count
+    if use_graph and (compact_rows or len(observations)==1) and count<=128:
+        bucket = 1 << (count-1).bit_length()
+        if bucket>count:
+            if not compact_rows:
+                observations = [np.pad(observations[0],((0,bucket-count),(0,0)))]
+            allowed = np.pad(allowed,((0,bucket-count),(0,0)),constant_values=1)
+    prepared = prepare_packed_inference(
+        policy, observations, compact=True, graph_buckets=use_graph,
+        action_mask=allowed if use_graph else None,
+        compact_observations=decisions.observations if compact_rows else None,
+        padded_batch_size=bucket if compact_rows else None,
+        allow_cpu=allow_cpu)
+    return (use_graph, allowed, prepared)
+
+
+def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, defer=False,
+                                   allow_cpu=False, prepared=None):
     """Keep the vendor action/statistics contract with one output transfer.
 
     This path is limited to the exact feed-forward Bees Torch actor. Other
@@ -1039,28 +1071,17 @@ def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, 
         with packed_gpu_inference(policy,decisions.obs):
             return policy.evaluate(decisions,ids)
 
-    # A bounded power-of-two batch dimension improves graph reuse across
-    # fluctuating readiness. Padding adds independent, discarded rows only.
     count = len(decisions)
-    width = sum(policy.behavior_spec.action_spec.discrete_branches)
-    allowed = (np.ones((count,width),dtype=np.float32)
-               if decisions.action_mask is None else
-               np.asarray(1-np.concatenate(decisions.action_mask,axis=1),dtype=np.float32))
     use_graph = graph_cache is not None and graph_cache.enabled
-    observations = None if compact_rows else decisions.obs
-    bucket=count
-    if use_graph and (compact_rows or len(observations)==1) and count<=128:
-        bucket = 1 << (count-1).bit_length()
-        if bucket>count:
-            if not compact_rows:
-                observations = [np.pad(observations[0],((0,bucket-count),(0,0)))]
-            allowed = np.pad(allowed,((0,bucket-count),(0,0)),constant_values=1)
-    with packed_gpu_inference(policy,observations,compact=True,graph_buckets=use_graph,
+    # A capture failure in the first cohort can disable graphs before
+    # a second already-prepared cohort enters the same execution wave.
+    if prepared is None or prepared[0] != use_graph:
+        prepared = _prepare_structured_inference(
+            policy, decisions, graph_cache, allow_cpu=allow_cpu)
+    _, allowed, host_plan = prepared
+    with packed_gpu_inference(policy,None,compact=True,
                               graph_staging=graph_cache.stage if use_graph else None,
-                              action_mask=allowed if use_graph else None,
-                              compact_observations=decisions.observations if compact_rows else None,
-                              padded_batch_size=bucket if compact_rows else None,
-                              allow_cpu=allow_cpu) as packed:
+                              prepared=host_plan) as packed:
         if packed is None:
             return policy.evaluate(decisions.dense() if compact_rows else decisions,ids)
         if use_graph:
@@ -1884,7 +1905,9 @@ def run_local_inference_owner(directory: Path) -> int:
                         combined = _merge_local_decisions(group,policy.behavior_spec.action_spec)
                         ids = [agent for _,local_ids,_ in group for agent in local_ids]
                         add_stage(merge_cpu_seconds=time.thread_time()-stage_cpu)
-                        prepared.append((key,group,combined,ids))
+                        host_plan = (None if getattr(policy,"bees_batch_inference_safe",False)
+                                     else _prepare_structured_inference(policy,combined,graph_cache))
+                        prepared.append((key,group,combined,ids,host_plan))
                     except Exception as exc:
                         for _,_,result in group:
                             respond(result,error=exc)
@@ -1893,7 +1916,7 @@ def run_local_inference_owner(directory: Path) -> int:
                     continue
                 with try_overflow_gpu() as admitted:
                     if not admitted:
-                        for _,group,_,_ in prepared:
+                        for _,group,_,_,_ in prepared:
                             total_refusals += len(group)
                             for _,_,result in group:
                                 respond(result,None)
@@ -1902,7 +1925,7 @@ def run_local_inference_owner(directory: Path) -> int:
                     wave_started = time.perf_counter()
                     completed_batches = 0
                     failed_launch = False
-                    for key,group,combined,ids in prepared:
+                    for key,group,combined,ids,host_plan in prepared:
                         try:
                             policy = policies[key]
                             stage_cpu=time.thread_time()
@@ -1914,9 +1937,11 @@ def run_local_inference_owner(directory: Path) -> int:
                                     graph_cache.stream.wait_stream(torch.cuda.current_stream())
                                     with torch.cuda.stream(graph_cache.stream):
                                         output = _evaluate_structured_inference(
-                                            policy,combined,ids,graph_cache,defer=True)
+                                            policy,combined,ids,graph_cache,defer=True,
+                                            prepared=host_plan)
                                 else:
-                                    output = _evaluate_structured_inference(policy,combined,ids)
+                                    output = _evaluate_structured_inference(
+                                        policy,combined,ids,prepared=host_plan)
                             add_stage(prepare_forward_cpu_seconds=time.thread_time()-stage_cpu)
                             pending_outputs.append((group,len(combined),output))
                         except torch.cuda.OutOfMemoryError as exc:

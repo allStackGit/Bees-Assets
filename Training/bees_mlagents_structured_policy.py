@@ -1262,16 +1262,10 @@ class CompactLocalDecisions:
                     _inference_concat([row.group_reward for row in steps])])
 
 
-@contextmanager
-def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=False,
-                         graph_staging=None, action_mask=None, compact_observations=None,
-                         padded_batch_size=None, allow_cpu=False):
-    """Use packed decision presence to avoid repeated padded observation work.
-
-    Bind only for one feed-forward structured Torch actor evaluation. The
-    incoming DecisionSteps order is exactly the actor's observation order.
-    Frozen ONNX policies and unrelated observation contracts remain unchanged.
-    """
+def prepare_packed_inference(policy, observations, *, compact=False, graph_buckets=False,
+                             action_mask=None, compact_observations=None,
+                             padded_batch_size=None, allow_cpu=False):
+    """Construct only the host-side observation plan, without a GPU lease."""
     import numpy as np
     actor = getattr(policy, "actor", None)
     body = getattr(actor, "network_body", None)
@@ -1280,16 +1274,14 @@ def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=F
             or not encoder._bees or getattr(policy, "use_recurrent", False)
             or (compact_observations is None and len(observations) != 1)
             or (compact_observations is not None and not compact)):
-        yield
-        return
+        return None
     parameter = next(actor.parameters(), None)
     values = None if compact_observations is not None else np.asarray(observations[0])
     if (parameter is None or (parameter.device.type != "cuda" and
                               not (allow_cpu and parameter.device.type == "cpu"))
             or (values is not None and (values.dtype != np.float32 or values.ndim != 2
                 or values.shape[1] != BEES_OBSERVATION_SIZE or not len(values)))):
-        yield
-        return
+        return None
     device = parameter.device
     real_count = compact_observations.count if compact_observations is not None else len(values)
     batch_size = real_count if padded_batch_size is None else padded_batch_size
@@ -1316,8 +1308,7 @@ def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=F
             indices,wire_rows=compact_observations.families[name]
             presence=wire_rows[:,0]
             if not np.isfinite(presence).all():
-                yield
-                return
+                return None
             valid=presence>0.0
             if valid.all():
                 active=indices.astype(np.int64,copy=False)
@@ -1330,8 +1321,7 @@ def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=F
             family = values[:, start:start+count*width].reshape(batch_size, count, width)
             presence = family[:, :, 0]
             if not np.isfinite(presence).all():
-                yield
-                return
+                return None
             rows, slots = np.nonzero(presence > 0.0)
             active = rows.astype(np.int64, copy=False)*count+slots
             selected=family[rows,slots]
@@ -1379,8 +1369,7 @@ def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=F
             weapons.append(selected[:,ENTITY_BASE_SIZE:ENEMY_SIZE:OBSERVED_WEAPON_SIZE])
     observed = np.concatenate(weapons, axis=0)
     if not np.isfinite(observed).all():
-        yield
-        return
+        return None
     # Five observed weapon slots have a fixed small dense encoder. For
     # graph inference, keep it dense to remove a second independent sparse
     # shape dimension and avoid recapture as weapons enter/leave observation.
@@ -1417,6 +1406,31 @@ def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=F
             features["action_mask"] = action_mask
         if not cpu_direct:
             flat_values = np.concatenate([value.reshape(-1) for value in features.values()])
+    return (device, scope, arrays, segments, features, graph_buckets, cpu_direct,
+            None if cpu_direct else index_values,
+            flat_values if compact and not cpu_direct else None)
+
+
+_UNPREPARED_INFERENCE = object()
+
+
+@contextmanager
+def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=False,
+                         graph_staging=None, action_mask=None, compact_observations=None,
+                         padded_batch_size=None, allow_cpu=False,
+                         prepared=_UNPREPARED_INFERENCE):
+    """Bind a CPU-prepared plan for exactly one structured actor evaluation."""
+    import numpy as np
+    if prepared is _UNPREPARED_INFERENCE:
+        prepared = prepare_packed_inference(
+            policy, observations, compact=compact, graph_buckets=graph_buckets,
+            action_mask=action_mask, compact_observations=compact_observations,
+            padded_batch_size=padded_batch_size, allow_cpu=allow_cpu)
+    if prepared is None:
+        yield
+        return
+    (device, scope, arrays, segments, features, graph_buckets, cpu_direct,
+     index_values, flat_values) = prepared
     graph_key = None
     if cpu_direct:
         for name, array in arrays:
