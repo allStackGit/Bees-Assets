@@ -41,7 +41,7 @@ internal static class RlOneVsOneTrainingBootstrap
     internal const ConfigData.ShipTypes HumanShipType = ConfigData.ShipTypes.Gunship;
 
     private static RlOneVsOneTrainingOptions _runtimeOptions;
-    private static int? _trainingSceneHandle;
+    private static ulong? _trainingSceneHandle;
     private static bool _trainingSceneMatches;
 
     internal const string CurriculumStageParameter = "bees_curriculum_stage";
@@ -310,10 +310,11 @@ internal static class RlOneVsOneTrainingBootstrap
             // The scene name is a native-to-managed string conversion on
             // every access. Controller and ship checks run many times per
             // fixed step; classify once per active scene handle instead.
-            if (_trainingSceneHandle != scene.handle)
+            ulong handle = scene.handle.GetRawData();
+            if (_trainingSceneHandle != handle)
             {
                 _trainingSceneMatches = ShouldApply(scene.name);
-                _trainingSceneHandle = scene.handle;
+                _trainingSceneHandle = handle;
             }
             return _trainingSceneMatches;
         }
