@@ -1303,6 +1303,7 @@ def prepare_packed_inference(policy, observations, *, compact=False, graph_bucke
     segments = []
     weapons = []
     features = {}
+    graph_shapes = {}
     for name, start, count, width in families:
         if compact_observations is not None:
             indices,wire_rows=compact_observations.families[name]
@@ -1318,7 +1319,7 @@ def prepare_packed_inference(policy, observations, *, compact=False, graph_bucke
                 selected=wire_rows[valid]
             rows=active//count
         else:
-            family = values[:, start:start+count*width].reshape(batch_size, count, width)
+            family = values[:, start:start+count*width].reshape(real_count, count, width)
             presence = family[:, :, 0]
             if not np.isfinite(presence).all():
                 return None
@@ -1358,26 +1359,25 @@ def prepare_packed_inference(policy, observations, *, compact=False, graph_bucke
                 scope[name]["attention_padding"] = len(active)
             segments.append((name,offsets,maximum))
         if compact:
-            if padding:
-                padded_features = np.zeros((capacity,width),dtype=selected.dtype)
-                padded_features[:len(selected)] = selected
-                features[name] = padded_features
-            else:
-                features[name] = selected
+            features[name] = selected
+            if graph_buckets:
+                graph_shapes[name] = (len(active), width)
         if name in ("parent","allies","enemies"):
-            selected = features[name] if compact else selected
             weapons.append(selected[:,ENTITY_BASE_SIZE:ENEMY_SIZE:OBSERVED_WEAPON_SIZE])
-    observed = np.concatenate(weapons, axis=0)
-    if not np.isfinite(observed).all():
-        return None
-    # Five observed weapon slots have a fixed small dense encoder. For
-    # graph inference, keep it dense to remove a second independent sparse
-    # shape dimension and avoid recapture as weapons enter/leave observation.
-    if len(observed) and not graph_buckets:
-        active = np.flatnonzero(observed.reshape(-1)>0.0)
-        if len(active)*2 <= observed.size:
-            scope["entity_weapon_sets"] = {"input_rows":len(observed)}
-            arrays.append(("entity_weapon_sets",active))
+    # Graphs use the dense five-weapon encoder. Validate the real weapon
+    # rows without building a concatenated array of padded weapon slots.
+    if graph_buckets:
+        if any(not np.isfinite(part).all() for part in weapons):
+            return None
+    else:
+        observed = np.concatenate(weapons, axis=0)
+        if not np.isfinite(observed).all():
+            return None
+        if len(observed):
+            active = np.flatnonzero(observed.reshape(-1)>0.0)
+            if len(active)*2 <= observed.size:
+                scope["entity_weapon_sets"] = {"input_rows":len(observed)}
+                arrays.append(("entity_weapon_sets",active))
     # Construct the complete layout before allocating device buffers, so a
     # graph replay can copy directly into the captured flat input addresses.
     # CPU inference can borrow the individual arrays directly. Flattening
@@ -1388,23 +1388,45 @@ def prepare_packed_inference(policy, observations, *, compact=False, graph_bucke
     if compact:
         if compact_observations is not None:
             for name in ("fixed","self_weapons","faction"):
-                feature=getattr(compact_observations,name)
-                if batch_size>real_count:
-                    padded_feature = np.zeros((batch_size,*feature.shape[1:]),dtype=feature.dtype)
-                    padded_feature[:real_count] = feature
-                    features[name] = padded_feature
-                else:
-                    features[name] = feature
+                features[name] = getattr(compact_observations,name)
         else:
             features["fixed"] = np.concatenate(
                 [values[:,start:start+size] for start,size in _NORMALIZED_FIXED_RANGES],axis=1)
             features["self_weapons"] = values[:,SELF_WEAPON_START:
                 SELF_WEAPON_START+BEES_WEAPON_SLOTS*SELF_WEAPON_SIZE].reshape(
-                    batch_size,BEES_WEAPON_SLOTS,SELF_WEAPON_SIZE)
+                    real_count,BEES_WEAPON_SLOTS,SELF_WEAPON_SIZE)
             features["faction"] = values[:,FACTION_INDEX:FACTION_INDEX+1]
+        if graph_buckets:
+            for name in ("fixed","self_weapons","faction"):
+                graph_shapes[name] = (batch_size,*features[name].shape[1:])
+        elif batch_size>real_count:
+            for name in ("fixed","self_weapons","faction"):
+                feature = features[name]
+                padded = np.zeros((batch_size,*feature.shape[1:]),dtype=feature.dtype)
+                padded[:real_count] = feature
+                features[name] = padded
         if action_mask is not None:
             features["action_mask"] = action_mask
-        if not cpu_direct:
+        if graph_buckets:
+            # Write each live family straight into the final transfer
+            # allocation and zero only its inert tail. Retain shaped views
+            # for the existing layout and device-view contract.
+            from math import prod
+            shapes = {name:graph_shapes.get(name,value.shape)
+                      for name,value in features.items()}
+            flat_values = np.empty(sum(prod(shape) for shape in shapes.values()),
+                                   dtype=np.result_type(*(v.dtype for v in features.values())))
+            offset = 0
+            for name,value in features.items():
+                shape = shapes[name]
+                size = prod(shape)
+                destination = flat_values[offset:offset+size].reshape(shape)
+                destination[:len(value)] = value
+                if len(value)<len(destination):
+                    destination[len(value):].fill(0)
+                features[name] = destination
+                offset += size
+        elif not cpu_direct:
             flat_values = np.concatenate([value.reshape(-1) for value in features.values()])
     # The immutable layout is a CPU-only property of the packed plan. Build
     # it on the dispatcher, not inside the GPU launch lane on every replay.
