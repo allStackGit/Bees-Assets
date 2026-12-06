@@ -847,6 +847,12 @@ class _InferenceGraphCache:
         # remain intact until its asynchronous DMA has finished.
         self.staging = [{},{}]
         self.next_slot = 0
+        # Four reusable destinations cover two waves of two cohorts. Never
+        # wait for a free slot on the submission lane; excess work falls
+        # back to independent storage rather than serializing GPU execution.
+        self.output_slots = queue.SimpleQueue()
+        for _ in range(4):
+            self.output_slots.put({})
         self.enabled = True
         self.captures = self.replays = self.eager = self.failures = 0
         self.snapshot_reuses = 0
@@ -1114,7 +1120,7 @@ def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, 
             output, host = replay
             return _finish_structured_inference(
                 policy, count, output, host, defer=defer,
-                independent_output=independent_output)
+                independent_output=independent_output, graph_cache=graph_cache)
     with packed_gpu_inference(policy,None,compact=True,
                               graph_staging=graph_cache.stage if use_graph else None,
                               prepared=host_plan) as packed:
@@ -1140,10 +1146,12 @@ def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, 
         else:
             output,host = graph_cache.execute(policy,packed,masks,forward)
         return _finish_structured_inference(policy, count, output, host,
-                                            defer=defer, independent_output=independent_output)
+                                            defer=defer, independent_output=independent_output,
+                                            graph_cache=graph_cache)
 
 
-def _finish_structured_inference(policy, count, output, host, *, defer, independent_output):
+def _finish_structured_inference(policy, count, output, host, *, defer, independent_output,
+                                 graph_cache=None):
     from mlagents.torch_utils import torch
     from mlagents.trainers.torch_entities.action_log_probs import LogProbsTuple
     from mlagents_envs.base_env import ActionTuple
@@ -1159,22 +1167,40 @@ def _finish_structured_inference(policy, count, output, host, *, defer, independ
                 "log_probs":LogProbsTuple(continuous=continuous_log,discrete=discrete_log),
                 "entropy":entropy[:,0]}
     if defer or host is not None:
-        if host is None or independent_output:
-            # A completion lane can still be reading the previous
-            # replay's result while this graph runs again. Each pending
-            # copy owns a distinct pinned destination until serialization.
-            host = torch.empty(output.shape,dtype=output.dtype,device="cpu",pin_memory=True)
+        slot = None
+        if independent_output and graph_cache is not None:
+            try:
+                slot = graph_cache.output_slots.get_nowait()
+            except queue.Empty:
+                pass
+        if slot is not None:
+            storage = slot.get("host")
+            if storage is None or storage.numel() < output.numel() or storage.dtype != output.dtype:
+                capacity = 1 << max(0, (output.numel()-1).bit_length())
+                storage = torch.empty(capacity,dtype=output.dtype,device="cpu",pin_memory=True)
+                slot["host"] = storage
+            host = storage[:output.numel()].view(output.shape)
+            event = slot.get("event")
+            if event is None:
+                event = slot["event"] = torch.cuda.Event(blocking=True)
+        else:
+            if host is None or independent_output:
+                host = torch.empty(output.shape,dtype=output.dtype,device="cpu",pin_memory=True)
+            event = torch.cuda.Event(blocking=True)
+        # The event follows D2H on the submission stream. Once complete,
+        # copy only live action rows to ordinary memory and immediately
+        # recycle the pinned destination, independent of reply serialization.
         host.copy_(output,non_blocking=True)
-        # HIP/CUDA events can otherwise spin the waiting host thread.
-        # The completion is still ordered after the same async D2H copy.
-        event = torch.cuda.Event(blocking=True)
         event.record(torch.cuda.current_stream(output.device))
         def complete():
             _wait_inference_event(event)
-            # A private output's NumPy views own the pinned allocation.
-            # The shared graph staging output instead needs a copy.
             array = host.numpy()
-            return decode(array if independent_output else array.copy())
+            if slot is not None:
+                array = array[:count].copy()
+                graph_cache.output_slots.put(slot)
+            elif not independent_output:
+                array = array[:count].copy()
+            return decode(array)
         if defer:
             return complete
         return complete()
