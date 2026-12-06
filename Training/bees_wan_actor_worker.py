@@ -830,14 +830,18 @@ class _InferenceGraphCache:
     def __init__(self, torch, *, overflow=False):
         self.torch = torch
         self.overflow = overflow
-        self.max_entries = 24 if overflow else 32
-        self.max_reserved = 1536*1024**2
+        _,total = torch.cuda.mem_get_info()
+        self.max_entries = 24 if overflow else 64
+        # The primary owner has a dedicated inference device. A fixed 1.5 GiB
+        # ceiling forced graph eviction on 32 GiB devices even with abundant
+        # physical headroom. Bound the cache by device size instead, while
+        # leaving at least seven eighths of VRAM for other allocations.
+        self.max_reserved = min(4096*1024**2, int(total/8))
         if overflow:
             # Private graph pools consume reserved VRAM even when their
             # live tensor allocation is tiny. Use at most half of the
             # already capped overflow allocator, up to 1.25 GiB, leaving
             # the rest for model/input/workspace allocations.
-            _,total = torch.cuda.mem_get_info()
             allocator_fraction = float(os.environ["BEES_INFERENCE_GPU_MEMORY_FRACTION"])
             self.max_reserved = min(1280*1024**2,int(total*allocator_fraction/2))
         self.stream = torch.cuda.Stream()
