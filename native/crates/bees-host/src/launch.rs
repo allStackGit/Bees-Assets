@@ -16963,12 +16963,12 @@ fn run_battle(
             }
         }
         // Setup acknowledgment owns the original server Game ID and each
-        // imported Level. Never advance physics while only some Levels
-        // have joined HiveMind, even for non-checkpointed native training.
+        // imported Level. Never advance physics while a Level has not
+        // joined HiveMind or the authenticated transport is unavailable.
         // For recoverable gameplay, the same initial zero-round checkpoint
         // must also be durable before the first player command or tick.
         if network.as_ref().is_some_and(|session|
-            session.next_level != session.levels.len()) ||
+            session.next_level != session.levels.len() || !session.worker.ready()) ||
             host_checkpoint_file.is_some() && checkpointed_round.is_none()
         {
             std::thread::sleep(Duration::from_millis(1));
