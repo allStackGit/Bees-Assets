@@ -324,6 +324,19 @@ async function build(argv = process.argv.slice(2)) {
             editor, target.method, folder, target.entrypoint,
             buildId + '-' + target.folder.toLowerCase() + '.log',
         );
+        // Dedicated players run many independent simulations on one host.
+        // The engine otherwise creates one asset-GC helper per host core
+        // in every player, even though the pooled training scene rarely
+        // unloads assets. Set the documented standalone boot option before
+        // hashing the complete immutable player tree.
+        const boot=path.join(folder,path.parse(target.entrypoint).name+'_Data','boot.config');
+        if(!fs.lstatSync(boot).isFile())throw Error('Missing regular Unity worker boot.config.');
+        const bootConfig=fs.readFileSync(boot,'utf8');
+        const newline=bootConfig.includes('\r\n')?'\r\n':'\n';
+        const lines=bootConfig.split(/\r?\n/).filter(line=>!/^gc-helper-count\s*=/.test(line));
+        while(lines.length&&!lines.at(-1))lines.pop();
+        lines.push('gc-helper-count=1');
+        fs.writeFileSync(boot,lines.join(newline)+newline,'utf8');
         fs.writeFileSync(path.join(folder,'bees-training-settings.json'),settings,{flag:'wx'});
         const archive = path.join(root, target.archive);
         const entrypoint=path.join(folder,target.entrypoint);

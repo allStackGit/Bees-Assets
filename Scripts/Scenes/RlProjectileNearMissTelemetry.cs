@@ -106,6 +106,13 @@ internal static class RlProjectileNearMissTelemetry
             return;
         }
 
+        int enemySide = shot.SideIndex == 0 ? arena.HumanSide : arena.BeeSide;
+        List<Ship> enemies = projectile.Level.State.GetShips(enemySide);
+        if (enemies.Count == 0)
+        {
+            return;
+        }
+
         Vector2 start = projectile.Level.Map.Transform.TransformPoint(lastLocalPosition);
         Vector2 end = projectile.Transform.position;
         Vector2 movement = end - start;
@@ -118,8 +125,11 @@ internal static class RlProjectileNearMissTelemetry
         float nearDistance = RlOneVsOneReward.NearMissDistance;
         sweep.Expand(nearDistance * 2f);
 
-        int enemySide = shot.SideIndex == 0 ? arena.HumanSide : arena.BeeSide;
-        List<Ship> enemies = projectile.Level.State.GetShips(enemySide);
+        // These values depend on the projectile, not on the enemy.
+        float projectileRadius = Mathf.Min(projectileBounds.extents.x,
+            projectileBounds.extents.y);
+        float threshold = nearDistance + projectileRadius;
+        float thresholdSquared = threshold * threshold;
         for (int i = 0; i < enemies.Count; i++)
         {
             Ship enemy = enemies[i];
@@ -143,10 +153,7 @@ internal static class RlProjectileNearMissTelemetry
                 : 0f;
             Vector2 closestPass = start + t * movement;
             Vector2 enemyHull = enemy.Collider.ClosestPoint(closestPass);
-            float projectileRadius = Mathf.Min(projectileBounds.extents.x,
-                projectileBounds.extents.y);
-            float threshold = nearDistance + projectileRadius;
-            if ((closestPass - enemyHull).sqrMagnitude <= threshold * threshold ||
+            if ((closestPass - enemyHull).sqrMagnitude <= thresholdSquared ||
                 projectile.Collider.Distance(enemy.Collider).distance <= nearDistance)
             {
                 shot.Near = true;

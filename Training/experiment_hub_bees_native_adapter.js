@@ -945,14 +945,12 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
                     include_baseline:Boolean(monitor&&monitor.include_baseline!==false),
                     include_final:monitor?.include_final!==false,
                     cpu_threads:Math.max(1,Math.min(2,context.cpu_quota)),
-                    // Only the co-located Linux coordinator currently owns
-                    // independent evaluator capacity and frozen local artifacts.
-                    ...(docker&&(frozen.wanActors===0||fs.readFileSync(runner,'utf8').includes('WAN_EXTERNAL_EVALUATION = True'))&&
-                        fs.existsSync(path.join(path.dirname(worker),'bees-training-settings.json'))&&
-                        fs.readFileSync(runner,'utf8').includes('EXTERNAL_CHECKPOINT_EVALUATION = True')&&
-                        /^http:\/\/(?:127\.0\.0\.1|localhost):7149\/?$/.test(
-                            process.env.EXPERIMENT_HUB_URL||'http://127.0.0.1:7149')
-                        ?{external:true}:{}),
+                    // A job may own the entire host CPU lease. Its baseline
+                    // and scheduled evaluations must not depend on another
+                    // reservation becoming available. The existing inline
+                    // evaluator runs asynchronously in this lease and drains
+                    // its immutable queue before normal job completion.
+                    // Historical frozen external schedules remain readable.
                     stop_on_regression:monitor?.regression_alert?.stop_on_regression===true,
                     stop_min_trials:stop?.min_trials??null,
                     stop_min_success_rate:stop?.min_success_rate??null,
