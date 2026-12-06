@@ -3918,7 +3918,20 @@ impl NativeSoftwareRenderer {
                 if obstacle.kind == bees_sim::obstacle::ObstacleKind::CollisionAsteroid {
                     counts.asteroid_fallback_hulls += 1;
                 }
-                self.shape(body.shape(), body.pose, if visible { 0x9bd2ae } else { 0x758496 });
+                // Unity's source _Obstacle sprite is a white square tinted
+                // (180, 128, 128). These root SpriteRenderers are separate
+                // from the collider and are not included in asteroid art.
+                // Fill their actual collider outline so Maze, Three Paths,
+                // Forest blocks and The Wall retain the authored terrain
+                // color and solid appearance in both native clients.
+                let color = if obstacle.kind == bees_sim::obstacle::ObstacleKind::StaticObstacle {
+                    0xb48080
+                } else if visible { 0x9bd2ae } else { 0x758496 };
+                if obstacle.kind == bees_sim::obstacle::ObstacleKind::StaticObstacle {
+                    self.fill_shape(body.shape(), body.pose, color);
+                    counts.terrain_sprite_draws += 1;
+                }
+                self.shape(body.shape(), body.pose, color);
             }
             if let Some(object) = object.filter(|_| visible) {
                 let color = if is_fire_tank { 0xe1a34b } else { 0x9bd2ae };
@@ -6612,6 +6625,71 @@ impl NativeSoftwareRenderer {
             let doubled = error * 2;
             if doubled >= delta_y { error += delta_y; x += step_x; }
             if doubled <= delta_x { error += delta_x; y += step_y; }
+        }
+    }
+
+    fn fill_shape(&mut self, shape: &ShipShape, pose: Pose, color: u32) {
+        let to_screen = |point: Vec2| {
+            let point = pose.transform_point(point);
+            let (x, y) = self.project(point);
+            Vec2::new(x, y)
+        };
+        match shape {
+            ShipShape::Box { offset, half_extents } => {
+                let corners = [*offset + Vec2::new(-half_extents.x, -half_extents.y),
+                    *offset + Vec2::new(half_extents.x, -half_extents.y),
+                    *offset + Vec2::new(half_extents.x, half_extents.y),
+                    *offset + Vec2::new(-half_extents.x, half_extents.y)];
+                let screen = corners.map(to_screen);
+                self.fill_screen_polygon(&screen, color);
+            }
+            ShipShape::Polygon(vertices) => {
+                let screen = vertices.iter().copied().map(to_screen).collect::<Vec<_>>();
+                self.fill_screen_polygon(&screen, color);
+            }
+            ShipShape::CompoundPolygon(paths) => {
+                for vertices in paths.iter() {
+                    let screen = vertices.iter().copied().map(to_screen).collect::<Vec<_>>();
+                    self.fill_screen_polygon(&screen, color);
+                }
+            }
+            ShipShape::Circle { .. } => {}
+        }
+    }
+
+    fn fill_screen_polygon(&mut self, vertices: &[Vec2], color: u32) {
+        if vertices.len() < 3 || vertices.len() > 64 ||
+            vertices.iter().any(|point| !point.is_finite()) { return; }
+        let min_y = vertices.iter().map(|point| point.y).fold(f32::INFINITY, f32::min)
+            .floor().max(0.0) as usize;
+        let max_y = vertices.iter().map(|point| point.y).fold(f32::NEG_INFINITY, f32::max)
+            .ceil().min(self.height as f32) as usize;
+        if min_y >= max_y { return; }
+        let mut intersections = [0.0f32; 64];
+        for y in min_y..max_y {
+            let scan_y = y as f32 + 0.5;
+            let mut count = 0;
+            let mut previous = *vertices.last().expect("validated polygon");
+            for &current in vertices {
+                if (previous.y <= scan_y && current.y > scan_y) ||
+                    (current.y <= scan_y && previous.y > scan_y)
+                {
+                    if count == intersections.len() { return; }
+                    intersections[count] = previous.x +
+                        (scan_y - previous.y) * (current.x - previous.x) /
+                            (current.y - previous.y);
+                    count += 1;
+                }
+                previous = current;
+            }
+            intersections[..count].sort_by(f32::total_cmp);
+            for pair in intersections[..count].chunks_exact(2) {
+                let start = (pair[0] - 0.5).ceil().max(0.0) as usize;
+                let end = (pair[1] - 0.5).ceil().min(self.width as f32) as usize;
+                if start < end {
+                    self.pixels[y * self.width + start..y * self.width + end].fill(color);
+                }
+            }
         }
     }
 }

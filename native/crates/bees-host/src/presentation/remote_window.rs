@@ -2599,6 +2599,66 @@ impl RemotePrimaryHull {
             }
         }
     }
+
+    fn fill_source_obstacle(&self, pixels: &mut [u32], camera: NativeCamera, color: u32) {
+        match self {
+            Self::Polygon { vertices, len } =>
+                fill_remote_polygon(pixels, &vertices[..*len], camera, color),
+            Self::LargePolygon { vertices } =>
+                fill_remote_polygon(pixels, vertices, camera, color),
+            Self::CompoundPolygon { vertices, ranges, path_count } => {
+                for &(start, len) in &ranges[..*path_count] {
+                    fill_remote_polygon(pixels, &vertices[start..start + len], camera, color);
+                }
+            }
+            Self::LargeCompoundPolygon { vertices, ranges } => {
+                for &(start, len) in ranges.iter() {
+                    fill_remote_polygon(pixels, &vertices[start..start + len], camera, color);
+                }
+            }
+            Self::Circle { .. } => {}
+        }
+    }
+}
+
+fn fill_remote_polygon(pixels: &mut [u32], vertices: &[Vec2],
+    camera: NativeCamera, color: u32)
+{
+    if vertices.len() < 3 || vertices.len() > 64 { return; }
+    let mut screen_vertices = [Vec2::ZERO; 64];
+    for (index, &point) in vertices.iter().enumerate() {
+        let (x, y) = screen(camera, point);
+        screen_vertices[index] = Vec2::new(x as f32, y as f32);
+    }
+    let screen_vertices = &screen_vertices[..vertices.len()];
+    let min_y = screen_vertices.iter().map(|point| point.y)
+        .fold(f32::INFINITY, f32::min).floor().max(0.0) as usize;
+    let max_y = screen_vertices.iter().map(|point| point.y)
+        .fold(f32::NEG_INFINITY, f32::max).ceil().min(HEIGHT as f32) as usize;
+    let mut intersections = [0.0f32; 64];
+    for y in min_y..max_y {
+        let scan_y = y as f32 + 0.5;
+        let mut count = 0;
+        let mut previous = *screen_vertices.last().expect("validated polygon");
+        for &current in &screen_vertices {
+            if (previous.y <= scan_y && current.y > scan_y) ||
+                (current.y <= scan_y && previous.y > scan_y)
+            {
+                intersections[count] = previous.x + (scan_y - previous.y) *
+                    (current.x - previous.x) / (current.y - previous.y);
+                count += 1;
+            }
+            previous = current;
+        }
+        intersections[..count].sort_by(f32::total_cmp);
+        for pair in intersections[..count].chunks_exact(2) {
+            let start = (pair[0] - 0.5).ceil().max(0.0) as usize;
+            let end = (pair[1] - 0.5).ceil().min(FIELD as f32) as usize;
+            if start < end {
+                pixels[y * WIDTH + start..y * WIDTH + end].fill(color);
+            }
+        }
+    }
 }
 
 fn remote_box_hull(pose: Pose, offset: Vec2, half: Vec2) -> RemotePrimaryHull {
@@ -3416,11 +3476,23 @@ fn draw(pixels: &mut [u32], state: Option<&Value>, camera: Option<NativeCamera>,
             if let Some(point)=visual.position(obj, 2, fraction) {
                 let id = obj["id"].as_i64().unwrap_or(-1);
                 if !artwork.asteroids.contains(&id) && !artwork.fire_tanks.contains(&id) {
-                    match draw_remote_primary_hull(
-                        pixels, obj, camera, point,
-                        visual.heading_for(obj, 2, fraction),
-                    ) {
-                        Some(true) => *obstacle_hull_draws += 1,
+                    let terrain = obj["kind"].as_u64() ==
+                        Some(bees_sim::obstacle::ObstacleKind::StaticObstacle as u64);
+                    let rotation = visual.heading_for(obj, 2, fraction);
+                    let drawn = if terrain {
+                        remote_primary_hull(obj, point, rotation).map(|hull| {
+                            hull.fill_source_obstacle(pixels, camera, 0xb48080);
+                            hull.draw(pixels, camera, 0xb48080);
+                            true
+                        })
+                    } else {
+                        draw_remote_primary_hull(pixels, obj, camera, point, rotation)
+                    };
+                    match drawn {
+                        Some(true) => {
+                            *obstacle_hull_draws += 1;
+                            if terrain { stats.terrain_sprite_draws += 1; }
+                        }
                         Some(false) => {},
                         None => {
                             let coord=screen(camera,point);
