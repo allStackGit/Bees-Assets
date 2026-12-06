@@ -140,8 +140,40 @@ internal sealed class RlCombatPerception
         }
     }
 
-    private readonly List<Ship> _allyCandidates = new List<Ship>();
-    private readonly List<Ship> _enemyCandidates = new List<Ship>();
+    // A decision observes a single synchronous simulation state. Cache
+    // native transform reads once, not twice per sort comparison.
+    private readonly struct ObservedShip : System.IComparable<ObservedShip>
+    {
+        internal readonly Ship Ship;
+        internal readonly Vector2 Position;
+        private readonly float _distanceSquared;
+        private readonly int _type;
+        private readonly long _fleetId;
+        private readonly long _id;
+
+        internal ObservedShip(Ship ship, Vector2 origin)
+        {
+            Ship = ship;
+            Position = ship.GetPosition();
+            _distanceSquared = (Position - origin).sqrMagnitude;
+            _type = (int)ship.ShipType;
+            _fleetId = ship.FleetShip != null ? ship.FleetShip.Id : long.MaxValue;
+            _id = ship.Id;
+        }
+
+        public int CompareTo(ObservedShip other)
+        {
+            int compare = _distanceSquared.CompareTo(other._distanceSquared);
+            if (compare != 0) return compare;
+            compare = _type.CompareTo(other._type);
+            if (compare != 0) return compare;
+            compare = _fleetId.CompareTo(other._fleetId);
+            return compare != 0 ? compare : _id.CompareTo(other._id);
+        }
+    }
+
+    private readonly List<ObservedShip> _allyCandidates = new List<ObservedShip>();
+    private readonly List<ObservedShip> _enemyCandidates = new List<ObservedShip>();
     private readonly List<ObservedMiningAsteroid> _miningAsteroidCandidates = new List<ObservedMiningAsteroid>();
     private readonly List<ObservedMapObject> _mapObjectCandidates = new List<ObservedMapObject>();
     private readonly List<ObservedCollisionAsteroid> _collisionAsteroidCandidates = new List<ObservedCollisionAsteroid>();
@@ -329,7 +361,7 @@ internal sealed class RlCombatPerception
     {
         if (ship is CarrierShip carrierShip && carrierShip.Carrier != null && !carrierShip.Carrier.IsDead)
         {
-            AddEntityObservation(sensor, carrierShip.Carrier, origin, frameQuarterTurns, sideStartingTsv);
+            AddEntityObservation(sensor, carrierShip.Carrier, carrierShip.Carrier.GetPosition(), origin, frameQuarterTurns, sideStartingTsv);
             return;
         }
         AddZeroObservations(sensor, ParentCarrierObservationSize);
@@ -344,10 +376,10 @@ internal sealed class RlCombatPerception
             Ship candidate = ships[i];
             if (candidate != null && candidate != ship && !candidate.IsDead)
             {
-                _allyCandidates.Add(candidate);
+                _allyCandidates.Add(new ObservedShip(candidate, origin));
             }
         }
-        SortShipsForObservation(_allyCandidates, origin);
+        if (_allyCandidates.Count > 1) _allyCandidates.Sort();
     }
 
     private void CollectVisibleEnemies(Ship ship, int side, Vector2 origin)
@@ -360,41 +392,15 @@ internal sealed class RlCombatPerception
         {
             if (candidate != null && !candidate.IsDead && candidate.Side != side)
             {
-                _enemyCandidates.Add(candidate);
+                _enemyCandidates.Add(new ObservedShip(candidate, origin));
             }
         }
-        SortShipsForObservation(_enemyCandidates, origin);
-    }
-
-    private static void SortShipsForObservation(List<Ship> ships, Vector2 origin)
-    {
-        if (ships.Count < 2)
-        {
-            return;
-        }
-        ships.Sort((left, right) =>
-        {
-            int compare = (left.GetPosition() - origin).sqrMagnitude.CompareTo(
-                (right.GetPosition() - origin).sqrMagnitude);
-            if (compare != 0)
-            {
-                return compare;
-            }
-            compare = ((int)left.ShipType).CompareTo((int)right.ShipType);
-            if (compare != 0)
-            {
-                return compare;
-            }
-            long leftFleetId = left.FleetShip != null ? left.FleetShip.Id : long.MaxValue;
-            long rightFleetId = right.FleetShip != null ? right.FleetShip.Id : long.MaxValue;
-            compare = leftFleetId.CompareTo(rightFleetId);
-            return compare != 0 ? compare : left.Id.CompareTo(right.Id);
-        });
+        if (_enemyCandidates.Count > 1) _enemyCandidates.Sort();
     }
 
     private static void AddAllySlots(
         VectorSensor sensor,
-        List<Ship> ships,
+        List<ObservedShip> ships,
         int slots,
         Vector2 origin,
         int frameQuarterTurns,
@@ -403,16 +409,16 @@ internal sealed class RlCombatPerception
         int populated = Mathf.Min(slots, ships.Count);
         for (int slot = 0; slot < populated; slot++)
         {
-            Ship ally = ships[slot];
-            AddEntityObservation(sensor, ally, origin, frameQuarterTurns, sideStartingTsv);
-            RlOneVsOneAgent.AddCommunicationObservations(sensor, ally);
+            ObservedShip ally = ships[slot];
+            AddEntityObservation(sensor, ally.Ship, ally.Position, origin, frameQuarterTurns, sideStartingTsv);
+            RlOneVsOneAgent.AddCommunicationObservations(sensor, ally.Ship);
         }
         AddZeroObservations(sensor, (slots - populated) * AllyObservationSize);
     }
 
     private static void AddEntitySlots(
         VectorSensor sensor,
-        List<Ship> ships,
+        List<ObservedShip> ships,
         int slots,
         Vector2 origin,
         int frameQuarterTurns,
@@ -421,7 +427,8 @@ internal sealed class RlCombatPerception
         int populated = Mathf.Min(slots, ships.Count);
         for (int slot = 0; slot < populated; slot++)
         {
-            AddEntityObservation(sensor, ships[slot], origin, frameQuarterTurns, sideStartingTsv);
+            ObservedShip enemy = ships[slot];
+            AddEntityObservation(sensor, enemy.Ship, enemy.Position, origin, frameQuarterTurns, sideStartingTsv);
         }
         AddZeroObservations(sensor, (slots - populated) * EntityObservationSize);
     }
@@ -429,12 +436,13 @@ internal sealed class RlCombatPerception
     private static void AddEntityObservation(
         VectorSensor sensor,
         Ship observed,
+        Vector2 position,
         Vector2 origin,
         int frameQuarterTurns,
         int sideStartingTsv)
     {
         Vector2 relative = RlPolicyCoordinateFrame.WorldToPolicy(
-            observed.GetPosition() - origin,
+            position - origin,
             frameQuarterTurns);
         sensor.AddObservation(1f);
         AddShipIdentityObservation(sensor, observed);

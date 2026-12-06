@@ -115,7 +115,6 @@ internal sealed class RlOneVsOneAgent : Agent
     private float _nextMiningActionTime;
     private float _nextHealingActionTime;
     private readonly Vector2[] _weaponAimDirections = new Vector2[MaxWeaponSlots];
-    private readonly List<Ship> _bindCandidates = new List<Ship>();
     private readonly RlCombatPerception _perception = new RlCombatPerception();
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
@@ -1236,23 +1235,23 @@ internal sealed class RlOneVsOneAgent : Agent
             ReleaseStaleShipBinding();
         }
 
-        _bindCandidates.Clear();
+        Ship best = null;
         List<Ship> ships = level.State.GetShips(_side);
         for (int i = 0; i < ships.Count; i++)
         {
             Ship candidate = ships[i];
-            if (RequiresPolicyControl(candidate) && !IsControlledByAnotherAgent(candidate))
+            if (RequiresPolicyControl(candidate) && !IsControlledByAnotherAgent(candidate) &&
+                (best == null || CompareShipsForControl(candidate, best) < 0))
             {
-                _bindCandidates.Add(candidate);
+                best = candidate;
             }
         }
-        if (_bindCandidates.Count == 0)
+        if (best == null)
         {
             return false;
         }
 
-        _bindCandidates.Sort(CompareShipsForControl);
-        _ship = _bindCandidates[0];
+        _ship = best;
         ShipControllers[_ship] = this;
         if (!RlPolicySchema.TryValidateShip(_ship, out string schemaError))
         {

@@ -274,14 +274,14 @@ internal sealed class RlOneVsOneMultiArenaBootstrap : MonoBehaviour
             position = clampedPosition;
         }
 
-        ship.Body.linearVelocity = ClampProjectedVelocityToArena(
-            position,
-            ship.Body.linearVelocity,
-            minX,
-            maxX,
-            minY,
-            maxY,
-            Time.fixedDeltaTime);
+        Vector2 velocity = ship.Body.linearVelocity;
+        Vector2 constrained = ClampProjectedVelocityToArena(
+            position, velocity, minX, maxX, minY, maxY, Time.fixedDeltaTime);
+        // Do not touch the native rigidbody on ordinary in-bounds steps.
+        if (constrained.x != velocity.x || constrained.y != velocity.y)
+        {
+            ship.Body.linearVelocity = constrained;
+        }
     }
 }
 

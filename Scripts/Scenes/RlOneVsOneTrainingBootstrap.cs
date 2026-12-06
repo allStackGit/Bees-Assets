@@ -857,27 +857,11 @@ internal sealed class RlOneVsOneTrainingRuntimeGuard : MonoBehaviour
         }
 
         Vector2 velocity = ship.Body.linearVelocity;
-        float fixedDeltaTime = Mathf.Max(Time.fixedDeltaTime, 0.0001f);
-        Vector2 projectedPosition = position + velocity * fixedDeltaTime;
-
-        if (projectedPosition.x < minX && velocity.x < 0f)
+        Vector2 constrained = RlOneVsOneMultiArenaBootstrap.ClampProjectedVelocityToArena(
+            position, velocity, minX, maxX, minY, maxY, Time.fixedDeltaTime);
+        if (constrained.x != velocity.x || constrained.y != velocity.y)
         {
-            velocity.x = (minX - position.x) / fixedDeltaTime;
+            ship.Body.linearVelocity = constrained;
         }
-        else if (projectedPosition.x > maxX && velocity.x > 0f)
-        {
-            velocity.x = (maxX - position.x) / fixedDeltaTime;
-        }
-
-        if (projectedPosition.y < minY && velocity.y < 0f)
-        {
-            velocity.y = (minY - position.y) / fixedDeltaTime;
-        }
-        else if (projectedPosition.y > maxY && velocity.y > 0f)
-        {
-            velocity.y = (maxY - position.y) / fixedDeltaTime;
-        }
-
-        ship.Body.linearVelocity = velocity;
     }
 }
