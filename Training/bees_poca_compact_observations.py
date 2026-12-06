@@ -251,6 +251,84 @@ class CompactObservationPool:
             row = end_row
         return cls(width, offsets, positions, torch.from_numpy(values))
 
+    @classmethod
+    def from_collector_rows(cls, rows, width, *, max_bytes):
+        """Convert the wire scalar bitmap directly into canonical block storage."""
+        blocks = (width + BLOCK - 1) // BLOCK
+        if not rows or blocks > np.iinfo(np.uint16).max:
+            return None
+        offsets = np.empty(len(rows)+1,dtype=np.int64)
+        offsets[0] = 0
+        positions, values = [], []
+        count = 0
+        for start in range(0,len(rows),128):
+            chunk = rows[start:start+128]
+            occupancy = np.frombuffer(b"".join(row.occupancy for row in chunk),
+                                      dtype=np.uint8).reshape(len(chunk),-1)
+            mask = np.unpackbits(occupancy,axis=1,count=width,bitorder="little")
+            scalars = np.flatnonzero(mask)
+            bits = np.frombuffer(b"".join(row.values for row in chunk),dtype=np.uint32)
+            if len(bits)!=len(scalars):
+                raise ValueError("Collector bitmap does not match its scalar values.")
+            # The wire representation permits explicit positive zeros. Do
+            # not let those produce a different canonical block identity.
+            nonzero = bits!=0
+            if not nonzero.all():
+                scalars,bits = scalars[nonzero],bits[nonzero]
+            row,column = np.divmod(scalars,width)
+            block_ids = row*blocks + column//BLOCK
+            unique,inverse = np.unique(block_ids,return_inverse=True)
+            packed = np.zeros((len(unique),BLOCK),dtype=np.uint32)
+            packed[inverse,column%BLOCK] = bits
+            row_counts = np.bincount(unique//blocks,minlength=len(chunk))
+            stop = start+len(chunk)
+            np.cumsum(row_counts,dtype=np.int64,out=offsets[start+1:stop+1])
+            offsets[start+1:stop+1] += count
+            count += len(unique)
+            size = offsets.nbytes + count*(BLOCK*4+2)+BLOCK*4
+            if size > max_bytes or size*4 > len(rows)*width*4*3:
+                return None
+            positions.append((unique%blocks).astype(np.uint16))
+            values.append(packed.view(np.float32))
+        packed = np.empty((count+1,BLOCK),dtype=np.float32)
+        cursor = 0
+        for part in values:
+            packed[cursor:cursor+len(part)] = part
+            cursor += len(part)
+        packed[-1].fill(0)
+        return cls(width,offsets,np.concatenate(positions),torch.from_numpy(packed))
+
+    def cpu_lookup(self):
+        if self.device.type != "cpu":
+            raise ValueError("Compact host lookup requires CPU storage.")
+        lookup = np.full((len(self),self.blocks),len(self.positions),dtype=np.int32)
+        rows = np.repeat(np.arange(len(self),dtype=np.int64),np.diff(self.offsets))
+        lookup[rows,self.positions] = np.arange(len(self.positions),dtype=np.int32)
+        return lookup
+
+    def cpu_gather(self, rows, columns, lookup=None):
+        if lookup is None:
+            lookup = self.cpu_lookup()
+        columns = np.asarray(columns,dtype=np.int64)
+        return self.values.detach().numpy()[lookup[rows,columns//BLOCK],columns%BLOCK]
+
+    def focal_moments(self, count):
+        """Accumulate float64 sufficient statistics without dense zero rows."""
+        end = int(self.offsets[count])
+        positions = self.positions[:end]
+        values = self.values[:end].detach().numpy().astype(np.float64)
+        sums = np.empty((self.blocks,BLOCK),dtype=np.float64)
+        squares = np.empty_like(sums)
+        for column in range(BLOCK):
+            x = values[:,column]
+            sums[:,column] = np.bincount(positions,weights=x,minlength=self.blocks)
+            squares[:,column] = np.bincount(positions,weights=x*x,minlength=self.blocks)
+        mean = sums.reshape(-1)[:self.width]/count
+        square_sum = squares.reshape(-1)[:self.width]
+        if np.isfinite(mean).all() and np.isfinite(square_sum).all():
+            return mean,np.maximum(0.,square_sum-count*mean*mean)
+        return None
+
     def to(self, device):
         if self.device == device:
             return self
@@ -1011,7 +1089,7 @@ class WeaponSetIndex:
         self.active = active
 
     @classmethod
-    def build(cls, sources, presence, *, max_bytes, retain_keys=False):
+    def build(cls, sources, presence, *, max_bytes, retain_keys=False, compact_lookup=None):
         from bees_mlagents_structured_policy import (
             PARENT_START, PARENT_SIZE, ALLY_START, ALLY_SIZE, ENEMY_START,
             ENEMY_SIZE, ENTITY_BASE_SIZE, OBSERVED_WEAPON_SIZE, ENTITY_WEAPON_COUNT,
@@ -1047,20 +1125,29 @@ class WeaponSetIndex:
         cursor = 0
         row_offset = 0
         for tensor, selected_ids in sources:
-            array = tensor.detach().numpy()
-            count = len(array) if selected_ids is None else len(selected_ids)
+            compact = isinstance(tensor,CompactObservationPool)
+            array = None if compact else tensor.detach().numpy()
+            count = len(tensor) if selected_ids is None else len(selected_ids)
+            lookup = (compact_lookup if compact_lookup is not None else tensor.cpu_lookup()) if compact else None
             for start in range(0, count, CHUNK_ROWS):
-                selected = (array[start:start+CHUNK_ROWS] if selected_ids is None
-                            else array[selected_ids[start:start+CHUNK_ROWS]])
+                stop = min(count,start+CHUNK_ROWS)
+                selected = None if compact else (array[start:stop] if selected_ids is None
+                            else array[selected_ids[start:stop]])
                 lo = row_offset + start
-                hi = lo + len(selected)
+                hi = row_offset + stop
                 for name, (base, stride) in families.items():
                     local_rows, slots = np.nonzero(masks[name][lo:hi])
                     n = len(local_rows)
                     if n == 0:
                         continue
                     columns = base + slots[:, None] * stride + ENTITY_BASE_SIZE + np.arange(width)
-                    sets[cursor:cursor+n] = selected[local_rows[:, None], columns]
+                    if compact:
+                        row_ids = start+local_rows
+                        if selected_ids is not None:
+                            row_ids = selected_ids[row_ids]
+                        sets[cursor:cursor+n] = tensor.cpu_gather(row_ids[:,None],columns,lookup)
+                    else:
+                        sets[cursor:cursor+n] = selected[local_rows[:, None], columns]
                     ids[name][lo+local_rows, slots] = np.arange(cursor, cursor+n, dtype=np.int32)
                     cursor += n
             row_offset += count

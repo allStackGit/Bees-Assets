@@ -3961,6 +3961,62 @@ def _select_poca_ragged_group_obs(
     ]
 
 
+def _prepare_poca_compact_chunk(policy,pool,count,lookups,bound):
+    """Derive all sidecar metadata from consumed columns and occupied blocks."""
+    import numpy as np
+    from bees_poca_compact_observations import PreparedObservationChunks, WeaponSetIndex
+    from bees_mlagents_structured_policy import (
+        FACTION_INDEX, PARENT_START, PARENT_SIZE, ALLY_START, ALLY_COUNT, ALLY_SIZE,
+        ENEMY_START, ENEMY_COUNT, ENEMY_SIZE, MINING_START, MINING_COUNT, MINING_SIZE,
+        MAP_OBJECT_START, MAP_OBJECT_COUNT, MAP_OBJECT_SIZE, COLLISION_START,
+        COLLISION_COUNT, COLLISION_SIZE, ENTITY_BASE_SIZE, ENTITY_WEAPON_COUNT,
+        OBSERVED_WEAPON_SIZE,
+    )
+    if not _is_bees_action_spec(policy.behavior_spec.action_spec):
+        return None
+    lookup = pool.cpu_lookup()
+    rows = np.arange(len(pool),dtype=np.int64)[:,None]
+    families = {
+        "parent": (PARENT_START,1,PARENT_SIZE),
+        "allies": (ALLY_START,ALLY_COUNT,ALLY_SIZE),
+        "enemies": (ENEMY_START,ENEMY_COUNT,ENEMY_SIZE),
+        "mining": (MINING_START,MINING_COUNT,MINING_SIZE),
+        "map_objects": (MAP_OBJECT_START,MAP_OBJECT_COUNT,MAP_OBJECT_SIZE),
+        "collisions": (COLLISION_START,COLLISION_COUNT,COLLISION_SIZE),
+    }
+    presence,limits = {},{}
+    weapon_highest = 0
+    for name,(start,slots,stride) in families.items():
+        columns = start+np.arange(slots,dtype=np.int64)*stride
+        values = pool.cpu_gather(rows,columns,lookup)
+        finite_positive = np.isfinite(values)&(values>0)
+        presence[name] = values>0 if name=="parent" else finite_positive
+        if name!="parent":
+            occupied = np.flatnonzero(finite_positive.any(axis=0))
+            limits[name] = int(occupied[-1])+1 if len(occupied) else 1
+        if name in ("parent","allies","enemies") and weapon_highest<ENTITY_WEAPON_COUNT:
+            for weapon in range(ENTITY_WEAPON_COUNT-1,weapon_highest-1,-1):
+                flags = pool.cpu_gather(
+                    rows,columns+ENTITY_BASE_SIZE+weapon*OBSERVED_WEAPON_SIZE,lookup)
+                if np.any(np.isfinite(flags)&(flags>0)):
+                    weapon_highest = weapon+1
+                    break
+    limits["entity_weapons"] = max(1,weapon_highest)
+    focal = rows[:count]
+    mobile,ship_type,phase,faction = pool.cpu_gather(focal,[
+        BEES_SELF_IS_MOBILE_INDEX,BEES_SELF_SHIP_TYPE_INDEX,
+        BEES_CAPABILITY_SPECIAL_PHASE_INDEX,FACTION_INDEX],lookup).T
+    movement = ((mobile>0.5)&~(np.isclose(ship_type,BEES_BARGE_SHIP_TYPE_SCALAR,
+                                    rtol=0.,atol=1.e-5)&(phase>1.e-6))).astype(np.float32)
+    weapons = WeaponSetIndex.build([(pool,None)],presence,
+                   max_bytes=min(bound,32*1024**2),retain_keys=True,compact_lookup=lookup)
+    moments = pool.focal_moments(count) if policy.network_settings.normalize else None
+    return {"pool":pool,"rows":count,"groups":lookups,"limits":limits,
+            "presence":presence,"weapons":weapons,"movement":movement,
+            "normalization_moments":moments,"faction":faction.copy(),
+            "fingerprints":PreparedObservationChunks.fingerprints(pool) if lookups.shape[1] else None}
+
+
 def _prepare_poca_observation_chunk(policy, buffer):
     """Prepare a bounded trajectory's exact immutable features without model work."""
     import numpy as np
@@ -4003,6 +4059,12 @@ def _prepare_poca_observation_chunk(policy, buffer):
     if any(not isinstance(row,(np.ndarray,CompactObservationRow,CollectorObservation)) or row.dtype!=np.float32
            or row.shape!=(BEES_OBSERVATION_SIZE,) for row in rows):
         return None
+    if all(isinstance(row,CollectorObservation) for row in rows):
+        pool = CompactObservationPool.from_collector_rows(
+            rows,BEES_OBSERVATION_SIZE,max_bytes=bound)
+        if pool is not None:
+            return _prepare_poca_compact_chunk(policy,pool,count,lookups,bound)
+    # Mixed or unusually dense sources retain the bounded reference path.
     # Rebuilding a missing sidecar must not first expand the whole PPO
     # buffer. Each bounded chunk can contain dense or already packed rows.
     dense = np.empty((len(rows),BEES_OBSERVATION_SIZE),dtype=np.float32)
