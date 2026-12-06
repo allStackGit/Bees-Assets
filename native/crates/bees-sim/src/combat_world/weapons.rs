@@ -5,7 +5,8 @@
 //! Rotating turrets, DualCannon, LaserBuilder/SplitShot and FullShipTurret
 //! share this controller. Charged weapons reproduce the event time in their
 //! Unity animation clip. BeamCannon owns a single growing beam projectile
-//! until it dies; Bomb has a separate delivery lifecycle and is unsupported.
+//! until it dies; Bomb targets are owned by the command-specific bombing
+//! lifecycle rather than this rotating-turret controller.
 //! Missing prefab and live Level fields are errors, not guessed defaults.
 
 use super::*;
