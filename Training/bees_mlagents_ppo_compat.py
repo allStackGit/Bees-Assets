@@ -3722,11 +3722,24 @@ def _prepare_poca_observation_chunk(policy, buffer):
     if all(isinstance(row, np.ndarray) for row in rows):
         np.stack(rows, axis=0, out=dense)
     else:
-        for index,row in enumerate(rows):
-            if isinstance(row, CollectorObservation):
-                row.copy_into(dense[index])
+        # Unpack compact bitmaps in bounded native NumPy batches rather
+        # than dispatching unpackbits and boolean assignment once per row.
+        for start in range(0,len(rows),128):
+            block = rows[start:start+128]
+            if all(isinstance(row,CollectorObservation) for row in block):
+                occupancy = np.frombuffer(b"".join(row.occupancy for row in block),
+                                          dtype=np.uint8).reshape(len(block),-1)
+                mask = np.unpackbits(occupancy,axis=1,count=BEES_OBSERVATION_SIZE,
+                                     bitorder="little").view(np.bool_)
+                target = dense[start:start+len(block)].view(np.uint32)
+                target.fill(0)
+                target[mask] = np.frombuffer(b"".join(row.values for row in block),dtype=np.uint32)
             else:
-                dense[index] = np.asarray(row)
+                for index,row in enumerate(block,start):
+                    if isinstance(row,CollectorObservation):
+                        row.copy_into(dense[index])
+                    else:
+                        dense[index] = np.asarray(row)
     if dense.shape!=(len(rows),BEES_OBSERVATION_SIZE):
         return None
     tensor = torch.from_numpy(dense)
@@ -3841,8 +3854,26 @@ def _prepare_poca_action_chunk(buffer):
     for key, dtype in ((BufferKey.GROUP_CONTINUOUS_ACTION, np.float32),
                        (BufferKey.GROUP_DISCRETE_ACTION, np.int64)):
         if key in buffer and len(buffer[key]) == rows:
-            grouped[key] = tuple(np.ascontiguousarray(array, dtype=dtype)
-                                 for array in buffer[key].padded_to_batch(dtype=dtype))
+            field = buffer[key]
+            packed = getattr(field,"_bees_typed_group",None)
+            if packed is not None and len(packed[1]) == rows:
+                array,lengths = packed
+                maximum = int(lengths.max(initial=0))
+                if maximum:
+                    # Pinned ML-Agents padded_to_batch uses zero for missing
+                    # groupmates. Scatter real actions into position-major
+                    # storage with one native assignment, preserving row order.
+                    padded = np.zeros((maximum,rows,*array.shape[1:]),dtype=dtype)
+                    row_ids = np.repeat(np.arange(rows,dtype=np.int64),lengths)
+                    starts = np.cumsum(lengths,dtype=np.int64)-lengths
+                    positions = np.arange(len(array),dtype=np.int64)-np.repeat(starts,lengths)
+                    padded[positions,row_ids] = array
+                    grouped[key] = tuple(padded)
+                else:
+                    grouped[key] = ()
+            else:
+                grouped[key] = tuple(np.ascontiguousarray(array,dtype=dtype)
+                                     for array in field.padded_to_batch(dtype=dtype))
     return rows, fixed, grouped
 
 
@@ -3962,17 +3993,25 @@ def _build_poca_update_tensor_cache(optimizer, buffer):
         def group_tensors(key, numpy_dtype, torch_dtype):
             if key not in buffer:
                 return []
-            # Reuse stock padding performed per trajectory only if every
-            # chunk has matching position count and trailing action shape.
+            # Pinned ML-Agents pads absent group actions with zero. Merge
+            # position-major typed chunks directly into final storage,
+            # including trajectories with fewer surviving teammates.
             if chunks and all(key in part[2] for part in chunks):
                 groups = [part[2][key] for part in chunks]
-                if all(len(group) == len(groups[0]) for group in groups):
-                    if all(all(group[i].shape[1:] == groups[0][i].shape[1:]
-                               and len(group[i]) == part[0]
-                               for i in range(len(group)))
-                           for group, part in zip(groups, chunks)):
-                        return [_poca_cpu_tensor(np.concatenate([group[i] for group in groups]), torch_dtype)
-                                for i in range(len(groups[0]))]
+                maximum = max(map(len,groups),default=0)
+                if maximum == 0:
+                    return []
+                shape = next(array.shape[1:] for group in groups for array in group)
+                if all(all(array.shape[1:]==shape and len(array)==part[0]
+                           for array in group) for group,part in zip(groups,chunks)):
+                    packed = np.zeros((maximum,size,*shape),dtype=numpy_dtype)
+                    start = 0
+                    for group,part in zip(groups,chunks):
+                        end = start+part[0]
+                        for position,array in enumerate(group):
+                            packed[position,start:end] = array
+                        start = end
+                    return [_poca_cpu_tensor(array,torch_dtype) for array in packed]
             return [_poca_cpu_tensor(arr, torch_dtype)
                     for arr in buffer[key].padded_to_batch(dtype=numpy_dtype)]
 

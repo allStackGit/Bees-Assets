@@ -236,11 +236,17 @@ def _restore_typed_action_field(field_type, state, array, lengths):
         list.extend(field, array)
         field._bees_typed_array = array
     else:
+        import numpy as np
+        if (type(lengths) is not np.ndarray or lengths.ndim != 1
+                or lengths.dtype != np.int32 or np.any(lengths < 0)
+                or int(lengths.sum(dtype=np.int64)) != len(array)):
+            raise ValueError("Malformed typed group action field.")
         start = 0
         for count in lengths:
             end = start + int(count)
             list.append(field, list(array[start:end]))
             start = end
+        field._bees_typed_group = (array, lengths)
     return field
 
 
@@ -259,7 +265,9 @@ def _typed_action_reductions(payload):
         if not isinstance(trajectory, PreparedPocaTrajectory):
             continue
         for key in fixed + ragged:
-            field = trajectory.buffer.get(key)
+            if key not in trajectory.buffer:
+                continue
+            field = trajectory.buffer[key]
             if not isinstance(field, list) or not field or not hasattr(field, "__dict__"):
                 continue
             if key in ragged and not all(type(row) is list for row in field):
@@ -273,13 +281,109 @@ def _typed_action_reductions(payload):
                 continue
             array = np.stack(rows)
             lengths = np.asarray([len(row) for row in field], dtype=np.int32) if key in ragged else None
-            state = {name: value for name, value in vars(field).items() if name != "_bees_typed_array"}
+            state = {name: value for name, value in vars(field).items()
+                     if name not in ("_bees_typed_array", "_bees_typed_group")}
             reductions[id(field)] = (_restore_typed_action_field,
                                       (type(field), state, array, lengths))
     return reductions
 
 
-def encode_trajectory_frame(payload, *, typed_actions=False):
+class _TypedObservationTable:
+    """One trajectory's compact observation bytes in three typed arrays.
+
+    The pickle envelope holds row identities and references to the table,
+    not a bitmap and value-bytes record for every observation. Learner
+    decoding owns the protocol-5 arrays before acknowledging shared memory.
+    """
+    def __init__(self, width, occupancy, values, offsets):
+        import numpy as np
+
+        if (type(width) is not int or not 0 < width <= 1_000_000
+                or type(occupancy) is not np.ndarray or occupancy.dtype != np.uint8
+                or occupancy.ndim != 2 or occupancy.shape[1] != (width + 7)//8
+                or not occupancy.flags.c_contiguous
+                or type(values) is not np.ndarray or values.dtype != np.uint8
+                or values.ndim != 1 or not values.flags.c_contiguous
+                or type(offsets) is not np.ndarray or offsets.dtype != np.int64
+                or offsets.shape != (len(occupancy)+1,) or offsets[0] != 0
+                or offsets[-1] != len(values)
+                or np.any(offsets[1:] < offsets[:-1])
+                or (width % 8 and np.any(occupancy[:,-1] >> (width % 8)))):
+            raise ValueError("Malformed typed observation table.")
+        lengths = np.diff(offsets)
+        popcounts = np.asarray([i.bit_count() for i in range(256)], dtype=np.uint8)
+        for start in range(0, len(occupancy), 256):
+            end = min(start+256,len(occupancy))
+            expected = popcounts[occupancy[start:end]].sum(axis=1,dtype=np.int64)*4
+            if not np.array_equal(expected,lengths[start:end]):
+                raise ValueError("Malformed typed observation value offsets.")
+        self.width,self.occupancy,self.values,self.offsets = width,occupancy,values,offsets
+
+    def __reduce_ex__(self, protocol):
+        return (type(self),(self.width,self.occupancy,self.values,self.offsets))
+
+    def row(self, index):
+        if type(index) is not int or not 0 <= index < len(self.occupancy):
+            raise ValueError("Invalid typed observation row index.")
+        start,end = map(int,self.offsets[index:index+2])
+        return CollectorObservation(self.width,memoryview(self.occupancy[index]),
+                                    memoryview(self.values[start:end]))
+
+
+def _restore_typed_observation(table,index):
+    return table.row(index).__array__()
+
+
+def _restore_typed_compact_observation(table,index):
+    return table.row(index)
+
+
+def _typed_observation_reductions(payload):
+    import numpy as np
+    from mlagents.trainers.trajectory import ObsUtil, GroupObsUtil
+
+    reductions = {}
+    for trajectory in payload.get("trajectories",()):
+        if not isinstance(trajectory,PreparedPocaTrajectory):
+            continue
+        by_width = {}
+        seen = set()
+
+        def add(row):
+            if (type(row) is CollectorObservation and id(row) not in reductions
+                    and id(row) not in seen):
+                seen.add(id(row))
+                by_width.setdefault(row.width,[]).append(row)
+
+        for key in (ObsUtil.get_name_at(0),ObsUtil.get_name_at_next(0)):
+            if key in trajectory.buffer:
+                for row in trajectory.buffer[key]:
+                    add(row)
+        for key in (GroupObsUtil.get_name_at(0),GroupObsUtil.get_name_at_next(0)):
+            if key in trajectory.buffer:
+                for group in trajectory.buffer[key]:
+                    for row in group:
+                        add(row)
+        for row in trajectory.next_obs:
+            add(row)
+        for group in trajectory.next_group_obs:
+            for row in group:
+                add(row)
+        for width,rows in by_width.items():
+            if len(rows)<2:
+                continue
+            occupancy = np.frombuffer(b"".join(row.occupancy for row in rows),dtype=np.uint8).reshape(len(rows),-1)
+            values = np.frombuffer(b"".join(row.values for row in rows),dtype=np.uint8)
+            offsets = np.empty(len(rows)+1,dtype=np.int64)
+            offsets[0] = 0
+            np.cumsum([len(row.values) for row in rows],dtype=np.int64,out=offsets[1:])
+            table = _TypedObservationTable(width,occupancy,values,offsets)
+            reductions.update((id(row),(_restore_typed_observation,(table,index)))
+                              for index,row in enumerate(rows))
+    return reductions
+
+
+def encode_trajectory_frame(payload, *, typed_actions=False, typed_observations=False):
     chunks = []
 
     def externalize(buffer):
@@ -289,9 +393,11 @@ def encode_trajectory_frame(payload, *, typed_actions=False):
         chunks.append(view)
         return False
 
-    if typed_actions:
+    if typed_actions or typed_observations:
         import io
-        reductions = _typed_action_reductions(payload)
+        reductions = _typed_action_reductions(payload) if typed_actions else {}
+        if typed_observations:
+            reductions.update(_typed_observation_reductions(payload))
 
         class TypedActionPickler(pickle.Pickler):
             def reducer_override(self, value):
@@ -321,6 +427,8 @@ def decode_trajectory_frame(data, *, own_buffers=False, preserve_compact=False):
         def find_class(self, module, name):
             if module == __name__ and name == "_restore_collector_observation":
                 return _validated_collector_observation
+            if module == __name__ and name == "_restore_typed_observation":
+                return _restore_typed_compact_observation
             return super().find_class(module, name)
 
     def loads(data, **kwargs):
@@ -450,7 +558,7 @@ class CollectorObservation:
 
     def __reduce_ex__(self, protocol):
         return (_restore_collector_observation,
-                (self.width, self.occupancy, self.values))
+                (self.width, bytes(self.occupancy), bytes(self.values)))
 
 
 class TerminalExperience(NamedTuple):
