@@ -446,8 +446,8 @@ def source_sprite_clip(image, clip):
     return ppu, fps, int(loop[1]), ordered
 
 
-def pack_projectile_clips(entries, *, one_shot=False):
-    data = bytearray(struct.pack("<4sH", b"BPS2", len(entries)))
+def pack_projectile_clips(entries, *, one_shot=False, magic=b"BPS2"):
+    data = bytearray(struct.pack("<4sH", magic, len(entries)))
     for kind, image, clip in entries:
         ppu, fps, loop, frames = source_sprite_clip(image, clip)
         data.extend(struct.pack("<BHHHB", kind, ppu, len(frames), fps,
@@ -456,6 +456,22 @@ def pack_projectile_clips(entries, *, one_shot=False):
             data.extend(struct.pack("<HH", frame.width, frame.height))
             packed_pixels(data, frame)
     return data, len(entries)
+
+
+def pack_asteroid_plumes():
+    # Enormous Asteroid Collision 1.anim references a missing source sprite
+    # GUID. Preserve every clip with an intact authored image and keyframes.
+    clips = [
+        (1, "Small Asteroid Explosion 1"),
+        (2, "Medium Asteroid Explosion 1"),
+        (3, "Large Asteroid Explosion 1"),
+        (4, "Huge Asteroid Explosion 1"),
+    ]
+    entries = [(kind, f"Asteroids/Collision Plumes/{name}.png",
+                f"Asteroids/Animations/{name}.anim") for kind, name in clips]
+    entries.append((5, "Asteroids/Collision Plumes/Huge Asteroid Explosion 2.png",
+                    "Asteroids/Animations/250x Asteroid Explosion.anim"))
+    return pack_projectile_clips(entries, one_shot=True, magic=b"BAP1")
 
 
 def pack_ship_effects():
@@ -666,6 +682,8 @@ def main():
                         default=ROOT / "native/assets/asteroid-sprites.rgba")
     parser.add_argument("--cracked-asteroid-output", type=Path,
                         default=ROOT / "native/assets/asteroid-cracked-sprites.rgba")
+    parser.add_argument("--asteroid-plume-output", type=Path,
+                        default=ROOT / "native/assets/asteroid-plumes.rgba")
     parser.add_argument("--animation-output", type=Path,
                         default=ROOT / "native/assets/ship-animations.rgba")
     parser.add_argument("--remains-output", type=Path,
@@ -713,6 +731,7 @@ def main():
     cracked_asteroids, cracked_asteroid_count = pack(
         CRACKED_ASTEROID_IMAGES, ROOT / "Sprites/Asteroids/Cracked Asteroids", b"BAS1", False,
     )
+    asteroid_plumes, asteroid_plume_count = pack_asteroid_plumes()
     backgrounds_path = write_atomic(args.map_background_output, backgrounds)
     fog_path = write_atomic(args.map_fog_output, fog)
     portrait_path = write_atomic(args.portrait_output, portrait_art)
@@ -722,6 +741,7 @@ def main():
     write_atomic(args.projectile_impact_output, impacts)
     asteroids_path = write_atomic(args.asteroid_output, asteroids)
     cracked_asteroids_path = write_atomic(args.cracked_asteroid_output, cracked_asteroids)
+    asteroid_plumes_path = write_atomic(args.asteroid_plume_output, asteroid_plumes)
     animations_path = write_atomic(args.animation_output, animations)
     remains_path = write_atomic(args.remains_output, remains)
     decks_path = write_atomic(args.deck_output, decks)
@@ -751,6 +771,8 @@ def main():
           f"{len(asteroids)} bytes at {asteroids_path}")
     print(f"Cracked asteroid sprites: {cracked_asteroid_count} types, "
           f"{len(cracked_asteroids)} bytes at {cracked_asteroids_path}")
+    print(f"Asteroid plume clips: {asteroid_plume_count} types, "
+          f"{len(asteroid_plumes)} bytes at {asteroid_plumes_path}")
 
 
 if __name__ == "__main__":
