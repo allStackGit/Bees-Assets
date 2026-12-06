@@ -1699,9 +1699,13 @@ pub(crate) fn asteroid_plume_cue(
         } if first_damage.killed || second_damage.killed => {
             let first = combat.obstacle_body(*first_obstacle_id)?;
             let second = combat.obstacle_body(*second_obstacle_id)?;
-            // ObstacleCollision invokes the other asteroid's death first.
-            // If both die, that callback claims the single shared plume.
-            let second_claims = second_damage.killed && (!first_damage.killed || *first_initiated);
+            // A dying asteroid claims the plume when its partner survives,
+            // or when it is at least as large as its dying partner. Equal
+            // sizes use the partner's first callback.
+            let first_size = combat.obstacle(*first_obstacle_id)?.size_class;
+            let second_size = combat.obstacle(*second_obstacle_id)?.size_class;
+            let second_claims = second_damage.killed && (!first_damage.killed ||
+                second_size > first_size || (second_size == first_size && *first_initiated));
             let (asteroid_id, prefab) = if second_claims {
                 (*second_obstacle_id, second.source_asteroid_prefab_number)
             } else {
@@ -1709,7 +1713,11 @@ pub(crate) fn asteroid_plume_cue(
             };
             Some(AsteroidPlumeCue {
                 asteroid_id,
-                position: (first.pose.position + second.pose.position) * 0.5,
+                // The initiating asteroid clears LastHitAsteroid before
+                // the timer fires; its partner retains the midpoint target.
+                position: if second_claims == *first_initiated {
+                    (first.pose.position + second.pose.position) * 0.5
+                } else if second_claims { second.pose.position } else { first.pose.position },
                 clip: asteroid_plume_for_prefab(prefab?)?,
                 delay_seconds: 0.25,
             })

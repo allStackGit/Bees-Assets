@@ -3162,6 +3162,11 @@ impl CombatWorld {
         self.physics.obstacles().get(index)
     }
 
+    pub fn obstacle(&self, entity_id: i64) -> Option<&CombatObstacle> {
+        let &index = self.obstacle_by_id.get(&entity_id)?;
+        self.obstacles.get(index)
+    }
+
     /// Living members include temporary/minion ships, as Unity's RL
     /// training-team cap requires; dead wrappers never occupy a slot.
     pub fn living_ships_on_side(&self, side: i32) -> usize {
