@@ -44,6 +44,9 @@ struct SourceCommandClock {
     next_due_seconds: f64,
     #[serde(default)]
     elapsed_seconds: Option<f64>,
+    /// Historical checkpoints had already entered the recurring phase.
+    #[serde(default)]
+    initial_pending: bool,
 }
 
 /// Registration and its timer always move together, including append-only
@@ -214,6 +217,7 @@ impl NativeSourceCommandScheduler {
             self.worlds[index].clock = Some(SourceCommandClock {
                 revision, next_due_tick, next_due_seconds: initial,
                 elapsed_seconds: Some(0.0),
+                initial_pending: true,
             });
         }
         Ok(())
@@ -343,6 +347,17 @@ impl NativeSourceCommandScheduler {
                 tick >= clock.next_due_tick
             };
             if due {
+                if clock.initial_pending {
+                    // The first Unity timer only adds the recurring timer.
+                    // Its first command callback occurs after a fresh .25s
+                    // interval, beginning on the following Level frame.
+                    clock.initial_pending = false;
+                    clock.next_due_seconds = elapsed + 0.25;
+                    clock.next_due_tick = source_command_ticks(
+                        clock.next_due_seconds, fixed_dt,
+                    )?.max(tick.saturating_add(1));
+                    continue;
+                }
                 self.schedule_measurements.due_beats += 1;
                 let active = !world.is_failed() && !world.state.events.is_failed() &&
                     !world.state.events.completed() && !world.state.events.was_aborted();
@@ -354,10 +369,12 @@ impl NativeSourceCommandScheduler {
                 } else {
                     self.schedule_measurements.inactive_level_beats += 1;
                 }
-                // Accumulate the original fractional timer duration and
-                // skip overdue callbacks without duplicating requests.
+                // Unity's recurring timer subtracts one interval per
+                // rendered frame, even when that frame was unusually long.
+                // Headless stepping retains the bounded catch-up policy.
                 let overdue = (elapsed - clock.next_due_seconds).max(0.0);
-                let periods = (overdue / 0.25).floor() + 1.0;
+                let periods = if rendered_delta.is_some() { 1.0 }
+                    else { (overdue / 0.25).floor() + 1.0 };
                 self.schedule_measurements.skipped_overdue_beats +=
                     (periods - 1.0).min(u64::MAX as f64) as u64;
                 clock.next_due_seconds += periods * 0.25;
