@@ -217,12 +217,9 @@ function validateCatalog(raw,installed=[],approved={}) {
     if(!raw||typeof raw!=='object'||Array.isArray(raw)||
         Object.keys(raw).some(key=>!['courier','tinybrains','bees_native','bees_rollout'].includes(key)))
         throw Error('Invalid project Design catalogue structure.');
-    // The authenticated heartbeat already has a 64 KiB body limit. A
-    // mixed worker advertises several independently bounded catalogues;
-    // do not impose a smaller aggregate ceiling that rejects valid roles.
-    const catalogBytes=Buffer.byteLength(JSON.stringify(raw));
-    if(catalogBytes>65536)
-        throw Error('Project Design catalogue exceeds 64 KiB ('+catalogBytes+' bytes).');
+    // The authenticated agent heartbeat bounds the entire request body.
+    // Validate each advertised role and metric below without imposing a
+    // second aggregate byte ceiling on mixed-worker capability catalogues.
     const validateFields=entry=>{
         if(!entry||entry.version!==1||!Array.isArray(entry.fields)||
             entry.fields.length>128||entry.fields.some(field=>!validField(field))||
@@ -240,7 +237,7 @@ function validateCatalog(raw,installed=[],approved={}) {
             Object.keys(value).some(key=>!metricGroups.has(key)))
             throw Error('Invalid installed metric capability catalogue.');
         const entries=Object.entries(value),seen=new Set();
-        // The enclosing serialized catalogue already has a byte budget.
+        // The enclosing authenticated heartbeat already has a byte budget.
         // Do not impose an additional arbitrary metric-count ceiling.
         for(const [group,names] of entries) {
             if(!Array.isArray(names)||
