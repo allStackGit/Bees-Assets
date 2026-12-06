@@ -2630,8 +2630,12 @@ class BrokerClient:
         self._external_trajectory_buffers = value.get("external_trajectory_buffers") is True
         self._typed_trajectory_actions = value.get("typed_trajectory_actions") is True
         self._typed_trajectory_observations = value.get("typed_trajectory_observations") is True
+        # Local uploaders face the same bounded broker queue as WAN actors.
+        # Once congested, probe before retransmitting the multi-MiB body.
+        # Healthy upload paths still incur no extra round trip.
         self._demand_admission = (value.get("demand_upload_admission") is True
-                                  and os.environ.get("BEES_HUB_REMOTE_LEASE") == "1")
+                                  and (self._raw_trajectory_upload
+                                       or os.environ.get("BEES_HUB_REMOTE_LEASE") == "1"))
         self._admission_pressure = False
         self._admission_retry_at = 0.0
         self._adaptive_trajectory_upload = (
@@ -2740,7 +2744,7 @@ class BrokerClient:
             })
             self._admission_pressure = False
         except BrokerBackpressure:
-            self._admission_retry_at = time.monotonic() + 0.25
+            self._admission_retry_at = time.monotonic() + (0.025 if self._raw_trajectory_upload else 0.25)
             with self._encoding_lock:
                 self._encoding_totals["upload_admission_deferrals_total"] += 1
             raise
@@ -2813,7 +2817,7 @@ class BrokerClient:
         except BrokerBackpressure:
             if self._demand_admission:
                 self._admission_pressure = True
-                self._admission_retry_at = time.monotonic() + 0.25
+                self._admission_retry_at = time.monotonic() + (0.025 if self._raw_trajectory_upload else 0.25)
             raise
         except BrokerUnavailable:
             if raw:
@@ -4850,7 +4854,9 @@ class ActorSession:
                             )
                             break
                         except BrokerBackpressure:
-                            time.sleep(0.25)
+                            # Local capacity can free in milliseconds; don't
+                            # idle a ready collector for a WAN-scale interval.
+                            self._upload_stop.wait(0.025 if self.client._raw_trajectory_upload else 0.25)
                         except BrokerStaleActor:
                             self._record_discarded_trajectories('upload_rejected', trajectories)
                             self._stale.set()

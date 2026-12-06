@@ -4577,18 +4577,50 @@ def _poca_try_resident_observation_shards(optimizer, cache, share, input_bytes):
         return
     reserve = int(1.5 * workspace["peak_extra_bytes"]) + input_bytes
     reserve += 3 * getattr(optimizer, "_bees_secondary_model_bytes", 0)
-    # Use a separate deterministic permutation; never alter the PPO epoch's
-    # random minibatch membership. Balance the resident pool by group work.
-    order = np.random.default_rng(0).permutation(len(counts))
-    estimated = cache.get("row_work")
-    work = np.cumsum(1 + counts[order] if estimated is None else estimated[order],
-                     dtype=np.float64)
-    cut = max(1, min(len(order)-1, int(np.searchsorted(work, work[-1]*share/100))+1))
+    # Prefer a complete replica of the compact immutable pool when it fits.
+    # The old disjoint half-pools shrank otherwise balanced shuffled batches,
+    # changed graph layouts and wasted lookahead plans. Full replication
+    # permits any minibatch membership without a per-row gather/repack.
+    from bees_poca_compact_observations import CompactObservationPool
     secondary = torch.device("cuda", 1)
     room = min(budget - torch.cuda.memory_allocated(1),
                torch.cuda.mem_get_info(1)[0] + torch.cuda.memory_reserved(1)
                - torch.cuda.memory_allocated(1)
                - getattr(optimizer, "_bees_secondary_inference_reserve", 0)) - reserve
+    source = cache.get("_cpu_group_source", cache)
+    group = source.get("groupmate_obs")
+    focal = source["current_obs"]
+    if (len(focal)==1 and isinstance(focal[0], CompactObservationPool)
+            and isinstance(group, _PocaPackedGroupObs) and group.focal_ids is not None
+            and all(p is None or p.values is focal[0] for f in group.fields for p in f)
+            and focal[0].device_bytes <= room):
+        try:
+            pool = focal[0].to(secondary)
+        except torch.cuda.OutOfMemoryError:
+            pool = None
+        if pool is not None:
+            fields = tuple(tuple(None if p is None else _PocaPackedGroupPosition(
+                p.lookup, pool, p.presence) for p in field) for field in group.fields)
+            shard = {"lookup": np.arange(len(counts), dtype=np.int32),
+                     "rows": len(counts), "bytes": pool.device_bytes,
+                     "source": {"current_obs": [pool],
+                                "groupmate_obs": _PocaPackedGroupObs(
+                                    fields, group.nbytes, input_rows=group.input_rows,
+                                    unique_rows=group.unique_rows, focal_ids=group.focal_ids),
+                                "groupmate_counts": counts,
+                                "_dual_focal_presence": source.get("_dual_focal_presence"),
+                                "faction_values": source["faction_values"]}}
+            cache["_dual_observation_shards"] = {1: shard}
+            _POCA_UPDATE_CACHE_STATE.secondary_resident_rows = shard["rows"]
+            _POCA_UPDATE_CACHE_STATE.secondary_resident_bytes = shard["bytes"]
+            return
+    # If the full compact pool cannot fit, retain the bounded partial-shard
+    # fallback with the original deterministic placement.
+    order = np.random.default_rng(0).permutation(len(counts))
+    estimated = cache.get("row_work")
+    work = np.cumsum(1 + counts[order] if estimated is None else estimated[order],
+                     dtype=np.float64)
+    cut = max(1, min(len(order)-1, int(np.searchsorted(work, work[-1]*share/100))+1))
     shard = _poca_resident_observation_shard(cache, order[:cut], secondary, room)
     if shard is None:
         return
@@ -4617,7 +4649,7 @@ def _poca_resident_minibatch_order(cache, indices, requested, *, alignment=1):
     """Keep the original shuffled minibatch members; reorder only within it."""
     import numpy as np
     shard = cache.get("_dual_observation_shards", {}).get(1)
-    if shard is None:
+    if shard is None or shard["rows"] == len(cache["groupmate_counts"]):
         return indices, requested
     resident = shard["lookup"][indices] >= 0
     rows = min(requested, int(resident.sum()), len(indices)-1)
@@ -5332,12 +5364,12 @@ class _PocaDualPlanPrefetcher:
         self.staged_bytes = 0
         self.primary_ready = 0
 
-    def submit(self, cache, indices, rows):
+    def submit(self, cache, indices, rows, *, alignment=1):
         from mlagents.torch_utils import torch
         if self.pending is not None:
             raise RuntimeError("Unconsumed PPO minibatch plan.")
         if rows:
-            indices, rows = _poca_resident_minibatch_order(cache, indices, rows)
+            indices, rows = _poca_resident_minibatch_order(cache, indices, rows, alignment=alignment)
         if not 0 <= rows < len(indices):
             return
         selections = (indices[:-rows], indices[-rows:]) if rows else (indices,)
@@ -12655,7 +12687,7 @@ def install_inactive_continuous_action_masking() -> Optional[Callable]:
                                         cache["groupmate_counts"][following], _poca_balanced_share(self,share),
                                         work=None if estimated is None else estimated[following],
                                         alignment=alignment)
-                                    plan_prefetcher.submit(cache, following, predicted)
+                                    plan_prefetcher.submit(cache, following, predicted, alignment=alignment)
                             result = _masked_poca_update_impl(self,batch,num_sequences)
                             if _POCA_UPDATE_CACHE_STATE.admitted_dual_share:
                                 _POCA_UPDATE_CACHE_STATE.dual_minibatches += 1
