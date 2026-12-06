@@ -831,12 +831,13 @@ class _InferenceGraphCache:
         self.torch = torch
         self.overflow = overflow
         _,total = torch.cuda.mem_get_info()
-        self.max_entries = 24 if overflow else 64
-        # The primary owner has a dedicated inference device. A fixed 1.5 GiB
-        # ceiling forced graph eviction on 32 GiB devices even with abundant
-        # physical headroom. Bound the cache by device size instead, while
-        # leaving at least seven eighths of VRAM for other allocations.
-        self.max_reserved = min(4096*1024**2, int(total/8))
+        lanes = min(4,max(1,total//(4*1024**3))) if concurrent and not overflow else 1
+        self.max_entries = 24 if overflow else 64+32*(lanes-1)
+        # Concurrent lanes need separate static graph storage. Keep one
+        # aggregate cap (not a separate 4 GiB allowance per lane); retain
+        # at least three quarters of device memory for other allocations.
+        self.max_reserved = min((8192 if lanes>1 else 4096)*1024**2,
+                                int(total/(4 if lanes>1 else 8)))
         if overflow:
             # Private graph pools consume reserved VRAM even when their
             # live tensor allocation is tiny. Use at most half of the
@@ -848,8 +849,7 @@ class _InferenceGraphCache:
         # of the same entry remain ordered on its lane; unrelated work may
         # execute concurrently. Direct actors and learner borrowers keep
         # one lane and their original device-ownership contract.
-        self.streams = tuple(torch.cuda.Stream() for _ in range(
-            4 if concurrent and not overflow else 1))
+        self.streams = tuple(torch.cuda.Stream() for _ in range(lanes))
         self.lane = 0
         self.stream = self.streams[0]
         self.next_lane = 0
@@ -898,8 +898,11 @@ class _InferenceGraphCache:
         idle = [i for i in order if self.streams[i].query()]
         # Reuse a ready captured layout first. If busy, use another
         # lane rather than serializing unrelated or same-shaped cohorts.
-        cached = [i for i in idle if (id(policy),layout,i) in self.entries]
-        self.lane = (cached or idle or order)[0]
+        cached = [i for i in order if (id(policy),layout,i) in self.entries]
+        ready_cached = [i for i in cached if i in idle]
+        # Under saturation prefer an already captured lane to generating
+        # extra graph pools that cannot increase simultaneous execution.
+        self.lane = (ready_cached or idle or cached or order)[0]
         self.next_lane = (self.lane+1)%len(self.streams)
         self.stream = self.streams[self.lane]
         return self.stream
@@ -1232,7 +1235,7 @@ def run_local_inference_owner(directory: Path) -> int:
     Independent collectors keep CPU Unity IPC and trajectory ownership. The
     service is private to the container and never accepts WAN traffic.
     """
-    from concurrent.futures import ThreadPoolExecutor
+    from concurrent.futures import ThreadPoolExecutor, wait as wait_futures, FIRST_COMPLETED
     from multiprocessing.connection import Listener
     from mlagents.torch_utils import torch, set_torch_config
     from bees_hub_live_metrics import try_overflow_gpu, PrimaryInferenceLease
@@ -1278,7 +1281,7 @@ def run_local_inference_owner(directory: Path) -> int:
     total_model_reuses = 0
     total_snapshot_fetch_seconds = 0.0
     total_inference_seconds = 0.0
-    last_service_end = 0.0
+    service_intervals = []
     # IPC threads and the GPU execution thread have different ownership.
     # Thread CPU clocks exclude socket blocking and GPU synchronization.
     stage_lock=threading.Lock()
@@ -1753,16 +1756,33 @@ def run_local_inference_owner(directory: Path) -> int:
     def retire_wave(*, wait=False):
         nonlocal batches, requests, agents, inference_seconds
         nonlocal total_batches, total_requests, total_agents, total_refusals
-        nonlocal total_inference_seconds, recent_forward_seconds, last_service_end
-        if not wave_futures or (not wait and not wave_futures[0].done()):
+        nonlocal total_inference_seconds, recent_forward_seconds
+        if not wave_futures:
             return False
-        launch = wave_futures[0]
-        completion, immediate = launch.result()
-        if completion is not None and not wait and not completion.done():
-            return False
-        wave_futures.popleft()
-        completed, count, rows, refused, started, finished = (
-            immediate if completion is None else completion.result())
+        # A slow cohort must not occupy the dispatcher capacity of every
+        # subsequent completed wave. Wait for any outstanding launch or
+        # completion, not the FIFO head. Exact reply IDs are independent.
+        while True:
+            waiters = []
+            ready = None
+            for launch,started_at in wave_futures:
+                if not launch.done():
+                    waiters.append(launch)
+                    continue
+                completion,immediate = launch.result()
+                if completion is not None and not completion.done():
+                    waiters.append(completion)
+                    continue
+                ready = (launch,started_at)
+                completed,count,rows,refused,started,finished = (
+                    immediate if completion is None else completion.result())
+                break
+            if ready is not None:
+                wave_futures.remove(ready)
+                break
+            if not wait:
+                return False
+            wait_futures(waiters,return_when=FIRST_COMPLETED)
         batches += completed
         requests += count
         agents += rows
@@ -1776,12 +1796,26 @@ def run_local_inference_owner(directory: Path) -> int:
             # only submissions would overstate owner throughput. Successive
             # waves overlap, so accumulate the union of their service
             # intervals rather than double-counting concurrent work.
-            elapsed = max(0., finished-max(started,last_service_end))
-            last_service_end = max(last_service_end,finished)
-            inference_seconds += elapsed
-            total_inference_seconds += elapsed
+            # Retirement can be out of order. Add only the previously
+            # uncovered portion of this interval, keeping a bounded union
+            # until all earlier submitted waves have retired.
+            elapsed = max(0.,finished-started)
+            merged = []
+            left,right = started,finished
+            for a,b in service_intervals:
+                elapsed -= max(0.,min(b,finished)-max(a,started))
+                if b<left or a>right:
+                    merged.append((a,b))
+                else:
+                    left,right = min(left,a),max(right,b)
+            merged.append((left,right))
+            service_intervals[:] = sorted(merged)
+            inference_seconds += max(0.,elapsed)
+            total_inference_seconds += max(0.,elapsed)
             recent_forward_seconds = (0.9*recent_forward_seconds
                 +0.1*max(0.,finished-started)/completed)
+        oldest = min((start for _,start in wave_futures),default=time.perf_counter())
+        service_intervals[:] = [(max(a,oldest),b) for a,b in service_intervals if b>oldest]
         return True
 
     for index in range(2):
@@ -1834,7 +1868,7 @@ def run_local_inference_owner(directory: Path) -> int:
                 # No additional launch is queued. Release on the owning
                 # thread, even if the completion lane is still decoding.
                 if (primary_lease.guard is not None
-                        and all(future.done() for future in wave_futures)):
+                        and all(future.done() for future,_ in wave_futures)):
                     execution_lane.submit(close_primary_lease).result()
                 if not wave_futures:
                     graph_cache.finish_timings()
@@ -2141,6 +2175,8 @@ def run_local_inference_owner(directory: Path) -> int:
             width = len(graph_cache.streams)
             for start in range(0,len(work),width):
                 wave = work[start:start+width]
+                while len(wave_futures) >= max_waves:
+                    retire_wave(wait=True)
                 prepared = []
                 assembly_started = time.perf_counter()
                 # CPU-only assembly neither owns nor touches the GPU.
@@ -2167,10 +2203,8 @@ def run_local_inference_owner(directory: Path) -> int:
                             respond(result,error=exc)
                 if not prepared:
                     continue
-                while len(wave_futures) >= max_waves:
-                    retire_wave(wait=True)
-                wave_futures.append(execution_lane.submit(
-                    execute_wave, prepared, assembly_started))
+                wave_futures.append((execution_lane.submit(
+                    execute_wave, prepared, assembly_started),assembly_started))
 
             if grouped_keys:
                 used = {key for mapping in references.values() for key in mapping.values()}
