@@ -1471,7 +1471,7 @@ def live_pipeline(root, job, options, behavior, specs, policies, records,
                 shutil.rmtree(directory,ignore_errors=True)
 
 
-def adaptive_lifecycle(job, seconds, target_sps=None):
+def adaptive_lifecycle(job, seconds, target_sps=None, *, arenas_per_process=None):
     """Exercise actual learner, policy publication and capacity control together.
 
     Run inside an exclusive, disposable training container/cgroup with the
@@ -1544,12 +1544,17 @@ def adaptive_lifecycle(job, seconds, target_sps=None):
         # so a reference run can disable individual or all accelerated paths.
         kernel_environment = native_gpu_kernel_environment(scratch["device"],os.environ)
         env.update(kernel_environment)
+        if arenas_per_process is not None:
+            if type(arenas_per_process) is not int or not 1<=arenas_per_process<=16:
+                raise ValueError("Arena density must be between 1 and 16.")
+            env["BEES_LOCAL_ARENAS_PER_PROCESS"] = str(arenas_per_process)
         adaptive_requests = {key:value for key,value in kernel_environment.items() if value=="1"}
         command = [sys.executable, "-B", str(runtime/"experiment_hub_bees_native_train.py"),
                    "--job", str(definition)]
         print(json.dumps({"component":"adaptive_lifecycle_start",
             "runtime_version":scratch["runtime_version"], "device":scratch["device"],
             "initial_environments":scratch["num_envs"], "collectors":scratch["local_collectors"],
+            "requested_arenas_per_process":arenas_per_process,
             "cpu_quota":scratch["cpu_quota"], "expected_gpu_pci":scratch["expected_gpu_pci"],
             "scope":"local disposable production supervisor",
             "learner_kernel_requests": adaptive_requests,
@@ -1718,6 +1723,7 @@ def adaptive_lifecycle(job, seconds, target_sps=None):
                                     update_delta=last_ppo["updates"]-confirmation_baseline["updates"]
                                     if span>=120 and update_delta>=2:
                                         confirmation={"population":population,"gpu_route":gpu["route"],
+                                            "arenas_per_process":environment.get("arenas_per_process"),
                                             "secondary_share":gpu.get("secondary_share",0),
                                             "overflow_request_slots":gpu.get("overflow_request_slots",0),
                                             "overflow_request_slots_total":gpu.get("overflow_request_slots_total",1),
@@ -1908,6 +1914,10 @@ def adaptive_lifecycle(job, seconds, target_sps=None):
                 and (not confirmation["secondary_share"] or confirmation["secondary_minibatches"]>0)),
             "population_change_observed":len(stable_populations)>1,
             "gpu_route_change_observed":len(routes)>1}
+        report["requested_arenas_per_process"] = arenas_per_process
+        if arenas_per_process is not None and (
+                not confirmation or confirmation.get("arenas_per_process") != arenas_per_process):
+            report["final_operating_point_confirmed"] = False
         print(json.dumps(report), flush=True)
         if (actor_restarts or not report["sufficient_completed_work"] or
                 not report["full_requested_window"] or not report["policy_publication_observed"]
@@ -1934,6 +1944,8 @@ def main():
                         help="Execute one real update on throwaway weights, never save it.")
     parser.add_argument("--adaptive-seconds", type=int, default=0,
                         help="Run the actual adaptive supervisor in a disposable local lineage for this many seconds after the first completed PPO update.")
+    parser.add_argument("--arena-densities", type=int, nargs="+",
+                        help="Sequentially qualify these arenas-per-player values (1–16) on the same frozen job and lease; rank confirmed first-epoch SPS.")
     parser.add_argument("--compare-learner-kernels", action="store_true",
                         help="Compare the requested kernel modes against FP32 eager on identical disposable trajectory fixtures, on each leased GPU.")
     parser.add_argument("--numerical-qualification", action="store_true",
@@ -1968,6 +1980,11 @@ def main():
             not (args.compare_learner_kernels or args.numerical_qualification)
             or not 0<=args.max_relative_update_error<1):
         parser.error("--max-relative-update-error requires comparison mode and a finite bound in [0,1).")
+    if args.arena_densities is not None and (
+            not args.adaptive_seconds
+            or len(set(args.arena_densities)) != len(args.arena_densities)
+            or not all(1<=density<=16 for density in args.arena_densities)):
+        parser.error("--arena-densities requires adaptive qualification and distinct densities in 1–16.")
     if args.target_sps is not None and (args.target_sps<=0 or not args.adaptive_seconds):
         parser.error("--target-sps requires a positive rate and adaptive qualification.")
     if args.adaptive_seconds and (not 300<=args.adaptive_seconds<=14400 or
@@ -1988,7 +2005,37 @@ def main():
     os.environ.pop("BEES_ACTION_GROUP_ENTROPY", None)
     job = json.loads(args.job.read_text(encoding="utf-8"))
     if args.adaptive_seconds:
-        adaptive_lifecycle(job,args.adaptive_seconds,args.target_sps)
+        if args.arena_densities is None:
+            adaptive_lifecycle(job,args.adaptive_seconds,args.target_sps)
+        else:
+            # Each candidate has an independent disposable lineage, fully
+            # reaped before the next run; the resource lease stays identical.
+            candidates = []
+            for density in args.arena_densities:
+                report = adaptive_lifecycle(job,args.adaptive_seconds,
+                                            arenas_per_process=density)
+                point = report["last_confirmed_operating_point"]
+                rate = point.get("first_epoch_rows_per_second")
+                if rate is None or rate<=0:
+                    raise RuntimeError("Arena density qualification lacks first-epoch SPS.")
+                candidates.append({
+                    "arenas_per_process":density, "first_epoch_sps":rate,
+                    "player_processes":point["population"],
+                    "total_arenas":density*point["population"],
+                    "gpu_route":point["gpu_route"],
+                    "secondary_share":point["secondary_share"],
+                })
+            ranked = sorted(candidates,key=lambda row:(-row["first_epoch_sps"],
+                                                        row["arenas_per_process"]))
+            best = ranked[0]
+            target_met = None if args.target_sps is None else best["first_epoch_sps"]>=args.target_sps
+            print(json.dumps({"component":"arena_density_qualification_result",
+                "ranked_candidates":ranked, "best_measured":best,
+                "scope":"same frozen curriculum and lease; independent training lineages",
+                "target_first_epoch_sps":args.target_sps, "target_met":target_met,
+                "applied_to_live_job":False}),flush=True)
+            if target_met is False:
+                raise RuntimeError("No qualified arena density reached the requested first-epoch SPS.")
         return 0
     job = initial_qualification_job(job)
     if "curriculum" in job:
