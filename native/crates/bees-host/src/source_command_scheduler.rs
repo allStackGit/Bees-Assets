@@ -398,7 +398,10 @@ impl NativeSourceCommandScheduler {
             self.measurements.enemy_type_scans += result.enemy_type_scans;
             self.measurements.enemy_type_scan_reuses += result.enemy_type_scan_reuses;
         }
-        Ok(self.due_levels.iter().filter_map(|id| i32::try_from(*id).ok()).collect())
+        let mut due_levels: Vec<_> = self.due_levels.iter()
+            .filter_map(|id| i32::try_from(*id).ok()).collect();
+        due_levels.sort_unstable();
+        Ok(due_levels)
     }
 
     /// Cap a synchronous inference window at the next source command
