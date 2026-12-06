@@ -2357,7 +2357,7 @@ def _poca_staged_value_source(parts, counts, limits):
             np.ascontiguousarray(groups[:, i]), pool, presence)
             for i in range(maximum))
         return {"current_obs": [pool], "groupmate_counts": counts,
-                "_dual_focal_presence": presence,
+                "_dual_focal_presence": {name:mask[:size] for name,mask in presence.items()},
                 "groupmate_obs": _PocaPackedGroupObs(
                     (fields,), groups.nbytes, focal_ids=np.arange(size, dtype=np.int32))}
     selections = [(part, 0, part["rows"]) for part in parts]
@@ -2405,7 +2405,7 @@ def _poca_staged_value_source(parts, counts, limits):
             np.ascontiguousarray(groups[:, i]), pool, presence)
             for i in range(maximum))
         return {"current_obs": [pool], "groupmate_counts": counts,
-                "_dual_focal_presence": presence,
+                "_dual_focal_presence": {name:mask[:size] for name,mask in presence.items()},
                 "groupmate_obs": _PocaPackedGroupObs(
                     (fields,), groups.nbytes, focal_ids=np.arange(size, dtype=np.int32))}
     except (MemoryError, RuntimeError):
@@ -2877,8 +2877,45 @@ def _poca_normalize_staged_focal(parts, vectors):
     size = sum(part["rows"] for part in parts)
     if not size:
         return False
-    # Compute the focal-only block addresses once. The actor and critic
-    # can consume the same tile without a second host unpack or transfer.
+    # Merge raw sufficient statistics using the parallel variance formula.
+    # This is algebraically the stock update:
+    # sum((x-new_mean)*(x-old_mean)) = M2 + n*(mean-new_mean)*(mean-old_mean).
+    # Compute in float64 on the CPU to avoid cancellation in the merge;
+    # the resulting normalizer buffers retain their original float32 ABI.
+    if all(part.get("normalization_moments") is not None for part in parts):
+        count = 0
+        mean = np.zeros(BEES_OBSERVATION_SIZE, dtype=np.float64)
+        m2 = np.zeros_like(mean)
+        for part in parts:
+            n = part["rows"]
+            local_mean, local_m2 = part["normalization_moments"]
+            delta = local_mean-mean
+            combined = count+n
+            m2 += local_m2 + delta*delta*(count*n/combined)
+            mean += delta*(n/combined)
+            count = combined
+        device_moments = {}
+        with torch.no_grad():
+            for normalizer, stage in normalizers:
+                with learner_stage(stage):
+                    device = normalizer.running_mean.device
+                    if device not in device_moments:
+                        # Only two ABI-width vectors, rather than the entire
+                        # batch of 7,743-channel observations, cross PCIe.
+                        device_moments[device] = torch.from_numpy(
+                            np.stack((mean,m2))).to(device=device,dtype=torch.float32)
+                    batch_mean, batch_m2 = device_moments[device]
+                    steps = normalizer.normalization_steps + size
+                    delta = batch_mean-normalizer.running_mean
+                    new_mean = normalizer.running_mean + delta*(size/steps)
+                    new_variance = (normalizer.running_variance + batch_m2
+                                    + size*delta*(batch_mean-new_mean))
+                    normalizer.running_mean = new_mean
+                    normalizer.running_variance = new_variance
+                    normalizer.normalization_steps = steps
+        return True
+    # Older/unavailable/nonfinite sidecars retain the exact reference tile
+    # path, including its nonfinite propagation.
     rows_by_part = []
     offset = 0
     for part in parts:
@@ -3832,8 +3869,20 @@ def _prepare_poca_observation_chunk(policy, buffer):
     movement = _bees_movement_activity(policy,buffer,current_observations_cpu=tensor[:count])
     if movement is None:
         return None
+    # Running normalization only needs per-column sufficient statistics.
+    # Calculate them while the exact focal matrix is already hot in host
+    # memory, including all absent-slot zeros. No model state is read.
+    moments = None
+    if policy.network_settings.normalize:
+        focal_values = dense[:count]
+        mean = focal_values.mean(axis=0, dtype=np.float64)
+        square_sum = np.einsum("ij,ij->j", focal_values, focal_values,
+                              dtype=np.float64, optimize=False)
+        if np.isfinite(mean).all() and np.isfinite(square_sum).all():
+            moments = (mean, np.maximum(0., square_sum-count*mean*mean))
     return {"pool":pool,"rows":count,"groups":lookups,"limits":limits,
             "presence":presence,"weapons":weapons,"movement":movement,
+            "normalization_moments":moments,
             "faction":dense[:count,FACTION_INDEX].copy(),
             "fingerprints":PreparedObservationChunks.fingerprints(pool) if maximum else None}
 
