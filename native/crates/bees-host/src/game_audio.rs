@@ -779,7 +779,7 @@ impl NativeGameAudio {
             self.voices.swap_remove(lowest).sink.stop();
             self.measurements.high_priority_voice_preemptions += 1;
         }
-        let gain = if matches!(effect, Effect::Save | Effect::DeleteSquad) {
+        let gain = if matches!(effect, Effect::Save | Effect::DeleteSquad | Effect::Intercom) {
             0.5625 // Source UIAudioController.ReducedNotificationVolume.
         } else { 1.0 };
         sink.set_volume(self.effect_volume() * gain);
