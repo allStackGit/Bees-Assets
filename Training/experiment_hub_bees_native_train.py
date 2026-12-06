@@ -180,6 +180,23 @@ def _curriculum_without_metric_logging(plan):
     ]) for stage in plan["stages"]])
 
 
+def _curriculum_extends(previous, current):
+    if previous is None or current is None:
+        return previous is None and current is None
+    old = _curriculum_without_metric_logging(previous)
+    new = _curriculum_without_metric_logging(current)
+    stages = old["stages"]
+    if (not stages or len(new["stages"]) < len(stages)
+            or new["total_steps"] < old["total_steps"]):
+        return False
+    if stages[:-1] != new["stages"][:len(stages)-1]:
+        return False
+    last, candidate = stages[-1], new["stages"][len(stages)-1]
+    return (candidate["steps"] >= last["steps"]
+            and candidate["end_step"] >= last["end_step"]
+            and last == dict(candidate, steps=last["steps"], end_step=last["end_step"]))
+
+
 def inspect_job(filename: Path, *, evaluation_only=False) -> dict:
     if not filename.is_absolute() or filename.is_symlink() or filename.stat().st_size > 65536:
         raise ValueError("Job definition must be a small regular private file.")
@@ -480,9 +497,8 @@ def stage_parent_checkpoint(root: Path, job: dict) -> bool:
             return (config["behavior_name"], *(config[key] for key in keys), signature)
         if policy_abi(previous_root) != policy_abi(current_root):
             raise ValueError("Bees checkpoint upgrade requires an identical frozen policy ABI.")
-    if (_curriculum_without_metric_logging(previous.get("curriculum")) !=
-            _curriculum_without_metric_logging(job.get("curriculum"))):
-        raise ValueError("Bees checkpoint continuation must preserve the frozen curriculum.")
+    if not _curriculum_extends(previous.get("curriculum"), job.get("curriculum")):
+        raise ValueError("Bees checkpoint continuation may extend the curriculum but cannot rewrite existing stages.")
     if previous.get("hyperparameters", {}) != job["hyperparameters"]:
         raise ValueError("Parent Bees PPO hyperparameters changed across exact checkpoint continuation.")
     source = parent / "results" / lineage
