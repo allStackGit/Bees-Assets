@@ -4020,10 +4020,8 @@ def _prepare_poca_compact_chunk(policy,pool,count,lookups,bound):
 def _prepare_poca_observation_chunk(policy, buffer):
     """Prepare a bounded trajectory's exact immutable features without model work."""
     import numpy as np
-    from mlagents.torch_utils import torch
     from mlagents.trainers.trajectory import ObsUtil, GroupObsUtil
-    from bees_poca_compact_observations import CompactObservationPool, CompactObservationRow, PreparedObservationChunks, WeaponSetIndex
-    from bees_mlagents_structured_policy import FACTION_INDEX
+    from bees_poca_compact_observations import CompactObservationPool, CompactObservationRow
 
     count = buffer.num_experiences
     if (count<=0 or len(policy.behavior_spec.observation_specs)!=1
@@ -4034,8 +4032,8 @@ def _prepare_poca_observation_chunk(policy, buffer):
     if len(focal)!=count or len(groups)!=count:
         return None
     maximum = max(map(len,groups),default=0)
-    # The temporary dense matrix is bounded to one trajectory, never the
-    # full PPO buffer. Leave room for the collector and live optimizer.
+    # Bound compact storage for one trajectory. Leave room for the
+    # collector and live optimizer.
     bound = 256*1024**2
     _,available = _poca_cpu_resources()
     if available is not None:
@@ -4057,89 +4055,10 @@ def _prepare_poca_observation_chunk(policy, buffer):
     if any(not isinstance(row,(np.ndarray,CompactObservationRow,CollectorObservation)) or row.dtype!=np.float32
            or row.shape!=(BEES_OBSERVATION_SIZE,) for row in rows):
         return None
-    if all(isinstance(row,CollectorObservation) for row in rows):
-        pool = CompactObservationPool.from_collector_rows(
-            rows,BEES_OBSERVATION_SIZE,max_bytes=bound)
-        if pool is not None:
-            return _prepare_poca_compact_chunk(policy,pool,count,lookups,bound)
-    if len(rows)*BEES_OBSERVATION_SIZE*4 > bound:
-        return None
-    # Mixed or unusually dense sources retain the bounded reference path.
-    # Rebuilding a missing sidecar must not first expand the whole PPO
-    # buffer. Each bounded chunk can contain dense or already packed rows.
-    dense = np.empty((len(rows),BEES_OBSERVATION_SIZE),dtype=np.float32)
-    block_presence = None
-    if all(isinstance(row, np.ndarray) for row in rows):
-        np.stack(rows, axis=0, out=dense)
-    else:
-        # Unpack compact bitmaps in bounded native NumPy batches rather
-        # than dispatching unpackbits and boolean assignment once per row.
-        from bees_poca_compact_observations import BLOCK
-        blocks = (BEES_OBSERVATION_SIZE+BLOCK-1)//BLOCK
-        # The current ABI's scalar occupancy bitmap occupies exactly four
-        # bytes per storage block, including its padded final byte.
-        if ((BEES_OBSERVATION_SIZE+7)//8 == blocks*(BLOCK//8)
-                and all(isinstance(row,CollectorObservation) for row in rows)):
-            block_presence = np.empty((len(rows),blocks),dtype=np.bool_)
-        for start in range(0,len(rows),128):
-            block = rows[start:start+128]
-            if all(isinstance(row,CollectorObservation) for row in block):
-                occupancy = np.frombuffer(b"".join(row.occupancy for row in block),
-                                          dtype=np.uint8).reshape(len(block),-1)
-                mask = np.unpackbits(occupancy,axis=1,count=BEES_OBSERVATION_SIZE,
-                                     bitorder="little").view(np.bool_)
-                target = dense[start:start+len(block)].view(np.uint32)
-                target.fill(0)
-                bits = np.frombuffer(b"".join(row.values for row in block),dtype=np.uint32)
-                target[mask] = bits
-                if block_presence is not None:
-                    # Incoming bitmaps may legally include explicit positive
-                    # zeros. Preserve canonical pool fingerprints by falling
-                    # back to the dense scan if such a row is encountered.
-                    if not bits.all():
-                        block_presence = None
-                    else:
-                        block_presence[start:start+len(block)] = np.bitwise_or.reduce(
-                            occupancy.reshape(len(block),blocks,BLOCK//8),axis=2) != 0
-            else:
-                for index,row in enumerate(block,start):
-                    if isinstance(row,CollectorObservation):
-                        row.copy_into(dense[index])
-                    else:
-                        dense[index] = np.asarray(row)
-    if dense.shape!=(len(rows),BEES_OBSERVATION_SIZE):
-        return None
-    tensor = torch.from_numpy(dense)
-    pool = CompactObservationPool.build([(tensor,None)],max_bytes=bound,
-                                        block_presence=block_presence)
+    pool = CompactObservationPool.from_rows(rows,BEES_OBSERVATION_SIZE,max_bytes=bound)
     if pool is None:
         return None
-    limits = _structured_training_slot_limits(
-        policy,buffer,current_observations_cpu=tensor,include_group_observations=False)
-    presence = _poca_dual_presence(tensor,{})
-    if limits is None or presence is None:
-        return None
-    weapons = WeaponSetIndex.build([(tensor,None)],presence,
-                                   max_bytes=min(bound,32*1024**2),retain_keys=True)
-    movement = _bees_movement_activity(policy,buffer,current_observations_cpu=tensor[:count])
-    if movement is None:
-        return None
-    # Running normalization only needs per-column sufficient statistics.
-    # Calculate them while the exact focal matrix is already hot in host
-    # memory, including all absent-slot zeros. No model state is read.
-    moments = None
-    if policy.network_settings.normalize:
-        focal_values = dense[:count]
-        mean = focal_values.mean(axis=0, dtype=np.float64)
-        square_sum = np.einsum("ij,ij->j", focal_values, focal_values,
-                              dtype=np.float64, optimize=False)
-        if np.isfinite(mean).all() and np.isfinite(square_sum).all():
-            moments = (mean, np.maximum(0., square_sum-count*mean*mean))
-    return {"pool":pool,"rows":count,"groups":lookups,"limits":limits,
-            "presence":presence,"weapons":weapons,"movement":movement,
-            "normalization_moments":moments,
-            "faction":dense[:count,FACTION_INDEX].copy(),
-            "fingerprints":PreparedObservationChunks.fingerprints(pool) if maximum else None}
+    return _prepare_poca_compact_chunk(policy,pool,count,lookups,bound)
 
 
 def _poca_observation_slice(buffer, start, stop):

@@ -252,78 +252,131 @@ class CompactObservationPool:
         return cls(width, offsets, positions, torch.from_numpy(values))
 
     @classmethod
-    def from_collector_rows(cls, rows, width, *, max_bytes):
-        """Convert the wire scalar bitmap directly into canonical block storage."""
-        blocks = (width + BLOCK - 1) // BLOCK
-        if not rows or blocks > np.iinfo(np.uint16).max:
+    def from_rows(cls, rows, width, *, max_bytes):
+        """Pack mixed dense, wire and existing compact rows in bounded runs."""
+        from bees_wan_transport import CollectorObservation
+
+        blocks = (width+BLOCK-1)//BLOCK
+        if not rows or blocks>np.iinfo(np.uint16).max:
             return None
-        # A byte-level OR gives the exact occupied-block count for
-        # canonical wire rows, without expanding any scalar bitmaps.
-        # Explicit positive zeros can only reduce that count.
         bitmap_bytes = (width+7)//8
         block_bytes = BLOCK//8
-        reserved = 0
-        for start in range(0,len(rows),128):
-            chunk = rows[start:start+128]
-            bitmap = np.frombuffer(b"".join(row.occupancy for row in chunk),
-                                   dtype=np.uint8).reshape(len(chunk),bitmap_bytes)
-            complete,tail = divmod(bitmap_bytes,block_bytes)
-            if complete:
-                reserved += int(np.count_nonzero(np.bitwise_or.reduce(
-                    bitmap[:,:complete*block_bytes].reshape(len(chunk),complete,block_bytes),
-                    axis=2)))
+        full,tail = divmod(width,BLOCK)
+        # A homogeneous run amortizes NumPy dispatch while retaining the
+        # exact focal/group row order. Existing compact rows never expand.
+        def runs():
+            start = 0
+            while start<len(rows):
+                kind = type(rows[start])
+                stop = start+1
+                while stop<min(start+128,len(rows)) and type(rows[stop]) is kind:
+                    stop += 1
+                yield start,stop,rows[start:stop]
+                start = stop
+
+        def dense_blocks(chunk):
+            dense = np.stack(chunk).view(np.uint32)
+            present = np.empty((len(chunk),blocks),dtype=np.bool_)
+            if full:
+                present[:,:full] = np.bitwise_or.reduce(
+                    dense[:,:full*BLOCK].reshape(len(chunk),full,BLOCK),axis=2)!=0
             if tail:
-                reserved += int(np.count_nonzero(np.bitwise_or.reduce(
-                    bitmap[:,complete*block_bytes:],axis=1)))
-        size = (len(rows)+1)*8 + reserved*(BLOCK*4+2)+BLOCK*4
-        if size>max_bytes or size*4>len(rows)*width*4*3:
-            return None
+                present[:,-1] = np.bitwise_or.reduce(dense[:,full*BLOCK:],axis=1)!=0
+            return dense,present
+
         offsets = np.empty(len(rows)+1,dtype=np.int64)
         offsets[0] = 0
+        reserved = 0
+        for start,stop,chunk in runs():
+            first = chunk[0]
+            if isinstance(first,CollectorObservation):
+                bitmap = np.frombuffer(b"".join(row.occupancy for row in chunk),
+                                       dtype=np.uint8).reshape(len(chunk),bitmap_bytes)
+                complete,extra = divmod(bitmap_bytes,block_bytes)
+                counts = np.count_nonzero(np.bitwise_or.reduce(
+                    bitmap[:,:complete*block_bytes].reshape(len(chunk),complete,block_bytes),
+                    axis=2),axis=1) if complete else np.zeros(len(chunk),dtype=np.int64)
+                if extra:
+                    counts += np.bitwise_or.reduce(bitmap[:,complete*block_bytes:],axis=1)!=0
+            elif isinstance(first,CompactObservationRow):
+                counts = np.fromiter((int(row.pool.offsets[row.index+1]-row.pool.offsets[row.index])
+                                      for row in chunk),dtype=np.int64,count=len(chunk))
+            else:
+                _,present = dense_blocks(chunk)
+                counts = present.sum(axis=1,dtype=np.int64)
+            np.cumsum(counts,out=offsets[start+1:stop+1])
+            offsets[start+1:stop+1] += reserved
+            reserved = int(offsets[stop])
+        size = offsets.nbytes+reserved*(BLOCK*4+2)+BLOCK*4
+        if size>max_bytes or size*4>len(rows)*width*4*3:
+            return None
         positions = np.empty(reserved,dtype=np.uint16)
         values = np.empty((reserved+1,BLOCK),dtype=np.float32)
         count = 0
-        for start in range(0,len(rows),128):
-            chunk = rows[start:start+128]
-            occupancy = np.frombuffer(b"".join(row.occupancy for row in chunk),
-                                      dtype=np.uint8).reshape(len(chunk),-1)
-            mask = np.unpackbits(occupancy,axis=1,count=width,bitorder="little")
-            scalars = np.flatnonzero(mask)
-            bits = np.frombuffer(b"".join(row.values for row in chunk),dtype=np.uint32)
-            if len(bits)!=len(scalars):
-                raise ValueError("Collector bitmap does not match its scalar values.")
-            # The wire representation permits explicit positive zeros. Do
-            # not let those produce a different canonical block identity.
-            nonzero = bits!=0
-            if not nonzero.all():
-                scalars,bits = scalars[nonzero],bits[nonzero]
-            row,column = np.divmod(scalars,width)
-            block_ids = row*blocks + column//BLOCK
-            # Scalar offsets are already in row-major order. Identify
-            # block boundaries in a linear pass, not a second global sort.
-            boundary = np.empty(len(block_ids),dtype=np.bool_)
-            if len(boundary):
-                boundary[0] = True
-                boundary[1:] = block_ids[1:]!=block_ids[:-1]
-            unique = block_ids[boundary]
-            inverse = np.cumsum(boundary,dtype=np.int64)-1
-            end = count+len(unique)
-            packed = values[count:end].view(np.uint32)
-            packed.fill(0)
-            packed[inverse,column%BLOCK] = bits
-            positions[count:end] = unique%blocks
-            row_counts = np.bincount(unique//blocks,minlength=len(chunk))
-            stop = start+len(chunk)
-            np.cumsum(row_counts,dtype=np.int64,out=offsets[start+1:stop+1])
+        for start,stop,chunk in runs():
+            first = chunk[0]
+            if isinstance(first,CollectorObservation):
+                bitmap = np.frombuffer(b"".join(row.occupancy for row in chunk),
+                                       dtype=np.uint8).reshape(len(chunk),bitmap_bytes)
+                scalars = np.flatnonzero(np.unpackbits(bitmap,axis=1,count=width,bitorder="little"))
+                bits = np.frombuffer(b"".join(row.values for row in chunk),dtype=np.uint32)
+                if len(bits)!=len(scalars):
+                    raise ValueError("Collector bitmap does not match its scalar values.")
+                nonzero = bits!=0
+                if not nonzero.all():
+                    scalars,bits = scalars[nonzero],bits[nonzero]
+                row,column = np.divmod(scalars,width)
+                block_ids = row*blocks+column//BLOCK
+                boundary = np.empty(len(block_ids),dtype=np.bool_)
+                if len(boundary):
+                    boundary[0] = True
+                    boundary[1:] = block_ids[1:]!=block_ids[:-1]
+                unique = block_ids[boundary]
+                inverse = np.cumsum(boundary,dtype=np.int64)-1
+                end = count+len(unique)
+                packed = values[count:end].view(np.uint32)
+                packed.fill(0)
+                packed[inverse,column%BLOCK] = bits
+                positions[count:end] = unique%blocks
+                counts = np.bincount(unique//blocks,minlength=len(chunk))
+            elif isinstance(first,CompactObservationRow):
+                counts = np.empty(len(chunk),dtype=np.int64)
+                end = count
+                for i,row in enumerate(chunk):
+                    pool,index = row.pool,row.index
+                    lo,hi = pool.offsets[index:index+2]
+                    n = int(hi-lo)
+                    positions[end:end+n] = pool.positions[lo:hi]
+                    values[end:end+n] = pool.values[lo:hi].detach().numpy()
+                    counts[i] = n
+                    end += n
+            else:
+                dense,present = dense_blocks(chunk)
+                row,position = np.nonzero(present)
+                end = count+len(position)
+                positions[count:end] = position
+                target = values[count:end].view(np.uint32)
+                if full:
+                    complete = position<full
+                    target[complete] = dense[:,:full*BLOCK].reshape(
+                        len(chunk),full,BLOCK)[row[complete],position[complete]]
+                if tail:
+                    incomplete = position==full
+                    target[incomplete] = 0
+                    target[incomplete,:tail] = dense[row[incomplete],full*BLOCK:]
+                counts = present.sum(axis=1,dtype=np.int64)
+            np.cumsum(counts,out=offsets[start+1:stop+1])
             offsets[start+1:stop+1] += count
             count = end
         values[count].fill(0)
-        if count != reserved:
-            # Malformed-but-representable explicit zeros do not pin
-            # overallocated backing arrays or alter canonical identity.
+        if count!=reserved:
             positions = positions[:count].copy()
             values = values[:count+1].copy()
         return cls(width,offsets,positions,torch.from_numpy(values))
+
+    @classmethod
+    def from_collector_rows(cls, rows, width, *, max_bytes):
+        return cls.from_rows(rows,width,max_bytes=max_bytes)
 
     def cpu_lookup(self):
         if self.device.type != "cpu":
