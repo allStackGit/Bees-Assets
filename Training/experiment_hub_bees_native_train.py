@@ -2503,10 +2503,18 @@ def main():
                 return
             # Periodic reevaluation need not repeat every placement trial.
             # Only reuse the search when the population and route match.
-            recheck=(state["best_rate"] if state["population"]==population
+            previous_population=state["population"]
+            nearby=(previous_population is not None
+                    and abs(population-previous_population)<=max(collectors,previous_population//10))
+            recheck=(state["best_rate"] if nearby
                      and state["count"]==state["best_count"]
                      and state["reason"]=="measured neighboring GPU routes exhausted"
                      else None)
+            if previous_population!=population:
+                # A small population refinement does not justify repeating
+                # the whole GPU search. Re-measure the retained route first;
+                # never compare alternative measurements across populations.
+                state["rates"]={}
             state.update(settled=False,sample=None,trial_started=now,
                          deadline=now+30,population=population,recheck_rate=recheck)
             if recheck is None:
@@ -2566,6 +2574,12 @@ def main():
             reference=state["recheck_rate"]
             state["recheck_rate"]=None
             if abs(rate/reference-1)<=0.10 and (not requested_share or dual_batches>0):
+                if not state["rates"]:
+                    state["rates"][state["count"]]={"rate":rate,"cost":cost,
+                        "secondary_share":requested_share,"overflow_request_slots":overflow_count,
+                        "overflow_request_slots_total":collectors,"secondary_minibatches":dual_batches,
+                        "secondary_attempts":attempts,"secondary_rows":dual_rows}
+                    state.update(best_rate=rate,best_cost=cost)
                 state.update(settled=True,retry_at=now+1800,trial_started=None)
                 log(f"[Bees GPU placement] retained route recheck: "
                     f"{rate/reference:.1%} of qualified rate; no placement change.",flush=True)
@@ -2590,7 +2604,10 @@ def main():
                 state.update(settled=True,retry_at=now+1800,
                              reason="no feasible measured GPU placement")
             return
-        best_count=max(eligible,key=lambda n:(state["rates"][n]["rate"],-n))
+        # Prefer the simpler dedicated placement when the apparent advantage
+        # is smaller than ordinary single-window measurement variation.
+        peak_rate=max(state["rates"][n]["rate"] for n in eligible)
+        best_count=min(n for n in eligible if state["rates"][n]["rate"]>=0.95*peak_rate)
         best=state["rates"][best_count]
         state.update(best_count=best_count,best_rate=best["rate"],best_cost=best["cost"])
         # Probe the dedicated baseline, overflow endpoints and alternate
@@ -2604,8 +2621,8 @@ def main():
         candidates=list(dict.fromkeys([
             0,base,base+collectors,base+max(1,collectors//2),
             *(index*gpu_route_width+slots for index in range(len(gpu_shares))),
-            *([best_count-1] if slots>0 else []),
-            *([best_count+1] if slots<collectors else []),
+            *([best_count-1] if 0<slots<collectors else []),
+            *([best_count+1] if 0<slots<collectors else []),
         ]))
         following=next((index for index in candidates if index not in state["rates"]
                         and gpu_route_memory_safe(index,ratios)),None)
