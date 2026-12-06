@@ -483,16 +483,22 @@ function createBeesNativeAdapter({projectRoot,pythonPath,workerExecutable,artifa
         const parent=JSON.parse(fs.readFileSync(source,'utf8'));
         if(parent.job_id!==parentId||
             (parent.lineage_root_id||parent.job_id)!==context.artifact_lineage_root_id||
-            parent.game_sha256!==approved.worker_sha256||
-            parent.game_payload_sha256!==approved.worker_payload_sha256||
             parent.trainer_sha256!==approved.trainer_sha256||
-            parent.runtime_version!==approved.runtime_version||
             parent.seed!==frozen.seed||
             (frozen.wanActors>0||parent.schema_version===3)&&(
                 frozen.wanActors===0||parent.schema_version!==3||
-                parent.wan_release_sha256!==approved.wan_release_sha256||
                 parent.wan_key_fingerprint!==approved.wan_key_fingerprint))
-            throw Error('Bees parent Unity binary, learner runtime or seed differs from the approved continuation.');
+            throw Error('Bees parent trainer, seed or trusted WAN broker differs from the approved continuation.');
+        const changedRuntime=parent.game_sha256!==approved.worker_sha256||
+            parent.game_payload_sha256!==approved.worker_payload_sha256||
+            parent.runtime_version!==approved.runtime_version||
+            (frozen.wanActors>0&&parent.wan_release_sha256!==approved.wan_release_sha256);
+        if(changedRuntime) {
+            if(typeof parent.trainer_source!=='string'||
+                !SHA.test(String(parent.runtime_version||''))||
+                installedPolicyAbi(path.dirname(parent.trainer_source),installedRoot,parent.runtime_version).abi!==currentPolicyAbi)
+                throw Error('Bees checkpoint upgrade requires an identical frozen policy ABI.');
+        }
         if(JSON.stringify(stripMetricLoggingCurriculum(parent.curriculum??null))!==
             JSON.stringify(stripMetricLoggingCurriculum(frozen.curriculum??null)))
             throw Error('Bees checkpoint continuation must preserve the frozen curriculum.');
