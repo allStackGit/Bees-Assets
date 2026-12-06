@@ -2434,8 +2434,28 @@ def _evaluate_poca_trajectory_batch(
             "Batched Bees POCA trajectory evaluation requires a feed-forward policy."
         )
 
+    import numpy as np
     n_obs = len(trainer.policy.behavior_spec.observation_specs)
-    next_buffer = _build_poca_next_observation_buffer(trajectories, n_obs)
+    # Full-team Monte Carlo returns never use critic bootstrap values.
+    # In a focal-only tail the stock critic's sole forward-side state
+    # change (running maximum team size) cannot exceed one. Preserve that
+    # state explicitly, without preparing or encoding any bootstrap rows.
+    # Fleet tails and non-Monte-Carlo trajectories retain the reference
+    # forward, including its authoritative NaN-derived group masks.
+    body = trainer.optimizer.critic.network_body
+    skip_bootstrap = (
+        prepared_current_limits is not None
+        and getattr(body.observation_encoder, "_bees", False)
+        and hasattr(body, "_current_max_agents")
+        and all(getattr(t,"observed_team_tail",None) is not None
+                and not t.next_group_obs for t in trajectories)
+        and len(trainer.optimizer.reward_signals) == 1
+        and "extrinsic" in trainer.optimizer.reward_signals
+        and trainer.optimizer.reward_signals["extrinsic"].gamma == 1.0
+        and trainer.hyperparameters.lambd == 1.0
+    )
+    next_buffer = (None if skip_bootstrap else
+                   _build_poca_next_observation_buffer(trajectories, n_obs))
     factorized_poca = bool(
         getattr(trainer.optimizer, "_bees_factorized_poca", False)
     )
@@ -2444,13 +2464,18 @@ def _evaluate_poca_trajectory_batch(
         trainer.policy, merged, merged.num_experiences,
     )
     current_valid_rows = _poca_groupmate_valid_row_indices(current_counts)
-    with learner_stage("trajectory.bootstrap_observations"):
-        next_cpu = [
-            _poca_bounded_observation_tensor(field, spec.shape)
-            for field, spec in zip(ObsUtil.from_buffer(next_buffer, n_obs),
-                                   trainer.policy.behavior_spec.observation_specs)
-        ]
-    if prepared_current_limits is not None and not factorized_poca:
+    if skip_bootstrap:
+        next_cpu = []
+    else:
+        with learner_stage("trajectory.bootstrap_observations"):
+            next_cpu = [
+                _poca_bounded_observation_tensor(field, spec.shape)
+                for field, spec in zip(ObsUtil.from_buffer(next_buffer, n_obs),
+                                       trainer.policy.behavior_spec.observation_specs)
+            ]
+    if skip_bootstrap:
+        slot_limits = prepared_current_limits
+    elif prepared_current_limits is not None and not factorized_poca:
         # The staged compact chunks already scanned every focal and real group
         # row. Only the bootstrap rows can increase those exact prefix maxima.
         next_limits = _structured_training_slot_limits(
@@ -2469,9 +2494,9 @@ def _evaluate_poca_trajectory_batch(
             include_group_observations=not factorized_poca,
             current_observations_cpu=current_observations_cpu,
         )
-    next_counts = _poca_groupmate_counts(
-        trainer.policy, next_buffer, next_buffer.num_experiences,
-    )
+    next_counts = (np.zeros(len(trajectories), dtype=np.int32) if skip_bootstrap else
+                   _poca_groupmate_counts(
+                       trainer.policy, next_buffer, next_buffer.num_experiences))
     next_valid_rows = _poca_groupmate_valid_row_indices(next_counts)
 
     def prepare_group_inputs(buffer, counts, parts=None):
@@ -2550,7 +2575,11 @@ def _evaluate_poca_trajectory_batch(
     if (available is not None and estimated <=
             max(0, available - POCA_PACKED_GROUP_CACHE_MIN_RAM_RESERVE_BYTES) // 2):
         with learner_stage("trajectory.group_cpu_preparation"):
-            if compact_source is not None:
+            if skip_bootstrap:
+                if compact_source is None:
+                    current_prepared, current_packed = prepare_group_inputs(
+                        merged, current_counts, prepared_current_parts)
+            elif compact_source is not None:
                 next_prepared, next_packed = prepare_group_inputs(next_buffer, next_counts)
             elif (merged.num_experiences >= 512 and next_counts.sum() >= 32
                     and _poca_cpu_resources()[0] >= 8):
@@ -2566,7 +2595,8 @@ def _evaluate_poca_trajectory_batch(
     try:
         with learner_gpu_priority(), torch.no_grad():
             from mlagents.torch_utils import default_device
-            groupmate_actions = AgentAction.group_from_buffer(merged)
+            groupmate_actions = (AgentAction.group_from_buffer(merged)
+                                 if current_counts.any() else [])
             _POCA_GROUP_BATCH_STATE.valid_rows = current_valid_rows
             _POCA_GROUP_BATCH_STATE.encoded_cache = {}
             primary_device = next(trainer.optimizer.critic.parameters()).device
@@ -2634,6 +2664,13 @@ def _evaluate_poca_trajectory_batch(
             # The current group inputs have served both critic passes.
             # Drop CPU staging before the bootstrap pass.
             current_prepared = current_packed = compact_source = None
+            if skip_bootstrap:
+                _poca_prepare_parallel_max_agents(trainer.optimizer, next_counts)
+                return (
+                    {name: ModelUtils.to_numpy(value) for name, value in value_estimates.items()},
+                    {name: ModelUtils.to_numpy(value) for name, value in baseline_estimates.items()},
+                    {"extrinsic": np.zeros(len(trajectories), dtype=np.float32)},
+                )
             _POCA_GROUP_BATCH_STATE.valid_rows = next_valid_rows
             _POCA_GROUP_BATCH_STATE.encoded_cache = {}
             with learner_stage("trajectory.critic_bootstrap"):
