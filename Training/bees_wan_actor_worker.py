@@ -843,10 +843,8 @@ class _InferenceGraphCache:
         self.stream = torch.cuda.Stream()
         self.entries = collections.OrderedDict()
         self.candidates = collections.OrderedDict()
-        # Two slots cover the two-cohort execution wave. Host storage must
-        # remain intact until its asynchronous DMA has finished.
-        self.staging = [{},{}]
-        self.next_slot = 0
+        # Prepared inputs own pinned allocations. PyTorch's host allocator
+        # retains them through the asynchronous copy; no staging slot wait.
         # Four reusable destinations cover two waves of two cohorts. Never
         # wait for a free slot on the submission lane; excess work falls
         # back to independent storage rather than serializing GPU execution.
@@ -887,23 +885,10 @@ class _InferenceGraphCache:
         targets = (entry[1] if entry is not None else
                    (torch.empty(indices.shape,dtype=torch.int64,device=device),
                     torch.empty(features.shape,dtype=torch.float32,device=device)))
-        slot = self.staging[self.next_slot]
-        self.next_slot = (self.next_slot+1)%len(self.staging)
-        event = slot.get("event")
-        if event is not None:
-            _wait_inference_event(event)
-        for name,array,target in zip(("indices","features"),(indices,features),targets):
-            host = slot.get(name)
-            if host is None or host.numel()<array.size:
-                capacity = 1 << max(0,(array.size-1).bit_length())
-                host = torch.empty(capacity,dtype=target.dtype,device="cpu",pin_memory=True)
-                slot[name] = host
-            view = host[:array.size]
-            np.copyto(view.numpy(),array.reshape(-1))
-            target.copy_(view.reshape(target.shape),non_blocking=True)
-        if event is None:
-            event = slot["event"] = torch.cuda.Event()
-        event.record(self.stream)
+        for host,target in zip((indices,features),targets):
+            if not host.is_pinned() or host.shape!=target.shape or host.dtype!=target.dtype:
+                raise RuntimeError("Invalid pinned inference graph input.")
+            target.copy_(host,non_blocking=True)
         return targets[0],targets[1],key
 
     def _replay_entry(self, key, entry):

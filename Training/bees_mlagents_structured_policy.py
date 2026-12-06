@@ -1392,9 +1392,14 @@ def prepare_packed_inference(policy, observations, *, compact=False, graph_bucke
         # The index segments use the same final-buffer strategy as feature
         # rows. Only real indices are copied; sentinel tails are filled in
         # place. Shaped views preserve graph layout and replay addresses.
-        index_values = np.empty(sum(graph_index_lengths.get(name,len(a))
+        # The dispatcher writes directly into allocator-owned pinned
+        # memory. The GPU submission lane can issue DMA immediately,
+        # without a second host copy or waiting for an older staging slot.
+        index_storage = torch.empty(sum(graph_index_lengths.get(name,len(a))
                                     for name,a in arrays)
-                                +sum(len(a) for _,a,_ in segments),dtype=np.int64)
+                                +sum(len(a) for _,a,_ in segments),
+                                    dtype=torch.int64,device="cpu",pin_memory=True)
+        index_values = index_storage.numpy()
         offset = 0
         for i,(name,array) in enumerate(arrays):
             length = graph_index_lengths.get(name,len(array))
@@ -1439,8 +1444,9 @@ def prepare_packed_inference(policy, observations, *, compact=False, graph_bucke
             from math import prod
             shapes = {name:graph_shapes.get(name,value.shape)
                       for name,value in features.items()}
-            flat_values = np.empty(sum(prod(shape) for shape in shapes.values()),
-                                   dtype=np.result_type(*(v.dtype for v in features.values())))
+            feature_storage = torch.empty(sum(prod(shape) for shape in shapes.values()),
+                                          dtype=torch.float32,device="cpu",pin_memory=True)
+            flat_values = feature_storage.numpy()
             offset = 0
             for name,value in features.items():
                 shape = shapes[name]
@@ -1465,8 +1471,9 @@ def prepare_packed_inference(policy, observations, *, compact=False, graph_bucke
             tuple((name,value.shape) for name,value in features.items()),
         )
     return (device, scope, arrays, segments, features, graph_buckets, cpu_direct,
-            None if cpu_direct else index_values,
-            flat_values if compact and not cpu_direct else None, layout)
+            None if cpu_direct else index_storage if graph_buckets else index_values,
+            (feature_storage if graph_buckets else flat_values)
+                if compact and not cpu_direct else None, layout)
 
 
 _UNPREPARED_INFERENCE = object()
@@ -1507,9 +1514,11 @@ def packed_gpu_inference(policy, observations, *, compact=False, graph_buckets=F
         # paths, offsets and launch dimensions. Never key by tensor values.
         indices,flat,graph_key = graph_staging(policy,layout,index_values,flat_values,device)
     else:
-        indices = torch.from_numpy(index_values).to(device=device,non_blocking=True)
+        indices = (index_values if graph_buckets else torch.from_numpy(index_values)).to(
+            device=device,non_blocking=True)
         if compact:
-            flat = torch.from_numpy(flat_values).to(device=device,non_blocking=True)
+            flat = (flat_values if graph_buckets else torch.from_numpy(flat_values)).to(
+                device=device,non_blocking=True)
     if not cpu_direct:
         offset = 0
         for name,array in arrays:
