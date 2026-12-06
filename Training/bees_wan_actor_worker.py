@@ -1149,6 +1149,9 @@ def _evaluate_structured_inference(policy, decisions, ids, graph_cache=None, *, 
             masks=torch.from_numpy(allowed).to(device=packed.device,non_blocking=True)
         def forward(obs, allow):
             encoded,_=actor.network_body([obs],memories=None,sequence_length=1)
+            fused_output = actor.action_model.inference_packed_output(encoded,allow)
+            if fused_output is not None:
+                return fused_output
             action,log_probs,entropy=actor.action_model(encoded,allow)
             continuous=action.continuous_tensor
             discrete=action.discrete_tensor[:,0,:]
