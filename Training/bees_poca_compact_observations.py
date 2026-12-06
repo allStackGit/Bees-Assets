@@ -277,7 +277,14 @@ class CompactObservationPool:
                 scalars,bits = scalars[nonzero],bits[nonzero]
             row,column = np.divmod(scalars,width)
             block_ids = row*blocks + column//BLOCK
-            unique,inverse = np.unique(block_ids,return_inverse=True)
+            # Scalar offsets are already in row-major order. Identify
+            # block boundaries in a linear pass, not a second global sort.
+            boundary = np.empty(len(block_ids),dtype=np.bool_)
+            if len(boundary):
+                boundary[0] = True
+                boundary[1:] = block_ids[1:]!=block_ids[:-1]
+            unique = block_ids[boundary]
+            inverse = np.cumsum(boundary,dtype=np.int64)-1
             packed = np.zeros((len(unique),BLOCK),dtype=np.uint32)
             packed[inverse,column%BLOCK] = bits
             row_counts = np.bincount(unique//blocks,minlength=len(chunk))
@@ -316,11 +323,11 @@ class CompactObservationPool:
         """Accumulate float64 sufficient statistics without dense zero rows."""
         end = int(self.offsets[count])
         positions = self.positions[:end]
-        values = self.values[:end].detach().numpy().astype(np.float64)
+        values = self.values[:end].detach().numpy()
         sums = np.empty((self.blocks,BLOCK),dtype=np.float64)
         squares = np.empty_like(sums)
         for column in range(BLOCK):
-            x = values[:,column]
+            x = values[:,column].astype(np.float64)
             sums[:,column] = np.bincount(positions,weights=x,minlength=self.blocks)
             squares[:,column] = np.bincount(positions,weights=x*x,minlength=self.blocks)
         mean = sums.reshape(-1)[:self.width]/count

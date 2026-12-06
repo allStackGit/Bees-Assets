@@ -4054,8 +4054,6 @@ def _prepare_poca_observation_chunk(policy, buffer):
                 objects[id(row)] = index
                 rows.append(row)
             lookups[i,j] = index
-    if len(rows)*BEES_OBSERVATION_SIZE*4 > bound:
-        return None
     if any(not isinstance(row,(np.ndarray,CompactObservationRow,CollectorObservation)) or row.dtype!=np.float32
            or row.shape!=(BEES_OBSERVATION_SIZE,) for row in rows):
         return None
@@ -4064,6 +4062,8 @@ def _prepare_poca_observation_chunk(policy, buffer):
             rows,BEES_OBSERVATION_SIZE,max_bytes=bound)
         if pool is not None:
             return _prepare_poca_compact_chunk(policy,pool,count,lookups,bound)
+    if len(rows)*BEES_OBSERVATION_SIZE*4 > bound:
+        return None
     # Mixed or unusually dense sources retain the bounded reference path.
     # Rebuilding a missing sidecar must not first expand the whole PPO
     # buffer. Each bounded chunk can contain dense or already packed rows.
@@ -6837,6 +6837,22 @@ def _poca_transform_selected_minibatch(value, tensor_transform):
     return value
 
 
+def _poca_place_graph_inputs(value, device):
+    """Transfer all immutable host plan leaves in one pack per dtype."""
+    from bees_poca_device_exchange import transfer_readonly_tensors
+    leaves = {}
+    def collect(tensor):
+        if tensor.device != device:
+            leaves.setdefault(id(tensor),tensor)
+        return tensor
+    _poca_transform_selected_minibatch(value,collect)
+    if not leaves:
+        return value
+    placed = dict(zip(leaves,transfer_readonly_tensors(list(leaves.values()),device)))
+    return _poca_transform_selected_minibatch(
+        value,lambda tensor: placed.get(id(tensor),tensor))
+
+
 def _poca_pin_selected_minibatch(cached):
     from mlagents.torch_utils import torch
 
@@ -7506,8 +7522,6 @@ def _poca_dual_device_forward(
                         counts, len(groups), focal[0], dedup
                     )
                     if graph_plan is not None:
-                        def place(tensor):
-                            return transfer_tensor(tensor, device, non_blocking=True)
                         # Large dual shards trade a little inert padding
                         # for fewer graph signatures across shuffled batches.
                         # Preserve the small-fixture buckets and absent-family
@@ -7517,12 +7531,12 @@ def _poca_dual_device_forward(
                             quantum *= 2
                         graph_dedup = _poca_graph_bucket_dedup(dedup, quantum)
                         graph_args = (*args[:5], _poca_graph_bucket_packed_plan(args[5], quantum))
-                        live = _poca_transform_selected_minibatch({
+                        live = _poca_place_graph_inputs({
                             "args": graph_args, "targets": targets,
                             "dimension_mask": _POLICY_DIMENSION_MASK_STATE.mask,
                             "group_plan": graph_plan, "dedup_plan": graph_dedup,
                             "slot_limits": dict(slot_limits or {}),
-                        }, place)
+                        }, device)
                         module = replica if secondary_shard else shard
                         tensors = replica_state if secondary_shard else dict(
                             (*shard.named_parameters(), *shard.named_buffers())
@@ -9063,13 +9077,10 @@ def _poca_full_cuda_graph_update(
     # Graph execution cannot read pageable CPU indices during capture.
     # Move only metadata that is not already on this device.
     device = current_obs[0].device
-    def place(tensor):
-        return transfer_tensor(tensor, device, non_blocking=True)
-
     quantum = _poca_graph_entity_quantum(current_obs[0].shape[0])
-    packed = _poca_transform_selected_minibatch(_poca_graph_bucket_packed_plan(packed, quantum), place)
+    packed,dedup = _poca_place_graph_inputs(
+        (_poca_graph_bucket_packed_plan(packed, quantum),dedup),device)
     if dedup is not None:
-        dedup = _poca_transform_selected_minibatch(dedup, place)
         if (len(dedup.get("unique_obs", ())) != 1
                 or dedup["current_inverse"].numel() != current_obs[0].shape[0]):
             _poca_release_full_cuda_graph(optimizer)
