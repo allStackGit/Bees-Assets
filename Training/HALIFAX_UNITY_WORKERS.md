@@ -428,6 +428,13 @@ use the enrolled Hub worker software's `Training/` directory and does not
 need a second Bees-Assets checkout; omit
 `EXPERIMENT_HUB_BEES_ASSETS_ROOT` in that case. A local Python 3.10
 installation with ML-Agents 1.1.0, PyTorch and TensorBoard is still required.
+Native Hub rollout jobs download and SHA-256-verify one official gRPC 1.50.0
+wheel per machine/platform on first use, then reuse the private
+`bees_rollout/_unity_grpc` artifact cache. The first use needs HTTPS access
+to `files.pythonhosted.org` (approximately 4–5 MB); the configured Python
+environment is unchanged. Only lightweight Unity communicators load this
+older fixed-two-reserve runtime, and their listeners bind to loopback.
+The Halifax patched ROCm learner runtime is unchanged.
 Updated Hub agents automatically load the selected release when the Hub has
 acknowledged the pending selection and outstanding Bees leases and local jobs
 have cleared. Active jobs retain their original immutable player and learner.

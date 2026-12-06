@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import hashlib
 import io
-import json
 import os
 from pathlib import Path, PurePosixPath
 import platform
@@ -19,7 +18,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import urllib.parse
 import urllib.request
 import zipfile
 
@@ -30,10 +28,12 @@ WHEELS = {
     "linux": (
         "grpcio-1.50.0-cp310-cp310-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
         "9eea18a878cffc804506d39c6682d71f6b42ec1c151d21865a95fae743fda500",
+        "https://files.pythonhosted.org/packages/00/14/b203992d58afc0560534607ba33928cbd0a3a74c3ef9438a17a998194269/",
     ),
     "win32": (
         "grpcio-1.50.0-cp310-cp310-win_amd64.whl",
         "05f7c248e440f538aaad13eee78ef35f0541e73498dd6f832fe284542ac4b298",
+        "https://files.pythonhosted.org/packages/57/e5/779ea2267f4689323dba4a1f451c9f053e2424aa3215cc2845be117d2e47/",
     ),
 }
 MAX_WHEEL_BYTES = 8 * 1024**2
@@ -49,20 +49,10 @@ def _wheel_identity():
     return WHEELS[sys.platform]
 
 
-def _download(filename, digest):
-    # Select only the exact published wheel and verify the bytes against
-    # the digest pinned in the Bees source. Never resolve an sdist.
-    with urllib.request.urlopen(
-            "https://pypi.org/pypi/grpcio/" + VERSION + "/json", timeout=20) as response:
-        release = json.load(response)
-    matches = [item for item in release["urls"] if item["filename"] == filename]
-    if len(matches) != 1 or matches[0]["digests"]["sha256"] != digest:
-        raise RuntimeError("Published Unity gRPC wheel differs from its pinned identity.")
-    url = matches[0]["url"]
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme != "https" or parsed.netloc != "files.pythonhosted.org":
-        raise RuntimeError("Unexpected Unity gRPC wheel download host.")
-    with urllib.request.urlopen(url, timeout=30) as response:
+def _download(filename, digest, base_url):
+    # Fetch the exact immutable wheel URL published by PyPI and verify
+    # its pinned SHA-256. No dependency resolver, metadata fetch or sdist.
+    with urllib.request.urlopen(base_url + filename, timeout=30) as response:
         payload = response.read(MAX_WHEEL_BYTES + 1)
     if len(payload) > MAX_WHEEL_BYTES or hashlib.sha256(payload).hexdigest() != digest:
         raise RuntimeError("Downloaded Unity gRPC wheel failed SHA-256 verification.")
@@ -125,7 +115,7 @@ def _verify(directory, filename, digest):
 def activate(site):
     """Called in a clean spawned communicator, before importing ML-Agents."""
     directory = Path(site)
-    _, digest = _wheel_identity()
+    _, digest, _ = _wheel_identity()
     if (not directory.is_absolute() or directory.resolve() != directory
             or directory.name != "site" or directory.parent.name != digest
             or not directory.is_dir()):
@@ -170,7 +160,7 @@ with ThreadPoolExecutor(max_workers=1) as executor:
 
 def prepare(cache_root):
     """Install once per machine and verify before launching any Unity player."""
-    filename, digest = _wheel_identity()
+    filename, digest, base_url = _wheel_identity()
     root = Path(cache_root).absolute()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     if root.resolve() != root or (os.name != "nt" and root.stat().st_mode & 0o077):
@@ -179,7 +169,7 @@ def prepare(cache_root):
     if not destination.exists():
         stage = Path(tempfile.mkdtemp(prefix=".grpc-", dir=root))
         try:
-            payload = _download(filename, digest)
+            payload = _download(filename, digest, base_url)
             (stage / filename).write_bytes(payload)
             site = stage / "site"
             site.mkdir()
