@@ -6288,15 +6288,16 @@ impl CombatWorld {
     /// Sort due IDs because HashMap iteration order must never change the
     /// simulation's observable destruction/fragment event order.
     fn advance_asteroid_deaths(&mut self, dt: f32) {
-        let mut due_plumes = Vec::new();
+        self.expired_asteroid_ids.clear();
         for (&id, plume) in &mut self.asteroid_pending_plumes {
             if let Some(due) = plume.timer.begin_update(dt) {
                 plume.timer.finish_update(due);
-                due_plumes.push(id);
+                self.expired_asteroid_ids.push(id);
             }
         }
-        due_plumes.sort_unstable();
-        for id in due_plumes {
+        self.expired_asteroid_ids.sort_unstable();
+        for index in 0..self.expired_asteroid_ids.len() {
+            let id = self.expired_asteroid_ids[index];
             let Some(plume) = self.asteroid_pending_plumes.remove(&id) else { continue };
             let Some(body) = self.obstacle_body(id) else { continue };
             let Some(prefab_number) = body.source_asteroid_prefab_number else { continue };
