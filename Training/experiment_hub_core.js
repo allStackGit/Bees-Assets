@@ -1461,6 +1461,10 @@ function predecessorBlock(snapshot,job) {
         return 'A job cannot both continue a checkpoint and follow an independent predecessor.';
     if(job.continuation_of_job_id) {
         const parent=snapshot.jobs.find(j=>j.id===job.continuation_of_job_id);
+        if(job.project_id==='bees_native'&&
+            (!SHA256.test(String(parent?.checkpoint_model_sha256||''))||
+                job.expected_parent_model_sha256!==parent.checkpoint_model_sha256))
+            return 'Bees continuation requires the pinned verified parent model digest.';
         if(!parent||parent.project_id!==job.project_id||
             !checkpointContinuationComplete(parent)||!parent.capacity_released_at||
             !parent.assigned_machine_id||
@@ -4055,6 +4059,9 @@ class ExperimentHub {
                                 child.continuation_machine_id!==job.assigned_machine_id))
                             throw Error('Prequeued stage lineage changed; refusing capacity release.');
                         child.continuation_machine_id=job.assigned_machine_id;
+                        if(child.project_id==='bees_native'&&
+                            SHA256.test(String(job.checkpoint_model_sha256||'')))
+                            child.expected_parent_model_sha256=job.checkpoint_model_sha256;
                     }else if(child) {
                         if(child.after_job_id!==job.id||
                             child.continuation_of_job_id||
@@ -9663,7 +9670,8 @@ class ExperimentHub {
             project_id:project.id, adapter:project.adapter,
             continuation_of_job_id:parent?.id||null,
             ...(parent?{continuation_mode:continuationMode}:{}),
-            ...(parent?.checkpoint_ready_verified===true&&
+            ...((parent?.checkpoint_ready_verified===true||
+                parent?.checkpoint_stop_verified===true)&&
                 SHA256.test(String(parent.checkpoint_model_sha256||''))
                 ?{expected_parent_model_sha256:parent.checkpoint_model_sha256}:{}),
             after_job_id:dependency?.id||null,
