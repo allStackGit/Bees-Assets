@@ -1554,6 +1554,14 @@ impl NativePolicyInference for RolloutModel {
 type RolloutHost = NativeHostRuntime<NativePolicyOnlyMetadata, MinionAllocator,
     RolloutModel, DurableDiagnosticNotifications>;
 
+#[cfg(feature = "client")]
+fn finish_rendered_worlds(host: &mut RolloutHost) -> Result<(), String> {
+    for index in 0..host.simulation().world_count() {
+        host.finish_rendered_frame(index)?;
+    }
+    Ok(())
+}
+
 /// One canonical capture path for periodic and final v4 checkpoints.
 fn replay_world_checkpoint(host: &RolloutHost, index: usize, round: u64) -> Value {
     let world = host.simulation().world(index).expect("registered native replay World");
@@ -17185,18 +17193,20 @@ fn run_battle(
                 Ok(bees_host::client::NativeClientAction::Step) |
                 Ok(bees_host::client::NativeClientAction::Inputs { step: true, .. })
             );
-            if let Err(error) = host.accumulate_rendered_frame_time(
-                client.selected_world(), rendered_delta, timer_callback_deferred,
-            ) {
-                failed_window = Some(format!("native rendered frame clock: {error}"));
-                break;
+            for index in 0..host.simulation().world_count() {
+                if let Err(error) = host.accumulate_rendered_frame_time(
+                    index, rendered_delta, timer_callback_deferred,
+                ) {
+                    failed_window = Some(format!("native rendered frame clock: {error}"));
+                    break 'battle;
+                }
             }
             match action {
                 Ok(bees_host::client::NativeClientAction::Wait |
                     bees_host::client::NativeClientAction::WorldChanged |
                     bees_host::client::NativeClientAction::SideChanged |
                     bees_host::client::NativeClientAction::Result(_)) => {
-                    if let Err(error) = host.finish_rendered_frame(client.selected_world()) {
+                    if let Err(error) = finish_rendered_worlds(&mut host) {
                         failed_window = Some(format!("native rendered frame completion: {error}"));
                         break 'battle;
                     }
@@ -17268,7 +17278,7 @@ fn run_battle(
                         }
                     }
                     if !step {
-                        if let Err(error) = host.finish_rendered_frame(client.selected_world()) {
+                        if let Err(error) = finish_rendered_worlds(&mut host) {
                             failed_window = Some(format!("native rendered frame completion: {error}"));
                             break 'battle;
                         }
@@ -17287,7 +17297,7 @@ fn run_battle(
                 },
                 Ok(bees_host::client::NativeClientAction::SaveLevel { name, supply_capacity }) => {
                     save_freeplay_from_client(client, output, &freeplay_save_source, &name, supply_capacity);
-                    if let Err(error) = host.finish_rendered_frame(client.selected_world()) {
+                    if let Err(error) = finish_rendered_worlds(&mut host) {
                         failed_window = Some(format!("native rendered frame completion: {error}"));
                         break 'battle;
                     }
@@ -17433,12 +17443,12 @@ fn run_battle(
                 else if view || playback.is_some() { client_step_budget }
                 else { window.get() })) as u32, "window")?;
         #[cfg(feature = "client")]
-        if let Some(client) = client.as_ref().filter(|_| view) {
-            if let Err(error) = host.schedule_rendered_frame(
-                client.selected_world(), count.get(),
-            ) {
-                failed_window = Some(format!("native rendered frame scheduling: {error}"));
-                break;
+        if client.as_ref().is_some_and(|_| view) {
+            for index in 0..host.simulation().world_count() {
+                if let Err(error) = host.schedule_rendered_frame(index, count.get()) {
+                    failed_window = Some(format!("native rendered frame scheduling: {error}"));
+                    break 'battle;
+                }
             }
         }
         let physical_result = if !view && playback.is_none() &&
@@ -17471,8 +17481,8 @@ fn run_battle(
             }
         };
         #[cfg(feature = "client")]
-        if let Some(client) = client.as_ref().filter(|_| view) {
-            if let Err(error) = host.finish_rendered_frame(client.selected_world()) {
+        if client.as_ref().is_some_and(|_| view) {
+            if let Err(error) = finish_rendered_worlds(&mut host) {
                 failed_window = Some(format!("native rendered frame completion: {error}"));
                 break;
             }
