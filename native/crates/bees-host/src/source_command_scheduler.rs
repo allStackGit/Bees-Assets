@@ -22,6 +22,9 @@ use crate::socket_worker::NativeSocketWorker;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NativeSourceScheduleMeasurements {
+    /// Initial one-shot callbacks that installed recurring command timers.
+    #[serde(default)]
+    pub initial_timer_activations: u64,
     /// Real source timer beats, not per-step or per-ship work.
     pub due_beats: u64,
     /// Due beats which had a connected transport and an active Level.
@@ -369,6 +372,7 @@ impl NativeSourceCommandScheduler {
                     // Its first command callback occurs after a fresh .25s
                     // interval, beginning on the following Level frame.
                     clock.initial_pending = false;
+                    self.schedule_measurements.initial_timer_activations += 1;
                     clock.next_due_seconds = elapsed + 0.25;
                     let next_tick = source_command_ticks(
                         clock.next_due_seconds, fixed_dt,
