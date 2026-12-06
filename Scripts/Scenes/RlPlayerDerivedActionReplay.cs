@@ -114,11 +114,15 @@ internal static class RlPlayerDerivedActionReplay
             return;
         }
 
-        EnsureLoaded(Environment.GetCommandLineArgs());
-        ReplayData replay = null;
-        TryGetCurrent(level, out replay);
+        TryGetCurrent(level, out ReplayData replay);
         if (!Controllers.TryGetValue(level, out RlPlayerDerivedActionReplayController controller) || controller == null)
         {
+            // Ordinary self-play arenas do not need a replay MonoBehaviour.
+            // Create one only when the selected episode actually uses a replay.
+            if (replay == null)
+            {
+                return;
+            }
             controller = level.GetComponent<RlPlayerDerivedActionReplayController>();
             if (controller == null)
             {
@@ -127,6 +131,7 @@ internal static class RlPlayerDerivedActionReplay
             Controllers[level] = controller;
         }
         controller.Prepare(level, replay);
+        controller.enabled = replay != null;
     }
 
     internal static void EndEpisode(Level level)
@@ -135,6 +140,7 @@ internal static class RlPlayerDerivedActionReplay
             controller != null)
         {
             controller.EndReplayEpisode();
+            controller.enabled = false;
         }
     }
 
@@ -157,7 +163,14 @@ internal static class RlPlayerDerivedActionReplay
         {
             return false;
         }
-        EnsureLoaded(Environment.GetCommandLineArgs());
+        if (!_loaded)
+        {
+            EnsureLoaded(Environment.GetCommandLineArgs());
+        }
+        if (Replays.Count == 0)
+        {
+            return false;
+        }
         string pressureTag = RlOneVsOnePerArenaMatchups.GetCurrentPressureTag(level);
         if (string.IsNullOrEmpty(pressureTag) ||
             !pressureTag.StartsWith(PlayerDerivedTagPrefix, StringComparison.Ordinal))
