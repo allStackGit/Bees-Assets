@@ -61,6 +61,38 @@ if _PACKED_FEATURE_TRITON:
         value = tl.load(values + block * 32 + source_col % 32, mask=valid, other=0)
         tl.store(output + offset, value, mask=valid)
 
+    @triton.jit
+    def _gather_compact_feature_union(lookup, values, layout, output,
+                                     blocks: tl.constexpr, tile: tl.constexpr):
+        # Seven variable-sized feature families share one launch. Prefix
+        # tile ends assign each program to exactly one family, with no
+        # rectangular padding for absent or lightly occupied families.
+        pid = tl.program_id(0)
+        family_ids = tl.arange(0, 8)
+        ends = tl.load(layout + family_ids)
+        family = tl.sum((pid >= ends).to(tl.int32), axis=0)
+        begin = tl.load(layout + family - 1, mask=family > 0, other=0)
+        width = tl.load(layout + 8 + family)
+        count = tl.load(layout + 16 + family)
+        start = tl.load(layout + 24 + family)
+        slots = tl.load(layout + 32 + family)
+        index_start = tl.load(layout + 40 + family)
+        output_start = tl.load(layout + 48 + family)
+        offset = (pid - begin) * tile + tl.arange(0, tile)
+        row, col = offset // width, offset % width
+        valid = offset < count * width
+        if family == 0:
+            source_row = row
+            source_col = tl.load(layout + index_start + col)
+        else:
+            active = tl.load(layout + index_start + row, mask=valid, other=0)
+            source_row = active // slots
+            source_col = start + (active % slots) * width + col
+        block = tl.load(lookup + source_row * blocks + source_col // 32,
+                        mask=valid, other=0)
+        value = tl.load(values + block * 32 + source_col % 32, mask=valid, other=0)
+        tl.store(output + output_start + offset, value, mask=valid)
+
 
 class CompactObservationPool:
     def __init__(self, width, offsets, positions, values):
@@ -372,8 +404,71 @@ class CompactObservationPool:
                          for col in range(start, start+size)]
         tail_columns = list(range(SELF_WEAPON_START,
                                   SELF_WEAPON_START + SELF_WEAPON_SIZE * BEES_WEAPON_SLOTS))
-        columns = torch.tensor(fixed_columns + tail_columns + [FACTION_INDEX],
-                               dtype=torch.long, device=device).unsqueeze(0)
+        column_ids = fixed_columns + tail_columns + [FACTION_INDEX]
+        families = {
+            "parent": (PARENT_START, PARENT_SIZE),
+            "allies": (ALLY_START, ALLY_SIZE),
+            "enemies": (ENEMY_START, ENEMY_SIZE),
+            "mining": (MINING_START, MINING_SIZE),
+            "map_objects": (MAP_OBJECT_START, MAP_OBJECT_SIZE),
+            "collisions": (COLLISION_START, COLLISION_SIZE),
+        }
+        if fused and all(scope[name]["active"].device.type == "cpu" for name in families):
+            # All plan indices were already constructed on the host.
+            # Coalesce the six ragged index arrays, fixed columns and
+            # launch layout into one transfer and one feature kernel.
+            sources = [np.asarray(column_ids,dtype=np.int64)]
+            counts = [n]
+            widths = [len(column_ids)]
+            starts, slots = [0], [1]
+            for name,(start,width) in families.items():
+                entry = scope[name]
+                active = entry["active"].numpy()
+                sources.append(active)
+                counts.append(len(active))
+                widths.append(width)
+                starts.append(start)
+                slots.append(int(entry["slot_count"]))
+            tile = 256
+            layout = np.zeros(56,dtype=np.int64)
+            elements = [count*width for count,width in zip(counts,widths)]
+            index_cursor, output_cursor, tiles = len(layout), 0, 0
+            for i,(count,width,start,slot,source,size) in enumerate(zip(
+                    counts,widths,starts,slots,sources,elements)):
+                tiles += (size+tile-1)//tile
+                layout[i] = tiles
+                layout[8+i] = width
+                layout[16+i] = count
+                layout[24+i] = start
+                layout[32+i] = slot
+                layout[40+i] = index_cursor
+                layout[48+i] = output_cursor
+                index_cursor += len(source)
+                output_cursor += size
+            layout[7] = tiles
+            metadata = transfer_tensor(torch.from_numpy(np.concatenate([layout,*sources])),
+                                       device, non_blocking=True)
+            output = values.new_empty(output_cursor)
+            if tiles:
+                with torch.cuda.device(device):
+                    _gather_compact_feature_union[(tiles,)](
+                        lookup, values, metadata, output, self.blocks, tile, num_warps=4)
+                from bees_hub_live_metrics import record_kernel_dispatch
+                record_kernel_dispatch("fused_compact_feature_gather", device)
+            fixed = output[:elements[0]].view(n,widths[0])
+            fixed_width = len(fixed_columns)
+            result = {
+                "fixed": fixed[:, :fixed_width].contiguous(),
+                "self_weapons": fixed[:, fixed_width:-1].reshape(
+                    n, BEES_WEAPON_SLOTS, SELF_WEAPON_SIZE).contiguous(),
+                "faction": fixed[:, -1:].contiguous(),
+            }
+            for i,name in enumerate(families,1):
+                start = int(layout[48+i])
+                result[name] = output[start:start+elements[i]].view(counts[i],widths[i])
+            return result
+
+        columns = torch.tensor(column_ids,dtype=torch.long,device=device).unsqueeze(0)
         def gather_fused(count, width, active, *, start=0, slots=1, fixed=False):
             output = values.new_empty((count, width))
             if count:
@@ -395,14 +490,6 @@ class CompactObservationPool:
             "self_weapons": fixed[:, fixed_width:-1].reshape(
                 n, BEES_WEAPON_SLOTS, SELF_WEAPON_SIZE).contiguous(),
             "faction": fixed[:, -1:].contiguous(),
-        }
-        families = {
-            "parent": (PARENT_START, PARENT_SIZE),
-            "allies": (ALLY_START, ALLY_SIZE),
-            "enemies": (ENEMY_START, ENEMY_SIZE),
-            "mining": (MINING_START, MINING_SIZE),
-            "map_objects": (MAP_OBJECT_START, MAP_OBJECT_SIZE),
-            "collisions": (COLLISION_START, COLLISION_SIZE),
         }
         for name, (start, width) in families.items():
             entry = scope[name]
