@@ -447,18 +447,39 @@ def stage_parent_checkpoint(root: Path, job: dict) -> bool:
             job["expected_parent_checkpoint_sha256"]
     ):
         raise ValueError("Parent Bees checkpoint identity or model receipt has changed.")
-    for field in ("game_sha256", "runtime_version", "trainer_sha256", "seed"):
+    for field in ("trainer_sha256", "seed"):
         if previous.get(field) != job[field]:
-            raise ValueError("Parent Bees runtime or trainer differs at continuation: " + field)
-    if previous.get("game_payload_sha256") != job.get("game_payload_sha256"):
-        raise ValueError("Exact Bees continuation requires the same complete Unity player content.")
+            raise ValueError("Parent Bees trainer or seed differs at continuation: " + field)
     if (previous.get("schema_version") == 3 or job["schema_version"] == 3) and (
         previous.get("schema_version") != 3 or job["schema_version"] != 3 or
-        previous.get("game_payload_sha256") != job.get("game_payload_sha256") or
-        previous.get("wan_release_sha256") != job.get("wan_release_sha256") or
         previous.get("wan_key_fingerprint") != job.get("wan_key_fingerprint")
     ):
-        raise ValueError("Bees WAN checkpoint continuation requires the same complete Unity player and trusted broker.")
+        raise ValueError("Bees WAN checkpoint continuation requires the same WAN mode and trusted broker.")
+    if any(previous.get(field) != job.get(field) for field in (
+        "game_sha256", "game_payload_sha256", "runtime_version", "wan_release_sha256"
+    )):
+        # Both runtime identities are pinned independently. The current job
+        # was verified by load_job; verify the parent's immutable package
+        # before comparing its semantic policy ABI.
+        previous_root = Path(previous["training_script"]).parent
+        current_root = Path(job["training_script"]).parent
+        if (previous_root.parent != current_root.parent or
+                previous_root.resolve() != previous_root):
+            raise ValueError("Parent Bees runtime escaped the installed runtime store.")
+        verify_pinned_runtime(previous)
+        require_file(Path(previous["trainer_source"]), previous["trainer_sha256"])
+        def policy_abi(runtime_root):
+            config = json.loads((runtime_root / "continual_learning_config.json").read_text(encoding="utf-8"))
+            keys = ("policy_abi_version", "observation_schema_version", "action_schema_version")
+            signature = config.get("policy_signature")
+            if (config.get("behavior_name") != "BeesRL1v1" or
+                any(type(config.get(key)) is not int or config[key] < 1 for key in keys) or
+                not isinstance(signature, str) or
+                not signature.startswith(f"bees-rl-v{config['policy_abi_version']}|")):
+                raise ValueError("Missing frozen Bees policy ABI.")
+            return (config["behavior_name"], *(config[key] for key in keys), signature)
+        if policy_abi(previous_root) != policy_abi(current_root):
+            raise ValueError("Bees checkpoint upgrade requires an identical frozen policy ABI.")
     if (_curriculum_without_metric_logging(previous.get("curriculum")) !=
             _curriculum_without_metric_logging(job.get("curriculum"))):
         raise ValueError("Bees checkpoint continuation must preserve the frozen curriculum.")
