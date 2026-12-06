@@ -712,6 +712,8 @@ fn read_private_remote_tokens(path: &Path, label: &str)
                 format!("{label} must not be readable by group or other users")));
         }
     }
+    #[cfg(windows)]
+    bees_private_permissions::protect_private_file(path)?;
     let raw = fs::read(path)?;
     serde_json::from_slice(&raw).map_err(|error|
         io::Error::new(io::ErrorKind::InvalidInput,

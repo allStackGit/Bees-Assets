@@ -32,6 +32,7 @@ dependencies = [
  "base64",
  "bees-gameplay",
  "bees-hivemind",
+ "bees-private-permissions",
  "bees-sim",
  "bytemuck",
  "getrandom",
@@ -43,6 +44,10 @@ dependencies = [
  "sha2",
  "tungstenite",
 ]
+
+[[package]]
+name = "bees-private-permissions"
+version = "0.1.0"
 
 [[package]]
 name = "bees-sim"

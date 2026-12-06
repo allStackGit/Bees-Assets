@@ -1,5 +1,11 @@
 [workspace]
-members = ["crates/bees-sim", "crates/bees-hivemind", "crates/bees-gameplay", "crates/bees-host"]
+members = [
+    "crates/bees-sim",
+    "crates/bees-hivemind",
+    "crates/bees-gameplay",
+    "crates/bees-private-permissions",
+    "crates/bees-host",
+]
 resolver = "2"
 
 [workspace.package]

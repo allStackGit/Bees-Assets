@@ -3411,6 +3411,7 @@ fn generate_server_credentials(
     // credential directory is never silently overwritten or rotated.
     builder.create(folder)?;
     let created = (|| -> io::Result<()> {
+        bees_private_permissions::protect_private_directory(folder)?;
         let tokens = new_multiplayer_side_tokens()?;
         // The host cannot advertise a human token on a scripted/learned
         // opponent side: only the explicitly selected commander has
@@ -3432,6 +3433,7 @@ fn generate_server_credentials(
                 options.mode(0o600);
             }
             let mut output = options.open(file)?;
+            bees_private_permissions::protect_private_file(file)?;
             output.write_all(contents)?;
             output.sync_all()
         }
@@ -10862,6 +10864,7 @@ fn read_private_multiplayer_file(path: &Path, max_bytes: u64) -> io::Result<Stri
             return Err(invalid("multiplayer credential must have owner-only permissions"));
         }
     }
+    bees_private_permissions::protect_private_file(path)?;
     fs::read_to_string(path)
 }
 
@@ -10917,6 +10920,7 @@ fn prepare_multiplayer_invites(save_root: &Path) -> Result<PathBuf, Box<dyn Erro
     {
         return Err(invalid("multiplayer invite directory must be inside the save directory").into());
     }
+    bees_private_permissions::protect_private_directory(directory)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -10927,8 +10931,15 @@ fn prepare_multiplayer_invites(save_root: &Path) -> Result<PathBuf, Box<dyn Erro
 
     let publish = |path: &Path, bytes: &[u8]| -> Result<(), CheckpointFileError> {
         match persist_new_private_bytes(path, bytes) {
-            Err(CheckpointFileError::Io(error)) if error.kind() == ErrorKind::AlreadyExists => Ok(()),
-            other => other,
+            Err(CheckpointFileError::Io(error)) if error.kind() == ErrorKind::AlreadyExists => {
+                bees_private_permissions::protect_private_file(path)?;
+                Ok(())
+            }
+            Ok(()) => {
+                bees_private_permissions::protect_private_file(path)?;
+                Ok(())
+            }
+            Err(error) => Err(error),
         }
     };
     if !map.try_exists()? {

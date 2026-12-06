@@ -17,6 +17,7 @@ serde_json = "1"
 serde = { version = "1", features = ["derive", "rc"] }
 bees-gameplay = { path = "../bees-gameplay" }
 bees-sim = { path = "../bees-sim" }
+bees-private-permissions = { path = "../bees-private-permissions" }
 
 # Zero-copy byte views for little-endian contiguous v26 model rows.
 bytemuck = "1"
