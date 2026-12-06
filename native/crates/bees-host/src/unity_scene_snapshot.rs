@@ -6792,7 +6792,7 @@ impl NativePhysicalScene {
                         obstacle.health, obstacle.effective_max_health,
                         obstacle.effective_max_health,
                     ).ok_or(NativeSnapshotError::InvalidObstacle(obstacle.entity_id))?;
-                    let body = ObstacleBody::new(
+                    let mut body = ObstacleBody::new(
                         obstacle.entity_id, pose, obstacle.layer,
                         if paths.len() == 1 {
                             ShipShape::Polygon(Arc::from(paths.into_iter().next().unwrap().into_boxed_slice()))
@@ -6802,6 +6802,17 @@ impl NativePhysicalScene {
                         },
                         velocity, obstacle.angular_velocity_degrees,
                     ).map_err(|_| NativeSnapshotError::InvalidObstacle(obstacle.entity_id))?;
+                    // The exporter identifies the actual source prefab. The
+                    // stage palette lists these six names in this order.
+                    body.source_mining_prefab_number = match obstacle.prefab_name.as_str() {
+                        "Mining Asteroid" => Some(1),
+                        "Mining Asteroid 1" => Some(2),
+                        "Mining Asteroid 2" => Some(3),
+                        "Mining Asteroid 3" => Some(4),
+                        "Mining Asteroid 4" => Some(5),
+                        "Mining Asteroid 5" => Some(6),
+                        _ => None,
+                    };
                     NativeAuthoredEntity::MiningAsteroid {
                         obstacle: CombatObstacle {
                             entity_id: obstacle.entity_id,
